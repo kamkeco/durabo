@@ -806,49 +806,114 @@ what makes today's pass visit rows, and what forces a partition to be read befor
 
 ## D. The path to 1.0
 
+Decided after the review (decision 12, revised; STATUS, "E17's design, decided after its review").
 Before 1.0 the layout may change in any minor; from 1.0 every change is an online migration under
-the rules of A. Every upgrade, from 0.1 on, is tested by the CI job of E from the previous minor.
+the rules of A. Even so, 0.1 to the beta is migrated online, as the machinery's first real test
+before 1.0 freezes its rules, and every upgrade from 0.1 on is tested by the CI job of E from the
+previous minor.
 
-**Before 0.1:**
+**0.1:**
 
-1. The migration machinery in the install (an administration file, such as `970_migrations.sql`),
-   with the client loop in the Python SDK, the TypeScript SDK and the CLI, including the dry run and
-   the protocol negotiation of A. Without it, 0.1 can't be upgraded to 0.2 online.
-2. The history layout of B, so no release ships today's layout and no 0.x install has to be moved
-   (the worked example below is then a template, not a task).
-3. The maintenance loop for partitions in the CLI (`ripresa maintain`), and tick's fallback to row
-   deletes when it doesn't run (B).
-4. `retention_ms` fixed at the final transition, and the reservations' expiry with it (C).
+1. The migration machinery (A, built: `970`–`974`) with the Python SDK's client loop; TypeScript and
+   the CLI replace their installers with the loop in their next rounds, from the contract.
+2. Today's layout with `expire_at` stored at the final transition (C, built: `050`, `400`, `430`),
+   so retention's final semantics ship in 0.1 and carry over; `purge` (`435`); retention row by row
+   through `tasks_expire`, at 0.1's scale.
 
-**Can wait:** the other retention policies (C), moving large histories after the final transition
-instead of in it (B), the maintenance loop inside SDK workers, the upgrade CI job (from 0.2, the
-first release with a predecessor), the upgrade guide's generated tables, and the operator guidance
-of F.
+**The beta** (0.2 in the review's numbering):
 
-### Worked example: today's layout to the recommended one on a live 1.x install
+1. The history layout of B, as the worked migration below, from 0.1's layout, with P1 to P3 as
+   modelled (`specs/TaskMove.tla`, `specs/BucketRetire.tla`).
+2. `tick`'s bucket job and job 72, the owner's maintainer (`maintenance_next()`, `ripresa maintain`
+   in the CLI) and `history_status()` (B, "Where the drop runs").
+3. The upgrade CI job of E, from its first run: 0.1 to the beta on PostgreSQL 15 and 18.
+4. The read benchmark of B ("Partitions and reads") at 16 and 32 clients on 17 and 18, beside L1's
+   numbers, in E17's Done-when.
 
-Two releases, expand then contract. Every step is a bundle step; locks are those on tables the
-workload uses.
+**Can wait, before 1.0:** the other retention policies of C (`occurrence_retention_ms`,
+`idempotency_retention_ms`, `unreceived_messages`), the maintainer inside SDK workers, the upgrade
+guide's generated tables, and the operator guidance of F (E21).
+
+### Worked example: 0.1's layout to L2, on a live install
+
+Two releases, expand in the beta, contract in the release after it, once 0.1's finished tasks have
+left. Every step is a bundle step; locks are those on tables the workload uses, each measured on
+17.11 (scratch database `e17d2_locks` on :55440, dropped). Every step that takes ACCESS EXCLUSIVE
+changes only the catalog (E's rule), so its budget bounds the hold as well as the wait.
 
 | Release | Step | Kind | Lock (budget) | What it does |
 |---|---|---|---|---|
-| 1.n | 1 | tx | none | create `ripresa.finished` and the history tables partitioned by `expire_at`, `ripresa.history_buckets`, and buckets from today to the horizon; new, unused tables only |
-| 1.n | 2 | tx | none | replace the bodies of every function that finishes, resumes or reads a task (the lease-owned transitions, `tick`'s jobs, `cancel`, `resume`, `task`, `checkpoints`, `wait_results`, E06's child lookups and keep rule, retention) with bodies that read both places and write only the new one; a final transition moves its task |
-| 1.n | 3 | tx | none | the role map rows of any new function; `migration_finish()` |
-| 1.n | 4 | batch (optional) | row locks only | move up to 500 legacy finished tasks, with their history, from `ripresa.tasks` to their partitions, `FOR UPDATE SKIP LOCKED`; without it retention removes them row by row within the longest `retention_ms` |
-| 1.n+1 | 1 | check | none | no finished task left in `ripresa.tasks` (one probe of `tasks_finished`); else stop: "legacy finished tasks remain: they leave by retention by <date>, or run 1.n's step 4" |
-| 1.n+1 | 2 | tx | none | the same functions without the legacy branches |
-| 1.n+1 | 3 | nontx | ShareUpdateExclusiveLock | `DROP INDEX CONCURRENTLY ripresa.tasks_finished`; cleanup: none needed (`IF EXISTS`) |
-| 1.n+1 | 4 | tx | AccessExclusiveLock (300 ms) | `ADD CONSTRAINT tasks_active_only CHECK (state not in final) NOT VALID`: no scan, a moment's lock |
-| 1.n+1 | 5 | tx | ShareUpdateExclusiveLock | `VALIDATE CONSTRAINT tasks_active_only`: a scan that lets writes through |
-| 1.n+1 | 6 | tx | none | `migration_finish()` |
+| beta | 1 | tx | none | create `ripresa.history_buckets`, `ripresa.finished` and the finished history tables partitioned by `expire_at` with buckets from today to the horizon, the overflow table and E06's side table; new, unused tables only |
+| beta | 2 | tx, one per table | AccessExclusiveLock (300 ms) | add the columns: `tasks.history_pending` (`not null default false`, catalog-only since PostgreSQL 11), the reservation's `bucket` on `ripresa.idempotency_keys`, each history table's stored size (null on 0.1's rows, measured with `pg_column_size` when they move: review F6) |
+| beta | 3 | tx, one per key | AccessExclusiveLock on the history table and on `ripresa.tasks` (300 ms) | drop the six foreign keys to `ripresa.tasks` (leases, attempts, checkpoints: `430`; waits, messages, wait results: `500`). They no longer cascade in 0.1, but each would refuse a move's delete while P3 has history pending (`23503`) (P1). Measured: `DROP CONSTRAINT` of a foreign key takes ACCESS EXCLUSIVE on both tables, catalog-only |
+| beta | 4 | tx | none | replace the bodies: the retention guard (the marker, P1), every function that finishes, resumes or reads a task (the files of "The layout's build" below), and `tick`'s jobs (the bucket job and job 72 join; job numbers never change), with bodies that read both places and write only the new one. A final transition sets its state on the active row first, as today, so E06's, E07's and E18's triggers fire, then moves its task. 0.1's finished tasks stay where they are: reads find them in `ripresa.tasks`, Resume updates them in place, and 0.1's retention branch deletes them through `tasks_expire` |
+| beta | 5 | tx | ShareRowExclusiveLock on `ripresa.tasks` (300 ms) | create `tasks_final_moved`, a constraint trigger `deferrable initially deferred`, after update of `state` when the new state is final: at commit it probes the row by id and raises `23514` if it is still in `ripresa.tasks`. It replaces the first round's `CHECK (state not in final)`, which every final transition would fail, since it sets the state on the active row before moving it (review F9); it fires only on the update, so 0.1's rows don't trip it |
+| beta | 6 | tx | none | the role map rows of `maintenance_next` and `history_status`; `migration_finish()` |
+| beta | 7 | batch (optional) | row locks only | move 0.1's finished tasks with their history to their buckets, `FOR UPDATE SKIP LOCKED`, at most 50 tasks and 8 MiB a batch (review F6), through the marker; a task E06's keep rule keeps goes to the newest bucket. Without it, 0.1's retention removes them by `expire_at` within the longest `retention_ms` |
+| next | 1 | check | none | no final task left in `ripresa.tasks` (a walk of `tasks_expire`, which then holds only these); else stop: "0.1's finished tasks remain: they leave by retention by <date>, or run the beta's step 7" |
+| next | 2 | tx | none | the same functions without the branches for 0.1's rows, and the row-delete fallback in place of 0.1's retention branch |
+| next | 3 | nontx | ShareUpdateExclusiveLock | `DROP INDEX CONCURRENTLY IF EXISTS ripresa.tasks_expire`; cleanup: none needed |
+| next | 4 | tx | none | `migration_finish()` |
 
-Step 1.n.2 is what makes it online: from its commit, every call, from a worker of any 1.x release,
-runs a body that accepts what the old bodies wrote. The same holds for `tick`'s state across calls:
-a halving `ripresa.tick_bisections` keeps for a job resumes with the job's new body, its ids that
-have moved to `ripresa.finished` drop out of the job's locking select, and job numbers never change. No dual writes are needed, because all the
-logic is in SQL and switches at one commit. The contract waits for the data, not for the fleet:
-old SDKs never knew where history lived.
+No `CHECK` and no `VALIDATE` in the contract: from the beta's step 5 every new final transition is
+checked at its commit, and the contract's step 1 established it for the rows 0.1 left.
+
+Step beta.4 is what makes it online: from its commit, every call, from a worker of 0.1 or the beta,
+runs a body that accepts what the old bodies wrote, and no signature changes. The same holds for
+`tick`'s state across calls: a halving `ripresa.tick_bisections` keeps for a job resumes with the
+job's new body, its ids that have moved to `ripresa.finished` drop out of the job's locking select,
+and job numbers never change. No dual writes are needed, because all the logic is in SQL and
+switches at one commit. The contract waits for the data, not for the fleet: old SDKs never knew
+where history lived.
+
+### The layout's build: files and order
+
+Checked against `main` at 8f15668. The build runs alone over the engine-core and E06 files, after
+E11's engine round 1 (`ripresa.xact_barrier`, `855_drains.sql` on `ws/e11-engine`, in its trial
+merge `int/round23`) and E18's provenance columns (`entered_by`, `entered_at`: observability.md
+2.1, on `ws/e18-design`) are in `main`, since P1 writes the one and P2 calls the other. New files
+are named by range (rules: 000 to 490 the engine, 950 to 999 administration). In order, one commit
+each, every one with its e2e tests:
+
+1. **Tables.** New `070_history.sql`: `history_buckets` (with row zero, the maintainer's last
+   run), `finished` and its history tables partitioned by `expire_at`, the overflow table, E06's
+   side table for final parents, `tasks_final_moved` (D). `050_tables.sql` and
+   `060_constraints.sql`: `history_pending`, the stored sizes, the reservation's bucket, the
+   constraints the finished tables mirror. The six foreign keys go (`050`, `430`, `500`).
+2. **The move (P1).** Every final transition and every resume (the statements that set
+   `expire_at` today): `200_claim.sql` (a claim fails a task past its deadline, `200:221-232`),
+   `300_leases.sql` (the lease-owned transitions; LeaseCall answers from the finished row),
+   `410_tick_running.sql` and `420_tick_deadlines.sql` (`tick`'s), `500_waits.sql` (the guard's
+   marker, the keep rule over both places), `530_wait_jobs.sql` (E06's cascades),
+   `510_mailboxes.sql` (`send` to a finished task; unreceived messages move),
+   `520_children.sql` (a child's resolution of its parent), `700_transactions.sql` (E08's),
+   `950_admin.sql` (`cancel`, `resume`), `435_purge.sql` (purge from the partitions), and E11's
+   `patched` quarantine once it lands. `310_checkpoints.sql` and `700` record each history row's
+   stored size.
+3. **Reads (P1, Read).** One statement over both places: `055_attempt_responses.sql` (OI-15's
+   recorded response), `110_enqueue.sql` (the idempotency lookup, the reservation's bucket),
+   `310_checkpoints.sql` (`checkpoints()`; reads under a lease stay on the live tables),
+   `520_children.sql` (children's outcomes), `610_notify_api.sql` (`watch_result`), `930` to
+   `940` (the dashboards' reads), `950_admin.sql` (`task`).
+4. **`tick` (P2, P3).** `400_tick.sql` (the job list, the sealing call first, rule (g) for every new
+   statement), new `440_tick_buckets.sql` (create ahead, close, seal through `xact_barrier`,
+   keep-moves with their reservations, retire, drop detached), new `445_tick_history.sql` (job 72),
+   `430_tick_retention.sql` (the row-delete fallback with emptied marks and the cursor),
+   `490_tick_api.sql` (the report).
+5. **The maintainer.** New `975_maintenance.sql` (`maintenance_next()`, `history_status()`, lock key
+   71), `960_roles.sql` and the access matrix (`e2e/tests/security/access.e2e.ts`), the `check-sql`
+   allow-list line for `tick`'s composed DDL (decisions, 2).
+6. **The migration** of D as the beta's bundle, and E's CI job with the pair (0.1, beta).
+7. **The read benchmark** of B in `bench/`, at 16 and 32 clients on 17 and 18.
+
+Read and expected unchanged, each confirmed by the build's tests: the parent probe in
+`200_claim.sql:226-227`, which reads a moved parent as gone, as a deleted one today;
+`405_tick_promote.sql` and `620_wake.sql` (ready tasks only), `600_notify.sql` (its triggers fire on the update, before the
+move; Resume reinserts with a final state, which `tasks_notify_ready_insert` skips), `750` to `770`
+(`tasks_flow_deleted` skips final rows, and keep-moves and job 72 touch no counts or slots),
+`820_schedule_tick.sql` (occurrences are guarded by the watermark). The SDKs (Read under a lease,
+the maintainer warning) and the CLI (`ripresa maintain`, the dry run's status) follow in their own
+rounds.
 
 ## E. The upgrade CI job
 
@@ -1028,14 +1093,17 @@ Variables: per task, its row's place (`active`, `finished(b)`, gone) and its his
   the guard's work moves to where removals happen: the same trigger on the finished tables and the
   overflow table (the row-delete fallback, `purge`), which every move out of a partition (a
   keep-move, Resume) passes with the marker too.
-- **No cascading foreign keys.** The six `references ripresa.tasks (id) on delete cascade` (leases,
-  attempts, checkpoints, waits, messages, wait results) go: Finish's delete would cascade to the
-  history rows P3 left pending, and a resumed task would replay without those checkpoints and run
-  their steps again (case G: with the keys, the task's pending checkpoint went with it; without
-  them it stayed for job 72). Nothing needs them: every writer of those tables locks T's active row
-  and finds it first (the lease-owned calls, `send`, a child's resolution of its parent), so no
-  orphan can be written, and retention deletes history explicitly, as 430's job already does before
-  the task row.
+- **No foreign keys to `ripresa.tasks`.** The six keys `references ripresa.tasks (id)` (leases,
+  attempts, checkpoints, waits, messages, wait results) go. The first round's ground declared them
+  `on delete cascade`, and Finish's delete would then cascade to the history rows P3 left pending,
+  so a resumed task would replay without those checkpoints and run their steps again (case G: with
+  the keys, the task's pending checkpoint went with it; without them it stayed for job 72). In 0.1
+  they no longer cascade (`430_tick_retention.sql:35-45` redeclares the first three, and `500`
+  declares E06's that way), so each would instead refuse that delete with `23503`, failing the
+  final transition of every task with history pending. Nothing needs them: every writer of those
+  tables locks T's active row and finds it first (the lease-owned calls, `send`, a child's
+  resolution of its parent), so no orphan can be written, and retention deletes history
+  explicitly, as 430's job already does before the task row.
 - **Resume(T)**, the reverse: one statement takes T's row lock in `finished(b)`, waiting while a
   batch of job 72 holds it; later statements, which see every batch committed during that wait
   (P3), read what to move back and move T and its history to the live tables under the marker.
