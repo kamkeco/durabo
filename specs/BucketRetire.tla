@@ -37,7 +37,9 @@
 (*     partitions its snapshot plans over. READ COMMITTED: the statement's *)
 (*     snapshot, then its plan, which holds the table only while it runs.  *)
 (*     REPEATABLE READ: its own snapshot or E's, the bucket signal read    *)
-(*     first, the table held until it ends.                                *)
+(*     first, in a step of its own (round 3, Astra's B1: the check and the *)
+(*     read are two statements, and anything may run between them), the   *)
+(*     table held from the read until it ends.                             *)
 (*   tick, at READ COMMITTED: closes b1 once the clock reaches its end, in *)
 (*     one transaction whose xid is the mark and which advances the bucket *)
 (*     signal; seals b1 through xact_barrier(mark): no backend's xmin at   *)
@@ -50,7 +52,9 @@
 (*     freezing the mark and advancing the signal.                         *)
 (*   the maintainer: xact_barrier(moved mark, p_xids false), the snapshot  *)
 (*     step alone, which may start while b1 is still sealed; its result    *)
-(*     counts only for the mark the retiring froze (the generation fence); *)
+(*     counts only when the pass began after the retiring committed (its   *)
+(*     call read b1 retiring, round 3) and for the mark the retiring froze *)
+(*     (the generation fence), and is dropped otherwise;                   *)
 (*     then DETACH ... CONCURRENTLY: its first transaction, after which a  *)
 (*     snapshot that sees it plans without b1, and its second, which waits *)
 (*     for every transaction holding the table (W once it inserted, R once *)
@@ -72,8 +76,12 @@
 (*                    transitions without the signal: FreshReadOnce;       *)
 (*   "noreadersignal" REPEATABLE READ readers without the signal: ReadOnce;*)
 (*   "nowait"         the detach without the barrier (review F1): ReadOnce;*)
-(*   "nofence"        the detach on a barrier result for an older mark:    *)
-(*                    ReadOnce;                                            *)
+(*   "nofence"        the detach on any barrier result, for an older mark  *)
+(*                    or begun while sealed: ReadOnce;                     *)
+(*   "sealedbarrier"  a pass begun while b1 was sealed counts when its     *)
+(*                    mark is the frozen one (round 2's text, Astra's      *)
+(*                    B1: an importer checks the signal before the         *)
+(*                    retiring and reads after the detach): ReadOnce;      *)
 (*   "leavekey"       the keep-move leaves the reservation behind (review  *)
 (*                    F5): KeyHeld;                                        *)
 (*   "guardskips"     the retention guard skips the keep-move's delete     *)
@@ -90,7 +98,8 @@ Isos == {"rc", "rr", "rri"}
 ASSUME WriterIso \subseteq Isos /\ WriterIso \cap {"rc", "rr"} # {}
 ASSUME ReaderIso \subseteq Isos /\ ReaderIso \cap {"rc", "rr"} # {}
 ASSUME Variant \in {"correct", "clockseal", "xidatmark", "nowritersignal",
-                    "noreadersignal", "nowait", "nofence", "leavekey", "guardskips"}
+                    "noreadersignal", "nowait", "nofence", "sealedbarrier", "leavekey",
+                    "guardskips"}
 
 None == "none"
 NoRead == 9
@@ -114,7 +123,7 @@ VARIABLES
     cmark,         \* the closing's xid, the seal's mark
     sstep, sseen, shor,                  \* the seal's barrier: step, backends read, horizon
     movedMark, movedCsn, retireCsn, rmark, res, keyHeld,
-    dstep, dmark, dseen,                 \* the detach's barrier
+    dstep, dmark, dseen, dret,           \* the detach's barrier; dret: begun with b1 retiring
     part, detachCsn
 
 wvars == <<wpc, wiso, wwant, wsnap, wxmin, wxid, wbxid, wprep, wdest, wrefused, failed>>
@@ -122,7 +131,7 @@ evars == <<epc, esnap, exmin>>
 rvars == <<rpc, riso, rsnap, rxmin, rres, rrefused>>
 svars == <<bstate, closeCsn, cmark, sstep, sseen, shor>>
 kvars == <<movedMark, movedCsn, retireCsn, rmark, res, keyHeld>>
-dvars == <<dstep, dmark, dseen, part, detachCsn>>
+dvars == <<dstep, dmark, dseen, dret, part, detachCsn>>
 vars == <<clock, csn, nxid, ins, del, wvars, evars, rvars, svars, kvars, dvars>>
 
 Visible(p, s) == ins[p] # 0 /\ ins[p] <= s /\ (del[p] = 0 \/ del[p] > s)
@@ -150,7 +159,7 @@ TypeOK ==
     /\ wsnap \in Nat /\ wxmin \in Nat /\ wxid \in Nat /\ wbxid \in Nat
     /\ wprep \in BOOLEAN /\ wrefused \in BOOLEAN /\ failed \in BOOLEAN
     /\ epc \in {"idle", "run", "done"} /\ esnap \in Nat /\ exmin \in Nat
-    /\ rpc \in {"idle", "begun", "read", "done"} /\ riso \in Isos
+    /\ rpc \in {"idle", "begun", "checked", "read", "done"} /\ riso \in Isos
     /\ rsnap \in Nat /\ rxmin \in Nat /\ rres \in Nat /\ rrefused \in BOOLEAN
     /\ bstate \in {"open", "closing", "sealed", "retiring"}
     /\ closeCsn \in Nat /\ cmark \in Nat /\ sstep \in {"idle", "snap", "xids", "done"}
@@ -158,6 +167,7 @@ TypeOK ==
     /\ movedMark \in Nat /\ movedCsn \in Nat /\ retireCsn \in Nat /\ rmark \in Nat
     /\ res \in Buckets \cup {None} /\ keyHeld \in BOOLEAN
     /\ dstep \in {"idle", "scan", "passed"} /\ dmark \in Nat /\ dseen \subseteq Backends
+    /\ dret \in BOOLEAN
     /\ part \in {"attached", "detaching", "detached"} /\ detachCsn \in Nat
 
 Init ==
@@ -173,7 +183,8 @@ Init ==
     /\ shor = 0
     /\ movedMark = 0 /\ movedCsn = 0 /\ retireCsn = 0 /\ rmark = 0 /\ res = None
     /\ keyHeld = TRUE
-    /\ dstep = "idle" /\ dmark = 0 /\ dseen = {} /\ part = "attached" /\ detachCsn = 0
+    /\ dstep = "idle" /\ dmark = 0 /\ dseen = {} /\ dret = FALSE /\ part = "attached"
+    /\ detachCsn = 0
 
 (* W, T's final transition *)
 
@@ -271,15 +282,23 @@ RBegin(iso) ==
     /\ UNCHANGED <<clock, csn, nxid, ins, del, rres, rrefused, wvars, evars, svars, kvars,
                    dvars>>
 
-RRead ==
+\* The bucket signal, a statement of its own (a READ COMMITTED reader reads none).
+RCheck ==
     /\ rpc = "begun"
     /\ IF riso # "rc" /\ RSignal /\ Seq # Ack(rsnap)
-       THEN /\ rpc' = "idle" /\ rxmin' = 0 /\ rrefused' = TRUE /\ UNCHANGED rres
-       ELSE /\ rres' = Copies(rsnap) /\ UNCHANGED rrefused
-            /\ rpc' = IF riso = "rc" THEN "done" ELSE "read"
-            /\ rxmin' = IF riso = "rc" THEN 0 ELSE rxmin
-    /\ UNCHANGED <<clock, csn, nxid, ins, del, riso, rsnap, wvars, evars, svars, kvars,
+       THEN /\ rpc' = "idle" /\ rxmin' = 0 /\ rrefused' = TRUE
+       ELSE /\ rpc' = "checked" /\ UNCHANGED <<rxmin, rrefused>>
+    /\ UNCHANGED <<clock, csn, nxid, ins, del, rres, riso, rsnap, wvars, evars, svars, kvars,
                    dvars>>
+
+\* The read, in a later statement: whatever ran since the check.
+RRead ==
+    /\ rpc = "checked"
+    /\ rres' = Copies(rsnap)
+    /\ rpc' = IF riso = "rc" THEN "done" ELSE "read"
+    /\ rxmin' = IF riso = "rc" THEN 0 ELSE rxmin
+    /\ UNCHANGED <<clock, csn, nxid, ins, del, rrefused, riso, rsnap, wvars, evars, svars,
+                   kvars, dvars>>
 
 REnd ==
     /\ rpc = "read"
@@ -362,45 +381,51 @@ Retire ==
 
 (* the maintainer *)
 
+\* The call reads b1's row once, unlocked: its state and mark, then scans.
 DStart ==
     /\ Variant # "nowait" /\ dstep = "idle" /\ part = "attached"
     /\ bstate \in {"sealed", "retiring"}
     /\ dstep' = "scan" /\ dmark' = movedMark /\ dseen' = {}
+    /\ dret' = (bstate = "retiring")
     /\ UNCHANGED <<clock, csn, nxid, ins, del, part, detachCsn, wvars, evars, rvars, svars,
                    kvars>>
 
 DSnap(b) ==
     /\ dstep = "scan" /\ b \notin dseen
     /\ dseen' = IF Xmin(b) # 0 /\ Xmin(b) <= dmark THEN {} ELSE dseen \cup {b}
-    /\ UNCHANGED <<clock, csn, nxid, ins, del, dstep, dmark, part, detachCsn, wvars, evars,
-                   rvars, svars, kvars>>
+    /\ UNCHANGED <<clock, csn, nxid, ins, del, dstep, dmark, dret, part, detachCsn, wvars,
+                   evars, rvars, svars, kvars>>
 
 DPass ==
     /\ dstep = "scan" /\ dseen = Backends
     /\ dstep' = "passed"
-    /\ UNCHANGED <<clock, csn, nxid, ins, del, dmark, dseen, part, detachCsn, wvars, evars,
-                   rvars, svars, kvars>>
+    /\ UNCHANGED <<clock, csn, nxid, ins, del, dmark, dseen, dret, part, detachCsn, wvars,
+                   evars, rvars, svars, kvars>>
 
-\* The fence: a result for another mark than the one the retiring froze is dropped.
+\* A result counts for the mark the retiring froze, from a pass begun after
+\* the retiring committed ("sealedbarrier": round 2, the mark alone).
+Counts == dmark = rmark /\ (dret \/ Variant = "sealedbarrier")
+
+\* The fence: any other result is dropped, and the barrier starts again.
 DRestart ==
-    /\ Variant # "nofence" /\ dstep = "passed" /\ bstate = "retiring" /\ dmark # rmark
+    /\ Variant # "nofence" /\ dstep = "passed" /\ bstate = "retiring" /\ ~Counts
     /\ dstep' = "idle"
-    /\ UNCHANGED <<clock, csn, nxid, ins, del, dmark, dseen, part, detachCsn, wvars, evars,
-                   rvars, svars, kvars>>
+    /\ UNCHANGED <<clock, csn, nxid, ins, del, dmark, dseen, dret, part, detachCsn, wvars,
+                   evars, rvars, svars, kvars>>
 
 DetachBegin ==
     /\ bstate = "retiring" /\ part = "attached"
     /\ \/ Variant = "nowait"
-       \/ dstep = "passed" /\ (Variant = "nofence" \/ dmark = rmark)
+       \/ dstep = "passed" /\ (Variant = "nofence" \/ Counts)
     /\ part' = "detaching" /\ csn' = csn + 1 /\ detachCsn' = csn + 1
-    /\ UNCHANGED <<clock, nxid, ins, del, dstep, dmark, dseen, wvars, evars, rvars, svars,
-                   kvars>>
+    /\ UNCHANGED <<clock, nxid, ins, del, dstep, dmark, dseen, dret, wvars, evars, rvars,
+                   svars, kvars>>
 
 DetachFinish ==
     /\ part = "detaching" /\ ~WHolds /\ rpc # "read"
     /\ part' = "detached"
-    /\ UNCHANGED <<clock, csn, nxid, ins, del, dstep, dmark, dseen, detachCsn, wvars, evars,
-                   rvars, svars, kvars>>
+    /\ UNCHANGED <<clock, csn, nxid, ins, del, dstep, dmark, dseen, dret, detachCsn, wvars,
+                   evars, rvars, svars, kvars>>
 
 FreeKey ==
     /\ keyHeld /\ res = "b1" /\ part = "detached"
@@ -417,7 +442,7 @@ Next ==
     \/ WStart \/ (\E iso \in Isos : WSnap(iso)) \/ WLock \/ WCheck \/ WInsert \/ WCallEnd
     \/ WPrep1 \/ WPrep2 \/ WCommit
     \/ EBegin \/ EEnd
-    \/ (\E iso \in Isos : RBegin(iso)) \/ RRead \/ REnd
+    \/ (\E iso \in Isos : RBegin(iso)) \/ RCheck \/ RRead \/ REnd
     \/ Tick \/ Close \/ ClockSeal \/ SealStart \/ SealHorizon \/ SealPrepared
     \/ (\E b \in Backends : SealSnap(b) \/ SealXid(b) \/ DSnap(b))
     \/ KeepMove \/ Retire
@@ -429,7 +454,8 @@ Fairness ==
     /\ WF_vars(WStart) /\ WF_vars(\E iso \in Isos : WSnap(iso)) /\ WF_vars(WLock)
     /\ WF_vars(WCheck) /\ WF_vars(WInsert) /\ WF_vars(WCallEnd) /\ WF_vars(WPrep2)
     /\ WF_vars(WCommit) /\ WF_vars(EEnd)
-    /\ WF_vars(\E iso \in Isos : RBegin(iso)) /\ WF_vars(RRead) /\ WF_vars(REnd)
+    /\ WF_vars(\E iso \in Isos : RBegin(iso)) /\ WF_vars(RCheck) /\ WF_vars(RRead)
+    /\ WF_vars(REnd)
     /\ WF_vars(Tick) /\ WF_vars(Close) /\ WF_vars(ClockSeal) /\ WF_vars(SealStart)
     /\ WF_vars(SealHorizon) /\ WF_vars(SealPrepared)
     /\ \A b \in Backends : WF_vars(SealSnap(b)) /\ WF_vars(SealXid(b)) /\ WF_vars(DSnap(b))
@@ -477,8 +503,9 @@ NeverReaderRefused == ~rrefused
 NeverPreparedWait == ~(sstep = "xids" /\ sseen = Backends /\ wprep /\ wxid < shor)
 \* A reader whose snapshot predates the keep-move found T.
 NeverOldSnapshotRead == ~(rres = 1 /\ movedCsn # 0 /\ rsnap < movedCsn)
-\* The detach's barrier passed for a mark the retiring then moved past.
-NeverFenced == ~(dstep = "passed" /\ bstate = "retiring" /\ dmark # rmark)
+\* The detach's barrier passed with a result the fence drops: begun while b1
+\* was sealed, or for a mark the retiring then moved past.
+NeverFenced == ~(dstep = "passed" /\ bstate = "retiring" /\ ~Counts)
 \* T was moved out of b1, which was then detached.
 NeverKeptThenDetached == ~(movedCsn # 0 /\ part = "detached")
 

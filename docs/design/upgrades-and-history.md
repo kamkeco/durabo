@@ -1121,7 +1121,8 @@ Variables: per task, its row's place (`active`, `finished(b)`, gone) and its his
   recorded-response lookup): one statement, so one snapshot, over both places, active first and
   the partitions newest first; or several statements of a `STABLE` function, which share the
   caller's snapshot. Under REPEATABLE READ or SERIALIZABLE it reads the bucket signal first (P2,
-  step 5). Reads under a lease (a worker's replay of its running task, every lease-owned call)
+  step 5), before any statement that opens the finished tables; anything may run between the
+  check and the read, which P2 allows for since round 3 (Astra's B1). Reads under a lease (a worker's replay of its running task, every lease-owned call)
   read only the live tables: the task can't finish while its lease holds, so they never touch a
   partition (review F7).
 - **LeaseCall(T)** (every lease-owned call, `send`, `cancel`): locks T's active row; when it finds
@@ -1219,15 +1220,28 @@ lock on the partitioned table (review F1).
    `moved_mark`, the detach's mark: from then on nothing moves into or out of `b`.
 5. **Detach.** The owner's maintainer hands out `DETACH PARTITION ... CONCURRENTLY` of `b`'s
    **task** table first, then of each history table, once `xact_barrier(moved_mark, p_xids =>
-   false)` (the snapshot step alone) has passed for the frozen mark: every snapshot a backend took
-   itself before the last move out of `b` is gone. With nothing moved out of `b` there is nothing
-   to wait for. The wait is for a reader whose snapshot predates a move: a statement or transaction
-   that reaches the partitioned tables only after the detach plans without `b` and can't see the
+   false)` (the snapshot step alone) has passed for the frozen mark **in a pass begun after the
+   retiring committed**: the call reads `b`'s row, without a lock, in a statement whose snapshot
+   sees `b` retiring, and only then reads the first backend. A pass begun while `b` was sealed
+   doesn't count, even when its mark equals the frozen one, since retiring doesn't change
+   `moved_mark` (round 3; Astra's B1, below). Then every snapshot a backend took itself before
+   the last move out of `b` is gone. With nothing moved out of `b` there is nothing to wait for.
+   The wait is for a reader whose snapshot predates a move: a statement or transaction that
+   reaches the partitioned tables only after the detach plans without `b` and can't see the
    moved copy, inserted after its snapshot, so it finds the task nowhere (review F1;
    `protocols.py` case A). A READ COMMITTED reader's statement snapshot is covered by the barrier;
    a REPEATABLE READ or SERIALIZABLE reader of finished tasks reads the bucket signal first (P1),
-   which the retiring advanced, so one on an imported snapshot older than the retiring gets
-   `40001`. `tick` drops each detached table. An interrupted detach is derived from the catalog
+   in a statement before the one that opens the finished tables, which the retiring advanced.
+   Why the order closes the imported reader (Astra's B1): a reader importing a snapshot older
+   than a move either holds it when the pass reads its backend, so its `backend_xmin`, the
+   imported snapshot's, is at or before the mark and the pass waits for it; or imports it after
+   that read, so after the retiring committed, and its signal check, which can only come after
+   the import, compares the advanced sequence with the ack its old snapshot reads and gets
+   `40001`. Round 2 let the pass begin while `b` was sealed: an importer the pass had read with no
+   xmin then imported, checked the signal before the retiring (equal), paused before opening the
+   finished tables, and read after the detach, finding the task nowhere (Astra's trace,
+   `imported_reader_split_signal`; `BucketRetireSealedBarrier` below). `tick` drops each
+   detached table. An interrupted detach is derived from the catalog
    (`pg_inherits.inhdetachpending`: `DETACH ... FINALIZE`), so it is idempotent by construction
    (review F3).
 
@@ -1236,9 +1250,10 @@ row once, without a lock (a lock would assign its xid before the barrier's snaps
 state and mark. It writes what it computed by compare-and-set on the id and that mark (`update
 ripresa.history_buckets set seal_horizon = $h where id = $b and close_mark = $m and seal_horizon is
 null`, then `state = 'sealed' ... and state = 'closing'`). A detach is handed out only for a passed
-barrier whose mark equals the `moved_mark` the retiring froze, read again in a later statement: a
-result for an older mark (a barrier begun while keep-moves were still recording theirs) is dropped,
-and the barrier starts again. A compare-and-set that finds nothing reads the row again: if another
+barrier that began with `b` retiring and whose mark equals the `moved_mark` the retiring froze, read
+again in a later statement: a result from a pass begun while `b` was sealed, or for an older mark,
+is dropped, and the barrier starts again. So the maintainer starts the detach's barrier only once
+it reads `b` retiring; a call that reads it sealed does nothing for `b`. A compare-and-set that finds nothing reads the row again: if another
 call wrote first for the same mark, its result stands; otherwise the call drops its own. Marks are
 written once and ids are never reused, so no call settles a newer generation.
 
@@ -1265,19 +1280,28 @@ want of its partition (`NoTransitionFails`); a reservation names its task's buck
 **Modelled:** `specs/BucketRetire.tla`, with `xact_barrier` modelled as `specs/VersionDrain.tla`
 models it: one kept task whose final transition runs at READ COMMITTED, REPEATABLE READ, or
 REPEATABLE READ on an imported snapshot, may prepare, and reads the clock when its transaction
-starts; a reader by id at the same three levels; an exporter; `tick`'s closing, seal, keep-move and
-retiring; the maintainer's barrier, begun at any time after sealing, and the detach's two
-transactions (1,910,167 states; `BucketRetireLive`, 48,392, checks `EventuallyDetached`). TLC
-catches every broken variant: sealing by the clock alone (`ClockSeal`, review F2), every wait
-against the closing's mark with no horizon and no signal (`XidAtMark`), the barrier without the
-transitions' signal (`NoWriterSignal`), and a guard that skips the keep-move's delete
-(`GuardSkips`, review F4) violate `FreshReadOnce`; readers without the signal (`NoReaderSignal`), a
-detach that doesn't wait for older snapshots (`NoWait`, review F1) and a detach on an older mark's
-result (`NoFence`) violate `ReadOnce`; a keep-move that leaves the reservation behind (`LeaveKey`,
+starts; a reader by id at the same three levels, whose signal check and read are two steps
+(round 3: Astra's split, so anything may run between them); an exporter; `tick`'s closing, seal,
+keep-move and retiring; the maintainer's barrier, begun at any time after sealing, its result
+counting only from a pass begun with `b` retiring, and the detach's two transactions (round 3:
+3,956,380 states; `BucketRetireLive`, 99,941, checks `EventuallyDetached`). TLC catches every
+broken variant: sealing by the clock alone (`ClockSeal`, review F2), every wait against the
+closing's mark with no horizon and no signal (`XidAtMark`), the barrier without the transitions'
+signal (`NoWriterSignal`), and a guard that skips the keep-move's delete (`GuardSkips`, review F4)
+violate `FreshReadOnce`; readers without the signal (`NoReaderSignal`), a detach that doesn't wait
+for older snapshots (`NoWait`, review F1), a detach on any result (`NoFence`) and a pass begun
+while `b` was sealed counting when its mark is the frozen one (`SealedBarrier`, round 2's text:
+Astra's B1, the trace of `imported_reader_split_signal`, 33 states deep) violate `ReadOnce`; a
+keep-move that leaves the reservation behind (`LeaveKey`,
 review F5) violates `KeyHeld`. Its eight witnesses are reached (a seal waiting for a transition in
 `b`, a transition routed past a closed `b`, the signal refusing a transition and a reader, a seal
 waiting for a prepared transition, an old-snapshot reader finding the kept task, a result the fence
-dropped, a kept task's bucket detached). Not modelled: history rows and Resume (TaskMove), several
+dropped, now including one from a pass begun while sealed, a kept task's bucket detached). On
+PostgreSQL 17.11 the probe (`/tmp/e17d3/e17d3_probe.py`, round 3) stages Astra's three orders: round
+2's pass begun while sealed loses the task (the importer reads 0 rows after the detach), and with
+round 3's order the importer either is waited for (its `backend_xmin` is the imported snapshot's;
+it reads 1 row, and the detach is handed out after it ends) or, importing after the pass read its
+backend, gets `40001` at its signal check. Not modelled: history rows and Resume (TaskMove), several
 tasks, the history tables' detach, the ack's catch-up.
 
 ### P3. History that moves after the final transition

@@ -207,6 +207,7 @@ checks=(
   "BucketRetireNoReaderSignal BucketRetire ReadOnce"
   "BucketRetireNoWait      BucketRetire ReadOnce"
   "BucketRetireNoFence     BucketRetire ReadOnce"
+  "BucketRetireSealedBarrier BucketRetire ReadOnce"
   "BucketRetireLeaveKey    BucketRetire KeyHeld"
   "BucketRetireGuardSkips  BucketRetire FreshReadOnce"
   "TaskMove                TaskMove pass"
