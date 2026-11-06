@@ -175,3 +175,164 @@ functions (`git show ws/cli:docs/cli.md`, lines 366-405). It has no command that
 (`cli/src/commands/` on `main`: doctor, migrate, overview, schedules, tasks), and the producer's
 `send` isn't audited (`core-contract.md:543`). **Approve and reject** build on the `tasks`
 commands' pattern (an audited engine call, a reason, an actor), with a new engine function.
+
+## Part 2: the design
+
+Files: the engine's new functions go in `sql/ripresa/320`–`349` (the contract's range for
+lease-owned transitions and checkpoints, `core-contract.md:18`; Part 4, Q1), the SDK's in
+`sdk/python/src/ripresa/agents/`, the integration in a package of its own (2.7).
+
+### 2.1 Model and tool calls as steps
+
+**Decision: a model call and a tool call are steps of kind `step`, named by the caller, whose value
+records the request's hash, the usage and the response; a replay whose request hashes differently
+is nondeterminism.** In Python:
+
+```python
+reply = await ctx.model_call("draft", request, lambda: client.responses.create(**request))
+rows = await ctx.tool_call("search", {"q": q}, lambda: search(q))
+```
+
+- **Identity.** E11's identity is unchanged: one global `seq` per run, the engine comparing kind
+  and name (`versioning.md`, 2.1). The request hash is a third check, made by the SDK on replay,
+  inside one kind and name. A step whose recorded hash isn't the request's is a divergence within
+  one kind and name, which E11 already defines (`core-contract.md`, "Nondeterminism's reason":
+  equal `replayed` and `recorded`, the message saying `request changed`), so the task is
+  quarantined as `nondeterminism`. Not a cache miss: the `seq` holds the first write for good
+  (`310_checkpoints.sql:151-153`), and every call after it in the history was made from the old
+  response, so calling the model again would answer a question the rest of the history never asked.
+  Not a new step: inserting one moves every later `seq`. An intended change (a new prompt, another
+  model) goes through `ctx.patched` (E11), so tasks already past that point replay what they
+  recorded and new ones take the new branch.
+- **The hash** is SHA-256 over the request's canonical JSON, written `"sha256:<64 hex>"`. The
+  request is the SDK's JSON form of what decides the answer: the provider and model id, the
+  messages as sent (system and instructions included), the tools (names, descriptions, JSON
+  schemas), the output schema and the parameters (temperature, `max_tokens`, tool choice, seed, and
+  any other the caller passes). It excludes transport: credentials, headers, timeouts, retry
+  settings, idempotency and request ids. Canonical means RFC 8785 (JCS): object keys sorted by
+  UTF-16 code units, no whitespace, numbers in ECMAScript's shortest form, strings with the
+  minimal escapes, so a TypeScript SDK in 1.1 hashes the same request the same way. For a tool call
+  the request is `{"tool": name, "arguments": args}`. A request that isn't JSON in the value
+  profile is the SDK's value-profile error before the call takes a `seq`.
+- **No value leaks** (E18's rule, `observability.md` 2.6): the hash is derived from values (a short
+  prompt's hash can be guessed), so it lives in the checkpoint only, never in a step's name, a
+  span, a metric, a log record or an error message. A step's name is a code identifier the caller
+  chooses (`draft`, `search`); the Pydantic AI integration uses Pydantic AI's journal names (2.7).
+- **The value**, inside the step envelope: `{"ok": {"call": "model" | "tool", "request":
+  "sha256:...", "usage": {...}, "tries": n, "result": <response>}}`. A response the handler
+  survives as an error is the envelope's `{"error"}` as for any step, with `usage` in the error
+  object's members (`core-contract.md:221` allows other members). Replay returns `result` and
+  checks `request`; the rest is for readers.
+- **Usage fields**, named after OpenTelemetry's GenAI conventions without their prefix:
+  `input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_write_tokens`,
+  `reasoning_tokens` (each a JSON integer, absent when the provider doesn't say), `cost` (an
+  integer in micro-units of `currency`, an ISO 4217 code, when the SDK knows the price: from the
+  caller, or `genai-prices` in the Pydantic AI integration), `model` (the response's model id) and
+  `provider`. Tool calls record `{"tool_calls": 1}`.
+- **Retries.** A step's retries (`max_attempts` on the step, `_context.py:442-500`) are tries of
+  one call: each try the provider answers is billed, so each counts. `usage` sums the attempt's
+  tries and `tries` counts them; the budget is settled try by try (2.4); telemetry counts every try
+  (2.8). A try made by an earlier attempt that left no checkpoint (a crash) appears only in the
+  budget, which charged its reservation in full, and in that attempt's telemetry. A replay counts
+  nothing: no provider was called.
+
+Alternatives: a cache keyed by the hash alone, across tasks (the request repeats, the answer is
+reused), was rejected: two runs sending the same request are entitled to different answers
+(sampling), and sharing them crosses tenants; an opt-in cache is an application step around the
+call. A kind of its own (`call`) was rejected for 1.0: `put_checkpoint` writes only `step`
+(`310_checkpoints.sql:128-131`), and a new kind would add an engine schema for a value only the
+SDK reads; the name and the SDK's value shape are enough, and telemetry gets the kind from the SDK.
+
+### 2.2 The message log
+
+**Decision: a task's messages live in an append-only log, `ripresa.log_entries`, which
+`continue_as_new` keeps; a turn is a run; appends are lease-owned durable operations whose
+checkpoint holds positions, not values; a turn reads the log through a step that records the range
+it read, which replay reads again from a worker-local cache or the table.**
+
+| Column | |
+|---|---|
+| `task_id uuid`, `log text`, `position bigint` | the key: a task has named logs (1 to 255 bytes, the step-name profile), each with positions 0, 1, 2, ... with no gap |
+| `run int`, `seq int` | the run and the append's `seq` that wrote it |
+| `value jsonb` | one entry: a JSON value of the profile (1 MiB) |
+| `created_at timestamptz` | the append's fence time |
+
+- **Appending.** `log_append(p_task_id, p_epoch, p_lease_token, p_seq int, p_log text, p_entries
+  jsonb)` → `(status, first_position bigint, count int)`: `stored`, `exists` (a replay or a repeat:
+  the stored positions), `conflict`, `quarantined` (a corrupt checkpoint at `seq`) or
+  `lease_lost`; `RP003` (CONSTRAINT `max_log_entries`) when the log would pass its bound. Kind `log`,
+  checkpoint `{"from": p, "count": n}` (an engine kind with this schema, checked on replay as E06's
+  kinds are). Fenced like `put_checkpoint`: `lock_lease`, then, in a later statement, the next
+  position as the log's greatest plus one, the inserts `ON CONFLICT DO NOTHING` and the checkpoint,
+  in one transaction. Under READ COMMITTED that statement sees every append committed before the
+  lock was granted; every append of a task holds its row lock until it commits, so positions are
+  dense and commit in position order; a REPEATABLE READ or SERIALIZABLE snapshot older than an
+  append conflicts on the position and raises `40001` (contract section 3's "uniqueness or
+  conflict mechanism"). `StreamCursor.tla` checks this protocol for streams, which use it
+  unchanged (2.3): `SameStatement`, the position read in the lock's own statement, loses an
+  append. A stale attempt never appends: its fence fails.
+- **Reading.** `log_entries(p_task_id, p_log, p_after bigint default -1, p_limit int default 100)`
+  and `log_tail(p_task_id, p_log, p_limit int default 100)` (the last `p_limit`, in position order),
+  `p_limit` 1 to 1,000, read without a lease like `checkpoints`, by keyset on the primary key;
+  `log_head(p_task_id, p_log)` → the next position (one index probe). A reader at any isolation
+  level sees a prefix of every log (the positions commit in order), so a keyset cursor neither
+  skips nor repeats.
+- **The turn's read is recorded.** `await log.window(last=40)` (or `log.read(after=p)`) reads the
+  entries and records the range as an SDK step, `ripresa:log_read`, `{"ok": {"log", "from",
+  "to"}}`. A replay reads that same range again: entries never change once committed, so it gets
+  the same values, wherever it reads them from. That is what makes a turn's reads deterministic
+  while later turns append.
+- **Incremental loading.** Entries are immutable and positions never reused once committed (a
+  rolled-back append leaves no row, and the next takes its positions before anyone could have
+  read them), so the worker keeps a cache of entries it has read or appended (after `stored` or
+  `exists`, never from a call without an answer): by task, log and position, 64 MiB by default,
+  least recently used first out. A turn's read asks the engine only for the positions it lacks: a
+  task whose next turn lands on the same worker reads only the entries after the ones it had.
+- **What a resumed attempt reads.** Its run's checkpoints, which are a turn's few small rows (a
+  model call's checkpoint holds its response, a log append's only positions), and each recorded
+  range it doesn't have cached. Not the conversation. Measured on the prototype
+  (`/tmp/e22/proto_log.py`, Part 3.1): **0.39 ms** (p50) for a turn that read no window, **2.0 ms**
+  with the last 10 messages, **6.6 ms** with the last 40 (800 KB), **0.64 ms** from a warm cache,
+  against **76 ms** to read the 500 messages, the same as reading today's 500 checkpoints. The
+  Done-when's agent (500 messages of 20 KB) resumes in under 10 ms with a window of up to 40
+  messages: the window is the conversation the model can take (40 × 20 KB is about 200,000
+  tokens); 500 × 20 KB is about 2.5 million, more than any model's context, so an agent that
+  "needs all of it" doesn't exist. Pydantic AI says as much: its own `ConversationStore.load`
+  takes `limit` "for a run that only needs the recent turns" (`pydantic_ai/conversation_store.py:
+  174-189`, 2.66.0).
+- **A turn is a run.** A conversational agent ends each turn with `continue_as_new` (the SDK's
+  `ctx.next_turn(payload)` does it), and waits for the next message at the start of the next run.
+  So no run's history grows with the conversation, and a resume never replays earlier turns.
+  `continue_as_new` keeps the logs as it keeps the mailbox (`core-contract.md:704`); `resume` keeps
+  them; retention deletes them with the task. A long autonomous run (one `agent.run` with hundreds
+  of tool calls) is the case a turn doesn't cover: its run holds every model response, and a
+  resume replays them all. The SDK's replay fast path (Part 2.10, round P1) brings the 162 ms of
+  per-step replay down, but the 76 ms of reading stay; the integration's `continue_every` option
+  (2.7) cuts such a run into segments at model-request boundaries. Part 4, Q2.
+- **Bounds.** At most 100 entries and 8 MiB (E17's batch) per append; at most `max_log_entries`
+  entries per log (a queue setting like `max_task_messages`, default 100,000, 1 to 10,000,000)
+  and 16 logs per task (a first append to a new log counts the task's logs in
+  `ripresa.logs (task_id, log)`, inserted once per log, so later appends only probe the log's
+  greatest position).
+- **Replay.** A `log` checkpoint at the append's `seq` answers from the prefetch: `{"from",
+  "count"}`, nothing appended again, the entries' values in the worker's cache when it wrote them.
+- **E17's layout.** The log is history. In 0.1's layout retention deletes it in its bounded chunks
+  before the task, with checkpoints, attempts, messages and wait results
+  (`430_tick_retention.sql:78-135` gets a fifth table, and its "nothing names it" probe a fifth
+  line). In L2 it moves with its task at the final transition (inside the 1 MiB and 500 rows) and
+  in job 72's 8 MiB batches after (`upgrades-and-history.md` at ab7406f, B's recommendation and
+  P3); reads under a lease (the agent's own) stay
+  on the live tables; observers' reads read both places, live first. Sizing: the Done-when's log
+  is 10.0 MB of JSON and 3.8 MB stored (pglz), so L2's doubled WAL makes it about 7.6 MB written
+  over the task's life. E17's revisit trigger (histories averaging over 100 MiB a task) is far:
+  an agent task averaging 100 MiB stored would hold some 13,000 messages of 20 KB.
+
+Alternatives, rejected: messages as step checkpoints (today; Absurd's pattern: every resume
+reloads them, 248 ms measured, and `continue_as_new` deletes them); the conversation carried in
+`continue_as_new`'s payload (1 MiB, and reloaded whole); one row per conversation holding an
+array appended with `||` (every append rewrites and re-TOASTs the whole value: O(n) WAL per
+message); a log shared by several tasks, as Pydantic AI's `ConversationStore` keeps conversations
+across runs (two writers would need their own fencing; a conversation that spans tasks is one
+long-lived task taking a turn per run, and a `ConversationStore` backed by the log is a 1.x
+adapter); positions from a sequence (commit order isn't position order, so readers skip:
+`StreamCursorSequence`).

@@ -3,7 +3,7 @@
 Model-checked specifications of Ripresa's concurrent protocols (epic E02). Every model has at least one correct configuration, which must check with no violation and no deadlock; reachability witnesses, which the correct configuration must reach (each `NeverX` invariant must be violated), so it can't pass by never getting anywhere; and at least one deliberately broken variant, which TLC must catch. Run them all with:
 
 ```sh
-scripts/check-tla.sh                # every check (202), one at a time: about 9 minutes with 2 workers,
+scripts/check-tla.sh                # every check (220), one at a time: about 9 minutes with 2 workers,
                                     # plus about 12 for WakeArming's 41, 11 for WakeArmingShards' 7,
                                     # 30 for FlowSlots' 25, 2 for MigrationLoop's 20, 7 for VersionDrain's 26, 2 for PatchGuard's 8
                                     # and 10 for MetricRounds' 27, 1.5 for AgentBudget's 11 and
