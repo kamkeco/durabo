@@ -214,13 +214,22 @@ rows = await ctx.tool_call("search", {"q": q}, lambda: search(q))
   UTF-16 code units, no whitespace, numbers in ECMAScript's shortest form, strings with the
   minimal escapes, so a TypeScript SDK in 1.1 hashes the same request the same way. For a tool call
   the request is `{"tool": name, "arguments": args}`. A request that isn't JSON in the value
-  profile is the SDK's value-profile error before the call takes a `seq`.
+  profile is the SDK's value-profile error before the call takes a `seq`. An integration hashes a
+  typed, versioned projection of what its framework sends, never the framework's own cache key
+  (2.7). **Vectors** (`conformance/vectors/request-hash.json`): non-ASCII text, key orders
+  (including keys outside the BMP, which UTF-16 order puts before U+E000 to U+FFFF), `-0` (written
+  `0`), `1.0` (`1`), `0.1`, `1e-7`, `5e-324`, nested arrays; and refused before the `seq`, each with
+  the value-profile error: a lone surrogate in a key and in a string, `NaN` and the infinities, an
+  integer beyond ±(2⁵³−1), and `1e21` (a number beyond the profile's integers, refused, not
+  written `1e+21`). The prototype's JCS (`proto_pydantic.py`) gives
+  `{"a":0,"b":1,"c":0.1,"d":1e-7,"e":5e-324,"😀":1,"ﬁ":2}` and refuses the four.
 - **No value leaks** (E18's rule, `observability.md` 2.6): the hash is derived from values (a short
   prompt's hash can be guessed), so it lives in the checkpoint only, never in a step's name, a
   span, a metric, a log record or an error message. A step's name is a code identifier the caller
   chooses (`draft`, `search`); the Pydantic AI integration uses Pydantic AI's journal names (2.7).
 - **The value**, inside the step envelope: `{"ok": {"call": "model" | "tool", "request":
-  "sha256:...", "usage": {...}, "tries": n, "result": <response>}}`. A response the handler
+  "sha256:...", "request_v": 1, "usage": {...}, "tries": n, "result": <response>}}` (`request_v`
+  the projection's version, 2.7; absent for a request the caller passed itself). A response the handler
   survives as an error is the envelope's `{"error"}` as for any step, with `usage` in the error
   object's members (`core-contract.md:221` allows other members). Replay returns `result` and
   checks `request`; the rest is for readers.
@@ -779,13 +788,77 @@ call, in the handler's process: the callable tier, like DBOS's execution model.
 | `cancellation_error_types` | Ripresa's control flow (`LeaseLost`, `Cancelled`, `Suspended`, ...) | so a run Ripresa stops attaches its state like a cancelled one |
 | `tool_call_result_upgrade_lenient` | false | a new engine (`_spec.py:65-73`) |
 
-- `execute` runs `body` as `ctx.step(fit_name(name), body)` for tools and discovery, and as
-  `ctx.model_call(fit_name(name), request, body)` for `ModelRequestId`, with 2.1's request hash
-  computed over `cache_key` encoded by `JSON_CODEC` (so replay compares what Pydantic AI says
-  identifies the request) and usage from the `ModelResponse` (`usage`, `model_name`,
-  `provider_name`, and the cost `genai-prices` gives). Budgets: before a model request, a
-  reservation from `model_settings["max_tokens"]` and the messages' size (2.4), settled with the
-  response.
+- **The backend sees typed parameters** (round 2). `execute(*, operation_id, name, body,
+  cache_key, config)` gets no parameters, and `cache_key` is a tuple holding a `RunContext`,
+  `ModelRequestParameters` and messages with fresh timestamps, which neither serializes
+  (`JSON_CODEC.dump` raises `PydanticSerializationError` on a function inside it) nor stays the same
+  between two identical runs (Astra's `rv_e22a_pydantic.py`). So Ripresa's backend subclasses
+  `JournalCallableOperationBackend` and overrides its public `bind(operation)`: it returns a
+  `BoundDurableOperation` (the public protocol: `operation`, `__call__(params, *, config)`) that
+  sets a context variable to the typed `params` (`ModelRequestParams`, `ToolsetCallToolParams`,
+  `DynamicToolsetCallToolParams`, ...) and awaits the base's bound operation, whose `dispatch`
+  awaits `execute` directly in the same task (`_operation_backend.py:134-161`), where `execute` reads
+  it. The base keeps naming, configuration and result encoding. A test pins this against the
+  floor and the latest Pydantic AI.
+- **What `execute` dispatches** (round 2, B3), by `operation_id`, with a default branch since the
+  union grows in minor releases (`_operation.py:217-231`):
+
+  | `operation_id` | Ripresa call | Budgets | Request hash |
+  |---|---|---|---|
+  | `ModelRequestId` | `ctx.model_call(fit_name(name), projection, body)` | `model_calls` 1; `tokens`, `cost` from 2.4's input bound and `max_tokens` | the model projection (next item) |
+  | `ModelCompactMessagesId` (a compaction, which calls a model) | `ctx.model_call` | as a model request; its input bound is the family's count of the compaction request, else refused under a token or cost budget | `{"v": 1, "call": "compact", "model", "messages", "instructions"}`, projected as below |
+  | `ToolsetCallToolId` (`function`, `mcp`, `dynamic`): every tool call the model asked for | `ctx.tool_call(fit_name(name), projection, body)` | `tool_calls` 1 on the task's, the root's tree and the named key budgets, per try | `{"v": 1, "call": "tool", "toolset": [kind, id], "tool": params.name, "arguments": params.tool_args}` |
+  | `ToolsetGetToolsId`, `ToolsetGetInstructionsId` (discovery), `ToolsetValidateToolArgumentsId`, `ModelCancelSuspendedResponseId`, `CapabilityOperationId` (capability hooks and the workspace) | `ctx.step(fit_name(name), body)` | none | none |
+  | `EventStreamHandlerId` | no step: the event is appended to the stream (below) | none | none |
+  | anything else | `ctx.step`, and a warning once per process | none | none |
+
+  So a `tool_calls` budget of 0 stops a tool before its body runs: `tool_call` reserves first, and
+  `exhausted` raises `BudgetExhausted` into Pydantic AI's tool dispatch, recorded as the step's
+  `{"error"}` so a replay takes the same branch. The prototype (`/tmp/e22r2/proto_pydantic.py`,
+  FunctionModel, no network) routes one run as `model`, `tool`, `model`; with a tool budget of 0
+  the tool's body runs 0 times and the run ends `BudgetExhausted`; with 1 it runs once. The CI's
+  latest-Pydantic-AI job fails on a variant of `DurableOperationId` the table doesn't name, so a new
+  one is classified before a release supports it. **Tests** (`tests/sdk-python/pydantic-ai.e2e.ts`,
+  the real integration, `FunctionModel`, a counter table the tools write): task, tree and key
+  `tool_calls` budgets of 0 (no tool body runs; the task fails `budget_exhausted`, or the handler
+  catching it records the error) and exhausted mid-run (limit 2, the model asking for three tool
+  calls: two bodies run, the third refused; two parallel calls in one response under a limit of
+  1: exactly one runs, the one with the lower `seq`); a tree budget shared by two child agents and
+  a key budget by two tasks; a tool that fails once and succeeds (`spent` 2: every try counts);
+  a crash after a tool's checkpoint and its replay (no new reservation, the body ran once,
+  `spent` unchanged); a crash between the reservation and the checkpoint (charged in full by the
+  attempt's end, the retry reserving again); a replay whose tool arguments changed
+  (`nondeterminism`, `request changed`); an MCP and a dynamic toolset's tool under the same
+  budgets; and a discovery step that reserves nothing.
+- **The model projection** (round 2, S2): the request hash covers a typed, versioned projection of
+  what the provider receives, never `cache_key`. `{"v": 1, "call": "model", "provider":
+  model.system, "model": [operation_id.model_name, params.model_id], "messages": [...],
+  "settings": {...}, "tools": [...], "output": {...}, "native_tools": [...]}`, built from
+  `ModelRequestParams` by an allow-list: request messages as `{"kind": "request", "instructions",
+  "parts"}`, parts by `part_kind` (`system-prompt`: `content`; `user-prompt`: `content`, text kept,
+  media as `{"kind", "media_type", "sha256"}` of their bytes or `{"kind", "url"}`; `tool-return` and
+  `retry-prompt`: `tool_name`, `tool_call_id`, `content`); response messages as `{"kind":
+  "response", "parts"}` (`text`: `content`; `tool-call`: `tool_name`, `tool_call_id`, `args`;
+  `thinking`: `content`, `signature`; other kinds the provider is sent back by their documented
+  wire fields); settings, the `ModelSettings` the request carries minus transport (`timeout`,
+  `extra_headers`); tools as `{"name", "description", "parameters", "strict", "kind"}` of
+  `function_tools`; output as the mode, output tools and whether text is allowed; native tools by
+  kind and configuration. Never: a `RunContext` (deps, usage, retries), timestamps, run and
+  conversation ids, usage, `provider_details`, `provider_response_id`, metadata, credentials or
+  the client. A part kind the projection doesn't know is refused before the `seq` (a
+  `NonRetryable` naming the kind), and a value outside the JSON profile is the value-profile
+  error. The version is hashed and recorded (`"request_v": 1` in the call's value, 2.1): a later
+  projection is version 2, and the SDK keeps every version it shipped, replaying a call with the
+  version it recorded. The prototype, against 2.66.0: two identical runs of a prompt and tool loop
+  give equal hashes for all three hashed units (two model requests, one tool call), although every
+  part's timestamp differs; a changed model name, temperature or tool description changes both
+  model requests' hashes; a changed tool argument changes the tool call's and the next model
+  request's. **Tests** (`tests/sdk-python/pydantic-ai.e2e.ts`): an identical prompt and tool loop
+  replayed after a crash with equal hashes (no quarantine), across a worker restart; and each of
+  a changed model, setting, tool definition and tool argument quarantining the replay with
+  `nondeterminism`; plus a conformance vector set for the projection of a fixed message history.
+- **Usage** from the `ModelResponse` (`usage`, `model_name`, `provider_name`, and the cost
+  `genai-prices` gives), settled with the response in the checkpoint's transaction (2.4).
 - `in_durable_context` is true inside a Ripresa handler and false inside a step's function or
   outside a task, where the capability is transparent and the agent runs normally, as DBOS's is.
 - `get_default_run_id` returns `<task_id>:r<run>:<seq>`, the next durable call's `seq`
