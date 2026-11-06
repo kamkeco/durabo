@@ -1,8 +1,9 @@
 // Every sample on the site is tested or illustrative (E21: "every code sample runs in CI"). A sample
-// is a fenced code block on a page of site/docs; support.ts gives the rules, site/README.md the form.
+// is a fenced code block a page of the site renders as code, found by the site's own Markdown;
+// support.ts gives the rules, site/README.md the form.
 
 import { expect, test } from '../../fixtures/index.ts';
-import { claimedSamples, DocPage, parseSamples, sampleProblems, sitePages } from './support.ts';
+import { claimedSamples, DocPage, parseSamples, sampleProblems, scanPages, sitePages } from './support.ts';
 
 const fence = '```';
 
@@ -10,16 +11,15 @@ test.describe('docs: samples', () => {
   test('every sample on every page is tested by a docs test, or illustrative for a reason that holds', async () => {
     const claims = claimedSamples();
     const problems: string[] = [];
-    for (const path of sitePages()) {
-      const page = new DocPage(path);
-      problems.push(...sampleProblems(page.samples, claims.get(path) ?? new Set()));
+    const pages = DocPage.all(sitePages());
+    for (const page of pages) {
+      problems.push(...page.problems, ...sampleProblems(page.samples, claims.get(page.path) ?? new Set()));
     }
     expect(problems).toEqual([]);
     // A test that takes a sample from a page that doesn't exist, or an id the page doesn't have,
     // fails when it runs; this catches the same thing before.
-    for (const [path, ids] of claims) {
-      const page = new DocPage(path);
-      for (const id of ids) expect(page.samples.some((s) => s.attrs['data-test'] === id), `${path} has data-test="${id}"`).toBe(true);
+    for (const page of DocPage.all([...claims.keys()])) {
+      for (const id of claims.get(page.path) ?? []) expect(page.samples.some((s) => s.attrs['data-test'] === id), `${page.path} has data-test="${id}"`).toBe(true);
     }
   });
 
@@ -85,5 +85,38 @@ test.describe('docs: samples', () => {
     expect(problems.join('\n')).toMatch(/probe\.md:25: unknown reason "because"/);
     expect(problems.join('\n')).toMatch(/probe\.md:28: data-output="nothing" names no tested sample/);
     expect([...new Set(lines)].sort((a, b) => a - b)).toEqual([1, 7, 10, 13, 16, 19, 22, 25, 28]);
+  });
+
+  // Review B2: the old scanner saw only fences at the start of a line, behind spaces, so a sample in a
+  // blockquote escaped every rule while the site showed it as code.
+  test('a sample is found wherever the site renders it: a blockquote, a list item, an admonition, a tab, a details block', () => {
+    const containers: Record<string, string[]> = {
+      blockquote: ['> Note:', '>', `> ${fence}python`, '> print("untested")', `> ${fence}`],
+      'nested blockquote': ['> > ' + fence + 'python', '> > print("untested")', '> > ' + fence],
+      'list item': ['- a step', '', `    ${fence}python`, '    print("untested")', `    ${fence}`],
+      'numbered list item': ['1. a step', '', `   ${fence}python`, '   print("untested")', `   ${fence}`],
+      admonition: ['!!! note', '', `    ${fence}python`, '    print("untested")', `    ${fence}`],
+      tab: ['=== "Python"', '', `    ${fence}python`, '    print("untested")', `    ${fence}`],
+      details: ['??? "More"', '', `    ${fence}python`, '    print("untested")', `    ${fence}`],
+      'list in an admonition': ['!!! tip', '', '    - a step', '', `        ${fence}python`, '        print("untested")', `        ${fence}`],
+    };
+    const names = Object.keys(containers);
+    const scans = scanPages(names.map((name) => ({ page: `${name}.md`, markdown: ['# Probe', '', ...(containers[name] as string[]), ''].join('\n') })));
+    names.forEach((name, i) => {
+      const { samples, problems } = scans[i] as (typeof scans)[number];
+      expect(problems, name).toEqual([]);
+      expect(samples.map((s) => ({ lang: s.lang, code: s.code })), `${name}: one sample, as rendered`).toEqual([{ lang: 'python', code: 'print("untested")\n' }]);
+      const opening = (containers[name] as string[]).findIndex((l) => l.includes(fence)) + 3;
+      expect(sampleProblems(samples, new Set()), name).toEqual([`${name}.md:${opening}: a sample's info string is in braces, with data-test or data-illustrative (found "python")`]);
+    });
+
+    // A fence the site shows as text is caught too: an info string SuperFences rejects (attributes
+    // outside braces), and a fence that never closes.
+    const text = scanPages([{ page: 'text.md', markdown: [`${fence}python data-test="x"`, 'print(1)', fence, '', 'end'].join('\n') }])[0];
+    expect(text?.samples).toEqual([]);
+    expect(text?.problems).toEqual([
+      'text.md:1: the site renders this fence as text, not code (SuperFences rejects its info string)',
+      'text.md:3: the site renders this fence as text, not code (it never closes)',
+    ]);
   });
 });

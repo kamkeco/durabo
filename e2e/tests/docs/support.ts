@@ -1,9 +1,11 @@
 // What the documentation tests share: the site's pages and their samples, the rules every sample
 // follows, the site's build, and a terminal that runs a page's shell samples the way a reader does.
 //
-// A sample is a fenced code block on a page of the site (site/docs). Its info string is in braces,
-// the form the site's Markdown (pymdownx.superfences) renders attributes from, and carries exactly
-// one of these (site/README.md has the details):
+// A sample is a fenced code block that a page of the site renders as code, wherever it is: at the top
+// level, in a blockquote, a list item, an admonition, a tab, a details block. The site's own Markdown
+// finds them (site/samples.py runs mkdocs.yml's extensions, pymdownx.superfences among them), so a
+// sample is exactly what the site shows. Its info string is in braces, the form SuperFences renders
+// attributes from, and carries exactly one of these (site/README.md has the details):
 //
 //   ```{.python title="workflow.py" data-test="workflow"}   tested: a test in this directory takes
 //                                                           it from the page by its id and runs it
@@ -31,7 +33,7 @@ export const PAGES_DIR = join(SITE_DIR, 'docs');
 export const DOCS_TESTS_DIR = join(REPO_ROOT, 'e2e', 'tests', 'docs');
 
 export interface Sample {
-  /** The page, relative to site/docs. */
+  /** The page's file, as the caller names it (DocPage: relative to the repository). */
   readonly page: string;
   /** The line of the opening fence, from 1. */
   readonly line: number;
@@ -40,10 +42,12 @@ export interface Sample {
   readonly braced: boolean;
   readonly lang: string;
   readonly attrs: Readonly<Record<string, string>>;
+  /** What precedes the fence on its line: a container's indentation and quote markers. */
+  readonly prefix: string;
+  /** The text as the site renders it: each line less only the container's prefix. */
   readonly code: string;
 }
 
-const FENCE = /^( *)(`{3,}|~{3,})(.*)$/;
 const ATTR = /\s*(?:\.([\w-]+)|#([\w-]+)|([\w-]+)=(?:"([^"]*)"|'([^']*)'|(\S+)))/y;
 
 function parseInfo(info: string): { braced: boolean; lang: string; attrs: Record<string, string> } {
@@ -68,26 +72,44 @@ function parseInfo(info: string): { braced: boolean; lang: string; attrs: Record
   return { braced: true, lang, attrs };
 }
 
+export interface Scan {
+  readonly samples: Sample[];
+  /** Fences the site shows as text, not code: an info string SuperFences rejects, a fence that never closes. */
+  readonly problems: string[];
+}
+
+/** The samples of Markdown texts, in page order, found by the site's own Markdown (site/samples.py). */
+export function scanPages(pages: readonly { page: string; markdown: string }[]): Scan[] {
+  const out = execFileSync('uv', ['run', '--project', SITE_DIR, '--frozen', '--quiet', 'python', join(SITE_DIR, 'samples.py')], {
+    input: JSON.stringify(pages),
+    encoding: 'utf8',
+    maxBuffer: 64 * 1024 * 1024,
+    timeout: 240_000,
+    stdio: ['pipe', 'pipe', 'inherit'],
+  });
+  const scans = JSON.parse(out) as { page: string; samples: { line: number; info: string; prefix: string; code: string }[]; problems: string[] }[];
+  return scans.map((scan) => ({
+    samples: scan.samples.map((s) => ({ page: scan.page, line: s.line, info: s.info, ...parseInfo(s.info), prefix: s.prefix, code: s.code })),
+    problems: scan.problems,
+  }));
+}
+
 /** The samples of a Markdown text, in page order. */
 export function parseSamples(markdown: string, page: string): Sample[] {
-  const lines = markdown.split('\n');
-  const samples: Sample[] = [];
-  for (let i = 0; i < lines.length; i += 1) {
-    const open = FENCE.exec(lines[i] as string);
-    if (open === null) continue;
-    const [, indent = '', fence = '', info = ''] = open;
-    const body: string[] = [];
-    let j = i + 1;
-    for (; j < lines.length; j += 1) {
-      const close = FENCE.exec(lines[j] as string);
-      if (close !== null && close[2]?.[0] === fence[0] && (close[2]?.length ?? 0) >= fence.length && close[3]?.trim() === '') break;
-      const text = lines[j] as string;
-      body.push(text.startsWith(indent) ? text.slice(indent.length) : text.trimStart());
-    }
-    samples.push({ page, line: i + 1, info: info.trim(), ...parseInfo(info), code: body.join('\n') + (body.length > 0 ? '\n' : '') });
-    i = j;
-  }
-  return samples;
+  return (scanPages([{ page, markdown }])[0] as Scan).samples;
+}
+
+/** Repository path -> site path, for the files the site mounts (MOUNTS in site/hooks/repository.py). */
+export function mountedFiles(): Map<string, string> {
+  const hook = readFileSync(join(SITE_DIR, 'hooks', 'repository.py'), 'utf8');
+  const block = /MOUNTS: dict\[str, str\] = \{([^}]*)\}/.exec(hook)?.[1] ?? '';
+  return new Map([...block.matchAll(/"([^"]+)": "([^"]+)"/g)].map((m) => [m[1] as string, m[2] as string]));
+}
+
+/** A site page's file, relative to the repository: its own (site/docs/...), or the file it mounts. */
+export function pageFile(path: string): string {
+  for (const [repo, site] of mountedFiles()) if (site === path) return repo;
+  return relative(REPO_ROOT, join(PAGES_DIR, path));
 }
 
 /** Every page of the site, relative to site/docs. */
@@ -101,16 +123,30 @@ export function sitePages(dir = PAGES_DIR): string[] {
   return out.sort();
 }
 
-/** A page of the site and its samples. */
+/** A page of the site (its path on the site, mounted or not) and its samples. */
 export class DocPage {
   readonly path: string;
+  /** The page's file, relative to the repository. */
+  readonly file: string;
   readonly markdown: string;
   readonly samples: readonly Sample[];
+  /** Fences the page shows as text, not code. */
+  readonly problems: readonly string[];
 
-  constructor(path: string) {
+  constructor(path: string, scan?: Scan) {
     this.path = path;
-    this.markdown = readFileSync(join(PAGES_DIR, path), 'utf8');
-    this.samples = parseSamples(this.markdown, path);
+    this.file = pageFile(path);
+    this.markdown = readFileSync(join(REPO_ROOT, this.file), 'utf8');
+    const found = scan ?? (scanPages([{ page: this.file, markdown: this.markdown }])[0] as Scan);
+    this.samples = found.samples;
+    this.problems = found.problems;
+  }
+
+  /** Several pages, scanned in one run of the site's Markdown. */
+  static all(paths: readonly string[]): DocPage[] {
+    const files = paths.map((p) => pageFile(p));
+    const scans = scanPages(files.map((f) => ({ page: f, markdown: readFileSync(join(REPO_ROOT, f), 'utf8') })));
+    return paths.map((p, i) => new DocPage(p, scans[i]));
   }
 
   /** The tested sample with this id, as the page has it now. */

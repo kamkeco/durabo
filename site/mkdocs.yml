@@ -59,6 +59,9 @@ markdown_extensions:
   - pymdownx.highlight
   - pymdownx.inlinehilite
   - pymdownx.superfences
+  # Content tabs (=== "Tab"); samples in a tab are samples like any other (samples.py).
+  - pymdownx.tabbed:
+      alternate_style: true
 
 validation:
   omitted_files: warn

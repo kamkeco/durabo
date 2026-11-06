@@ -49,8 +49,13 @@ text and path, and publishes nothing of the file.
 
 ## Samples
 
-Every fenced code block on a page is a sample, and every sample is either tested or illustrative,
-which its info string says, in braces (the form attributes render from):
+Every fenced code block a page renders as code is a sample, wherever it is: at the top level, in a
+blockquote, a list item, an admonition, a tab or a details block. `samples.py` finds them with the
+site's own Markdown (the extensions `mkdocs.yml` lists, SuperFences among them), so the tests see
+exactly the blocks the site shows, with their text as the site renders it, and a fence the site
+shows as text instead (an info string SuperFences rejects, a fence that never closes) fails them.
+Every sample is either tested or illustrative, which its info string says, in braces (the form
+attributes render from):
 
 ````md
 ```{.python title="workflow.py" data-test="workflow"}
