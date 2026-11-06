@@ -87,8 +87,14 @@ upgrade path at all.
   signature means or returns. Every 1.x migration is a compatible one (contract, "What 1.x may
   change"): new functions and optional option keys; no changed signatures, result columns or
   result types; no new value in a set an SDK decodes strictly; `protocol_range()`'s minimum fixed;
-  storage changes that are new tables, nullable or defaulted columns, concurrent indexes and
-  batched backfills only; run online under the lock budgets.
+  storage changes that are new tables, nullable or defaulted columns, concurrent indexes, batched
+  backfills and declared contractions only; run online under the lock budgets.
+- Expand, then contract a release later (round 9, the coordinator's decision): a 1.x migration may
+  drop a table, column, index or function in `ripresa`, never `ripresa_v1`, when no function of
+  the release before it reads or writes it, as a catalog-only step within its lock budget. The
+  release declares each drop in `sql/migrations/contractions.json` (the object, and the release
+  that stopped using it), outside the bundle, whose format 1 members are exact; the release build's
+  `compat` check verifies it against the previous release's functions.
 
 ### Who may hold the lock
 

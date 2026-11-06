@@ -437,7 +437,8 @@ worker, `hello(2)` answered and `hello(3)` refused with `RP002`.
 - **May:** add functions (new names, or overloads that can't make an existing call ambiguous);
   add option keys to a `jsonb` options argument, ignored by older callers; add internal tables,
   columns and indexes, as a compatible migration may (below); change internal storage by expanding
-  it; add `tick` jobs; raise `protocol_range().max`.
+  it; add `tick` jobs; drop an internal object the release before no longer uses, as a declared
+  contraction (below); raise `protocol_range().max`.
 - **Never:** drop or rename a `ripresa_v1` function; change an argument's type, order, default or
   meaning; change a returned column's type or meaning, or add a column to a function's returned row
   (`RETURNS TABLE` can only change by dropping the function); return a status, state or SQLSTATE an
@@ -456,11 +457,38 @@ touches, and runs online.
 2. No new value in a set an SDK decodes strictly (states, statuses, outcomes, checkpoint shapes,
    error objects, SQLSTATEs), except to a caller that asked for it.
 3. `protocol_range()`'s minimum is fixed within 1.x.
-4. Its storage changes are new tables, nullable or defaulted columns, concurrent indexes and
-   batched backfills, and only these.
+4. Its storage changes are new tables, nullable or defaulted columns, concurrent indexes, batched
+   backfills and declared contractions, and only these: no table rewritten, no column renamed or
+   retyped, nothing in `ripresa_v1` dropped.
 5. It runs online, under E17's lock budgets ("Locks and budgets", above).
 
-No check enforces these yet; the round 8 report proposes one.
+**Declared contractions** (round 9, the coordinator's decision; round 8 had read rule 4 as
+expansion only). Expand, then contract one release later: a 1.x migration may drop a table, a
+column, an index or a function in `ripresa`, never in `ripresa_v1`, when no function of the
+release before it reads or writes it, that is, one release after the expand that stopped using
+it. Checking only the new release's bodies isn't enough (Astra, round 8): workers of the previous
+release keep calling through the migration, and a database may upgrade across several releases in
+one run, so the drop's step comes after every earlier release's expand steps and is safe only if
+the release just before it no longer reaches the object. The drop is catalog-only, in a step of
+its own, without `CASCADE`, within its lock budget: `drop table`, `alter table ... drop column`
+(which marks the column dropped and rewrites nothing) and `drop function` as `tx` steps that
+declare `AccessExclusiveLock` and a budget, so they run under `lock_timeout` and are retried while
+an in-flight call still holds the object; an index by `drop index concurrently` as a `nontx` step.
+Each verifies its absence (`no_relation`, `no_column`, `no_index`, `no_function`).
+
+How a migration states it: the release lists each contraction in `sql/migrations/contractions.json`,
+next to the bundle, as `{"version", "step", "kind", "object", "unused_since"}`: the migration's
+version and the step's position, the object's kind (`table`, `column`, `index`, `function`) and its
+identity as `pg_identify_object` prints it (`ripresa.tasks.e17_bucket`,
+`ripresa.old_claim(uuid,integer)`), and the release whose expand stopped using it, which must be
+the dropping release's predecessor or earlier. The bundle doesn't carry it: format 1's members are
+exact ("The bundle and checksums"), and the machinery a database has today must load the bundle
+that upgrades it, so a new member would need a new format. The declaration is a release-time
+property, checked when the release is built: the `compat` check (E) verifies each against the
+previous release's functions and refuses a drop no declaration names. No test yet: there is no
+earlier release to drop anything from.
+
+The `compat` check, the upgrade CI job's first part, enforces these (E, "The compat check").
 
 ### How `protocol_range` moves
 
