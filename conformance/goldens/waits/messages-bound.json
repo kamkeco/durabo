@@ -28,7 +28,6 @@
       ],
       "worker_calls": [
         {"call":"claim","args":{"queue":"small"},"result":"t-inbox@1"},
-        {"call":"checkpoints"},
         {"call":"receive","lease":"t-inbox@1","args":{"name":"a","seq":0,"topic":"jobs"},"result":"resolved"},
         {"call":"receive","lease":"t-inbox@1","args":{"name":"b","seq":1,"topic":"jobs"},"result":"resolved"},
         {"call":"complete","lease":"t-inbox@1","args":{"result":{"a":{"outcome":"value","value":1},"b":{"outcome":"value","value":2}}},"result":"ok"}
@@ -59,7 +58,6 @@
       ],
       "worker_calls": [
         {"call":"claim","args":{"queue":"q"},"result":"t-sender@1"},
-        {"call":"checkpoints"},
         {"call":"send","lease":"t-sender@1","args":{"name":"m1","payload":1,"seq":0,"target":{"idempotency_key":"inbox-1","queue":"small"},"topic":"jobs"},"result":"stored"},
         {"call":"send","lease":"t-sender@1","args":{"name":"m2","payload":2,"seq":1,"target":{"idempotency_key":"inbox-1","queue":"small"},"topic":"jobs"},"result":"stored"},
         {"call":"send","lease":"t-sender@1","args":{"name":"m3","payload":3,"seq":2,"target":{"idempotency_key":"inbox-1","queue":"small"},"topic":"jobs"},"result":{"error":"RP003"}},

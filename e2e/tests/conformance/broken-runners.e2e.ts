@@ -5,7 +5,10 @@
 import { expect, test } from '../../fixtures/index.ts';
 import { compareGolden } from './harness/golden.ts';
 import { play } from './harness/play.ts';
-import { CATALOG_OPT_OUTS, loadScenarios, type RunnerSpec } from './harness/scenario.ts';
+import { existsSync } from 'node:fs';
+import { join } from 'node:path';
+
+import { CATALOG_OPT_OUTS, loadRunners, loadScenarios, ROOT, type RunnerSpec } from './harness/scenario.ts';
 
 const BROKEN: RunnerSpec = {
   name: 'broken',
@@ -13,6 +16,14 @@ const BROKEN: RunnerSpec = {
   command: ['node', 'e2e/tests/conformance/runners/broken.ts'],
   reference: false,
 };
+/**
+ * The TypeScript SDK's runner, misconfigured by its argument (CONFIG_DEFECTS in its conformance.ts):
+ * an SDK counterpart of a SQL broken runner, where the SDK's own options give the same defect (item 9).
+ */
+const TYPESCRIPT = loadRunners().find((r) => r.name === 'typescript');
+const MISCONFIGURED: RunnerSpec | undefined = TYPESCRIPT === undefined || (TYPESCRIPT.requires !== undefined && !existsSync(join(ROOT, TYPESCRIPT.requires)))
+  ? undefined
+  : { ...TYPESCRIPT, name: 'typescript-misconfigured', known: [] };
 
 // Every wait gets the scenarios' own 30 s on the wall clock, room for a loaded machine (the review
 // saw rerun-step miss a 10 s one). A case marked `timesOut` fails on a wait for something the broken
@@ -20,7 +31,7 @@ const BROKEN: RunnerSpec = {
 // scenario's own longer ones (60 s for a cancellation a renewal delivers) included.
 // A case marked `corrupts` leaves rows the specification's catalog flags, by its defect: those
 // invariants are opted out of at teardown (its scenario's own opt-outs apply too).
-const cases: Array<{ defect: string; what: string; scenario: string; reads?: RegExp; passes?: true; timesOut?: true; corrupts?: string[] }> = [
+const cases: Array<{ defect: string; what: string; scenario: string; reads?: RegExp; passes?: true; timesOut?: true; corrupts?: string[]; runner?: RunnerSpec }> = [
   { defect: 'no-lease-token', what: 'writes checkpoints without its lease token', scenario: 'lifecycle/two-steps', reads: /with a token no claim returned/ },
   { defect: 'rerun-step', what: 'runs a step again after its checkpoint', scenario: 'recovery/kill-after-checkpoint', reads: /step reserve ran 2 time\(s\), expected 1/ },
   { defect: 'reorder-steps', what: 'reorders steps', scenario: 'lifecycle/two-steps', reads: /t1: checkpoints is/ },
@@ -36,7 +47,7 @@ const cases: Array<{ defect: string; what: string; scenario: string; reads?: Reg
     reads: /complete sent for t1@1 \d+ ms after the runner reported handler_done for it/,
   },
   { defect: 'no-handler-done', what: 'never reports that an attempt ended', scenario: 'lifecycle/two-steps', reads: /runner A never reported handler_done for t1 attempt 1/, timesOut: true },
-  { defect: 'stale-checkpoint', what: 'writes after it was told lease_lost', scenario: 'fencing/paused-past-lease', reads: /put_checkpoint sent for t1@1 after the runner was told the attempt had ended/ },
+  { defect: 'stale-checkpoint', what: 'writes 1.2 s after it was told lease_lost', scenario: 'fencing/paused-past-lease', reads: /put_checkpoint sent for t1@1 after the runner was told the attempt had ended \(\w+ answered "lease_lost"\), \d+ ms after it was told, past the 1000 ms grace/ },
   { defect: 'unfenced-renew', what: 'renews leases without the fence', scenario: 'cancel/running-acknowledged', reads: /the runner sent SQL outside ripresa_v1: update ripresa.leases/ },
   { defect: 'leaky-nondeterminism', what: 'puts checkpoint values in its nondeterminism diagnostic', scenario: 'replay/renamed-step-quarantines', reads: /nondeterminism diagnostic carries a checkpoint value \(s3cr3t-marker\)/ },
   {
@@ -45,7 +56,7 @@ const cases: Array<{ defect: string; what: string; scenario: string; reads?: Reg
   },
   {
     defect: 'leaky-undecodable', what: 'quotes a stored value it read in its undecodable_checkpoint diagnostic', scenario: 'codec/malformed-stored-values',
-    reads: /quarantine for t-cp@1: the undecodable_checkpoint diagnostic carries a seeded value \(s3cr3t-cp/,
+    reads: /quarantine for t-cp@2: the undecodable_checkpoint diagnostic carries a seeded value \(s3cr3t-cp/,
   },
   { defect: 'disagreeing-retryable', what: 'sends an error whose retryable contradicts the fail call', scenario: 'retries/non-retryable', reads: /the error says retryable true, the call says false/ },
   { defect: 'explicit-retryable', what: '(control) repeats the retry decision inside the error', scenario: 'retries/non-retryable', passes: true },
@@ -62,9 +73,12 @@ const cases: Array<{ defect: string; what: string; scenario: string; reads?: Reg
   },
   { defect: 'ignore-renew-lost', what: 'runs on after a renewal said its lease was lost', scenario: 'fencing/stale-renewal', reads: /no handler of t1 ending lease_lost/, timesOut: true },
   {
-    defect: 'stale-checkpoint', what: 'writes after a renewal said its lease was lost', scenario: 'fencing/stale-renewal',
-    reads: /put_checkpoint sent for t1@1 after the runner was told the attempt had ended \(renew answered lost\)/,
+    defect: 'stale-checkpoint', what: 'writes 1.2 s after a renewal said its lease was lost', scenario: 'fencing/stale-renewal',
+    reads: /put_checkpoint sent for t1@1 after the runner was told the attempt had ended \(renew answered lost\), \d+ ms after it was told, past the 1000 ms grace/,
   },
+  // TS-4 (STATUS): a call the fence refused within 1 s after the loss was told is a race, not a defect.
+  { defect: 'racing-checkpoint', what: '(control) writes once more right after a renewal said its lease was lost, which the fence refuses (TS-4)', scenario: 'fencing/stale-renewal', passes: true },
+  { defect: 'racing-checkpoint', what: '(control) writes once more right after a call was answered lease_lost, which the fence refuses (TS-4)', scenario: 'fencing/paused-past-lease', passes: true },
   { defect: 'no-local-deadline', what: 'lets a hanging renewal keep its handler running', scenario: 'fencing/renewal-hangs', reads: /no handler of t1 ending lease_lost/, timesOut: true },
   { defect: 'completion-ordered-seq', what: 'numbers concurrent steps in the order they finish', scenario: 'replay/parallel-steps', reads: /t1: checkpoints is/ },
   { defect: 'decode-unsafe-number', what: 'decodes stored numbers through doubles', scenario: 'codec/malformed-stored-values', reads: /t-big: state is "failed", expected "quarantined"/ },
@@ -85,12 +99,24 @@ const cases: Array<{ defect: string; what: string; scenario: string; reads?: Reg
   { defect: 'double-receive', what: 'consumes a message twice', scenario: 'waits/receive-from-mailbox', reads: /t1: result is .*"second":\{"outcome":"value","value":\{"n":1\}\}/ },
   {
     defect: 'all-as-first', what: 'resumes a parent before its last child finishes', scenario: 'waits/children-all-with-failure',
-    reads: /task t1 is succeeded, not waiting/, timesOut: true,
+    // The parent finishes on its first child; whichever step the script is at sees it: t1 already
+    // succeeded, or c2 cancelled by the parent's cascade before it could fail (a loaded machine).
+    reads: /task t1 is succeeded, not waiting|task t1\/c2 is cancelled, not failed/, timesOut: true,
   },
   {
     defect: 'cancelled-child-result', what: "lets a cancelled child's result reach the parent", scenario: 'waits/children-all-with-failure',
     reads: /t1: result is .*\{"result":\{"amount":30\}|t1: result is .*\{"result":null,"state":"succeeded"\}/,
   },
+  // E06's SDK rules 3 and 7 (review 5 S2): a runner without one of a replayed wait's checks takes
+  // the record it should refuse and completes.
+  ...([
+    ['timeout', 'replays a recorded timeout for a receive made without one', 'waits/replay-timeout-without-one'],
+    ['mode', 'replays a child wait recorded for another mode', 'waits/replay-mode-changed'],
+    ['count', 'replays a wait for all children recorded for another number of them', 'waits/replay-count-changed'],
+    ['index', 'replays a wait for the first child whose recorded winner is beyond the children passed', 'waits/replay-index-out-of-range'],
+    ['child', 'replays a child wait whose recorded rows name other children at their positions', 'waits/replay-child-moved'],
+    ['rows', "presents a child wait's rows when one is missing", 'waits/replay-result-row-missing'],
+  ] as const).map(([check, what, scenario]) => ({ defect: `no-wait-${check}-check`, what, scenario, reads: /t1: state is "succeeded", expected "quarantined"/ })),
   // Writes behind the engine's back, as an engine bug would make them: each check must see its own.
   {
     defect: 'drop-failure-error', what: "erases a failed task's error", scenario: 'retries/non-retryable',
@@ -110,7 +136,65 @@ const cases: Array<{ defect: string; what: string; scenario: string; reads?: Reg
     reads: /state predicate broken \(T22\): no cancellation is pending on a task that can still be promoted, claimed or woken, task t-century/,
     corrupts: ['S'],
   },
+  // Round 10, item 4: one per new scenario (contract section 6, items 5, 8, 9 and 19(c)).
+  {
+    defect: 'release-late-claim', what: 'releases a claim whose reply came late, as the reference runner did until round 10', scenario: 'fencing/late-claim-reply-dropped',
+    reads: /t1: attempts is \["released","succeeded"\], expected \["lost","succeeded"\]/,
+  },
+  { defect: 'no-stuck-exit', what: 'never ends its process for a step body that ignores its abort', scenario: 'recovery/stuck-handler-exits', reads: /did not exit within \d+ ms/, timesOut: true },
+  { defect: 'complete-beside-escaped', what: 'completes while a step its handler started without awaiting still runs', scenario: 'lifecycle/unawaited-step-aborted', reads: /task t1 is succeeded, not running/ },
+  { defect: 'seq-after-handler-cancel', what: 'runs a durable call after its handler cancelled one', scenario: 'replay/no-seq-after-handler-cancel', reads: /step after ran 1 time\(s\), expected 0/ },
 ];
+
+// Review 5's S1: a runner that sends the option members the engine defaults (TypeScript's SDK sends
+// a child wait's cancel_on_timeout true and a spawn's handler version) gives the traces of the
+// reference runner, which leaves them out: every scenario that spawns or waits for children, and
+// one that only enqueues.
+for (const scenario of [
+  'lifecycle/two-steps', 'waits/cancel-cascade-from-waiting-parent', 'waits/children-all-with-failure', 'waits/children-bound',
+  'waits/children-first-with-failure', 'waits/wait-timeout-cancels-children', 'waits/wait-timeout-keeps-children',
+]) cases.push({ defect: 'sends-defaults', what: `(control) sends the option members the engine defaults, in ${scenario}`, scenario, passes: true });
+
+// Item 9: the SQL broken runners an SDK reproduces through its own options alone. The TypeScript
+// SDK's concurrency and debugValues give serial-worker and the leaky diagnostics; no option turns
+// off its fence, its numbering, its replay, its codec or its outcome calls, which every other
+// defect is about, so those have no counterpart without patching the SDK.
+if (MISCONFIGURED !== undefined) {
+  cases.push(
+    { defect: 'serial-worker', what: 'runs one handler at a time (TypeScript: concurrency 1)', scenario: 'lifecycle/concurrent-tasks', reads: /no kill point after_claim of t2/, timesOut: true, runner: MISCONFIGURED },
+    {
+      defect: 'debug-values', what: 'puts checkpoint values in its nondeterminism diagnostic (TypeScript: debugValues)', scenario: 'replay/renamed-step-quarantines',
+      reads: /nondeterminism diagnostic carries a checkpoint value \(s3cr3t-marker\)/, runner: MISCONFIGURED,
+    },
+    {
+      defect: 'debug-values', what: 'quotes an unreplayed operation (TypeScript: debugValues)', scenario: 'replay/unreplayed-checkpoint-quarantines',
+      reads: /nondeterminism diagnostic carries a checkpoint value \(s3cr3t-reserve\)/, runner: MISCONFIGURED,
+    },
+      // Review B1: the logger the SDK is given adds each task's payload to the records naming it.
+    {
+      defect: 'leaky-logger', what: "logs payloads through the SDK's own logger (TypeScript: a logger adding the payload)", scenario: 'codec/values-stay-out-of-logs',
+      reads: /runner A's SDK logged the leak marker \(.*s3cr3t-4242.*contract section 6, item 18/, runner: MISCONFIGURED,
+    },
+  );
+}
+
+// Item 7: the Python SDK's counterparts, through its own options and its logging configuration
+// (CONFIG_DEFECTS in e2e/workers/python/conformance.py).
+const PYTHON = loadRunners().find((r) => r.name === 'python');
+if (PYTHON !== undefined) {
+  const runner: RunnerSpec = { ...PYTHON, name: 'python-misconfigured', known: [] };
+  cases.push(
+    { defect: 'serial-worker', what: 'runs one handler at a time (Python: concurrency=1)', scenario: 'lifecycle/concurrent-tasks', reads: /no kill point after_claim of t2/, timesOut: true, runner },
+    // No debug-values case: the Python SDK's debug_values reaches database errors' descriptions only,
+    // and its nondeterminism and undecodable_checkpoint diagnostics name operations, debug or not
+    // (run here, both of the leaky-diagnostic scenarios passed with it), so no configuration of the
+    // Python SDK gives those defects.
+    {
+      defect: 'leaky-logger', what: "logs payloads through the SDK's own logger (Python: a logging filter adding the payload)", scenario: 'codec/values-stay-out-of-logs',
+      reads: /runner A's SDK logged .*s3cr3t-4242.*contract section 6, item 18/, runner,
+    },
+  );
+}
 
 for (const c of cases) {
   test(c.passes ? `conformance: the suite passes a runner that ${c.what}` : `conformance: the suite fails a runner that ${c.what}`, { timeout: 150_000 }, async ({ db, procs, network, clock, invariants }) => {
@@ -119,7 +203,7 @@ for (const c of cases) {
     const out = CATALOG_OPT_OUTS[scenario.id];
     if (out !== undefined) invariants.optOut(out.why, out.ids);
     if (c.corrupts !== undefined) invariants.optOut(`the broken runner ${c.what}, which the catalog flags too`, c.corrupts);
-    const result = await play(scenario, { db, procs, network, clock }, { runner: BROKEN, args: [c.defect], ...(c.timesOut ? { awaitTimeoutMs: 10_000, waitCapMs: 10_000 } : { awaitTimeoutMs: 30_000 }) });
+    const result = await play(scenario, { db, procs, network, clock }, { runner: c.runner ?? BROKEN, args: [c.defect], ...(c.timesOut ? { awaitTimeoutMs: 10_000, waitCapMs: 10_000 } : { awaitTimeoutMs: 30_000 }) });
     const problems = [...result.problems, ...compareGolden(scenario.id, result.actual, { update: false })].join('\n\n');
     if (c.passes) expect(problems).toBe('');
     else expect(problems).toMatch(c.reads!);

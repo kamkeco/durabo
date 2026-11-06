@@ -1,0 +1,88 @@
+{
+  "$schema": "../../schema/scenario.schema.json",
+  "format": 1,
+  "id": "transactions/cancelled-during-step",
+  "title": "a transactional step cancelled while it runs rolls back: its write is gone, nothing is checkpointed, and the cancellation is acknowledged",
+  "description": "E08, rule 8: an abort while the function runs rolls the transaction back. The function writes its row and waits; the suite requests the task's cancellation, which a renewal delivers (a 3 s lease, renewed every second on the runner's clock); the SDK aborts the step, its transaction rolls back, and the attempt acknowledges the cancellation.",
+  "guarantees": [
+    "T2",
+    "cancellation"
+  ],
+  "queues": {
+    "q": {}
+  },
+  "worker": {
+    "lease_ms": 3000
+  },
+  "handlers": {
+    "job": [
+      {
+        "op": "transaction",
+        "name": "debit",
+        "writes": {
+          "amount": 10
+        },
+        "returns": {
+          "balance": 90
+        },
+        "hangs": true
+      },
+      {
+        "op": "complete",
+        "result": "unreached"
+      }
+    ]
+  },
+  "tasks": {
+    "t1": {
+      "queue": "q",
+      "task": "job",
+      "payload": null
+    }
+  },
+  "script": [
+    {
+      "do": "start",
+      "runner": "A"
+    },
+    {
+      "do": "enqueue",
+      "task": "t1"
+    },
+    {
+      "do": "await_kill_point",
+      "runner": "A",
+      "task": "t1",
+      "point": "after_effect",
+      "op": 0
+    },
+    {
+      "do": "cancel",
+      "task": "t1",
+      "via": "suite",
+      "expect": "cancel_requested"
+    },
+    {
+      "do": "continue",
+      "runner": "A"
+    },
+    {
+      "do": "await_state",
+      "task": "t1",
+      "state": "cancelled",
+      "timeout_ms": 60000
+    }
+  ],
+  "expect": {
+    "t1": {
+      "state": "cancelled",
+      "attempts": [
+        "cancelled"
+      ],
+      "checkpoints": [],
+      "effects": {
+        "debit": 1
+      }
+    }
+  }
+}

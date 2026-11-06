@@ -34,7 +34,6 @@
       ],
       "worker_calls": [
         {"call":"claim","args":{"queue":"q"},"result":"t1@1"},
-        {"call":"checkpoints"},
         {"call":"put_checkpoint","lease":"t1@1","args":{"kind":"step","name":"reserve","seq":0,"value":{"ok":{"seat":"12A"}}},"result":"stored"},
         {"call":"fail","lease":"t1@1","args":{"error":{"message":"try another card","type":"card_declined"},"retryable":true},"result":"retry_scheduled"},
         {"call":"claim","args":{"queue":"q"},"result":"t1@2"},

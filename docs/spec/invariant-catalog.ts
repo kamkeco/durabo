@@ -185,9 +185,16 @@ export const INVARIANTS: readonly Invariant[] = [
       // (exact when the task has no continue_as_new or no resume). Planned (revised OI-14, when
       // tasks has reset_epoch, which continue_as_new must set too): failures and losses each count
       // their own outcome above reset_epoch.
+      // The planned columns are read through to_jsonb(x), which runs on an engine without them,
+      // only when tasks has one: the uncorrelated EXISTS on pg_attribute is an InitPlan, evaluated
+      // once, so today's engine pays nothing per row for them (round 6's report, decided).
       `SELECT t.id AS task_id, t.failures, k.counted, k.sure, k.maybe, k.malformed,
               t.r ->> 'losses' AS losses, t.r ->> 'reset_epoch' AS reset_epoch
-         FROM (SELECT x.*, to_jsonb(x) AS r,
+         FROM (SELECT x.*,
+                      CASE WHEN EXISTS (SELECT 1 FROM pg_catalog.pg_attribute
+                                         WHERE attrelid = 'ripresa.tasks'::regclass AND attname IN ('losses', 'reset_epoch')
+                                           AND attnum > 0 AND NOT attisdropped)
+                           THEN to_jsonb(x) END AS r,
                       (SELECT max(s.epoch) FROM ripresa.attempts s
                         WHERE s.task_id = x.id AND s.outcome = 'succeeded'
                           AND to_jsonb(s) ->> 'operation' = 'continue_as_new') AS cut
@@ -215,7 +222,12 @@ export const INVARIANTS: readonly Invariant[] = [
               ELSE t.failures > k.counted - k.sure OR t.failures < k.counted - k.sure - k.maybe
               END`,
       `SELECT id AS task_id, state, failures, max_attempts
-         FROM (SELECT x.*, to_jsonb(x) AS r FROM ripresa.tasks x) t
+         FROM (SELECT x.*,
+                      CASE WHEN EXISTS (SELECT 1 FROM pg_catalog.pg_attribute
+                                         WHERE attrelid = 'ripresa.tasks'::regclass AND attname IN ('losses', 'max_losses')
+                                           AND attnum > 0 AND NOT attisdropped)
+                           THEN to_jsonb(x) END AS r
+                 FROM ripresa.tasks x) t
         WHERE state IN ('scheduled', 'ready', 'held', 'running', 'waiting')
           AND (failures >= max_attempts
                OR coalesce((r ->> 'losses')::bigint >= (r ->> 'max_losses')::bigint, false))`,
@@ -424,6 +436,8 @@ export const INVARIANTS: readonly Invariant[] = [
     // queue's own, key NULL, or one key's); each of its slots is a token (flow_free) or a holder
     // (flow_slots), and flow_owed counts the slots a lowered limit still owes. A removed limit's
     // leftover rows (flow_removed) have no flow_keys row and are left to the flow job's sweep.
+    // Check 1 implies check 3 (tokens are never negative): check 3 stays for its message, T17's
+    // guarantee by the holders (review 5 N2).
     id: 'I7',
     title: "flow-control slots are conserved, held only by their task's current attempt, and never over-allocated",
     violations: [
@@ -470,6 +484,23 @@ export const INVARIANTS: readonly Invariant[] = [
               OR (x.expire_at #>> '{}')::timestamptz < t.finished_at)`,
     requires: ['ripresa.tasks'],
     source: `${spec}#i9--retention-is-fixed-when-a-task-finishes-e17`,
+  },
+  {
+    // E11: a run's patches, its only rows at negative seqs. The checkpoints CHECK holds the first
+    // query's rule (850_patches.sql); it's read anyway, so a dropped constraint shows. On an engine
+    // before E11 no row is a patch or below seq 0, and all three find nothing.
+    id: 'I10',
+    title: "a run's patches are its only checkpoints at negative seqs, -1 to -n in the order taken, at most 1,000, each id once",
+    violations: [
+      `SELECT task_id, seq, kind FROM ripresa.checkpoints
+        WHERE (kind = 'patch') <> (seq < 0) OR seq < -1000`,
+      `SELECT task_id, count(*) AS patches, min(seq) AS lowest FROM ripresa.checkpoints
+        WHERE seq < 0 GROUP BY task_id HAVING min(seq) <> -count(*)`,
+      `SELECT task_id, name, count(*) AS times FROM ripresa.checkpoints
+        WHERE kind = 'patch' GROUP BY task_id, name HAVING count(*) > 1`,
+    ],
+    requires: ['ripresa.checkpoints'],
+    source: `${spec}#i10--a-runs-patches-e11`,
   },
   {
     id: 'S',

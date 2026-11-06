@@ -98,17 +98,20 @@ legal() { # label: every query returns nothing
   else echo "  ok   legal $1: $(grep -c . <<<"$out") queries, no rows"; fi
 }
 
-inject() { # label check sql: check returns rows, nothing raises
-  local out n; out=$(counts "$3")
+inject() { # label check sql [implied]: check returns rows, and so does the check it implies, nothing raises
+  local out n m; out=$(counts "$3")
   n=$(sed -n "s/^$2=//p" <<<"$out")
-  if [[ -z $n || $n == 0 ]] || grep -qv '^[A-Za-z0-9]*\.[0-9]*=[0-9]*$' <<<"$out"; then
-    bad=$((bad + 1)); echo "  FAIL inject $1: $2=${n:-?} $(grep -v '^[A-Za-z0-9]*\.[0-9]*=[0-9]*$' <<<"$out" | head -3 | tr '\n' ' ')"
+  m=1; [[ -z ${4:-} ]] || m=$(sed -n "s/^$4=//p" <<<"$out")
+  if [[ -z $n || $n == 0 || -z $m || $m == 0 ]] || grep -qv '^[A-Za-z0-9]*\.[0-9]*=[0-9]*$' <<<"$out"; then
+    bad=$((bad + 1)); echo "  FAIL inject $1: $2=${n:-?}${4:+, $4=${m:-?}} $(grep -v '^[A-Za-z0-9]*\.[0-9]*=[0-9]*$' <<<"$out" | head -3 | tr '\n' ' ')"
   else echo "  ok   inject $1: $2=$n, others ran: $(grep -v '=0$' <<<"$out" | grep -v "^$2=" | tr '\n' ' ')"; fi
 }
 
 enq() { local o=${2:-}; [[ -n $o ]] || o='{}'; sql "select task_id from ripresa_v1.enqueue('$1', 'test', '{}', '$o')"; }
 # Whether the engine has E17's expire_at (I9 finds nothing on one without it: nothing to corrupt).
 has_expire_at() { [[ $(sql "select count(*) from pg_attribute where attrelid = 'ripresa.tasks'::regclass and attname = 'expire_at' and not attisdropped") == 1 ]]; }
+# Whether the engine has E11's patched (I10 finds nothing on one without it: no patch to corrupt).
+has_patched() { [[ $(sql "select count(*) from pg_proc where proname = 'patched' and pronamespace = 'ripresa_v1'::regnamespace") == 1 ]]; }
 claim() { sql "select task_id || ' ' || epoch || ' ' || lease_token from ripresa_v1.claim('$worker', '$1', '$caps', 1, 30000)"; }
 lease() { echo "'$1', $2, '$3'"; } # task epoch token, as SQL arguments
 
@@ -289,7 +292,8 @@ e06_workload() {
 }
 
 # E09: limits whose slots attempts take, keep through a sleep and a wait, and give back, and a limit
-# lowered while its slots are held, so it owes one. Each I7 check gets a corruption of its own.
+# lowered while its slots are held, so it owes one. Each I7 check gets a corruption of its own, and
+# each that makes check 3 return rows makes check 1 return them too: check 1 implies check 3 (N2).
 flow_workload() {
   local t e k t2 e2 k2 q
   sql "select * from ripresa_v1.put_queue('flow', '{\"max_running\": 2, \"max_running_per_key\": 1, \"keep_slots\": true, \"keep_slots_per_key\": true}')" >/dev/null
@@ -302,22 +306,39 @@ flow_workload() {
   inject 'a slot both a token and a holder' I7.1 "insert into ripresa.flow_free (key_id, slot) select key_id, slot from ripresa.flow_slots where key_id = $q and task_id = '$t'"
   inject 'a holder of another epoch' I7.2 "update ripresa.flow_slots set epoch = epoch + 1 where task_id = '$t'"
   inject 'a holder whose task is gone' I7.2 "update ripresa.flow_slots set task_id = '00000000-0000-4000-8000-0000000000ff' where task_id = '$t2'"
-  inject 'a limit over-allocated' I7.3 "update ripresa.flow_keys set max_running = 1 where id = $q"
+  inject 'a limit over-allocated' I7.3 "update ripresa.flow_keys set max_running = 1 where id = $q" I7.1
   sql "select status from ripresa_v1.sleep($(lease "$t" "$e" "$k"), 0, 'nap', null, 600000)" >/dev/null
   sql "select status from ripresa_v1.receive($(lease "$t2" "$e2" "$k2"), 0, 'recv', 'topic')" >/dev/null
   legal 'slots kept through a sleep and a wait'
   inject 'a kept slot of a task that ran again' I7.2 "update ripresa.attempts set outcome = 'succeeded' where task_id = '$t'"
   sql "select * from ripresa_v1.put_queue('flow', '{\"max_running\": 1, \"max_running_per_key\": 1, \"keep_slots\": true, \"keep_slots_per_key\": true}')" >/dev/null
   legal 'a limit lowered below its holders owes a slot'
-  inject 'a debt forgotten' I7.3 "delete from ripresa.flow_owed where key_id = $q"
+  inject 'a debt forgotten' I7.3 "delete from ripresa.flow_owed where key_id = $q" I7.1
   sql "select * from ripresa_v1.send(jsonb_build_object('task_id', '$t2'::uuid), 'topic', '1')" >/dev/null
   read -r t2 e2 k2 <<<"$(claim flow)"
   sql "select ripresa_v1.complete($(lease "$t2" "$e2" "$k2"), '1')" >/dev/null
   legal 'a woken task takes its kept slot over, completes and pays the debt'
 }
 
+# E11: a run's patches (I10), on an engine that has patched: two patches around a step, then a
+# corruption for each query (the first past the checkpoints CHECK, dropped in the rolled-back
+# transaction).
+e11_workload() {
+  local t e k
+  has_patched || { echo "  skip E11's patches: this engine has no patched"; return 0; }
+  enq patch >/dev/null; read -r t e k <<<"$(claim patch)"
+  sql "select status from ripresa_v1.patched($(lease "$t" "$e" "$k"), 0, 'p1')" >/dev/null
+  sql "select status from ripresa_v1.put_checkpoint($(lease "$t" "$e" "$k"), 0, 'step', 'a', '{\"ok\": 0}')" >/dev/null
+  sql "select status from ripresa_v1.patched($(lease "$t" "$e" "$k"), 1, 'p2')" >/dev/null
+  legal 'two patches around a step'
+  inject 'a patch at seq 0 or more' I10.1 "alter table ripresa.checkpoints drop constraint checkpoints_seq_check; update ripresa.checkpoints set seq = 5 where task_id = '$t' and seq = -2"
+  inject 'a gap in the patches' I10.2 "update ripresa.checkpoints set seq = -3 where task_id = '$t' and seq = -2"
+  inject 'a change id recorded twice' I10.3 "update ripresa.checkpoints set name = 'p1' where task_id = '$t' and seq = -2"
+}
+
 install core "$core_ref"
 core_workload
+e11_workload
 claim_race "post-lock claim" 0
 install e06 "$e06_ref"
 core_workload

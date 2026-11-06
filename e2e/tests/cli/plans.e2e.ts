@@ -53,11 +53,29 @@ test('every read function reaches growing tables by index and reads a bounded nu
     const page = (await s.query<{ page: { next: unknown } }>(`${first} as page`)).rows[0]?.page;
     if (page?.next) calls.push(`select ripresa_v1.list_tasks(${lit(queue)}, ${lit(state)}, ${lit(task)}, ${lit(JSON.stringify(page.next))}::jsonb, 20)`);
   }
+  // Item 11's filters (CLI slice 6), each on its first page and after its cursor: the parent's
+  // children and the id range by index, the worker within the running set, the version on
+  // tasks_ready's prefix with a queue and a task, enqueued_after bounding finished_at with a queue.
+  const since = '2000-01-01T00:00:00Z';
+  const filtered: Array<[string | null, string | null, string | null, Record<string, unknown>]> = [
+    [null, null, null, { parent: some?.id }], [null, 'running', null, { worker: WORKER_ID }], [null, null, null, { worker: WORKER_ID }],
+    [null, 'failed', null, { error_type: 'Boom' }], ['q1', 'ready', 'b', { version: 2 }], [null, null, null, { version: 2 }],
+    [null, null, null, { enqueued_after: since, enqueued_before: '2100-01-01T00:00:00Z' }], ['q1', 'succeeded', null, { enqueued_after: since }],
+    ['q2', 'scheduled', null, { enqueued_after: since }], [null, 'running', null, { enqueued_after: since }],
+  ];
+  for (const [queue, state, task, filters] of filtered) {
+    const args = `${lit(queue)}, ${lit(state)}, ${lit(task)}`;
+    const first = `select ripresa_v1.list_tasks(${args}, null, 20, ${lit(JSON.stringify(filters))}::jsonb)`;
+    calls.push(first);
+    const page = (await s.query<{ page: { next: unknown } }>(`${first} as page`)).rows[0]?.page;
+    if (page?.next) calls.push(`select ripresa_v1.list_tasks(${args}, ${lit(JSON.stringify(page.next))}::jsonb, 20, ${lit(JSON.stringify(filters))}::jsonb)`);
+  }
   calls.push(
     'select * from ripresa_v1.task_counts(null, 10000)',
     "select * from ripresa_v1.task_counts('q1', 1000)",
     'select ripresa_v1.list_queues(null, 50, 1000)',
     "select ripresa_v1.list_queues('q1', 50, 1000)",
+    "select * from ripresa_v1.queue('q1')",
     'select ripresa_v1.list_workers(false, 30000, null, 50)',
     'select ripresa_v1.list_workers(true, 30000, null, 1)',
     `select ripresa_v1.list_workers(false, 30000, '{"all": false, "key": ["2030-01-01T00:00:00.000000Z", "${WORKER_ID}"]}', 50)`,
@@ -67,6 +85,11 @@ test('every read function reaches growing tables by index and reads a bounded nu
     'select ripresa_v1.ready_versions(30000, 100)',
     `select ripresa_v1.ready_versions(30000, 1, '{"key": ["q1", "a", 1]}')`,
     'select * from ripresa_v1.maintenance_lag()',
+    'select ripresa_v1.schema_migrations(0, 100)',
+    "select ripresa_v1.find_tasks_by_key('k', null, null)",
+    "select ripresa_v1.find_tasks_by_key('k', 'q1', null)",
+    "select ripresa_v1.find_tasks_by_key('k', null, 'q1')",
+    'select ripresa_v1.worker_health(30000, 3600000, 20)',
     `select ripresa_v1.task_detail(${lit(some?.id ?? null)})`,
   );
   const problems: string[] = [];
@@ -79,7 +102,7 @@ test('every read function reaches growing tables by index and reads a bounded nu
 });
 
 test('the one rule\'s settings: every read function sets them but role_map, which reads only the role map and the catalogs (CLI review 2, N5)', async ({ db }) => {
-  const reads = ['task_counts', 'list_tasks', 'task_detail', 'list_queues', 'list_workers', 'list_schedules', 'ready_versions', 'maintenance_lag', 'role_map'];
+  const reads = ['task_counts', 'list_tasks', 'task_detail', 'list_queues', 'queue', 'list_workers', 'list_schedules', 'ready_versions', 'maintenance_lag', 'schema_migrations', 'worker_health', 'find_tasks_by_key', 'role_map'];
   const rows = await db.query<{ name: string; definer: boolean; config: string[] }>(
     `select p.proname as name, p.prosecdef as definer, coalesce(p.proconfig, '{}') as config from pg_proc as p
       where p.pronamespace = 'ripresa_v1'::regnamespace and p.proname = any ($1) order by p.proname`, [reads]);

@@ -12,11 +12,60 @@ ripresa <command> [arguments] [flags]
 ## Connecting
 
 The database comes from `--url`, else `RIPRESA_URL`, else the standard PostgreSQL variables
-(`PGHOST`, `PGPORT`, `PGDATABASE`, `PGUSER`, `PGPASSWORD`, `PGSSLMODE`, `PGOPTIONS`) and
-`~/.pgpass`, with node-postgres's defaults for the rest. `--url` and `RIPRESA_URL` must be URLs
+(`PGHOST`, `PGPORT`, `PGDATABASE`, `PGUSER`, `PGPASSWORD`, `PGSSLMODE`, `PGSSLROOTCERT`,
+`PGSSLCERT`, `PGSSLKEY`, `PGOPTIONS`) and `~/.pgpass`, with node-postgres's defaults for the rest. `--url` and `RIPRESA_URL` must be URLs
 (`postgresql://` or `postgres://`): a keyword=value string is refused with exit 2, unshown, since it
 may hold a password. Every message about a connection names the host, port, database and user,
 and where those settings came from; passwords are never shown.
+
+**Every parameter resolves as libpq resolves it** (CLI Astra review 2, B1). The URL's query is read
+as libpq reads it: each parameter one `key=value` pair (a pair without `=` or with a second one is
+refused), `%XX` decoded and `+` kept as a `+` (write a space as `%20`), on bytes as libpq decodes
+them, so a non-ASCII character written as it is and its escaped UTF-8 bytes are the same (`café` is
+`caf%C3%A9`; CLI Astra review 3, S9) and bytes that aren't UTF-8 once decoded are refused, exit 2,
+since libpq would send them as they are, `ssl=true` read as
+`sslmode=require`, and the **last** occurrence of a repeated parameter wins. A parameter in the URL
+wins over its variable, and the variable over the default. node-postgres gets a URL with only the
+parameters it resolves as libpq does (`host`, `port`, `user`, `password`), each once, at its last
+value; the CLI applies the others itself: the TLS settings below, `options` (else `PGOPTIONS`),
+`dbname` (over the URL's path), `application_name` (else `PGAPPNAME`, else the command's own name,
+`ripresa-cli` or `ripresa-migrate`, which is the CLI's fallback as `psql` is psql's, so the URL's
+`fallback_application_name` has no effect, as in psql), `connect_timeout` (else
+`PGCONNECT_TIMEOUT`; whole seconds, at least 2, 0 or less for no limit; 10 s when neither is given)
+and `client_encoding` (else `PGCLIENTENCODING`; `UTF8` only, which the CLI always asks for:
+node-postgres decodes text as UTF-8).
+
+**An empty value means what it means to libpq** (CLI Astra review 3, B4). It is given: an empty
+parameter in the URL hides its variable, and an empty variable counts as set. libpq then reads most
+empty values as the default: an empty `sslrootcert`, `sslcrl`, `sslcert` or `sslkey` is
+`~/.postgresql/root.crt`, `root.crl`, `postgresql.crt` or `postgresql.key` (never a file name, so
+`sslmode=require&sslrootcert=` checks the server against `~/.postgresql/root.crt` when it exists,
+as psql does, even after another `sslrootcert` or over `PGSSLROOTCERT`); an empty `host`, `port` or
+`user` is the CLI's default (below), the URL's own and the variable unread; an empty `password` is
+none, so the password file's, the URL's own and `PGPASSWORD` unread; an empty `passfile` is
+`~/.pgpass`, `PGPASSFILE` unread; an empty `options` or `client_encoding` is none, and an empty
+`application_name` sends none at all; an empty `hostaddr`, `sslcrldir`, `sslpassword`,
+`replication`, `requirepeer`, `gssdelegation`, `ssl_max_protocol_version`, `sslkeylogfile` or OAuth
+setting is the default. libpq refuses an empty `sslmode`, `channel_binding`, `connect_timeout`,
+`gssencmode`, `sslnegotiation`, `sslcertmode`, `target_session_attrs`, `load_balance_hosts`,
+`service`, `keepalives` setting, `tcp_user_timeout`, protocol version or SCRAM key, and so does the
+CLI (exit 2). An empty `sslsni`, `sslcompression`, `ssl_min_protocol_version` or `require_auth`
+means something of its own (no SNI, compression allowed, no minimum, no method allowed), which the
+CLI doesn't implement: refused, exit 2.
+
+A parameter libpq doesn't know
+(`statement_timeout`, node-postgres's `ssl=1`, ...) is refused with exit 2, as libpq refuses it, and
+so is one of libpq's the CLI doesn't implement, unless at the value that is what it does anyway:
+`hostaddr`, `passfile` (use `PGPASSFILE`), `service`, `keepalives` (`1`), `keepalives_idle`,
+`keepalives_interval`, `keepalives_count`, `tcp_user_timeout`, `replication` (false),
+`target_session_attrs` (`any`), `load_balance_hosts` (`disable`), `min_protocol_version` (`3.0`),
+`max_protocol_version`, `gssdelegation` (`0`), the SCRAM keys and the OAuth settings, several
+hosts, or their variables; `PGDATESTYLE`, `PGTZ` and
+`PGGEQO`, which libpq sends as session settings, are refused too. `krbsrvname` and `gsslib` are
+accepted without effect: the CLI doesn't implement GSSAPI, so a server that asks for it fails the
+connection. node-postgres's own variables, which libpq ignores (`PGBINARY`, `PGCLIENT_ENCODING`,
+`PGREPLICATION`), are ignored. Where no parameter or variable says, the CLI keeps node-postgres's
+defaults: host `localhost` (not libpq's socket directory), port 5432, the operating system's user.
 
 The password file (`PGPASSFILE`, else `~/.pgpass`) is read as libpq reads it, when the server asks
 for a password and neither the URL nor `PGPASSWORD` gives one (an empty `PGPASSWORD` counts as
@@ -28,13 +77,75 @@ at the first unescaped colon (write `\:` and `\\` for a colon and a backslash in
 isn't a plain file, or that has group or world access, is ignored; one that can't be read gives no
 password. Each is a warning, and part of the fix when authentication then fails.
 
-Every connection has the SDK's producer limits: 10 s to connect, a 30 s statement timeout, a 35 s
-client-side query timeout, TCP keepalives. `migrate` has no statement timeout. Each statement is
-its own transaction, rerun after a serialization failure or deadlock (40001, 40P01).
+**TLS has libpq's meaning.** `sslmode`, `sslrootcert`, `sslcrl`, `sslcert`, `sslkey` and
+`sslpassword` come from the URL's parameters, else `PGSSLMODE`, `PGSSLROOTCERT`, `PGSSLCRL`,
+`PGSSLCERT` and `PGSSLKEY`, else libpq's defaults: `sslmode=prefer`, and `~/.postgresql/root.crt`,
+`root.crl`, `postgresql.crt` and `postgresql.key` when they exist.
 
-Reads need a role mapped to **observer** or **administrator**; `tasks cancel`, `tasks resume`,
-`schedules pause` and `schedules resume` need **administrator** (contract, "Roles, privileges and
-audit (E20)"). Map a login role, as the engine's owner:
+| `sslmode` | What the CLI does |
+|---|---|
+| `disable` | plaintext |
+| `allow` | plaintext; when the server refuses that connection, TLS |
+| `prefer` (default) | TLS; when that fails short of the network (a server without TLS, a failed handshake or check, an error the server sent), plaintext |
+| `require` | TLS, the certificate unchecked, unless a root certificate file exists: then as `verify-ca` |
+| `verify-ca` | TLS, the certificate checked against the root certificate file (which must exist) |
+| `verify-full` | as `verify-ca`, and the certificate must name the host (`ERR_TLS_CERT_ALTNAME_INVALID` otherwise) |
+
+A root certificate file that exists makes every encrypted attempt check the CA, so `prefer` falls
+back to plaintext when the check fails, as libpq's does. `sslrootcert=system` takes the system's
+root certificates and implies `verify-full` (a weaker `sslmode` with it is refused), as in libpq 16.
+The client certificate is sent when its file exists; its key must then exist and have no group or
+world access (0600, or 0640 owned by root), and `sslpassword` decrypts an encrypted key. A
+Unix-domain socket never uses TLS.
+
+**Revocation lists, as libpq checks them** (slice 5). When the server's certificate is checked
+against a root certificate file, it is also checked against the revocation list `sslcrl` names
+(else `PGSSLCRL`; an empty value is this default), else `~/.postgresql/root.crl`: PEM, one list or
+more. As in libpq, once a list is given every certificate of the server's chain is checked, each
+against its issuer's list (OpenSSL's `CRL_CHECK_ALL`), so the file must hold a current list from
+each CA of the chain, its root included. A revoked certificate exits 3 naming the list and where it
+came from (`prefer` falls back to plaintext, as libpq's does); a chain the list can't cover, or a
+list expired or badly signed, exits 3 too. As in libpq, no list applies without a root certificate
+file (`sslmode=require` alone checks nothing) or with `sslrootcert=system`, and a list file that
+doesn't exist checks nothing (a warning when `sslcrl` named it). A file that isn't a PEM revocation
+list is refused, exit 2, where libpq would silently check nothing. `sslcrldir` (and `PGSSLCRLDIR`)
+is refused, exit 2.
+
+**Channel binding has libpq's meaning** (CLI Astra review 2, B2). `channel_binding` (else
+`PGCHANNELBINDING`) is `prefer` by default: over TLS, the CLI authenticates with
+SCRAM-SHA-256-PLUS whenever the server offers it, binding the session to the server's certificate,
+and otherwise falls back as libpq does (SCRAM-SHA-256, or the method the server asks for).
+`disable` never binds. `require` binds, and refuses, as libpq does, before it runs anything: a
+password request (cleartext or MD5), refused before any password is sent; SASL without
+SCRAM-SHA-256-PLUS, or without TLS; and a server that authenticates the client without a
+SCRAM-SHA-256-PLUS exchange whose server signature it verified (trust, a client certificate). Each
+exits 3, naming `channel_binding=require` and where it came from. `require` works by replacing
+node-postgres's handlers for these requests, which are not its public interface, so before each
+connection the CLI checks that each one it replaces is there and is what node-postgres calls for
+its request; when one isn't (a node-postgres this CLI wasn't built for), it exits 3 before
+anything is sent, saying which (CLI Astra review 3, S13).
+
+libpq's other security settings are refused before connecting,
+with exit 2, unless at the value that is what the CLI does anyway: `sslnegotiation` (`postgres`
+only), `gssencmode` (`disable` only), `sslsni` (`1`),
+`sslcertmode` (`allow`), `sslcompression` (`0`), and `sslcrldir`,
+`ssl_min_protocol_version`, `ssl_max_protocol_version`, `sslkeylogfile`, `require_auth` and
+`requirepeer`, or their variables; so is any other `sslmode`. The CLI never connects with weaker
+security than was asked. A failure of TLS itself (a server without it, a certificate that fails the check or doesn't
+name the host) exits 3, naming the `sslmode` and where it came from.
+
+Every connection has the SDK's producer limits: 10 s to connect (or `connect_timeout`), a 30 s
+statement timeout, a 35 s client-side query timeout, TCP keepalives. `migrate` has no statement
+timeout. Each statement is its own transaction, rerun after a serialization failure or deadlock
+(40001, 40P01). Every session runs at READ COMMITTED, whatever the role's or the database's default:
+the CLI adds `-c default_transaction_isolation=read\ committed -c client_encoding=UTF8` to the
+startup options, after the URL's own `options` (or `PGOPTIONS`), so it wins over them. Engine calls are designed for READ COMMITTED, and
+`put_queue` refuses changes to per-key settings at REPEATABLE READ and SERIALIZABLE (25000).
+
+Reads need a role mapped to **observer** or **administrator**, but `tasks find`, which needs
+**producer** (below); `tasks cancel`, `tasks resume`, `tasks rerun`, `schedules pause` and `schedules resume` need
+**administrator** (contract, "Roles, privileges and audit (E20)"). Map a login role, as the
+engine's owner:
 
 ```sql
 select * from ripresa_v1.configure_grants('{"observer": ["ops_viewer"], "administrator": ["ops_admin"]}');
@@ -52,8 +163,8 @@ below); an error is one JSON object on stderr, `{"error": {"kind", "message", "f
 "warnings"?: [...]}`, and stdout stays empty. Times are UTC: ISO 8601 with microseconds in JSON, to
 the second in tables.
 
-Warnings, the CLI's own and those of Node and node-postgres (a password file it couldn't use,
-`sslmode=require`'s security notice), are printed once, at the end: a `ripresa: warning: ...` line
+Warnings, the CLI's own and those of Node and node-postgres (a password file it couldn't use),
+are printed once, at the end: a `ripresa: warning: ...` line
 each, or with `--json` the `"warnings"` of the one object on stderr (`{"warnings": [...]}` after a
 command that succeeded). With `--json`, stderr is empty or exactly one JSON object.
 
@@ -67,7 +178,10 @@ a filter the index can't apply, or counts that use the budget up, end a page ear
 (perhaps none), `"capped": true` and a cursor to go on from. Counts are bounded: each state is
 counted up to a cap (10,000 in `status`, 1,000 per queue in `queues`) or its share of the budget,
 and shown as `10,000+` when it stopped there. Exact backlog metrics come with E18; until then
-nothing counts a whole backlog.
+nothing counts a whole backlog. The budget counts the entries a call can see: the index entries of
+dead row versions (tasks claimed, finished or deleted since the last vacuum) are passed over
+uncounted, each a physical read, so a call reads more than 10,000 entries physically until vacuum
+removes them; on a busy table, keep autovacuum keeping up.
 
 ## Exit status
 
@@ -75,14 +189,15 @@ nothing counts a whole backlog.
 |---|---|
 | 0 | done; `doctor` found no problem (warnings allowed) |
 | 1 | `doctor` found at least one problem |
-| 2 | usage: no command (with `--json`), an unknown command or flag, a missing or invalid argument, a value the engine rejected (22023), a `--url` or `RIPRESA_URL` that isn't a `postgresql://` URL, a setting in the URL's `options` (or `PGOPTIONS`) that PostgreSQL refused at connect (22023, 22P02, 42704) |
-| 3 | connection: refused, unknown host, authentication, no such database, a lock or statement timeout, a terminated backend, a connection lost during the command (for `migrate`, run it again: it resumes), a read-only server |
+| 2 | usage: no command (with `--json`), an unknown command or flag, a missing or invalid argument, a value the engine rejected (22023), a `--url` or `RIPRESA_URL` that isn't a `postgresql://` URL, a setting in the URL's `options` (or `PGOPTIONS`) that PostgreSQL refused at connect (22023, 22P02, 42704), a TLS setting or value the CLI doesn't implement, a root certificate file `verify-ca` or `verify-full` needs that doesn't exist, a private key others can read |
+| 3 | connection: refused, unknown host, authentication, no such database, TLS that failed (a server without it, a certificate that fails the check or doesn't name the host), a lock or statement timeout, a terminated backend, a connection lost during the command (for `migrate`, run it again: it resumes), a read-only server |
 | 4 | no Ripresa engine, a partial one, or one of another protocol (RP002); `migrate` refusing: a partial install, one from before migrations, a bundle the engine refuses |
 | 5 | permission denied (42501): the role's Ripresa mapping; for `migrate`, a role that isn't the engine's owner, or `CREATE` on its schemas granted to another role |
 | 6 | the task or schedule doesn't exist; for `migrate`, the migration lock stayed held by another session |
 | 7 | refused in the current state: cancelling a finished task, resuming one that isn't quarantined, failed or cancelled; for `migrate`, a migration step failed |
 | 70 | internal: anything unexpected, an engine error with its SQLSTATE included |
-| 130 | interrupted |
+| 130 | interrupted (SIGINT, Ctrl-C), once the command's sessions have ended; or after 5 s, naming those that haven't; or saying it couldn't confirm their end, when a second connection to look can't be opened |
+| 143 | stopped by SIGTERM, likewise |
 
 Every error prints `ripresa: <what happened>` and `  fix: <what to do>` on stderr. No stack trace is
 ever printed: a top-level handler maps every error, rejected promise and uncaught exception.
@@ -99,12 +214,14 @@ fix. Exit 1 when a check found a problem.
 | `postgres` | a server outside PostgreSQL 15 to 18 | not seeded: the suite runs on 15 to 18 only, where it must say ok |
 | `engine` | no engine, one schema of two, no `hello()`, missing functions (the SDKs' and the CLI's), a protocol range without 1 | yes: empty database, dropped function, dropped schema, `protocol_range` 2..2 |
 | `privileges` | a role mapped to nothing (no USAGE on ripresa_v1), grants that drifted from the role map (re-run `configure_grants('{}')`), a role without observer or administrator (warning); superuser or owner connections are a warning. Run as one of them (whoever can read the mapping), a mapping that still names a dropped role: a role created later under that name would get its Ripresa roles at the next `configure_grants` or install, so re-run `configure_grants('{}')`, which forgets it | yes: unmapped, revoked function, producer only, observer, a mapped role dropped |
+| `schema` | the engine's schema version (E17, `ripresa_v1.schema_migrations`) against the bundle this CLI carries (warnings): migrations a newer release registered that the bundle doesn't know, by version or checksum (upgrade the CLI before running `migrate`, which runs only its own bundle's migrations), migrations registered but not applied (finish them with `migrate`), a schema version below the bundle's (`migrate --dry-run`). An engine without the read is a warning | yes: a newer release's migration 2 registered, then applied; migration 1 with another checksum, seen by an observer |
 | `listen` | LISTEN that never delivers a notification sent from another session within 3 s, or that fails (a standby) | yes, through a stand-in transaction-mode pooler; through PgBouncer in CI's pooler job |
 | `pooler` | transaction pooling, which breaks LISTEN and session advisory locks. How, on one connection: the server process (`pg_backend_pid()`) changes between transactions; a session setting is lost by the next transaction (a pooler handing out server connections in turn). Across doctor's two connections: one server process serves both; a session setting made on one is seen on the other (a pooler reusing the server connection released last, PgBouncer's default, which keeps the first two quiet). Weaker signs, a warning alone: the server listens on another port than the one connected to; port 6432 | yes, as for `listen`, with the stand-in pooler handing out connections in turn and LIFO |
-| `tick` | tick's jobs behind by more than 30 s: the oldest overdue scheduled task, expired lease, due schedule, passed deadline, timed-out wait or queued cancellation. The contract says to call `tick` at least once a second (section 6, item 4), so an install that calls it from a once-a-minute cron is unhealthy, and doctor says so whenever it runs more than 30 s after something fell due | yes: a scheduled task 9 min overdue on the virtual clock, and 45 s, as a minute cron leaves it |
-| `quarantine` | quarantined tasks (up to 5 listed) and schedules | yes |
+| `tick` | tick's jobs behind by more than 30 s: the oldest overdue scheduled task, expired lease, due schedule, passed deadline, timed-out wait or queued cancellation. The contract says to call `tick` at least once a second (section 6, item 4), so an install that calls it from a once-a-minute cron is unhealthy, and doctor says so whenever it runs more than 30 s after something fell due. A probe the call's budget stopped before it found anything due (a running set larger than the 2,500 tasks one call reads) is a warning: whether tick keeps up is unknown, never "nothing is overdue" | yes: a scheduled task 9 min overdue on the virtual clock, and 45 s, as a minute cron leaves it; 3,001 running tasks with only the last lease expired |
+| `quarantine` | quarantined tasks (up to 5 listed) and schedules, read by name in pages of 1,000 up to 10,000: with more schedules than that and none quarantined among them, a warning that it is unknown beyond 10,000, never "none" | yes: a quarantined schedule at position 1,001; 10,001 schedules |
 | `versions` | ready tasks whose (queue, task, version) no live worker (seen within 30 s, not draining) has registered | yes: version 2 ready, worker of version 1; the worker going quiet |
-| `retention` | finished tasks outliving their queue's retention by more than an hour (a problem); `retention_ms` 0 or over 90 days (warnings) | yes: 8 days after a finish with 7 days' retention; `retention_ms` 0 |
+| `workers` | on the database clock, through `ripresa_v1.worker_health` (warnings, up to 10 of each listed, each count to 1,000): silent workers, registered but not seen within 30 s (six missed heartbeats) though within an hour (check the process: it hangs, was stopped without draining, or can't reach the database; tick takes its tasks back when its leases run out); draining live workers (nothing to do unless one stays draining), counted among the 1,001 most recently seen: with more live and none of those draining, a warning that whether any is draining is unknown beyond them, never "none" (`ripresa workers --all` shows each one's state); stale registrations, not seen for an hour, which exited processes left (harmless; the owner may delete them, and a live worker registers again at its next heartbeat) | yes: a live, a draining, a silent and a stale worker; then the silent one back and the others silent; none; a draining worker behind 1,001 live ones, then seen again, then 1,002 draining |
+| `retention` | finished tasks outliving their queue's retention by more than an hour (a problem); `retention_ms` 0 or over 90 days (warnings); a probe that couldn't see, the 20 finished tasks that expire first all set aside by retention (a warning: whether retention keeps up is unknown, never "keeps up") | yes: 8 days after a finish with 7 days' retention; `retention_ms` 0; twenty heads set aside with an overdue task behind them |
 
 Checks that need the engine or the observer role say `skip` when they can't run. JSON:
 `{"target", "checks": [{"check", "status": "ok"|"warn"|"problem"|"skip", "summary", "details": [...], "fix"?}], "problems", "warnings"}`.
@@ -118,18 +235,39 @@ of live workers and of schedules (by state); and how far tick is behind. JSON: `
 "tasks": {"<state>": {"count", "capped"}}, "count_cap", "queues": {"count", "capped"}, "workers":
 {"live", "capped", "live_ms"}, "schedules": {"count", "capped", "by_state"}, "maintenance": [{"job",
 "due_at", "lag_ms", "item", "capped"}]}` (a maintenance row whose probe the budget stopped before it
-found anything has `due_at` and `lag_ms` null). With every task in a few states, `status` reads the
+found anything has `due_at` and `lag_ms` null; the text says what is unknown on a line of its own
+under `tick:`, never "nothing overdue"). With every task in a few states, `status` reads the
 budget's share of each: 6,000 ready, 6,000 scheduled and 5,100 running tasks show as `5,926+`,
 `2,963+` and `1,111+`; with every state over its share, each is counted to at least 1,111.
 
 ### `queues [--limit <n>] [--after <cursor>]`
 
-Queues by name, 50 a page (at most 100): paused, task counts per state up to 1,000, retention, and
-when the oldest finished task finished. JSON: `{"queues": [{"queue", "paused", "retention_ms",
-"default_max_attempts", "default_lease_ms", "default_retry", "created_at", "updated_at", "counts":
-{"<state>": {"count", "capped"}}, "oldest_finished_at"}], "next", "capped", "count_cap"}`. A queue whose
+Queues by name, 50 a page (at most 100): paused, task counts per state up to 1,000, retention, flow
+control's limits (`LIMITS`: `running <n>`, `per key <n>`, either with `(keeps slots)`, and
+`outstanding <n>`; `-` for none), and when the oldest finished task finished. JSON: `{"queues":
+[{"queue", "paused", "retention_ms", "default_max_attempts", "default_lease_ms", "default_retry",
+"flow": {"max_running", "max_running_per_key", "keep_slots", "keep_slots_per_key",
+"max_outstanding"}, "created_at", "updated_at", "counts": {"<state>": {"count", "capped"}},
+"oldest_finished_at"}], "next", "capped", "count_cap"}` (a limit is null when the queue has none). A queue whose
 counts the page's budget can't finish goes to the next page; running tasks are counted among the
 first 1,111 of the running set, read once a page.
+
+### `queues pause <queue>`, `queues resume <queue>` and `queues set <queue> <setting>=<value>...` `[--on-behalf-of <who>]`
+
+An administrator's changes to a queue, each through `put_queue`, which audits every setting it
+changes, from and to; `--on-behalf-of` (default `RIPRESA_ON_BEHALF_OF`, else the OS user, 1 to 255
+bytes) is who the audit names, through the transaction's `ripresa.on_behalf_of` (`put_queue` takes
+no reason). `pause` stops claims from the queue until `resume`; `set` changes flow control's limits
+and retention: `max_running`, `max_running_per_key` and `max_outstanding` (a whole number, or `none`
+to remove the limit), `keep_slots` and `keep_slots_per_key` (`true` or `false`), and `retention_ms`
+(milliseconds), each once; the engine checks the ranges. Each shows what it changed, from and to
+(`queue q: changed` and a line a setting, or `already paused, nothing changed`); JSON: `{"queue",
+"changes": {"<setting>": {"from", "to"}}, "settings": {...}}`, the ten settings `put_queue` accepts
+as they are now. An unknown setting, a value of the wrong kind, a setting given twice or a value out
+of the engine's range is refused with exit 2, changing nothing. `put_queue` creates a queue it
+doesn't find, so an unknown queue is refused with exit 6, read first with `ripresa_v1.queue(name)`.
+What changed is exact: in one READ COMMITTED transaction, a `put_queue` that changes nothing reads
+the settings and locks the queue's row, then the change is made, so no other change comes between.
 
 ### `workers [--all] [--live-ms <ms>] [--limit <n>] [--after <cursor>]`
 
@@ -150,14 +288,27 @@ JSON: `{"workers": [{"worker_id", "queues", "capabilities", "sdk", "host", "pid"
 "running_capped", "live_ms"}`: with `running_capped`, the running set has more tasks than the call
 reads, and each `running` is a lower bound (`3+`).
 
-### `tasks list [--queue <q>] [--state <s>] [--task <name>] [--limit <n>] [--after <cursor>]`
+### `tasks list [--queue <q>] [--state <s>] [--task <name>] [--parent <task-id>] [--worker <worker-id>] [--error-type <type>] [--version <n>] [--enqueued-after <time>] [--enqueued-before <time>] [--limit <n>] [--after <cursor>]`
 
 A page of tasks, 50 by default (at most 1,000). Without `--state`, newest first (ids are UUIDv7);
 ready tasks in claim order (queue, task, version, claim rank); running ones by id; succeeded ones by
 queue descending (z to a), most recently finished first; any other state by queue descending,
 newest first. With a state, the
 queue is an index condition; `--task` is one for ready tasks of a queue; any other filter is checked
-row by row within the page's bound. JSON: `{"tasks": [{"task_id", "queue", "task", "state",
+row by row within the page's bound.
+
+The other filters (CLI slice 6, item 11): `--parent` lists a task's children (the tasks it
+spawned), newest first, through the index on `(parent_id, id)`; `--worker` lists the running tasks a
+worker holds, from the running set by id, so a running set larger than a page's bound ends the page
+early (capped) with a cursor; `--version` is an index condition on ready tasks with `--queue` and
+`--task`; `--enqueued-after` (inclusive) and `--enqueued-before` (exclusive) take ISO 8601 times with
+`Z` or an offset and are an id range, to the millisecond, since ids are UUIDv7: an index condition on
+every listing by id (no state, running, a parent's children, the other states with a queue), and for
+finished tasks of a queue `--enqueued-after` also bounds `finished_at`, since no task finishes before
+it was enqueued; `--error-type` is checked row by row (failed and quarantined tasks carry one).
+Each page's cursor carries its filters: a page goes on only with the same ones (exit 2 otherwise).
+
+JSON: `{"tasks": [{"task_id", "queue", "task", "state",
 "version", "priority", "run_at", "enqueued_at", "started_at", "finished_at", "epoch", "failures",
 "max_attempts", "cancel_requested", "parent_id", "error_type"}], "next", "scanned", "capped"}`.
 
@@ -168,6 +319,23 @@ parent, payload size (never the payload), result or error, its last 20 attempts,
 (counted to 1,000) and its audit entries. Exit 6 when it doesn't exist or retention deleted it.
 JSON: `{"task": {...}}`, as `ripresa_v1.task_detail` returns it.
 
+For a task that looks stuck, it says why (E19's walkthrough, each case a test in
+e2e/tests/cli/walkthrough.e2e.ts): a lease that expired on the database clock (its worker stopped
+renewing it; tick takes the task back), a paused queue (nothing in it is claimed until an
+administrator resumes it with `ripresa queues resume <queue>`), the children a wait is for (the first 10, by id), the
+sleep a scheduled task is in and until when, a quarantined task's error, and the limit holding a held
+task (below). JSON: `lease_expired`, `queue_paused`, `wait.child_ids`, `sleep` (`{"name", "seq",
+"wake_at"}` or null).
+
+A task held by flow control (E09) shows its concurrency key and, under `held by:`, the limit holding
+it: its key's (`max_running_per_key`) or its queue's own (`max_running`), at most how many run, the
+slots in use, those a lowered limit still owes and the tasks held for it (each counted to 1,000),
+whether suspended tasks keep their slots, and what an operator can do: wait for a holder to finish
+(`ripresa tasks list --state running --queue <q>`), raise the limit as an administrator
+(`ripresa queues set <q> max_running=<n>`, or `max_running_per_key=<n>` for a key's), or cancel the task. JSON: `concurrency_key`, and `flow`: `{"limit": "queue" or "key",
+"queue", "key", "max_running", "keep_slots", "in_use", "owed", "held"}`, null for a task that isn't
+held. It's read from that limit's own rows by their keys, never `flow_status` over every key.
+
 The result is shown to a role mapped to observer or producer, the roles that read it through
 `task`; a role mapped to administrator alone sees its size (`result_bytes`, like `payload_bytes`)
 and `result` is absent from its JSON. Errors and audit entries are shown to both operator roles
@@ -175,17 +343,65 @@ and `result` is absent from its JSON. Errors and audit entries are shown to both
 from business identifiers. Who may see a result is judged by the role the CLI logs in as
 (`session_user`), not by a role set after login.
 
+### `tasks find --key <key> [--queue <queue>] [--after <cursor>]`
+
+The task an idempotency key names (keys are scoped to a queue), through
+`ripresa_v1.find_tasks_by_key`: with `--queue`, one lookup of that queue's reservation; without,
+each queue's in name order, within the read budget, every lookup charged as it happens (a queue's,
+its reservation's, its task's): up to 5,000 queues a call, 3,333 when each has the key, after which
+it prints a cursor to go on from (`--after`, with the same `--key`). Each match shows the task as
+`tasks list` does, or `deleted by retention` while its key stays reserved, until `RESERVED UNTIL`.
+The key goes to the engine as a bound parameter and is never shown back: not in the output, a
+cursor or an error (the shell's history and the process list are the operator's). Exit 6 when no
+task holds it in what was probed. JSON: `{"tasks": [{"queue", "task_id", "reserved_until", "task"}], "probed", "next"}`.
+
+**It needs a login with the producer role** (CLI Astra review 3, B5); any other exits 5, saying so,
+with the same error whether or not a task holds the key. Applications build idempotency keys from
+business identifiers (`invoice-2026-patient-4711`), so a lookup that confirms a guessed key and names
+its task discloses data, not an id. A producer can already do that: enqueueing with a key tells it
+whether the key was taken, and which task holds it (docs/security/threat-model.md, T26). An observer
+or an administrator sees a task's key only through that task (`tasks show`), never by testing a
+guess, so neither gets the lookup: operators find tasks by id or by listing them (`tasks list`).
+
 ### `tasks cancel <task-id> [--reason <text>] [--on-behalf-of <who>]`
 
 Cancels at once, or for a running task requests it (the worker stops at its next renewal, or tick
 cancels the task a lease later). Exit 0 cancelled or requested, 7 already finished, 6 not found.
 JSON: `{"task_id", "status": "cancelled"|"cancel_requested"|"already_finished"}`.
 
+**By filter** (CLI slice 6, item 12), `tasks cancel` and `tasks resume` without a task id take the
+filters of `tasks list` (`--queue`, `--state`, `--task`, `--parent`, `--worker`, `--error-type`,
+`--version`, `--enqueued-after`, `--enqueued-before`, at least one) and act on the tasks they
+select: a run lists up to 1,000 of them (in up to 20 pages, the order `tasks list` gives), then calls
+the engine once per task, each call audited with `--on-behalf-of` and `--reason`, prints each
+task's outcome and the counts, and prints `more: ...` with the cursor (`--after`) to go on from.
+`--dry-run` lists the tasks and acts on none. More than one task needs `--yes`: without it the run
+stops before any call (exit 2), saying how many match. Exit 0 once every task listed was called
+(each one's own outcome is shown: `already_finished`, `not_resumable`...), 6 when none matches.
+JSON: `{"action", "dry_run", "tasks": [{"task_id", "state", "status"?}], "counts", "next"}`.
+
 ### `tasks resume <task-id> [--reason <text>] [--on-behalf-of <who>]`
 
 Resumes a quarantined, failed or cancelled task: ready now, keeping its checkpoints, with a fresh
 attempt budget. Exit 0 resumed, 7 not resumable (its state is shown), 6 not found. JSON:
 `{"task_id", "status": "resumed"|"not_resumable", "state"?}`.
+
+### `tasks rerun <task-id> [--reason <text>] [--on-behalf-of <who>]`
+
+Runs a finished task (succeeded, failed or cancelled) again as a new task, through the engine's
+`ripresa_v1.rerun` (contract, section 5, "Administration"), and prints the new task's id. The new
+task has what the original was asked to do: its queue, task, version, payload, headers (but the
+engine's own, a schedule occurrence's), priority, `max_attempts` and retry policy, per-attempt
+deadlines and concurrency key. It is ready now, a task of its own (no parent), without the
+original's idempotency key, which stays the original's, and without start or total deadlines,
+which were the original's times; it is admitted as any enqueue is, so a queue at its
+`max_outstanding` refuses it (exit 7) and a concurrency limit may hold it. Its handler runs again
+in full: rerun only what is safe to repeat (a charge, an email). The original is left as it was.
+Audited `rerun` on the new task, with the original's id (`rerun_of`), `--on-behalf-of` and
+`--reason`. An unfinished task is refused (exit 7, its state shown; a quarantined one resumes with
+`tasks resume`), and so is one that retention or `purge` deleted, its payload gone with it (exit
+6, as for an unknown id). JSON: `{"task_id", "status": "rerun"|"not_finished", "new_task_id"?,
+"state"?}`.
 
 ### `schedules [list] [--limit <n>] [--after <cursor>]`
 
@@ -227,7 +443,10 @@ the one session that holds the migration lock. A `tx`, `batch` or `check` step r
 transaction that `migrate_begin` marks as the step's, and commits with its report; a step whose
 lock blocks writes goes in one message with its report and `COMMIT`; a `nontx` step runs outside
 any transaction, recorded as started first; a step a lock timeout, serialization failure or
-deadlock stopped (55P03, 40001, 40P01) runs again after a back-off, up to 20 times in a row.
+deadlock stopped (55P03, 40001, 40P01) runs again after a back-off that starts at 200 ms and
+doubles with each failure in a row, up to 5 s. Every report that commits (`migrate_done`, a batch's
+`again` included, or `migrate_cleaned`) sets the count and the back-off back to none, and the run
+stops (exit 7) when 20 attempts in a row have failed, saying how many.
 
 Only the owner of the ripresa and ripresa_v1 schemas migrates: connect as the owner, or as a login
 that is a member of it with `--role <owner>`. A run stopped anywhere (killed, its connection lost, a
@@ -259,7 +478,42 @@ run, `plan` holds the dry run's steps, and `steps` what the run did, a retry bei
 Exit 0 migrated or nothing to run, 3 the connection failed or was lost, 4 a database it can't migrate
 (a partial install, one from before migrations, a bundle the engine refuses), 5 not the owner (or
 `CREATE` on the schemas granted to another role: revoke it, as `configure_grants('{}')` does), 6 the
-migration lock is held, 7 a step failed.
+migration lock is held, 7 a step failed, 130 or 143 SIGINT or SIGTERM.
+
+**When the engine refuses a step or the bundle** (CLI slice 6, item 9), the error shows the
+engine's message, then a fix of its own, never the owner advice a role that isn't the owner gets:
+a report refused (42501) because an object in the schemas belongs to another role (give it to the
+owner or drop it, then run again; a step that gave it away is a broken release), or because the
+step wrote the cluster's roles, memberships, role settings, tablespaces, parameter privileges or
+databases (an event trigger of the database's, to disable for the migration, or a broken release;
+nothing of the step committed); `track_counts` off at `migrate_begin` (55000: turn it back on where
+it was turned off) or turned off by the step itself (a broken release); a nontx
+`REINDEX ... CONCURRENTLY` refused at load (22023, exit 4: rebuild an index as two steps instead);
+and, from E17's machinery round 7, a session at REPEATABLE READ or SERIALIZABLE (25000: a step's
+`SET`, or a pooler that drops the CLI's startup options, which ask for READ COMMITTED). Each but
+the bundle's exits 7.
+
+**Every exit cleans up.** `migrate` runs the loop on a session it opens for the run, in autocommit,
+and closes it on every exit: success, a stop, an error before or during a step, a failed dry run,
+the lock's deadline, a lock taken in part. Those exits close an idle session, which the server
+answers once it has ended it and released the migration lock, so the next run can start at once and
+resumes. The error that ended the run is the one reported; a failure to close is added to it.
+
+**SIGINT and SIGTERM.** Closing a socket proves nothing while a statement runs: the server would go
+on with it, holding the lock, until it next checked the connection. So on a signal `migrate` exits
+only once its session has ended. The CLI refuses anything further the run would send, and cancels
+the running statement from a second, short connection with the same settings (`pg_cancel_backend`
+of its own session). Then it runs the cleanup on its own session: `ROLLBACK` if a transaction is
+open, `migrate_unlock()`, the close. A statement still running 1 s after its cancel (a backend
+blocked writing to a program, say) gets `pg_terminate_backend` from the second connection instead (a
+role may end its own sessions). Either way the CLI looks for the session in `pg_stat_activity`
+every 50 ms, within 5 s of the signal, and says it ended, so the run holds no lock, only once it is
+gone; then it exits 130 or 143. Until then it says only what it sent (CLI Astra review 3, S8): a
+statement it canceled ended on the cancel, while one that didn't is reported as "requested
+cancellation ... sent pg_terminate_backend (requested termination)". A session still there at 5 s
+is named, with the lock released when it ends, never said to have ended, and a second connection
+that can't be opened is said to leave the end unconfirmed; the exit code is the same. Every other
+command stops its sessions the same way. A second signal exits at once.
 
 **When the migration lock is held.** Another session holds it: another migration, the owner's
 maintenance pass, a client that lost its connection, or a session of a role that isn't a migrator.
@@ -271,6 +525,23 @@ own login role and set its role to the owner is ended by `migrate --takeover --r
 that same login, which ends it as the login role ("held by your login role"). `--takeover` never ends
 another login's session: its own role, a superuser or a member of `pg_signal_backend` ends it, with
 the `pg_terminate_backend` the advice gives.
+
+One deadline, `--lock-wait-ms` from the first try on a monotonic clock, bounds every call of the
+acquisition: each retry while the lock is held, the takeover's wait for the old session to end, and
+the tries after it. Before each call the CLI sets `statement_timeout` to the time left, as its own
+statement, and puts the session's value back once it has the lock. So a call the engine holds (the
+owner's takeover waits inside `migrate_lock`, at most about 1 s, for the session it ends, and
+answers `held` if that session is still there, its advice saying it was asked to end) is canceled at
+the deadline, and once no time is left no further call is made. Either way the CLI releases whatever
+it took (`migrate_unlock()`: one key of the two, or what a canceled takeover got) and exits 6, naming
+the holder from the last answer (and a session of this login it ended on the way), or saying that
+`migrate_lock` hadn't answered and how to find the holder. An answer the server gave within the time
+left is taken as it is. The own-login takeover
+calls `pg_terminate_backend` without a timeout, whose answer proves nothing, and looks for the
+session in `pg_stat_activity` every 50 ms: a session that is still there at the deadline (a backend
+blocked in a write or a program handles the signal only once that returns) stops the run with exit
+6, naming its pid. `--lock-wait-ms 0` makes one try, which waits for nothing, and `--takeover` with
+it is refused (exit 2): a takeover needs time for the session it ends.
 
 **When a migration can never complete.** A step that fails on every run (exit 7, naming the
 migration, step, kind, SQLSTATE and message) keeps the database at the migration before it, while
@@ -300,14 +571,15 @@ command list and exits 2; with `--json` it's a usage error like any other. With 
 
 The CLI's version, its protocol, the SDK and Node versions, and the source hash of the engine it
 installs; with `--url` or `RIPRESA_URL`, the server's version and installed protocols too. Needs no
-database otherwise. `RIPRESA_SQL_DIR` replaces the carried SQL files with a directory's, and
-`RIPRESA_BUNDLE` the carried migration bundle with a file's (tests use them; an operator runs what
-the CLI carries).
+database otherwise. `RIPRESA_SQL_DIR` replaces the carried SQL files with a directory's,
+`RIPRESA_BUNDLE` the carried migration bundle with a file's, and `RIPRESA_MIGRATE_BACKOFF_MS`
+(0 to 60,000) `migrate`'s first back-off after a retryable error, its cap 25 times that (tests use
+them; an operator runs what the CLI carries, with the default back-off).
 
 ## The read functions
 
 The CLI and the UI read through these `ripresa_v1` functions (sql/ripresa/930 to 940), granted to
-observer and administrator, `role_map` to every role. Every one is SECURITY DEFINER with the fixed
+observer and administrator, but `find_tasks_by_key` to producer alone and `role_map` to every role. Every one is SECURITY DEFINER with the fixed
 search_path; every one but `role_map`, which reads only the role map and the catalogs, keeps to its
 indexes whatever the statistics say (sequential scans, bitmap scans, sorts and incremental sorts
 off) and reads at most 10,000 index entries a call; e2e/tests/cli/plans.e2e.ts
@@ -320,7 +592,11 @@ roles, bounds, cursors, orderings and caps are public interface, stated in the c
 | `task_counts(p_queue text default null, p_cap int default 10000)` | `(state, count, capped)` per state, `finished` included |
 | `list_tasks(p_queue text, p_state text, p_task text, p_after jsonb, p_limit int default 50)` | `{"tasks", "next", "scanned", "capped"}` |
 | `task_detail(p_task_id uuid)` | the task as one JSON object, or NULL |
+| `find_tasks_by_key(p_key text, p_queue text default null, p_after text default null)` | `{"tasks": [{"queue", "task_id", "reserved_until", "task"}], "probed", "next"}`: the key's reservations, never the key |
 | `list_queues(p_after text, p_limit int default 50, p_cap int default 1000)` | `{"queues", "next", "capped"}` |
+| `queue(p_name text)` | one queue's settings, the columns `put_queue` returns; no row for an unknown queue |
+| `schema_migrations(p_after int default 0, p_limit int default 100)` | `{"schema_version", "migrations": [{"version", "name", "checksum", "steps", "recorded_by", "registered_at", "applied_at"}], "next"}` |
+| `worker_health(p_live_ms int default 30000, p_stale_ms int default 3600000, p_limit int default 20)` | `{"live", "draining", "silent", "stale"}`, each `{"count", "capped"}`, the last three with `"workers"` |
 | `list_workers(p_all boolean default false, p_live_ms int default 30000, p_after jsonb, p_limit int default 50)` | `{"workers", "next", "running_capped"}` |
 | `list_schedules(p_after text, p_limit int default 50)` | `{"schedules", "next"}` |
 | `ready_versions(p_live_ms int default 30000, p_limit int default 100, p_after jsonb default null)` | `{"versions": [{"queue", "task", "version", "ready", "capped", "oldest_run_at", "workers"}], "next", "capped", "workers_capped"}`: a page of ready routing keys |
@@ -342,4 +618,8 @@ quarantined, failed and cancelled tasks (claims, renewals and immediate enqueues
 - `docker build -f cli/Dockerfile -t ripresa-cli .` from the repository root: the container image,
   `docker run --rm -e RIPRESA_URL=... ripresa-cli doctor`.
 - Tests: `scripts/e2e.sh tests/cli` builds the bundle when it's older than its sources and runs it;
-  `RIPRESA_CLI_BIN=<path>` runs another build, the single executable say.
+  `RIPRESA_CLI_BIN=<path>` runs another build, the single executable say. The TLS tests
+  (tls.e2e.ts, tls-crl.e2e.ts, channel-binding.e2e.ts) start their own PostgreSQL with `initdb` and
+  `pg_ctl`: from `RIPRESA_E2E_PG_BIN` when it is set (that directory alone), else `pg_config
+  --bindir` or the usual Homebrew and Debian places. Without them they skip, except with `CI` set,
+  where they fail; CI's CLI job installs PostgreSQL 16's server package for them.

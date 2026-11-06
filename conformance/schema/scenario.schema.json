@@ -45,6 +45,10 @@
       "items": { "type": "string" },
       "uniqueItems": true
     },
+    "duration_unit": {
+      "description": "The unit of the SDK duration API the scenario is for, when a fraction of a millisecond decides the outcome: ms (the API refuses it) or s (the API rounds it up to whole milliseconds on the wire). Played by the runners whose duration_unit (runners.json) is the same, and by the reference runner, told the unit in its start command.",
+      "enum": ["ms", "s"]
+    },
     "clock": {
       "description": "The virtual database clock at the start. Default 2030-01-01T00:00:00.000Z.",
       "$ref": "#/$defs/instant"
@@ -133,11 +137,30 @@
       "properties": {
         "error": { "$ref": "#/$defs/error" },
         "retryable": { "type": "boolean" },
-        "on_attempts": { "$ref": "#/$defs/attempts" }
+        "on_attempts": { "$ref": "#/$defs/attempts" },
+          "rebuildable": { "description": "False: raised from a class the SDK can't rebuild on replay (Python: not importable; TypeScript: not registered), which reaches the handler as the SDK's StepError on every run.", "type": "boolean" }
+        }
+    },
+    "received": {
+      "description": "What a caught step failure reaches the handler as (review B4): its language-neutral type (the scenario's error type, the SDK's shared type such as step_timeout, or StepError), its message where the scenario chose it, whether it is retryable, and a StepError's original type.",
+      "type": "object",
+      "required": ["type", "retryable"],
+      "additionalProperties": false,
+      "properties": {
+        "type": { "type": "string" },
+        "message": { "type": "string" },
+        "retryable": { "type": "boolean" },
+        "original_type": { "type": "string" }
       }
     },
     "attempts": {
       "description": "The attempts (claim numbers, that is epochs) on which the instruction applies. Absent: every attempt.",
+      "type": "array",
+      "items": { "type": "integer", "minimum": 1 },
+      "uniqueItems": true
+    },
+    "runs": {
+      "description": "The runs (the claim's run: 1, then one more after each continue_as_new) in which the instruction applies. Absent: every run.",
       "type": "array",
       "items": { "type": "integer", "minimum": 1 },
       "uniqueItems": true
@@ -171,7 +194,7 @@
       "type": "object",
       "required": ["op"],
       "properties": {
-        "op": { "enum": ["step", "group", "sleep", "complete", "fail", "block", "wait", "send", "receive", "spawn", "continue_as_new", "transaction", "patch"] }
+        "op": { "enum": ["step", "group", "sleep", "complete", "fail", "block", "keep_going", "wait", "send", "receive", "spawn", "continue_as_new", "transaction", "patch"] }
       },
       "allOf": [
         {
@@ -186,8 +209,12 @@
               "raises": { "$ref": "#/$defs/raises" },
               "timeout_ms": { "description": "The step's local timeout, on the worker's own clock: past it the body is aborted and the step fails with step_timeout.", "$ref": "#/$defs/duration" },
               "hangs": { "description": "The body never returns by itself (on these attempts, or all when true): it ends when the step is aborted.", "anyOf": [{ "type": "boolean" }, { "$ref": "#/$defs/attempts" }] },
-              "caught": { "type": "boolean" },
-              "on_attempts": { "$ref": "#/$defs/attempts" }
+              "caught": { "description": "The handler catches the step's failure and goes on: true, or what the catch receives, compared on every attempt that runs or replays the step.", "anyOf": [{ "type": "boolean" }, { "$ref": "#/$defs/received" }] },
+              "key": { "description": "The body returns the idempotency key the SDK hands out for this step (contract section 6, item 20), its own task id written {task}: <task>:<seq>:<name> in run 1, <task>:r<run>:<seq>:<name> from run 2. Instead of returns.", "const": true },
+              "stuck": { "description": "Round 10: the body never returns and ignores its abort (on these attempts, or all when true): aborted (a lost lease, a cancellation), it still runs at the local lease deadline, so the SDK ends the process with status 70 (contract section 6, item 8), as the reference runner does too.", "anyOf": [{ "type": "boolean" }, { "$ref": "#/$defs/attempts" }] },
+              "handler_timeout_ms": { "description": "Round 10: the handler cancels the call itself once it has run this long on the worker's own clock (Python: asyncio.timeout around ctx.step), catches the cancellation and goes on; the attempt takes no further seq (contract section 6, item 19(c)).", "type": "integer", "minimum": 1 },
+              "awaited": { "description": "Round 10, escaped work: false makes the handler start the step without awaiting it; it goes on once the body has started, and the SDK aborts the body when the handler settles and waits for it before it writes the outcome (contract section 6, item 8).", "const": false },
+              "on_attempts": { "$ref": "#/$defs/attempts" }, "on_runs": { "$ref": "#/$defs/runs" }
             }
           }
         },
@@ -251,13 +278,42 @@
               "op": true,
               "error": { "$ref": "#/$defs/error" },
               "retryable": { "type": "boolean" },
-              "on_attempts": { "$ref": "#/$defs/attempts" }
+              "on_attempts": { "$ref": "#/$defs/attempts" }, "on_runs": { "$ref": "#/$defs/runs" }
             }
           }
         },
         {
           "if": { "properties": { "op": { "const": "block" } } },
-          "then": { "additionalProperties": false, "properties": { "op": true, "on_attempts": { "$ref": "#/$defs/attempts" } } }
+          "then": { "additionalProperties": false, "properties": { "op": true, "on_attempts": { "$ref": "#/$defs/attempts" }, "on_runs": { "$ref": "#/$defs/runs" } } }
+        },
+        {
+          "if": { "properties": { "op": { "const": "transaction" } } },
+          "then": {
+            "description": "E08: a transactional step. Its function writes `writes` as a row of conformance.ledger on the step's connection, then returns `returns` or raises `raises.error`; the row and the checkpoint commit together or not at all.",
+            "required": ["name"],
+            "additionalProperties": false,
+            "properties": {
+              "op": true, "name": { "type": "string", "minLength": 1 }, "writes": { "$ref": "#/$defs/value" }, "returns": { "$ref": "#/$defs/value" },
+              "raises": { "$ref": "#/$defs/raises" },
+              "hangs": { "description": "Once its row is written, the function waits until the step is aborted (on these attempts, or all when true).", "anyOf": [{ "type": "boolean" }, { "$ref": "#/$defs/attempts" }] },
+              "caught": { "anyOf": [{ "type": "boolean" }, { "$ref": "#/$defs/received" }] },
+              "on_attempts": { "$ref": "#/$defs/attempts" }, "on_runs": { "$ref": "#/$defs/runs" }
+            }
+          }
+        },
+        {
+          "if": { "properties": { "op": { "const": "keep_going" } } },
+          "then": {
+            "description": "Review B3: an adversarial handler that ignores every stop. It holds at its keep_going kill point until the suite continues it, then makes each durable call of `then` in turn, catching and ignoring whatever comes back, and ends as `ends` says.",
+            "additionalProperties": false,
+            "properties": {
+              "op": true, "name": { "description": "The late operations' name.", "type": "string", "minLength": 1 },
+              "then": { "type": "array", "minItems": 1, "items": { "enum": ["step", "sleep", "spawn", "send", "receive", "wait", "continue_as_new", "transaction"] }, "uniqueItems": true },
+              "child": { "description": "A spawn's name: the target of the late send and wait.", "type": "string", "minLength": 1 },
+              "ends": { "enum": ["complete", "fail"] }, "result": { "$ref": "#/$defs/value" }, "error": { "$ref": "#/$defs/error" },
+              "on_attempts": { "$ref": "#/$defs/attempts" }, "on_runs": { "$ref": "#/$defs/runs" }
+            }
+          }
         },
         {
           "if": { "properties": { "op": { "const": "spawn" } } },
@@ -267,7 +323,7 @@
             "properties": {
               "op": true, "name": { "type": "string", "minLength": 1 }, "task": { "$ref": "#/$defs/name" }, "payload": { "$ref": "#/$defs/value" },
               "options": { "description": "Enqueue options as the contract names them, plus queue.", "type": "object" },
-              "rejected": { "const": "task_bound" }, "bound": { "enum": ["children", "messages"] }, "on_attempts": { "$ref": "#/$defs/attempts" }
+              "rejected": { "const": "task_bound" }, "bound": { "enum": ["children", "messages"] }, "on_attempts": { "$ref": "#/$defs/attempts" }, "on_runs": { "$ref": "#/$defs/runs" }
             }
           }
         },
@@ -279,7 +335,7 @@
             "properties": {
               "op": true, "name": { "type": "string", "minLength": 1 }, "to": { "$ref": "#/$defs/target" }, "topic": { "$ref": "#/$defs/topic" },
               "payload": { "$ref": "#/$defs/value" }, "rejected": { "const": "task_bound" }, "bound": { "enum": ["children", "messages"] },
-              "on_attempts": { "$ref": "#/$defs/attempts" }
+              "on_attempts": { "$ref": "#/$defs/attempts" }, "on_runs": { "$ref": "#/$defs/runs" }
             }
           }
         },
@@ -290,7 +346,7 @@
             "additionalProperties": false,
             "properties": {
               "op": true, "name": { "type": "string", "minLength": 1 }, "topic": { "$ref": "#/$defs/topic" }, "timeout_ms": { "$ref": "#/$defs/duration" },
-              "on_attempts": { "$ref": "#/$defs/attempts" }
+              "on_attempts": { "$ref": "#/$defs/attempts" }, "on_runs": { "$ref": "#/$defs/runs" }
             }
           }
         },
@@ -303,7 +359,7 @@
               "op": true, "name": { "type": "string", "minLength": 1 },
               "children": { "description": "The spawns' names, in order.", "type": "array", "minItems": 1, "maxItems": 1000, "items": { "type": "string", "minLength": 1 }, "uniqueItems": true },
               "mode": { "enum": ["all", "first"] }, "timeout_ms": { "$ref": "#/$defs/duration" }, "cancel_on_timeout": { "type": "boolean" },
-              "on_attempts": { "$ref": "#/$defs/attempts" }
+              "on_attempts": { "$ref": "#/$defs/attempts" }, "on_runs": { "$ref": "#/$defs/runs" }
             }
           }
         },
@@ -311,7 +367,7 @@
           "if": { "properties": { "op": { "const": "continue_as_new" } } },
           "then": {
             "additionalProperties": false,
-            "properties": { "op": true, "payload": { "$ref": "#/$defs/value" }, "delay_ms": { "$ref": "#/$defs/duration" }, "on_attempts": { "$ref": "#/$defs/attempts" } }
+            "properties": { "op": true, "payload": { "$ref": "#/$defs/value" }, "delay_ms": { "$ref": "#/$defs/duration" }, "on_attempts": { "$ref": "#/$defs/attempts" }, "on_runs": { "$ref": "#/$defs/runs" } }
           }
         }
       ]
@@ -322,7 +378,7 @@
         "runner": { "$ref": "#/$defs/runner" },
         "point": {
           "enum": ["after_claim", "before_step", "after_effect", "after_checkpoint", "before_sleep", "after_sleep",
-                   "before_complete", "after_complete", "before_fail", "after_fail"]
+                   "before_complete", "after_complete", "before_fail", "after_fail", "keep_going"]
         },
         "task": { "$ref": "#/$defs/alias" },
         "op": { "type": "integer", "minimum": 0 },
@@ -336,7 +392,7 @@
         "do": {
           "enum": ["start", "stop", "kill", "pause", "resume", "network", "enqueue", "cancel", "resume_task",
                    "await_kill_point", "continue", "await_state", "await_handler", "await_call", "lose_reply", "hold_call", "release_call", "corrupt", "lock_task", "unlock_task",
-                   "advance_clock", "set_clock", "tick", "send"]
+                   "advance_clock", "set_clock", "tick", "send", "await_told", "await_exit", "wait_real_time"]
         },
         "runner": { "$ref": "#/$defs/runner" },
         "worker": { "$ref": "#/$defs/worker" },
@@ -346,6 +402,7 @@
         "via": { "description": "Which runner's producer API makes the call, or suite for a direct SQL call.", "type": "string" },
         "rollback": { "description": "enqueue via suite: inside a transaction that is rolled back.", "type": "boolean" },
         "wait": { "description": "hold_call: false arms the hold without waiting for the call to arrive.", "type": "boolean" },
+        "every": { "description": "hold_call: also hold the first such call on each other connection of the runner, until release_call.", "type": "boolean" },
         "blocked": { "description": "await_call: wait until the call waits on a lock, not until it is answered.", "type": "boolean" },
         "transaction": { "description": "enqueue via a runner: inside a transaction the caller owns, then committed or rolled back.", "enum": ["commit", "rollback"] },
         "payload": { "description": "corrupt: the task's stored payload, as raw JSON text.", "type": "string" },
@@ -359,18 +416,27 @@
           "additionalProperties": false,
           "properties": { "seq": { "type": "integer", "minimum": 0 }, "kind": { "type": "string" }, "name": { "type": "string" }, "value": { "type": "string" } }
         },
+        "delete_wait_result": {
+          "description": "corrupt: delete one of a resolved child wait's recorded rows (E06, ripresa.wait_results), the wait at seq and the child at its position idx: a set of rows the record doesn't fit.",
+          "type": "object",
+          "required": ["seq", "idx"],
+          "additionalProperties": false,
+          "properties": { "seq": { "type": "integer", "minimum": 0 }, "idx": { "type": "integer", "minimum": 0 } }
+        },
         "expect": {
           "description": "enqueue: {\"rejected\": \"value_profile\"} or {\"created\": false, \"same_as\": \"<alias>\"}. cancel: the status. send: {\"delivery\": \"queued\"} (the default) or another delivery, or {\"rejected\": \"task_bound\", \"bound\": \"messages\"}.",
           "anyOf": [{ "type": "object" }, { "type": "string" }]
         },
         "point": { "$ref": "#/$defs/matcher/properties/point" },
-        "call": { "description": "await_call, lose_reply and hold_call: a ripresa_v1 function name.", "type": "string", "pattern": "^[a-z_]+$" },
+        "call": { "description": "await_call, lose_reply, hold_call and release_call: a ripresa_v1 function name; lose_reply also COMMIT, a transactional step's own (E08). release_call: only the holds of that function (absent: all).", "type": "string", "pattern": "^([a-z_]+|COMMIT)$" },
         "op": { "type": "integer", "minimum": 0 },
         "name": { "description": "await_kill_point: the step's name, which tells a group's members apart (they share the group's op).", "type": "string" },
         "attempt": { "type": "integer", "minimum": 1 },
         "state": { "type": "string" },
         "outcome": { "enum": ["completed", "failed", "suspended", "lease_lost", "cancelled", "released", "quarantined", "continued", "aborted"] },
-        "ms": { "type": "integer" },
+        "ms": { "description": "advance_clock: how far the database clock moves; wait_real_time: how long the suite waits on its own clock.", "type": "integer" },
+        "code": { "description": "await_exit: the exit status the runner's process must end with.", "type": "integer" },
+        "after_ms": { "description": "await_told: how long past the moment the runner was told the attempt's lease is lost, on the suite's clock.", "type": "integer", "minimum": 0 },
         "at": { "$ref": "#/$defs/instant" },
         "timeout_ms": { "type": "integer", "minimum": 1 }
       }
@@ -387,6 +453,7 @@
         "attempts": { "type": "array", "items": { "type": "string" } },
         "checkpoints": { "type": "array", "items": { "type": "object" } },
         "effects": { "type": "object", "additionalProperties": { "type": "integer", "minimum": 0 } },
+        "ledger": { "description": "E08: the rows the task's transactional steps committed, each matching the fields given (name, attempt, value).", "type": "array", "items": { "type": "object" } },
         "payload": { "$ref": "#/$defs/value" }
       }
     }

@@ -55,6 +55,8 @@ export interface WireCall {
   /** When the proxy read it from the client, `Date.now()`: compared with the runner's events (review 3 N2). */
   sentAt?: number;
   answered?: number;
+  /** When its answer passed the proxy, `Date.now()`: the time a runner was told, for TS-4's grace (trace.ts, auditCalls). */
+  answeredAt?: number;
   /** The lose_reply fault withheld its answer from the client. */
   replyLost?: boolean;
 }
@@ -137,6 +139,8 @@ function message(type: string, text: string): Buffer {
 
 /** A call of ripresa_v1.`fn` in SQL text. */
 function callPattern(fn: string): RegExp {
+  // COMMIT: a transactional step's own (E08), whose answer a scenario can lose (scenario-format.md, lose_reply).
+  if (fn === 'COMMIT') return /^\s*(commit|end)\b/i;
   return new RegExp(`ripresa_v1"?\\s*\\.\\s*"?${fn}\\b`, 'i');
 }
 
@@ -558,6 +562,7 @@ class Connection {
         }
         call.done = true;
         call.answered ??= this.#proxy.tick();
+        call.answeredAt ??= Date.now();
         this.#ran(call, type === 'C' ? cstring(body, 0)[0] : undefined);
         if (head?.kind === 'execute') this.#expect.shift();
         else if (head?.kind === 'query') head.at += 1;
@@ -567,7 +572,7 @@ class Connection {
         const error = errorFields(body);
         if (head?.kind === 'query') {
           const call = this.#current();
-          if (call !== undefined) Object.assign(call, { error, done: true, answered: call.answered ?? this.#proxy.tick() });
+          if (call !== undefined) Object.assign(call, { error, done: true, answered: call.answered ?? this.#proxy.tick(), answeredAt: call.answeredAt ?? Date.now() });
           for (const skipped of head.calls.slice(head.at + 1)) skipped.discarded = true; // the rest of the Query never ran
           head.at = head.calls.length;
         } else {
@@ -578,7 +583,7 @@ class Connection {
             const skipped = this.#expect.shift()!;
             if (skipped.kind === 'bind') this.#decodeParams(skipped.portal);
             if (skipped.kind !== 'execute') continue;
-            if (owner) Object.assign(skipped.call, { error, done: true, answered: skipped.call.answered ?? this.#proxy.tick() });
+            if (owner) Object.assign(skipped.call, { error, done: true, answered: skipped.call.answered ?? this.#proxy.tick(), answeredAt: skipped.call.answeredAt ?? Date.now() });
             else if (!skipped.call.done) skipped.call.discarded = true;
             owner = false;
           }
@@ -594,6 +599,7 @@ class Connection {
             if (call.discarded === true) continue;
             call.txStatus = this.#status;
             call.answered ??= this.#proxy.tick();
+            call.answeredAt ??= Date.now();
           }
           if (e.kind === 'sync' || e.kind === 'query') break;
         }
@@ -681,7 +687,7 @@ export class RecordingProxy {
   readonly #server: net.Server;
   readonly #connections = new Set<Connection>();
   readonly #lostReplies: Array<{ app: string; fn: string }> = [];
-  readonly #holds: Array<{ app: string; fn: string; conn?: Connection }> = [];
+  readonly #holds: Array<{ app: string; fn: string; conn?: Connection; every?: boolean }> = [];
   #next = 0;
   #port = 0;
 
@@ -722,9 +728,11 @@ export class RecordingProxy {
   /**
    * Arms a hold (review F6, a deterministic stale-renew gate): the next `fn` call from application
    * `app` waits at the proxy, unsent, with everything after it on its connection, until released.
+   * With `every`, so does the first such call on each of its other connections: a call that hangs
+   * hangs again when the runner gives up on it and sends it on a new connection.
    */
-  holdCall(app: string, fn: string): void {
-    this.#holds.push({ app, fn });
+  holdCall(app: string, fn: string, every = false): void {
+    this.#holds.push({ app, fn, ...(every ? { every } : {}) });
   }
 
   /** Whether `sql`, about to be sent on `conn`, is a call an armed hold catches; if so it is held. */
@@ -733,6 +741,7 @@ export class RecordingProxy {
     const hold = this.#holds.find((h) => h.conn === undefined && h.app === conn.app && callPattern(h.fn).test(sql));
     if (hold === undefined) return false;
     hold.conn = conn;
+    if (hold.every === true) this.#holds.push({ app: hold.app, fn: hold.fn, every: true }); // armed for the next connection
     return true;
   }
 
@@ -741,12 +750,17 @@ export class RecordingProxy {
     return this.#holds.some((h) => h.app === app && h.conn !== undefined);
   }
 
-  /** Sends the calls held for `app` on, and disarms its holds. */
-  releaseCalls(app: string): void {
-    for (const hold of this.#holds.filter((h) => h.app === app)) {
-      this.#holds.splice(this.#holds.indexOf(hold), 1);
-      hold.conn?.release();
-    }
+  /**
+   * Sends the calls held for `app` on, and disarms its holds; with `fn`, only the holds of that
+   * function (round 10, item 3). Every hold goes before any call does, so a call sent on can't be
+   * caught again by an `every` hold not yet disarmed. Returns how many held calls it sent on.
+   */
+  releaseCalls(app: string, fn?: string): number {
+    const released = this.#holds.filter((h) => h.app === app && (fn === undefined || h.fn === fn));
+    for (const hold of released) this.#holds.splice(this.#holds.indexOf(hold), 1);
+    const conns = new Set(released.flatMap((h) => (h.conn === undefined ? [] : [h.conn])));
+    for (const conn of conns) conn.release();
+    return conns.size;
   }
 
   /**

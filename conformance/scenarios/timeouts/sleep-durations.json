@@ -42,12 +42,6 @@
       },
       {
         "op": "sleep",
-        "name": "fraction",
-        "delay_ms": 1.5,
-        "rejected": "value_profile"
-      },
-      {
-        "op": "sleep",
         "name": "too-long",
         "delay_ms": 3153600000001,
         "rejected": "value_profile"

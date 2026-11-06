@@ -1,0 +1,58 @@
+{
+  "$schema": "../../schema/scenario.schema.json",
+  "format": 1,
+  "id": "waits/values-stay-out-of-logs",
+  "title": "the SDK's logs carry none of the values E06 hands it: messages, a child's payload and result, a new run's payload, and every duration",
+  "description": "Review B1, for E06's values, and round 10's B1 for the durations: every message, payload and result carries the leak marker or its digits, and every duration (a receive's and a wait's timeout, the child's sleep, the new run's delay) holds the digits in milliseconds and in seconds (scenario-format.md, \"The leak marker\"); the log audit scans every record the SDK logged, message and fields (contract section 6, item 18). The parent's first run continues as new after a delay; its second run receives the producer's message, which the mailbox kept, spawns a child and waits for it; the child sleeps and completes; the parent's next attempt replays the receive, the spawn and the wait, then sends the finished child a message and completes. Two decoys are due before each item a sentinel duration schedules while it is scheduled, so the time until tick's next item, which an SDK may log, is never a sentinel.",
+  "guarantees": ["codec", "T8", "T9"],
+  "queues": { "q": {} },
+  "handlers": {
+    "parent": [
+      { "op": "continue_as_new", "payload": { "next": "s3cr3t-next-run", "round": 4242420004 }, "delay_ms": 1424242000, "on_runs": [1] },
+      { "op": "receive", "name": "order", "topic": "orders", "timeout_ms": 4242420000 },
+      { "op": "spawn", "name": "c1", "task": "child", "payload": { "card": "s3cr3t-child-card", "limit": 4242420002 } },
+      { "op": "wait", "name": "all", "children": ["c1"], "timeout_ms": 4242420000 },
+      { "op": "send", "name": "receipt", "to": { "child": "c1" }, "topic": "late", "payload": { "note": "s3cr3t-late-note", "count": 4242420003 } },
+      { "op": "complete", "result": { "done": "s3cr3t-parent-result" } }
+    ],
+    "child": [
+      { "op": "step", "name": "charge", "returns": { "charged": "s3cr3t-charged" } },
+      { "op": "sleep", "name": "nap", "delay_ms": 424242000 },
+      { "op": "complete", "result": { "receipt": "s3cr3t-child-result" } }
+    ],
+    "decoy": [{ "op": "complete", "result": { "decoy": "s3cr3t-decoy-result" } }]
+  },
+  "tasks": {
+    "t1": { "queue": "q", "task": "parent", "payload": { "order": "s3cr3t-order-payload" }, "options": { "delay_ms": 60000 } },
+    "d1": { "queue": "q", "task": "decoy", "payload": { "decoy": "s3cr3t-decoy-1" }, "options": { "delay_ms": 86400000 } },
+    "d2": { "queue": "q", "task": "decoy", "payload": { "decoy": "s3cr3t-decoy-2" }, "options": { "delay_ms": 1468800000 } }
+  },
+  "script": [
+    { "do": "start", "runner": "A" },
+    { "do": "enqueue", "task": "t1" },
+    { "do": "enqueue", "task": "d1" },
+    { "do": "enqueue", "task": "d2" },
+    { "do": "send", "task": "t1", "topic": "orders", "message": { "item": "s3cr3t-message", "qty": 4242420001 } },
+    { "do": "advance_clock", "ms": 60000 },
+    { "do": "tick" },
+    { "do": "await_handler", "runner": "A", "task": "t1", "attempt": 1, "outcome": "continued" },
+    { "do": "advance_clock", "ms": 1424242000 },
+    { "do": "tick" },
+    { "do": "await_handler", "runner": "A", "task": "t1/c1", "attempt": 1, "outcome": "suspended" },
+    { "do": "await_state", "task": "d1", "state": "succeeded" },
+    { "do": "advance_clock", "ms": 424242000 },
+    { "do": "tick" },
+    { "do": "await_state", "task": "t1/c1", "state": "succeeded" },
+    { "do": "await_state", "task": "d2", "state": "succeeded" },
+    { "do": "await_state", "task": "t1", "state": "succeeded" }
+  ],
+  "expect": {
+    "t1": {
+      "state": "succeeded", "epoch": 3, "attempts": ["succeeded", "waiting", "succeeded"], "payload": { "next": "s3cr3t-next-run", "round": 4242420004 },
+      "result": { "done": "s3cr3t-parent-result" }
+    },
+    "t1/c1": { "state": "succeeded", "epoch": 2, "result": { "receipt": "s3cr3t-child-result" }, "attempts": ["suspended", "succeeded"] },
+    "d1": { "state": "succeeded", "attempts": ["succeeded"] },
+    "d2": { "state": "succeeded", "attempts": ["succeeded"] }
+  }
+}

@@ -1,0 +1,30 @@
+{
+  "$schema": "../../schema/scenario.schema.json",
+  "format": 1,
+  "id": "waits/replay-index-out-of-range",
+  "title": "a replayed wait for the first child whose recorded winner is beyond the children passed is nondeterminism: the task is quarantined",
+  "description": "E06's SDK rule 3: the first attempt waits for the first of two children and the second wins (index 1); the second attempt waits for the first of the first child only, at the same seq and name, so the recorded index is out of range (review 5 S2). The other child stays scheduled: a quarantined parent isn't final, so nothing cancels it.",
+  "guarantees": ["T9", "T22"],
+  "queues": { "q": {} },
+  "handlers": {
+    "parent": [
+      { "op": "spawn", "name": "slow", "task": "kid", "payload": null, "options": { "delay_ms": 3600000 } },
+      { "op": "spawn", "name": "fast", "task": "kid", "payload": null },
+      { "op": "wait", "children": ["slow", "fast"], "mode": "first", "on_attempts": [1] },
+      { "op": "wait", "children": ["slow"], "mode": "first", "on_attempts": [2] },
+      { "op": "complete", "echo": "steps" }
+    ],
+    "kid": [{ "op": "complete", "result": "s3cr3t-kid" }]
+  },
+  "tasks": { "t1": { "queue": "q", "task": "parent", "payload": null } },
+  "script": [
+    { "do": "start", "runner": "A" },
+    { "do": "enqueue", "task": "t1" },
+    { "do": "await_state", "task": "t1", "state": "quarantined" }
+  ],
+  "expect": {
+    "t1": { "state": "quarantined", "epoch": 2, "attempts": ["waiting", "quarantined"], "error": { "type": "nondeterminism" } },
+    "t1/fast": { "state": "succeeded" },
+    "t1/slow": { "state": "scheduled", "attempts": [] }
+  }
+}

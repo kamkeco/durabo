@@ -1,0 +1,92 @@
+{
+  "$schema": "../../schema/scenario.schema.json",
+  "format": 1,
+  "id": "transactions/commit-together",
+  "title": "a transactional step's own write and its checkpoint commit together: the ledger row and the transaction checkpoint are there, once",
+  "description": "E08 (contract, \"Transactional steps (E08)\", rule 3): the step's function writes a row of conformance.ledger on the step's connection, the SDK checks the lease and calls transaction_checkpoint in the same transaction, then commits both.",
+  "guarantees": [
+    "T2"
+  ],
+  "queues": {
+    "q": {}
+  },
+  "handlers": {
+    "job": [
+      {
+        "op": "transaction",
+        "name": "debit",
+        "writes": {
+          "account": "A-1",
+          "amount": 10
+        },
+        "returns": {
+          "balance": 90
+        }
+      },
+      {
+        "op": "complete",
+        "echo": "steps"
+      }
+    ]
+  },
+  "tasks": {
+    "t1": {
+      "queue": "q",
+      "task": "job",
+      "payload": null
+    }
+  },
+  "script": [
+    {
+      "do": "start",
+      "runner": "A"
+    },
+    {
+      "do": "enqueue",
+      "task": "t1"
+    },
+    {
+      "do": "await_state",
+      "task": "t1",
+      "state": "succeeded"
+    }
+  ],
+  "expect": {
+    "t1": {
+      "state": "succeeded",
+      "attempts": [
+        "succeeded"
+      ],
+      "result": {
+        "debit": {
+          "balance": 90
+        }
+      },
+      "checkpoints": [
+        {
+          "seq": 0,
+          "kind": "transaction",
+          "name": "debit",
+          "value": {
+            "ok": {
+              "balance": 90
+            }
+          }
+        }
+      ],
+      "ledger": [
+        {
+          "name": "debit",
+          "attempt": 1,
+          "value": {
+            "account": "A-1",
+            "amount": 10
+          }
+        }
+      ],
+      "effects": {
+        "debit": 1
+      }
+    }
+  }
+}
