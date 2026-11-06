@@ -7,9 +7,10 @@ import { PROTOCOL, REQUIRED_FUNCTIONS } from 'ripresa/admin';
 
 import type { Db } from '../db.ts';
 import { CliError, toCliError } from '../errors.ts';
-import { duration, int, time } from '../output.ts';
+import { duration, encodeCursor, int, time } from '../output.ts';
 import { CLI_FUNCTIONS } from './migrate.ts';
 import { LIVE_MS, maintenanceLag, overdue } from './overview.ts';
+import { engineBundle } from "../engine-sql.ts";
 
 export type Status = 'ok' | 'warn' | 'problem' | 'skip';
 
@@ -43,6 +44,8 @@ const SKIP_ENGINE = 'needs a working engine (see engine)';
 const SKIP_READS = 'needs the observer or administrator role (see privileges)';
 export const TICK_LAG_MS = 30_000;
 export const RETENTION_LAG_MS = 3_600_000;
+/** The quarantine check's bound: ten pages of 1,000 schedules, each page a call within its budget. */
+export const SCHEDULE_PAGES = 10;
 const GRANT_FIX = (role: string) => `as the engine's owner: select * from ripresa_v1.configure_grants('{"observer": ["${role}"]}') (or "administrator" to act too)`;
 
 const result = (check: string, status: Status, summary: string, details: readonly string[] = [], fix?: string): CheckResult =>
@@ -193,6 +196,110 @@ export async function checkListen(db: Db, other: Db): Promise<CheckResult> {
 // Two kinds of probe. On one connection, transaction after transaction: the server process
 // changing, or a session setting lost, is a pooler handing out its server connections in turn.
 // Across doctor's two connections: one server process serving both, or a setting made on one seen
+
+/** The migrations of the bundle this CLI carries (format 1), by version, or why it can't be read. */
+function bundleMigrations(): Map<number, { name: string; checksum: string }> | string {
+  try {
+    const doc = JSON.parse(engineBundle().text) as { migrations?: Array<{ version: number; name: string; checksum: string }> };
+    return new Map((doc.migrations ?? []).map((m) => [m.version, { name: m.name, checksum: m.checksum }]));
+  } catch (err) {
+    return err instanceof Error ? err.message : String(err);
+  }
+}
+
+interface Registered {
+  readonly version: number;
+  readonly name: string;
+  readonly checksum: string;
+  readonly registered_at: string;
+  readonly applied_at: string | null;
+}
+
+/**
+ * The engine's schema version (E17), and the migrations it registered that this CLI's bundle
+ * doesn't know, a newer release's: the CLI must be upgraded before it migrates (CLI slice 5, item 8).
+ */
+export async function checkSchema(db: Db, f: Facts): Promise<CheckResult> {
+  if (!f.engine) return result('schema', 'skip', SKIP_ENGINE);
+  if (!f.reads) return result('schema', 'skip', SKIP_READS);
+  if (!f.functions.includes('schema_migrations')) {
+    return result('schema', 'warn', 'the engine has no ripresa_v1.schema_migrations, so its schema version is unknown here: an install older than this CLI', [],
+      'run `ripresa migrate --dry-run` as the engine\'s owner: it says the schema version and what a run would do');
+  }
+  const bundle = bundleMigrations();
+  if (typeof bundle === 'string') return result('schema', 'skip', `this CLI's migration bundle can't be read: ${bundle}`);
+  const top = Math.max(0, ...bundle.keys());
+  const s = (await db.one<{ s: { schema_version: number; migrations: Registered[]; next: number | null } }>('select ripresa_v1.schema_migrations(0, 1000) as s')).s;
+  const unknown = s.migrations.filter((m) => bundle.get(m.version)?.checksum !== m.checksum);
+  const pending = s.migrations.filter((m) => m.applied_at === null && !unknown.includes(m));
+  const describe = (m: Registered) => `migration ${m.version} (${m.name}): registered ${time(m.registered_at)}, ${m.applied_at === null ? 'not applied' : `applied ${time(m.applied_at)}`}${bundle.has(m.version) ? ', a checksum other than this CLI\'s' : ''}`;
+  const version = `schema version ${s.schema_version}`;
+  const unread = s.next === null ? [] : ['compared the first 1,000 migrations only'];
+  if (unknown.length > 0) {
+    return result('schema', 'warn', `${version}, and ${unknown.length} migration(s) this CLI's bundle doesn't know (it carries 1 to ${top}): a newer release registered them`,
+      [...unknown.slice(0, 10).map(describe), ...unread],
+      'upgrade this CLI (`ripresa version` names it) to the release that registered them before running `ripresa migrate`, which runs only the migrations of the bundle it carries');
+  }
+  if (pending.length > 0) {
+    return result('schema', 'warn', `${version}, and ${pending.length} migration(s) registered but not applied`, [...pending.slice(0, 10).map(describe), ...unread],
+      'finish them with `ripresa migrate` as the engine\'s owner (`--dry-run` lists the steps left)');
+  }
+  if (s.schema_version < top) {
+    return result('schema', 'warn', `${version}: this CLI carries migrations up to ${top}`, unread,
+      '`ripresa migrate --dry-run` lists what a run would do, and `ripresa migrate`, as the engine\'s owner, does it');
+  }
+  return result('schema', 'ok', `${version}, the latest of this CLI's bundle`, unread);
+}
+
+/** A registration not seen for this long is stale (worker_health); one not seen within LIVE_MS is silent until then. */
+export const STALE_MS = 3_600_000;
+
+interface HealthWorker {
+  readonly worker_id: string;
+  readonly host: string | null;
+  readonly pid: number | null;
+  readonly sdk: string | null;
+  readonly last_seen_at: string;
+  readonly seen_ms_ago: number;
+}
+interface HealthSet {
+  readonly count: number;
+  readonly capped: boolean;
+  readonly workers: readonly HealthWorker[];
+}
+
+/** Silent workers, draining ones and stale registrations, each with its fix (CLI slice 5, item 9). */
+export async function checkWorkers(db: Db, f: Facts): Promise<CheckResult> {
+  if (!f.engine) return result('workers', 'skip', SKIP_ENGINE);
+  if (!f.reads) return result('workers', 'skip', SKIP_READS);
+  if (!f.functions.includes('worker_health')) return result('workers', 'skip', 'the engine has no ripresa_v1.worker_health: an install older than this CLI (`ripresa workers --all` lists every registration)');
+  const h = (await db.one<{ h: { live: { count: number; capped: boolean }; draining: HealthSet; silent: HealthSet; stale: HealthSet } }>(
+    'select ripresa_v1.worker_health($1, $2, 10) as h', [LIVE_MS, STALE_MS])).h;
+  const n = (c: { count: number; capped: boolean }) => `${int(c.count)}${c.capped ? '+' : ''}`;
+  const who = (w: HealthWorker) => `worker ${w.worker_id}${w.host ? ` on ${w.host}` : ''}${w.pid !== null ? ` (pid ${w.pid})` : ''}${w.sdk ? `, ${w.sdk}` : ''}, last seen ${duration(w.seen_ms_ago)} ago`;
+  const list = (s: HealthSet, kind: string) => [...s.workers.map((w) => `${kind}: ${who(w)}`), ...(s.count > s.workers.length ? [`${kind}: ${n({ count: s.count - s.workers.length, capped: s.capped })} more`] : [])];
+  // Draining is counted among the live workers read: with more live than that and none of them
+  // draining, whether one beyond is draining is unknown, never "none" (CLI Astra review 3, S11).
+  const unknown = h.draining.capped && h.draining.count === 0;
+  const read = `the ${int(h.live.count)} most recently seen`;
+  const details = [...list(h.silent, 'silent'), ...list(h.draining, 'draining'),
+    ...(unknown ? [`draining: none among ${read} live workers, unknown beyond them; every registration: ripresa workers --all`] : []), ...list(h.stale, 'stale')];
+  const what = [
+    h.silent.count > 0 ? `${n(h.silent)} silent (registered, no heartbeat within ${duration(LIVE_MS)})` : '',
+    h.draining.count > 0 ? `${n(h.draining)} draining` : '',
+    unknown ? `whether any is draining is unknown beyond ${read}, none of which is` : '',
+    h.stale.count > 0 ? `${n(h.stale)} stale registration(s) (not seen for ${duration(STALE_MS)})` : '',
+  ].filter(Boolean);
+  if (what.length === 0) return result('workers', 'ok', h.live.count === 0 ? 'no worker registered' : `${n(h.live)} live worker(s), none silent, draining or stale`);
+  const fixes = [
+    h.silent.count > 0 ? `a silent worker stopped heartbeating: it hangs, was stopped without draining, or can't reach the database; check its process on its host and restart it if it hangs. Its leases run out and tick takes its tasks back (see tick); after ${duration(STALE_MS)} it counts as stale` : '',
+    h.draining.count > 0 ? 'a draining worker claims nothing more and exits once its running tasks finish: nothing to do unless it stays draining, when one of its tasks may not be ending (`ripresa tasks list --state running`)' : '',
+    unknown ? 'more workers are live than one call reads: `ripresa workers --all` pages through every registration by worker id, and its STATE column shows the draining ones' : '',
+    h.stale.count > 0 ? `a stale registration is what an exited process left: claims never read it, so it costs only its row; to remove them, as the engine's owner: delete from ripresa.workers where last_seen_at < now() - interval '1 hour' (a worker still alive registers again at its next heartbeat)` : '',
+  ].filter(Boolean).join('; ');
+  return result('workers', 'warn', `${n(h.live)} live; ${what.join(', ')}`, details, fixes);
+}
+
 // on the other, is a pooler reusing the server connection released last (PgBouncer's default),
 // which keeps the first kind quiet for a client alone on it.
 export async function checkPooler(db: Db, other: Db, f: Facts): Promise<CheckResult> {
@@ -228,11 +335,17 @@ export async function checkTick(db: Db, f: Facts): Promise<CheckResult> {
   const all = (await maintenanceLag(db)).filter((l) => l.job !== 'retention');
   const lag = overdue(all);
   const late = lag.filter((l) => l.lag_ms > TICK_LAG_MS);
+  // A probe the call's budget stopped before it found anything due: unknown, never "nothing is overdue".
+  const blind = all.filter((l) => l.capped && (l.due_at === null || l.lag_ms === null));
   const details = all.map((l) => (l.due_at === null || l.lag_ms === null ? `${l.job}: ${l.item}` : `${l.job}: ${l.item}, due ${time(l.due_at)}, ${duration(l.lag_ms)} ago`));
   if (late.length > 0) {
     const worst = late[0] as (typeof late)[number];
     return result('tick', 'problem', `tick isn't being called, or not often enough: its ${worst.job} job is ${duration(worst.lag_ms)} behind`, details,
       'the contract says to call tick at least once a second (section 6, item 4), so a once-a-minute cron isn\'t enough: run at least one worker (workers call tick about once a second), or call select * from ripresa_v1.tick() every second from a scheduler');
+  }
+  if (blind.length > 0) {
+    return result('tick', 'warn', `whether tick keeps up is unknown: its ${blind.map((l) => l.job).join(' and ')} probe stopped at the call's budget before it found anything due`, details,
+      'the running set is larger than one call reads: make sure tick is called (workers call it about once a second; it frees expired leases), and count the expired leases as the engine\'s owner: select count(*) from ripresa.leases where expires_at < now()');
   }
   if (lag.length === 0) return result('tick', 'ok', 'nothing is overdue (with nothing due, whether tick runs can\'t be told)');
   return result('tick', 'ok', `tick keeps up: nothing overdue by more than ${duration(TICK_LAG_MS)}`, details);
@@ -244,15 +357,34 @@ export async function checkQuarantine(db: Db, f: Facts): Promise<CheckResult> {
   const count = await db.one<{ count: number; capped: boolean }>("select count, capped from ripresa_v1.task_counts(null, 10000) where state = 'quarantined'");
   const page = (await db.one<{ page: { tasks: Array<{ task_id: string; queue: string; task: string; version: number }> } }>(
     "select ripresa_v1.list_tasks(null, 'quarantined', null, null, 5) as page")).page;
-  const schedules = (await db.one<{ page: { schedules: Array<{ name: string; state: string; error_type: string | null }> } }>('select ripresa_v1.list_schedules(null, 1000) as page'))
-    .page.schedules.filter((s) => s.state === 'quarantined');
-  if (count.count === 0 && schedules.length === 0) return result('quarantine', 'ok', 'no quarantined task or schedule');
+  // Schedules page by page, by name, within a stated bound; past it, unknown, never "none".
+  const schedules: Array<{ name: string; state: string }> = [];
+  let after: string | null = null;
+  let read = 0;
+  for (let n = 0; n < SCHEDULE_PAGES; n++) {
+    const p: { schedules: Array<{ name: string; state: string }>; next: string | null } = (await db.one<{ page: { schedules: Array<{ name: string; state: string }>; next: string | null } }>(
+      'select ripresa_v1.list_schedules($1, 1000) as page', [after])).page;
+    read += p.schedules.length;
+    schedules.push(...p.schedules.filter((s) => s.state === 'quarantined'));
+    after = p.next;
+    if (after === null) break;
+  }
+  const unread = after === null ? [] : [`schedules: unknown beyond the first ${int(read)} by name, where the check stops; the rest: ripresa schedules --after ${encodeCursor(after)}`];
+  if (count.count === 0 && schedules.length === 0) {
+    if (unread.length > 0) {
+      return result('quarantine', 'warn', `no quarantined task, and no quarantined schedule among the first ${int(read)}: unknown beyond ${int(read)}`, unread,
+        'list the remaining schedules with `ripresa schedules --after <cursor>`, page by page, and look for the state quarantined');
+    }
+    return result('quarantine', 'ok', 'no quarantined task or schedule');
+  }
   const details = [
     ...page.tasks.map((t) => `task ${t.task_id} (${t.task}@${t.version} in ${t.queue}): ripresa tasks show ${t.task_id}`),
     ...(count.count > page.tasks.length ? [`... ${count.capped ? 'more than ' : ''}${int(count.count - page.tasks.length)} more: ripresa tasks list --state quarantined`] : []),
     ...schedules.slice(0, 5).map((s) => `schedule ${s.name}: ripresa schedules show ${s.name}`),
+    ...(schedules.length > 5 ? [`... ${int(schedules.length - 5)} more quarantined schedule(s)`] : []),
+    ...unread,
   ];
-  const what = [count.count > 0 ? `${int(count.count)}${count.capped ? '+' : ''} quarantined task(s)` : '', schedules.length > 0 ? `${schedules.length} quarantined schedule(s)` : '']
+  const what = [count.count > 0 ? `${int(count.count)}${count.capped ? '+' : ''} quarantined task(s)` : '', schedules.length > 0 ? `${int(schedules.length)}${unread.length > 0 ? '+' : ''} quarantined schedule(s)` : '']
     .filter(Boolean).join(' and ');
   return result('quarantine', 'problem', `${what}: an operator must look at them`, details,
     'see why with `ripresa tasks show <id>` (a payload or checkpoint the code can\'t decode, a nondeterministic replay, an exhausted recovery budget), fix the cause, then `ripresa tasks resume <id>` or `ripresa tasks cancel <id>`; for a schedule, `ripresa schedules resume <name>`');
@@ -301,8 +433,10 @@ export async function checkRetention(db: Db, f: Facts): Promise<CheckResult> {
   }
   const retention = (await maintenanceLag(db)).filter((l) => l.job === 'retention');
   const behind = overdue(retention).filter((l) => l.lag_ms > RETENTION_LAG_MS);
+  // The probe stopped before it found the head: whether retention keeps up is unknown, never "ok".
+  const blind = retention.filter((l) => l.capped && l.due_at === null);
   const details = [
-    ...retention.filter((l) => l.capped && l.due_at === null).map((l) => `retention's probe: ${l.item}`),
+    ...blind.map((l) => `retention's probe: ${l.item}`),
     ...queues.map((q) => `queue ${q.queue}: finished tasks kept ${q.retention_ms === 0 ? 'not at all' : duration(q.retention_ms)}`),
   ];
   if (behind.length > 0) {
@@ -312,13 +446,17 @@ export async function checkRetention(db: Db, f: Facts): Promise<CheckResult> {
   }
   const none = queues.filter((q) => q.retention_ms === 0);
   const long = queues.filter((q) => q.retention_ms > 90 * 86_400_000);
-  if (none.length > 0 || long.length > 0) {
+  if (blind.length > 0 || none.length > 0 || long.length > 0) {
     const what = [
+      blind.length ? 'whether retention keeps up is unknown: the finished tasks that expire first are all set aside by retention, and the probe reads no further' : '',
       none.length ? `${none.map((q) => q.queue).join(', ')} delete${none.length === 1 ? 's' : ''} finished tasks at once: results and idempotency keys don't outlive completion` : '',
       long.length ? `${long.map((q) => q.queue).join(', ')} keep${long.length === 1 ? 's' : ''} finished tasks over 90 days: the history grows with the workload` : '',
     ].filter(Boolean).join('; ');
-    return result('retention', 'warn', what, details,
-      'set each queue\'s retention_ms to how long producers need results, as an administrator: select * from ripresa_v1.put_queue(\'<queue>\', \'{"retention_ms": 604800000}\')');
+    const fixes = [
+      blind.length ? 'see why retention sets them aside, as the engine\'s owner: select task_id, reason, until, streak, message from ripresa.tick_deferrals where job = 4 order by until limit 20 (a task whose history or reservation another transaction holds goes once it is released, tick retrying it at until)' : '',
+      none.length || long.length ? 'set each queue\'s retention_ms to how long producers need results, as an administrator: ripresa queues set <queue> retention_ms=604800000 (7 days)' : '',
+    ].filter(Boolean).join('; ');
+    return result('retention', 'warn', what, details, fixes);
   }
   if (queues.length === 0) return result('retention', 'ok', 'no queues yet');
   return result('retention', 'ok', `retention keeps up${queues.length > 0 ? ` in ${queues.length} queue(s)` : ''}`, details);

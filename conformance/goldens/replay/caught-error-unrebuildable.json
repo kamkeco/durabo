@@ -1,0 +1,54 @@
+{
+  "scenario": "replay/caught-error-unrebuildable",
+  "tasks": {
+    "t1": {
+      "state": "succeeded",
+      "epoch": 2,
+      "failures": 1,
+      "payload": null,
+      "result": {"note":"noted"},
+      "error": {"message":"try again","type":"Flaky"},
+      "transitions": [
+        "enqueued ready",
+        "ready → running (attempt 1)",
+        "running → scheduled",
+        "scheduled → ready",
+        "ready → running (attempt 2)",
+        "running → succeeded"
+      ],
+      "attempts": [
+        {"attempt":1,"outcome":"failed","error":{"message":"try again","type":"Flaky"}},
+        {"attempt":2,"outcome":"succeeded"}
+      ],
+      "checkpoints": [
+        {"seq":0,"kind":"step","name":"lookup","value":{"error":{"type":"StepError"}},"attempt":1},
+        {"seq":1,"kind":"step","name":"charge","value":{"error":{"type":"StepError"}},"attempt":1},
+        {"seq":2,"kind":"step","name":"note","value":{"ok":"noted"},"attempt":1}
+      ],
+      "effects": [
+        {"step":"lookup","op":0,"attempt":1},
+        {"step":"charge","op":1,"attempt":1},
+        {"step":"note","op":2,"attempt":1}
+      ],
+      "caught": [
+        {"attempt":1,"op":0,"name":"lookup","error":{"message":"no such customer","original_type":"LegacyError","retryable":true,"type":"StepError"}},
+        {"attempt":1,"op":1,"name":"charge","error":{"message":"card declined","original_type":"Declined","retryable":false,"type":"StepError"}},
+        {"attempt":2,"op":0,"name":"lookup","error":{"message":"no such customer","original_type":"LegacyError","retryable":true,"type":"StepError"}},
+        {"attempt":2,"op":1,"name":"charge","error":{"message":"card declined","original_type":"Declined","retryable":false,"type":"StepError"}}
+      ],
+      "producer_calls": [
+        {"call":"enqueue","args":{"options":{},"payload":null,"queue":"q","task":"job"},"result":"created"}
+      ],
+      "worker_calls": [
+        {"call":"claim","args":{"queue":"q"},"result":"t1@1"},
+        {"call":"put_checkpoint","lease":"t1@1","args":{"kind":"step","name":"lookup","seq":0,"value":{"error":{"type":"StepError"}}},"result":"stored"},
+        {"call":"put_checkpoint","lease":"t1@1","args":{"kind":"step","name":"charge","seq":1,"value":{"error":{"type":"StepError"}}},"result":"stored"},
+        {"call":"put_checkpoint","lease":"t1@1","args":{"kind":"step","name":"note","seq":2,"value":{"ok":"noted"}},"result":"stored"},
+        {"call":"fail","lease":"t1@1","args":{"error":{"message":"try again","type":"Flaky"},"retryable":true},"result":"retry_scheduled"},
+        {"call":"claim","args":{"queue":"q"},"result":"t1@2"},
+        {"call":"checkpoints"},
+        {"call":"complete","lease":"t1@2","args":{"result":{"note":"noted"}},"result":"ok"}
+      ]
+    }
+  }
+}

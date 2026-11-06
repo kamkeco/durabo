@@ -1,0 +1,41 @@
+{
+  "$schema": "../../schema/scenario.schema.json",
+  "format": 1,
+  "id": "replay/idempotency-keys",
+  "title": "a step's idempotency key is the same on every attempt and replay of its run, differs between steps of one name, and carries the run from the second run",
+  "description": "Contract section 6, item 20: the key an SDK hands out for a durable call is <task_id>:<seq>:<name> in the task's first run and <task_id>:r<run>:<seq>:<name> from its second (round 8's Part 5: no instruction asked for one). Each step's body returns the key the SDK gives it (the runner writes the task's own id {task}). Run 1's first attempt keys two steps of one name and fails; the retry replays both keys from their checkpoints and continues as new; run 2 keys them again, with r2.",
+  "guarantees": ["T25"],
+  "queues": { "q": { "default_retry": { "kind": "fixed", "delay_ms": 1000 } } },
+  "handlers": {
+    "job": [
+      { "op": "step", "name": "charge", "key": true },
+      { "op": "step", "name": "charge", "key": true },
+      { "op": "fail", "error": { "type": "Flaky", "message": "try again" }, "on_attempts": [1] },
+      { "op": "continue_as_new", "payload": null, "on_runs": [1] },
+      { "op": "complete", "result": "done" }
+    ]
+  },
+  "error_types": ["Flaky"],
+  "tasks": { "t1": { "queue": "q", "task": "job", "payload": null } },
+  "script": [
+    { "do": "start", "runner": "A" },
+    { "do": "enqueue", "task": "t1" },
+    { "do": "await_handler", "runner": "A", "task": "t1", "attempt": 1, "outcome": "failed" },
+    { "do": "advance_clock", "ms": 1000 },
+    { "do": "tick" },
+    { "do": "await_state", "task": "t1", "state": "succeeded" }
+  ],
+  "expect": {
+    "t1": {
+      "state": "succeeded",
+      "epoch": 3,
+      "result": "done",
+      "attempts": ["failed", "succeeded", "succeeded"],
+      "checkpoints": [
+        { "seq": 0, "kind": "step", "name": "charge", "value": { "ok": "{task}:r2:0:charge" }, "attempt": 3 },
+        { "seq": 1, "kind": "step", "name": "charge", "value": { "ok": "{task}:r2:1:charge" }, "attempt": 3 }
+      ],
+      "effects": { "charge": 4 }
+    }
+  }
+}

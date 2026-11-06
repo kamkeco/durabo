@@ -1,0 +1,50 @@
+{
+  "$schema": "../../schema/scenario.schema.json",
+  "format": 1,
+  "id": "transactions/values-stay-out-of-logs",
+  "title": "the SDK's logs carry none of a transactional step's values, live, after a lost COMMIT's probe and on replay, nor a sleep's duration",
+  "description": "Round 10's B1, for E08: every value is a sentinel, a string holding the leak marker or a number holding its digits (scenario-format.md, \"The leak marker\"), and the log audit scans every record the SDK logged, its message and every structured field (contract section 6, item 18). The debit's COMMIT runs and commits but its answer is lost, so the SDK settles it with the probe, which finds it committed and hands back the stored value; the credit commits live; the sleep, whose duration is a sentinel too (its digits in milliseconds and in seconds), ends the attempt. The second attempt replays both transactional steps from their checkpoints and the sleep, and completes with the steps' values. A decoy is due before the sleep's wake while it is scheduled, so the time until tick's next item, which an SDK may log, is never a sentinel.",
+  "guarantees": ["codec", "T2"],
+  "queues": { "q": {} },
+  "handlers": {
+    "job": [
+      { "op": "transaction", "name": "debit", "writes": { "account": "s3cr3t-tx-account", "amount": 4242420010 }, "returns": { "balance": 4242420090 } },
+      { "op": "transaction", "name": "credit", "writes": { "amount": 4242420020 }, "returns": { "total": 4242420030, "ref": "s3cr3t-tx-ref" } },
+      { "op": "sleep", "name": "nap", "delay_ms": 424242000 },
+      { "op": "complete", "echo": "steps" }
+    ],
+    "decoy": [{ "op": "complete", "result": { "decoy": "s3cr3t-decoy-result" } }]
+  },
+  "tasks": {
+    "t1": { "queue": "q", "task": "job", "payload": { "order": "s3cr3t-tx-order", "n": 4242420001 } },
+    "d1": { "queue": "q", "task": "decoy", "payload": { "decoy": "s3cr3t-decoy-1" }, "options": { "delay_ms": 86400000 } }
+  },
+  "script": [
+    { "do": "start", "runner": "A" },
+    { "do": "lose_reply", "runner": "A", "call": "COMMIT" },
+    { "do": "enqueue", "task": "d1" },
+    { "do": "enqueue", "task": "t1" },
+    { "do": "await_handler", "runner": "A", "task": "t1", "attempt": 1, "outcome": "suspended" },
+    { "do": "advance_clock", "ms": 424242000 },
+    { "do": "tick" },
+    { "do": "await_state", "task": "d1", "state": "succeeded" },
+    { "do": "await_state", "task": "t1", "state": "succeeded" }
+  ],
+  "expect": {
+    "t1": {
+      "state": "succeeded", "epoch": 2, "attempts": ["suspended", "succeeded"],
+      "result": { "debit": { "balance": 4242420090 }, "credit": { "total": 4242420030, "ref": "s3cr3t-tx-ref" } },
+      "checkpoints": [
+        { "seq": 0, "kind": "transaction", "name": "debit", "value": { "ok": { "balance": 4242420090 } }, "attempt": 1 },
+        { "seq": 1, "kind": "transaction", "name": "credit", "value": { "ok": { "total": 4242420030, "ref": "s3cr3t-tx-ref" } }, "attempt": 1 },
+        { "seq": 2, "kind": "sleep", "name": "nap", "attempt": 1 }
+      ],
+      "ledger": [
+        { "name": "debit", "attempt": 1, "value": { "account": "s3cr3t-tx-account", "amount": 4242420010 } },
+        { "name": "credit", "attempt": 1, "value": { "amount": 4242420020 } }
+      ],
+      "effects": { "debit": 1, "credit": 1 }
+    },
+    "d1": { "state": "succeeded", "attempts": ["succeeded"] }
+  }
+}

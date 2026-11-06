@@ -28,7 +28,6 @@
       ],
       "worker_calls": [
         {"call":"claim","args":{"queue":"q"},"result":"t1@1"},
-        {"call":"checkpoints"},
         {"call":"sleep","lease":"t1@1","args":{"delay_ms":0,"name":"zero","seq":0},"result":"suspended"},
         {"call":"claim","args":{"queue":"q"},"result":"t1@2"},
         {"call":"checkpoints"},
@@ -59,7 +58,6 @@
       ],
       "worker_calls": [
         {"call":"claim","args":{"queue":"q"},"result":"t2@1"},
-        {"call":"checkpoints"},
         {"call":"sleep","lease":"t2@1","args":{"delay_ms":3153600000000,"name":"century","seq":0},"result":"suspended"}
       ]
     }

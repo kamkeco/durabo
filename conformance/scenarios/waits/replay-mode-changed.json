@@ -1,0 +1,28 @@
+{
+  "$schema": "../../schema/scenario.schema.json",
+  "format": 1,
+  "id": "waits/replay-mode-changed",
+  "title": "a replayed child wait whose recorded mode isn't the call's is nondeterminism: the task is quarantined",
+  "description": "E06's SDK rule 3: the first attempt waits for all of its child and suspends, and the child's success resolves the wait. The second attempt waits for the first of the same child at the same seq and name, which the record (mode all) doesn't fit (review 5 S2).",
+  "guarantees": ["T9", "T22"],
+  "queues": { "q": {} },
+  "handlers": {
+    "parent": [
+      { "op": "spawn", "name": "c1", "task": "kid", "payload": null },
+      { "op": "wait", "children": ["c1"], "mode": "all", "on_attempts": [1] },
+      { "op": "wait", "children": ["c1"], "mode": "first", "on_attempts": [2] },
+      { "op": "complete", "echo": "steps" }
+    ],
+    "kid": [{ "op": "complete", "result": "s3cr3t-kid" }]
+  },
+  "tasks": { "t1": { "queue": "q", "task": "parent", "payload": null } },
+  "script": [
+    { "do": "start", "runner": "A" },
+    { "do": "enqueue", "task": "t1" },
+    { "do": "await_state", "task": "t1", "state": "quarantined" }
+  ],
+  "expect": {
+    "t1": { "state": "quarantined", "epoch": 2, "attempts": ["waiting", "quarantined"], "error": { "type": "nondeterminism" } },
+    "t1/c1": { "state": "succeeded", "result": "s3cr3t-kid" }
+  }
+}

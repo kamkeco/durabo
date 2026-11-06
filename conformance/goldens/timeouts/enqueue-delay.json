@@ -23,7 +23,6 @@
       ],
       "worker_calls": [
         {"call":"claim","args":{"queue":"q"},"result":"t-zero@1"},
-        {"call":"checkpoints"},
         {"call":"complete","lease":"t-zero@1","args":{"result":"ran"},"result":"ok"}
       ]
     },
@@ -61,11 +60,6 @@
       "worker_calls": []
     },
     "t-minus-infinite": {
-      "state": "never enqueued",
-      "producer_calls": [],
-      "worker_calls": []
-    },
-    "t-fraction": {
       "state": "never enqueued",
       "producer_calls": [],
       "worker_calls": []

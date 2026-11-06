@@ -1,0 +1,55 @@
+{
+  "scenario": "replay/idempotency-keys",
+  "tasks": {
+    "t1": {
+      "state": "succeeded",
+      "epoch": 3,
+      "failures": 0,
+      "payload": null,
+      "result": "done",
+      "error": null,
+      "transitions": [
+        "enqueued ready",
+        "ready → running (attempt 1)",
+        "running → scheduled",
+        "scheduled → ready",
+        "ready → running (attempt 2)",
+        "running → ready",
+        "ready → running (attempt 3)",
+        "running → succeeded"
+      ],
+      "attempts": [
+        {"attempt":1,"outcome":"failed","error":{"message":"try again","type":"Flaky"}},
+        {"attempt":2,"outcome":"succeeded"},
+        {"attempt":3,"outcome":"succeeded"}
+      ],
+      "checkpoints": [
+        {"seq":0,"kind":"step","name":"charge","value":{"ok":"{task}:r2:0:charge"},"attempt":3},
+        {"seq":1,"kind":"step","name":"charge","value":{"ok":"{task}:r2:1:charge"},"attempt":3}
+      ],
+      "effects": [
+        {"step":"charge","op":0,"attempt":1},
+        {"step":"charge","op":1,"attempt":1},
+        {"step":"charge","op":0,"attempt":3},
+        {"step":"charge","op":1,"attempt":3}
+      ],
+      "producer_calls": [
+        {"call":"enqueue","args":{"options":{},"payload":null,"queue":"q","task":"job"},"result":"created"}
+      ],
+      "worker_calls": [
+        {"call":"claim","args":{"queue":"q"},"result":"t1@1"},
+        {"call":"put_checkpoint","lease":"t1@1","args":{"kind":"step","name":"charge","seq":0,"value":{"ok":"{task}:0:charge"}},"result":"stored"},
+        {"call":"put_checkpoint","lease":"t1@1","args":{"kind":"step","name":"charge","seq":1,"value":{"ok":"{task}:1:charge"}},"result":"stored"},
+        {"call":"fail","lease":"t1@1","args":{"error":{"message":"try again","type":"Flaky"},"retryable":true},"result":"retry_scheduled"},
+        {"call":"claim","args":{"queue":"q"},"result":"t1@2"},
+        {"call":"checkpoints"},
+        {"call":"continue_as_new","lease":"t1@2","args":{"options":{},"payload":null},"result":"continued"},
+        {"call":"claim","args":{"queue":"q"},"result":"t1@3"},
+        {"call":"checkpoints"},
+        {"call":"put_checkpoint","lease":"t1@3","args":{"kind":"step","name":"charge","seq":0,"value":{"ok":"{task}:r2:0:charge"}},"result":"stored"},
+        {"call":"put_checkpoint","lease":"t1@3","args":{"kind":"step","name":"charge","seq":1,"value":{"ok":"{task}:r2:1:charge"}},"result":"stored"},
+        {"call":"complete","lease":"t1@3","args":{"result":"done"},"result":"ok"}
+      ]
+    }
+  }
+}

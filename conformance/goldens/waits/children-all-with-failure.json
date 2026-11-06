@@ -37,7 +37,6 @@
       ],
       "worker_calls": [
         {"call":"claim","args":{"queue":"q"},"result":"t1@1"},
-        {"call":"checkpoints"},
         {"call":"spawn","lease":"t1@1","args":{"name":"c1","options":{},"payload":{"amount":10},"seq":0,"task":"good"},"result":"stored"},
         {"call":"spawn","lease":"t1@1","args":{"name":"c2","options":{},"payload":{"amount":20},"seq":1,"task":"bad"},"result":"stored"},
         {"call":"spawn","lease":"t1@1","args":{"name":"c3","options":{"delay_ms":3600000},"payload":{"amount":30},"seq":2,"task":"good"},"result":"stored"},
@@ -72,7 +71,6 @@
       "producer_calls": [],
       "worker_calls": [
         {"call":"claim","args":{"queue":"q"},"result":"t1/c1@1"},
-        {"call":"checkpoints"},
         {"call":"put_checkpoint","lease":"t1/c1@1","args":{"kind":"step","name":"charge","seq":0,"value":{"ok":{"charged":true}}},"result":"stored"},
         {"call":"complete","lease":"t1/c1@1","args":{"result":{"amount":10}},"result":"ok"}
       ]
@@ -97,7 +95,6 @@
       "producer_calls": [],
       "worker_calls": [
         {"call":"claim","args":{"queue":"q"},"result":"t1/c2@1"},
-        {"call":"checkpoints"},
         {"call":"fail","lease":"t1/c2@1","args":{"error":{"message":"declined","type":"card_declined"},"retryable":false},"result":"failed"}
       ]
     },

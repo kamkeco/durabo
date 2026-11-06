@@ -16,8 +16,7 @@ export const T0 = '2030-01-01T00:00:00.000Z';
  * backlog shows just the same.
  */
 export const HEAVY = process.env.RIPRESA_E2E_HEAVY === '1';
-/** The heavy variants' opt-out (STATUS, the invariant catalog and heavy variants); each default variant keeps I5. */
-export const HEAVY_I5 = "the heavy variant's 1M-row backlog: I5's check 2 can't finish inside the teardown check's 10 s per query, so it couldn't be checked; the default variant keeps I5";
+
 export const WORKER = '00000000-0000-4000-8000-0000000000c1';
 
 /** A SQL literal. */
@@ -62,10 +61,10 @@ function scansOf(node: PlanNode): string[] {
 
 /**
  * Tables whose size doesn't grow with the workload: one row each (the installation record of the
- * notifications-and-security stream, retention's sweep position), or one a tick job at most (the
- * halving a job's budget cut short). Node-type checks skip them; the row bound still applies.
+ * notifications-and-security stream, retention's sweep position, E11's drain_ack), or one a tick job
+ * at most (the halving a job's budget cut short). Node-type checks skip them; the row bound still applies.
  */
-const FIXED_SIZE = new Set(['installation', 'retention_sweep', 'tick_bisections']);
+const FIXED_SIZE = new Set(['installation', 'retention_sweep', 'tick_bisections', 'drain_ack']);
 
 /**
  * Indexes whose size worker concurrency bounds, not the backlog: the running set (contract section
