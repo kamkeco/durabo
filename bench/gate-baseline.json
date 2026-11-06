@@ -1,6 +1,6 @@
 {
   "postgres_major": 17,
-  "engine_sql_hash": "afac80d928188f34",
+  "engine_sql_hash": "1be39c50c6635984",
   "measured_on": "Apple M2, PostgreSQL 17.11 (Homebrew)",
   "numbers": {
     "claim_buffers": 49,
@@ -11,8 +11,8 @@
     "enqueue_delayed_buffers": 12,
     "enqueue_many_buffers_per_task": 11.13,
     "heartbeat_buffers": 12,
-    "tick_idle_buffers": 74,
-    "tick_idle_buffers_growth": 1.0137,
+    "tick_idle_buffers": 45,
+    "tick_idle_buffers_growth": 1.0227,
     "tick_promote_buffers_per_task": 14.6376,
     "complete_buffers": 49,
     "sleep_buffers": 50,

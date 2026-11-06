@@ -15,9 +15,11 @@
 
 -- Where the visit of the limits stopped: the last limit id done, -1 to start over; where the
 -- payment of debts and the sweep of removed limits stopped, likewise; and where the fold of the
--- count rows stopped: the last queue done, '' to start over.
+-- count rows stopped: the last queue done, '' to start over. active: whether put_queue ever set a
+-- flow setting (flow_configure sets it once and nothing clears it); until then the job exits at once.
 create table ripresa.flow_sweep (
   one boolean primary key default true check (one),
+  active boolean not null default false,
   after_key bigint not null default -1,
   paid_after bigint not null default -1,
   swept_after bigint not null default -1,
@@ -218,6 +220,7 @@ declare
   v_count record;
   v_visits int := 0;
   v_paid int;
+  v_active boolean;
 begin
   if not ripresa.tick_lock(40) then
     return ripresa.tick_skipped(ripresa.tick_deferred_next(40));
@@ -225,7 +228,21 @@ begin
   -- Read without a lock: tick_lock(40) serialises the job, and a row lock would take a transaction
   -- id and write WAL on every call, idle or not (review N4). The cursors are written only when
   -- they move.
-  select s.after_key into v_after from ripresa.flow_sweep as s where s.one;
+  select s.after_key, s.active into v_after, v_active from ripresa.flow_sweep as s where s.one;
+  -- An installation without flow control: nothing to pay, admit, sweep, count or fold. One that
+  -- never had a flow setting is told by the row just read; one whose settings were all removed by
+  -- no limit, no removed limit's rows, no admission count or pass and no held task, five probes of
+  -- an index head each (limit ids are positive, every held task has held_by): held tasks of a
+  -- limit forgotten since keep the job running. Either way with no deferred row.
+  if v_clear and (not v_active or (
+         not exists (select 1 from ripresa.flow_keys as k where k.id > -1)
+     and not exists (select 1 from ripresa.flow_removed as r where r.key_id > -1)
+     and not exists (select 1 from ripresa.flow_counts as c where c.queue >= '')
+     and not exists (select 1 from ripresa.flow_establish as f where f.queue >= '')
+     and not exists (select 1 from ripresa.tasks as t where t.state = 'held' and t.held_by > -1))) then
+    return ripresa.tick_report(v_run, null, jsonb_build_object('paid', 0, 'swept', 0, 'counted', 0,
+      'established', 0, 'counts_folded', 0));
+  end if;
   -- Debts first, so the visit doesn't take a token beside one for room.
   v_paid := ripresa.flow_pay_debts(500);
   loop

@@ -115,6 +115,9 @@ end $$;
 create function ripresa.tick_waits(p_now timestamptz, p_budget_end timestamptz, p_subxacts int)
 returns jsonb
 language plpgsql
+-- Every statement probes by key or an index head (rule g): generic plans, so an idle call doesn't
+-- plan its statements afresh (E09 round 4).
+set plan_cache_mode = force_generic_plan
 as $$
 declare
   v_run ripresa.tick_run := ripresa.tick_start(10, 'waits', p_subxacts, true, p_now, '{"resolved": 0}');
@@ -664,6 +667,8 @@ end $$;
 create function ripresa.tick_cascade(p_now timestamptz, p_budget_end timestamptz, p_subxacts int)
 returns jsonb
 language plpgsql
+-- Generic plans, as tick_waits (rule g).
+set plan_cache_mode = force_generic_plan
 as $$
 declare
   v_run ripresa.tick_run := ripresa.tick_start(11, 'cascade', p_subxacts, true, p_now,

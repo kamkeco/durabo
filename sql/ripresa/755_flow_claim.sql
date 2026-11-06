@@ -243,6 +243,12 @@ declare
   v_key text;
 begin
   perform pg_advisory_xact_lock(ripresa.flow_lock_space(), hashtext(p_new.name));
+  -- The first flow setting of the installation wakes tick's flow job, which exits at once until
+  -- then (760_flow_tick.sql): one write of its row, ever.
+  if num_nonnulls(p_new.max_running, p_new.max_running_per_key, p_new.max_outstanding) > 0
+     and not (select s.active from ripresa.flow_sweep as s where s.one) then
+    update ripresa.flow_sweep as s set active = true where s.one and not s.active;
+  end if;
   if (p_old.max_running, p_old.keep_slots) is distinct from (p_new.max_running, p_new.keep_slots) then
     perform ripresa.flow_set_limit(p_new.name, null, p_new.max_running, p_new.keep_slots, p_now);
   end if;
