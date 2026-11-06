@@ -1,6 +1,8 @@
 # Durable AI agents (E22): design
 
-**Draft, design round 1 (2026-11-06), for GPT-6 Astra's review: nothing here is built.** Epic:
+**Draft, design round 2 (2026-11-07), after GPT-6 Astra's review of round 1
+(`.empryo/rv_e22_design_astra1.md`: B1 to B3, S1, S2 and the build requirements, each marked
+"round 2" where it changed the design): nothing here is built.** Epic:
 [E22](../../epics/E22-durable-ai-agents.md). Decisions: [ADR 0013](../../adr/0013-durable-agents.md).
 Contract: section "Durable AI agents (E22)" of [core-contract](core-contract.md), a draft. Models:
 [`specs/AgentBudget.tla`](../../specs/AgentBudget.tla) and [`specs/StreamCursor.tla`](../../specs/StreamCursor.tla).
@@ -18,7 +20,9 @@ layout, L2, on `ws/e17-design` at ab7406f).
   in a **message log** that `continue_as_new` keeps, a turn is a run, and a resumed turn reads its
   own few checkpoints plus the window of the log it recorded reading. Measured on the prototype:
   0.4 ms with no window, 2.0 ms with the last 10 messages, 6.6 ms with the last 40 (800 KB), 0.6 ms
-  from a worker that has the log cached (Part 3.1).
+  from a worker that has the log cached (Part 3.1). Those are the reads only: the handler's
+  replay, the request hashing and the next call aren't in them, so P1's replay fast path and a
+  benchmark from the claim's answer to the next new call are release gates (2.2).
 - **Model and tool calls are steps** (`ctx.model_call`, `ctx.tool_call`) whose name is their
   identity and whose request hash is checked on replay: a different request at the same `seq` is
   nondeterminism, never a silent cache miss. Usage is recorded in the step's checkpoint and in
@@ -298,6 +302,14 @@ it read, which replay reads again from a worker-local cache or the table.**
   `exists`, never from a call without an answer): by task, log and position, 64 MiB by default,
   least recently used first out. A turn's read asks the engine only for the positions it lacks: a
   task whose next turn lands on the same worker reads only the entries after the ones it had.
+  **`exists` fills the cache from what committed, never from the retry's input** (Astra): a
+  repeat after a lost answer gets `exists` at the original positions even when its entries differ
+  (`probe_r2.py`: the repeat of `{"v": "original"}` with `{"v": "changed"}` answers `exists, 0, 1`;
+  the table holds `original`). So on `exists` the worker fills the cache from entries it already
+  has for those positions (an earlier `stored` of the same append in this process) or reads them
+  (`log_entries(task, log, from − 1, count)`), and never caches the values it sent. Test: an
+  append whose answer is lost (the connection dropped under `COMMIT`), retried with different
+  entries by a fault point: the next turn's read returns the committed ones.
 - **What a resumed attempt reads.** Its run's checkpoints, which are a turn's few small rows (a
   model call's checkpoint holds its response, a log append's only positions), and each recorded
   range it doesn't have cached. Not the conversation. Measured on the prototype
@@ -309,7 +321,13 @@ it read, which replay reads again from a worker-local cache or the table.**
   tokens); 500 × 20 KB is about 2.5 million, more than any model's context, so an agent that
   "needs all of it" doesn't exist. Pydantic AI says as much: its own `ConversationStore.load`
   takes `limit` "for a run that only needs the recent turns" (`pydantic_ai/conversation_store.py:
-  174-189`, 2.66.0).
+  174-189`, 2.66.0). **What those numbers don't show** (Astra): the prototype measures two reads
+  over psycopg and the JSON decoding of three checkpoints and the window; it doesn't run the
+  resumed handler, replay its steps, hash its requests or reach the next model call. They support
+  the layout (what a resume reads), not yet the Done-when. **Release gates:** P1's replay fast
+  path, and `bench/agents.py` timing the claim's answer to the next new call's start on the
+  durable server (p50 under 10 ms with a window of 40); E22 doesn't ship its resume claim until
+  both pass.
 - **A turn is a run.** A conversational agent ends each turn with `continue_as_new` (the SDK's
   `ctx.next_turn(payload)` does it), and waits for the next message at the start of the next run.
   So no run's history grows with the conversation, and a resume never replays earlier turns.
@@ -321,9 +339,20 @@ it read, which replay reads again from a worker-local cache or the table.**
   (2.7) cuts such a run into segments at model-request boundaries. Part 4, Q2.
 - **Bounds.** At most 100 entries and 8 MiB (E17's batch) per append; at most `max_log_entries`
   entries per log (a queue setting like `max_task_messages`, default 100,000, 1 to 10,000,000)
-  and 16 logs per task (a first append to a new log counts the task's logs in
-  `ripresa.logs (task_id, log)`, inserted once per log, so later appends only probe the log's
-  greatest position).
+  and 16 logs per task. **The count's witness** (round 2): the directory `ripresa.logs (task_id,
+  log)` holds a row per log, and `ripresa.log_counts (task_id primary key, logs int)` one per
+  task. A first append to a log inserts its directory row `ON CONFLICT DO NOTHING RETURNING`, and,
+  when that inserted one, runs `INSERT INTO log_counts ... ON CONFLICT (task_id) DO UPDATE SET
+  logs = logs + 1 WHERE log_counts.logs < 16 RETURNING logs`, raising `RP003` (`max_task_logs`)
+  when nothing returns. The task row lock alone doesn't refresh a REPEATABLE READ snapshot of the
+  set of log names (Astra), so the count can't be a `count(*)` over the directory: a stale
+  snapshot would miss a log created since and admit a seventeenth. Here it can't: a log created
+  since its snapshot makes its directory insert conflict with a row it can't see, and a count
+  updated since makes its update conflict; both raise `40001` at REPEATABLE READ and SERIALIZABLE,
+  and READ COMMITTED's update acts on the latest version. Later appends to a known log only probe
+  the log's greatest position (the log is never trimmed, so its own rows fence its positions, as
+  Astra confirmed). Tests: the seventeenth log refused at each level; two stale REPEATABLE READ
+  sessions each creating a sixteenth log (one `40001`, its retry refused).
 - **Replay.** A `log` checkpoint at the append's `seq` answers from the prefetch: `{"from",
   "count"}`, nothing appended again, the entries' values in the worker's cache when it wrote them.
 - **E17's layout.** The log is history. In 0.1's layout retention deletes it in its bounded chunks
@@ -336,6 +365,20 @@ it read, which replay reads again from a worker-local cache or the table.**
   is 10.0 MB of JSON and 3.8 MB stored (pglz), so L2's doubled WAL makes it about 7.6 MB written
   over the task's life. E17's revisit trigger (histories averaging over 100 MiB a task) is far:
   an agent task averaging 100 MiB stored would hold some 13,000 messages of 20 KB.
+- **What E17's round 3 carries** (`ws/e17-design`; Astra's requirement). E22's task-owned
+  history is five tables: `log_entries`, `logs` (the directory), `log_counts`, `stream_chunks` and
+  `stream_heads`. Each moves with its task through the final transition, the pending history,
+  keep-moves, `resume` (back to the live tables, with the head and count rows, so positions
+  continue) and `purge`, and retention deletes them, all inside E17's row and byte batch budgets
+  (a 10 MB conversation, or a 100,000-entry log, is several batches: the test moves, reads and
+  resumes one across batches and runs the orphan checks after) and in its relation-lock sizing:
+  five tables and their primary keys add ten relation locks to a move's transaction, which
+  matters most on PostgreSQL 15 to 17's 16 fast-path slots. Not history, with their own cleanup:
+  `stream_watches` (deleted at the final transition and by `tick` once `until` has passed; a
+  finished task has nothing to stream) and `budget_holds` (none left at the final transition: the
+  attempt's end charged them). Budgets: a task's own are deleted with it; a tree budget with its
+  root, after the root's descendants (E17 orders the tree); **a key budget never leaves with a
+  task**: it is shared, and only an administrator removes it.
 
 Alternatives, rejected: messages as step checkpoints (today; Absurd's pattern: every resume
 reloads them, 248 ms measured, and `continue_as_new` deletes them); the conversation carried in
@@ -686,20 +729,31 @@ gets `ripresa tasks approve` and `ripresa tasks reject`.**
   the task without a lease, and resolves once, with the message or `{"outcome": "timeout"}` at its
   deadline, written by `tick`'s `waits` job and replayed as recorded, so a decision that arrives
   after the timeout never changes a replay (the bug Absurd's #96 and #138 had,
-  `research/opus-report.md:11`). A late decision stays queued in the mailbox, unreceived.
+  `research/opus-report.md:11`). A late decision isn't queued at all (round 2, below), so it can't
+  answer a later wait of the same name.
 - **The message** `decide` writes is `{"decision": "approve" | "reject", "by": <session_user>,
   "on_behalf_of": <text or null>, "reason": <text or null>, "data": <JSON or null, at most 64 KiB>,
   "decided_at": <the fence time>}`. `by` is the authenticated role, as the audit's `actor` is
   (`core-contract.md:543`), so a handler can trust who decided, which a producer's `send` can't
   tell it.
 - **The function.** `decide(p_task_id uuid, p_name text, p_decision text, p_options jsonb default
-  '{}')` → `(status, delivery)`: `delivery` as `send`'s (`delivered`, `queued`, `finished`,
-  `not_found`), or status `already_decided` when a decision for that name is queued and not yet
-  received (one decision per wait; a second would sit unread). Options `on_behalf_of` (1 to 255
-  bytes), `reason` (1 to 1,000), `data`. It locks the task row and feeds the mailbox exactly as
-  `send` does (`510_mailboxes.sql:89`), so E06's lock protocol and `WaitMailbox.tla` cover it, and
-  writes an audit row (action `approve` or `reject`, the task, the name, the reason; never `data`)
-  in the same transaction. Roles: administrator (an operator at the CLI) and producer (an
+  '{}')` → `status`: `delivered`, `not_waiting`, `finished` or `not_found`. **It delivers only to
+  a task waiting now on `ripresa:approval:<name>`** (round 2): it locks the task row and, when the
+  task's one wait is a receive of that topic, delivers exactly as `send` delivers to a waiting
+  receiver (`510_mailboxes.sql:89`: the wait resolved and its checkpoint written in this
+  transaction), so E06's lock protocol and `WaitMailbox.tla` cover it; otherwise it delivers
+  nothing and answers `not_waiting`: before the wait began, after its timeout, after a first
+  decision resolved it, or for another name. Round 1 queued such a decision, and a queued one
+  would have answered the next wait of the same name, in a later turn, at once. A decision always
+  answers the wait that is open when it commits; the CLI says `task <id> isn't waiting for
+  approval <name>`. Options `on_behalf_of` (1 to 255 bytes), `reason` (1 to 1,000), `data`. A
+  delivered decision writes an audit row (action `approve` or `reject`, the task, the name, the
+  reason; never `data`) in the same transaction. **Tests** (`tests/waits/approvals.e2e.ts`): a
+  duplicate decide (the second `not_waiting`, one message received, one audit row); a late
+  decide after the timeout (`not_waiting`; the replay still `timeout`); one name reused across
+  turns (turn 1 approved; turn 2's wait of the same name stays waiting after turn 1's decision
+  and a late repeat of it, and resolves only with its own); a decide racing `tick`'s timeout (one
+  wins under the task row lock, the other sees no wait); a decide before the wait (`not_waiting`). Roles: administrator (an operator at the CLI) and producer (an
   application's approval endpoint). `send`, both forms, refuses a topic starting `ripresa:` with
   `22023`, so no other path can forge an approval.
 - **The CLI.** `ripresa tasks approve <task-id> --name <name> [--reason <text>] [--on-behalf-of
@@ -741,7 +795,8 @@ deterministic way to fit a longer name, and conformance vectors that hold every 
   `{agent}__mcp_server__{toolset}.call_tool:{tool}`, `durable_exec/_operation_names.py:64-92`,
   with a long agent name or MCP server id). `ripresa.fit_name(text)` returns the text unchanged
   when it fits, else its first bytes cut at a character boundary to leave room, then `~` and the
-  first 22 characters of the unpadded base32 SHA-256 of the whole text (128 bits): deterministic,
+  first 26 characters of the unpadded base32 SHA-256 of the whole text (130 bits; round 1 said 22,
+  which is 110 bits, not the 128 it claimed): deterministic,
   stable across SDKs, collision-free in practice, and recognisable in a trace. The integration
   passes every name through it; `ctx.step` itself never shortens (a silent change of an
   identity would surprise), and refuses a name over 255 bytes with the value-profile error, as
@@ -960,9 +1015,11 @@ decision in any notification, error, audit row or log line); `check-sql.sh` on t
 scenarios `agents/model-call-replay` (a recorded call replays without the provider; a changed
 request quarantines with E11's reason), `agents/log-append-replay`, `agents/log-read-range` (a turn
 replays the range it recorded although the log grew), `agents/stream-epoch-restart`,
-`agents/budget-crash-charged`, `agents/approval-timeout-recorded` (a decision after the timeout
-doesn't change the replay); vectors `conformance/vectors/request-hash.json` (JCS and SHA-256 over
-requests with non-ASCII text, key orders, `1.0` and `1e21` and `-0`, nested arrays) and
+`agents/budget-crash-charged`, `agents/budget-unbounded-refused`, `agents/approval-timeout-recorded`
+(a decision after the timeout doesn't change the replay); vectors
+`conformance/vectors/request-hash.json` (2.1's list: JCS and SHA-256 over requests with non-ASCII
+text, key orders, `-0`, `1.0`, floats, supplementary characters, nested arrays, and the refusals
+of lone surrogates, non-finite numbers, integers beyond the profile and `1e21`) and
 `conformance/vectors/names.json` (2.6).
 
 **`bench/gate.py`** adds `log_append_buffers`, `log_window_buffers` (40 entries),
@@ -974,13 +1031,13 @@ requests with non-ASCII text, key orders, `1.0` and `1e21` and `-0`, nested arra
 
 | Round | Files | Tests | Owner | 1.0? |
 |---|---|---|---|---|
-| **Engine A**: the log, names | `320_logs.sql` (tables, `log_append`, `log_entries`, `log_tail`, `log_head`, the `log` kind's schema in `check_checkpoint_value`), `310_checkpoints.sql` (the kind), `430_tick_retention.sql` and `435_purge.sql` (the fifth table), `520_children.sql` (nothing: `continue_as_new` already keeps what it doesn't delete; a test proves it), `960_roles.sql`, `access.e2e.ts`, `conformance/vectors/names.json`, contract | `tests/agents/log*.e2e.ts`, the resume read count | engine builder (`ws/e22-engine`) | yes, if E22 stays |
-| **Engine B**: streams, approvals | `330_streams.sql` (`stream_append`, `stream_read`, `stream_channel`, `watch_stream`, the ring), `610_notify_api.sql` (the `streams` switch, E07's file), `510_mailboxes.sql` (`decide`; `send`'s topic refusal, E06's file), `960_roles.sql`, contract | `tests/agents/streams.e2e.ts`, `tests/waits/approvals.e2e.ts`, notify counts | engine builder | `send`'s refusal yes in any case (Part 4, Q4); the rest with E22 |
-| **Engine C**: budgets | `340_budgets.sql` (tables, `put_budget`, `budget_reserve`, `budget_settle`, `budget_status`, the attempt-end trigger), `110_enqueue.sql` and `520_children.sql` (the `budgets` option), `932_reads_task_detail.sql` (a task's budgets), `960_roles.sql`, `specs/AgentBudget.tla` checked against the SQL | `tests/agents/budgets.e2e.ts` | engine builder | yes, if E22 stays |
-| **Python P1**: the agent API | `sdk/python/src/ripresa/agents/` (`model_call`, `tool_call` with the request hash and usage, the log with its cache, `next_turn`, `approval`, the stream writer and reader, budgets), the replay fast path in `_run.py` (a replayed step without the full durable-call path: 162 ms for 500 today), `fit_name`, OpenTelemetry names (with E18's SDK round) | `tests/sdk-python/agents.e2e.ts`, `budgets.e2e.ts` (after round 15's fault points), conformance scenarios | Python builder, after rounds 14 and 15 | yes, if E22 stays |
-| **Python P2**: Pydantic AI | the `ripresa-pydantic-ai` package (`RipresaDurability`, the backend, `run_turn`, `run_with_approvals`, examples), its CI on the floor and latest Pydantic AI | `tests/sdk-python/pydantic-ai.e2e.ts` | Python builder | yes, if E22 stays; publishing waits for Duy |
+| **Engine A**: the log, names | `320_logs.sql` (tables, `log_counts` and the count's witness, `log_append`, `log_entries`, `log_tail`, `log_head`, the `log` kind's schema in `check_checkpoint_value`), `310_checkpoints.sql` (the kind), `430_tick_retention.sql` and `435_purge.sql` (the log tables; or E17's layout when it lands first, 2.2's list), `520_children.sql` (nothing: `continue_as_new` already keeps what it doesn't delete; a test proves it), `960_roles.sql`, `access.e2e.ts`, `conformance/vectors/names.json`, contract | `tests/agents/log*.e2e.ts`, the resume read count | engine builder (`ws/e22-engine`) | yes, if E22 stays |
+| **Engine B**: streams, approvals | `330_streams.sql` (`stream_heads`, `stream_append` from the head, `stream_read`, `stream_channel`, `watch_stream` and the watches' cleanup, the ring, the chunk's `run` and `try`), `610_notify_api.sql` (the `streams` switch, E07's file), `510_mailboxes.sql` (`decide`, delivering only to an open wait; `send`'s topic refusal, E06's file), `960_roles.sql`, contract | `tests/agents/streams.e2e.ts` (B1's ring wrap at three levels), `tests/waits/approvals.e2e.ts` (duplicate, late, reused names), notify counts | engine builder | `send`'s refusal yes in any case (Part 4, Q4); the rest with E22 |
+| **Engine C**: budgets | `340_budgets.sql` (tables, `put_budget` keeping spent and reserved, `budget_reserve`, `budget_settle` and the attempt-end charge both locking in id order and summing by budget, `budget_status`, the attempt-end trigger), `110_enqueue.sql` and `520_children.sql` (the `budgets` option), `932_reads_task_detail.sql` (a task's budgets), `960_roles.sql`, `specs/AgentBudget.tla` checked against the SQL | `tests/agents/budgets.e2e.ts` | engine builder | yes, if E22 stays |
+| **Python P1**: the agent API | `sdk/python/src/ripresa/agents/` (`model_call`, `tool_call` with the request hash, `request_v` and usage, JCS, the log with its cache filled on `exists` from committed entries, `next_turn`, `approval`, the stream writer (short transactions of its own, never around the provider call; the chunk's `try`) and reader (`restart` by try), budgets with the input-bound adapters per family and `BudgetUnbounded`), the replay fast path in `_run.py` (a replayed step without the full durable-call path: 162 ms for 500 today; a release gate), `fit_name` (26 characters), OpenTelemetry names (with E18's SDK round) | `tests/sdk-python/agents.e2e.ts`, `budgets.e2e.ts` (after round 15's fault points), conformance scenarios | Python builder, after rounds 14 and 15 | yes, if E22 stays |
+| **Python P2**: Pydantic AI | the `ripresa-pydantic-ai` package (`RipresaDurability`, the backend with its `bind` override and 2.7's dispatch table, the model projection v1, the input bound through `count_tokens`, `run_turn`, `run_with_approvals`, examples), its CI on the floor and latest Pydantic AI, failing on an unclassified operation id | `tests/sdk-python/pydantic-ai.e2e.ts` | Python builder | yes, if E22 stays; publishing waits for Duy |
 | **CLI**: approve, reject, follow | `tasks approve`, `tasks reject`, `tasks stream <id> [--from <position>]` (follows a stream, printing chunks as JSON lines), `tasks show` with budgets | `tests/cli/agents.e2e.ts` | CLI builder (`ws/cli`) | approve and reject yes, if E22 stays; `tasks stream` could be 1.1 |
-| **Conformance and bench** | 2.9's scenarios and vectors; `bench/agents.py`, the gate's new metrics | the runner on Python | conformance builder | with the rounds above |
+| **Conformance and bench** | 2.9's scenarios and vectors; `bench/agents.py` (claim answer to the next new call, through the real SDK: the resume's release gate), the gate's new metrics | the runner on Python | conformance builder | with the rounds above |
 
 Order: Engine A, then B and C (both touch `960_roles.sql` and the contract: one after the other),
 P1 after A and C (it needs round 15's testing kit for the budget test), P2 after P1, the CLI after
@@ -1068,22 +1125,51 @@ TLC 2.19 on the host JDK 21, 2 workers, one check at a time:
 
 | Config | Result | Distinct states | Seconds |
 |---|---|---|---|
-| `AgentBudget` (READ COMMITTED) | pass; reaches `NeverRefused`, `NeverCharged`, `NeverStaleSettle` | 169,220 | 13 |
-| `AgentBudgetRR` | pass; reaches `NeverRetried` | 308,743 | 15 |
-| `AgentBudgetNoLock`, `RRStale`, `Overrun` | `NoOverspend` caught | 6,436, 1,027, 1,167 | 6 each |
-| `AgentBudgetReleaseOnEnd` | `NoUndercount` caught | 85 | 6 |
-| `AgentBudgetSettleUnfenced` | `SpentAccounted` caught | 255 | 6 |
-| `StreamCursor` (READ COMMITTED) | pass; reaches `NeverGap`, `NeverReadBehindLock` | 469,609 | 33 |
-| `StreamCursorRR` | pass; reaches `NeverRetried` | 386,065 | 25 |
-| `StreamCursorSequence` | `NoSkip` caught | 36,874 | 7 |
-| `StreamCursorSameStatement` | `NoLoss` caught | 718 | 6 |
+| `AgentBudget` (READ COMMITTED) | pass; reaches `NeverRefused`, `NeverCharged`, `NeverStaleSettle`, `NeverMultiCharge`, `NeverUnbounded`, `NeverOverLimit` | 764,672 | 59 |
+| `AgentBudgetRR` | pass; reaches `NeverRetried` | 1,539,880 | 85 |
+| `AgentBudgetNoLock`, `RRStale`, `Estimate` | `NoOverspend` caught | 2,863, 550, 2,948 | 6 each |
+| `AgentBudgetReleaseOnEnd` | `NoUndercount` caught | 126 | 6 |
+| `AgentBudgetSettleUnfenced` | `SpentAccounted` caught | 564 | 6 |
+| `AgentBudgetChargeOnce`, `LimitResets` | `ReservedMatchesHolds` caught | 642, 59 | 6 each |
+| `StreamCursor` (READ COMMITTED) | pass; reaches `NeverGap`, `NeverReadBehindLock` | 658,513 | 45 |
+| `StreamCursorRR` | pass; reaches `NeverRetried`, `NeverRetriedAfterWrap` | 398,758 | 30 |
+| `StreamCursorRetained` (REPEATABLE READ) | `NoSkip` caught | 59,637 | 7 |
+| `StreamCursorSequence` | `NoSkip` caught | 2,969 | 6 |
+| `StreamCursorSameStatement` | `NoLoss` caught | 698 | 6 |
 
-The models' limits: one budget and one unit (the multi-budget lock order is a deadlock argument,
-not modelled); the provider's billing as a choice of 0 to the reservation (`Overrun` past it); no
-`put_budget` changing a limit meanwhile; one stream, one reader (readers don't interact), the ring
-trimming one chunk per commit.
+Round 2's runs (round 1's were 169,220 and 308,743 budget states, 469,609 and 386,065 stream
+states). The models' limits: one budget and one unit (the multi-budget lock order is a deadlock
+argument, not modelled; the charge's sum by budget is, as several holds of one attempt on the one
+budget); the provider's billing as a choice of 0 to the reservation for a proven call (`Estimate`
+past it); one limit change; the transitions that end an attempt collapsed into `EndAttempt` (each
+is an SQL test, 2.4); one stream, one reader (readers don't interact), the ring trimming the
+chunks before the head less `Keep` at each commit; SERIALIZABLE appenders as REPEATABLE READ
+(the probe shows the same behaviour at both).
+
+### 3.5 Round 2's probes (`/tmp/e22r2/`, saved in `.empryo/artifacts/e22/`)
+
+On :55440 in the scratch database `e22r2_probe`, dropped at the end, the engine of this branch
+(main at ec5ccac5) plus `proto_r2.sql`; PostgreSQL 15, 16 and 18 by reasoning from the source,
+not run: the head's `40001` is the update-conflict rule of REPEATABLE READ (a row updated since
+the snapshot), unchanged since 9.1, and `INSERT ... ON CONFLICT DO UPDATE` raises it through
+the same visibility check on 15 to 18 (`ExecOnConflictUpdate`, `nodeModifyTable.c`, as Astra's
+reading of the three branches found for `DO NOTHING`). `probe_r2.log`: B1's ring wrap with
+round 1's function (READ COMMITTED 5; REPEATABLE READ and SERIALIZABLE `stored, 1, 1`, live 1,
+3, 4, nothing after cursor 4) and with the head (5; `40001` then 5; `40001` then 5; position 5
+read after cursor 4 every time); S1's charge; the limit change; `exists` and the committed
+value; the append's cost. `probe_tokens.log`: B2's tokens against bytes. `proto_pydantic.log`:
+B3's dispatch and S2's projection. Astra's probes rerun (`rv_e22a_rerun.log`, databases renamed
+`e22r2_astra*`): `rv_e22a_probe.py` against round 1's `proto.sql` still shows B1 at REPEATABLE
+READ and SERIALIZABLE (`stored, 1, 1`, nothing after cursor 4) and S1 (`(0, 80)` \u2192 `(40, 40)`,
+no hold), and `exists` keeping `original`; the same script against `proto_r2.sql` gives `40001`
+to the stale appender at REPEATABLE READ and SERIALIZABLE, position 5 at READ COMMITTED, and
+`(80, 0)`. `rv_e22a_pydantic.py` still fails to encode `cache_key` (`PydanticSerializationError`):
+round 2 no longer encodes it (2.7).
 
 ## Part 4: open questions for the coordinator
+
+Questions 1 to 7 are round 1's, decided (`epics/STATUS.md`, "E22's design, its seven
+questions"); kept for reference. Round 2 adds 8 and 9.
 
 1. **The engine's files.** E22 has no range (`core-contract.md:13-27`). Recommended: `320`–`349`
    (engine core's 300 range, beside checkpoints and sleep, whose kind of lease-owned durable call
@@ -1095,10 +1181,11 @@ trimming one chunk per commit.
    as data, as Absurd's does. A long autonomous run in one `agent.run` is outside the line: P1's
    replay fast path and P2's `continue_every` address it, and P2 checks first that Pydantic AI
    resumes a tool loop from a message history exactly; if it doesn't, `continue_every` is dropped
-   and the limit documented.
+   and the limit documented. (Round 2: the 6.6 ms is reads only; P1's fast path and the
+   claim-to-next-call benchmark are release gates, 2.2.)
 3. **Overruns.** Recommended: a token or cost budget requires `max_tokens` on every call under it
    (the SDK refuses the call otherwise, before any `seq`), and overruns are still recorded and
-   reported (2.4), since input counts are estimates.
+   reported (2.4). (Round 2: and a proven input bound, or refusal, B2.)
 4. **E22 in 1.0 or 1.1.** If 1.0 must come sooner, recommended: move E22 to 1.1 but ship in 1.0
    `send`'s refusal of `ripresa:` topics (the one change that can't be made later without breaking
    someone) and the names vectors. Otherwise the order of 2.10.
@@ -1110,3 +1197,19 @@ trimming one chunk per commit.
 7. **The package.** `ripresa-pydantic-ai`, versioned with Ripresa, supporting the Pydantic AI
    release current at its build and later 2.x. Publishing it and proposing it for Pydantic AI's
    list of integrations wait for Duy.
+8. **Families without a proven input bound** (new, B2). Under the decided rule, 1.0 refuses
+   token and cost budgets on Anthropic (direct, Bedrock, Vertex), Bedrock Converse, OpenAI's Chat
+   Completions, the Gemini API with a system prompt or tools, and every other provider: only
+   OpenAI's Responses API and Gemini on Vertex AI have one (2.4's table). Call-count budgets work
+   everywhere. Options: (a) as written; (b) also accept a count the provider documents as an
+   estimate (Anthropic), the overrun recorded; (c) let the application vouch for a bound
+   (`input_tokens_at_most=` on the agent, recorded in the call's value, its overruns reported as the
+   application's). Recommended: (a) for 1.0 with (c) as the documented way out, and (b) revisited
+   once P2 has compared Anthropic's count with its billed usage on real traffic (paid: Duy's
+   decision).
+9. **`decide` only while a wait is open** (new, from the reused-name test). Round 1 queued a
+   decision for a task not yet waiting, which a later turn's wait of the same name would have
+   received at once. Recommended, and written in 2.5: `decide` delivers only to an open wait of
+   that name and answers `not_waiting` otherwise; an approval UI decides on what `tasks show`
+   says is waiting. The alternative, a per-wait topic (`ripresa:approval:<name>#<run>.<seq>`),
+   lets an early decision queue, at the cost of a topic the approver must learn from the task.

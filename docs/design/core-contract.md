@@ -1136,22 +1136,26 @@ and `otelSpanID` (with `otelTraceSampled` false for a non-recording one), as [ob
 
 ## Durable AI agents (E22)
 
-> **Draft, from E22's design round 1 (2026-11-06), for Astra's review: nothing here is built.**
+> **Draft, from E22's design round 2 (2026-11-07), for Astra's review: nothing here is built.**
 > Design, alternatives and measurements: [agents](agents.md); decisions: ADR 0013; models:
 > `specs/AgentBudget.tla`, `specs/StreamCursor.tla`. Files `320`–`349` if the coordinator assigns
 > them (agents.md, Part 4, Q1). When built, `RP003` gains the constraints `max_log_entries` and
 > `max_task_logs`, section 5 the kind `log`, section 6 item 17 the stored types `budget_exhausted`,
-> `approval_rejected` and `approval_timed_out`, and "Roles, privileges and audit (E20)" the rows and
+> `budget_unbounded`, `approval_rejected` and `approval_timed_out`, and "Roles, privileges and audit (E20)" the rows and
 > audit actions below.
 
 **Positions under the row lock.** Message logs and streams number their rows 0, 1, 2, ... per log
 or per task. A writer takes the task row lock (`lock_lease`, section 3), then, in a later statement,
-the greatest stored position plus one, inserts `ON CONFLICT DO NOTHING` and commits, holding the
-lock to the end. So positions are dense and commit in position order, every snapshot at every
-isolation level holds a prefix of them, and a reader that keeps its last position and asks for
-those after it neither skips nor repeats one. A REPEATABLE READ or SERIALIZABLE writer whose
-snapshot predates another append conflicts on the position and raises `40001` (section 3,
-Snapshots: a conflict mechanism).
+its positions, and commits, holding the lock to the end. A log, never trimmed, takes the greatest
+stored position plus one and inserts `ON CONFLICT DO NOTHING`; a stream, whose ring deletes old
+chunks, takes them from its head (`ripresa.stream_heads (task_id, next_position)`, a row no trim
+removes, which every append locks and updates). So positions are dense and commit in position
+order, every snapshot at every isolation level holds a prefix of them, and a reader that keeps
+its last position and asks for those after it neither skips nor repeats one. A REPEATABLE READ or
+SERIALIZABLE writer whose snapshot predates another append raises `40001` on the conflicting row
+(the log's position, the stream's head; section 3, Snapshots: a conflict mechanism). A log's
+first append creates its directory row and adds one to the task's `ripresa.log_counts` row, by
+which the 16-log bound holds at every isolation level.
 
 **Message logs.** `ripresa.log_entries (task_id, log, position, run, seq, value, created_at)`. A
 log name is 1 to 255 bytes of UTF-8 without NUL; a task holds at most 16 logs, each at most its
@@ -1165,7 +1169,7 @@ logs; retention and `purge` delete them with its history. Entries never change o
 | `log_tail(p_task_id uuid, p_log text, p_limit int default 100)` | the last `p_limit` entries, in position order. As `log_entries` |
 | `log_head(p_task_id uuid, p_log text)` | `bigint`: the next position (0 for an empty or unknown log). As `log_entries` |
 
-**Streams.** `ripresa.stream_chunks (task_id, position, epoch, seq, value, created_at)`, one stream
+**Streams.** `ripresa.stream_chunks (task_id, position, epoch, run, seq, try, value, created_at)`, one stream
 per task, a ring of its queue's `stream_keep` newest chunks (default 10,000). An append is
 lease-owned but not a durable operation: it takes no `seq` (`p_seq` names the call the chunks belong
 to), writes no checkpoint and may be made inside a step's function. Notifications on
@@ -1174,7 +1178,7 @@ fence time and the switches allow (`configure_notifications` option `streams`, t
 
 | Function | Returns |
 |---|---|
-| `stream_append(p_task_id, p_epoch, p_lease_token, p_seq int, p_chunks jsonb)` | `(status, first_position bigint, last_position bigint)`: `stored` or `lease_lost`. 1 to 1,000 chunks, each a JSON value of at most 64 KiB, at most 1 MiB in all. Worker |
+| `stream_append(p_task_id, p_epoch, p_lease_token, p_seq int, p_try int, p_chunks jsonb)` | `(status, first_position bigint, last_position bigint)`: `stored` or `lease_lost`. 1 to 1,000 chunks, each a JSON value of at most 64 KiB, at most 1 MiB in all. `p_try` the try of the call at `p_seq` within the attempt, from 1. Worker |
 | `stream_read(p_task_id uuid, p_after bigint default -1, p_limit int default 100)` | `setof (position, epoch, seq, value, created_at, first_position)`: positions after `p_after` in order, and the oldest still stored, so a reader whose cursor is behind it knows the gap. No lease. Worker, producer, observer |
 | `stream_channel(p_task_id uuid)` | `(channel text, enabled boolean)`. Worker, producer, observer |
 | `watch_stream(p_task_id uuid, p_ms int)` | `text`: the task's state or `not_found`. Locks the task row `FOR SHARE`, then records a watch until `ripresa.fence_now()` plus `p_ms` (1,000 to 600,000). Subscribe, watch, read, as for results (**Notifications**). Worker, producer, observer |
@@ -1182,23 +1186,26 @@ fence time and the switches allow (`configure_notifications` option `streams`, t
 **Budgets.** `ripresa.budgets (id, scope, owner, key, unit, budget_limit, spent, reserved, overrun,
 currency, created_at, updated_at)`: `scope` `task`, `tree` (the root's: every descendant) or
 `key`; `unit` `tokens`, `cost` (integer micro-units of `currency`), `model_calls` or `tool_calls`;
-`spent + reserved <= budget_limit` at every commit unless an overrun was settled.
+no reservation takes `spent + reserved` past `budget_limit`, and only a settled overrun or an
+administrator's lower limit leaves it past.
 `ripresa.budget_holds (task_id, seq, budget_id, epoch, amount)`. Enqueue and spawn take the option
-`budgets` (`[{"scope": "task" | "tree", "unit", "limit"}]`). Whatever ends an attempt charges the
-holds of its epoch in full, in that transaction (a trigger, `WHEN` the task's `budget_held` flag is
-set).
+`budgets` (`[{"scope": "task" | "tree", "unit", "limit"}]`). Whatever ends an attempt charges
+every hold of its epoch in full, summed by budget, the budgets locked in id order, in that
+transaction (a trigger, `WHEN` the task's `budget_held` flag is set). A key budget is never
+deleted with a task.
 
 | Function | Returns |
 |---|---|
-| `put_budget(p_key text, p_unit text, p_options jsonb default '{}')` | the budget's row. Options `limit`, `currency`, `on_behalf_of`, `reason`. Producer, administrator; audited (`put_budget`) |
+| `put_budget(p_key text, p_unit text, p_options jsonb default '{}')` | the budget's row. Options `limit`, `currency`, `on_behalf_of`, `reason`. A limit change keeps `spent`, `reserved` and the holds. Producer, administrator; audited (`put_budget`) |
 | `budget_reserve(p_task_id, p_epoch, p_lease_token, p_seq int, p_amounts jsonb, p_keys text[] default '{}')` | `(status, unit, key)`: `reserved`, `exists`, `exhausted` (the first budget in id order without room; nothing reserved) or `lease_lost`. Charges the task's own budgets, its root's tree budgets and the key budgets in `p_keys`, of the units in `p_amounts` (`{"<unit>": n}`), all or nothing, locking them `FOR NO KEY UPDATE` in id order. A key budget committed after the call's snapshot isn't charged by it (it applies from the next call). Worker |
-| `budget_settle(p_task_id, p_epoch, p_lease_token, p_seq int, p_usage jsonb)` | `settled` or `lease_lost`: the call's holds go to `spent` at the usage given, a unit not given at its whole reservation; usage past a reservation is added to `spent` and `overrun`. SDKs send it with the call's `put_checkpoint` in one transaction. Worker |
+| `budget_settle(p_task_id, p_epoch, p_lease_token, p_seq int, p_usage jsonb)` | `settled` or `lease_lost`: the call's budgets locked in id order, its holds go to `spent` at the usage given, a unit not given at its whole reservation; usage past a reservation is added to `spent` and `overrun`. SDKs send it with the call's `put_checkpoint` in one transaction. Worker |
 | `budget_status(p_key text)` | `(unit, budget_limit, spent, reserved, overrun, currency)`. Observer, administrator |
 
 **Approvals.** `decide(p_task_id uuid, p_name text, p_decision text, p_options jsonb default '{}')`
-→ `(status, delivery)`: as the producer's `send` to topic `ripresa:approval:<p_name>` with the
-message `{"decision": "approve" | "reject", "by", "on_behalf_of", "reason", "data", "decided_at"}`,
-or `already_decided` while a decision for that name waits unreceived. `p_decision` `approve` or
+→ `status`: `delivered` (the task was waiting on `ripresa:approval:<p_name>`, and the wait is
+resolved with the message `{"decision": "approve" | "reject", "by", "on_behalf_of", "reason",
+"data", "decided_at"}` in this transaction, as `send` delivers to a waiting receiver),
+`not_waiting` (no such wait is open: nothing is queued), `finished` or `not_found`. `p_decision` `approve` or
 `reject`; options `on_behalf_of`, `reason`, `data` (at most 64 KiB). Producer, administrator;
 audited (`approve`, `reject`; never `data`). Both forms of `send` refuse a topic starting `ripresa:`
 with `22023`.
@@ -1206,18 +1213,24 @@ with `22023`.
 **SDK rules.**
 
 1. A model or tool call is a step whose value is `{"ok": {"call": "model" | "tool", "request":
-   "sha256:<hex>", "usage": {...}, "tries": n, "result": <value>}}`, `request` the SHA-256 of the
-   request's RFC 8785 canonical JSON. A replay whose request hashes otherwise quarantines the task as
+   "sha256:<hex>", "request_v": n, "usage": {...}, "tries": n, "result": <value>}}`, `request` the
+   SHA-256 of the RFC 8785 canonical JSON of the request, or, for an integration, of its typed
+   projection version `request_v` of what the provider receives (no runtime objects, timestamps or
+   credentials). A replay whose request hashes otherwise quarantines the task as
    `nondeterminism` (equal `replayed` and `recorded`, message `request changed`). The hash appears
    in no name, span, metric, log record or error.
 2. A turn's read of a log is a step named `ripresa:log_read`, value `{"ok": {"log", "from", "to"}}`;
-   a replay reads that range. Entries cached by a worker are those an append answered `stored` or
-   `exists` for, or a read returned.
-3. A call under a budget reserves before it runs (a token or cost budget requires `max_tokens`),
-   and settles in the transaction that records it; a try that fails is settled before the next
+   a replay reads that range. Entries cached by a worker are those an append answered `stored`
+   for, those a read returned, and, on `exists`, the committed entries at those positions (never
+   the values the repeat sent).
+3. A call under a budget reserves before each try (a token or cost budget requires `max_tokens`
+   and a proven upper bound of the input tokens; without one the call is refused before it takes a
+   `seq`, `budget_unbounded`), and settles in the transaction that records it; a try that fails is settled before the next
    reserves; `exhausted` raises the SDK's budget error before the call, recorded like any step
    failure the handler survives.
 4. An approval is a `receive` on `ripresa:approval:<name>` with the handler's timeout (section
    "Waits, mailboxes and child workflows (E06)", SDK rules).
-5. A stream's chunks carry the attempt's epoch; a reader presenting them to a person restarts a
-   call's output when its chunks come from a later epoch.
+5. A stream's chunks carry `(run, seq, epoch, try)`; a reader presenting them to a person restarts
+   a call's output (the call is `(run, seq)`) when its chunks come from a later try (a later epoch,
+   or the same epoch and a greater try). A stream append is a short transaction of its own, never
+   open around the provider call.

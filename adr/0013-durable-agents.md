@@ -1,6 +1,6 @@
 # ADR 0013 · Durable agents: a message log a turn reads a window of, streams by position under the row lock, budgets charged in full when an attempt ends
 
-**Status:** proposed (E22): design round 1, for GPT-6 Astra's review · **Date:** 2026-11-06 ·
+**Status:** proposed (E22): design round 2, after Astra's review of round 1, for her review · **Date:** 2026-11-07 ·
 **Epic:** E22 · **Design:** [agents](../docs/design/agents.md) · **Contract:** "Durable AI agents
 (E22)" (draft) · **Models:** `specs/AgentBudget.tla`, `specs/StreamCursor.tla`
 
@@ -18,23 +18,33 @@ context, so the question is what a resume should read, not how fast it reads eve
 
 - **Model and tool calls are steps** whose value records the request's SHA-256 over its RFC 8785
   canonical JSON, the usage and the response. E11's identity (seq, kind, name) is unchanged; a
-  replay whose request hashes differently is nondeterminism, never a cache miss or a new step.
+  replay whose request hashes differently is nondeterminism, never a cache miss or a new step. An
+  integration hashes a typed, versioned projection of what the provider receives, never its
+  framework's cache key (which holds runtime objects and fresh timestamps).
 - **A task's conversation is an append-only log** (`ripresa.log_entries`, keyed by task, log name
   and a dense position), which `continue_as_new` keeps. Appends are lease-owned durable operations
   of kind `log` whose checkpoint holds positions, not values. A turn is a run; it reads the window
   it needs through a step that records the range, which a replay reads again from a worker-local
   cache of immutable entries or the table. A resumed turn reads its few checkpoints and its window:
-  6.6 ms with the last 40 messages of 20 KB on the prototype, 0.4 ms with none.
+  6.6 ms with the last 40 messages of 20 KB on the prototype, 0.4 ms with none: reads only, so the
+  SDK's replay fast path and a claim-to-next-call benchmark are release gates.
 - **Positions are taken under the task row lock, in a statement after it**, by the log and by
   streams alike, so they are dense and commit in position order: a reader's keyset cursor never
   skips or repeats, at every isolation level, and a stale REPEATABLE READ appender conflicts
-  (`40001`). A stream is a ring of the newest chunks whose readers see its head and report a gap;
+  (`40001`). A log, never trimmed, takes the greatest position plus one; a stream takes its
+  positions from a per-task head row no trim removes, which every append locks and updates, since
+  its ring deletes the rows a stale appender would otherwise conflict on (round 1's flaw, found by
+  Astra). A stream is a ring of the newest chunks whose readers see its head and report a gap;
   its notifications are opt-in per watch, like E07's result notifications.
 - **Budgets are rows reserved under row locks in id order and settled under the lease**; whatever
-  ends an attempt charges its unsettled reservations in full, so a crash, a lost lease or an
-  unknown outcome never undercounts. Overruns past a reservation are recorded and reported.
-- **Approvals are E06 receives** on reserved `ripresa:` topics, fed only by an audited `decide`;
-  `send` refuses those topics.
+  ends an attempt charges all its unsettled reservations in full, summed by budget, so a crash, a
+  lost lease or an unknown outcome never undercounts. A token or cost reservation is a proven
+  upper bound of the input (the provider's count of the same request where it has one) plus
+  `max_tokens`; a call with no proven bound is refused under such a budget. Overruns past a
+  reservation are recorded and reported. Every tool call an integration dispatches is a budgeted,
+  hashed tool call.
+- **Approvals are E06 receives** on reserved `ripresa:` topics, fed only by an audited `decide`,
+  which delivers only to an open wait; `send` refuses those topics.
 - **Names stay as they are**: step names already accept any UTF-8 text without NUL up to 255 bytes;
   a deterministic `fit_name` shortens longer framework names.
 - **Pydantic AI** gets a package of its own on the public durable-execution base, a callable
@@ -45,9 +55,12 @@ context, so the question is what a resume should read, not how fast it reads eve
 - An agent is written as turns: `continue_as_new` between them, a window read per turn. A long
   autonomous run in one framework call still replays its whole run; the SDK's replay path gets
   faster, and the integration may cut such runs into segments.
-- The engine gains three history tables (logs, stream chunks, budget holds) that retention, purge
-  and E17's moves handle like checkpoints, and a budgets table with an attempt-end trigger in the
-  style of flow control's.
+- The engine gains five task-owned history tables (log entries, the log directory and count,
+  stream chunks, the stream head) that retention, purge and E17's moves handle like checkpoints,
+  stream watches and budget holds with their own cleanup, and a budgets table with an attempt-end
+  trigger in the style of flow control's.
+- Token and cost budgets work in 1.0 only on providers with a proven input bound (OpenAI's
+  Responses API, Gemini on Vertex AI); call-count budgets work everywhere.
 - A shared budget serializes its reservations on one row: about 1,600 calls a second on the shared
   development machine, enough for thousands of agents; sharding is a later option.
 - `send` refusing `ripresa:` topics is the one change that must ship in 1.0 even if E22 moves to
@@ -57,7 +70,8 @@ context, so the question is what a resume should read, not how fast it reads eve
 
 Messages as checkpoints (reloaded on every resume, deleted by `continue_as_new`); the conversation
 in the continued payload or in one growing row; positions from a sequence (readers skip, shown on
-PostgreSQL and by the model); notifying every stream append; budgets on flow control's slot or
+PostgreSQL and by the model); stream positions from the retained rows (a trim lets a stale
+appender reuse one); an input estimate of bytes / 2 (not a bound); notifying every stream append; budgets on flow control's slot or
 admission counters (slots come back, admission overshoots); releasing a crashed call's reservation
 (undercounts); an approval as an unaudited `send`; a character-set or length change for step names
 (nothing needs it).
