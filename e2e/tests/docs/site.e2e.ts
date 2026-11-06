@@ -3,7 +3,7 @@
 // the Python API reference is generated from the SDK's docstrings.
 
 import { execFile } from 'node:child_process';
-import { cpSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
@@ -56,6 +56,28 @@ function decode(html: string): string {
     .replace(/&quot;/g, '"')
     .replace(/&#39;/g, "'")
     .replace(/&para;/g, '');
+}
+
+/** A copy of the site's configuration, hooks and pages in a scratch directory, built against this repository. */
+function siteCopy(): { dir: string; build: () => Promise<{ code: number; output: string }> } {
+  const dir = mkdtempSync(join(tmpdir(), 'ripresa-site-copy-'));
+  for (const part of ['mkdocs.yml', 'hooks', 'docs']) cpSync(join(SITE_DIR, part), join(dir, part), { recursive: true });
+  const config = readFileSync(join(dir, 'mkdocs.yml'), 'utf8').replace('paths: [../sdk/python/src]', `paths: [${JSON.stringify(join(REPO_ROOT, 'sdk', 'python', 'src'))}]`);
+  writeFileSync(join(dir, 'mkdocs.yml'), config);
+  const build = async (): Promise<{ code: number; output: string }> => {
+    try {
+      const { stdout, stderr } = await promisify(execFile)(
+        'uv',
+        ['run', '--project', SITE_DIR, '--frozen', '--offline', '--no-sync', 'mkdocs', 'build', '--strict', '-f', join(dir, 'mkdocs.yml'), '--site-dir', join(dir, 'build')],
+        { env: { ...process.env, RIPRESA_REPO: REPO_ROOT, NO_MKDOCS_2_WARNING: '1', UV_OFFLINE: '1' }, maxBuffer: 64 * 1024 * 1024, timeout: 240_000 },
+      );
+      return { code: 0, output: stdout + stderr };
+    } catch (error) {
+      const e = error as { code?: number; stdout?: string; stderr?: string };
+      return { code: typeof e.code === 'number' ? e.code : 1, output: (e.stdout ?? '') + (e.stderr ?? '') };
+    }
+  };
+  return { dir, build };
 }
 
 test.describe('docs: the site', () => {
@@ -124,25 +146,9 @@ test.describe('docs: the site', () => {
   });
 
   test('a warning fails the build: a broken link, and a copy of a mounted file', { timeout: 280_000 }, async () => {
-    const copy = mkdtempSync(join(tmpdir(), 'ripresa-site-copy-'));
-    const run = async (): Promise<{ code: number; output: string }> => {
-      try {
-        const { stdout, stderr } = await promisify(execFile)(
-          'uv',
-          ['run', '--project', SITE_DIR, '--frozen', '--offline', '--no-sync', 'mkdocs', 'build', '--strict', '-f', join(copy, 'mkdocs.yml'), '--site-dir', join(copy, 'build')],
-          { env: { ...process.env, RIPRESA_REPO: REPO_ROOT, NO_MKDOCS_2_WARNING: '1', UV_OFFLINE: '1' }, maxBuffer: 64 * 1024 * 1024, timeout: 240_000 },
-        );
-        return { code: 0, output: stdout + stderr };
-      } catch (error) {
-        const e = error as { code?: number; stdout?: string; stderr?: string };
-        return { code: typeof e.code === 'number' ? e.code : 1, output: (e.stdout ?? '') + (e.stderr ?? '') };
-      }
-    };
+    await syncSite();
+    const { dir: copy, build: run } = siteCopy();
     try {
-      await syncSite();
-      for (const part of ['mkdocs.yml', 'hooks', 'docs']) cpSync(join(SITE_DIR, part), join(copy, part), { recursive: true });
-      const config = readFileSync(join(copy, 'mkdocs.yml'), 'utf8').replace('paths: [../sdk/python/src]', `paths: [${JSON.stringify(join(REPO_ROOT, 'sdk', 'python', 'src'))}]`);
-      writeFileSync(join(copy, 'mkdocs.yml'), config);
       expect((await run()).code, 'the unchanged copy builds').toBe(0);
 
       writeFileSync(join(copy, 'docs', 'index.md'), readFileSync(join(copy, 'docs', 'index.md'), 'utf8') + '\nSee [the missing page](no-such-page.md).\n');
@@ -156,6 +162,62 @@ test.describe('docs: the site', () => {
       expect(copied.code).not.toBe(0);
       expect(copied.output).toContain('mounted files have no copy');
     } finally {
+      rmSync(copy, { recursive: true, force: true });
+    }
+  });
+
+  // Review B1: a link was enough to publish any file under source/, symlinks followed.
+  test('a link publishes only public files: private trees, research, symlinks and the outside world fail the build', { timeout: 280_000 }, async () => {
+    await syncSite();
+    const id = `ripresa-docs-canary-${process.pid}-${Date.now()}`;
+    const outside = mkdtempSync(join(tmpdir(), 'ripresa-outside-'));
+    writeFileSync(join(outside, 'secret.txt'), `CANARY outside ${id}\n`);
+    const made: string[] = [];
+    const dirsMade: string[] = [];
+    const canary = (path: string): string => {
+      const parent = join(REPO_ROOT, path, '..');
+      if (!existsSync(parent)) {
+        mkdirSync(parent, { recursive: true });
+        dirsMade.push(parent);
+      }
+      writeFileSync(join(REPO_ROOT, path), `CANARY ${path}\n`);
+      made.push(join(REPO_ROOT, path));
+      return path;
+    };
+    const link = (path: string, to: string): string => {
+      symlinkSync(to, join(REPO_ROOT, path));
+      made.push(join(REPO_ROOT, path));
+      return path;
+    };
+    const { dir: copy, build: run } = siteCopy();
+    try {
+      const refused = [
+        canary(`.empryo/${id}.txt`),
+        canary(`research/${id}.txt`),
+        canary(`.worktrees/${id}.txt`),
+        link(`${id}-escape.txt`, join(outside, 'secret.txt')),
+        // A symlink inside a public tree, to a private file.
+        link(`e2e/tests/docs/${id}-link.txt`, join(REPO_ROOT, `.empryo/${id}.txt`)),
+        // git's own files, and a path that climbs out of the repository.
+        '.git/HEAD',
+        `../${id}-nowhere.txt`,
+      ];
+
+      const index = join(copy, 'docs', 'index.md');
+      writeFileSync(index, readFileSync(index, 'utf8') + '\n' + refused.map((p, i) => `[canary ${i}](../../${p})`).join('\n') + '\n');
+      const result = await run();
+      expect(result.code, result.output).not.toBe(0);
+      for (const p of refused.filter((r) => !r.startsWith('../'))) {
+        expect(result.output, `the build names the link to ${p}`).toContain(`links to '../../${p}', which the site doesn't publish`);
+      }
+      expect(result.output).toContain(`links to '../../../${id}-nowhere.txt', which the site doesn't publish: it leads outside the repository`);
+      // Nothing of any canary reached the build.
+      const leaked = existsSync(join(copy, 'build')) ? files(join(copy, 'build')).filter((f) => !statSync(f).isDirectory() && readFileSync(f, 'utf8').includes('CANARY')) : [];
+      expect(leaked).toEqual([]);
+    } finally {
+      for (const path of made) rmSync(path, { force: true });
+      for (const path of dirsMade.reverse()) rmSync(path, { recursive: true, force: true });
+      rmSync(outside, { recursive: true, force: true });
       rmSync(copy, { recursive: true, force: true });
     }
   });

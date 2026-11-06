@@ -32,6 +32,21 @@ a mounted file into a link to its page, a link to any other file that isn't Mark
 model) into a link to that file served under `source/`, and a link to Markdown the site doesn't
 show into its text and repository path. A link to nothing fails the build.
 
+**What the site publishes.** Every linked path is resolved, symlinks included, before anything is
+copied. Only files in the public source trees are served under `source/`: `bench/`, `cli/`,
+`conformance/`, `docs/`, `e2e/`, `scripts/`, `sdk/`, `specs/` and `sql/` (`PUBLIC` in the hook).
+The build fails, naming the page and the link, on a link
+
+- that leads outside the repository, by `../` or through a symlink;
+- into a private part of it, at any depth: `.empryo/`, `.worktrees/`, `.git/`, any other name that
+  starts with a dot, `node_modules/`, `__pycache__/`;
+- to a file outside the public trees that isn't Markdown (`research/`, `epics/`, `adr/`, the
+  top-level files): these trees aren't published;
+- to a symlink, even one that stays in a public tree: link to the file itself.
+
+A link to Markdown outside the public trees (an ADR, an epic, a research report) still shows as its
+text and path, and publishes nothing of the file.
+
 ## Samples
 
 Every fenced code block on a page is a sample, and every sample is either tested or illustrative,
