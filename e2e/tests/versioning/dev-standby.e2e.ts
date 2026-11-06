@@ -1,13 +1,14 @@
 // scripts/dev-standby.sh leaves no replication slot behind (E11 engine round 1b review, B1): a start
 // that fails or is interrupted after it reserved its slot stops the standby it started, drops the
 // slot and removes the copy by itself, with no `stop`; a slot it didn't create it never drops. Each
-// case runs the script against a scratch primary of the test's own (scratch-postgres.ts), never the
-// shared servers. The interrupted cases hold the script inside a step with a wrapper in a bin
-// directory of their own: pg_basebackup at 32 kB/s, or pg_ctl staying in `start` after the standby
-// is up.
+// run names its slot for itself (round 1c review, B1), so one interrupted after the primary created
+// the slot but before psql returned still drops it. Each case runs the script against a scratch
+// primary of the test's own (scratch-postgres.ts), never the shared servers. The interrupted cases
+// hold the script inside a step with a wrapper in a bin directory of their own: pg_basebackup at
+// 32 kB/s, pg_ctl staying in `start` after the standby is up, or psql pausing once the slot exists.
 
 import { type ChildProcess, execFileSync, spawn } from 'node:child_process';
-import { chmodSync, existsSync, mkdtempSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 import pg from 'pg';
@@ -141,14 +142,58 @@ test.describe('scripts/dev-standby.sh leaves no slot behind (E11 engine round 1b
     });
   });
 
-  test("a slot already there is not the run's: start refuses and leaves it", OPTS, async () => {
+  test('SIGTERM to the script once the primary created the slot, before psql returned: no slot and no copy (round 1c review, B1)', OPTS, async () => {
     test.skip(bin === undefined, NO_PG);
     await withPrimary(async (primary, standbyDir) => {
-      await primary.sql("select pg_create_physical_replication_slot('ripresa_dev_standby', true)");
+      const marker = join(primary.dir, 'reserved');
+      const real = join(bin as string, 'psql');
+      // Widens the window between the slot's creation on the primary and the script's next step.
+      const pausing = wrapped(primary.dir, 'psql', `"${real}" "$@"; rc=$?\ncase "$*" in *pg_create_physical_replication_slot*) touch "${marker}"; sleep 3 ;; esac\nexit $rc`);
+      const run = script(primary, 'start', { bin: pausing, port: await freePort(), dir: standbyDir });
+      await waitUntil(() => (existsSync(marker) ? true : undefined), 'the slot created, psql not yet returned', { timeoutMs: 60_000 });
+      expect((await slots(primary)).length).toBe(1);
+      process.kill(run.child.pid as number, 'SIGTERM');
+      const result = await run.done;
+      expect(result.code, result.out).toBe(143);
+      expect(await slots(primary), result.out).toEqual([]);
+      expect(existsSync(standbyDir), result.out).toBe(false);
+    });
+  });
+
+  test("another run's inactive slot: start reports it with the statement that drops it, and start and stop leave it", OPTS, async () => {
+    test.skip(bin === undefined, NO_PG);
+    await withPrimary(async (primary, standbyDir) => {
+      const other = 'ripresa_dev_standby_other_run';
+      await primary.sql(`select pg_create_physical_replication_slot('${other}', true)`);
+      const port = await freePort();
+      const started = await script(primary, 'start', { bin: bin as string, port, dir: standbyDir }).done;
+      expect(started.code, started.out).toBe(0);
+      expect(started.out).toContain(`postgres://ripresa:ripresa@127.0.0.1:${port}/postgres`);
+      expect(started.out).toContain(`inactive slot ${other} of another run`);
+      expect(started.out).toContain(`select pg_drop_replication_slot('${other}')`);
+      const own = readFileSync(join(standbyDir, 'dev-standby.slot'), 'utf8').trim();
+      expect(own).not.toBe(other);
+      expect((await slots(primary)).map((s) => s.split(' ')[0]).sort()).toEqual([own, other].sort());
+      const stopped = await script(primary, 'stop', { bin: bin as string, port, dir: standbyDir }).done;
+      expect(stopped.code, stopped.out).toBe(0);
+      expect(stopped.out).toContain(`inactive slot ${other} of another run`);
+      expect(await slots(primary), stopped.out).toEqual([other]);
+    });
+  });
+
+  test("a start while another holds the copy's lock refuses: no slot, and the copy and lock stay", OPTS, async () => {
+    test.skip(bin === undefined, NO_PG);
+    await withPrimary(async (primary, standbyDir) => {
+      // A live start's lock (this process stands in for it) and its copy in the making.
+      mkdirSync(`${standbyDir}.lock`);
+      writeFileSync(join(`${standbyDir}.lock`, 'pid'), String(process.pid));
+      mkdirSync(standbyDir);
       const result = await script(primary, 'start', { bin: bin as string, port: await freePort(), dir: standbyDir }).done;
-      expect(result.code, result.out).not.toBe(0);
-      expect(result.out).toContain('already has the slot');
-      expect(await slots(primary)).toEqual(['ripresa_dev_standby']);
+      expect(result.code, result.out).toBe(1);
+      expect(result.out).toContain('another start');
+      expect(await slots(primary)).toEqual([]);
+      expect(existsSync(standbyDir)).toBe(true);
+      expect(existsSync(`${standbyDir}.lock`)).toBe(true);
     });
   });
 
@@ -167,7 +212,10 @@ test.describe('scripts/dev-standby.sh leaves no slot behind (E11 engine round 1b
         await client.end();
       }
       await waitUntil(() => slotActive(primary), "the standby's walreceiver on the slot", { timeoutMs: 60_000 });
-      expect(await slots(primary)).toEqual(['ripresa_dev_standby active']);
+      const own = readFileSync(join(standbyDir, 'dev-standby.slot'), 'utf8').trim();
+      expect(own).toMatch(/^ripresa_dev_standby_[0-9]+_[0-9a-f]{8}$/);
+      expect(readFileSync(join(standbyDir, 'postgresql.auto.conf'), 'utf8')).toContain(`primary_slot_name = '${own}'`);
+      expect(await slots(primary)).toEqual([`${own} active`]);
       const stopped = await script(primary, 'stop', { bin: bin as string, port, dir: standbyDir }).done;
       expect(stopped.code, stopped.out).toBe(0);
       expect(await slots(primary), stopped.out).toEqual([]);
