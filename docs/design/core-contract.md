@@ -1031,6 +1031,110 @@ The barrier, `ripresa.xact_barrier(p_mark xid8, p_horizon xid8 default null, p_x
 
 Xids are compared through `age()`. The caller records the horizon in its own row and decides with a later statement. With `p_xids` false it stops after step 1. When it passes, every snapshot a backend took itself before the change committed is gone, and with `p_xids` true every transaction with an xid below the horizon has ended. A writer that missed the change can then still run only on an imported snapshot, and its xid is above the horizon. So each caller closes the REPEATABLE READ and SERIALIZABLE path of the writers it waits for: it refuses those levels (`25000`), or checks after the writer's xid is assigned as the drain signal does, or meets the change through a row under section 3's Snapshots rule.
 
+
 **A long transaction anywhere in the cluster keeps the barrier waiting** (decided after E11's engine round 1). A snapshot's xmin is the oldest xid running in the whole cluster, not in this database. So while a transaction that began before the mark is open in any database of the cluster (a forgotten prepared transaction included), every statement running in this database holds a `backend_xmin` at or before the mark, and a call whose step 1 finds one mid-statement doesn't pass: a drain stays `settling`, for as long as this database is busy and that transaction lasts, and so does E17's sealing, which waits through `xact_barrier` too. It is conservative: it never gives a false `empty`. A call that lands between this database's statements passes, and `waiting_for` names the local backend, not the transaction that holds its xmin back; `pg_snapshot_xmin(pg_current_snapshot())` at or before the mark says that one is still open.
 
 `RP004` (version drained): `enqueue`, `enqueue_many`, `spawn` and a schedule's occurrence of a drained `(queue, task, version)`, and `continue_as_new` into a drained version, given or kept, raise it with nothing written. A repeated idempotency key still returns its task. The schedules job quarantines a schedule whose occurrence meets it. SDKs map it to their drained error (stored type `version_drained`, not retryable); on the application's own connection, inside its transaction, they raise it without retrying. A drain applies to the enqueues whose snapshot sees it; its report waits for the others. At REPEATABLE READ and SERIALIZABLE, whose snapshot may be imported from another transaction, every drain check (enqueue's and `continue_as_new`'s) first reads the drain signal. It makes sure the transaction has its xid, then compares `pg_sequence_last_value('ripresa.drain_signal')`, a sequence each drain advances before it commits under `ripresa.drain_ack`'s row lock, with `drain_ack`'s value as its snapshot reads it. It raises `40001` with nothing written when they differ, which they do whenever a drain committed after the snapshot (and, until `tick` catches up, after a drain rolled back or a crash). READ COMMITTED checks read neither. The check fails closed: the install takes the sequence's first value, so the two start equal at 1, and a null on either side (as PostgreSQL 18's `pg_sequence_last_value` returns to a caller without the sequence's privileges; the check runs as the owner) raises `40001` too. `tick` calls `ripresa.catch_up_drain_signal()` after its jobs: when the two differ it takes `drain_ack`'s row with `SKIP LOCKED` (a drain holding it is in flight, and the next tick looks again) and writes the sequence's last value, read under that lock, where no drain is between its `nextval` and its commit. Neither the check nor the catch-up waits for anything; the check takes `RowExclusiveLock` on the sequence and `AccessShareLock` on `drain_ack` until its transaction ends, which only a migration altering or dropping either conflicts with (it runs under `lock_budget_ms`, "Upgrades and history (E17)").
+
+## Observability (E18)
+
+> **Draft, from E18's design round 3 (2026-11-02), for Astra's review: nothing here is built.** The
+> design and its measurements: [observability](observability.md); the decision: ADR 0012. Names
+> below are the 1.0 names of [observability](observability.md), 2.8.
+
+**Provenance.** Every write of `tasks.state` is one `UPDATE` (or the insert) that also writes
+`tasks.entered_by` and `tasks.entered_at`, and with them every column the transition changes
+(`failures`, `error`, `result`, `run`, `handler_version`): a writer never changes a task in two
+statements. `entered_at` is the transition's fence time. `entered_by` is, for a transition out of
+`running`, the ended attempt's outcome, the value written to `attempts.outcome` by the same call
+(`ripresa.end_running` writes both); for any other transition its operation: `create`, `promote`,
+`claim`, `park`, `admit`, `wake`, `deadline`, `cancel`, `resume`, or `quarantined` (a task
+quarantined while not running). A stream that adds a transition sets both in the same update.
+
+**Counts.** Every transition of a task writes one row to `ripresa.metric_deltas` in its own
+transaction and subtransaction, from an `AFTER ... FOR EACH ROW` trigger on `ripresa.tasks`: an
+insert (`-` → state, op `create`), an update of `state` or of the routing key, and the delete of a
+task that isn't final (state → `-`, op `delete`). A routing key that changes writes two rows, kind
+`out` on the old key and kind `in` on the new one, which move gauges and are never counted as a
+creation; a repair writes kind `repair`, which moves gauges only. The row holds the routing key, its
+kind, the two states, the op (`entered_by`), a cause (for op `failed`, `lost`, `deadline` or
+`quarantined`, the error's type when it is one of `lease_expired`, `deadline_exceeded`,
+`cancel_enforced`, `maintenance_error`, `missing_child`, `corrupt_checkpoint`, `cancelled`,
+`nondeterminism`, `undecodable_checkpoint`, `value_profile`, `step_timeout`, `unknown_task`, else
+`error`; otherwise `''`), a latency in milliseconds (a claim: from `run_at` to `entered_at`; out of
+`running`: from the claim's `entered_at` to this one) and the writing transaction's top-level id.
+The delete of a final task isn't counted (retention and `purge` cost nothing), so finished counts
+are monotonic totals. The tables are internal; their numbers reach clients only through the
+functions below.
+
+**Snapshots.** The writer decides nothing and never waits; it meets no write conflict at any level
+(at SERIALIZABLE, predicate locks can still fail a cycle of SERIALIZABLE readers and writers of the
+deltas, as for any table). The `metrics` job folds in rounds. A round's seal reads the last delta id
+allocated, then takes a snapshot, the greatest delta id it sees and this database's running
+transactions (read as "Changing workflow code (E11)"'s barrier reads them, step 3), with its own
+transaction's xid when it held one as the job started; its batches lock, in id order, the deltas
+that snapshot sees (by the top-level transaction id each delta records) other than the sealing
+transaction's own, `FOR UPDATE SKIP LOCKED`, and delete exactly those, one statement a batch,
+keeping their sums in the run's memory; the run then writes each key's one live pending row of the
+round once (its flush: the key's new cumulative row inserted, the one it supersedes deleted); then
+it applies each key's pending row into a cut row of
+the round's generation, written once and never updated, and publishes the generation in
+`ripresa.metric_published` with the seal's time and the low-water mark, below which every delta is
+folded or aborted. A later seal moves that mark only once every recorded transaction has ended, the
+checking transaction's own counted as running, so a tick's own writes, or an application's before
+it calls `tick` in the same transaction, wait for a round that sees them committed. The published
+cut is the counts of the seal's snapshot. A default read reads
+the newest published generation and, per queue and routing key, the newest cut row at or below it,
+in one statement; an exact-now read adds each key's live pending row of the open round and the
+deltas from the low-water mark, in one statement, and answers only while fewer than 20,000 ids were allocated since
+that mark. The job runs at READ COMMITTED only, and skips inside a REPEATABLE READ or SERIALIZABLE
+transaction. So do the reads, for their bound: `metrics`, `demand`, `recount_metrics` and the
+per-key read E11's drain calls (`ripresa.metric_key_now`) each raise `25000` at REPEATABLE READ or
+SERIALIZABLE, before they read anything, and are VOLATILE, so their one statement takes a snapshot
+never older than the call; an imported snapshot exists only at those levels, so it is refused too.
+When built, they join section 3's isolation restrictions: they decide nothing, and a READ
+COMMITTED statement sees every generation, cut row and pending row committed before it began, so
+above the newest it can see it passes only rows committed while it runs and those of a transaction
+still open; the job runs at most once per transaction (below), and a run writes at most one
+generation and, per key, one pending, one cut and one directory row, so an open run costs a probe
+at most one entry it can't see, however many times its transaction calls `tick` and however long it
+stays open. A transaction another session holds keeps dead versions from vacuum, which cost these
+reads what they cost any read (section 7's envelope).
+
+**The `metrics` job** (number 80, after `retention`, section 8) runs at most once per transaction:
+the fold's row records the transaction whose run last wrote it, and a later call in the same
+transaction skips the job, `{"skipped": true, "reason": "ran_in_transaction", "next_due_at"}`
+(`next_due_at` now while a round is open), so `tick`'s report lists it among the skipped jobs; a
+savepoint rolled back takes the mark with the run's writes. A run seals at most once and publishes
+at most once. Each batch is one step of the open round (seal; fold 99 deltas, deleted, their sums
+kept in the run's memory, 100 rows; the run's flush, at most 248 keys a batch, two rows a key, once
+per run when the round's fold ends or the run stops; apply at most 165 keys, three rows a key;
+publish), at most 500 rows with its own whatever one key's share of the round, the time budget
+checked between batches (the first batch always), the flush the run owes counted against it at its
+measured cost a key, and a run's keys at most 2,480; no exception scope; `next_due_at` now while a
+round is open, else `null`; report `folded`, `flushed`, `applied`, `published`. A round with
+nothing new publishes only when the published cut is more than 10 s old.
+
+| Function | Returns | Bounds | Roles |
+|---|---|---|---|
+| `metrics(p_queue text default null, p_histograms boolean default true, p_fresh boolean default false)` | `setof (name text, queue text, label text, le double precision, value double precision)`: one row per sample of [observability](observability.md) 2.8's engine metrics, as of the published cut (`ripresa_metrics_age_seconds`), or with `p_fresh` for its own snapshot when it can (`ripresa_metrics_exact` 1), else the published cut (`ripresa_metrics_exact` 0) | READ COMMITTED only (`25000` otherwise, before reading); one index probe per queue and per routing key in scope, one live entry each whatever other sessions pin; one `tasks_ready` probe per routing key with ready tasks (section 7's envelope); no delta; with `p_fresh`, at most 20,000 delta entries and the open round's pending rows | observer and administrator |
+| `demand(p_queue text, p_cap int default 10000)` | `(ready bigint, running bigint, counts_as_of timestamptz, counts_exact boolean, due bigint, due_as_of timestamptz, due_unknown boolean, oldest_ready_age_ms bigint)` for one queue, each field exact only for its own time: `ready` and `running` from one source, the published cut (`counts_as_of` its seal time) or the counts (`counts_as_of` the read's fence time, `counts_exact` false when `ready` reached `p_cap`); `due` counts its scheduled tasks whose `run_at` has passed and its waiting tasks whose wait timed out, which no worker's `tick` has moved yet, as of `due_as_of`; `due_unknown` when a walk stopped at `p_cap` with entries still due, `due` then a lower bound, never an exact 0 | READ COMMITTED only (`25000` otherwise, before reading); the published cut while it is less than 10 s old, else `tasks_ready` counted to `p_cap` and the running set; `due` along `tasks_scheduled` and `waits_deadline` from their heads, global and in due order, due entries only, to `p_cap` each, each checked for its queue | observer and administrator |
+| `explain(p_task_id uuid)` | `jsonb` or `NULL`: `{"task_id", "state", "reason", "since", "facts", "next", "message"}`, `reason` one of [observability](observability.md) 2.5's codes, chosen from the task's row (`entered_by`, `entered_at`) and its current attempt, deadlines and `tick`'s own precedence first, never from a surviving checkpoint; `ready.worker_unknown` when the worker scan reached its cap; draining workers serve nothing | `task_detail`'s reads plus live, non-draining registrations of its queue (to 1,000), its limit's free slot, tasks ahead (to 1,000), open children (to 1,000) and one job's due head: within `cli_scan_rows()`; the operator reads' planner settings | observer and administrator |
+| `recount_metrics(p_queue text, p_options jsonb default '{}')` | `setof (task text, version int, state text, was bigint, now bigint)`, the corrections it inserted, as deltas of kind `repair` | READ COMMITTED only: raises `25000` at REPEATABLE READ or SERIALIZABLE before reading anything; its first statement writes the queue's row in `ripresa.metric_repairs` and holds it to commit, so a concurrent repair of the queue waits for it; its second, one statement, compares the queue's live tasks with each key's newest cut row of any generation, the open round's live pending row and every visible delta from the low-water mark, in its own snapshot, and inserts the corrections; options `on_behalf_of`, `reason`; audited | administrator |
+
+None of them returns a payload, header, result or checkpoint value; `explain` gives an error's type,
+its value-free fields and its message cut at 500 characters.
+
+**SDK rules.** An SDK with OpenTelemetry present writes the W3C `traceparent` and `tracestate`
+headers of the current span on every task it creates (unless the caller set them); trace context
+never makes an enqueue fail and is never truncated: when the caller's headers and both would pass
+16,384 bytes as JSON text, it drops `tracestate` whole, then `traceparent`, leaves the caller's
+headers as they are, logs a warning and counts it (`ripresa.client.trace_context.dropped`). It makes each
+attempt's span a child of the context in those headers, marks a step answered from its checkpoint
+with `ripresa.step.replayed = true`, and puts no value in any span, attribute, event, link, status or
+metric. A failure records the exception's type (`error.type`, one `exception` event with
+`exception.type` only) and, for Ripresa's own errors, `ripresa.error.code`; never the exception's
+message or traceback, whatever `debug_values` says, which governs logs only. With OpenTelemetry
+absent it does nothing at all. Its log records carry `ripresa_task_id`,
+`ripresa_epoch`, `ripresa_worker_id` and, under a valid span context, recording or not, `otelTraceID`
+and `otelSpanID` (with `otelTraceSampled` false for a non-recording one), as [observability](observability.md) 2.7's S1 filter gives them.
