@@ -162,6 +162,42 @@ test.describe('export_page: bounds and one snapshot per task', () => {
     await x.commit();
   });
 
+  test('task_ids with before_id: every member of the filter is a condition, so the list keeps only the ids below the bound (round 1b review, S1)', async ({ db, sessions }) => {
+    const e = await Engine.open(db);
+    const [lo, mid, hi] = [await e.enqueue('q', 'job', {}), await e.enqueue('q', 'job', {}), await e.enqueue('q', 'job', {})].sort();
+    const ended = async (filter: Record<string, unknown>, limit = 100) => {
+      const ids: string[] = [];
+      let after: unknown = null;
+      for (let i = 0; i < 10; i++) {
+        const p = await exportPage(e, { which: 'all', ...filter }, after, limit);
+        ids.push(...p.lines.filter((l) => l.type === 'end').map((l) => l.task_id as string));
+        after = p.page.next;
+        if (after === null) return ids;
+      }
+      throw new Error('the export never ended');
+    };
+    // The id itself: the bound is exclusive.
+    expect(await ended({ task_ids: [mid], before_id: mid })).toEqual([]);
+    // Ids on both sides of the bound: those below it, highest first, in one call or in pages of one.
+    expect(await ended({ task_ids: [lo, mid, hi], before_id: mid })).toEqual([lo]);
+    expect(await ended({ task_ids: [hi, lo, mid], before_id: hi }, 1)).toEqual([mid, lo]);
+    expect(await ended({ task_ids: [lo, mid], before_id: hi })).toEqual([mid, lo]);
+    // A task read across two calls under that filter, a listed id above the bound left out.
+    const { id } = await bigTask(e, 'big');
+    let above = await e.enqueue('big', 'job', {});
+    while (above <= id) above = await e.enqueue('big', 'job', {});
+    const filter = { task_ids: [above, id], before_id: above, which: 'all' };
+    const x = await inTransaction(sessions, 'exporter', 'isolation level repeatable read read only');
+    const first = await firstPage(x, id, filter);
+    expect(first.lines[0]).toMatchObject({ type: 'task', task_id: id });
+    const second = await exportPage(x, filter, first.page.next);
+    expect(second.page).toMatchObject({ next: null });
+    const all = [...first.lines, ...second.lines];
+    expect(kinds(all)).toEqual(['task', 'attempt', ...Array.from({ length: 33 }, (_, i) => `checkpoint:${i}`), 'end']);
+    expect(all.at(-1)).toEqual({ type: 'end', task_id: id, attempts: 1, checkpoints: 33, wait_results: 0 });
+    await x.commit();
+  });
+
   test("a task that doesn't fit what is left of a call is left whole to the next, which starts with it", async ({ db, sessions }) => {
     const e = await Engine.open(db);
     const { id: big } = await bigTask(e);

@@ -43,8 +43,9 @@ begin
 end $$;
 
 -- The selection's next candidate after p_key on p_path, read with one probe, or a few when the live
--- walk moves from one structure to the next. Paths: list (the filter's task_ids, highest first, each
--- by id; o_task null for an id that names no task); ids (every task, by id downwards from before_id,
+-- walk moves from one structure to the next. Paths: list (the filter's task_ids below before_id when
+-- it is given, as every member of the filter is a condition, highest first, each by id; o_task null
+-- for an id that names no task); ids (every task, by id downwards from before_id,
 -- newest first); and the live tasks of a (queue, task), through the version inventory's index
 -- (versions: by version, state and id), then tasks_ready (ready: by version and claim order), then
 -- the running set (running: by id, filtered row by row). done: nothing is left. o_key is the
@@ -71,7 +72,8 @@ begin
   loop
     if o_path = 'list' then
       select (e.value #>> '{}')::uuid into v_id from jsonb_array_elements(p_filter -> 'task_ids') as e
-      where v_key is null or (e.value #>> '{}')::uuid < (v_key ->> 0)::uuid
+      where (v_key is null or (e.value #>> '{}')::uuid < (v_key ->> 0)::uuid)
+        and (p_filter ->> 'before_id' is null or (e.value #>> '{}')::uuid < (p_filter ->> 'before_id')::uuid)
       limit 1;
       if v_id is null then
         o_path := 'done';
