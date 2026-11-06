@@ -1030,9 +1030,11 @@ Xids are compared through `age()`. The caller records the horizon in its own row
 
 ## Observability (E18)
 
-> **Draft, from E18's design round 3 (2026-11-02), for Astra's review: nothing here is built.** The
-> design and its measurements: [observability](observability.md); the decision: ADR 0012. Names
-> below are the 1.0 names of [observability](observability.md), 2.8.
+> **Provenance and Counts are final (E18's build round 1a); from Snapshots on, the section is a
+> draft for round 1b (the fold in rounds, the reads, the repair), with section 3's isolation
+> restrictions of its four reads.** The design and its measurements:
+> [observability](observability.md); the decision: ADR 0012. Names below are the 1.0 names of
+> [observability](observability.md), 2.8.
 
 **Provenance.** Every write of `tasks.state` is one `UPDATE` (or the insert) that also writes
 `tasks.entered_by` and `tasks.entered_at`, and with them every column the transition changes
@@ -1041,7 +1043,12 @@ statements. `entered_at` is the transition's fence time. `entered_by` is, for a 
 `running`, the ended attempt's outcome, the value written to `attempts.outcome` by the same call
 (`ripresa.end_running` writes both); for any other transition its operation: `create`, `promote`,
 `claim`, `park`, `admit`, `wake`, `deadline`, `cancel`, `resume`, or `quarantined` (a task
-quarantined while not running). A stream that adds a transition sets both in the same update.
+quarantined while not running). The column holds each name as a one-byte code of that closed
+vocabulary (`ripresa.entered_code`, `ripresa.entered_name`; a CHECK refuses any other). An attempt
+ends only in `ripresa.end_running` (or `tick`'s `running` job, which takes the outcome and
+`entered_by` from one column), and `scripts/check-sql.sh` refuses an update of `tasks.state` without
+`entered_by` and `entered_at` in the same statement. A stream that adds a transition sets both in
+the same update.
 
 **Counts.** Every transition of a task writes one row to `ripresa.metric_deltas` in its own
 transaction and subtransaction, from an `AFTER ... FOR EACH ROW` trigger on `ripresa.tasks`: an
@@ -1056,8 +1063,12 @@ kind, the two states, the op (`entered_by`), a cause (for op `failed`, `lost`, `
 `error`; otherwise `''`), a latency in milliseconds (a claim: from `run_at` to `entered_at`; out of
 `running`: from the claim's `entered_at` to this one) and the writing transaction's top-level id.
 The delete of a final task isn't counted (retention and `purge` cost nothing), so finished counts
-are monotonic totals. The tables are internal; their numbers reach clients only through the
-functions below.
+are monotonic totals. A transition out of `running` whose writer left the claim's `entered_by` is
+recorded with op `unknown` (a bug: the engine's tests fail on any). `TRUNCATE ripresa.tasks`
+empties the deltas too. A delta is outside the tick's batch bound (section 8, rule f), at most two
+a transition. The tables are internal; their numbers reach clients only through the functions
+below. Every live gauge summed from the deltas equals the table in every snapshot (invariant M1,
+`docs/spec/invariants.md`).
 
 **Snapshots.** The writer decides nothing and never waits; it meets no write conflict at any level
 (at SERIALIZABLE, predicate locks can still fail a cycle of SERIALIZABLE readers and writers of the
