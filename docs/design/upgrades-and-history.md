@@ -916,8 +916,8 @@ would wait for the bucket's end; those are deleted row by row, by a bounded curs
   list one table (round 4) the seek is one descent of one index, so at most that; the build's
   idle-pass test measures it.
 - **What it costs.** Each row-deleted task costs what L1's retention costs per task: a heap and
-  index delete for the task row and every history row (the finished tables' id, `parent_id` and due
-  indexes, the history tables' keys), their WAL (about 14 KB a task in the layouts' model, with
+  index delete for the task row and every history row (the finished tables' id and `parent_id`
+  indexes, its `retention_due` row, the history tables' keys), their WAL (about 14 KB a task in the layouts' model, with
   one attempt and two checkpoints, full-page images of cold pages dominating), and vacuum of the
   partitions it deleted from; the prototype's 100,000 narrow rows took 4.4 s. In proportion to
   the short-retention tasks alone: an install whose queues share one retention deletes nothing
@@ -950,8 +950,8 @@ candidates in it. The row-delete cursor (above) adds its row, one descent of the
 after deleting behind the cursor without VACUUM; the fence (round 4) adds nothing to a pass with
 nothing due. Without a maintainer the fallback's emptied marks and cursor keep it there: a
 bucket it emptied is never read again, so no pass walks what it deleted.
-Nothing in it depends on the history's size or the number of queues (the cursor's seek grows with
-the partition count, which the cap bounds), so it costs the same at 10M as at 2M: microseconds of
+Nothing in it depends on the history's size or the number of queues (round 4: the cursor's seek is
+one descent of `retention_due`, whatever the partition count), so it costs the same at 10M as at 2M: microseconds of
 server time (the 0.35 ms measured is the round trip on a loaded machine).
 What a retention job costs besides is the runner's fixed overhead shared by every job (its
 advisory lock and report: a whole idle `tick` reads 41 buffers on `main` today).
@@ -1858,9 +1858,14 @@ checked only by a report that changed privileges, and memberships not at all (ro
    exception after the role map's grant helper, allow-listed by name in `check-sql` (review F12).
    The maintainer's detach stays composed by the engine and executed by the client. *Recommended:
    adopt.*
-3. **The partition cap from a read's full lock footprint (round 3, S1):** the largest P with
-   `23 + 4P ≤ max_locks_per_transaction − 16` for `task(id)`, the widest read path, so 6 at the
-   default on every version, 22 at 128; no promise of fast-path residency on any version, and the
+3. **The partition cap from a read's full lock footprint (round 3, S1; round 4, S1-R3):** the
+   largest P with `F0 + 3P ≤ max_locks_per_transaction − 16` over every hot read path, history
+   reads and every index included, F0 = 29 for `wait_results`, the widest measured (round 3's
+   `23 + 4P` for `task(id)` left out `history_from`'s index and the history reads), so 6 at the
+   default on every version, 27 at 128 and 49 at 192, kept there by moving the due list and the
+   moves under way to side tables, keeping an overflow task's history live and naming the
+   partitions a history read reads; operator reads (`task_detail`, the dashboards) above it at any
+   P; no promise of fast-path residency on any version, and the
    16- and 32-reader benchmark on 17 and 18 as the acceptance (lock-manager waits under about 10%
    of active time). 18 no longer gets a larger cap of its own (round 2's 28 assumed one fast-path
    array). A 90-day retention then needs 23-day buckets at the default, and a 1-day queue beside
