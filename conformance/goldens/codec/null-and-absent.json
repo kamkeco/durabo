@@ -24,7 +24,6 @@
       ],
       "worker_calls": [
         {"call":"claim","args":{"queue":"q"},"result":"t1@1"},
-        {"call":"checkpoints"},
         {"call":"put_checkpoint","lease":"t1@1","args":{"kind":"step","name":"nothing","seq":0,"value":{"ok":null}},"result":"stored"},
         {"call":"claim","args":{"queue":"q"},"result":"t1@2"},
         {"call":"checkpoints"},

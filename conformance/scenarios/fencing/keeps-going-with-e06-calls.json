@@ -1,0 +1,48 @@
+{
+  "$schema": "../../schema/scenario.schema.json",
+  "format": 1,
+  "id": "fencing/keeps-going-with-e06-calls",
+  "title": "a handler that ignores its lost lease gets none of E06's calls through: more than 1 s after the SDK was told, its spawn, send, receive, child wait and continue-as-new reach no wire",
+  "description": "Review B3, for every lease-owned call E06 adds: as fencing/keeps-going-after-lost-lease, the handler holds at its keep_going point, ignoring every stop, until 1.2 s after the SDK was told its lease is lost, then attempts a spawn, a send and a child wait (both to the child it spawned before), a receive and a continue-as-new, and returns. The SDK must refuse each before it takes a seq or sends anything, and must not complete the attempt; the safety audit fails any call of attempt 1 after the loss was told (TS-4). The next attempt completes, and the open child is cancelled with it (T10).",
+  "guarantees": ["T1", "T4", "T10"],
+  "queues": { "q": { "default_retry": { "kind": "fixed", "delay_ms": 1000 } } },
+  "worker": { "lease_ms": 30000 },
+  "handlers": {
+    "parent": [
+      { "op": "spawn", "name": "c1", "task": "leaf", "payload": null, "options": { "delay_ms": 3600000 } },
+      { "op": "keep_going", "name": "late", "then": ["spawn", "send", "receive", "wait", "continue_as_new"], "child": "c1", "ends": "complete", "result": "late result", "on_attempts": [1] },
+      { "op": "complete", "result": "done" }
+    ],
+    "leaf": [{ "op": "complete", "result": "unreached" }]
+  },
+  "tasks": { "t1": { "queue": "q", "task": "parent", "payload": null } },
+  "script": [
+    { "do": "start", "runner": "A" },
+    { "do": "enqueue", "task": "t1" },
+    { "do": "await_kill_point", "runner": "A", "task": "t1", "point": "keep_going", "attempt": 1 },
+    { "do": "hold_call", "runner": "A", "call": "renew" },
+    { "do": "advance_clock", "ms": 30001 },
+    { "do": "tick" },
+    { "do": "release_call", "runner": "A" },
+    { "do": "await_told", "runner": "A", "task": "t1", "attempt": 1, "after_ms": 1200 },
+    { "do": "continue", "runner": "A" },
+    { "do": "await_handler", "runner": "A", "task": "t1", "attempt": 1, "outcome": "lease_lost" },
+    { "do": "advance_clock", "ms": 600000 },
+    { "do": "tick" },
+    { "do": "await_state", "task": "t1", "state": "succeeded" },
+    { "do": "await_state", "task": "t1/c1", "state": "cancelled" }
+  ],
+  "expect": {
+    "t1": {
+      "state": "succeeded", "epoch": 2, "result": "done", "attempts": ["lost", "succeeded"],
+      "checkpoints": [{ "seq": 0, "kind": "spawn", "name": "c1", "value": { "task_id": "t1/c1", "created": true }, "attempt": 1 }]
+    },
+    "t1/c1": { "state": "cancelled", "attempts": [] }
+  },
+  "compare": {
+    "ignore": {
+      "failures": "a lost lease is charged to the recovery budget (losses), not to failures, and recovers with its own backoff (STATUS: the recovery budget, revised OI-14)",
+      "transitions": "a lost lease is charged to the recovery budget (losses), not to failures, and recovers with its own backoff (STATUS: the recovery budget, revised OI-14)"
+    }
+  }
+}

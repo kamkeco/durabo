@@ -1,0 +1,30 @@
+{
+  "$schema": "../../schema/scenario.schema.json",
+  "format": 1,
+  "id": "waits/replay-count-changed",
+  "title": "a replayed wait for all children recorded for another number of children is nondeterminism: the task is quarantined",
+  "description": "E06's SDK rule 3: the first attempt waits for all of two children; the second waits for all of the first child only, at the same seq and name, and the record (count 2) doesn't fit (review 5 S2).",
+  "guarantees": ["T9", "T22"],
+  "queues": { "q": {} },
+  "handlers": {
+    "parent": [
+      { "op": "spawn", "name": "c1", "task": "kid", "payload": null },
+      { "op": "spawn", "name": "c2", "task": "kid", "payload": null },
+      { "op": "wait", "children": ["c1", "c2"], "on_attempts": [1] },
+      { "op": "wait", "children": ["c1"], "on_attempts": [2] },
+      { "op": "complete", "echo": "steps" }
+    ],
+    "kid": [{ "op": "complete", "result": "s3cr3t-kid" }]
+  },
+  "tasks": { "t1": { "queue": "q", "task": "parent", "payload": null } },
+  "script": [
+    { "do": "start", "runner": "A" },
+    { "do": "enqueue", "task": "t1" },
+    { "do": "await_state", "task": "t1", "state": "quarantined" }
+  ],
+  "expect": {
+    "t1": { "state": "quarantined", "epoch": 2, "attempts": ["waiting", "quarantined"], "error": { "type": "nondeterminism" } },
+    "t1/c1": { "state": "succeeded" },
+    "t1/c2": { "state": "succeeded" }
+  }
+}

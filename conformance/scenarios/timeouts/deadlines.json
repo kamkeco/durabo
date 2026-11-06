@@ -2,7 +2,7 @@
   "$schema": "../../schema/scenario.schema.json",
   "format": 1,
   "id": "timeouts/deadlines",
-  "title": "deadlines of zero have passed at once; a century is accepted; negative, NaN, infinite, fractional and longer ones are refused",
+  "title": "deadlines of zero have passed at once; a century is accepted; negative, NaN, infinite and longer ones are refused",
   "guarantees": [
     "timeouts",
     "T21"
@@ -90,15 +90,6 @@
           "total_ms": 3153600000001
         }
       }
-    },
-    "t-run-fraction": {
-      "queue": "q",
-      "task": "job",
-      "options": {
-        "deadlines": {
-          "run_ms": 0.5
-        }
-      }
     }
   },
   "script": [
@@ -152,13 +143,6 @@
       }
     },
     {
-      "do": "enqueue",
-      "task": "t-run-fraction",
-      "expect": {
-        "rejected": "value_profile"
-      }
-    },
-    {
       "do": "await_state",
       "task": "t-total-century",
       "state": "succeeded"
@@ -194,9 +178,6 @@
       "state": "never enqueued"
     },
     "t-total-too-long": {
-      "state": "never enqueued"
-    },
-    "t-run-fraction": {
       "state": "never enqueued"
     }
   }

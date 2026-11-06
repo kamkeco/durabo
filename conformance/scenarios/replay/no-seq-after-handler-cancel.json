@@ -1,0 +1,33 @@
+{
+  "$schema": "../../schema/scenario.schema.json",
+  "format": 1,
+  "id": "replay/no-seq-after-handler-cancel",
+  "title": "after the handler cancels its own durable call, the attempt takes no further seq: a later step fails at once without running, and the handler still returns",
+  "description": "Round 10, item 4 (contract section 6, item 19(c)): the handler cancels the step it awaits once it has run 200 ms on the worker's own clock (Python: asyncio.wait_for around ctx.step, as asyncio.timeout would), while the step's body runs, and catches the cancellation. The call had started: its function may have done part of its effect, and a replay could take another branch, so the attempt takes no further seq. The next step fails at once with the SDK's error and runs nothing; the handler catches that too, and returns. Pending for an SDK whose handlers can't cancel a durable call.",
+  "guarantees": ["retries"],
+  "queues": { "q": { "default_retry": { "kind": "none" } } },
+  "handlers": {
+    "job": [
+      { "op": "step", "name": "slow", "returns": "unreached", "hangs": true, "handler_timeout_ms": 200 },
+      { "op": "step", "name": "after", "returns": "unreached", "caught": true },
+      { "op": "complete", "result": "returned after the cancellation" }
+    ]
+  },
+  "tasks": { "t1": { "queue": "q", "task": "job", "payload": { "order": 42 } } },
+  "script": [
+    { "do": "start", "runner": "A" },
+    { "do": "enqueue", "task": "t1" },
+    { "do": "await_state", "task": "t1", "state": "succeeded" }
+  ],
+  "expect": {
+    "t1": {
+      "state": "succeeded",
+      "epoch": 1,
+      "failures": 0,
+      "result": "returned after the cancellation",
+      "attempts": ["succeeded"],
+      "checkpoints": [],
+      "effects": { "slow": 1, "after": 0 }
+    }
+  }
+}

@@ -23,7 +23,6 @@
       ],
       "worker_calls": [
         {"call":"claim","args":{"queue":"q"},"result":"t1@1"},
-        {"call":"checkpoints"},
         {"call":"complete","lease":"t1@1","args":{"result":{"at":"2030-01-01T00:00:00.000000Z","times":["2030-01-01T00:00:00.123000Z","2030-01-01T00:00:00.001000Z","2030-01-01T00:00:00.123456Z","2030-01-01T00:00:00.000001Z"]}},"result":"ok"}
       ]
     },
@@ -57,7 +56,6 @@
       ],
       "worker_calls": [
         {"call":"claim","args":{"queue":"q"},"result":"t2@1"},
-        {"call":"checkpoints"},
         {"call":"put_checkpoint","lease":"t2@1","args":{"kind":"step","name":"stamp","seq":0,"value":{"ok":{"at":"2030-06-15T12:34:56.789000Z","epoch":"1970-01-01T00:00:00.000000Z","micro":"2030-06-15T12:34:56.789012Z"}}},"result":"stored"},
         {"call":"fail","lease":"t2@1","args":{"error":{"message":"once","type":"flaky"},"retryable":true},"result":"retry_scheduled"},
         {"call":"claim","args":{"queue":"q"},"result":"t2@2"},

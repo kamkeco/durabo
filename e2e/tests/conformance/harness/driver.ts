@@ -2,8 +2,27 @@
 // process, sends it commands on stdin, reads its events from stdout, and holds it at the kill
 // points the scenario asks for (every other kill point is answered with `continue` at once).
 
+import { execFileSync } from 'node:child_process';
+import { join } from 'node:path';
+
 import type { ManagedProcess, Processes } from '../../../fixtures/index.ts';
 import { ROOT, type RunnerSpec } from './scenario.ts';
+
+let python: string | undefined;
+
+/**
+ * "python" in a runner's command: the Python SDK's own virtualenv, sdk/python/.venv, made or brought
+ * up to date with `uv sync` once per test process, as the python fixture makes it (RIPRESA_UV names
+ * another uv). The Python runner is never skipped for want of it: a failure here fails the scenario.
+ */
+function pythonInterpreter(): string {
+  if (python !== undefined) return python;
+  const sdk = join(ROOT, 'sdk', 'python');
+  const venv = join(sdk, '.venv');
+  execFileSync(process.env.RIPRESA_UV ?? 'uv', ['sync', '--quiet', '--python', '3.13'], { cwd: sdk, stdio: 'pipe', env: { ...process.env, UV_PROJECT_ENVIRONMENT: venv } });
+  python = join(venv, 'bin', 'python');
+  return python;
+}
 
 export interface RunnerEvent {
   event: string;
@@ -43,8 +62,8 @@ export class RunnerProcess {
     start: Record<string, unknown>;
   }): Promise<RunnerProcess> {
     const [file, ...rest] = options.spec.command;
-    const command = [file === 'node' ? process.execPath : file!, ...rest, ...(options.args ?? [])];
-    const proc = await options.procs.spawn(`runner-${options.label}`, command, { cwd: ROOT, stdin: true });
+    const command = [file === 'node' ? process.execPath : file === 'python' ? pythonInterpreter() : file!, ...rest, ...(options.args ?? [])];
+    const proc = await options.procs.spawn(`runner-${options.label}`, command, { cwd: ROOT, stdin: true, ...(options.spec.env === undefined ? {} : { env: options.spec.env }) });
     const runner = new RunnerProcess(options.label, proc, options.policy);
     void runner.#pump();
     runner.send({ type: 'start', ...options.start });

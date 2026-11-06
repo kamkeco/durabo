@@ -32,7 +32,6 @@
       ],
       "worker_calls": [
         {"call":"claim","args":{"queue":"q"},"result":"t1@1"},
-        {"call":"checkpoints"},
         {"call":"receive","lease":"t1@1","args":{"name":"first","seq":0,"topic":"orders"},"result":"resolved"},
         {"call":"receive","lease":"t1@1","args":{"name":"second","seq":1,"topic":"orders"},"result":"resolved"},
         {"call":"complete","lease":"t1@1","args":{"result":{"first":{"outcome":"value","value":{"n":1}},"second":{"outcome":"value","value":{"n":2}}}},"result":"ok"}

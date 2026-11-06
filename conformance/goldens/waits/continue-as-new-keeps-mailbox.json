@@ -31,7 +31,6 @@
       ],
       "worker_calls": [
         {"call":"claim","args":{"queue":"q"},"result":"t1@1"},
-        {"call":"checkpoints"},
         {"call":"receive","lease":"t1@1","args":{"name":"next","seq":0,"topic":"jobs"},"result":"resolved"},
         {"call":"continue_as_new","lease":"t1@1","args":{"options":{},"payload":{"run":2}},"result":"continued"},
         {"call":"claim","args":{"queue":"q"},"result":"t1@2"},
