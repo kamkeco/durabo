@@ -1,0 +1,257 @@
+"""The SDK's one clock (E12's testing kit, E15's virtual time; Python round 15).
+
+Every timing decision of an ``App`` and its worker about a lease, a renewal, a step's retry back-off,
+``result()``'s polling and the engine's own clock goes through the app's ``Clock``: ``now()``
+(monotonic seconds), ``sleep``/``sleep_sync``, ``wait_event`` and ``deadline``. By default it is
+``REAL``, which is ``time.monotonic()``, ``asyncio.sleep()`` and ``time.sleep()`` one method call
+away. ``ripresa.testing.VirtualClock`` replaces it on one ``App`` (never process-wide), and then:
+
+- the engine follows it: each SDK-owned connection gets ``ripresa.fake_now`` set to the clock's wall
+  instant before its next engine call whenever the clock moved since that connection last set it
+  (``sync_fake_now``: the pools' checkout, the renewal connection and the listener's session). The
+  engine honours the setting on a test install only (``ripresa.fake_now()``, 000_schemas.sql);
+- the SDK's sleeps on it end only when the test moves the clock (``advance``/``set``), in deadline
+  order, from any thread.
+
+Real on purpose, with either clock: libpq's and PostgreSQL's own timers (connect timeout, keepalives,
+TCP user timeout, ``statement_timeout``, ``lock_timeout``), the worker's I/O cadences (claim polling,
+``tick``, the listener's reconnects and pings, health), so a worker under a stopped clock still claims
+what is due, and step and transaction ``timeout=`` on user code, which bound real work.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import heapq
+import itertools
+import threading
+import time
+import weakref
+from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
+from typing import Any, ClassVar
+
+__all__ = ["REAL", "Clock", "VirtualClock", "sync_fake_now", "sync_fake_now_sync"]
+
+_SET_FAKE_NOW = "select set_config('ripresa.fake_now', %s, false)"
+
+
+class Clock:
+    """The real clock: monotonic seconds, real sleeps. Stateless; ``REAL`` is the one instance."""
+
+    __slots__ = ("__weakref__",)
+    virtual: ClassVar[bool] = False
+
+    def now(self) -> float:
+        return time.monotonic()
+
+    def deadline(self, seconds: float) -> float:
+        return self.now() + seconds
+
+    async def sleep(self, seconds: float) -> None:
+        await asyncio.sleep(seconds)
+
+    def sleep_sync(self, seconds: float) -> None:
+        time.sleep(seconds)
+
+    def wait_event(self, event: threading.Event, seconds: float) -> bool:
+        """``event.wait(seconds)`` on this clock: True once the event is set."""
+        return event.wait(seconds)
+
+    @property
+    def generation(self) -> int:
+        return 0
+
+    def fake_now(self) -> str:
+        """The engine's ``ripresa.fake_now`` for this clock ('' for real time)."""
+        return ""
+
+
+REAL: Clock = Clock()
+
+
+class VirtualClock(Clock):
+    """Time moved only by the test: ``advance(seconds)`` and ``set(when)``.
+
+    Install it on an ``App`` (``ripresa.testing.install_clock(app, clock)``) before the app opens a
+    connection or makes a worker. ``now()`` starts at the process's monotonic time when the clock is
+    made, and ``wall`` at ``start`` (default: the real time then, UTC); both stay put until moved.
+    Thread-safe: sync handlers and the lease keeper's threads sleep on it too."""
+
+    __slots__ = ("_gen", "_lock", "_mono", "_seq", "_sleepers", "_wall")
+    virtual: ClassVar[bool] = True
+
+    def __init__(self, start: datetime | None = None) -> None:
+        when = start if start is not None else datetime.now(UTC)
+        if when.tzinfo is None:
+            raise ValueError("VirtualClock: start must be timezone-aware")
+        self._lock = threading.Lock()
+        self._mono = time.monotonic()
+        self._wall = when.astimezone(UTC)
+        self._gen = 1
+        self._seq = itertools.count()
+        self._sleepers: list[tuple[float, int, Callable[[], None]]] = []
+
+    # -- reading --------------------------------------------------------------------------------
+
+    def now(self) -> float:
+        return self._mono
+
+    @property
+    def wall(self) -> datetime:
+        """The virtual wall-clock instant (UTC), which the engine sees as its ``now()``."""
+        return self._wall
+
+    @property
+    def generation(self) -> int:
+        """Changes whenever the clock moves; connections compare it with the one they last set."""
+        return self._gen
+
+    def fake_now(self) -> str:
+        return self._wall.isoformat(timespec="microseconds")
+
+    def next_due(self) -> float | None:
+        """Seconds until the earliest sleep on this clock ends, or None when nothing sleeps."""
+        with self._lock:
+            return max(0.0, self._sleepers[0][0] - self._mono) if self._sleepers else None
+
+    # -- moving ---------------------------------------------------------------------------------
+
+    def advance(self, seconds: float | timedelta) -> datetime:
+        """Moves the clock forward and ends every sleep now due, earliest first. Returns ``wall``."""
+        s = seconds.total_seconds() if isinstance(seconds, timedelta) else float(seconds)
+        if not s >= 0:
+            raise ValueError("VirtualClock.advance: seconds must be 0 or more")
+        with self._lock:
+            self._mono += s
+            self._wall += timedelta(seconds=s)
+            self._gen += 1
+            due = self._due()
+        for wake in due:
+            wake()
+        return self._wall
+
+    def set(self, when: datetime) -> datetime:
+        """Sets the wall instant. Forward, it moves ``now()`` by as much and ends what is due;
+        backward, only the engine's instant moves (monotonic time never goes back)."""
+        if when.tzinfo is None:
+            raise ValueError("VirtualClock.set: when must be timezone-aware")
+        with self._lock:
+            delta = (when - self._wall).total_seconds()
+            self._wall = when.astimezone(UTC)
+            self._mono += max(0.0, delta)
+            self._gen += 1
+            due = self._due()
+        for wake in due:
+            wake()
+        return self._wall
+
+    def _due(self) -> list[Callable[[], None]]:
+        out: list[Callable[[], None]] = []
+        while self._sleepers and self._sleepers[0][0] <= self._mono:
+            out.append(heapq.heappop(self._sleepers)[2])
+        return out
+
+    def _register(self, at: float, wake: Callable[[], None]) -> bool:
+        """Adds a sleeper; False (not added) when ``at`` has come already."""
+        with self._lock:
+            if at <= self._mono:
+                return False
+            heapq.heappush(self._sleepers, (at, next(self._seq), wake))
+            return True
+
+    # -- sleeping -------------------------------------------------------------------------------
+
+    async def sleep(self, seconds: float) -> None:
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future[None] = loop.create_future()
+
+        def wake() -> None:
+            loop.call_soon_threadsafe(_resolve, fut)
+
+        if not self._register(self._mono + max(0.0, seconds), wake):
+            await asyncio.sleep(0)
+            return
+        await fut
+
+    def sleep_sync(self, seconds: float) -> None:
+        woke = threading.Event()
+        if self._register(self._mono + max(0.0, seconds), woke.set):
+            woke.wait()
+
+    def wait_event(self, event: threading.Event, seconds: float) -> bool:
+        woke = threading.Event()
+        if not self._register(self._mono + max(0.0, seconds), woke.set):
+            return event.is_set()
+        while not woke.is_set():
+            if event.wait(0.01):  # the stop event is real: polled every 10 ms of real time
+                return True
+        return event.is_set()
+
+
+def _resolve(fut: asyncio.Future[None]) -> None:
+    if not fut.done():
+        fut.set_result(None)
+
+
+# Per clock, the generation each connection last set (weak on both: a closed connection drops out).
+_seen: weakref.WeakKeyDictionary[Clock, weakref.WeakKeyDictionary[Any, int]] = weakref.WeakKeyDictionary()
+_seen_lock = threading.Lock()
+
+
+def _stale(clock: Clock, conn: Any) -> bool:
+    if not clock.virtual:
+        return False
+    with _seen_lock:
+        conns = _seen.setdefault(clock, weakref.WeakKeyDictionary())
+        return conns.get(conn) != clock.generation
+
+
+def _mark(clock: Clock, conn: Any, generation: int) -> None:
+    with _seen_lock:
+        _seen.setdefault(clock, weakref.WeakKeyDictionary())[conn] = generation
+
+
+async def sync_fake_now(clock: Clock, conn: Any) -> None:
+    """Sets ``ripresa.fake_now`` on an async connection if the clock moved since it last did. The
+    setting is session-wide and committed (a rolled-back transaction would undo it)."""
+    if not _stale(clock, conn):
+        return
+    generation = clock.generation
+    await conn.execute(_SET_FAKE_NOW, (clock.fake_now(),))
+    if not conn.autocommit:
+        await conn.commit()
+    _mark(clock, conn, generation)
+
+
+def sync_fake_now_sync(clock: Clock, conn: Any) -> None:
+    """``sync_fake_now`` for a sync connection."""
+    if not _stale(clock, conn):
+        return
+    generation = clock.generation
+    conn.execute(_SET_FAKE_NOW, (clock.fake_now(),))
+    if not conn.autocommit:
+        conn.commit()
+    _mark(clock, conn, generation)
+
+
+def pool_check(clock: Clock) -> Callable[[Any], Any] | None:
+    """An async pool's ``check`` for this clock: None (nothing at checkout) for the real one."""
+    if not clock.virtual:
+        return None
+
+    async def check(conn: Any) -> None:
+        await sync_fake_now(clock, conn)
+
+    return check
+
+
+def pool_check_sync(clock: Clock) -> Callable[[Any], None] | None:
+    """``pool_check`` for a sync pool."""
+    if not clock.virtual:
+        return None
+
+    def check(conn: Any) -> None:
+        sync_fake_now_sync(clock, conn)
+
+    return check

@@ -25,6 +25,7 @@ from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 from psycopg_pool import AsyncConnectionPool, ConnectionPool
 
+from ._clock import REAL, Clock, pool_check, pool_check_sync
 from ._conn import Limits, connect_kwargs, log
 from ._dberrors import call_async, call_sync
 from ._encryption import Codec, Encryption
@@ -85,6 +86,21 @@ class App:
         self._schedules: dict[str, Schedule] = {}
         self._pool: AsyncConnectionPool[psycopg.AsyncConnection[Any]] | None = None
         self._sync: SyncApp | None = None
+        # The app's clock (``_clock.py``): real unless ``ripresa.testing.install_clock`` put a
+        # virtual one here, for this app and its workers only.
+        self._clock: Clock = REAL
+
+    @property
+    def clock(self) -> Clock:
+        """The app's clock: ``ripresa._clock.REAL`` unless a test installed a virtual one
+        (``ripresa.testing.install_clock``), which this app and its workers then follow."""
+        return self._clock
+
+    @clock.setter
+    def clock(self, clock: Clock) -> None:
+        if self._pool is not None or (self._sync is not None and self._sync.opened):
+            raise RuntimeError("the app's clock is set before it opens a connection")
+        self._clock = clock
 
     # -- registry ------------------------------------------------------------------------------
 
@@ -165,7 +181,13 @@ class App:
             kwargs = {"autocommit": True, **connect_kwargs(self.dsn, Limits.for_producer(), "ripresa-client")}
             with untracked():
                 pool: AsyncConnectionPool[psycopg.AsyncConnection[Any]] = AsyncConnectionPool(
-                    self.dsn, kwargs=kwargs, min_size=1, max_size=self.pool_size, open=False, name="ripresa-client"
+                    self.dsn,
+                    kwargs=kwargs,
+                    min_size=1,
+                    max_size=self.pool_size,
+                    open=False,
+                    name="ripresa-client",
+                    check=pool_check(self._clock),
                 )
                 self._pool = pool
                 await pool.open(wait=True, timeout=30)
@@ -274,7 +296,8 @@ class App:
 
     async def result(self, task_id: uuid.UUID | str, *, timeout: float | None = None, result_type: Any = Any) -> Any:
         """Polls until the task finishes; returns its decoded result or raises."""
-        deadline = _deadline(timeout)
+        clock = self._clock
+        deadline = _deadline(clock, timeout)
         pause = 0.05
         while True:
             info = await self.info(task_id)
@@ -283,9 +306,10 @@ class App:
             finished, value = outcome(info, result_type, self.codec)
             if finished:
                 return value
-            if deadline is not None and time.monotonic() >= deadline:
+            if deadline is not None and clock.now() >= deadline:
                 raise ResultTimeout(f"task {task_id} is still {info.state} after {timeout} s")
-            wait = pause if deadline is None else max(0.0, min(pause, deadline - time.monotonic()))
+            # The poll's pause is real I/O cadence; the timeout is on the app's clock.
+            wait = pause if deadline is None or clock.virtual else max(0.0, min(pause, deadline - clock.now()))
             await asyncio.sleep(wait)
             pause = min(pause * 1.5, 1.0)
 
@@ -304,6 +328,11 @@ class App:
 class SyncApp:
     """The synchronous producer API of an ``App``, on its own pool."""
 
+    @property
+    def opened(self) -> bool:
+        """Whether its pool is open."""
+        return self._pool is not None
+
     def __init__(self, app: App) -> None:
         self.app = app
         self._pool: ConnectionPool[psycopg.Connection[Any]] | None = None
@@ -318,6 +347,7 @@ class SyncApp:
                 max_size=self.app.pool_size,
                 open=False,
                 name="ripresa-client-sync",
+                check=pool_check_sync(self.app.clock),
             )
             pool.open(wait=True, timeout=30)
             self._pool = pool
@@ -398,7 +428,8 @@ class SyncApp:
         return TaskInfo.from_row(rows[0]) if rows else None
 
     def result(self, task_id: uuid.UUID | str, *, timeout: float | None = None, result_type: Any = Any) -> Any:
-        deadline = _deadline(timeout)
+        clock = self.app.clock
+        deadline = _deadline(clock, timeout)
         pause = 0.05
         while True:
             info = self.info(task_id)
@@ -407,9 +438,9 @@ class SyncApp:
             finished, value = outcome(info, result_type, self.app.codec)
             if finished:
                 return value
-            if deadline is not None and time.monotonic() >= deadline:
+            if deadline is not None and clock.now() >= deadline:
                 raise ResultTimeout(f"task {task_id} is still {info.state} after {timeout} s")
-            time.sleep(pause if deadline is None else max(0.0, min(pause, deadline - time.monotonic())))
+            time.sleep(pause if deadline is None or clock.virtual else max(0.0, min(pause, deadline - clock.now())))
             pause = min(pause * 1.5, 1.0)
 
     def close(self) -> None:
@@ -519,12 +550,12 @@ def _uuid(value: uuid.UUID | str) -> uuid.UUID:
     return task_uuid("task_id", value)
 
 
-def _deadline(timeout: float | None) -> float | None:
+def _deadline(clock: Clock, timeout: float | None) -> float | None:
     """When ``result`` stops waiting: ``timeout`` seconds from now, a finite number, 0 or more, at
     most 100 years; checked before it is converted, so a huge one is refused naming it (PY12-S2)."""
     if timeout is None:
         return None
-    return time.monotonic() + check_seconds("timeout", timeout)
+    return clock.deadline(check_seconds("timeout", timeout))
 
 
 __all__ = ["App", "SyncApp"]

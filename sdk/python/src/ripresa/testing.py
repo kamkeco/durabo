@@ -54,10 +54,24 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
+from ._clock import VirtualClock
+
 if TYPE_CHECKING:
+    from ._app import App
     from ._lease import Lease, Work
 
-__all__ = ["Boundary", "BoundaryInfo", "BoundaryPoint", "BoundarySignal"]
+__all__ = ["Boundary", "BoundaryInfo", "BoundaryPoint", "BoundarySignal", "VirtualClock", "install_clock"]
+
+
+def install_clock(app: App, clock: VirtualClock) -> VirtualClock:
+    """Puts ``app`` and every worker made from it on ``clock`` (``ripresa._clock``): the leases, the
+    renewal cadence, the local lease deadlines, step retry back-offs and ``result()``'s timeout
+    follow it, and so does the engine on a test install, through ``ripresa.fake_now`` on each of the
+    app's connections. Only this app: another one in the process keeps its own clock. Install it
+    before the app opens a connection or makes a worker; returns the clock."""
+    app.clock = clock  # refused once the app has opened a pool
+    return clock
+
 
 BoundaryPoint = Literal[
     "worker_ready",

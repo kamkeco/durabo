@@ -60,6 +60,7 @@ from typing import Any, Literal, NoReturn
 import psycopg
 from psycopg.rows import dict_row
 
+from ._clock import REAL, Clock, sync_fake_now_sync
 from ._conn import log
 from ._errors import ProtocolMismatch
 from ._failure import describe
@@ -184,7 +185,10 @@ class Work:
 class Lease:
     """What this process knows about one lease. Shared between the event loop and the threads."""
 
-    def __init__(self, task_id: uuid.UUID, epoch: int, token: Any, lease_s: float, sent_at: float) -> None:
+    def __init__(
+        self, task_id: uuid.UUID, epoch: int, token: Any, lease_s: float, sent_at: float, clock: Clock = REAL
+    ) -> None:
+        self.clock = clock  # the app's (``_clock.py``): every time of this lease is on it
         self.task_id = task_id
         self.epoch = epoch
         self.token = token
@@ -217,12 +221,12 @@ class Lease:
 
     def left(self) -> float:
         """Seconds of the lease left, measured from before the last successful claim or renew."""
-        return self.renewed_at + self.lease_s - time.monotonic()
+        return self.renewed_at + self.lease_s - self.clock.now()
 
     def state(self) -> Reason | None:
         """None while the lease is good; otherwise why it isn't. Checks the deadline itself, so it
         is right even when the watchdog hasn't run yet (after SIGCONT, for example)."""
-        if self.reason is None and time.monotonic() > self.deadline:
+        if self.reason is None and self.clock.now() > self.deadline:
             self.mark("deadline")
         return self.reason
 
@@ -241,7 +245,7 @@ class Lease:
             if self.reason is None or self._abort_sent:
                 return False
             self._abort_sent = True
-            self._redeliver_at = time.monotonic() + _REDELIVER_S
+            self._redeliver_at = self.clock.now() + _REDELIVER_S
             return True
 
     def take_redelivery(self, now: float) -> bool:
@@ -345,7 +349,7 @@ class Lease:
         if lock is None or not self.held or self.final:
             return None
         with lock:
-            if _overdue(self, time.monotonic(), *_limits(self)) is not None:
+            if _overdue(self, self.clock.now(), *_limits(self)) is not None:
                 return None
             return self.start(None)
 
@@ -354,7 +358,7 @@ class Lease:
         more renewals, and its code must end within ``SUSPEND_GRACE_S``, which the backstop then
         enforces too, before the handler hears of it."""
         self.held = False
-        self.suspended_at = time.monotonic()
+        self.suspended_at = self.clock.now()
         self.changed()
 
     def changed(self) -> None:
@@ -390,7 +394,13 @@ class Keeper:
         on_abort: Callable[[Lease], None],
         stuck_handler: StuckHandler = "exit",
         on_refused: Callable[[ProtocolMismatch], None] | None = None,
+        clock: Clock = REAL,
+        on_stuck: Callable[[str], None] | None = None,
     ) -> None:
+        self._clock = clock
+        # The in-process testing worker's (``ripresa.testing.worker``): user code still running past a
+        # limit goes to it instead of ending the process (``StuckHandler`` in the test).
+        self._on_stuck = on_stuck
         self._conninfo = conninfo
         self._kwargs = connect_kwargs
         self._worker_id = worker_id
@@ -478,12 +488,13 @@ class Keeper:
     # -- the renewer ---------------------------------------------------------------------------
 
     def _renew_loop(self) -> None:
-        next_at = time.monotonic()
+        clock = self._clock
+        next_at = clock.now()
         failures = 0
-        while not self._stop.wait(max(0.0, next_at - time.monotonic())):
+        while not clock.wait_event(self._stop, max(0.0, next_at - clock.now())):
             leases = [lease for lease in self.snapshot() if lease.renewable]
             if not leases:
-                next_at = time.monotonic() + min(self._interval, 0.2)
+                next_at = clock.now() + min(self._interval, 0.2)
                 continue
             # The renewer's records are events of the attempts it renews (Lease.log_all).
             try:
@@ -497,7 +508,7 @@ class Keeper:
                     describe(exc),
                 )  # fmt: skip
                 self._drop(leases)
-                next_at = time.monotonic() + min(0.1 * failures, self._interval / 3)
+                next_at = clock.now() + min(0.1 * failures, self._interval / 3)
                 continue
             if failures:
                 Lease.log_all(leases, logging.WARNING, "lease renewal recovered after %d failed attempts", failures)
@@ -512,9 +523,10 @@ class Keeper:
         payload = json.dumps(
             [{"task_id": str(x.task_id), "epoch": x.epoch, "lease_token": _token(x.token)} for x in leases]
         )
+        sync_fake_now_sync(self._clock, conn)  # the engine on the app's clock (a virtual one only)
         cur = conn.cursor(row_factory=dict_row)
-        sent = time.monotonic()
-        self._in_flight_since = sent
+        sent = self._clock.now()
+        self._in_flight_since = time.monotonic()  # a hung call is an I/O timer: real time
         try:
             cur.execute(RENEW, (self._worker_id, payload, self._lease_ms))
             return cur.fetchall(), sent
@@ -573,7 +585,7 @@ class Keeper:
     def _watch_loop(self) -> None:
         cut_for: float | None = None
         while True:
-            now = time.monotonic()
+            now = self._clock.now()
             leases = self.snapshot()
             if self._stop.is_set() and not any(lease.running > 0 for lease in leases) and self._quit():
                 return
@@ -608,7 +620,10 @@ class Keeper:
                 cut_for = since
                 self._cut()
                 self._log(30, "lease renewal hung for %.1f s; closed its connection", time.monotonic() - since)
-            time.sleep(max(0.0, wake - time.monotonic()))
+            # At most a tick of real time: on a virtual clock the deadlines move only when the test
+            # moves it, and the watchdog looks again every tick (with the real clock, wake is never
+            # more than a tick away anyway).
+            time.sleep(max(0.0, min(_TICK_S, wake - self._clock.now())))
 
     def _stuck(self, lease: Lease, when: str) -> None:
         """User code of the attempt still runs when it must not any more."""
@@ -620,6 +635,11 @@ class Keeper:
             else lease.ending or "its handler has settled"
         )
         what = f"task {lease.task_id} (epoch {lease.epoch}): user code of this attempt is still running {when} ({why})"
+        if self._on_stuck is not None:
+            if not lease.stuck_logged:
+                lease.stuck_logged = True
+                self._on_stuck(what)
+            return
         if self._stuck_handler == "exit":
             exit_now(
                 f"{what}; ending the process (exit status {EXIT_STUCK_HANDLER}) so that it can't act once another"
@@ -636,8 +656,8 @@ class Keeper:
         """When the backstop ends the process: half the margin after the earliest moment the
         watchdog would end it itself (the local deadline, the suspension grace, a given-up step
         body's deadline of an attempt whose user code runs); None when nothing would."""
-        if self._stuck_handler != "exit":
-            return None
+        if self._stuck_handler != "exit" or self._clock.virtual or self._on_stuck is not None:
+            return None  # no real-time backstop for virtual deadlines, nor in a test's own process
         out: float | None = None
         for lease in leases:
             if lease.running <= 0 or lease.final:
@@ -658,7 +678,7 @@ class Keeper:
         if lease.running > 0 and not lease.final:
             with self._lock:
                 self._leases.setdefault((lease.task_id, lease.epoch), lease)
-            late = _overdue(lease, time.monotonic(), *_limits(lease))
+            late = _overdue(lease, self._clock.now(), *_limits(lease))
             if late is not None:
                 self._stuck(lease, late)  # ends the process, unless stuck_handler='warn'
         self._rearm()

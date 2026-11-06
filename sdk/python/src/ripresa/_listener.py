@@ -36,6 +36,7 @@ from psycopg.conninfo import conninfo_to_dict
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
+from ._clock import REAL, Clock, sync_fake_now
 from ._conn import PROTOCOL, READ_COMMITTED, log
 from ._dberrors import no_answer_code
 from ._failure import describe
@@ -139,7 +140,10 @@ class Listener:
     """The listener of one worker process; see the module's docstring. ``fetch`` runs a statement
     on the worker's pool."""
 
-    def __init__(self, dsn: str, work: list[dict[str, Any]], fetch: Fetch, worker_id: uuid.UUID) -> None:
+    def __init__(
+        self, dsn: str, work: list[dict[str, Any]], fetch: Fetch, worker_id: uuid.UUID, clock: Clock = REAL
+    ) -> None:
+        self.clock = clock  # the app's: its session's engine calls see its time (``_clock.py``)
         self.dsn = dsn
         self.kwargs = listener_kwargs(dsn)
         self.work = work  # the claimable set, exactly what the claims pass (p_work)
@@ -308,7 +312,7 @@ class Listener:
             raise ListenerTimeout("the listener isn't connected")
         await self._pause()
         with untracked():
-            call = asyncio.ensure_future(_execute(conn, query, params, rows))
+            call = asyncio.ensure_future(_execute(conn, query, params, rows, self.clock))
         call.add_done_callback(_retrieved)
         try:
             done, _ = await asyncio.wait({call}, timeout=CALL_TIMEOUT)
@@ -745,8 +749,9 @@ class Listener:
 
 
 async def _execute(
-    conn: psycopg.AsyncConnection[Any], query: Any, params: tuple[Any, ...] | None, rows: bool
+    conn: psycopg.AsyncConnection[Any], query: Any, params: tuple[Any, ...] | None, rows: bool, clock: Clock = REAL
 ) -> list[dict[str, Any]]:
+    await sync_fake_now(clock, conn)  # nothing with the real clock
     async with conn.cursor(row_factory=dict_row) as cur:
         await cur.execute(query, params)
         return await cur.fetchall() if rows else []

@@ -535,11 +535,11 @@ class Run:
         abort_at = 0.0
         waited = False
         while lease.others(keep) > 0:
-            now = time.monotonic()
-            if now >= lease.expires:
+            if lease.clock.now() >= lease.expires:
                 # Only with stuck_handler='warn' (the watchdog ends the process otherwise): the
                 # outcome is given up, the lease expires and the task runs again elsewhere.
                 raise LeaseLost(f"task {self.task_id}: work its handler started still runs at the lease deadline")
+            now = time.monotonic()  # the abort's cadence is real, whatever the app's clock
             if now >= abort_at:
                 abort_at = now + 0.1
                 self._abort(keep)
@@ -547,7 +547,7 @@ class Run:
                 waited = True
                 lease.log(logging.INFO, "task %s: aborting work of the attempt before it ends (%s)", self.task_id, why)
             await asyncio.sleep(0.01)
-        if lease.state() in ("lost", "deadline") or time.monotonic() > lease.deadline:
+        if lease.state() in ("lost", "deadline") or lease.clock.now() > lease.deadline:
             raise LeaseLost(f"task {self.task_id}: the lease ran out while work its handler started still ran")
         if flush:
             await self.flush(propagated)
@@ -1005,7 +1005,7 @@ class Run:
         self.check()
         self.lease.log(logging.ERROR, "task %s quarantined: %s", self.task_id, reason["message"])
         self.pending_quarantine = bounded(cast("dict[str, JSON]", clean_json(reason)))  # in the error profile
-        self.quarantined_at = time.monotonic()
+        self.quarantined_at = self.lease.clock.now()
         here = current()
         keep: frozenset[Work] = frozenset({here}) if here is not None else frozenset()
         self.ending = (
@@ -1031,15 +1031,15 @@ class Run:
         lease, epoch = self.lease, self.claimed.epoch
         until = self.quarantined_at + SUSPEND_GRACE_S
         abort_at = 0.0
-        while lease.running > 0 or time.monotonic() > until:
-            now = time.monotonic()
-            if now > until:
+        while lease.running > 0 or lease.clock.now() > until:
+            if lease.clock.now() > until:
                 lease.log(
                     logging.ERROR, "task %s: its code still ran %g s after its quarantine was decided, so the quarantine"
                     " isn't recorded: its lease runs out, and the next attempt meets the same history (epoch %d)",
                     self.task_id, SUSPEND_GRACE_S, epoch,
                 )  # fmt: skip
                 return
+            now = time.monotonic()  # the abort's cadence is real, whatever the app's clock
             if now >= abort_at:
                 abort_at = now + 0.1
                 self._abort(frozenset())

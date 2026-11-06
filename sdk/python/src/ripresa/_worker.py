@@ -22,7 +22,7 @@ import socket
 import threading
 import time
 import uuid
-from collections.abc import Coroutine, Sequence
+from collections.abc import Callable, Coroutine, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import timedelta
@@ -33,6 +33,7 @@ from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 from psycopg_pool import AsyncConnectionPool, ConnectionPool, PoolTimeout
 
+from ._clock import pool_check, pool_check_sync
 from ._codec import debug_values as codec_debug
 from ._codec import decode
 from ._conn import SDK_NAME, SDK_VERSION, Limits, connect_kwargs, log
@@ -211,6 +212,10 @@ class Worker:
         self.listener_dsn = listener_dsn or app.dsn
         self._listener: Listener | None = None
         self._kwargs = connect_kwargs(app.dsn, Limits.for_lease(self.lease_ms), "ripresa-worker")
+        self._clock = app.clock  # the app's (``_clock.py``): leases, renewals and the engine's now()
+        # Set by ``ripresa.testing.worker`` only: user code past a limit is reported to the test
+        # instead of ending the process.
+        self._on_stuck: Callable[[str], None] | None = None
         self._caps = [{"task": t.name, "version": t.version} for t in app.tasks.values()]
         if not 1 <= len(self._caps) <= MAX_BATCH:
             raise ValueProfileError(
@@ -332,6 +337,7 @@ class Worker:
             open=False,
             timeout=10.0,
             name="ripresa-worker",
+            check=pool_check(self._clock),
         )
         await self._pool.open(wait=True, timeout=30.0)
         signals: list[signal.Signals] = []
@@ -353,7 +359,8 @@ class Worker:
                 await self._reconcile(self.app.owner)
             self._keeper = Keeper(
                 self.app.dsn, self._kwargs, self.worker_id, self.lease_ms, self._abort_threadsafe, self.stuck_handler,
-                on_refused=lambda exc: self.refused(exc, "the renewal connection"),
+                on_refused=lambda exc: self.refused(exc, "the renewal connection"), clock=self._clock,
+                on_stuck=self._on_stuck,
             )  # fmt: skip
             self._keeper.start()
             if self.handle_signals and threading.current_thread() is threading.main_thread():
@@ -479,7 +486,7 @@ class Worker:
             async with pool.connection() as conn:
                 await self._greet(conn)
                 cur = conn.cursor(row_factory=dict_row)
-                sent = time.monotonic()
+                sent = self._clock.now()
                 await cur.execute(sql, params)
                 rows = await cur.fetchall()
                 self._answered = time.monotonic()  # health(): the pool answered
@@ -524,14 +531,14 @@ class Worker:
         if any(task.is_async for task in self.app.tasks.values()):
             pool: AsyncConnectionPool[psycopg.AsyncConnection[Any]] = AsyncConnectionPool(
                 self.app.dsn, kwargs=kwargs, min_size=0, max_size=self.concurrency, open=False, timeout=10.0,
-                name="ripresa-transactions",
+                name="ripresa-transactions", check=pool_check(self._clock),
             )  # fmt: skip
             await pool.open()
             self._tx_pool = pool
         if any(not task.is_async for task in self.app.tasks.values()):
             sync_pool: ConnectionPool[psycopg.Connection[Any]] = ConnectionPool(
                 self.app.dsn, kwargs=kwargs, min_size=0, max_size=self.threads, open=False, timeout=10.0,
-                name="ripresa-transactions-sync",
+                name="ripresa-transactions-sync", check=pool_check_sync(self._clock),
             )  # fmt: skip
             sync_pool.open()  # starts its threads; nothing to wait for with no connection to make
             self._tx_sync_pool = sync_pool
@@ -559,7 +566,7 @@ class Worker:
         if self.wake_ups:
             lst = self._listener = Listener(
                 self.listener_dsn, [{"queue": q, "capabilities": self._caps} for q in self.queues], self.fetch,
-                self.worker_id,
+                self.worker_id, self._clock,
             )  # fmt: skip
             await self._wake_loop(lst)
         else:
@@ -882,7 +889,9 @@ class Worker:
                 raise
             for claimed in parsed:
                 got.more = got.more or claimed.more is True
-                lease = Lease(claimed.task_id, claimed.epoch, claimed.lease_token, self.lease_ms / 1000, sent)
+                lease = Lease(
+                    claimed.task_id, claimed.epoch, claimed.lease_token, self.lease_ms / 1000, sent, self._clock
+                )
                 slot = _Slot(claimed, lease)
                 self._running[claimed.task_id] = slot
                 self._keeper.add(lease)
@@ -1347,7 +1356,7 @@ class Worker:
                 # at its lease's local deadline if it hasn't ended by then.
                 wlog.error("work a handler started is still running; waiting for it before stopping")
             while lingering:
-                if self.stuck_handler == "warn" and time.monotonic() >= max(lease.expires for lease in lingering):
+                if self.stuck_handler == "warn" and self._clock.now() >= max(lease.expires for lease in lingering):
                     wlog.critical(
                         "user code of %d attempts still runs at their local lease deadline; stopping without it"
                         " (stuck_handler='warn'): it runs on unguarded, and another worker may take its tasks over",
