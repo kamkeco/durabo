@@ -213,9 +213,9 @@ class Worker:
         self._listener: Listener | None = None
         self._kwargs = connect_kwargs(app.dsn, Limits.for_lease(self.lease_ms), "ripresa-worker")
         self._clock = app.clock  # the app's (``_clock.py``): leases, renewals and the engine's now()
-        # Set by ``ripresa.testing.worker`` only: user code past a limit is reported to the test
-        # instead of ending the process.
-        self._on_stuck: Callable[[str], None] | None = None
+        # Set by ``ripresa.testing.worker`` only, before ``run()``: user code past a limit is reported
+        # to the test (``testing.StuckHandler``) instead of ending the process.
+        self.on_stuck: Callable[[str], None] | None = None
         self._caps = [{"task": t.name, "version": t.version} for t in app.tasks.values()]
         if not 1 <= len(self._caps) <= MAX_BATCH:
             raise ValueProfileError(
@@ -360,7 +360,7 @@ class Worker:
             self._keeper = Keeper(
                 self.app.dsn, self._kwargs, self.worker_id, self.lease_ms, self._abort_threadsafe, self.stuck_handler,
                 on_refused=lambda exc: self.refused(exc, "the renewal connection"), clock=self._clock,
-                on_stuck=self._on_stuck,
+                on_stuck=self.on_stuck,
             )  # fmt: skip
             self._keeper.start()
             if self.handle_signals and threading.current_thread() is threading.main_thread():
@@ -1356,7 +1356,8 @@ class Worker:
                 # at its lease's local deadline if it hasn't ended by then.
                 wlog.error("work a handler started is still running; waiting for it before stopping")
             while lingering:
-                if self.stuck_handler == "warn" and self._clock.now() >= max(lease.expires for lease in lingering):
+                warn = self.stuck_handler == "warn" or self.on_stuck is not None  # the testing worker's too
+                if warn and self._clock.now() >= max(lease.expires for lease in lingering):
                     wlog.critical(
                         "user code of %d attempts still runs at their local lease deadline; stopping without it"
                         " (stuck_handler='warn'): it runs on unguarded, and another worker may take its tasks over",

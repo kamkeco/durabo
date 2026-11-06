@@ -90,7 +90,9 @@ class VirtualClock(Clock):
         self._wall = when.astimezone(UTC)
         self._gen = 1
         self._seq = itertools.count()
-        self._sleepers: list[tuple[float, int, Callable[[], None]]] = []
+        # (when, order, wake, internal): internal sleeps are the SDK's own cadences (the keeper's),
+        # which ``next_due`` doesn't count, so a drain doesn't move the clock for them.
+        self._sleepers: list[tuple[float, int, Callable[[], None], bool]] = []
 
     # -- reading --------------------------------------------------------------------------------
 
@@ -111,9 +113,11 @@ class VirtualClock(Clock):
         return self._wall.isoformat(timespec="microseconds")
 
     def next_due(self) -> float | None:
-        """Seconds until the earliest sleep on this clock ends, or None when nothing sleeps."""
+        """Seconds until the earliest sleep of user code on this clock ends (a step's retry
+        back-off, say), or None when none sleeps."""
         with self._lock:
-            return max(0.0, self._sleepers[0][0] - self._mono) if self._sleepers else None
+            due = [at for at, _, _, internal in self._sleepers if not internal]
+            return max(0.0, min(due) - self._mono) if due else None
 
     # -- moving ---------------------------------------------------------------------------------
 
@@ -152,12 +156,12 @@ class VirtualClock(Clock):
             out.append(heapq.heappop(self._sleepers)[2])
         return out
 
-    def _register(self, at: float, wake: Callable[[], None]) -> bool:
+    def _register(self, at: float, wake: Callable[[], None], internal: bool = False) -> bool:
         """Adds a sleeper; False (not added) when ``at`` has come already."""
         with self._lock:
             if at <= self._mono:
                 return False
-            heapq.heappush(self._sleepers, (at, next(self._seq), wake))
+            heapq.heappush(self._sleepers, (at, next(self._seq), wake, internal))
             return True
 
     # -- sleeping -------------------------------------------------------------------------------
@@ -181,7 +185,7 @@ class VirtualClock(Clock):
 
     def wait_event(self, event: threading.Event, seconds: float) -> bool:
         woke = threading.Event()
-        if not self._register(self._mono + max(0.0, seconds), woke.set):
+        if not self._register(self._mono + max(0.0, seconds), woke.set, internal=True):
             return event.is_set()
         while not woke.is_set():
             if event.wait(0.01):  # the stop event is real: polled every 10 ms of real time

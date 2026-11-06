@@ -55,12 +55,23 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from ._clock import VirtualClock
+from ._testing_worker import InProcessWorker, StuckHandler, worker
 
 if TYPE_CHECKING:
     from ._app import App
     from ._lease import Lease, Work
 
-__all__ = ["Boundary", "BoundaryInfo", "BoundaryPoint", "BoundarySignal", "VirtualClock", "install_clock"]
+__all__ = [
+    "Boundary",
+    "BoundaryInfo",
+    "BoundaryPoint",
+    "BoundarySignal",
+    "InProcessWorker",
+    "StuckHandler",
+    "VirtualClock",
+    "install_clock",
+    "worker",
+]
 
 
 def install_clock(app: App, clock: VirtualClock) -> VirtualClock:
