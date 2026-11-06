@@ -163,7 +163,9 @@ begin
 end $$;
 
 -- Folds the outstanding-count rows of queues with several into one, taking only rows it can lock
--- at once: up to 100 queues a call, from where the last call stopped. Returns the rows removed.
+-- at once: up to 100 queues a call, from where the last call stopped, and up to 1,000 rows a queue
+-- (a producer under REPEATABLE READ or SERIALIZABLE adds a row a call: flow_count_add). Returns the
+-- rows removed.
 create function ripresa.flow_fold_counts() returns int
 language plpgsql
 as $$
@@ -183,7 +185,7 @@ begin
     if (select count(*) from (select 1 from ripresa.flow_counts as c where c.queue = v_queue limit 2) as x) > 1 then
       select array_agg(x.ctid), sum(x.n) into v_rows, v_sum from (
         select c.ctid, c.n from ripresa.flow_counts as c where c.queue = v_queue
-        order by c.queue, c.id limit 100 for update skip locked) as x;
+        order by c.queue, c.id limit 1000 for update skip locked) as x;
       if cardinality(v_rows) > 1 then
         update ripresa.flow_counts as c set n = v_sum where c.ctid = v_rows[1];
         delete from ripresa.flow_counts as c where c.ctid = any (v_rows[2:]);

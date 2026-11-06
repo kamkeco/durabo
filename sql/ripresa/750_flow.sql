@@ -135,17 +135,30 @@ create function ripresa.final_state(p_state text) returns boolean
 language sql immutable parallel safe
 as $$ select p_state in ('succeeded', 'failed', 'cancelled') $$;
 
--- Adds p_n to queue p_queue's outstanding count, in a row it can lock at once or a new one.
+-- Adds p_n to queue p_queue's outstanding count, in a row it can lock at once or a new one, never
+-- waiting and never raising 40001. Under READ COMMITTED it locks a row (SKIP LOCKED), which returns
+-- the row's latest version, and then updates it by id in a statement of its own, whose snapshot has
+-- that version (by ctid, an update from the locking statement's snapshot missed a version committed
+-- after it and inserted a row each time). Under REPEATABLE READ and SERIALIZABLE locking a row
+-- updated since the snapshot raises 40001, which any other enqueue into the queue does, so it only
+-- inserts: a row a call, which tick's flow job folds back together (flow_fold_counts).
 create function ripresa.flow_count_add(p_queue text, p_n bigint) returns void
 language plpgsql
 as $$
+declare
+  v_id bigint;
 begin
-  update ripresa.flow_counts as c set n = c.n + p_n
-  where c.ctid = (select c2.ctid from ripresa.flow_counts as c2 where c2.queue = p_queue
-                  limit 1 for update skip locked);
-  if not found then
-    insert into ripresa.flow_counts (queue, n) values (p_queue, p_n);
+  if current_setting('transaction_isolation') in ('read committed', 'read uncommitted') then
+    select c.id into v_id from ripresa.flow_counts as c where c.queue = p_queue
+    limit 1 for update skip locked;
+    if found then
+      update ripresa.flow_counts as c set n = c.n + p_n where c.queue = p_queue and c.id = v_id;
+      if found then
+        return;
+      end if;
+    end if;
   end if;
+  insert into ripresa.flow_counts (queue, n) values (p_queue, p_n);
 end $$;
 
 -- Enqueue's admission (contract: "Flow control (E09)"): counts one more outstanding task in p_queue,
