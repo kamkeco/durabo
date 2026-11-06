@@ -36,6 +36,7 @@ from ._profile import MAX_BATCH, RetryPolicy, check_int, check_seconds, check_te
 from ._schedules import Reconciled, Schedule, items, owner_name, reconciled
 from ._sql import CANCEL, ENQUEUE_MANY, RECONCILE_SCHEDULES, SEND, TASK, CancelOutcome, TaskInfo, first
 from ._task import EnqueueItem, SyncTaskRef, Task, TaskDecorator, TaskRef, outcome
+from ._test_install import require_test_install, require_test_install_sync
 from ._waits import Child, SendResult, message_json, target_json, task_uuid
 from ._work import untracked
 
@@ -206,6 +207,7 @@ class App:
                 await cur.execute(sql, params)
                 return await cur.fetchall()
 
+            await require_test_install(self)  # a virtual clock: a test install only (PY15-B1)
             return await call_async(on_caller, retry=False)
 
         async def on_pool() -> list[dict[str, Any]]:
@@ -222,6 +224,7 @@ class App:
                     await cur.execute(sql, params)
                     return await cur.fetchall()
 
+        await require_test_install(self)
         return await call_async(on_pool)
 
     async def migrate(
@@ -242,7 +245,9 @@ class App:
         ``MigrationLockHeld``, with the engine's advice; ``takeover`` ends a stuck session of the
         owner, or of this login role, instead. ``bundle``: another bundle file than the package's.
         Raises ``MigrationError`` naming the call or step that failed, ``ProtocolMismatch`` when the
-        result doesn't speak this SDK's protocol."""
+        result doesn't speak this SDK's protocol. On a virtual clock, a database that isn't (or isn't
+        being installed as) a test install raises ``RipresaError`` before anything is sent."""
+        await require_test_install(self, migrating=True)
         return await migrate_dsn_async(
             self.dsn, install_dir=self._sql_dir, bundle=bundle, takeover=takeover, lock_wait=lock_wait,
             role=role, dry_run=dry_run,
@@ -365,6 +370,7 @@ class SyncApp:
                 cur.execute(sql, params)
                 return cur.fetchall()
 
+            require_test_install_sync(self.app)  # a virtual clock: a test install only (PY15-B1)
             return call_sync(on_caller, retry=False)
 
         def on_pool() -> list[dict[str, Any]]:
@@ -381,6 +387,7 @@ class SyncApp:
                     cur.execute(sql, params)
                     return cur.fetchall()
 
+        require_test_install_sync(self.app)
         return call_sync(on_pool)
 
     def migrate(
@@ -393,6 +400,7 @@ class SyncApp:
         bundle: str | os.PathLike[str] | None = None,
     ) -> MigrateResult:
         """``App.migrate``, synchronously."""
+        require_test_install_sync(self.app, migrating=True)
         return migrate_dsn(
             self.app.dsn, install_dir=self.app._sql_dir, bundle=bundle, takeover=takeover,  # pyright: ignore[reportPrivateUsage]
             lock_wait=lock_wait, role=role, dry_run=dry_run,

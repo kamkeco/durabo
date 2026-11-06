@@ -9,7 +9,8 @@ away. ``ripresa.testing.VirtualClock`` replaces it on one ``App`` (never process
 - the engine follows it: each SDK-owned connection gets ``ripresa.fake_now`` set to the clock's wall
   instant before its next engine call whenever the clock moved since that connection last set it
   (``sync_fake_now``: the pools' checkout, the renewal connection and the listener's session). The
-  engine honours the setting on a test install only (``ripresa.fake_now()``, 000_schemas.sql);
+  engine honours the setting on a test install only (``ripresa.fake_now()``, 000_schemas.sql), so an
+  App on a virtual clock refuses any other database before its first engine call (``_test_install``);
 - the SDK's sleeps on it end only when the test moves the clock (``advance``/``set``), in deadline
   order, from any thread.
 

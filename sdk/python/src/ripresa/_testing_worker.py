@@ -26,6 +26,7 @@ import psycopg
 
 from ._clock import VirtualClock, sync_fake_now
 from ._errors import RipresaError
+from ._test_install import require_test_install
 from ._testing_faults import fault_boundary
 
 if TYPE_CHECKING:
@@ -98,6 +99,7 @@ class InProcessWorker:
                 raise exc
 
     async def _query(self, sql: LiteralString, args: Any) -> tuple[Any, ...] | None:
+        await require_test_install(self.app)  # PY15-B1
         if self._db is None or self._db.closed:
             self._db = await psycopg.AsyncConnection.connect(self.app.dsn, autocommit=True)
         await sync_fake_now(self.app.clock, self._db)

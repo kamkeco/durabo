@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any, cast
 import psycopg
 
 from .._clock import sync_fake_now
+from .._test_install import require_test_install
 
 if TYPE_CHECKING:
     from .._app import App
@@ -34,6 +35,7 @@ class Record:
 async def history(app: App, task_id: uuid.UUID | str | Any) -> list[Record]:
     """The task's recorded durable calls in order, read as the test install's owner."""
     tid = getattr(task_id, "task_id", task_id)
+    await require_test_install(app)  # PY15-B1
     async with await psycopg.AsyncConnection.connect(app.dsn, autocommit=True) as conn:
         await sync_fake_now(app.clock, conn)
         rows = await (await conn.execute(_HISTORY, (str(tid),))).fetchall()

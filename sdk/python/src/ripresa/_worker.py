@@ -85,6 +85,7 @@ from ._sql import (
     first,
 )  # fmt: skip
 from ._task import Task
+from ._test_install import require_test_install
 from ._transaction import EngineDatabase, engine_database
 from ._waits import profile_problem
 from ._work import CountingExecutor, begin, task_factory
@@ -337,6 +338,9 @@ class Worker:
         return Health(not live, not live and not ready, tuple(live), tuple(live + ready))
 
     async def _run(self) -> None:
+        # A virtual clock against a database that isn't a test install raises here, before the pool,
+        # the keeper, the listener or any claim (PY15-B1).
+        await require_test_install(self.app)
         loop = asyncio.get_running_loop()
         self._wake, self._force = asyncio.Event(), asyncio.Event()
         self._executor = ThreadPoolExecutor(self.threads, thread_name_prefix="ripresa-handler")
