@@ -41,6 +41,12 @@
 //                from OLD and NEW (E18, contract "Observability (E18)"); and only ENDERS end an
 //                attempt (an UPDATE of ripresa.attempts that sets outcome): end_running, and tick's
 //                running job, which takes the outcome and entered_by from one column of its CTE.
+//   writer       Only the functions on the checkpoint writers' list in scripts/check-sql.allow
+//                ("writer <schema.function> <why>") insert into ripresa.checkpoints, by INSERT or
+//                MERGE at any depth; no install statement does. patched's guard (E11, versioning.md
+//                section 2.1) rests on every writer of a checkpoint at a seq of 0 or more taking the
+//                task row lock before it inserts and keeping it to its transaction's end, so a new
+//                writer is reviewed against that rule before it's listed.
 //
 // Usage: node scripts/check-sql.mjs [--url <database url>] [--sql-dir <dir>]
 //   --url      check that database's engine; without it, install the --sql-dir files into a
@@ -75,7 +81,7 @@ const ENDERS = new Set(['ripresa.end_running', 'ripresa.running_rows']);
  * scripts/check-sql.allow by main(): one "function <name> <why>" or "operator <name> <why>" a line.
  */
 const ALLOW_FILE = join(root, 'scripts', 'check-sql.allow');
-const LIST = { functions: new Map(), operators: new Map() };
+const LIST = { functions: new Map(), operators: new Map(), writers: new Map() };
 
 /**
  * Functions allowed to run dynamic SQL, by signature: why it's safe, and the only commands they
@@ -308,6 +314,7 @@ class Inspector {
       return;
     }
     if (kind === 'UpdateStmt') this.transition(body, context);
+    if (kind === 'InsertStmt' || kind === 'MergeStmt') this.write(body, context);
     if (kind === 'FuncCall') this.call(body, context);
     else if (kind === 'A_Expr') this.operation(body, context);
     else if (kind === 'SubLink' && body?.operName !== undefined) this.operator(body.operName, context);
@@ -413,6 +420,18 @@ class Inspector {
     } else if (r.relname === 'attempts' && set.has('outcome') && !ENDERS.has(this.fn)) {
       this.report('provenance', `${context}: ends an attempt outside ${[...ENDERS].join(' and ')}: an attempt ends only through ripresa.end_running, so its outcome and the task's entered_by can't disagree`);
     }
+  }
+
+  /** An INSERT or MERGE into ripresa.checkpoints (named with its schema or not): only by a listed writer. */
+  write(stmt, context) {
+    const r = stmt?.relation;
+    if (r?.relname !== 'checkpoints' || (r.schemaname !== undefined && r.schemaname !== 'ripresa')) return;
+    if (this.fn !== undefined && LIST.writers.has(this.fn)) return;
+    this.report(
+      'writer',
+      `${context}: writes ripresa.checkpoints, and ${this.fn ?? 'an install statement'} isn't on the checkpoint writers' list (scripts/check-sql.allow): ` +
+        'a writer takes the task row lock before it inserts (versioning.md section 2.1)',
+    );
   }
 
   /** A trigger runs its function on the rows it fires for: checked as a call, and named with its schema. */
@@ -608,17 +627,19 @@ function variables(fn) {
 }
 
 /**
- * Reads the allow-list into LIST, or throws: a line that isn't "function <name> <why>" or
- * "operator <name> <why>" (or blank, or a # comment), a name listed twice, or an evaluator.
+ * Reads the allow-list into LIST, or throws: a line that isn't "function <name> <why>",
+ * "operator <name> <why>" or "writer <schema.function> <why>" (or blank, or a # comment), a name
+ * listed twice, or an evaluator.
  */
 function readAllowList(file) {
   readFileSync(file, 'utf8').split('\n').forEach((line, i) => {
     if (/^\s*(#.*)?$/.test(line)) return;
     const where = `${file} line ${i + 1}`;
-    const m = /^(function|operator)\s+(\S+)\s+(\S.*)$/.exec(line);
-    if (m === null) throw new Error(`${where}: expected "function <name> <why>" or "operator <name> <why>"`);
+    const m = /^(function|operator|writer)\s+(\S+)\s+(\S.*)$/.exec(line);
+    if (m === null) throw new Error(`${where}: expected "function <name> <why>", "operator <name> <why>" or "writer <schema.function> <why>"`);
     const [, kind, name, why] = m;
-    const list = kind === 'function' ? LIST.functions : LIST.operators;
+    const list = { function: LIST.functions, operator: LIST.operators, writer: LIST.writers }[kind];
+    if (kind === 'writer' && !/^ripresa(_v1)?\.[a-z_][a-z0-9_]*$/.test(name)) throw new Error(`${where}: a writer is a function named with its schema, ripresa or ripresa_v1`);
     if (list.has(name)) throw new Error(`${where}: ${kind} ${name} is listed twice`);
     if (kind === 'function' && NEVER.test(name)) throw new Error(`${where}: ${name} runs SQL or reads what a value names, so it can't be allowed`);
     list.set(name, why);

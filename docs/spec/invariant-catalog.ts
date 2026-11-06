@@ -500,6 +500,23 @@ export const INVARIANTS: readonly Invariant[] = [
     source: `${spec}#m1--the-live-gauges-equal-the-table-e18`,
   },
   {
+    // E11: a run's patches, its only rows at negative seqs. The checkpoints CHECK holds the first
+    // query's rule (850_patches.sql); it's read anyway, so a dropped constraint shows. On an engine
+    // before E11 no row is a patch or below seq 0, and all three find nothing.
+    id: 'I10',
+    title: "a run's patches are its only checkpoints at negative seqs, -1 to -n in the order taken, at most 1,000, each id once",
+    violations: [
+      `SELECT task_id, seq, kind FROM ripresa.checkpoints
+        WHERE (kind = 'patch') <> (seq < 0) OR seq < -1000`,
+      `SELECT task_id, count(*) AS patches, min(seq) AS lowest FROM ripresa.checkpoints
+        WHERE seq < 0 GROUP BY task_id HAVING min(seq) <> -count(*)`,
+      `SELECT task_id, name, count(*) AS times FROM ripresa.checkpoints
+        WHERE kind = 'patch' GROUP BY task_id, name HAVING count(*) > 1`,
+    ],
+    requires: ['ripresa.checkpoints'],
+    source: `${spec}#i10--a-runs-patches-e11`,
+  },
+  {
     id: 'S',
     title: 'each task state has its predicate: finish time, lease columns, pending cancellation, error',
     violations: `

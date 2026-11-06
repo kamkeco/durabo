@@ -31,8 +31,8 @@ const KINDS: Record<string, Samples> = {
   spawn: { valid: `{"task_id": ${UUID}, "created": true}`, invalid: `{"task_id": ${UUID}, "created": "yes"}` },
   send: { valid: '{"task_id": null, "delivery": "not_found"}', invalid: `{"task_id": ${UUID}, "delivery": "lost"}` },
   receive: { valid: '{"outcome": "value", "value": {"any": ["payload", 1]}}', invalid: '{"outcome": "late"}' },
-  // E11's kind: no function writes it yet, and it has no schema beyond the value profile.
-  patch: { valid: '{"any": ["value", 1]}', outside: '{"n": 9007199254740993}' },
+  // E11's kind: patched writes {"seq": <k>} at the run's negative seqs (850_patches.sql).
+  patch: { valid: '{"seq": 3}', invalid: '{"seq": "three"}' },
   transaction: { valid: '{"ok": {"debited": 1}}', invalid: '{"error": {"type": "Boom"}}' },
 };
 
@@ -42,7 +42,8 @@ test.describe('checkpoint kinds', () => {
   test("every kind the checkpoints table allows is held to its schema by corrupt_checkpoint: a valid sample passes, one in the value profile but outside the kind's schema is corrupt", async ({ db, invariants }) => {
     invariants.optOut('stores a valid and a corrupt sample of every checkpoint kind directly, on tasks without the attempts or waits the engine would write behind them', ['I2', 'I3', 'I4', 'I8']);
     const constraints = await db.query<{ def: string }>(
-      "select pg_get_constraintdef(oid) as def from pg_constraint where conrelid = 'ripresa.checkpoints'::regclass and contype = 'c' and pg_get_constraintdef(oid) ~ '\\mkind\\M'",
+      // The list of kinds (E11's checkpoints_seq_check names kind too, for patch's seqs).
+      "select pg_get_constraintdef(oid) as def from pg_constraint where conrelid = 'ripresa.checkpoints'::regclass and contype = 'c' and pg_get_constraintdef(oid) ~ '\\mkind = ANY'",
     );
     expect(constraints).toHaveLength(1);
     const allowed = [...(constraints[0]?.def ?? '').matchAll(/'([^']+)'::text/g)].map((m) => m[1] ?? '').sort();
@@ -59,28 +60,39 @@ test.describe('checkpoint kinds', () => {
         if (value !== undefined) samples.push({ kind, which, value });
       }
     }
-    for (const [seq, { kind, which, value }] of samples.entries()) {
+    // A patch lives at the run's negative seqs (-1, -2, ...: E11), every other kind at 0 or more.
+    let patches = 0;
+    const seqs = samples.map(({ kind }, i) => (kind === 'patch' ? -++patches : i));
+    for (const [i, { kind, which, value }] of samples.entries()) {
       if (which === 'invalid') {
         // In the value profile, so only the kind's own schema can refuse it (this raises otherwise).
         await db.query("select ripresa.check_json('value', $1::jsonb)", [value]);
       }
       await db.query(
         'insert into ripresa.checkpoints (task_id, seq, kind, name, value, epoch, created_at) values ($1, $2, $3, $4, $5::jsonb, 1, clock_timestamp())',
-        [id, seq, kind, `${kind} ${which}`, value],
+        [id, seqs[i], kind, `${kind} ${which}`, value],
       );
     }
     const found = await db.query<{ seq: number; error: unknown }>(
-      'select c.seq, ripresa.corrupt_checkpoint(c) as error from ripresa.checkpoints as c where c.task_id = $1 order by c.seq',
+      'select c.seq, ripresa.corrupt_checkpoint(c) as error from ripresa.checkpoints as c where c.task_id = $1',
       [id],
     );
-    expect(found.map(({ seq, error }) => ({ kind: samples[seq]?.kind, which: samples[seq]?.which, error }))).toEqual(
-      samples.map(({ kind, which }, seq) => ({
+    const bySeq = new Map(found.map(({ seq, error }) => [seq, error]));
+    expect(found).toHaveLength(samples.length);
+    expect(samples.map(({ kind, which }, i) => ({ kind, which, error: bySeq.get(seqs[i] as number) }))).toEqual(
+      samples.map(({ kind, which }, i) => ({
         kind,
         which,
         error:
           which === 'valid'
             ? null
-            : { type: 'corrupt_checkpoint', message: expect.stringMatching(new RegExp(`^checkpoints\\[${seq}\\]\\.value`)), seq, kind, name: `${kind} ${which}` },
+            : {
+                type: 'corrupt_checkpoint',
+                message: expect.stringMatching(new RegExp(`^checkpoints\\[${seqs[i]}\\]\\.value`)),
+                seq: seqs[i],
+                kind,
+                name: `${kind} ${which}`,
+              },
       })),
     );
   });

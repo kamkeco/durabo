@@ -358,6 +358,7 @@ begin
     return next;
     return;
   end if;
+  perform ripresa.drain_check(v_task.queue, v_task.task, coalesce(v_version, v_task.handler_version)); -- RP004 (E11)
   v_run_at := ripresa.add_ms(v_now, v_delay);
   delete from ripresa.checkpoints as c where c.task_id = p_task_id;
   delete from ripresa.wait_results as r where r.task_id = p_task_id;

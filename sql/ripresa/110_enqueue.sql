@@ -164,6 +164,7 @@ begin
       -- The reservation was deleted while this waited for it: start again.
     end loop;
   end if;
+  perform ripresa.drain_check(r.queue, r.task, r.handler_version, v_queue.drains); -- RP004 (E11, 855_drains.sql)
 
   -- Only a task this call creates counts: an idempotent repeat returned above. In enqueue_many
   -- the batch's earlier tasks are counted already, so a batch that doesn't fit raises here and

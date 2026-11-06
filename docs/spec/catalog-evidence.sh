@@ -111,6 +111,8 @@ enq() { local o=${2:-}; [[ -n $o ]] || o='{}'; sql "select task_id from ripresa_
 has_expire_at() { [[ $(sql "select count(*) from pg_attribute where attrelid = 'ripresa.tasks'::regclass and attname = 'expire_at' and not attisdropped") == 1 ]]; }
 # Whether the engine has E18's metric deltas (M1 is skipped on one without them).
 has_metric_deltas() { [[ $(sql "select count(*) from pg_class where oid = to_regclass('ripresa.metric_deltas')") == 1 ]]; }
+# Whether the engine has E11's patched (I10 finds nothing on one without it: no patch to corrupt).
+has_patched() { [[ $(sql "select count(*) from pg_proc where proname = 'patched' and pronamespace = 'ripresa_v1'::regnamespace") == 1 ]]; }
 claim() { sql "select task_id || ' ' || epoch || ' ' || lease_token from ripresa_v1.claim('$worker', '$1', '$caps', 1, 30000)"; }
 lease() { echo "'$1', $2, '$3'"; } # task epoch token, as SQL arguments
 
@@ -322,8 +324,25 @@ flow_workload() {
   legal 'a woken task takes its kept slot over, completes and pays the debt'
 }
 
+# E11: a run's patches (I10), on an engine that has patched: two patches around a step, then a
+# corruption for each query (the first past the checkpoints CHECK, dropped in the rolled-back
+# transaction).
+e11_workload() {
+  local t e k
+  has_patched || { echo "  skip E11's patches: this engine has no patched"; return 0; }
+  enq patch >/dev/null; read -r t e k <<<"$(claim patch)"
+  sql "select status from ripresa_v1.patched($(lease "$t" "$e" "$k"), 0, 'p1')" >/dev/null
+  sql "select status from ripresa_v1.put_checkpoint($(lease "$t" "$e" "$k"), 0, 'step', 'a', '{\"ok\": 0}')" >/dev/null
+  sql "select status from ripresa_v1.patched($(lease "$t" "$e" "$k"), 1, 'p2')" >/dev/null
+  legal 'two patches around a step'
+  inject 'a patch at seq 0 or more' I10.1 "alter table ripresa.checkpoints drop constraint checkpoints_seq_check; update ripresa.checkpoints set seq = 5 where task_id = '$t' and seq = -2"
+  inject 'a gap in the patches' I10.2 "update ripresa.checkpoints set seq = -3 where task_id = '$t' and seq = -2"
+  inject 'a change id recorded twice' I10.3 "update ripresa.checkpoints set name = 'p1' where task_id = '$t' and seq = -2"
+}
+
 install core "$core_ref"
 core_workload
+e11_workload
 claim_race "post-lock claim" 0
 install e06 "$e06_ref"
 core_workload

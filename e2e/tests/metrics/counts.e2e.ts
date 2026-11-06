@@ -6,6 +6,7 @@
 import { expect, test } from '../../fixtures/index.ts';
 import { type Claimed, Engine, type Lease, Rng, seedFromEnv } from '../engine/helpers.ts';
 import { deltasSince, events, gaugeDiffs, GAUGE_DIFF_SQL, lastDeltaId } from './helpers.ts';
+import { patched } from "../versioning/helpers.ts";
 
 const CAPS = [
   { task: 'job', version: 1 },
@@ -71,6 +72,21 @@ test.describe("B1's cases, as deltas", () => {
     expect(await deltasSince(e.client, mark)).toMatchObject([{ kind: 'm', op: 'succeeded', version: 2 }]);
     expect(await events(e.client, "op_name = 'create'")).toEqual({ '': 1 });
     expect(await gaugeDiffs(e.client)).toEqual([]);
+  });
+
+  test("patched's corrupt-replay quarantine (E11) is one transition with corrupt_checkpoint, its attempt quarantined", async ({ db }) => {
+    const e = await Engine.open(db);
+    const id = await e.enqueue('q', 'job', {});
+    const l = await e.claimOne();
+    expect((await patched(e, l, 1, 'p')).status).toBe('stored');
+    await e.query(`update ripresa.checkpoints set value = '{"seq": "one"}' where task_id = $1 and seq = -1`, [id]);
+    await e.advance(40);
+    const mark = await lastDeltaId(e.client);
+    expect((await patched(e, l, 1, 'p')).status).toBe('quarantined');
+    expect(await deltasSince(e.client, mark)).toEqual([
+      { kind: 'm', from_state: 'running', to_state: 'quarantined', op: 'quarantined', cause: 'corrupt_checkpoint', ms: '40', version: 1 },
+    ]);
+    expect(await e.attempts(id)).toMatchObject([{ outcome: 'quarantined' }]);
   });
 
   test('a lost lease is lost, with lease_expired', async ({ db }) => {
