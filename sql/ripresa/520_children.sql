@@ -359,6 +359,7 @@ begin
     return next;
     return;
   end if;
+  perform ripresa.drain_check(v_task.queue, v_task.task, coalesce(v_version, v_task.handler_version)); -- RP004 (E11)
   v_run_at := ripresa.add_ms(v_now, v_delay);
   perform ripresa.end_attempt(p_task_id, p_epoch, 'succeeded', null, v_now,
     p_lease_token, 'continue_as_new', v_hash, 'continued', v_run_at);

@@ -113,11 +113,15 @@ size, and measures:
 | `claim_buffers_growth` | that over the same on S; 1.0 is constant cost, and each extra index level adds a buffer per probe | baseline + 10%, ceiling 1.5 |
 | `claim_locked10_buffers` | a claim on L that steps over 10 heads another transaction holds | baseline + 10% |
 | `claim_p50_ratio` | claim p50 on L over p50 on S, 300 calls each, alternating | ceiling 1.5 |
+| `claim_park_buffers` | a claim that meets a ready task in a queue whose one slot is taken, and parks it (E09): a transition into `held`, which the CLI's `tasks_listed` (E19) and E11's `tasks_versions` each index (E11's engine review, B1) | baseline + 10% |
 | `complete_buffers` | one `complete` of a task claimed in a queue that exists: a final transition, which also ends the attempt, drops the lease and stores `expire_at` | baseline + 10% |
-| `enqueue_buffers` | one `enqueue` | baseline + 10% |
-| `enqueue_delayed_buffers` | one `enqueue` with `delay_ms`: a scheduled task, which `tasks_scheduled` and the CLI's `tasks_listed` (E19) each index | baseline + 10% |
+| `enqueue_buffers` | one `enqueue`, into a queue without version drains: E11's drain check reads nothing more there (its queue row's `drains` counter is 0) | baseline + 10% |
+| `enqueue_new_queue_buffers` | the first `enqueue` under a new queue name: it also creates the queue and assigns its wake shard (E07) | baseline + 10% |
+| `enqueue_delayed_buffers` | one `enqueue` with `delay_ms`: a scheduled task, which `tasks_scheduled`, the CLI's `tasks_listed` (E19) and E11's `tasks_versions` each index | baseline + 10% |
+| `enqueue_held_buffers` | one `enqueue` that flow control holds, since its queue's one slot is taken (E09): a held task, which `tasks_listed` and `tasks_versions` each index (E11's engine review, B1) | baseline + 10% |
 | `enqueue_many_buffers_per_task` | `enqueue_many` of 100 tasks, per task | baseline + 10% |
 | `heartbeat_buffers` | one `heartbeat_worker` among 500 registered workers; the CLI's `workers_seen` (E19) indexes `last_seen_at`, so heartbeats aren't HOT | baseline + 10% |
+| `sleep_buffers` | one durable `sleep` of a claimed task: a transition into `scheduled`, which suspends the attempt and takes entries in `tasks_scheduled`, `tasks_listed` and E11's `tasks_versions` | baseline + 10% |
 | `tick_idle_buffers` | an idle tick on L | baseline + 10% |
 | `tick_idle_buffers_growth` | that over an idle tick on S | baseline + 10%, ceiling 1.5 |
 | `tick_promote_buffers_per_task` | the tick that promotes 5,000 due tasks, per task | baseline + 10% |
