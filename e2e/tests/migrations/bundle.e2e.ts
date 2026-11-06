@@ -356,3 +356,33 @@ test('the comparison sees the dependencies that change what a drop does: a seque
     expect(seen).toEqual(controls.map(([name, , changed], i) => [name, 2 + i, [...changed]]));
   });
 });
+
+test('the comparison sees a large object\'s logical contents, not only its stored bytes: a truncate and rewrite that moves the data to another page, and a sparse write at an offset that keeps the stored bytes\' concatenation, each change the listing, and the contents read back differ (round 8, Astra\'s S2-R7)', async ({ db }) => {
+  await withScratch(async (scratch) => {
+    await scratch.install();
+    const admin = await scratch.session();
+    const owner = await scratch.session(true);
+    const object = async (bytes: string): Promise<number> => (await owner.query<{ o: number }>('select lo_from_bytea(0, convert_to($1, \'UTF8\'))::int as o', [bytes])).rows[0]!.o;
+    const [moved, sparse] = [await object('x'), await object('ab')];
+    const contents = async (oid: number): Promise<{ length: number; md5: string }> =>
+      (await admin.query<{ length: number; md5: string }>('select octet_length(lo_get($1)) as length, md5(lo_get($1)) as md5', [oid])).rows[0]!;
+    const controls: readonly (readonly [string, number, string])[] = [
+      // Astra's probe: 'x' moves from page 0 to page 1, 2,049 bytes read back.
+      ['a truncate and rewrite that moves the data to another page', moved, `select lo_truncate(lo_open(${moved}, 131072), 0); select lo_put(${moved}, 2048, 'x'::bytea)`],
+      // 'a' on page 0 and 'b' on page 2, with holes between: 'ab' concatenated, as before.
+      ['a sparse write at an offset', sparse, `select lo_truncate(lo_open(${sparse}, 131072), 0); select lo_put(${sparse}, 0, 'a'::bytea); select lo_put(${sparse}, 4096, 'b'::bytea)`],
+    ];
+    const migrations: { name: string; steps: Step[] }[] = [];
+    let before = await outsideObjects(admin);
+    const seen: unknown[] = [];
+    for (const [name, oid, statement] of controls) {
+      const read = await contents(oid);
+      migrations.push({ name, steps: [outsideStep(statement), FINISH] });
+      const run = await migrate({ url: scratch.directUrl, role: scratch.owner, bundle: JSON.stringify(await bundleWith(db, migrations)) });
+      const after = await outsideObjects(admin);
+      seen.push([name, run.schemaVersion, changedObjects(before, after), (await contents(oid)).length !== read.length]);
+      before = after;
+    }
+    expect(seen).toEqual(controls.map(([name, oid], i) => [name, 2 + i, [`large object ${oid}`], true]));
+  });
+});

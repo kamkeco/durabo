@@ -12,7 +12,9 @@
 // operators with their classes and families and their members, a cast's function, context and
 // method, a transform's functions, an event trigger's event, tags, function and state, a
 // publication's options, tables and schemas, the options of foreign-data wrappers, servers and user
-// mappings, an extension's version, a large object's contents (a digest), and this database's
+// mappings, an extension's version, a large object's contents (a digest of its pages, each with its
+// page number and length, and its length: round 8, Astra's S2-R7, since the stored pages' data
+// alone, concatenated, is the same after a write moves bytes to another page), and this database's
 // settings and comment. Columns that VACUUM or ANALYZE change (sizes, frozen xids) are left out.
 // And the dependencies that change what a drop does without changing any definition above (round
 // 8, Astra's S1-R7): a sequence's owning column, in its definition (ALTER SEQUENCE ... OWNED BY, a
@@ -226,7 +228,10 @@ select x.kind, x.name, x.owner, x.acl, x.definition from (
     where n.nspname is null or n.nspname not in ('ripresa', 'ripresa_v1')
   union all
   select 'large object', l.oid::text, pg_get_userbyid(l.lomowner), l.lomacl::text,
-         'contents ' || coalesce((select md5(string_agg(p.data, ''::bytea order by p.pageno)) from pg_largeobject as p where p.loid = l.oid), md5(''::bytea))
+         -- A page holds LOBLKSIZE (block_size / 4) bytes, so the last page's end is the length.
+           (select format('length %s, pages %s', coalesce(max(p.pageno::bigint * (current_setting('block_size')::int / 4) + octet_length(p.data)), 0),
+                        md5(coalesce(string_agg(int4send(p.pageno) || int4send(octet_length(p.data)) || p.data, ''::bytea order by p.pageno), ''::bytea)))
+            from pg_largeobject as p where p.loid = l.oid)
     from pg_largeobject_metadata as l
   union all
   select 'comment', pg_describe_object(d.classoid, d.objoid, d.objsubid), null, null, d.description
