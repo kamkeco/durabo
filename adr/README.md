@@ -15,3 +15,4 @@ One record per founding choice (epic E02). Each has its context, the decision, i
 | [0009](0009-migrations.md) | Migrations: the engine decides, a thin client executes | accepted (E17) |
 | [0010](0010-history-layout.md) | Finished tasks partitioned by expiry, created and dropped by `tick`, detached by the owner's maintenance loop (supersedes the retention part of 0006) | proposed (E17) |
 | [0011](0011-changing-workflow-code.md) | Changing workflow code: patches outside the numbering, drains without locks, encodings in the value | proposed (E11) |
+| [0012](0012-observability.md) | Observability: transitions counted in an insert-only table, a one-statement scrape, explain over task_detail, OpenTelemetry from the SDK | proposed (E18) |
