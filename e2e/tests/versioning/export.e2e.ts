@@ -72,11 +72,9 @@ test.describe('export_page: lines', () => {
     const other = await e.enqueue('q', 'other', {});
 
     const { lines, page } = await exportPage(e, { task_ids: [id, other, '00000000-0000-7000-0000-000000000000'], which: 'all' });
-    // Highest id first: the other task (enqueued later) leads.
-    expect(kinds(lines)).toEqual([
-      'task', 'end',
-      'task', 'attempt', 'attempt', 'checkpoint:-2', 'checkpoint:-1', 'checkpoint:0', 'checkpoint:1', 'wait_result', 'wait_result', 'end',
-    ]);
+    // Highest id first: the other task, enqueued later, leads unless both ids fell in one millisecond.
+    const mineKinds = ['task', 'attempt', 'attempt', 'checkpoint:-2', 'checkpoint:-1', 'checkpoint:0', 'checkpoint:1', 'wait_result', 'wait_result', 'end'];
+    expect(kinds(lines)).toEqual(other > id ? ['task', 'end', ...mineKinds] : [...mineKinds, 'task', 'end']);
     const mine = lines.filter((x) => x.task_id === id);
     expect(mine[0]).toMatchObject({ type: 'task', queue: 'q', task: 'job', version: 1, state: 'succeeded', run: 1, epoch: 2, failures: 1,
       payload: { order: 42 }, headers: { h: 'v' }, result: { done: true }, error: { type: 'Boom', message: 'boom' }, parent_id: null, root_id: id });
@@ -120,7 +118,9 @@ test.describe('export_page: lines', () => {
     expect(await tasksOf({ which: 'all' }, 1)).toEqual(desc([done, running, ready, later, v2, elsewhere]));
     expect(await tasksOf({ queue: 'q2' })).toEqual([elsewhere]);
     expect(await tasksOf({ version: 2 })).toEqual([v2]);
-    expect(await tasksOf({ before_id: ready })).toEqual(desc([running]));
+    // Ids made in one millisecond needn't follow enqueue order, so the expected set comes from the ids.
+    const live = [running, ready, later, v2, elsewhere];
+    expect(await tasksOf({ before_id: ready })).toEqual(desc(live.filter((id) => id < ready)));
     // A key's live tasks: tasks_versions, then tasks_ready, then the running set, in pages of one.
     expect(await tasksOf({ queue: 'q', task: 'job' }, 1)).toEqual([later, ready, v2, running]);
     expect(await tasksOf({ queue: 'q', task: 'job', version: 1 })).toEqual([later, ready, running]);
