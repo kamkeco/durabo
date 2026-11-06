@@ -2,7 +2,7 @@
 # Lint every component that exists, and skip the ones that don't exist yet:
 #   shell scripts        ShellCheck; scripts with a shebang must be executable
 #   sql/ripresa          engine files are named NNN_area.sql
-#   Python               Ruff (lint and format) on sdk/python, e2e/workers/python and bench, with the
+#   Python               Ruff (lint and format) on sdk/python, e2e/workers/python, bench and site, with the
 #                        version sdk/python/uv.lock pins
 #   TypeScript           the package's lint and typecheck scripts, or tsc, in e2e and sdk/typescript
 #   .github/workflows    actionlint, installed or through Docker
@@ -108,6 +108,7 @@ python_paths=()
 [ -f sdk/python/pyproject.toml ] && python_paths+=(sdk/python)
 [ -d e2e/workers/python ] && python_paths+=(e2e/workers/python)
 [ -f bench/pyproject.toml ] && python_paths+=(bench)
+[ -f site/pyproject.toml ] && python_paths+=(site)
 if [ ${#python_paths[@]} -eq 0 ]; then
   skip 'sdk/python and e2e/workers/python (not present yet)'
 elif ! command -v uv >/dev/null; then

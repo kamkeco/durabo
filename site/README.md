@@ -1,0 +1,59 @@
+# The documentation site
+
+MkDocs with the Material theme (epic E21), in its own uv project: `pyproject.toml` pins MkDocs,
+Material, mkdocstrings and pymdown-extensions, and `uv.lock` locks the rest.
+
+```sh
+scripts/build-docs.sh          # from the repository root: builds into site/build
+scripts/e2e.sh --workers 2 tests/docs   # the docs tests: the build, every sample, every link
+```
+
+The build is strict (any warning fails it) and offline: `uv sync --frozen` installs the locked
+packages first, then MkDocs runs with uv offline. The theme uses the system's fonts, and the site
+loads nothing from elsewhere: no web fonts, no analytics, no remote scripts. Nothing is published.
+
+## Layout
+
+| Path | What |
+|---|---|
+| `mkdocs.yml` | The configuration and the nav. A section joins the nav with its first page: no placeholders |
+| `docs/` | The site's own pages |
+| `hooks/repository.py` | Mounts files other epics own, and resolves links into the repository |
+
+**Mounted files.** The specification (`docs/spec/`), the core contract, the CLI's reference
+(`docs/cli.md`), versioning (`docs/versioning.md`) and the Python SDK's README are shown unchanged
+from where they live: `MOUNTS` in the hook gives each its site path, and the build reads the file
+itself, so there is no copy to drift (a copy in `docs/` fails the build). The Python API reference
+is generated from the SDK's docstrings by mkdocstrings.
+
+**Links into the repository** are written relative to the page's own file, as the repository has
+them (`../../e2e/tests/engine/fencing.e2e.ts` from `docs/failure-model.md`). The hook turns a link to
+a mounted file into a link to its page, a link to any other file that isn't Markdown (a test, a
+model) into a link to that file served under `source/`, and a link to Markdown the site doesn't
+show into its text and repository path. A link to nothing fails the build.
+
+## Samples
+
+Every fenced code block on a page is a sample, and every sample is either tested or illustrative,
+which its info string says, in braces (the form attributes render from):
+
+````md
+```{.python title="workflow.py" data-test="workflow"}
+```
+```{.text data-test="effects-output" data-output="effects"}
+```
+```{.sh data-illustrative="needs-docker: the tests bring their own PostgreSQL"}
+```
+````
+
+- `data-test="<id>"`: a test in `e2e/tests/docs/` takes the sample from the page by its id
+  (`docPage('<page>').sample('<id>')`) and runs it as the page has it: Python against a real
+  database, shell commands in a terminal with only the test's database URL substituted. With
+  `data-output="<id>"`, the sample is what sample `<id>` prints, and the test compares them.
+- `data-illustrative="<reason>: <why>"`: not run. The reason is checked, so runnable code can't be
+  marked illustrative: `needs-docker` (the commands use Docker or Podman), `placeholder` (the code
+  holds a `<placeholder>` the reader replaces), `excerpt` (every line is in a tested sample of the
+  same page), `fragment` (Python that doesn't compile on its own).
+
+`tests/docs/samples.e2e.ts` fails on a sample that's neither, on an id no test runs, and on an
+illustrative reason that doesn't hold.
