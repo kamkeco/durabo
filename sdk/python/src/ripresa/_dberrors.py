@@ -8,6 +8,8 @@
   PostgreSQL's messages for those quote the offending value: the SDK raises and logs them as the
   SQLSTATE with a description of its own (``DECODING``), PostgreSQL's message only with the
   worker's ``debug_values``.
+* A per-task bound (``RP003``, E06) raises ``TaskBound``, naming the bound its CONSTRAINT field
+  names.
 * A serialization failure (``40001``) or a deadlock (``40P01``) rolls the transaction back: the
   SDK runs its own transactions again, a few times with a growing, jittered delay. On a caller's
   connection the transaction is the caller's, so the error goes to the caller, who owns the retry.
@@ -29,7 +31,8 @@ import psycopg
 from psycopg_pool import PoolTimeout
 
 from ._conn import log
-from ._errors import ValueProfileError
+from ._errors import RipresaError, TaskBound, ValueProfileError
+from ._hello import mismatch
 from ._profile import debug_values
 
 T = TypeVar("T")
@@ -66,6 +69,28 @@ def value_profile_error(exc: BaseException) -> ValueProfileError | None:
     return ValueProfileError(field, f"{problem} (SQLSTATE {exc.sqlstate})")
 
 
+BOUNDS = {"max_task_children": "children", "max_task_messages": "messages"}
+"""RP003's CONSTRAINT field: the queue setting that bounds, and the bound ``TaskBound`` names."""
+
+
+def task_bound(exc: BaseException) -> TaskBound | None:
+    """The ``TaskBound`` an RP003 means (core contract, E06 SDK rule 8): the bound read from the
+    error's CONSTRAINT field, never from its message, which may change. None for any other error."""
+    if not isinstance(exc, psycopg.Error) or exc.sqlstate != "RP003":
+        return None
+    try:
+        constraint = exc.diag.constraint_name
+    except Exception:  # noqa: BLE001 - an error object that can't say names no bound
+        constraint = None
+    return TaskBound(db_message(exc), BOUNDS.get(constraint or ""))
+
+
+def mapped_error(exc: psycopg.Error) -> RipresaError | None:
+    """The SDK's error for a database error, if it has one: ``ValueProfileError``, ``TaskBound``, or
+    ``ProtocolMismatch`` for ``RP002`` (section 6, item 17)."""
+    return value_profile_error(exc) or task_bound(exc) or mismatch(exc)
+
+
 def transient(exc: BaseException) -> bool:
     return isinstance(exc, psycopg.Error) and exc.sqlstate in TRANSIENT_SQLSTATES
 
@@ -93,19 +118,29 @@ def earlier_unanswered(exc: BaseException) -> BaseException | None:
     return found if isinstance(found, BaseException) else None
 
 
+def no_answer_code(sqlstate: str | None) -> bool:
+    """Whether an engine call's error code alone makes it no answer, whatever its severity: none at
+    all, or one of class ``58`` (system error) or ``XX`` (internal error), which a ``PANIC`` almost
+    always carries (core contract, section 6, item 19 (a); STATUS, "Session-ending errors by
+    class"). The listener's ``wake_*`` calls are judged so too (section 7, step 8)."""
+    return sqlstate is None or sqlstate[:2] in ("58", "XX")
+
+
 def answerless(exc: BaseException) -> bool:
     """Whether an engine call that failed with ``exc``, past the SDK's retries, failed without an
     answer, so it may still have done what it was asked (core contract, section 6, item 19 (a)): no
     connection to send it on (``PoolTimeout``), an error without an SQLSTATE (a lost connection,
-    psycopg's own), or one that ended the session (severity ``FATAL`` or ``PANIC``: a server process
-    can be ended after its statement committed, before the answer is sent); and any error at all of
-    a call one of whose earlier tries failed so (``unanswered``). Any other error with an SQLSTATE
-    rolled the call back on a session that goes on: a definite refusal, which wrote nothing."""
+    psycopg's own) or with one of class ``58`` or ``XX``, whatever its severity, or one that ended
+    the session (severity ``FATAL`` or ``PANIC``, the server's own word for it, not the localized
+    one: a server process can be ended after its statement committed, before the answer is sent);
+    and any error at all of a call one of whose earlier tries failed so (``unanswered``). Any other
+    error with an SQLSTATE rolled the call back on a session that goes on: a definite refusal,
+    which wrote nothing."""
     if earlier_unanswered(exc) is not None or isinstance(exc, PoolTimeout):
         return True
     if not isinstance(exc, psycopg.Error):
         return False
-    if exc.sqlstate is None:
+    if no_answer_code(exc.sqlstate):
         return True
     try:
         severity = exc.diag.severity_nonlocalized or exc.diag.severity
@@ -144,7 +179,7 @@ async def call_async(op: Callable[[], Awaitable[T]], *, retry: bool = True) -> T
         try:
             return await op()
         except psycopg.Error as exc:
-            mapped = value_profile_error(exc)
+            mapped = mapped_error(exc)
             if mapped is None:
                 if not retry or not transient(exc) or attempt >= TRANSIENT_RETRIES:
                     raise
@@ -164,7 +199,7 @@ def call_sync(op: Callable[[], T], *, retry: bool = True) -> T:
         try:
             return op()
         except psycopg.Error as exc:
-            mapped = value_profile_error(exc)
+            mapped = mapped_error(exc)
             if mapped is None:
                 if not retry or not transient(exc) or attempt >= TRANSIENT_RETRIES:
                     raise

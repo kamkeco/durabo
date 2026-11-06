@@ -7,6 +7,7 @@ import pg from 'pg';
 
 import { ADMIN_URL, urlFor } from '../../fixtures/db.ts';
 import { expect, test } from '../../fixtures/index.ts';
+import { enqueue, taskRow, taskState } from './support.ts';
 
 function parse(stdout: string): Record<string, unknown> {
   const line = stdout.trim().split('\n').at(-1) ?? '{}';
@@ -143,7 +144,57 @@ test.describe('python sdk: producers', () => {
       delay_huge_float: field('delay'),
       delay_huge_int: field('delay'),
       minus_zeros_over: field('payload'),
+      // PY-3 (conformance round 8): every other argument check raises the SDK's own error. At
+      // f9ba44e run_at with delay raised a bare ValueError, an unknown option was ignored, and the
+      // others raised AttributeError, TypeError or ValueError, or reached for the database.
+      run_at_and_delay: field('delay'),
+      run_at_and_delay_sync: field('delay'),
+      unknown_option: field('options'),
+      retry_not_a_policy: field('retry'),
+      retry_kind: field('retry.kind'),
+      retry_factor: field('retry.factor'),
+      retry_seconds: field('retry.delay'), // the member, since round 13 (PY12-S2)
+      headers_not_a_mapping: field('headers'),
+      enqueue_many_item: field('items[0]'),
+      enqueue_many_item_sync: field('items[0]'),
+      result_task_id: field('task_id'),
+      cancel_task_id: field('task_id'),
+      info_task_id_sync: field('task_id'),
+      result_timeout: field('timeout'),
+      result_timeout_sync: field('timeout'),
+      deadline_negative: field('deadlines.start'),
+      deadline_nan: field('deadlines.run'),
+      deadline_text: field('deadlines.total'),
+      deadline_century: field('deadlines.progress'),
+      deadlines_mapping: field('deadlines'),
+      deadline_sync: field('deadlines.start'),
     });
+  });
+
+  // The deadlines enqueue option (contract section 5; Python round 12, item 5): each deadline lands on
+  // the task's row, in whole milliseconds, a fraction rounded up. At f9ba44e the option didn't exist:
+  // enqueue ignored it, and spawn refused it as an unknown option.
+  test('the deadlines option sets each deadline on the row, through enqueue, enqueue_many, the sync facade and ctx.spawn', { timeout: 60_000 }, async ({ db, fx: _fx, python }) => {
+    const run = await python.run('producer.py', ['deadlines']);
+    expect(run.code, run.process.output()).toBe(0);
+    const ids = parse(run.stdout) as Record<string, string>;
+    await python.worker(['--queues', 'waits', '--poll', '0.1']);
+    const parent = await enqueue(db, 'waits', 'spawn_deadlines', {});
+    await expect.poll(() => taskState(db, parent), { timeout: 20_000 }).toBe('succeeded');
+    ids.spawned = (await taskRow(db, parent)).result as string;
+    const rows = await db.query<{ id: string; start_ms: number | null; total_ms: number | null; run_ms: string | null; progress_ms: string | null }>(
+      `select id, (extract(epoch from start_deadline_at - run_at) * 1000)::int as start_ms,
+              (extract(epoch from total_deadline_at - enqueued_at) * 1000)::int as total_ms, run_ms, progress_ms
+         from ripresa.tasks where id = any($1::uuid[])`,
+      [Object.values(ids)],
+    );
+    const by = Object.fromEntries(Object.entries(ids).map(([key, id]) => [key, rows.find((r) => r.id === id)]));
+    const every = { start_ms: 1500, total_ms: 60_000, run_ms: '2001', progress_ms: '250' };
+    expect(by.every).toMatchObject(every);
+    expect(by.spawned).toMatchObject(every);
+    expect(by.total).toMatchObject({ start_ms: null, total_ms: 10_000, run_ms: null, progress_ms: null });
+    expect(by.start_sync).toMatchObject({ start_ms: 3000, total_ms: null, run_ms: null, progress_ms: null });
+    expect(by.none).toMatchObject({ start_ms: null, total_ms: null, run_ms: null, progress_ms: null });
   });
 
   test('results, idempotency keys, enqueue_many, cancel and info through the API', { timeout: 60_000 }, async ({ python }) => {

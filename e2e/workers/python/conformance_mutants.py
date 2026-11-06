@@ -125,14 +125,16 @@ def install(mode: str | None) -> None:
         _applied(mode, "Run.store")
     elif mode == "sdk-log-transaction":
         # Round 10's B1, Astra's round 9 wrapper: each scalar leaf of a transactional step's value,
-        # logged as the step's transaction encodes it, in the message and as a field of an unrelated
+        # logged as the step's transaction seals it, in the message and as a field of an unrelated
         # name (transactions/values-stay-out-of-logs: the lost COMMIT's and the live step's values).
-        from ripresa import _transaction
+        # Since Python round 13's encryption hook a transaction seals its value through the App's
+        # codec (Codec.step), no longer through a module-level encode.
+        from ripresa import _encryption, _transaction
 
-        _anchor(mode, _transaction._attempt, 'plain = encode(value, f"transaction {name!r}")')
-        original_encode = _transaction.encode
+        _anchor(mode, _transaction._attempt, 'plain = run.codec.step(value, f"transaction {name!r}")')
+        original_step = _encryption.Codec.step
 
-        def encode(value: Any, label: str, *args: Any, **kwargs: Any) -> Any:
+        def step(self: Any, value: Any, label: str) -> Any:
             if label.startswith("transaction "):
                 log = logging.getLogger("ripresa.worker")
 
@@ -147,10 +149,10 @@ def install(mode: str | None) -> None:
                         log.warning("RV transaction scalar %s", v, extra={"unrelated": v})
 
                 leaves(value)
-            return original_encode(value, label, *args, **kwargs)
+            return original_step(self, value, label)
 
-        _transaction.encode = encode  # type: ignore[attr-defined]
-        _applied(mode, "the transactional step's encode")
+        _encryption.Codec.step = step  # type: ignore[method-assign]
+        _applied(mode, "the transactional step's Codec.step")
     elif mode == "sdk-log-duration":
         # Round 10's B1: a sleep's duration, logged as the handler hands it to the SDK (the runner's
         # timedelta), in the message and as a field of an unrelated name.

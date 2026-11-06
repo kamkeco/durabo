@@ -15,7 +15,7 @@ from __future__ import annotations
 import asyncio
 import math
 from collections.abc import Awaitable, Callable
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import ripresa
@@ -63,12 +63,12 @@ def timestamp_text(text: str) -> str:
     "Conformance numbering and timestamps"): UTC, six fractional digits, Z, exact to the microsecond.
     Text that isn't a timestamp with Z or an offset stays as it is."""
     try:
-        at = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        at = datetime.fromisoformat(text)
     except ValueError:
         return text
     if at.tzinfo is None:
         return text
-    utc = at.astimezone(timezone.utc)
+    utc = at.astimezone(UTC)
     return f"{utc.year:04d}-{utc:%m-%dT%H:%M:%S}.{utc.microsecond:06d}Z"
 
 
@@ -77,7 +77,7 @@ def instant(value: Any) -> Any:
     user would hand it; text that isn't an instant goes to the SDK as it is, for the SDK to refuse."""
     text = native(value)
     try:
-        return datetime.fromisoformat(str(text).replace("Z", "+00:00"))
+        return datetime.fromisoformat(str(text))
     except ValueError:
         return text
 
@@ -312,7 +312,7 @@ def handler_for(instructions: list[dict[str, Any]], rt: Runtime) -> Callable[[ri
                                 values[name] = await asyncio.wait_for(
                                     ctx.step(name, body(ins, op), **step_options(ins)), limit
                                 )
-                            except asyncio.TimeoutError:
+                            except TimeoutError:
                                 continue
                         else:
                             values[name] = await ctx.step(name, body(ins, op), **step_options(ins))
