@@ -794,3 +794,120 @@ dozen lines in `510_mailboxes.sql`, with its tests). Everything else is additive
 functions, a checkpoint kind, queue settings, an enqueue option, SDK methods, metrics and span
 attributes, all minor under E01's policy. Step names already accept any text, so the epic's names
 line is met in 1.0 whatever happens (2.6), and the names vectors can land with conformance.
+
+## Part 3: measurements and model runs
+
+All on the Mac (8 cores, 16 GB) shared with other agents, PostgreSQL 17.11. Timings on the durable
+server (:55442: `fsync` and `synchronous_commit` on, `wal_sync_method = open_datasync`, 512 MB
+shared buffers) under the bench lock held by a dedicated session to `postgres`
+(`/tmp/e22/benchlock.py`), load average 8 to 21; probes first on :55440. Each probe installs the
+engine from `main` b28b9ca into a scratch database `e22_*`, adds the prototypes of
+`/tmp/e22/proto.sql` (not engine code: the log, the stream and budgets as 2.2 to 2.4 describe them),
+and drops the database at the end. Timings are indicative; buffers, WAL and wait events are what to
+compare.
+
+### 3.1 The resume (`resume_today.py`, `proto_log.py`)
+
+- **Today, through the SDK** (Part 1.5): 11 tasks of 500 step checkpoints of 20,000 characters,
+  resumed by a ws/python-r5 worker. Words: load 88 ms, replay 162 ms, total 248 ms (p50 of 10);
+  `"y" × 20000`: 51, 119 and 173 ms. Logs `today_text.log`, `today_same.log`.
+- **The log, over psycopg** (`proto_log_55442.log`), 30 rounds of each case in random order after
+  a warm-up, the tasks built through `log_append` and `continue_as_new` and a turn of three
+  checkpoints (the recorded range, a 20 KB model response, a 2 KB tool result) ended by a failure:
+
+  | Case | p50 | p90 | Server: buffers, bytes sent |
+  |---|---|---|---|
+  | the run's 3 checkpoints, no window | 0.39 ms | 1.46 ms | 7, 22 kB |
+  | and the last 10 messages | 2.0 ms | 3.8 ms | |
+  | and the last 40 (800 kB) | 6.6 ms | 8.0 ms | 123, 784 kB (the window's read) |
+  | and all 500 | 75 ms | 114 ms | 1,507, 9.8 MB |
+  | warm cache: the entries after 499 | 0.64 ms | 1.64 ms | 2, 0 |
+  | today's layout: 500 checkpoints, two pages | 76 ms | 89 ms | 1,513, 9.8 MB |
+
+  The log's 500 entries hold 10.0 MB of JSON and 3.8 MB stored. One append of a 20 KB message
+  wrote 15 WAL records and 8,579 bytes, against 13 and 8,259 for a 20 KB step checkpoint
+  (`EXPLAIN (ANALYZE, WAL)`).
+
+### 3.2 Streams (`proto_stream.py`, `proto_stream_55442.log`)
+
+- Four writer threads of one attempt appending 8,000 chunks in transactions of 1 to 5, two
+  readers following from their cursors in pages of 50, one at READ COMMITTED reconnecting 26 times,
+  one reading three pages per REPEATABLE READ transaction: each received positions 0 to 7,999 in
+  order, once (0.4 s).
+- Positions from a sequence instead, on PostgreSQL: a reader that read positions 0 and 2 while the
+  transaction holding 1 was open moved its cursor to 2, and the next read after 1 committed
+  returned nothing: 1 was skipped.
+- One append of one 200-byte chunk (`EXPLAIN (ANALYZE, BUFFERS, WAL)`, third run): 46 buffers
+  (unwatched, the first appends of the table) and 23 (watched), 5 WAL records, 579 bytes; with the
+  ring full (keep 500), 28 buffers, 6 records, 633 bytes, and 500 rows left after 303 appends. Per
+  autocommit append from one session: 0.14 ms unwatched, 0.17 ms watched, 0.61 ms with the ring
+  full; the watched run delivered 303 notifications for 303 appends.
+
+### 3.3 Budgets (`proto_budget.py`, `budget_shared.log`, `budget_task.log`, `budget_rr.log`)
+
+N sessions, each holding a task's lease, reserving 100 and settling 60 back to back on one shared
+budget for 5 s after a 0.5 s warm-up, autocommit; a sampler read the row every 10 ms and the wait
+events of the database's active sessions.
+
+| Sessions | Calls/s | Waits sampled (top) | Over the limit, ever |
+|---|---|---|---|
+| 1 | 391 | CPU 42, `IO:WalWrite` 26 | 0 |
+| 8 | 1,557 | `Lock:transactionid` 524, `Lock:tuple` 324, CPU 209 | 0 |
+| 32 | 1,672 | `Lock:tuple` 4,340, `Lock:transactionid` 3,535, CPU 378 | 0 |
+| 8, task budget too (two rows a call) | 1,609 | as 8 | 0 |
+| 32, task budget too | 1,409 | as 32 | 0 |
+| 8, REPEATABLE READ | 348 (10,053 `40001`) | `Lock:tuple` 379 | 0 |
+| 32, REPEATABLE READ | 242 (18,955 `40001`) | `Lock:tuple` 3,226 | 0 |
+
+With a limit of 50,000 that ran out in each run, every configuration admitted exactly 832
+reservations (`spent` 49,920, 80 under the limit) and refused the rest. `budget_reserve`: 26
+buffers, 6 WAL records, 433 bytes; `budget_settle`: 7, 2, 108.
+
+### 3.4 Model runs (`scripts/check-tla.sh --module AgentBudget`, `--module StreamCursor`)
+
+TLC 2.19 on the host JDK 21, 2 workers, one check at a time:
+
+| Config | Result | Distinct states | Seconds |
+|---|---|---|---|
+| `AgentBudget` (READ COMMITTED) | pass; reaches `NeverRefused`, `NeverCharged`, `NeverStaleSettle` | 169,220 | 13 |
+| `AgentBudgetRR` | pass; reaches `NeverRetried` | 308,743 | 15 |
+| `AgentBudgetNoLock`, `RRStale`, `Overrun` | `NoOverspend` caught | 6,436, 1,027, 1,167 | 6 each |
+| `AgentBudgetReleaseOnEnd` | `NoUndercount` caught | 85 | 6 |
+| `AgentBudgetSettleUnfenced` | `SpentAccounted` caught | 255 | 6 |
+| `StreamCursor` (READ COMMITTED) | pass; reaches `NeverGap`, `NeverReadBehindLock` | 469,609 | 33 |
+| `StreamCursorRR` | pass; reaches `NeverRetried` | 386,065 | 25 |
+| `StreamCursorSequence` | `NoSkip` caught | 36,874 | 7 |
+| `StreamCursorSameStatement` | `NoLoss` caught | 718 | 6 |
+
+The models' limits: one budget and one unit (the multi-budget lock order is a deadlock argument,
+not modelled); the provider's billing as a choice of 0 to the reservation (`Overrun` past it); no
+`put_budget` changing a limit meanwhile; one stream, one reader (readers don't interact), the ring
+trimming one chunk per commit.
+
+## Part 4: open questions for the coordinator
+
+1. **The engine's files.** E22 has no range (`core-contract.md:13-27`). Recommended: `320`–`349`
+   (engine core's 300 range, beside checkpoints and sleep, whose kind of lease-owned durable call
+   these are), with Engine B's edits to `510_mailboxes.sql` (E06) and `610_notify_api.sql` (E07)
+   agreed as edits outside the range.
+2. **What the Done-when's 10 ms covers.** Recommended: the resume of a turn whose recorded window
+   is at most 40 messages of 20 KB, claim answer to the next new call, p50 on the durable server,
+   as 2.2 argues (no model takes the whole 10 MB). An agent that reads the whole log pays its 76 ms
+   as data, as Absurd's does. A long autonomous run in one `agent.run` is outside the line: P1's
+   replay fast path and P2's `continue_every` address it, and P2 checks first that Pydantic AI
+   resumes a tool loop from a message history exactly; if it doesn't, `continue_every` is dropped
+   and the limit documented.
+3. **Overruns.** Recommended: a token or cost budget requires `max_tokens` on every call under it
+   (the SDK refuses the call otherwise, before any `seq`), and overruns are still recorded and
+   reported (2.4), since input counts are estimates.
+4. **E22 in 1.0 or 1.1.** If 1.0 must come sooner, recommended: move E22 to 1.1 but ship in 1.0
+   `send`'s refusal of `ripresa:` topics (the one change that can't be made later without breaking
+   someone) and the names vectors. Otherwise the order of 2.10.
+5. **Who may decide.** Recommended: producer and administrator, `decide` audited for both, the
+   handler seeing `by` (the session's user). Several approvers (a quorum) and an approver list
+   checked by the engine are 1.1, with the UI.
+6. **Stream notifications.** Recommended: opt-in per watch, a `streams` switch beside `wake` and
+   `results`, and the SDK's 50 ms batching; no engine-side rate limit.
+7. **The package.** `ripresa-pydantic-ai`, versioned with Ripresa, supporting the Pydantic AI
+   release current at its build and later 2.x. Publishing it and proposing it for Pydantic AI's
+   list of integrations wait for Duy.
