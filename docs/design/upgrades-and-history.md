@@ -1311,8 +1311,11 @@ Variables: per task, its row's place (`active`, `finished(b)`, gone) and its his
 - **No foreign keys to `ripresa.tasks`.** The six keys `references ripresa.tasks (id)` (leases,
   attempts, checkpoints, waits, messages, wait results) go. The first round's ground declared them
   `on delete cascade`, and Finish's delete would then cascade to the history rows P3 left pending,
-  so a resumed task would replay without those checkpoints and run their steps again (case G: with
-  the keys, the task's pending checkpoint went with it; without them it stayed for job 72). In 0.1
+  so a resumed task would replay without those checkpoints and run their steps again (case G in
+  round 1: with the keys, the task's pending checkpoint went with it; without them it stayed for
+  job 72; since round 3 case G runs against 0.1's refusing keys, below, and records the lone
+  task's delete refused with `23503`, the task left in `ripresa.tasks` with both checkpoints,
+  where round 2's case aborted on that error: Astra's review). In 0.1
   they no longer cascade (`430_tick_retention.sql:35-45` redeclares the first three, and `500`
   declares E06's that way), so each would instead refuse that delete with `23503`, failing the
   final transition of every task with history pending. Nothing needs them: every writer of those
