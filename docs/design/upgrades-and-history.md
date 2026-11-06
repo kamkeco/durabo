@@ -540,9 +540,29 @@ on load:
 So the newest-first read makes reads of live and recently finished tasks, the common ones (a
 producer reads a result soon after its notification), as cheap in buffers as L1's or L3's. The
 locks remain one per partition and index: past PostgreSQL 15 to 17's 16 fast-path slots per backend
-they go to the shared lock table, a contention point under many concurrent readers. That is why the
-recommendation below caps a table at about 16 partitions by widening buckets as retention grows:
-a read then takes about 35 relation locks, not 74 or more.
+they go to the shared lock table, a contention point under many concurrent readers. The review
+measured it (its `lockbench.py`: 200,000 finished tasks, 20,000 active, 16 expiry partitions, the
+newest-first read, pgbench `-M prepared` reading random finished tasks by id): on 17.11, L1 served
+66.2k reads/s at 16 clients and 54.5k at 32, L2 33.0k and 21.8k, with 28% and 75% of backend samples
+waiting on `LWLock:LockManager`; on 18.6 all 36 locks took the fast path (18 sizes the fast-path
+slots by `max_locks_per_transaction`, 64 by default), the waits vanished, and L2 still cost about
+twice L1's CPU a read (review F7). So:
+
+- **Reads under a lease never touch the partitions.** A worker's replay of its running task and
+  every lease-owned call read only the live tables: the task can't finish while its lease holds
+  (P1, Read). Only reads of finished tasks (`result`, `task(id)`, children's outcomes, the
+  dashboards' reads) pay per partition.
+- **The partition cap depends on the server version.** On 15 to 17, at most 6 partitions a table, so
+  a read by id takes at most 15 relation locks (two a partition, the parent, the active table and
+  its key) and stays in the fast path; on 18, `(max_locks_per_transaction - 8) / 2`, 28 at the
+  default. Buckets widen until the longest retention plus two buckets fits the cap: for a 7-day
+  retention, 2-day buckets on 15 to 17 and daily ones on 18; for 90 days, 23-day and 4-day
+  buckets. The operator docs say read-heavy installs belong on 18, or raise
+  `max_locks_per_transaction` there.
+- **E17's Done-when gains the review's read benchmark** at 16 and 32 clients on 17 and 18, in the
+  bench suite, with L1's numbers beside L2's: the layout's build may not halve reads of finished
+  tasks on 15 to 17 at the target concurrency, and lock-manager waits above about 10% of active
+  time on 15 to 17 reopen the layout decision (STATUS).
 The layouts' run at six-hour buckets (500,000 finished tasks: 37 partitions a table for L2, 42 for
 L3; [`results/layouts_l2_500k_ppd4.json`](../../research/e17/results/layouts_l2_500k_ppd4.json),
 `_l3_`) shows the other side: L2's model read takes 69 buffers and 74 relation locks, 58 of them
@@ -579,26 +599,46 @@ finishes when the reader does. `TRUNCATE` spares pruned plans but not generic on
 
 ### Where the drop runs, and with what privileges
 
-Not in `tick`. `tick` runs inside its caller's transaction, where `DETACH ... CONCURRENTLY` is
-refused; a plain `DROP` there would take ACCESS EXCLUSIVE on the parent and keep it until the caller
-commits, which for a caller's long transaction means an outage. And `tick` is a worker's call.
+Decided after the review (decision 3, revised; review F8): **`tick` creates partitions ahead and
+drops detached ones, and the owner's maintainer only detaches.**
 
-The drop runs in the **owner's maintenance loop**: the migration client's loop (A) over a second
-function, `ripresa.maintenance_next()`, which hands out the same kind of `nontx` step: create
-partitions ahead (`CREATE TABLE (LIKE ...)` and `ATTACH`), detach an expired one `CONCURRENTLY`
-(the task table first, then each history table, P2), drop a detached one, or finish an interrupted
-detach (`DETACH ... FINALIZE`). The engine composes each statement from its own bookkeeping
-(`ripresa.history_buckets`) with `format()`; it never executes one, so ADR 0002 and `check-sql`
-stand. Only the owner may attach, detach or drop, so the loop runs as the owner: `ripresa maintain`
-from the CLI (as a sidecar or a scheduled job), or an SDK worker given an owner connection for it.
-It takes the advisory lock `(lock_space, 71)`, one maintainer at a time, and skips while a migration
-holds `(lock_space, 70)`.
+- **`tick`'s bucket job** (after `retention`; only at READ COMMITTED, skipped and reported
+  otherwise) creates the buckets a horizon ahead (the longest retention plus two buckets) with
+  `CREATE TABLE (LIKE ...)` and `ATTACH PARTITION`, which take SHARE UPDATE EXCLUSIVE on the
+  parent (measured above: 4 ms, nothing stalled), harmless even when held until `tick`'s caller
+  commits: it blocks only DDL and the detach. It drops a detached table, which no plan reaches any
+  more, taking its lock with `NOWAIT` in one of the job's exception scopes (rule (a)) and leaving
+  it for the next tick when something still holds it. `tick`'s entry points run as the owner
+  (`490_tick_api.sql`), so nothing new needs owner credentials. It also closes buckets, moves kept
+  tasks and marks buckets retiring (P2). The overflow table stays only for a clock that jumps past
+  every bucket created ahead.
+- **The owner's maintainer** detaches, the one step that needs a client outside any transaction:
+  the migration client's loop (A) over a second function, `ripresa.maintenance_next()`, which runs
+  P2's barriers and hands out `DETACH PARTITION ... CONCURRENTLY` (the task table first, then each
+  history table) or, for a detach the catalog shows pending, `DETACH ... FINALIZE`, so every step
+  is idempotent by construction (review F3). It records its last run in `history_buckets`' row
+  zero. `ripresa maintain` runs it from the CLI, as a sidecar or a scheduled job, or an SDK worker
+  given an owner connection for it; it takes `(lock_space, 71)`, one maintainer at a time, and
+  skips while a migration holds `(lock_space, 70)`.
+- **Composed statements.** `tick`'s DDL and the maintainer's detach are built by one function from
+  a bucket's id and bounds only (`format('%I', 'finished_' || id)`, `%L` of timestamps the engine
+  computed), no client text; `tick`'s are executed by the engine, ADR 0002's second exception
+  after the role map's grant helper, allow-listed by name in `check-sql` (review F12; decisions,
+  2).
+- **Without a maintainer** nothing breaks: `tick` still seals and moves, and its retention job
+  empties retiring buckets row by row in bounded batches (rule (g)), marking a bucket `emptied`
+  when a batch finds nothing, and never reading it again; the overflow table is sought from a
+  stored `expire_at` cursor. So a pass with nothing to delete reads no dead rows, and the Done-when
+  below holds without VACUUM. A maintainer started later detaches emptied buckets like any other.
+- **The status function** `ripresa_v1.history_status()` (observer role) returns the oldest bucket
+  due for detach and how long it has been due, buckets emptied row by row, the overflow table's
+  rows, the maintainer's last run, and what a barrier waits for. E18 exports it as
+  `ripresa_maintainer_missing` (observability.md 2.8); the SDKs log a warning when a bucket has been
+  due for longer than a bucket width; `ripresa migrate --dry-run` prints it.
 
-When no maintainer runs, nothing breaks: `tick` reports the buckets due, and its retention job
-falls back to deleting their rows in bounded batches, as today; a final transition whose bucket
-doesn't exist yet (the maintainer stopped longer than the horizon of buckets created ahead) writes
-to an unpartitioned overflow table, retained the same way. There is no default partition: it would
-forbid `DETACH ... CONCURRENTLY`.
+There is no default partition: it would forbid `DETACH ... CONCURRENTLY`. A plain `DROP` of an
+attached partition inside `tick` stays rejected: ACCESS EXCLUSIVE on the parent until the caller
+commits, a convoy for every generic plan.
 
 ### The Done-when target: nothing to delete under 1 ms with 10M finished tasks
 
@@ -614,8 +654,10 @@ dead entries until vacuum runs: the model read 3,114 buffers right after removin
 job can't promise under 1 ms at 10M; it only gets there with few queues, an idle machine and a
 fresh vacuum.
 
-L2's check reads one row of `ripresa.history_buckets` (the oldest bucket's end: 1 buffer), and
-once a bucket is sealed, one index probe each for pending moves and keep candidates in it.
+L2's check reads one row of `ripresa.history_buckets` (the oldest bucket neither emptied nor
+detached: 1 buffer), and once a bucket is sealed, one index probe each for pending moves and keep
+candidates in it. Without a maintainer the fallback's emptied marks and cursor keep it there: a
+bucket it emptied is never read again, so no pass walks what it deleted.
 Nothing in it depends on the history's size or the number of queues, so it costs the same at 10M as
 at 2M: microseconds of server time (the 0.35 ms measured is the round trip on a loaded machine).
 What a retention job costs besides is the runner's fixed overhead shared by every job (its
@@ -625,9 +667,9 @@ advisory lock and report: a whole idle `tick` reads 41 buffers on `main` today).
 
 | | L1 today | L2 by expiry | L3 by creation |
 |---|---|---|---|
-| resume of a finished task | update in place | moves the task and its history back, in one transaction under its row lock (P1); also moves its finished children out of a bucket being retired (P2) | moves the task row back; its history stays in its bucket, which makes it a straggler |
+| resume of a finished task | update in place | moves the task and its history back, in one transaction under its row lock (P1); `not_found` once its bucket is retiring, as for a task retention deleted | moves the task row back; its history stays in its bucket, which makes it a straggler |
 | `continue_as_new` | deletes the run's checkpoints and wait results | the same, in the live tables | the same, in its bucket |
-| E06's keeps | asked per row at deletion, under the rows' locks | asked once a bucket is sealed, by a keep rule that reads both places: every task its parent may still need is moved out, once, to the newest bucket (P2) | the same, moved to the late bucket |
+| E06's keeps | asked per row at deletion, under the rows' locks | asked once a bucket is sealed, by a keep rule that reads both places: every task its parent may still need is moved out, once, to the newest bucket, its history in 8 MiB batches (P2) | the same, moved to the late bucket |
 | idempotency reservations | expiry set when the task is deleted | the reservation records its task's bucket at the final transition, moves with it at a keep-move, and lives until that bucket is dropped plus the key's retention | the same mechanism; the drop time is less predictable (the bucket goes when its slowest task allows) |
 | schedule occurrences | ordinary tasks | ordinary tasks; their own retention is a different `expire_at` | ordinary tasks; no retention of their own without classes |
 | flow control's counted tasks | decremented by the final transition | the same, in the transaction that moves the task; resume counts it again | the same |
@@ -642,27 +684,31 @@ advisory lock and report: a whole idle `tick` reads 41 buffers on `main` today).
 - `ripresa.tasks` and the live history tables hold tasks that aren't final; the final transition,
   after setting the final state (so E06's and E07's triggers fire as today), looks its bucket up in
   `ripresa.history_buckets` (the one holding `expire_at` while it is open, else the next open one)
-  and moves the task and up to one batch of its history (500 rows) there in the same transaction; a
-  larger history is marked pending and moved by a `tick` job (job 72) in bounded batches (P3). The
+  and moves the task and as much of its history as fits 1 MiB and 500 rows there in the same
+  transaction; the rest is marked pending and moved by a `tick` job (job 72) in batches of at most
+  8 MiB (P3). A kept task moves once, to the newest bucket (review F6). L2 doubles a history's WAL
+  (written once live, once moved; deleting it costs about 2.5%), which E22's sizing counts. The
   move passes the retention guard by naming its task in a transaction-local marker, and the six
   cascading foreign keys on `ripresa.tasks` go, so the delete neither stays undone nor takes
   pending history with it (P1).
 - Readers use one statement over both places, active first and newest bucket first, so a recently
   finished task is found by its first probes; `checkpoints()` reads the finished task's bucket once
-  it knows it.
-- Buckets are a day by default; the bucket width grows with the longest retention configured so a
-  table has at most about 16 partitions (a week's buckets for 90 days), because every read by id
-  pays per partition. Partitions are created a horizon ahead (the longest retention plus two
-  buckets) by the maintainer.
+  it knows it. Reads under a lease read only the live tables (review F7).
+- Buckets are a day by default, widened so a table has at most 6 partitions on PostgreSQL 15 to 17
+  and 28 on 18 at the default `max_locks_per_transaction` ("Partitions and reads"). `tick` creates
+  them a horizon ahead (the longest retention plus two buckets) and drops detached ones; the
+  owner's maintainer detaches ("Where the drop runs").
 - Jobs that today find final tasks through partial indexes on `ripresa.tasks` (E06's cascade of a
   final parent) get a small side table written by the final transition, so no job scans partitions.
 
-Why not L3, although it measured cheaper at the final transition and on reads: retention per queue,
-which E17 and C require, can't be honoured by creation buckets without a partition set per retention
-value, and stragglers make retention move live tasks' history under their row locks. If reads by id
-or large histories become the bottleneck, L3 with retention classes (a partition set per distinct
-retention, the class fixed at enqueue) is the fallback: it keeps L3's costs and makes retention
-exact for tasks enqueued after a change, at the price of more partitions and the straggler job.
+Why not L3, although it measured cheaper at the final transition and on reads (decided, with the
+review's reasons): its stragglers are E06's and E22's long-lived tasks, the ones with the largest
+histories, which it moves anyway under the live task's row lock while the task still writes
+checkpoints; a retention class fixed at enqueue would undo retention fixed at finish; its generic
+plans lock every partition, so every reader would force custom plans; and classes multiply
+partitions. Revisit if, with reads under a lease kept off the partitions, lock-manager waits pass
+about 10% of active time on 15 to 17 at the target concurrency, or if E22's histories average over
+100 MiB a task.
 
 Rejected outright: splitting the task row into a narrow active row and an immutable record
 partitioned by creation (an extra row per enqueue and a probe per claim, and every function of
@@ -689,7 +735,7 @@ Rules that hold whatever the policy:
 - **Parents and children.** E06's keep rule decides whether a finished task may go (its parent isn't
   final and hasn't recorded it, it has children, its cascade is pending). Before a partition is
   dropped, every task in it that may be kept, now or after its parent continues as new, is moved to
-  a later partition, and asked again there (B, "Keeping"). So children always go before their
+  the newest partition, and asked again there (P2, step 3). So children always go before their
   parent, and a parent never loses a child it may still wait for.
 - **Idempotency keys.** A reservation outlives its task: the final transition records the task's
   bucket in it, every keep-move sets it to the bucket the task moves to, in the move's transaction
@@ -709,8 +755,13 @@ Rules that hold whatever the policy:
 which is what lets a partition drop without looking at its rows. A queue whose retention is
 shortened keeps its already finished tasks until their old expiry; a lengthened one doesn't bring
 back what is gone. `put_queue` says so in its audit row. When an operator must remove finished
-history sooner (a privacy request), an administrator's `purge(queue, finished_before)` deletes it
-in bounded batches through tick, row by row, the one path that does: it's rare and explicit.
+history sooner (a privacy request), `purge` (built, `435_purge.sql`) deletes it row by row through
+the guard, from the partitions under L2, the one path that does: it's rare and explicit.
+
+**Exact to one bucket width.** A task goes when its bucket does, so up to one bucket width after
+its `expire_at`, and the width is global: the longest retention and the server's partition cap set
+it (B). A 1-day queue beside a 90-day queue is deleted up to 23 days late on 15 to 17 and 4 days on
+18; L3's per-class widths would be tighter (the review, decision 2).
 
 Rejected: retention computed when the pass runs, as today, from the queue's current setting. It's
 what makes today's pass visit rows, and what forces a partition to be read before it is dropped.
@@ -769,17 +820,24 @@ blocked longer than the declared lock budget.
 
 **What runs**, per pair (from-release, PostgreSQL version), in one job:
 
-1. Install `from` with its own installer (its SDK's `migrate()`), seed a history of 200,000 finished
-   tasks with attempts and checkpoints straight into its tables, so index builds and backfills
-   take seconds and the lock budgets are actually exercised, then `VACUUM ANALYZE`.
+1. Install `from` with its own installer (its SDK's `migrate()`), and seed straight into its tables
+   200,000 finished tasks with attempts and checkpoints and a large active set: 200,000 scheduled
+   and waiting tasks, a thousand of them with live histories of 100 checkpoints. Under L2 finished
+   history lives in partitions, so only the active set makes `ripresa.tasks` and the live tables as
+   large as in production, where a step that scans them under a lock would take minutes, not the
+   milliseconds of a small CI table (review F10). Then `VACUUM ANALYZE`.
 2. Start the fleet: two Python and two TypeScript workers at `from`'s SDK versions, and one of each
    at the current code, all on the same queues, with the conformance suite's workload (E14): plain
    tasks, steps, sleeps, child workflows with waits, messages, a schedule, transactional steps
-   (E08), idempotency keys, and a few handlers that fail on purpose. Every handler appends
-   `(task_id, epoch, step)` to a ledger table in its step's transaction (or as its effect), so a
-   step that runs twice shows up as two rows. Producers enqueue at a steady rate and record each
-   call's latency; a sampler records, every 10 ms, every session waiting on a lock the migration's
-   session holds.
+   (E08), idempotency keys re-enqueued, resumes, cancels that cascade to children, and a few
+   handlers that fail on purpose; the clock fixture's `ripresa.fake_now` moves past a bucket's end
+   so `tick` seals and retires one and a maintainer pass detaches it across the migration. Every
+   handler appends `(task_id, epoch, step)` to a ledger table in its step's transaction (or as its
+   effect): a step that runs twice in one epoch shows up as two rows, and a retry after a lost
+   lease, which a loaded CI runner will cause, has a new epoch, so the ledger tells the two apart.
+   Producers enqueue at a steady rate and record each call's latency; a sampler records, every
+   10 ms, every session waiting on a lock the migration's session holds, and how long the
+   migration's session held each lock.
 3. After 30 s, run `ripresa migrate` from the current CLI: first `--dry-run` (its plan is kept as
    an artifact for the upgrade guide), then the migration. An analytics reader holds
    `ripresa.tasks` for a second in every two, as in the prototype, so steps under `lock_timeout`
@@ -792,7 +850,10 @@ blocked longer than the declared lock budget.
   planned; the ledger has one row per `(task_id, step)` outside the planned retries;
 - no SDK or producer call raised, apart from the planned failures;
 - the slowest enqueue and the longest lock wait the sampler saw are at most the largest declared
-  budget of the steps that ran, plus 50 ms for the hold itself;
+  budget of the steps that ran, plus 50 ms for the hold itself; `lock_timeout` bounds only the
+  wait, so every step holding ACCESS EXCLUSIVE must be catalog-only (it says so in the bundle, and
+  the validator refuses such a step that rewrites or scans), and each hold the sampler measured is
+  within its step's budget;
 - the migrated database has no step left (`--dry-run` lists nothing), and its schema equals a fresh
   install of the current code: `pg_dump --schema-only`, normalized (ordering, the migration
   tables' rows), compared;
@@ -871,9 +932,18 @@ What to do:
   `transaction_timeout` (PostgreSQL 17 and later) or `statement_timeout` for reporting roles;
 - run reports and backups on a replica, with `hot_standby_feedback = off` (accepting the occasional
   cancelled report) or with bounded queries;
-- alert when the oldest snapshot is older than a few minutes:
-  `max(age(backend_xmin))` over `pg_stat_activity`, and the `xmin` of `pg_replication_slots`;
-  E18 should export both, with the dead entries a claim stepped over;
+- alert on what a snapshot costs claims, which the measurement gives: about one extra buffer for
+  every 7 or 8 tasks completed on a queue since the snapshot began (40,000 tasks: about 5,000
+  buffers; the review's rerun at 10,000: 1,486), and VACUUM can't help. So alert when the oldest
+  snapshot's age in seconds, times the completions per second of the busiest queue, divided by 8,
+  exceeds the extra buffers a claim may read, say 400, about ten times an idle claim (at 100
+  completions a second: after about 30 s). E18 exports the age and the completion rates (review
+  F14). To find the holder:
+  `select pid, usename, application_name, state, xact_start, age(backend_xmin) from
+  pg_stat_activity where backend_xmin is not null order by age(backend_xmin) desc` (as
+  `pg_read_all_stats` for `state` and `xact_start`), `select slot_name, xmin, catalog_xmin from
+  pg_replication_slots`, and `select gid, prepared, owner from pg_prepared_xacts order by
+  prepared`. A snapshot's xmin holds back the whole cluster, so look in every database;
 - keep Ripresa's own transactions short: a transactional step (E08) holds its task's row lock and a
   snapshot until the application commits, and a `tick` called inside an application transaction
   holds its job's locks as long.
