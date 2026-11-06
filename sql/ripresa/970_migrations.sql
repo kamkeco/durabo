@@ -46,7 +46,8 @@ do $$ begin perform ripresa.migration_owner_check(); end $$;
 -- another role can create objects there, and migrate_adopt, migrate_load and migrate_next would read
 -- the records as they were before another session's run. So each refuses those levels with 25000,
 -- as patched and drain_status do (E11), a dry run's calls included. machinery_version() and
--- schema_version() only read a version, and answer at any level.
+-- schema_version() only read a version, and answer at any level; so does migrate_unlock (971,
+-- round 8), which reads only this session's rows of pg_locks and releases its own advisory keys.
 create function ripresa.migration_level_check(p_call text) returns void
 language plpgsql stable
 set search_path = pg_catalog, pg_temp
