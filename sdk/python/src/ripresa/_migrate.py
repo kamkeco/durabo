@@ -481,9 +481,9 @@ class _Loop:
         """An acquisition call under the one deadline (STATUS: every acquisition call runs under
         ``statement_timeout`` set to the time left): the time left is set first, as a statement of
         its own, and the session's own value is set back once the call answered, so a takeover that
-        ends the holder inside the engine (``migrate_lock`` waits up to 5 s for it) can't run past the
-        deadline. A call always gets ``_MIN_CALL_MS``, so a try that doesn't wait answers even at the
-        deadline. Canceled by that timeout, the call has reached the deadline: ``_DeadlineReached``."""
+        ends the holder inside the engine (``migrate_lock`` waits about 1 s for it, then answers
+        ``held`` while it is still there, and ``lock`` asks again) can't run past the deadline. A call
+        always gets ``_MIN_CALL_MS``, so a try that doesn't wait answers even at the deadline. Canceled by that timeout, the call has reached the deadline: ``_DeadlineReached``."""
         left_ms = max(_MIN_CALL_MS, math.ceil((deadline - time.monotonic()) * 1000))
         self.rows("set statement_timeout", sql.SQL("set statement_timeout = {}").format(sql.Literal(left_ms)))
         self.stopped()

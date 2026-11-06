@@ -7,7 +7,7 @@
 // nothing, the session closed on every exit, and call 6's count of errors in a row.
 
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -281,11 +281,12 @@ test.describe('python sdk: migrate (E17)', () => {
 
   // Python round 13, item 1b (decided after the CLI's slice 4 review: every acquisition call runs
   // under statement_timeout set to the time left on the one deadline). Logged in as the owner, the
-  // takeover happens inside the engine: migrate_lock(true) calls pg_terminate_backend(pid, 5000) and
-  // waits for the holder to end. This holder won't (COPY TO PROGRAM with a program that ignores SIGTERM
-  // for 3 s), so the call is canceled at the 100 ms deadline: the run releases what it took, closes
-  // its session and stops with 55P03 naming the holder. At e074cc5 the call waited inside the engine
-  // until the holder ended, about 3 s, then took the lock over and migrated.
+  // takeover happens inside the engine: migrate_lock(true) calls pg_terminate_backend(pid) and waits
+  // for the holder to end, about 1 s since E17's machinery round 7 (fb06773; before it, up to 5 s).
+  // This holder won't (COPY TO PROGRAM with a program that ignores SIGTERM), so the call is canceled
+  // at the 100 ms deadline: the run releases what it took, closes its session and stops with 55P03
+  // naming the holder. At e074cc5 the call waited inside the engine until the holder ended, about 3 s,
+  // then took the lock over and migrated. The next test covers a deadline past the engine's 1 s.
   test("the owner's takeover keeps the one deadline: migrate_lock, waiting inside the engine for a holder that won't end, is canceled at lock_wait and the run stops with 55P03 naming the holder", { timeout: 180_000 }, async ({ db, python }) => {
     const file = bundleFile(await bundleWith(db, [{ name: 'noop', steps: [FINISH] }]));
     const stuck = await db.session();
@@ -309,6 +310,43 @@ test.describe('python sdk: migrate (E17)', () => {
       expect(await db.query('select version from ripresa.migrations order by version')).toEqual([{ version: 1 }]);
       await lockIsFree(db);
     } finally {
+      await stuck.end().catch(() => {});
+      file.cleanup();
+    }
+  });
+
+  // E17's machinery round 7 (fb06773, 971_migrate_lock.sql): migrate_lock(true) waits about 1 s for
+  // the owner's session it ends, then answers held, saying that session was still there 1 s later,
+  // instead of waiting inside the call; the client logs that advice and asks again until its one
+  // deadline. This holder ignores SIGTERM until the test removes its flag file, which it does only
+  // once the client has logged that answer: the next call finds the holder gone and takes over.
+  test("the owner's takeover of a session still there 1 s after it was ended: migrate_lock answers held, saying so, and the client asks again within lock_wait until it takes over and migrates", { timeout: 180_000 }, async ({ db, python }) => {
+    const file = bundleFile(await bundleWith(db, [{ name: 'noop', steps: [FINISH] }]));
+    const dir = mkdtempSync('/tmp/py-takeover-');
+    const flag = join(dir, 'hold');
+    writeFileSync(flag, '');
+    const stuck = await db.session();
+    try {
+      const { pid } = (await stuck.query<{ pid: number }>('select pg_backend_pid() as pid')).rows[0]!;
+      expect((await stuck.query('select status from ripresa.migrate_lock()')).rows).toEqual([{ status: 'acquired' }]);
+      const copying = stuck.query(`copy (select 1) to program 'trap '''' TERM; while [ -e ${flag} ]; do sleep 0.1; done'`).catch(() => {});
+      await expect.poll(async () => (await db.query("select 1 from pg_stat_activity where pid = $1 and state = 'active' and query like 'copy%'", [pid])).length, { timeout: 10_000 }).toBe(1);
+      const run = await python.spawn('migrator.py', ['--options', JSON.stringify({ bundle: file.path, takeover: true, lock_wait: 60 })], { name: 'migrator-lingers', env: { RIPRESA_DSN: db.directUrl } });
+      await run.waitForLine(new RegExp(`waiting for the migration lock: session ${pid} of the owner holds Ripresa's migration lock .*and was asked to end \\(pg_terminate_backend\\), but was still there 1 s later`), { timeoutMs: 60_000 });
+      expect(await db.query('select 1 from pg_stat_activity where pid = $1', [pid]), 'the holder outlived its termination').toHaveLength(1);
+      rmSync(flag);
+      await copying;
+      const exit = await run.waitForExit({ timeoutMs: 90_000 });
+      expect(exit.code, run.output()).toBe(0);
+      expect(last(run.output('out'))).toMatchObject({ schema_version: 2 });
+      // The holder ends once its program sees the flag gone, during the client's pause between calls
+      // or in the next call's own wait: that call answers acquired or taken over.
+      expect(run.output()).not.toMatch(/MigrationLockHeld|the migration lock is held/);
+      expect(run.output().match(/waiting for the migration lock: /g) ?? [], 'each advice is logged once').toHaveLength(1);
+      await gone(db, pid);
+      await lockIsFree(db);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
       await stuck.end().catch(() => {});
       file.cleanup();
     }
