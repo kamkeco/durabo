@@ -229,7 +229,8 @@ begin
       if v_got then
         v_which := case when v_total_deadline <= v_at then 'total' else 'start' end;
         update ripresa.tasks as t set
-          state = 'failed', finished_at = v_at, expire_at = ripresa.add_ms(v_at, v_queue.retention_ms),
+          state = 'failed', entered_by = ripresa.entered_code('deadline'), entered_at = v_at,
+          finished_at = v_at, expire_at = ripresa.add_ms(v_at, v_queue.retention_ms),
           error = jsonb_build_object('type', 'deadline_exceeded', 'deadline', v_which,
             'message', format('the task passed its %s deadline', v_which))
         where t.ctid = v_ctid;
@@ -252,7 +253,9 @@ begin
         v_park := ripresa.flow_claim(v_h_id[v_j], v_epoch + 1, p_queue, v_queue.max_running is not null,
           v_queue.max_running_per_key is not null, v_flow_key, v_flow_held, v_at);
         if v_park > 0 then
-          update ripresa.tasks as t set state = 'held', held_by = v_park where t.ctid = v_ctid;
+          update ripresa.tasks as t set state = 'held', held_by = v_park,
+            entered_by = ripresa.entered_code('park'), entered_at = v_at
+          where t.ctid = v_ctid;
         end if;
         v_got := v_park = 0;
       end if;
@@ -260,6 +263,8 @@ begin
         -- We hold the row lock, so the row version at v_ctid is the current one.
         update ripresa.tasks as t set
           state = 'running',
+          entered_by = ripresa.entered_code('claim'),
+          entered_at = v_at,
           epoch = t.epoch + 1,
           worker_id = p_worker_id,
           lease_token = gen_random_uuid(),

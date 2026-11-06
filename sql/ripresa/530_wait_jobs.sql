@@ -78,7 +78,8 @@ begin
     from resolved as r
     where r.kind = 'wait' and r.cancel_on_timeout
   )
-  update ripresa.tasks as t set state = 'ready', run_at = p_now
+  update ripresa.tasks as t set state = 'ready', run_at = p_now,
+    entered_by = ripresa.entered_code('wake'), entered_at = p_now
   from resolved as r
   where t.id = r.task_id;
   get diagnostics v_count = row_count;
@@ -253,7 +254,7 @@ begin
   get diagnostics v_requested = row_count;
   -- Probes by id, whatever the planner thinks of a join with the arrays.
   update ripresa.tasks as t set
-    state = 'cancelled', finished_at = p_now,
+    state = 'cancelled', finished_at = p_now, entered_by = ripresa.entered_code('cancel'), entered_at = p_now,
     expire_at = ripresa.add_ms(p_now, (select q.retention_ms from ripresa.queues as q where q.name = t.queue)),
     error = jsonb_build_object('type', 'cancelled', 'reason', p_reasons[array_position(p_ids, t.id)], 'message',
       case p_reasons[array_position(p_ids, t.id)] when 'parent_finished' then 'the task''s parent finished first'

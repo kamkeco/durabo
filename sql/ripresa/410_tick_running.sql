@@ -105,15 +105,17 @@ begin
     where c.what in ('deadline_total', 'reaped', 'deadline_run', 'deadline_progress', 'cancelled')
   ),
   -- A retry due at or after the total deadline fails now instead.
-  h as (
-    select f.id, f.epoch, f.what, f.cancel_requested, f.error, f.failures_after,
-      case when f.total_deadline_at is null or f.retry_at < f.total_deadline_at then f.retry_at end as retry_at
-    from f
-  ),
-  ended as (
-    update ripresa.attempts as a set
+  -- The attempt's outcome, one column for the attempt row and the task's provenance (E18).
+    h as (
+      select f.id, f.epoch, f.what, f.cancel_requested, f.error, f.failures_after,
+        case when f.total_deadline_at is null or f.retry_at < f.total_deadline_at then f.retry_at end as retry_at,
+        case f.what when 'reaped' then 'lost' when 'cancelled' then 'cancelled' else 'failed' end as outcome
+      from f
+    ),
+    ended as (
+      update ripresa.attempts as a set
       ended_at = p_now,
-      outcome = case h.what when 'reaped' then 'lost' when 'cancelled' then 'cancelled' else 'failed' end,
+      outcome = h.outcome,
       error = h.error
     from h
     where a.task_id = h.id and a.epoch = h.epoch
@@ -128,6 +130,8 @@ begin
         when h.retry_at is null then 'failed'
         when h.retry_at <= p_now then 'ready'
         else 'scheduled' end,
+      entered_by = ripresa.entered_code(h.outcome),
+      entered_at = p_now,
       run_at = coalesce(h.retry_at, t.run_at),
       finished_at = case when h.retry_at is null then p_now end,
       -- Retention fixed at the final transition (E17): the queue's retention now, probed per row.

@@ -34,7 +34,7 @@ declare
   v_n int;
 begin
   update ripresa.tasks as t set
-    state = 'ready', run_at = p_now,
+    state = 'ready', run_at = p_now, entered_by = ripresa.entered_code('admit'), entered_at = p_now,
     held_by = (select k.id from ripresa.flow_keys as k where k.id = t.held_by)
   where t.id = any (p_ids) and t.state = 'held';
   get diagnostics v_n = row_count;

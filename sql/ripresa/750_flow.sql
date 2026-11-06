@@ -203,6 +203,7 @@ declare
   v_admitted int;
   v_free int;
   v_k int;
+  v_now timestamptz;
 begin
   select count(*) into v_admitted from (
     select 1 from ripresa.tasks as t where t.state = 'ready' and t.held_by = p_key_id limit 1000) as a;
@@ -211,7 +212,11 @@ begin
   if v_free - v_admitted <= 0 then
     return 0;
   end if;
-  update ripresa.tasks as t set state = 'ready', run_at = ripresa.fence_now()
+  -- Read once for run_at and entered_at (E18): the update takes its rows SKIP LOCKED, never waiting,
+  -- so this is the fence time it read per row before.
+  v_now := ripresa.fence_now();
+  update ripresa.tasks as t set state = 'ready', run_at = v_now,
+    entered_by = ripresa.entered_code('admit'), entered_at = v_now
   where t.id = any (array(
     select h.id from ripresa.tasks as h
     where h.state = 'held' and h.held_by = p_key_id
