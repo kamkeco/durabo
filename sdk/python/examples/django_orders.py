@@ -15,7 +15,10 @@ from __future__ import annotations
 import json
 import os
 import sys
+from collections.abc import Callable
+from contextlib import AbstractContextManager
 from dataclasses import dataclass
+from typing import cast
 
 import django
 from django.conf import settings
@@ -24,6 +27,9 @@ from psycopg.conninfo import conninfo_to_dict
 
 import ripresa
 import ripresa.adapters.django as ripresa_django
+
+# Django ships no type information: its transaction.atomic, typed for the checkers.
+_atomic = cast("Callable[[], AbstractContextManager[object]]", transaction.atomic)
 
 DSN = os.environ.get("RIPRESA_DSN") or "postgresql://localhost/orders"
 app = ripresa.App(DSN)
@@ -71,7 +77,7 @@ def main() -> None:
         cursor.execute("create table if not exists orders (order_id text primary key, amount_cents int not null)")
     task_id = ""
     try:
-        with transaction.atomic():
+        with _atomic():
             task_id = str(place_order("A-1", 1200).task_id)
             if sys.argv[1] != "commit":
                 raise Declined("payment declined")

@@ -7,7 +7,6 @@
 from __future__ import annotations
 
 import inspect
-import sys
 import uuid
 from collections.abc import Callable, Coroutine, Mapping
 from dataclasses import dataclass, field
@@ -17,25 +16,25 @@ from typing import TYPE_CHECKING, Any, Generic, TypedDict, TypeVar, cast, overlo
 import psycopg
 
 from ._codec import JSON, decode, encode, handler_types
-from ._errors import TaskCancelled, TaskFailed
-from ._profile import RetryPolicy, check_int, check_name
+from ._encryption import Codec
+from ._errors import TaskCancelled, TaskFailed, ValueProfileError
+from ._profile import Deadlines, RetryPolicy, check_int, check_name
 from ._sql import CancelOutcome, TaskInfo, enqueue_options
 
 if TYPE_CHECKING:
-    if sys.version_info >= (3, 11):
-        from typing import Unpack
-    else:
-        from typing_extensions import Unpack
+    from typing import Unpack
 
     from ._app import App
     from ._context import Context, SyncContext
+    from ._schedules import Schedule
 
 P = TypeVar("P")
 R = TypeVar("R")
 
 
 class EnqueueOptions(TypedDict, total=False):
-    """Options of one enqueue. ``delay`` is in seconds or a timedelta; ``run_at`` must be aware."""
+    """Options of one enqueue. ``delay`` is in seconds or a timedelta; ``run_at`` must be aware;
+    ``deadlines`` are the task's start, run, total and progress deadlines (``Deadlines``)."""
 
     queue: str
     run_at: datetime
@@ -45,16 +44,29 @@ class EnqueueOptions(TypedDict, total=False):
     retry: RetryPolicy
     idempotency_key: str
     headers: Mapping[str, str]
+    deadlines: Deadlines
+
+
+ENQUEUE_OPTIONS = frozenset(EnqueueOptions.__optional_keys__)
+
+
+def check_options(options: Mapping[str, object], known: frozenset[str] = ENQUEUE_OPTIONS) -> None:
+    """An option this call doesn't take is refused, never ignored (PY-3): a misspelt one included."""
+    unknown = sorted(set(options) - known)
+    if unknown:
+        raise ValueProfileError("options", f"unknown option {unknown[0]!r}")
 
 
 @dataclass(frozen=True)
 class EnqueueItem(Generic[R]):
-    """One validated item for ``enqueue_many``, made by ``Task.item``."""
+    """One validated item for ``enqueue_many``, made by ``Task.item``. It belongs to the App whose task
+    made it (``app``), whose encryption sealed its payload: only that App enqueues it (PY13-B1)."""
 
     task: Task[Any, R]
     queue: str
     payload: JSON
     options: dict[str, JSON]
+    app: App | None = field(default=None, repr=False, compare=False)
 
     def to_json(self) -> dict[str, JSON]:
         return {"queue": self.queue, "task": self.task.name, "payload": self.payload, "options": self.options}
@@ -79,6 +91,10 @@ class Task(Generic[P, R]):
         self.queue = check_name("queue", queue)
         self.version = check_int("version", version, 1, 2_147_483_647)
         self.max_attempts = None if max_attempts is None else check_int("max_attempts", max_attempts, 1, 1000)
+        if retry is not None:  # refused at registration, naming the member, not at each enqueue
+            if not isinstance(retry, RetryPolicy):  # pyright: ignore[reportUnnecessaryIsInstance]
+                raise ValueProfileError("retry", "must be a RetryPolicy")
+            retry.to_json()
         self.retry = retry
         self.fn = fn
         self.is_async = inspect.iscoroutinefunction(fn)
@@ -88,7 +104,9 @@ class Task(Generic[P, R]):
         return f"Task({self.name!r}, queue={self.queue!r}, version={self.version})"
 
     def item(self, payload: P, **options: Unpack[EnqueueOptions]) -> EnqueueItem[R]:
-        """Validates one enqueue without sending it, for ``app.enqueue_many``."""
+        """Validates one enqueue without sending it, for this task's App's ``enqueue_many``: the
+        payload is sealed with that App's encryption, and no other App enqueues the item."""
+        check_options(options)
         opts = enqueue_options(
             version=self.version,
             run_at=options.get("run_at"),
@@ -98,9 +116,10 @@ class Task(Generic[P, R]):
             retry=options.get("retry", self.retry),
             idempotency_key=options.get("idempotency_key"),
             headers=options.get("headers"),
+            deadlines=options.get("deadlines"),
         )
         queue = check_name("queue", options.get("queue", self.queue))
-        return EnqueueItem(self, queue, encode(payload, "payload"), opts)
+        return EnqueueItem(self, queue, self.app.codec.seal(encode(payload, "payload"), "payload"), opts, self.app)
 
     async def enqueue(
         self, payload: P, *, conn: psycopg.AsyncConnection[Any] | None = None, **options: Unpack[EnqueueOptions]
@@ -109,6 +128,12 @@ class Task(Generic[P, R]):
         transaction: rolling it back removes the task."""
         refs = await self.app.enqueue_many([self.item(payload, **options)], conn=conn)
         return refs[0]
+
+    def schedule(self, name: str, **definition: Any) -> Schedule:
+        """Declares schedule ``name``, which runs this task: ``app.schedule(name, task, ...)``, with
+        ``cron`` or ``every`` and the rest of ``ripresa.Schedule``'s fields (core contract,
+        "Schedules (E10)"). Workers reconcile the app's declared schedules at startup."""
+        return self.app.schedule(name, self, **definition)
 
     @property
     def sync(self) -> SyncTask[P, R]:
@@ -164,10 +189,11 @@ class SyncTaskRef(Generic[R]):
         return self.app.sync.cancel(self.task_id)
 
 
-def outcome(info: TaskInfo, result_type: Any) -> tuple[bool, Any]:
-    """``(finished, value)`` for a task's row; raises when it failed or was cancelled."""
+def outcome(info: TaskInfo, result_type: Any, codec: Codec) -> tuple[bool, Any]:
+    """``(finished, value)`` for a task's row, its result decrypted and decoded; raises when it
+    failed or was cancelled."""
     if info.state == "succeeded":
-        return True, decode(info.result, result_type, "result")
+        return True, decode(codec.open(info.result, "result"), result_type, "result")
     if info.state == "failed":
         error: object = info.error
         raise TaskFailed(info.task_id, cast("dict[str, Any]", error) if isinstance(error, dict) else None)

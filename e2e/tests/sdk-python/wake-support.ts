@@ -68,15 +68,16 @@ export async function wokenIn(db: TestDb, fx: Parameters<typeof waitForEffect>[0
 
 /**
  * Makes every handover fail: `notify_enabled(null, 'wake')`, which only a handover asks (inside
- * `wake_release` and `wake_handover`), raises as a full lock table would (53200). Returns the
- * function that puts the real one back; calling it again does nothing.
+ * `wake_release` and `wake_handover`), raises as a full lock table would (53200), or with
+ * `errcode`. Returns the function that puts the real one back; calling it again does nothing.
  */
-export async function failHandovers(db: TestDb): Promise<() => Promise<void>> {
+export async function failHandovers(db: TestDb, errcode = '53200'): Promise<() => Promise<void>> {
+  if (!/^[0-9A-Z]{5}$/.test(errcode)) throw new Error(`not an SQLSTATE: ${errcode}`);
   await db.query('alter function ripresa.notify_enabled(text, text) rename to notify_enabled_real');
   await db.query(
     `create function ripresa.notify_enabled(p_queue text, p_kind text) returns boolean language plpgsql as $$
      begin
-       if p_queue is null then raise exception 'out of shared memory' using errcode = '53200'; end if;
+       if p_queue is null then raise exception 'out of shared memory' using errcode = '${errcode}'; end if;
        return ripresa.notify_enabled_real(p_queue, p_kind);
      end $$`,
   );
@@ -87,6 +88,84 @@ export async function failHandovers(db: TestDb): Promise<() => Promise<void>> {
     await db.query('drop function ripresa.notify_enabled(text, text)');
     await db.query('alter function ripresa.notify_enabled_real(text, text) rename to notify_enabled');
   };
+}
+
+/** The advisory lock a held `wake_release` holds while it is out (`holdReleaseBesideClaim`). */
+const RELEASE_OUT = [20261101, 13] as const;
+
+/**
+ * A rendezvous between `wake_release` and the claim of a task of `queue`, which finds whether the two
+ * were out at once whichever reaches PostgreSQL first (Astra's round-12 follow-up: the earlier helper
+ * recorded nothing when the parallel claim had already taken the task as the release began).
+ *
+ * - `wake_release` takes an advisory lock for as long as it runs, then holds its answer while a task
+ *   of `queue` is ready, up to 3 s (inside the listener's 5 s deadline), and records in
+ *   `public.release_seen` whether the task was claimed by then and when it answered.
+ * - A claim that finds a task of `queue` ready waits, up to 2 s (inside the worker's statement
+ *   timeout), until that lock is held, records in `public.claim_seen` whether it saw it, then claims.
+ *
+ * Sent together, the claim proceeds once the release is out and takes the task while the release
+ * waits: `claimed` and `saw_release` are both true, in either arrival order. Sent in series, one of the
+ * two waits for the other in vain and records false. A release with no ready task, and a claim with
+ * none, run as the engine's do and record nothing.
+ */
+export async function holdReleaseBesideClaim(db: TestDb, queue: string): Promise<void> {
+  const ready = `exists (select 1 from ripresa.tasks t where t.queue = ${quoteLiteral(queue)} and t.state = 'ready')`;
+  const out = `exists (select 1 from pg_catalog.pg_locks l where l.locktype = 'advisory' and l.granted
+    and l.database = (select d.oid from pg_catalog.pg_database d where d.datname = current_database())
+    and l.classid = ${RELEASE_OUT[0]} and l.objid = ${RELEASE_OUT[1]} and l.objsubid = 2)`;
+  await db.query('create table public.release_seen (claimed boolean not null, answered timestamptz not null)');
+  await db.query('create table public.claim_seen (saw_release boolean not null, at timestamptz not null)');
+  await db.query('alter function ripresa_v1.wake_release(text[], text[]) rename to wake_release_real');
+  await db.query(
+    `create function ripresa_v1.wake_release(p_armed text[], p_covered text[]) returns setof text
+     language plpgsql volatile security definer set search_path = pg_catalog, ripresa, pg_temp as $$
+     declare
+       ready boolean;
+       waited boolean;
+     begin
+       perform pg_advisory_xact_lock(${RELEASE_OUT[0]}, ${RELEASE_OUT[1]});
+       ready := ${ready};
+       waited := ready;
+       for i in 1..150 loop
+         exit when not ready;
+         perform pg_sleep(0.02);
+         ready := ${ready};
+       end loop;
+       return query select * from ripresa_v1.wake_release_real(p_armed, p_covered);
+       if waited then
+         insert into public.release_seen values (not ready, clock_timestamp());
+       end if;
+     end $$`,
+  );
+  await db.query('alter function ripresa_v1.claim(uuid, text, jsonb, int, int) rename to claim_real');
+  await db.query(
+    `create function ripresa_v1.claim(p_worker_id uuid, p_queue text, p_capabilities jsonb, p_limit int, p_lease_ms int)
+     returns table (
+       task_id uuid, epoch bigint, lease_token uuid, lease_expires_at timestamptz, queue text,
+       task text, handler_version int, payload jsonb, headers jsonb, failures int, max_attempts int,
+       enqueued_at timestamptz, parent_id uuid, root_id uuid, deadline_at timestamptz, now timestamptz,
+       more boolean, run int)
+     language plpgsql volatile security definer set search_path = pg_catalog, ripresa, pg_temp as $$
+     #variable_conflict use_column
+     declare
+       saw boolean := false;
+     begin
+       if ${ready} then
+         for i in 1..100 loop
+           saw := ${out};
+           exit when saw;
+           perform pg_sleep(0.02);
+         end loop;
+         insert into public.claim_seen values (saw, clock_timestamp());
+       end if;
+       return query select * from ripresa_v1.claim_real(p_worker_id, p_queue, p_capabilities, p_limit, p_lease_ms);
+     end $$`,
+  );
+}
+
+function quoteLiteral(text: string): string {
+  return `'${text.replaceAll("'", "''")}'`;
 }
 
 /**
@@ -108,6 +187,26 @@ export async function withWorkerRoles<T>(db: TestDb, suffixes: readonly string[]
     await db.query('select * from ripresa_v1.configure_grants($1)', [JSON.stringify({ worker: Object.values(roles) })]);
     return fn(urls);
   });
+}
+
+/** The worker process's CPU time so far, in seconds: worker.py prints it on SIGUSR1. */
+export async function cpuSeconds(worker: ManagedProcess): Promise<number> {
+  const mark = worker.cursor;
+  worker.signal('SIGUSR1');
+  const line = await worker.waitForLine(/cpu seconds (\d+(?:\.\d+)?)/, { after: mark, timeoutMs: 10_000 });
+  return Number(line.match[1]);
+}
+
+/** Renames every overload of `ripresa_v1.<from>` to `<to>`, so calls to `<from>` fail with 42883. */
+export async function renameFunction(db: TestDb, from: string, to: string): Promise<void> {
+  await db.query(
+    `do $$ declare r regprocedure; begin
+       for r in select p.oid::regprocedure from pg_proc p join pg_namespace n on n.oid = p.pronamespace
+                where n.nspname = 'ripresa_v1' and p.proname = '${from}' loop
+         execute format('alter function %s rename to ${to}', r);
+       end loop;
+     end $$`,
+  );
 }
 
 /** What `wake_awaits` recorded: how late each of its awaits returned, and the worker's CPU in cores. */

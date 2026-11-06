@@ -62,6 +62,13 @@ def untracked() -> Generator[None, None, None]:
         _untracked.reset(token)
 
 
+def track_here() -> None:
+    """What the current task starts from now on is tracked again, even if it was created inside
+    ``untracked()`` (the testing observer's task: the attempt's code wherever its point is reached).
+    The task runs in its own copy of the context, so this changes nothing outside it."""
+    _untracked.set(False)
+
+
 def _adopter() -> Work | None:
     """The piece a task or a job started here belongs to: the current one, unless untracked."""
     return None if _untracked.get() else current()

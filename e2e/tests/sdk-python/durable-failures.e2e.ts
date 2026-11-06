@@ -60,6 +60,46 @@ test.describe('python sdk: durable calls whose engine call fails', () => {
     });
   }
 
+  // Section 6, item 19 (a) (STATUS, "Session-ending errors by class"): an engine call's error of
+  // SQLSTATE class 58 or XX is no answer whatever its severity, as for the listener's wake_* calls: a
+  // PANIC almost always carries one, and a driver may give only the translated severity. The engine's
+  // put_checkpoint is wrapped to raise XX000 once, at step charge of the harness's doubt task, with
+  // the server's messages in English and in German (severity FEHLER): the attempt ends without
+  // recording anything, the handler never sees the error, and the next attempt runs the step. Before,
+  // it was a definite refusal: the handler caught InternalError_ and returned that branch.
+  for (const lang of ['C', 'de_DE.UTF-8']) {
+    test(`a step's record that fails with XX000 has no answer, whatever its severity says (lc_messages ${lang})`, { timeout: 60_000 }, async ({ db, fx, python }) => {
+      await db.query(`do $$ begin execute format('alter database %I set lc_messages = %L', current_database(), '${lang}'); end $$`);
+      const probe = await db.session(); // a new session takes the database's setting
+      const severity = await probe.query('select 1/0').then(() => 'none', (err: { severity?: string }) => err.severity);
+      expect(severity).toBe(lang === 'C' ? 'ERROR' : 'FEHLER');
+      await db.query('create sequence public.charge_records'); // a raise rolls back writes, never nextval
+      const sig = await db.one<{ args: string; result: string }>(
+        "select pg_get_function_identity_arguments(p.oid) as args, pg_get_function_result(p.oid) as result from pg_proc p where p.oid = 'ripresa_v1.put_checkpoint'::regproc",
+      );
+      const names = sig.args.split(',').map((a) => a.trim().split(' ')[0]);
+      await db.query(`alter function ripresa_v1.put_checkpoint(${sig.args}) rename to put_checkpoint_unfailed`);
+      await db.query(
+        `create function ripresa_v1.put_checkpoint(${sig.args}) returns ${sig.result}
+         language plpgsql security definer set search_path = pg_catalog, ripresa, pg_temp as $$
+         begin
+           if ${names[5]} = 'charge' and nextval('public.charge_records') = 1 then
+             raise exception 'the test fails this record' using errcode = 'XX000';
+           end if;
+           return query select * from ripresa_v1.put_checkpoint_unfailed(${names.join(', ')});
+         end $$`,
+      );
+      const worker = await python.worker(WORKER);
+      const id = await enqueue(db, 'faults', 'doubt', {});
+      await worker.waitForLine(new RegExp(`task ${id}: put_checkpoint for step 'charge' at seq 0 failed with no answer .*XX000.*; the attempt ends without recording anything`), { timeoutMs: 20_000 });
+      await expireLease(db, id);
+      await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('succeeded');
+      expect(await taskRow(db, id)).toMatchObject({ result: 'ok 42', epoch: '2' });
+      expect(await fxSummary(fx, id)).toEqual({ 'charge/ran@1': 1, 'charge/ran@2': 1 });
+      expect(worker.output()).not.toMatch(/caught/);
+    });
+  }
+
   // Review 8, N1: the worker's retry loop runs for real. Try 1 commits and loses its reply; tries 2
   // to 4 each end with a real 57014. Before, the last try's refusal made the call "wrote nothing": the
   // handler caught QueryCanceled and returned, and the task succeeded in epoch 1 on a branch its

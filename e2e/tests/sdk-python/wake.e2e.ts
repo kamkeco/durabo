@@ -6,8 +6,8 @@
 
 import { expect, test } from '../../fixtures/index.ts';
 import { waitUntil } from '../../support/wait.ts';
-import { enqueue, taskRow, taskState, waitForEffect } from './support.ts';
-import { failHandovers, holds, IDLE, keys, latestPid, listenerPid, onShards, wokenIn } from './wake-support.ts';
+import { enqueue, logClaims, taskRow, taskState, waitForEffect } from './support.ts';
+import { failHandovers, holdReleaseBesideClaim, holds, IDLE, keys, latestPid, listenerPid, onShards, wokenIn } from './wake-support.ts';
 
 test.describe('python sdk: wake-ups', () => {
   test('an idle worker wakes on an enqueue well before its poll interval (30 s): the handler starts within 2 s', { timeout: 60_000 }, async ({ db, fx, python }) => {
@@ -75,6 +75,114 @@ test.describe('python sdk: wake-ups', () => {
     expect([handovers(a.output()), handovers(b.output())]).toEqual(before);
   });
 
+  // Behind a session pooler the driver's backend PID (psycopg's conn.info.backend_pid) is the
+  // pooler's, so step 1 reads the listener's own with pg_backend_pid(), on its session, and both the
+  // notifications' filter and the pool's view of the session use it (round 10). Worker A stands in
+  // for one behind a pooler: every connection it opens reports PID 2147483000.
+  test("behind a session pooler (the driver reports another PID), the listener names its backend by pg_backend_pid(): its keys, its own handover dropped, the pool's view of it", { timeout: 60_000 }, async ({ db, fx, python }) => {
+    const pooled = 2147483000;
+    const [one, two] = await onShards(db, 2);
+    const a = await python.worker(['--queues', `${one!.queue},${two!.queue}`, ...IDLE, '--pooled-pid', String(pooled)], { name: 'worker-a' });
+    const pa = await listenerPid(a);
+    expect(pa).not.toBe(pooled);
+    await holds(db, pa, `arm ${one!.shard}`, 'worker A');
+    await holds(db, pa, `arm ${two!.shard}`, 'worker A');
+    const b = await python.worker(['--queues', one!.queue, ...IDLE], { name: 'worker-b' });
+    await holds(db, await listenerPid(b), `cover ${one!.shard}`, 'worker B');
+    // A's task on the second shard: A hands the first over, and drops its own copy by the PID.
+    const id = await enqueue(db, two!.queue, 'wake_job', {});
+    await waitForEffect(fx, id, 'start', { timeoutMs: 20_000 });
+    await b.waitForLine(new RegExp(`notification on ${one!.channel} \\(handover\\) from backend ${pa}`));
+    await a.waitForLine(new RegExp(`own notification on ${one!.channel} \\(handover\\) dropped`));
+    expect(a.output()).not.toMatch(new RegExp(`notification on ${one!.channel} \\(handover\\) from backend`));
+    // The pool sees the session it names (no warning that it can't).
+    expect(a.output()).not.toMatch(/can't see the listener's session/);
+  });
+
+  // Decided since round 9 (STATUS, "Jitter"): the poll-only loop and the safety poll each wait a
+  // uniformly random 0.8 to 1.2 times the poll interval, so a fleet started together doesn't poll in
+  // step. Three poll-only workers and one with wake-ups (its safety poll) poll an empty queue every
+  // second, and the database logs each claim. Without the jitter every gap between one worker's
+  // claims is the interval plus its round trips, over 1 s, and the fleet keeps the phases it started
+  // with.
+  test("a fleet's polls don't line up: poll-only workers and an armed worker's safety poll wait 0.8 to 1.2 times the interval", { timeout: 120_000 }, async ({ db, python }) => {
+    const [q] = await onShards(db, 1);
+    await logClaims(db);
+    await Promise.all(
+      [0, 1, 2, 3].map((i) => python.worker(['--queues', q!.queue, '--poll', '1', '--lease', '10', ...(i < 3 ? ['--no-wake-ups'] : [])], { name: `worker-${i}` })),
+    );
+    await waitUntil(
+      async () => {
+        const counts = await db.query<{ n: number }>('select count(*)::int as n from public.claim_log group by worker');
+        return counts.length === 4 && counts.every((c) => c.n >= 19) ? true : undefined;
+      },
+      'nineteen claims from each worker',
+      { timeoutMs: 90_000, intervalMs: 500 },
+    );
+    // The gaps between each worker's claims, its first three (its start) left out.
+    const rows = await db.query<{ worker: string; gap: number }>(
+      `select worker::text as worker, gap from (
+         select worker, extract(epoch from at - lag(at) over w)::float8 as gap, row_number() over w as n
+         from public.claim_log window w as (partition by worker order by at)) g
+       where n > 3 and n <= 19 order by worker, n`,
+    );
+    const gaps = new Map<string, number[]>();
+    for (const r of rows) gaps.set(r.worker, [...(gaps.get(r.worker) ?? []), r.gap]);
+    console.log([...gaps.values()].map((g) => g.map((s) => s.toFixed(3)).join(' ')).join('\n'));
+    expect(gaps.size).toBe(4);
+    expect(Math.min(...rows.map((r) => r.gap))).toBeLessThan(0.98);
+    for (const list of gaps.values()) expect(Math.max(...list) - Math.min(...list)).toBeGreaterThan(0.1);
+  });
+
+  // Step 5 sends a flagged shard's release on the listener and its claim on the pool at once (round
+  // 10), and the task the claim took starts only once both have answered (step 3). The test's
+  // wake_release and claim meet whichever reaches PostgreSQL first (holdReleaseBesideClaim): the
+  // release holds its answer while the task is ready, and the claim waits until the release is out.
+  // Sent in series, one would wait for the other in vain. Until round 13 the helper recorded nothing
+  // when the claim had taken the task before the release began (Astra's round-12 follow-up).
+  test('a woken sentinel sends its release beside its claim: the claim takes the task while the release is out, and the handler starts once the release has answered', { timeout: 60_000 }, async ({ db, fx, python }) => {
+    const [q] = await onShards(db, 1);
+    await holdReleaseBesideClaim(db, q!.queue);
+    const worker = await python.worker(['--queues', q!.queue, ...IDLE]);
+    await holds(db, await listenerPid(worker), `arm ${q!.shard}`, 'the worker');
+    const id = await enqueue(db, q!.queue, 'wake_job', {});
+    const started = await waitForEffect(fx, id, 'start', { timeoutMs: 20_000 });
+    await worker.waitForLine(new RegExp(`wake_release: armed \\['${q!.channel}'\\]`));
+    const seen = await db.query<{ claimed: boolean; answered: Date }>('select claimed, answered from public.release_seen order by answered');
+    expect(seen.map((s) => s.claimed)).toEqual([true]);
+    const claims = await db.query<{ saw_release: boolean }>('select saw_release from public.claim_seen order by at');
+    expect(claims.map((c) => c.saw_release)).toEqual([true]);
+    expect(started.at.getTime()).toBeGreaterThanOrEqual(seen[0]!.answered.getTime());
+    await expect.poll(async () => (await taskRow(db, id)).state, { timeout: 20_000 }).toBe('succeeded');
+  });
+
+  // Section 7, "The listener session": no statement timeout, whatever the role's, the database's or
+  // the DSN's default (wake arming's review 5, Astra, item 4); its calls have the client's 5 s
+  // deadline instead. The database's default here is 300 ms, and the test's wake_release takes 1 s.
+  test('the listener runs without a statement timeout whatever the database default: a release that takes a second answers', { timeout: 60_000 }, async ({ db, fx, python }) => {
+    const [q] = await onShards(db, 1);
+    await db.query('alter function ripresa_v1.wake_release(text[], text[]) rename to wake_release_real');
+    await db.query(
+      `create function ripresa_v1.wake_release(p_armed text[], p_covered text[]) returns setof text
+       language plpgsql volatile security definer set search_path = pg_catalog, ripresa, pg_temp as $$
+       begin
+         perform pg_sleep(1);
+         return query select * from ripresa_v1.wake_release_real(p_armed, p_covered);
+       end $$`,
+    );
+    await db.query(`alter database ${db.name} set statement_timeout = '300ms'`);
+    try {
+      const worker = await python.worker(['--queues', q!.queue, ...IDLE]);
+      await holds(db, await listenerPid(worker), `arm ${q!.shard}`, 'the worker');
+      const id = await enqueue(db, q!.queue, 'wake_job', {});
+      await waitForEffect(fx, id, 'start', { timeoutMs: 20_000 });
+      await worker.waitForLine(new RegExp(`wake_release: armed \\['${q!.channel}'\\]`), { timeoutMs: 20_000 });
+      expect(worker.output()).not.toMatch(/the listener is lost/);
+    } finally {
+      await db.query(`alter database ${db.name} reset statement_timeout`);
+    }
+  });
+
   test("a sentinel drops another's handover: the covered worker acts on it and is covered again", { timeout: 60_000 }, async ({ db, python }) => {
     const [q] = await onShards(db, 1);
     const a = await python.worker(['--queues', q!.queue, ...IDLE], { name: 'worker-a' });
@@ -139,10 +247,11 @@ test.describe('python sdk: wake-ups', () => {
   });
 
   // The handover fails inside wake_release: notify_enabled(null, 'wake'), which only a handover
-  // asks, raises as a full lock table would (53200). The release gives up its keys all the same and
-  // sends nothing, so the worker owes the handover, and sends it alone once the failure is gone,
-  // while its one slot is still busy (review 9, L1): B, covered, is idle beside new work meanwhile.
-  test('a wake_release that fails gives up its keys and sends no handover; the worker owes it, and sends it alone once it can, while its every slot is busy', { timeout: 90_000 }, async ({ db, fx, python }) => {
+  // asks, raises as a full lock table would (53200). A failed release loses the session (decided
+  // after wake arming's review 5), so the worker owes the handovers of the shards it passed as armed,
+  // and sends them alone once the failure is gone, on its next session, while its one slot is still
+  // busy (review 9, L1): B, covered, is idle beside new work meanwhile.
+  test('a wake_release that fails closes the listener and sends no handover; the worker owes the handovers, and sends them alone once it can, while its every slot is busy', { timeout: 90_000 }, async ({ db, fx, python }) => {
     const [one, two] = await onShards(db, 2);
     const a = await python.worker(['--queues', `${one!.queue},${two!.queue}`, ...IDLE, '--concurrency', '1'], { name: 'worker-a' });
     const pa = await listenerPid(a);
@@ -157,7 +266,7 @@ test.describe('python sdk: wake-ups', () => {
       // A long task on the second shard: A gives up every key before it runs, and the first shard's
       // handover, B being covered there, fails. A's one slot stays busy for 20 s.
       long = await enqueue(db, two!.queue, 'wake_job', { sleep: 20 });
-      await a.waitForLine(new RegExp(`wake_release failed \\(OutOfMemory: out of shared memory \\(SQLSTATE 53200\\)\\): its keys are given up; the handovers of ${one!.channel} are owed`), { timeoutMs: 20_000 });
+      await a.waitForLine(/the listener is lost \(wake_release: OutOfMemory: out of shared memory \(SQLSTATE 53200\)\)/, { timeoutMs: 20_000 });
       await waitForEffect(fx, long, 'start', { timeoutMs: 20_000 });
       expect(await keys(db, pa)).not.toContain(`arm ${one!.shard}`);
       expect(b.output()).not.toMatch(new RegExp(`notification on ${one!.channel} \\(handover\\)`));
@@ -168,7 +277,7 @@ test.describe('python sdk: wake-ups', () => {
     const id2 = await enqueue(db, one!.queue, 'wake_job', {});
     expect(await wokenIn(db, fx, id2)).toBeLessThan(2_000);
     expect(await taskState(db, long)).toBe('running');
-    await a.waitForLine(new RegExp(`owed handovers sent on ${one!.channel} \\(to covered workers on ${one!.channel}\\)`), { timeoutMs: 30_000 });
+    await a.waitForLine(new RegExp(`owed handovers sent on \\S*${one!.channel}\\S* \\(to covered workers on ${one!.channel}\\)`), { timeoutMs: 30_000 });
     await b.waitForLine(new RegExp(`notification on ${one!.channel} \\(handover\\) from backend \\d+`), { timeoutMs: 20_000 });
     // The first shard has a sentinel again (B, or A's listener once its slot is free), and an
     // enqueue there wakes it.
