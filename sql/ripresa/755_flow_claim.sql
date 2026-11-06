@@ -5,7 +5,9 @@
 -- changing the queue's limits, and the claim leaves the task for later. Never waits: both advisory
 -- locks and the queue's row are tried, so only one transaction at a time can be inserting the row,
 -- and put_queue, which takes the queue's lock exclusively, waits for creators to finish. Claims
--- creating different keys of one queue share both the queue's lock and its row (review B7).
+-- creating different keys of one queue share the queue's lock, and under REPEATABLE READ and
+-- SERIALIZABLE its row (review B7); under READ COMMITTED they lock no row of the queue's, so a fresh
+-- key costs no MultiXact (round 4).
 create function ripresa.flow_new_key(p_queue text, p_key text, p_now timestamptz) returns bigint
 language plpgsql
 as $$
@@ -28,7 +30,15 @@ begin
   -- put_queue takes it exclusively before it reads the queue's key limits, at READ COMMITTED only
   -- when it changes them (put_queue, 100_queues.sql). put_queue, the only writer of the row, holds
   -- that lock while it does, so SKIP LOCKED skips only a lock taken by hand, and this never waits.
-  select * into v_queue from ripresa.queues as q where q.name = p_queue for share skip locked;
+  -- Under READ COMMITTED the statement's own snapshot, taken after the queue's lock, already has
+  -- every put_queue that changed the row (each holds the lock until it commits), so it reads the
+  -- row without locking it: concurrent share locks of one row make a MultiXact each, about one a
+  -- fresh key. flow_keys has no foreign key to the queue for the same reason (750_flow.sql).
+  if current_setting('transaction_isolation') in ('read committed', 'read uncommitted') then
+    select * into v_queue from ripresa.queues as q where q.name = p_queue;
+  else
+    select * into v_queue from ripresa.queues as q where q.name = p_queue for share skip locked;
+  end if;
   if not found then
     return null;
   end if;
@@ -245,7 +255,8 @@ begin
   perform pg_advisory_xact_lock(ripresa.flow_lock_space(), hashtext(p_new.name));
   -- The first flow setting of the installation wakes tick's flow job, which exits at once until
   -- then (760_flow_tick.sql): one write of its row, ever.
-  if num_nonnulls(p_new.max_running, p_new.max_running_per_key, p_new.max_outstanding) > 0
+  if (p_new.max_running is not null or p_new.max_running_per_key is not null
+      or p_new.max_outstanding is not null)
      and not (select s.active from ripresa.flow_sweep as s where s.one) then
     update ripresa.flow_sweep as s set active = true where s.one and not s.active;
   end if;

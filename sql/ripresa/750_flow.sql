@@ -38,7 +38,11 @@ create index tasks_admitted on ripresa.tasks (held_by) where state = 'ready' and
 
 create table ripresa.flow_keys (
   id bigint generated always as identity primary key,
-  queue text not null references ripresa.queues (name),
+  -- The queue's name. No foreign key: its check would share-lock the queue's row in every claim
+  -- making a key's limit, a MultiXact each when claims make keys at once. Queues are never deleted
+  -- or renamed, and the row is read, as committed, before the limit is made (flow_new_key,
+  -- flow_set_limit's caller put_queue).
+  queue text not null,
   -- NULL for the queue's own limit.
   key text check (octet_length(key) between 1 and 255),
   max_running int not null check (max_running between 1 and 100000),
