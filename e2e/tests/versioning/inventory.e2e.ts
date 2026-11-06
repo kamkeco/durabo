@@ -46,13 +46,16 @@ test.describe('version_inventory: exact fields', () => {
     const page = await inventory(e);
     expect(page).toMatchObject({ capped: false, running_exact: true, workers_exact: true, next: null });
     expect(page.versions.map((v) => [v.queue, v.task, v.version])).toEqual([['h', 'job', 1], ['q', 'job', 1], ['q', 'job', 2]]);
-    const enqueued = (await e.one<{ at: string }>("select ripresa.iso(enqueued_at) as at from ripresa.tasks where id = $1", [running.task_id])).at;
-    // The head in claim order is the priority-5 task; the oldest is the running one.
+    // The oldest is the lowest id of the key's live tasks: the running one, unless one of the four first
+    // enqueues shared its millisecond (ids within one are random). The head in claim order is the priority-5 task.
+    const oldest = await e.one<{ id: string; state: string; at: string }>(`select id::text, state, ripresa.iso(enqueued_at) as at from ripresa.tasks
+                                                                          where id = any($1::uuid[]) order by id limit 1`, [ids]);
+    expect(oldest.id).toBe([...ids].sort().at(0) ?? '');
     const head = (await e.one<{ at: string }>('select ripresa.iso(run_at) as at from ripresa.tasks where id = $1', [ready[1]])).at;
     expect(row(page, 'q', 'job')).toEqual({
       queue: 'q', task: 'job', version: 1,
       ready: 2, scheduled: 1, sleeping: 1, held: 0, waiting: 1, running: 1, quarantined: 1, capped: [],
-      oldest: { task_id: running.task_id, state: 'running', enqueued_at: enqueued, exact: true },
+      oldest: { task_id: oldest.id, state: oldest.state, enqueued_at: oldest.at, exact: true },
       ready_since: head, workers: 1, stranded: false, drain: null,
     });
     expect(row(page, 'q', 'job', 2)).toMatchObject({ ...ZERO, ready: 1, workers: 0, stranded: true });
