@@ -336,3 +336,203 @@ across runs (two writers would need their own fencing; a conversation that spans
 long-lived task taking a turn per run, and a `ConversationStore` backed by the log is a 1.x
 adapter); positions from a sequence (commit order isn't position order, so readers skip:
 `StreamCursorSequence`).
+
+### 2.3 Streams
+
+**Decision: one stream per task, `ripresa.stream_chunks`, appended by the lease holder under the
+task's row lock with the log's position rule, read from a cursor, kept as a ring of the newest
+chunks, and announced by NOTIFY only while a reader watches it.**
+
+| Column | |
+|---|---|
+| `task_id uuid`, `position bigint` | the key; positions 0, 1, 2, ... with no gap, continuing across runs |
+| `epoch bigint`, `seq int` | the attempt and the durable call (a model call's step) the chunk belongs to |
+| `value jsonb` | the chunk, a JSON value of at most 64 KiB (`{"type": "text_delta", "text": ...}`, `{"type": "progress", ...}`: the SDK's shapes) |
+| `created_at timestamptz` | the append's fence time |
+
+- **Appending.** `stream_append(p_task_id, p_epoch, p_lease_token, p_seq int, p_chunks jsonb)` →
+  `(status, first_position, last_position)`: `stored` or `lease_lost`. Lease-owned and fenced like
+  every such call, but not a numbered durable operation: it takes no `seq` of its own (`p_seq` is
+  the call it belongs to), writes no checkpoint and isn't replayed, so it may be called from inside
+  a step's function, where the model's output arrives. Positions as the log's: the greatest plus
+  one, in a statement after `lock_lease`, inserted `ON CONFLICT DO NOTHING`, committed under the
+  row lock. Several calls of one attempt may stream at once (a `gather` of model calls, each on
+  its own connection): their appends take the row lock one at a time.
+- **The cursor.** `stream_read(p_task_id, p_after bigint default -1, p_limit int default 100)` →
+  `setof (position, epoch, seq, value, created_at, first_position)`, `p_limit` 1 to 1,000, in
+  position order, read without a lease. **A reader never skips a chunk whose transaction commits
+  after a later one, nor sees one twice**, because there is no such chunk: an append computes its
+  position after taking the task row lock, which the previous append held until it had committed
+  and become visible (PostgreSQL releases a transaction's locks after its commit is visible), so
+  position order is commit order, and every snapshot, at any isolation level, holds a prefix
+  `0..k` of the positions still stored. A reader that keeps its last position and asks for
+  `position > cursor` after any reconnect gets `k+1` next. A REPEATABLE READ or SERIALIZABLE
+  appender whose snapshot predates an append conflicts on the position and raises `40001`, retried
+  as any (contract section 3). The ring makes the one exception explicit: `first_position` is the
+  oldest chunk still stored, and a reader whose cursor fell behind it reports the gap
+  `cursor+1 .. first_position−1` instead of skipping it silently. `specs/StreamCursor.tla` checks
+  `NoSkip`, `NoDuplicate`, `GapsOnlyTrimmed` and `NoLoss` with three appenders of two appends each,
+  a ring of 2 and pages of 2, at READ COMMITTED (469,609 states) and REPEATABLE READ (386,065);
+  `Sequence` (positions from a sequence) breaks `NoSkip`, and `SameStatement` (the position read in
+  the lock's own statement) breaks `NoLoss`. The prototype shows the sequence's skip on
+  PostgreSQL itself: a reader that read positions 0 and 2 while 1's transaction was open never
+  sees 1 (Part 3.2), and four appenders against two readers, one reconnecting about every 20
+  pages and one reading three pages per REPEATABLE READ transaction, delivered 8,000 of 8,000 chunks
+  in order to each.
+- **A retried attempt** streams the same call again. Chunks carry `epoch`, so the SDK's reader
+  (`app.stream(task_id, after=cursor)`, an async iterator) yields a `restart` event when a call's
+  chunks come from a later epoch than those it yielded before, and a UI drops the partial output it
+  showed for that call. A replayed step streams nothing: nothing was called.
+- **Notifications** follow E07's rules: hints with an empty payload on `ripresa_stream_<task as 32
+  hex digits>` (`stream_channel(p_task_id)` names it), opt-in because NOTIFY serializes notifying
+  commits in the cluster (`core-contract.md:488`). `watch_stream(p_task_id, p_ms int)` (1,000 to
+  600,000) records a watch in `ripresa.stream_watches (task_id, until)` after locking the task row
+  `FOR SHARE`, which waits for an append in flight: an append that committed before the watch is in
+  the reader's next read, and any later append, whose lock waits for the watch's commit, reads the
+  watch in its later statement and notifies. So a reader subscribes (`LISTEN`), watches, reads,
+  then waits for a notification or its poll, as for results (`core-contract.md:468-475`), and renews
+  the watch every `p_ms / 2`. An append notifies while `until` is ahead of its fence time: one
+  index probe when nobody watches, which is the common case. The SDK batches a stream's chunks for
+  at most 50 ms (`stream_interval`) before appending, so a watched stream makes at most about 20
+  notifying commits a second. `configure_notifications` gains a third switch, `streams` (default
+  on), and the queue limit suppresses stream notifications above half full, as for the others.
+- **Backpressure.** None on the writer: readers pull, and a slow or absent reader costs the stream's
+  storage and nothing else. **Bounds:** a chunk at most 64 KiB, an append at most 1,000 chunks and
+  1 MiB; the ring keeps the newest `stream_keep` chunks (a queue setting, default 10,000, 1 to
+  1,000,000), deleting older ones in the append's own transaction (one range delete by key; 28
+  buffers and 6 WAL records per append with the ring full, against 22 to 46 and 5 when not:
+  Part 3.2). **Retention:** the stream is history like the log (2.2's E17 paragraph applies); it
+  survives `continue_as_new` and `resume`.
+- **Who reads.** `stream_read`, `stream_channel` and `watch_stream` are producer, observer and
+  worker functions (a UI's backend is a producer, a dashboard an observer, a parent agent a
+  worker); an administrator alone doesn't read values (contract "Operator reads (E19)", Who sees
+  what). Outside Python, plain SQL: `LISTEN` on the channel `select channel from
+  ripresa_v1.stream_channel($1)` returns, `select ripresa_v1.watch_stream($1, 60000)`, then
+  `select position, value from ripresa_v1.stream_read($1, $2, 100)` with the last position seen,
+  again on every notification and every few seconds. A server-sent-events gateway is twenty lines
+  of any language; `docs/agents.md` (E21) carries one.
+
+Alternatives, rejected: positions from a sequence, or `clock_timestamp()` cursors (commit order
+isn't position order: readers skip, `StreamCursorSequence`); NOTIFY carrying the chunk (8,000-byte
+payload limit, and a payload is a value in the notification queue every database shares); a
+notification on every append (every streaming agent would take NOTIFY's cluster-wide lock 20 times
+a second whether or not anyone reads); logical replication or `pg_logical_emit_message` (a
+replication slot per reader, and a slot not read holds WAL back: the opposite of no
+backpressure); streams in the message log (a log entry is durable conversation, a chunk is a
+transient rendering of one: their bounds, retention and replay differ).
+
+### 2.4 Budgets
+
+**Decision: a budget is a row (`limit`, `spent`, `reserved`) for one unit and one scope;
+`budget_reserve` locks every budget a call is under, in id order, and adds the call's reservation
+to each only if all of them have room, writing a hold owned by the attempt; `budget_settle`, fenced,
+moves the hold to `spent` at the usage the provider reported, in the transaction that writes the
+call's checkpoint; whatever ends an attempt charges its unsettled holds in full.**
+
+| `ripresa.budgets` | |
+|---|---|
+| `id bigint`, `scope text`, `owner uuid`, `key text` | `scope` `task` (`owner` the task), `tree` (`owner` the root: the task and every descendant) or `key` (`key`, 1 to 255 bytes, shared by any tasks that name it) |
+| `unit text` | `tokens`, `cost` (integer micro-units of `currency`), `model_calls`, `tool_calls` |
+| `budget_limit`, `spent`, `reserved` (`bigint`, 0 to 2⁵³−1) | `spent + reserved <= budget_limit` at every commit |
+| `overrun bigint` | usage settled beyond reservations, reported (below) |
+
+`ripresa.budget_holds (task_id, seq, budget_id, epoch, amount)`, keyed `(task_id, seq,
+budget_id)`.
+
+- **Scope and creation.** Task and tree budgets come with the task: the enqueue and spawn option
+  `budgets` (`[{"scope": "task" | "tree", "unit", "limit"}]`) inserts them in the enqueue's
+  transaction, so they exist before any call. Key budgets are made and changed by
+  `put_budget(p_key, p_unit, p_options)` (`limit`, `currency`, `on_behalf_of`, `reason`;
+  administrator and producer; audited when an administrator changes a limit). A reservation is
+  charged to every budget the call is under: the task's own of the units it reserves, its root's
+  tree budgets, and the key budgets the call names (`ctx.model_call(..., budgets=["team:42"])`, or
+  the worker's default list).
+- **Reserving.** `budget_reserve(p_task_id, p_epoch, p_lease_token, p_seq int, p_amounts jsonb,
+  p_keys text[] default '{}')` → `(status, unit, key)`: `reserved`, `exhausted` (with the first
+  budget, in id order, that lacks room: nothing is reserved anywhere), `exists` (a hold for this
+  `seq` and epoch already exists with the same amounts: a repeat after a lost reply), or
+  `lease_lost`. `p_amounts` is `{"<unit>": n}`. In one transaction: `lock_lease`; the budgets,
+  locked `FOR NO KEY UPDATE` in id order (so two reservations can't deadlock); all checked; all
+  updated; the holds inserted; the task's `budget_held` flag set (a HOT update of a column no index
+  holds). The SDK reserves before the call: tool and model calls 1 each; tokens the request's input
+  tokens (counted by the provider's tokenizer where the SDK has one, else bytes / 2, an upper
+  bound for every tokenizer in use) plus `max_tokens`, which a call under a token budget must set;
+  cost from those and the price table.
+- **Settling.** `budget_settle(p_task_id, p_epoch, p_lease_token, p_seq int, p_usage jsonb)` →
+  `settled` or `lease_lost`: deletes the call's holds and adds what it used to `spent` (a unit the
+  usage doesn't name is charged its whole reservation). The SDK sends it with the call's
+  `put_checkpoint` in one transaction of its own (`BEGIN`, `put_checkpoint`, `budget_settle`,
+  `COMMIT`), so a recorded call is always a settled one. A try that failed is settled at the usage
+  the provider reported for it, or in full when it reported none, before the next try reserves.
+- **When the attempt ends first.** A trigger on `ripresa.tasks`, `WHEN` the row leaves `running`
+  with `budget_held` set (so other tasks pay nothing, as E09's `flow_held` does,
+  `750_flow.sql:270`), charges every hold of the ending epoch in full and clears the flag, in the
+  transaction that ends the attempt, whoever ends it: a crash reaped by `tick`, a lost lease, a
+  cancellation, a deadline, a completion or failure with a call still unsettled. The provider may
+  have billed the call; charging the reservation, its upper bound, means a crash, a lost lease or a
+  call whose outcome is unknown (no answer to the settle: contract section 6 item 19 (a)) never
+  undercounts. A stale attempt's settle fails its fence (`lease_lost`); the hold it would have
+  settled was charged already. Releasing the hold instead would let every crash spend for free.
+- **Overruns.** A provider that bills more than the reservation (an input count the estimate
+  missed, a call without `max_tokens` under a cost budget) makes `spent` exceed what was reserved.
+  Settle records the truth: `spent` grows by the usage, the excess goes to `overrun`, and a budget
+  whose `spent + reserved` has passed its limit answers `exhausted` to every reservation until its
+  limit is raised. So the guarantee is exact for what the SDK can bound in advance (call counts,
+  tokens with `max_tokens` and a conservative input count) and reported where it can't.
+- **The proof.** `specs/AgentBudget.tla`: three calls of reservation 2 under a limit of 4, each made
+  by an attempt that may end at any step (and may still make its call after, as a stale attempt
+  does), the provider billing whatever the attempt then does; READ COMMITTED (169,220 states) and
+  REPEATABLE READ with the locking read's `40001` and a retry (308,743). Invariants: `NoOverspend`
+  (`spent + reserved <= limit`), `ReservedMatchesHolds`, `SpentAccounted` (every hold settled or
+  charged once, `spent` exactly their sum), `NoUndercount` (every billed call held, settled or
+  charged); `HoldsResolve` (liveness). Broken variants, each caught: `NoLock` (the room read by an
+  unlocked statement, then `reserved = reserved + n`) and `RRStale` (REPEATABLE READ deciding from
+  the snapshot without the locking read) and `Overrun` → `NoOverspend`; `ReleaseOnEnd` →
+  `NoUndercount`; `SettleUnfenced` → `SpentAccounted`.
+- **Isolation.** At READ COMMITTED the locking read returns each budget's latest version. At
+  REPEATABLE READ and SERIALIZABLE a budget changed since the snapshot raises `40001` on the lock
+  (contract section 3, a row that exists, locked `FOR NO KEY UPDATE`). The set of budgets is a
+  decision on rows that may be absent: a key budget created after the reservation's snapshot isn't
+  charged by it, documented like a setting that applies from the next call (the exception
+  `retention_ms` and the E06 bounds already take, `core-contract.md:367`, `:700`); task and tree
+  budgets exist before the task's first claim. Under contention REPEATABLE READ mostly retries: at
+  8 sessions on one budget, 1,986 reservations against 10,053 `40001`s in 5 s (Part 3.3). SDKs run
+  their engine calls at READ COMMITTED (`core-contract.md:128`).
+- **Cost on the hot path** (prototype, Part 3.3): `budget_reserve` 26 buffers, 6 WAL records, 433
+  bytes; `budget_settle` 7 buffers, 2 records, 108 bytes; nothing for a call under no budget but
+  one probe of `budgets` per scope named. One shared budget, every session reserving and settling
+  calls back to back: 391 calls a second from 1 session, 1,557 from 8, 1,672 from 32, where the
+  budget's row lock saturates (at 32, samples waited on `Lock:tuple` 4,340 and
+  `Lock:transactionid` 3,535 times against 378 on the CPU). A model call takes seconds, so one
+  shared budget at that rate serves thousands of agents calling every few seconds; a budget that
+  needs more is a sharded one (its limit split across rows, each reservation trying one `SKIP
+  LOCKED`, refusing only when all refuse), a 1.x addition the measurement doesn't call for. In
+  every run the sampler never saw `spent + reserved` above the limit, and the runs with a limit
+  that ran out ended 80 below it (one reservation of 100 that didn't fit).
+- **What flow control lends.** E09's holder-owned-by-the-attempt rule, its free-with-the-attempt
+  trigger and its flag, its lock order and its isolation story (`750_flow.sql:248-298`,
+  `core-contract.md:838-845`). Not its counters: a slot comes back when an attempt ends and a
+  budget doesn't, and the admission count's overshoot (`core-contract.md:853`, "backpressure, not a
+  bound") is what a budget exists to prevent.
+- **The handler's view.** `exhausted` raises the SDK's `BudgetExhausted` (stored type
+  `budget_exhausted`, not retryable) before the call runs; a handler that catches it has the
+  failure recorded as the step's `{"error"}`, so a replay takes the same branch even if the budget
+  was raised since. `budget_status(p_key)` and the budgets of a task in `task_detail` show `limit`,
+  `spent`, `reserved` and `overrun` to observers and administrators (numbers, not payloads).
+- **The E15 test** (2.9): sixteen tasks making twenty calls each against one key budget that runs
+  out, on the fake provider (which counts what it bills), with the testing kit's fault points of
+  Python round 15: a crash after `budget_reserve`, a crash after the provider answered and before
+  the settle, a lease lost in mid-call (the observer holds the attempt past its lease), and a
+  connection dropped under `COMMIT` of the settle (no answer). A sampler reads the budget every
+  10 ms. It asserts that `spent + reserved` never passed the limit; at the end, that `spent` is at
+  least what the provider billed and exceeds it by at most the reservations charged in full; that
+  no hold is left once every task is final; and that no call answered `exhausted` reached the
+  provider.
+
+Alternatives, rejected: a counter on the queue's E09 rows (wrong semantics, above); a check
+followed by an unconditional update (`NoLock`, measured as overspending under contention by the
+model); reserving with `UPDATE ... WHERE spent + reserved + n <= limit` alone (right for one budget,
+but a call under a task, a tree and a key budget needs all or nothing, and a multi-row conditional
+update can't say which budget refused); releasing a crashed call's hold (`ReleaseOnEnd`); budgets
+held in the SDK's memory (Pydantic AI's `UsageLimits` is per run and per process: it can't stop
+two workers, or a run that resumed elsewhere).
