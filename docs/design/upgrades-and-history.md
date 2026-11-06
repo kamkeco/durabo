@@ -1,8 +1,8 @@
 # Upgrades and history (E17): design
 
-**Status in `main`:** section A (the migration mechanism) and protocol P4 are built (`sql/ripresa/970`–`974`, ADR 0009, the contract's "Upgrades and history (E17)"), and so are section C's retention semantics for `retention_ms`, in today's layout: `expire_at` fixed at the final transition, and retention deleting by it (the contract's section 8, Retention, and its subsection "Retention fixed when a task finishes, in 0.1"). Sections B to F, protocols P1 to P3, D and the decisions list are the second design round's text (`ws/e17-design`), revised for the first round's review and the decisions in [epics/STATUS.md](../../epics/STATUS.md) ("E17's design, decided after its review"), with P1 to P3 modelled in `specs/TaskMove.tla` and `specs/BucketRetire.tla`; the layout (L2) is the beta's, not yet built.
+**Status in `main`:** section A (the migration mechanism) and protocol P4 are built (`sql/ripresa/970`–`974`, ADR 0009, the contract's "Upgrades and history (E17)"), and so are section C's retention semantics for `retention_ms`, in today's layout: `expire_at` fixed at the final transition, and retention deleting by it (the contract's section 8, Retention, and its subsection "Retention fixed when a task finishes, in 0.1"). Sections B to F, protocols P1 to P3, D and the decisions list are the third design round's text (`ws/e17-design`), revised for the first round's review and the decisions in [epics/STATUS.md](../../epics/STATUS.md) ("E17's design, decided after its review"), and in the third round for Astra's review of the second (B1 to B3, S1, S2 and its follow-ups), with P1 to P3 modelled in `specs/TaskMove.tla`, `specs/BucketRetire.tla` and `specs/KeepMove.tla`; the layout (L2) is the beta's, not yet built.
 
-**Status:** A and P4 accepted and built; B to F and P1 to P3 revised in the second round, for its review · **Epic:** [E17](../../epics/E17-schema-upgrades-and-retention.md) · **ADRs:** [0009](../../adr/0009-migrations.md) (migrations), [0010](../../adr/0010-history-layout.md) (history layout), 0009 accepted, 0010 proposed
+**Status:** A and P4 accepted and built; B to F and P1 to P3 revised in the third round, for its review · **Epic:** [E17](../../epics/E17-schema-upgrades-and-retention.md) · **ADRs:** [0009](../../adr/0009-migrations.md) (migrations), [0010](../../adr/0010-history-layout.md) (history layout), 0009 accepted, 0010 proposed
 
 E17 is the last large change to the engine's storage before 1.0. This note settles its design and
 measures it: one section per question of the design round (A to F), the concurrency protocols to
@@ -1017,8 +1017,11 @@ are named by range (rules: 000 to 490 the engine, 950 to 999 administration). In
 each, every one with its e2e tests:
 
 1. **Tables.** New `070_history.sql`: `history_buckets` (with row zero, the maintainer's last
-   run), `finished` and its history tables partitioned by `expire_at`, the overflow table, E06's
-   side table for final parents, `tasks_final_moved` (D). `050_tables.sql` and
+   run), `ripresa.history_tables` and its first four rows, `finished` and its history tables
+   partitioned by `bucket_at` with the logical `expire_at`, `row_delete` and `history_from`
+   beside it, the partial indexes `finished_due` and on `history_from`, `retention_cursor` and
+   `retention_deferred` (round 3, B3), the overflow table, E06's side table for final parents,
+   `tasks_final_moved` with its `SECURITY DEFINER` function (D; round 3, B2). `050_tables.sql` and
    `060_constraints.sql`: `history_pending`, the stored sizes, the reservation's bucket, the
    constraints the finished tables mirror. The six foreign keys go (`050`, `430`, `500`).
 2. **The move (P1).** Every final transition and every resume (the statements that set
@@ -1039,11 +1042,18 @@ each, every one with its e2e tests:
 4. **`tick` (P2, P3).** `400_tick.sql` (the job list, the sealing call first, rule (g) for every new
    statement), new `440_tick_buckets.sql` (create ahead, close, seal through `xact_barrier`,
    keep-moves with their reservations, retire, drop detached), new `445_tick_history.sql` (job 72),
-   `430_tick_retention.sql` (the row-delete fallback with emptied marks and the cursor),
-   `490_tick_api.sql` (the report).
-5. **The maintainer.** New `975_maintenance.sql` (`maintenance_next()`, `history_status()`, lock key
-   71), `960_roles.sql` and the access matrix (`e2e/tests/security/access.e2e.ts`), the `check-sql`
-   allow-list line for `tick`'s composed DDL (decisions, 2).
+   `430_tick_retention.sql` (the row-delete cursor with its horizon and deferrals, round 3's B3,
+   and the fallback with emptied marks; the cap's stop without a maintainer), `490_tick_api.sql`
+   (the report).
+5. **The maintainer.** New `975_maintenance.sql` (`maintenance_next()`, `history_status()` with
+   `cap_reached`, lock key 71; the detach's barrier begun only once it reads the bucket retiring,
+   round 3's B1), `960_roles.sql` and the access matrix (`e2e/tests/security/access.e2e.ts`), the
+   `check-sql` allow-list line for `tick`'s composed DDL (decisions, 2), and the catalog test that
+   every function in `ripresa.role_functions` carries `SET ripresa.moving TO ''` (round 3, S2).
+   Round 3's tests, in the commits above: B2's two cases with E18's counts and the forgotten move
+   (P1), S2's spoofing calls (P1), each read path's lock footprint against the cap's formula (B),
+   the cursor's idle pass reading no dead entry after a batch of deletes (B), and a keep-move
+   over two batches read and resumed between them (P2, step 3).
 6. **The migration** of D as the beta's bundle, and E's CI job with the pair (0.1, beta).
 7. **The read benchmark** of B in `bench/`, at 16 and 32 clients on 17 and 18.
 
@@ -1683,3 +1693,20 @@ checked only by a report that changed privileges, and memberships not at all (ro
 7. **Vacuum settings and guidance** of F into the install and the operator docs (E21), with E18
    exporting the oldest snapshot's age and the queues' completion rates for F's alert rule (review
    F14). *Recommended: adopt; measure early freezing of finished partitions in the build.*
+8. **A queue may opt out of the row-delete cursor** (round 3, new). B3's cursor deletes a
+   short-retention queue's tasks row by row when a long-retention queue widens the buckets: about
+   96% of a 1-day queue's tasks beside a 90-day one at the default cap, at L1's per-task cost. A
+   queue option (`put_queue`, say `retention_exact = false`) would let such a queue's tasks go
+   with their bucket instead, up to the global width late, at no row-delete cost. *Recommended:
+   not for the beta; exact by default, revisit with the beta's first operator reports, and
+   document a larger `max_locks_per_transaction` as the first remedy.*
+9. **E17's epic text** says finished tasks are "retained by dropping partitions, not deleting
+   rows" (`epics/E17-schema-upgrades-and-retention.md:33`); B3 adds bounded row deletes for
+   short-retention tasks inside a wider bucket. *Recommended: the coordinator amends the line to
+   "by dropping partitions, and row by row only for tasks a wider bucket would keep past their
+   queue's own width".*
+10. **The cap is the same on every version** (S1): round 2's larger cap on 18 assumed one
+    fast-path array; with 18's hashed groups no count guarantees residency, so 18 keeps 6 at the
+    default like 15 to 17 until the benchmark says more partitions cost nothing there.
+    *Recommended: adopt, and let the 18 benchmark propose a larger cap if its lock-manager waits
+    stay far under 10% at 28 partitions.*
