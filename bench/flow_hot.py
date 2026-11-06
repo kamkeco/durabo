@@ -50,7 +50,8 @@ def shape(run, url: str, name: str, clients: int, tasks: int) -> None:
         c = connect(url)
         while not stop:
             r = c.execute(
-                "select coalesce(max(n), 0) from (select count(*) as n from ripresa.tasks where queue = %s and state = 'running' group by flow_key) as x",
+                """select coalesce(max(n), 0) from (select count(*) as n from ripresa.tasks
+                   where queue = %s and state = 'running' group by flow_key) as x""",
                 (queue,),
             ).fetchone()[0]
             peak = max(peak, r)
@@ -99,10 +100,20 @@ def shape(run, url: str, name: str, clients: int, tasks: int) -> None:
     s.join()
     admin.close()
     labels = {"shape": name, "clients": clients, "limit_per_key": None if name == "none" else 8, "keys": keys}
-    run.record("flow_hot_key", labels, samples_ms=times, tasks=tasks, tasks_per_s=round(tasks / elapsed),
-               empty_share=round(empty / max(len(times), 1), 4), peak_running_per_key=peak)
-    log(f"{name} x{clients}: {tasks / elapsed:.0f} tasks/s, claim p50 {pct(times, 50):.3f} ms, p95 {pct(times, 95):.3f} ms, "
-        f"p99 {pct(times, 99):.3f} ms, empty {empty / max(len(times), 1):.1%}, peak running per key {peak}")
+    run.record(
+        "flow_hot_key",
+        labels,
+        samples_ms=times,
+        tasks=tasks,
+        tasks_per_s=round(tasks / elapsed),
+        empty_share=round(empty / max(len(times), 1), 4),
+        peak_running_per_key=peak,
+    )
+    log(
+        f"{name} x{clients}: {tasks / elapsed:.0f} tasks/s, claim p50 {pct(times, 50):.3f} ms, "
+        f"p95 {pct(times, 95):.3f} ms, "
+        f"p99 {pct(times, 99):.3f} ms, empty {empty / max(len(times), 1):.1%}, peak running per key {peak}"
+    )
 
 
 def main() -> None:

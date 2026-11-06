@@ -48,7 +48,9 @@ def body(run, url: str, held: int, reps: int) -> None:
     row = conn.execute(CLAIM, (WORKER, CAPS, 1)).fetchone()
     conn.execute("select ripresa_v1.complete(%s, %s, %s, 'null'::jsonb)", (row[0], row[1], row[2]))
     for i in range(1000):
-        conn.execute("select ripresa_v1.enqueue('fq', 'job', %s::jsonb, '{\"concurrency_key\": \"cold\"}')", (json.dumps(i),))
+        conn.execute(
+            "select ripresa_v1.enqueue('fq', 'job', %s::jsonb, '{\"concurrency_key\": \"cold\"}')", (json.dumps(i),)
+        )
     key_id = conn.execute("select id from ripresa.flow_keys where key = 'hot'").fetchone()[0]
     for n in (0, held):
         if n:
@@ -68,7 +70,9 @@ def main() -> None:
     parser.add_argument("--held", type=int, default=1_000_000, help="tasks held behind the full key")
     parser.add_argument("--reps", type=int, default=500, help="measured calls per shape")
     args = parser.parse_args()
-    run_benchmark("flow_held", {"held": args.held, "reps": args.reps}, lambda run, url: body(run, url, args.held, args.reps))
+    run_benchmark(
+        "flow_held", {"held": args.held, "reps": args.reps}, lambda run, url: body(run, url, args.held, args.reps)
+    )
 
 
 if __name__ == "__main__":
