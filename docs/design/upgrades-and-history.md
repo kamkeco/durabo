@@ -34,7 +34,8 @@ PostgreSQL 15 offers: `DETACH ... CONCURRENTLY` and `client_connection_check_int
   after P2's barriers. At 2M finished tasks, removing an expired day row by row took 376 s and
   1.8 GiB of WAL, plus a 42 s vacuum and 1.6 GiB more; as a partition, 69 ms and 121 KiB. A pass
   with nothing to delete reads one buffer, against 187 for today's job on 10 queues. Reads under a
-  lease stay off the partitions, and the partition cap follows the server's fast-path lock slots.
+  lease stay off the partitions, and the partition cap follows the full lock footprint of a read
+    (round 3: no fast-path promise; the 16- and 32-reader benchmark is the acceptance).
   L3 (history partitioned by creation) was rejected: its stragglers are the long-lived tasks with
   the largest histories, and it would undo retention fixed at finish.
 - **C. Retention policies** per queue: finished tasks, idempotency keys, unreceived messages and
@@ -593,17 +594,43 @@ twice L1's CPU a read (review F7). So:
   every lease-owned call read only the live tables: the task can't finish while its lease holds
   (P1, Read). Only reads of finished tasks (`result`, `task(id)`, children's outcomes, the
   dashboards' reads) pay per partition.
-- **The partition cap depends on the server version.** On 15 to 17, at most 6 partitions a table, so
-  a read by id takes at most 15 relation locks (two a partition, the parent, the active table and
-  its key) and stays in the fast path; on 18, `(max_locks_per_transaction - 8) / 2`, 28 at the
-  default. Buckets widen until the longest retention plus two buckets fits the cap: for a 7-day
-  retention, 2-day buckets on 15 to 17 and daily ones on 18; for 90 days, 23-day and 4-day
-  buckets. The operator docs say read-heavy installs belong on 18, or raise
-  `max_locks_per_transaction` there.
+- **The partition cap follows a read's full lock footprint, and promises no fast path** (round 3;
+  Astra's S1). Round 2 counted two locks a partition and promised that six partitions kept a
+  read by id in 15 to 17's 16 fast-path slots, and that 18's slots held `(max_locks_per_transaction
+  - 8) / 2`. Both were wrong. A custom plan (a PL/pgSQL statement's first five runs, and any run
+  `plan_cache_mode` forces) locks every relation the statement names **and every index on each**:
+  Astra's six partitions with the id and `parent_id` indexes P2's child lookup needs took 23
+  locks, 7 outside the fast path. Counted for this design (`/tmp/e17d3/e17d3_probe.py`, case
+  `read_by_id_footprint`, 17.11): `ripresa.tasks` with its primary key and the 13 indexes `main`
+  has on it (15), the finished table's parent with its id, `parent_id` and due indexes (4), the
+  overflow table likewise (4), and each partition with its three (4 a partition): **23 + 4P**
+  relation locks, 47 at six partitions, 31 of them outside 17's fast path. And 18's fast path is
+  16 slots in each of `max_locks_per_transaction / 16` groups (rounded to a power of two), a
+  relation's group chosen by a hash of its oid (`proc.h:87-100`, `lock.c:217-218` and
+  `:2751-2785` of REL_18_STABLE, from Astra's sources; no 18 server was run), so the locks of one
+  group spill however many groups are empty: no count of partitions guarantees fast-path
+  residency on any version. What the cap bounds instead is the shared lock table, sized
+  `max_locks_per_transaction × (max_connections + max_prepared_transactions)`: a read whose
+  footprint exceeds `max_locks_per_transaction` can, with every connection reading, exhaust it
+  (`53200`). So the cap is the largest P whose widest read path fits, with 16 locks left for the
+  rest of the caller's transaction: `F0 + f·P ≤ max_locks_per_transaction − 16`, F0 and f taken
+  from every supported read path (`task`, `result`, `checkpoints`, `wait_results`, children's
+  outcomes, the OI-15 lookup, `watch_result`, the dashboards' reads), each counted with its
+  custom plan. With `task(id)`'s 23 + 4P the widest, that is **6** at the default 64, on every
+  version, 22 at 128 and 38 at 192; every index added to the finished tables costs one lock a
+  partition and lowers it. The build pins it: an e2e test reads each path cold and asserts its
+  `pg_locks` count against the formula. Buckets widen until the longest retention plus two
+  buckets fits the cap: for a 7-day retention, 2-day buckets; for 90 days, 23-day ones at the
+  default, 5-day ones at 128. Short queues beside long ones no longer pay for the width in
+  lateness (B3: the row-delete cursor) but in row deletes, so the operator docs advise a larger
+  `max_locks_per_transaction` for installs with long retentions beside short ones.
+- **The acceptance is the benchmark, on 17 and 18** (decided at round 1): the review's read
+  benchmark at 16 and 32 readers, with L1's numbers beside L2's, at the cap's default. It passes
+  when lock-manager waits (`LWLock:LockManager` and `Lock:*` samples) stay under about 10% of
+  active time at the target concurrency on both versions, and reads of finished tasks aren't
+  halved against L1 on 17; above that the layout decision reopens (STATUS).
 - **E17's Done-when gains the review's read benchmark** at 16 and 32 clients on 17 and 18, in the
-  bench suite, with L1's numbers beside L2's: the layout's build may not halve reads of finished
-  tasks on 15 to 17 at the target concurrency, and lock-manager waits above about 10% of active
-  time on 15 to 17 reopen the layout decision (STATUS).
+  bench suite, with L1's numbers beside L2's, as the acceptance above states.
 The layouts' run at six-hour buckets (500,000 finished tasks: 37 partitions a table for L2, 42 for
 L3; [`results/layouts_l2_500k_ppd4.json`](../../research/e17/results/layouts_l2_500k_ppd4.json),
 `_l3_`) shows the other side: L2's model read takes 69 buffers and 74 relation locks, 58 of them
@@ -797,8 +824,8 @@ advisory lock and report: a whole idle `tick` reads 41 buffers on `main` today).
 - Readers use one statement over both places, active first and newest bucket first, so a recently
   finished task is found by its first probes; `checkpoints()` reads the finished task's bucket once
   it knows it. Reads under a lease read only the live tables (review F7).
-- Buckets are a day by default, widened so a table has at most 6 partitions on PostgreSQL 15 to 17
-  and 28 on 18 at the default `max_locks_per_transaction` ("Partitions and reads"). `tick` creates
+- Buckets are a day by default, widened so a table has at most the cap's partitions, 6 at the
+  default `max_locks_per_transaction` on every version ("Partitions and reads"). `tick` creates
   them a horizon ahead (the longest retention plus two buckets) and drops detached ones; the
   owner's maintainer detaches ("Where the drop runs").
 - Jobs that today find final tasks through partial indexes on `ripresa.tasks` (E06's cascade of a
@@ -1505,8 +1532,9 @@ checked only by a report that changed privileges, and memberships not at all (ro
   history (E17)", and the ADR numbers 0009 and 0010.
 - **The layout is L2** (ADR 0010), with the review's blockers fixed in P1 and P2 (F1, F2, F4, F5),
   moves bounded by bytes (F6: 1 MiB and 500 rows in the final transition, 8 MiB a later batch, a
-  kept task moved once), and reads under a lease off the partitions, a partition cap set by server
-  version and the read benchmark in E17's Done-when (F7). Not L3; revisit if lock-manager waits pass
+  kept task moved once), and reads under a lease off the partitions, a partition cap (round 3:
+  from a read's full lock footprint, no fast-path promise; open item 3) and the read benchmark in
+  E17's Done-when as the acceptance (F7, S1). Not L3; revisit if lock-manager waits pass
   about 10% of active time on 15 to 17 at the target concurrency, or if E22's histories average over
   100 MiB a task.
 - **Decision 3, revised:** `tick` creates partitions ahead and drops detached ones; the owner's
@@ -1536,11 +1564,14 @@ checked only by a report that changed privileges, and memberships not at all (ro
    exception after the role map's grant helper, allow-listed by name in `check-sql` (review F12).
    The maintainer's detach stays composed by the engine and executed by the client. *Recommended:
    adopt.*
-3. **The partition cap by server version:** 6 a table on PostgreSQL 15 to 17, and
-   `(max_locks_per_transaction - 8) / 2` on 18 (28 at the default). On 15 to 17 a 90-day retention then needs 23-day buckets,
-   so a 1-day queue beside it is deleted up to 23 days late (C). *Recommended: adopt, with the
-   operator docs advising 18, or a larger `max_locks_per_transaction` there, for read-heavy installs
-   with long retentions.*
+3. **The partition cap from a read's full lock footprint (round 3, S1):** the largest P with
+   `23 + 4P ≤ max_locks_per_transaction − 16` for `task(id)`, the widest read path, so 6 at the
+   default on every version, 22 at 128; no promise of fast-path residency on any version, and the
+   16- and 32-reader benchmark on 17 and 18 as the acceptance (lock-manager waits under about 10%
+   of active time). 18 no longer gets a larger cap of its own (round 2's 28 assumed one fast-path
+   array). A 90-day retention then needs 23-day buckets at the default, and a 1-day queue beside
+   it pays in row deletes, not lateness (B3). *Recommended: adopt, with the operator docs advising
+   a larger `max_locks_per_transaction` for installs with long retentions beside short ones.*
 4. **F9's check (B2, round 3):** a deferred constraint trigger, `tasks_final_moved`, in place of
    `CHECK (state not in final)`, which every final transition would fail; it refuses only a row
    still final at its check, and every finishing path sets it `DEFERRED` itself, so a Finish and a

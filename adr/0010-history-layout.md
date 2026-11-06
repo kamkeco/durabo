@@ -39,9 +39,12 @@ that goes with its task.
   newest partition, its idempotency reservation with it, before the partition goes. When no
   maintenance loop runs, `tick` empties expired partitions row by row in bounded batches, marking
   each emptied, and `history_status()` reports the missing maintainer.
-- At most 6 partitions a table on PostgreSQL 15 to 17, so a read by id stays within the 16
-  fast-path lock slots, and `(max_locks_per_transaction - 8) / 2` on 18; buckets widen until the
-  longest retention plus two buckets fits.
+- At most as many partitions a table as keep the widest read path's full lock footprint (every
+  relation and every index a custom plan locks: 23 + 4 a partition for a read by id) within
+  `max_locks_per_transaction` less 16: 6 at the default, on every version. No fast-path
+  residency is promised on any version (18's slots are grouped by a hash of the relation); the
+  16- and 32-reader benchmark on 17 and 18 is the acceptance, lock-manager waits under about 10%
+  of active time. Buckets widen until the longest retention plus two buckets fits (round 3).
 - 0.1 ships today's layout; this layout lands in the beta as an online migration from 0.1.
 
 ## Consequences
@@ -51,8 +54,8 @@ that goes with its task.
   nothing to do is one probe of a small table, whatever the history's size.
 - A final transition costs in proportion to the task's history up to its bound (1 MiB and 500
   rows), and moving a history doubles its WAL; a finished task read by id probes every live
-  partition, so reads of finished tasks cost about twice L1's CPU, and on 15 to 17 the cap keeps
-  their locks in the fast path.
+  partition, so reads of finished tasks cost about twice L1's CPU, and most of their locks go to
+  the shared lock table (31 of 47 on 17 at six partitions), which the benchmark measures.
 - Retention policies are fixed when a task finishes: a change applies to tasks finishing afterwards.
   The bucket width is global, set by the longest retention and the cap, so a task goes with its
   bucket only when that is within its own queue's width of its expiry; a task whose bucket ends
