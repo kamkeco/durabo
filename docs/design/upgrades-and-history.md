@@ -679,7 +679,7 @@ drops detached ones, and the owner's maintainer only detaches.**
   it for the next tick when something still holds it. `tick`'s entry points run as the owner
   (`490_tick_api.sql`), so nothing new needs owner credentials. It also closes buckets, moves kept
   tasks and marks buckets retiring (P2). The overflow table stays only for a clock that jumps past
-  every bucket created ahead.
+  every bucket created ahead, and for the cap reached without a maintainer (below).
 - **The owner's maintainer** detaches, the one step that needs a client outside any transaction:
   the migration client's loop (A) over a second function, `ripresa.maintenance_next()`, which runs
   P2's barriers and hands out `DETACH PARTITION ... CONCURRENTLY` (the task table first, then each
@@ -698,6 +698,17 @@ drops detached ones, and the owner's maintainer only detaches.**
   when a batch finds nothing, and never reading it again; the overflow table is sought from a
   stored `expire_at` cursor. So a pass with nothing to delete reads no dead rows, and the Done-when
   below holds without VACUUM. A maintainer started later detaches emptied buckets like any other.
+  **The cap on that path** (round 3; Astra's follow-up): emptied buckets stay attached and count
+  against the cap, so `tick` creates a bucket ahead only while attached buckets, emptied ones
+  included, stay under it; widening the next buckets can't remove the old ones. Once the cap is
+  reached `tick` creates none: a final transition whose bucket doesn't exist goes to the overflow
+  table (P1, step 3), which the row-delete cursor empties by `expire_at` ("Retention per queue
+  inside a bucket"), so retention still holds, row by row, and every read's footprint stays
+  within the cap (the overflow table is counted in F0). `history_status()` reports `cap_reached`
+  with the emptied buckets awaiting a detach, E18 exports it with `ripresa_maintainer_missing`,
+  and the SDKs' warning names it. Recovery is a maintainer run: it detaches the emptied buckets
+  (catalog only, `CONCURRENTLY`), `tick` drops them and creates buckets ahead again, and the
+  overflow table's rows leave by the cursor as they expire.
 - **The status function** `ripresa_v1.history_status()` (observer role) returns the oldest bucket
   due for detach and how long it has been due, buckets emptied row by row, the overflow table's
   rows, the maintainer's last run, and what a barrier waits for. E18 exports it as
@@ -822,8 +833,10 @@ advisory lock and report: a whole idle `tick` reads 41 buffers on `main` today).
   foreign keys to `ripresa.tasks` go, so the delete neither stays undone nor takes pending history
   with it nor, as 0.1's keys without cascade would, fails (P1).
 - Readers use one statement over both places, active first and newest bucket first, so a recently
-  finished task is found by its first probes; `checkpoints()` reads the finished task's bucket once
-  it knows it. Reads under a lease read only the live tables (review F7).
+  finished task is found by its first probes; `checkpoints()` and the other history reads read
+  the finished row first and then, at the same snapshot, the live tables, the task's bucket and
+  the bucket its `history_from` names while a keep-move's batches are under way (P2, step 3;
+  round 3). Reads under a lease read only the live tables (review F7).
 - Buckets are a day by default, widened so a table has at most the cap's partitions, 6 at the
   default `max_locks_per_transaction` on every version ("Partitions and reads"). `tick` creates
   them a horizon ahead (the longest retention plus two buckets) and drops detached ones; the
@@ -951,7 +964,7 @@ changes only the catalog (E's rule), so its budget bounds the hold as well as th
 | beta | 4 | tx | none | replace the bodies: the retention guard (the marker, P1), every function that finishes, resumes or reads a task (the files of "The layout's build" below), and `tick`'s jobs (the bucket job and job 72 join; job numbers never change), with bodies that read both places and write only the new one. A final transition sets its state on the active row first, as today, so E06's, E07's and E18's triggers fire, then moves its task. 0.1's finished tasks stay where they are: reads find them in `ripresa.tasks`, Resume updates them in place, and 0.1's retention branch deletes them through `tasks_expire` |
 | beta | 5 | tx | ShareRowExclusiveLock on `ripresa.tasks` (300 ms) | create `tasks_final_moved`, a constraint trigger `deferrable initially deferred`, after update of `state` when the new state is final, its function `SECURITY DEFINER`: it probes T's row and raises `23514` if `ripresa.tasks` still holds it with a final state, so a Resume in the same transaction passes; every engine path that finishes sets it `DEFERRED` first, so a caller's `SET CONSTRAINTS ALL IMMEDIATE` can't fire it before the move (P1, B2). It replaces the first round's `CHECK (state not in final)`, which every final transition would fail, since it sets the state on the active row before moving it (review F9); it fires only on the update, so 0.1's rows don't trip it |
 | beta | 6 | tx | none | the role map rows of `maintenance_next` and `history_status`; `migration_finish()` |
-| beta | 7 | batch (optional) | row locks only | move 0.1's finished tasks with their history to their buckets, `FOR UPDATE SKIP LOCKED`, at most 50 tasks and 8 MiB a batch (review F6), through the marker; a task E06's keep rule keeps goes to the newest bucket. Without it, 0.1's retention removes them by `expire_at` within the longest `retention_ms` |
+| beta | 7 | batch (optional) | row locks only | move 0.1's finished tasks with their history to their buckets, `FOR UPDATE SKIP LOCKED`, at most 50 tasks and 8 MiB a batch (review F6), through the marker; a task E06's keep rule keeps goes to the newest bucket. A task whose history alone exceeds the batch (round 3; Astra's follow-up) moves as a final transition with history pending: its row and the oldest history up to the batch's bound go to its bucket with `history_pending` set, and job 72 moves the rest in 8 MiB batches (P3), so the step makes progress on every run whatever one task's size; a kept one goes to the newest bucket the same way, its keep asked first. Without it, 0.1's retention removes them by `expire_at` within the longest `retention_ms`, keeps respected (a kept 0.1 task stays until its keep ends, and the contract's check waits for it) |
 | next | 1 | check | none | no final task left in `ripresa.tasks` (a walk of `tasks_expire`, which then holds only these); else stop: "0.1's finished tasks remain: they leave by retention by <date>, or run the beta's step 7" |
 | next | 2 | tx | none | the same functions without the branches for 0.1's rows, and the row-delete fallback in place of 0.1's retention branch |
 | next | 3 | nontx | ShareUpdateExclusiveLock | `DROP INDEX CONCURRENTLY IF EXISTS ripresa.tasks_expire`; cleanup: none needed |
@@ -1386,7 +1399,37 @@ lock on the partitioned table (review F1).
    `ripresa.tasks` or any `finished(b)` by `parent_id`, the finished row's cascade flag. A kept task
    moves once, to the newest bucket that exists, under its row lock: its task row, its history in
    batches of at most 8 MiB (each a short transaction under the finished row's lock, job 72's
-   shape), its idempotency reservation's bucket (C), the guard passed with the marker (P1). Every
+   shape), its idempotency reservation's bucket (C), the guard passed with the marker (P1).
+   **A move in several batches** (round 3; Astra's follow-up), from source `s` to destination
+   `d`:
+   - *Metadata.* The first transaction moves the task row to `d` and writes `history_from = s` on
+     it (null when the whole history fitted that transaction's bound), with its reservation's
+     bucket and `s`'s `moved_mark`; each later batch, under the finished row's lock `FOR UPDATE
+     SKIP LOCKED`, moves the oldest rows still in `s` to `d`, records its xid in `s`'s
+     `moved_mark` by the same update requiring `s` not retiring, and the last clears
+     `history_from`. A partial index on `history_from` (non-null rows only) lists the moves under
+     way; job 72 takes them with its pending tasks.
+   - *Readers* read the finished row and then, at the same snapshot (one statement, or a `STABLE`
+     function's statements, which share the caller's), the history in the live tables, in the
+     task's bucket and in the bucket `history_from` names: both locations, never the task's
+     bucket alone, which round 2's text optimized to (:736 at ab7406f). A batch commits its
+     inserts and deletes together, so one snapshot sees each row once.
+   - *Neither bucket retires mid-move.* `s` doesn't retire while any finished row names it in
+     `history_from` (step 4's pending check reads the partial index), and the source's
+     `moved_mark` records each batch, so its detach's barrier waits for readers older than the
+     last one. `d` holds the task row with `history_from` set, which counts as pending for `d`'s
+     own keep-moves and retirement, so `d` can't seal past it either.
+   - *Resume* takes the finished row's lock in its first statement (waiting for a batch), and its
+     later statements move T and its history back from both `d` and `s`, records itself in both
+     buckets' `moved_mark` (each update requiring the bucket not retiring, `not_found`
+     otherwise), and clears `history_from`.
+   Modelled in [`specs/KeepMove.tla`](../../specs/KeepMove.tla): a kept task with two history
+   rows, one batch each, Resume, a reader and both buckets' retirement (222 states); broken
+   variants caught: readers of the task's bucket alone (`TaskBucketOnly` → `ReadAll`), Resume
+   moving back only the task's bucket (`ResumeOneSide` → `NoSplit`), the source retired mid-move
+   (`RetireSource` → `HistoryOnce`), the destination retired with the task mid-move
+   (`RetireDest` → `NoOrphan`); its five witnesses reached (the move in two batches, a read and a
+   Resume between batches, Resume waiting for a batch, the destination gone with the task). Every
    move out of `b`, a keep-move or a Resume, records its xid in `b`'s row (`moved_mark =
    greatest(moved_mark, pg_current_xact_id())`) by an update that requires `b` not retiring, so a
    mover holds `b`'s row lock until it commits.
