@@ -8,6 +8,7 @@ import { expect, test } from '../../fixtures/index.ts';
 import { type PlanNode, statementPlans } from '../claims/helpers.ts';
 import { Engine, sqlError } from '../engine/helpers.ts';
 import { type TickReport, send, spawn, tickWatched, waitTasks } from '../waits/helpers.ts';
+import { deltaWitness } from "../metrics/helpers.ts";
 
 const CAPS = [
   { task: 'parent', version: 1 },
@@ -15,9 +16,10 @@ const CAPS = [
   { task: 'job', version: 1 },
 ];
 const HISTORY = ['checkpoints', 'attempts', 'messages', 'wait_results'];
-// What the current transaction has written so far, per table, triggers included.
+// What the current transaction has written so far, per table, triggers included, less the metric
+// deltas, which rule (f) doesn't count (contract section 8; one append a transition, E18).
 const WRITES_SQL = `select relname as name, n_tup_ins::int as ins, n_tup_upd::int as upd, n_tup_del::int as del
-  from pg_stat_xact_user_tables where schemaname = 'ripresa'`;
+  from pg_stat_xact_user_tables where schemaname = 'ripresa' and relname <> 'metric_deltas'`;
 type Writes = { name: string; ins: number; upd: number; del: number };
 
 /** One tick in its own transaction: its report, the rows it wrote, and its deletes per table. */
@@ -26,8 +28,13 @@ async function measuredTick(e: Engine) {
   // The view also counts what earlier transactions of the session wrote and the server hasn't
   // flushed yet, which nothing flushes inside a transaction: take the difference.
   const before = new Map((await e.query<Writes>(WRITES_SQL)).map((w) => [w.name, w]));
+  const witness = await deltaWitness(e);
   const { report } = await e.tick(60_000);
   const after = await e.query<Writes>(WRITES_SQL);
+  // The deltas rule (f) leaves out: one a transition the tick made (retention's deletes of finished
+  // tasks make none).
+  const d = await witness.check();
+  expect(d.deltas, 'the metric deltas of the tick').toBe(d.transitions);
   await e.query('commit');
   const del: Record<string, number> = {};
   let written = 0;

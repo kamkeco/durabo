@@ -133,7 +133,7 @@ test.describe('provenance', () => {
     for (let i = 0; i < 6; i++) ids.push(await e.enqueue('q', 'job', { i }, { max_attempts: 5, retry: { kind: 'fixed', delay_ms: 0 } }));
     const ls = await e.claim('q', { limit: 6 });
     expect(ls).toHaveLength(6);
-    const [a, b, c, d, f, g] = ls as [Lease, Lease, Lease, Lease, Lease, Lease];
+    const [a, b, c, d, f, g] = ls as unknown as [Lease, Lease, Lease, Lease, Lease, Lease];
     await e.advance(10);
     expect(await e.complete(a, { ok: true })).toBe('ok');
     expect((await e.fail(b, undefined, false)).status).toBe('failed');
