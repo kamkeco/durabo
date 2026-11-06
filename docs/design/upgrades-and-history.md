@@ -1,8 +1,8 @@
 # Upgrades and history (E17): design
 
-**Status in `main`:** section A (the migration mechanism) and protocol P4 are built (`sql/ripresa/970`–`974`, ADR 0009, the contract's "Upgrades and history (E17)"), and so are section C's retention semantics for `retention_ms`, in today's layout: `expire_at` fixed at the final transition, and retention deleting by it (the contract's section 8, Retention, and its subsection "Retention fixed when a task finishes, in 0.1"). Sections B to F, protocols P1 to P3, D and the decisions list are the first design round's text: its review asked for changes (four blockers in the history layout's protocols), the decisions are in [epics/STATUS.md](../../epics/STATUS.md) ("E17's design, decided after its review"), and the second round revising them is on `ws/e17-design`. Read them as superseded until it merges.
+**Status in `main`:** section A (the migration mechanism) and protocol P4 are built (`sql/ripresa/970`–`974`, ADR 0009, the contract's "Upgrades and history (E17)"), and so are section C's retention semantics for `retention_ms`, in today's layout: `expire_at` fixed at the final transition, and retention deleting by it (the contract's section 8, Retention, and its subsection "Retention fixed when a task finishes, in 0.1"). Sections B to F, protocols P1 to P3, D and the decisions list are the second design round's text (`ws/e17-design`), revised for the first round's review and the decisions in [epics/STATUS.md](../../epics/STATUS.md) ("E17's design, decided after its review"), with P1 to P3 modelled in `specs/TaskMove.tla` and `specs/BucketRetire.tla`; the layout (L2) is the beta's, not yet built.
 
-**Status of the first round:** proposed, for the coordinator's decisions at the end · **Epic:** [E17](../../epics/E17-schema-upgrades-and-retention.md) · **ADRs:** [0009](../../adr/0009-migrations.md) (migrations), [0010](../../adr/0010-history-layout.md) (history layout), both proposed
+**Status:** A and P4 accepted and built; B to F and P1 to P3 revised in the second round, for its review · **Epic:** [E17](../../epics/E17-schema-upgrades-and-retention.md) · **ADRs:** [0009](../../adr/0009-migrations.md) (migrations), [0010](../../adr/0010-history-layout.md) (history layout), 0009 accepted, 0010 proposed
 
 E17 is the last large change to the engine's storage before 1.0. This note settles its design and
 measures it: one section per question of the design round (A to F), the concurrency protocols to
@@ -26,20 +26,23 @@ PostgreSQL 15 offers: `DETACH ... CONCURRENTLY` and `client_connection_check_int
   with the install's lock-down and the role map's convergence. The prototype migrated a live
   install while the previous release's workers ran, with a `CREATE INDEX CONCURRENTLY` killed twice
   and resumed: no call failed, no task ran twice, no enqueue waited past the 300 ms budget.
-- **B. History.** Recommended: an unpartitioned active table, and finished tasks with their history
+- **B. History.** Decided: L2, an unpartitioned active table, and finished tasks with their history
   in tables partitioned by expiry (`expire_at` = `finished_at` plus the queue's retention, fixed at
-  the final transition, which moves the task there). Expired partitions are detached `CONCURRENTLY`
-  and dropped by the owner's maintenance loop, the migration client's twin, never inside `tick`.
-  At 2M finished tasks, removing an expired day row by row took 376 s and 1.8 GiB of WAL, plus a
-  42 s vacuum and 1.6 GiB more; as a partition, 69 ms and 121 KiB. A pass with nothing to delete
-  reads one buffer, against 187 for today's job on 10 queues. L3 (history partitioned by creation)
-  measured cheaper still at the final transition and on reads, but can't honour retention per
-  queue: it's the fallback, with a partition set per retention value.
+  the final transition, which moves the task there, its history bounded at 1 MiB and 500 rows and
+  the rest moved by `tick` in 8 MiB batches). `tick` creates partitions ahead and drops detached
+  ones; the owner's maintainer, the migration client's twin, detaches expired ones `CONCURRENTLY`
+  after P2's barriers. At 2M finished tasks, removing an expired day row by row took 376 s and
+  1.8 GiB of WAL, plus a 42 s vacuum and 1.6 GiB more; as a partition, 69 ms and 121 KiB. A pass
+  with nothing to delete reads one buffer, against 187 for today's job on 10 queues. Reads under a
+  lease stay off the partitions, and the partition cap follows the server's fast-path lock slots.
+  L3 (history partitioned by creation) was rejected: its stragglers are the long-lived tasks with
+  the largest histories, and it would undo retention fixed at finish.
 - **C. Retention policies** per queue: finished tasks, idempotency keys, unreceived messages and
   schedule occurrences, each fixed when the task finishes, so a change applies to tasks finishing
   afterwards; tasks that waits or children still need are moved out of a partition before it goes.
-- **D. Before 0.1:** the migration machinery, the client loop in both SDKs and the CLI, and the new
-  layout itself, so no release ever ships today's layout. The rest can follow.
+- **D. 0.1** ships the migration machinery and today's layout with `expire_at` (both built); L2
+  lands in the beta as an online expand-and-contract migration from 0.1, under the upgrade CI job
+  from its first run. The layout's build has its file list and order.
 - **E. The upgrade CI job** installs the previous release, runs a mixed fleet with a ledger, migrates
   under it, and compares the migrated schema with a fresh install: about 6 minutes a pair.
 - **F. Vacuum.** On today's engine, 40,000 tasks drained behind a long REPEATABLE READ snapshot
@@ -1343,50 +1346,58 @@ the client's count reset only when a step is done (round 4's reference client; `
 checked only by a report that changed privileges, and memberships not at all (round 5;
 `RoleMapExact`, each).
 
-## Decisions needed from the coordinator
+## Decisions
 
-1. **The migration mechanism of A** (ADR 0009): the engine plans and records, a thin client executes,
-   bundles are JSON checksummed by the engine, only the owner migrates, every migration ends with
-   `migration_finish()`. *Recommended: adopt.*
-2. **The history layout** (ADR 0010): L2, finished tasks and their history partitioned by expiry,
-   moved at the final transition; or L3, partitioned by creation, cheaper at the final transition and
-   on reads but without retention per queue unless partitioned per retention value as well.
-   *Recommended: L2, with L3 and retention classes as the fallback if reads by id or large histories
-   become the bottleneck.*
-3. **Who drops partitions:** an owner-run maintenance loop (`ripresa maintain` in the CLI, optionally
-   an SDK worker given an owner connection), never `tick`; `tick` falls back to row deletes when no
-   maintainer runs. This adds a process with owner credentials to a production deployment.
-   *Recommended: adopt; document the CLI sidecar as the default and keep owner credentials out of
-   workers unless the deployment opts in.*
-4. **Statements composed by the engine:** the maintainer's DDL (partition names and bounds) is built
-   by the engine with `format()` from its own bookkeeping and executed by the client, so `check-sql`
-   needs no new exception; the machinery needs allow-list lines for `to_regclass`,
-   `to_regprocedure` and `pg_get_userbyid`, or catalog joins instead. *Recommended: allow-list them,
-   with reasons.*
-5. **ADR numbers:** the brief named 0007 and 0008, which are taken (no extensions, workers in any
-   language); these are 0009 and 0010. *Recommended: keep 0009 and 0010.*
-6. **Advisory-lock keys in E17's block (70 to 79 of contract section 8):** 70 the migration lock
-   (session level), 71 the maintenance loop, 72 the history mover job. *Recommended: adopt.*
-7. **Files and scheduling:** the machinery as `970_migrations.sql` (administration range); the
-   layout's build edits engine-core and E06 files (050, 300, 310, 410 to 430, 500 to 530, 950) and
-   must run alone over them, after flow control merges. *Recommended: one branch, scheduled when the
-   SQL branches in flight have merged, with P1 and P2 modelled first.*
-8. **The 1.x compatibility rules** of A ("What 1.x may change") and the protocol negotiation, as a
-   named contract section, "Upgrades and history (E17)". *Recommended: adopt.*
-9. **Retention semantics:** `expire_at` fixed at the final transition, so a change of a queue's
-   retention applies to tasks finishing afterwards; deletion up to one bucket width late; a
-   reservation's expiry tied to its task's bucket; an administrator's `purge` for early removal.
-   *Recommended: adopt; ship `retention_ms` with these semantics in 0.1, and the other policies of C
-   later.*
-10. **Bucket width:** a day by default, widened so no table has more than about 16 partitions
-    (reads by id lock every partition). *Recommended: adopt.*
-11. **The upgrade CI job** of E, from 0.2: the previous minor on every pull request (PostgreSQL 15
-    and 18), every earlier 1.x nightly on all four. *Recommended: adopt.*
-12. **Scope before 0.1** (D): the machinery, the client loop in both SDKs and the CLI, the new layout,
-    the maintainer, and `retention_ms`'s new semantics. It puts E17's build on 0.1's critical path.
-    *Recommended: adopt, so no release ships today's layout.*
-13. **TLA+ before the build:** P1 and P2 required before the layout merges, P3 with the history
-    mover, P4 optional. *Recommended: adopt.*
-14. **Vacuum settings and guidance** of F into the install and the operator docs (E21), with E18
-    exporting the oldest snapshot's age. *Recommended: adopt; measure early freezing of finished
-    partitions in the build.*
+### Decided (epics/STATUS.md, "E17's design, decided after its review")
+
+- **The migration mechanism of A** (ADR 0009, accepted and built), lock keys 70 to 72 (70 the
+  migration lock, 71 the maintainer, 72 the history mover), the contract section "Upgrades and
+  history (E17)", and the ADR numbers 0009 and 0010.
+- **The layout is L2** (ADR 0010), with the review's blockers fixed in P1 and P2 (F1, F2, F4, F5),
+  moves bounded by bytes (F6: 1 MiB and 500 rows in the final transition, 8 MiB a later batch, a
+  kept task moved once), and reads under a lease off the partitions, a partition cap set by server
+  version and the read benchmark in E17's Done-when (F7). Not L3; revisit if lock-manager waits pass
+  about 10% of active time on 15 to 17 at the target concurrency, or if E22's histories average over
+  100 MiB a task.
+- **Decision 3, revised:** `tick` creates partitions ahead and drops detached ones; the owner's
+  maintainer only detaches; without it, buckets are emptied row by row with emptied marks and a
+  cursor; `history_status()` reports a missing maintainer (F8; B, "Where the drop runs").
+- **Retention fixed when a task finishes** (`expire_at`), built in 0.1's layout; deletion up to one
+  bucket width late under L2; the reservation follows its task's bucket; `purge` for early removal.
+- **The upgrade CI job** of E, from the beta's first run.
+- **TLA+:** P1 to P3 before the layout merges (now modelled: `specs/TaskMove.tla`,
+  `specs/BucketRetire.tla`), P4 with the machinery (built).
+- **Two branches** (decision 7): the machinery (built) and the layout, which runs alone over the
+  engine-core and E06 files (D, "The layout's build").
+- **0.1's scope** (decision 12): the machinery, the Python SDK's loop, today's layout with
+  `expire_at`; L2 lands in the beta as the worked migration from 0.1 (D).
+
+### Open, for the coordinator
+
+1. **The contract release.** The beta expands; the contract (dropping 0.1's branches and
+   `tasks_expire`) needs 0.1's finished tasks gone, which takes up to the longest `retention_ms`
+   unless the beta's optional batch step runs, so it ships in the release after the beta (D).
+   *Recommended: adopt.*
+2. **The engine executes `tick`'s composed DDL** (`CREATE TABLE (LIKE ...)`, `ATTACH PARTITION`,
+   `DROP TABLE` of a detached partition), built from a bucket's id and bounds only: ADR 0002's second
+   exception after the role map's grant helper, allow-listed by name in `check-sql` (review F12).
+   The maintainer's detach stays composed by the engine and executed by the client. *Recommended:
+   adopt.*
+3. **The partition cap by server version:** 6 a table on PostgreSQL 15 to 17, and
+   `(max_locks_per_transaction - 8) / 2` on 18 (28 at the default). On 15 to 17 a 90-day retention then needs 23-day buckets,
+   so a 1-day queue beside it is deleted up to 23 days late (C). *Recommended: adopt, with the
+   operator docs advising 18, or a larger `max_locks_per_transaction` there, for read-heavy installs
+   with long retentions.*
+4. **F9's check:** a deferred constraint trigger, `tasks_final_moved`, in place of `CHECK (state not
+   in final)`, which every final transition would fail; it costs one probe by id at the commit of
+   each final transition (D). *Recommended: adopt.*
+5. **E18's handoff:** the move's insert into `finished(b)` and Resume's reinsertion into
+   `ripresa.tasks` are moves, not creations, and the delete of a final task isn't a transition;
+   E18's trigger skips both while the marker `ripresa.moving` names the row, so the final transition
+   is counted once (P1; observability.md 2.1). *Recommended: put it on E18's checklist in its
+   current round.*
+6. **The barrier waits for any long transaction in the cluster**, as E11's drains do (P2, "Where the
+   barriers run"); `history_status()` names the holder. *Recommended: accept for 1.0, as for E11.*
+7. **Vacuum settings and guidance** of F into the install and the operator docs (E21), with E18
+   exporting the oldest snapshot's age and the queues' completion rates for F's alert rule (review
+   F14). *Recommended: adopt; measure early freezing of finished partitions in the build.*

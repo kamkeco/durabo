@@ -1,6 +1,6 @@
-# ADR 0010 · Finished tasks partitioned by expiry, dropped by the owner's maintenance loop
+# ADR 0010 · Finished tasks partitioned by expiry, created and dropped by `tick`, detached by the owner's maintenance loop
 
-**Status:** proposed (E17 design round), changes required by its review: being revised on `ws/e17-design` (epics/STATUS.md, "E17's design, decided after its review") · **Date:** 2026-10-29 · **Epic:** E17 · **Supersedes:** the
+**Status:** proposed: L2 decided after the first design round's review (epics/STATUS.md, "E17's design, decided after its review", decisions 2 and 3 as revised), revised in the second round on `ws/e17-design`; the layout is the beta's · **Date:** 2026-10-29 · **Epic:** E17 · **Supersedes:** the
 retention part of [ADR 0006](0006-history-layout.md) (its last decision bullet); the rest of 0006
 stands
 
@@ -20,27 +20,44 @@ that goes with its task.
 - `ripresa.tasks` holds only tasks that aren't final, unpartitioned, with the partial indexes
   claims and `tick` use; attempts, checkpoints, waits, wait results and messages of those tasks stay
   in unpartitioned tables beside it.
-- A task's final transition fixes `expire_at` = `finished_at` + its queue's retention and moves the
-  task, with its history, into tables partitioned by range of `expire_at`, in the same transaction
-  under the task's row lock. Histories longer than one batch's bound move after the transition, in
-  bounded batches.
-- Readers look a task up in one statement over both places, so a task that moves is found exactly
-  once.
-- An expired partition is removed by `DETACH PARTITION ... CONCURRENTLY` and `DROP TABLE`, run by the
-  owner's maintenance loop (the migration client's twin: the engine composes each statement from
-  its own bookkeeping, the client executes it), never by `tick`, which runs inside its caller's
-  transaction and holds no owner privilege. Partitions are created ahead the same way.
-- Before a partition goes, every task in it that E06's keep rule may still need is moved to a
-  later partition. When no maintenance loop runs, `tick` falls back to deleting expired rows in
-  bounded batches.
+- A task's final transition fixes `expire_at` = `finished_at` + its queue's retention (0.1 already
+  stores it, in today's layout) and moves the task into tables partitioned by range of
+  `expire_at`, in the same transaction under the task's row lock, with as much of its history as
+  fits 1 MiB and 500 rows; `tick`'s job 72 moves the rest in batches of at most 8 MiB, each under
+  the finished task's row lock. The move passes the retention guard by a transaction-local marker,
+  and the foreign keys from the history tables to `ripresa.tasks` go.
+- Readers look a finished task up in one statement over both places, so a task that moves is found
+  exactly once. Reads under a lease read only the live tables.
+- `tick` creates partitions a horizon ahead (`CREATE TABLE (LIKE ...)` and `ATTACH PARTITION`, SHARE
+  UPDATE EXCLUSIVE on the parent) and drops partitions already detached, with statements the engine
+  composes from a bucket's id and bounds only: `tick`'s entry points run as the owner. The owner's
+  maintenance loop (the migration client's twin, outside any transaction) only detaches an expired
+  partition, `DETACH PARTITION ... CONCURRENTLY` or `... FINALIZE`, once `ripresa.xact_barrier`
+  shows no transaction can still route a task into it and no snapshot older than its last move out
+  survives (P2 of the design).
+- A bucket is sealed, then every task in it that E06's keep rule may still need is moved once to the
+  newest partition, its idempotency reservation with it, before the partition goes. When no
+  maintenance loop runs, `tick` empties expired partitions row by row in bounded batches, marking
+  each emptied, and `history_status()` reports the missing maintainer.
+- At most 6 partitions a table on PostgreSQL 15 to 17, so a read by id stays within the 16
+  fast-path lock slots, and `(max_locks_per_transaction - 8) / 2` on 18; buckets widen until the
+  longest retention plus two buckets fits.
+- 0.1 ships today's layout; this layout lands in the beta as an online migration from 0.1.
 
 ## Consequences
 
 - Claims, renewals and transitions of live tasks touch a table the size of the live set.
 - Removing a day of history costs milliseconds and kilobytes of WAL, and a retention pass with
   nothing to do is one probe of a small table, whatever the history's size.
-- A final transition costs in proportion to the task's history (a task with 50 checkpoints moves 50
-  rows), and a finished task read by id probes every live partition.
-- Retention policies are fixed when a task finishes: a change applies to tasks finishing afterwards.
-- Partition maintenance needs owner credentials in a process of the deployment's (the CLI, or a
-  worker given them); without it retention still works, row by row.
+- A final transition costs in proportion to the task's history up to its bound (1 MiB and 500
+  rows), and moving a history doubles its WAL; a finished task read by id probes every live
+  partition, so reads of finished tasks cost about twice L1's CPU, and on 15 to 17 the cap keeps
+  their locks in the fast path.
+- Retention policies are fixed when a task finishes: a change applies to tasks finishing afterwards,
+  and a task goes up to one bucket width after its expiry; the width is global, so a short
+  retention beside a long one is deleted late (up to 23 days beside a 90-day queue on 15 to 17).
+- Detaching needs owner credentials in a process of the deployment's (the CLI, or a worker given
+  them); without it partitions are still created and retention still works, row by row, and the
+  status function says so.
+- A long transaction anywhere in the cluster delays a partition's seal and detach, as it delays
+  E11's drains.
