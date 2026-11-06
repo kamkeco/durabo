@@ -4,21 +4,24 @@
 // A sample is a fenced code block that a page of the site renders as code, wherever it is: at the top
 // level, in a blockquote, a list item, an admonition, a tab, a details block. The site's own Markdown
 // finds them (site/samples.py runs mkdocs.yml's extensions, pymdownx.superfences among them), so a
-// sample is exactly what the site shows. Its info string is in braces, the form SuperFences renders
-// attributes from, and carries exactly one of these (site/README.md has the details):
+// sample is exactly what the site shows. Its attributes are in braces, the form SuperFences renders
+// them from (the language may come first, outside them: GitHub highlights that form too), and carry
+// exactly one of these (site/README.md has the details):
 //
 //   ```{.python title="workflow.py" data-test="workflow"}   tested: a test in this directory takes
 //                                                           it from the page by its id and runs it
 //   ```{.text data-test="effects-output" data-output="effects"}
 //                                                           tested: what sample "effects" printed
 //   ```{.sh data-illustrative="needs-docker: ..."}          not run, for the reason given
+//   ```sql {data-test="i1"}                                 the same, the language first
 //
 // Reasons for an illustrative sample, each checked, so runnable code can't hide behind one:
 //   needs-docker   the commands use Docker or Podman, which a test doesn't (it has its own server)
 //   placeholder    the code holds a <placeholder> the reader replaces
 //   excerpt        its lines are a run of consecutive lines of a tested sample of the same page,
 //                  byte for byte: blank lines and trailing spaces included
-//   fragment       Python that doesn't compile on its own
+//   fragment       Python that doesn't compile on its own, or JSON that doesn't parse
+//   diagram        a Mermaid diagram (lang mermaid): a picture, not code
 
 import { execFile, execFileSync } from 'node:child_process';
 import { mkdtempSync, readdirSync, readFileSync } from 'node:fs';
@@ -53,12 +56,13 @@ const ATTR = /\s*(?:\.([\w-]+)|#([\w-]+)|([\w-]+)=(?:"([^"]*)"|'([^']*)'|(\S+)))
 
 function parseInfo(info: string): { braced: boolean; lang: string; attrs: Record<string, string> } {
   const trimmed = info.trim();
-  if (!(trimmed.startsWith('{') && trimmed.endsWith('}'))) {
+  const form = /^(?:\.?([\w#.+-]+)[ \t]*)?\{(.*)\}$/.exec(trimmed);
+  if (form === null) {
     return { braced: false, lang: trimmed.split(/\s+/)[0] ?? '', attrs: {} };
   }
-  const body = trimmed.slice(1, -1);
+  const body = form[2] as string;
   const attrs: Record<string, string> = {};
-  let lang = '';
+  let lang = form[1] ?? '';
   ATTR.lastIndex = 0;
   while (ATTR.lastIndex < body.length) {
     const at = ATTR.lastIndex;
@@ -164,7 +168,17 @@ export function docPage(path: string): DocPage {
 
 // --- The rules every sample follows ----------------------------------------------------------------
 
-export const REASONS = ['needs-docker', 'placeholder', 'excerpt', 'fragment'] as const;
+export const REASONS = ['needs-docker', 'placeholder', 'excerpt', 'fragment', 'diagram'] as const;
+
+/** Is this one JSON document? */
+export function jsonParses(code: string): boolean {
+  try {
+    JSON.parse(code);
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 /** Does this Python compile on its own? */
 export function pythonCompiles(code: string): boolean {
@@ -237,8 +251,13 @@ export function sampleProblems(samples: readonly Sample[], claimed: ReadonlySet<
         if (!isExcerpt(s.code, tested)) problems.push(`${where}: "excerpt", but its lines aren't a run of a tested sample's lines of the page, byte for byte`);
         break;
       case 'fragment':
-        if (!python) problems.push(`${where}: "fragment" is for Python that doesn't compile; this sample is ${s.lang || 'untyped'}`);
+        if (s.lang === 'json') {
+            if (jsonParses(s.code)) problems.push(`${where}: "fragment", but the JSON parses: a test can check it`);
+        } else if (!python) problems.push(`${where}: "fragment" is for Python that doesn't compile or JSON that doesn't parse; this sample is ${s.lang || 'untyped'}`);
         else if (pythonCompiles(s.code)) problems.push(`${where}: "fragment", but the Python compiles: a test can run it, or mark it an excerpt`);
+        break;
+        case 'diagram':
+        if (s.lang !== 'mermaid') problems.push(`${where}: "diagram" is for a Mermaid diagram; this sample is ${s.lang || 'untyped'}`);
         break;
       default:
         problems.push(`${where}: unknown reason "${reason}" (one of ${REASONS.join(', ')})`);

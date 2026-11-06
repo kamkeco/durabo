@@ -5,7 +5,7 @@ the web UI comes later). It's written in TypeScript on the TypeScript SDK's clie
 limits, protocol negotiation, SQLSTATE mapping, the value profile), and ships as one executable, as
 an npm package and as a container image.
 
-```
+```{data-illustrative="placeholder: the synopsis, each command below"}
 ripresa <command> [arguments] [flags]
 ```
 
@@ -147,7 +147,7 @@ Reads need a role mapped to **observer** or **administrator**, but `tasks find`,
 **administrator** (contract, "Roles, privileges and audit (E20)"). Map a login role, as the
 engine's owner:
 
-```sql
+```sql {data-test="configure-grants"}
 select * from ripresa_v1.configure_grants('{"observer": ["ops_viewer"], "administrator": ["ops_admin"]}');
 ```
 

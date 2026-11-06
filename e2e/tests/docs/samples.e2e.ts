@@ -3,7 +3,7 @@
 // support.ts gives the rules, site/README.md the form.
 
 import { expect, test } from '../../fixtures/index.ts';
-import { claimedSamples, DocPage, parseSamples, sampleProblems, scanPages, sitePages } from './support.ts';
+import { claimedSamples, DocPage, parseSamples, sampleProblems, scanPages, sitePages, mountedFiles } from './support.ts';
 
 const fence = '```';
 
@@ -11,7 +11,12 @@ test.describe('docs: samples', () => {
   test('every sample on every page is tested by a docs test, or illustrative for a reason that holds', async () => {
     const claims = claimedSamples();
     const problems: string[] = [];
-    const pages = DocPage.all(sitePages());
+    // The site's own pages and the files it mounts, but the Python SDK's README: its samples join
+    // with E21's slice 3, once the SDK's rounds 10 to 15 are in main.
+    const pending = new Set(['sdk/python/README.md']);
+    const mounted = [...mountedFiles()].filter(([repo]) => !pending.has(repo)).map(([, site]) => site);
+    expect(mounted.length).toBeGreaterThanOrEqual(9);
+    const pages = DocPage.all([...sitePages(), ...mounted]);
     for (const page of pages) {
       problems.push(...page.problems, ...sampleProblems(page.samples, claims.get(page.path) ?? new Set()));
     }
@@ -117,6 +122,40 @@ test.describe('docs: samples', () => {
     expect(text?.problems).toEqual([
       'text.md:1: the site renders this fence as text, not code (SuperFences rejects its info string)',
       'text.md:3: the site renders this fence as text, not code (it never closes)',
+    ]);
+  });
+
+  test('the language may precede the braces; a JSON fragment must not parse, and a diagram is Mermaid', () => {
+    const page = [
+      `${fence}sql {data-test="claimed"}`,
+      'select 1;',
+      fence,
+      `${fence}json {data-illustrative="fragment: but it parses"}`,
+      '{"format": 1}',
+      fence,
+      `${fence}sql {data-illustrative="diagram: but it is SQL"}`,
+      'select 1;',
+      fence,
+      // These hold.
+      `${fence}json {data-illustrative="fragment: a shape with ..."}`,
+      '{"format": 1, ...}',
+      fence,
+      `${fence}mermaid {data-illustrative="diagram: the states"}`,
+      'stateDiagram-v2',
+      fence,
+    ].join('\n');
+    const samples = parseSamples(page, 'forms.md');
+    expect(samples.map((s) => [s.braced, s.lang])).toEqual([
+      [true, 'sql'],
+      [true, 'json'],
+      [true, 'sql'],
+      [true, 'json'],
+      [true, 'mermaid'],
+    ]);
+    expect(samples[0]?.attrs).toEqual({ 'data-test': 'claimed' });
+    expect(sampleProblems(samples, new Set(['claimed']))).toEqual([
+      'forms.md:4: "fragment", but the JSON parses: a test can check it',
+      'forms.md:7: "diagram" is for a Mermaid diagram; this sample is sql',
     ]);
   });
 

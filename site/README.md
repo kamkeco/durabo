@@ -64,7 +64,13 @@ attributes render from):
 ```
 ```{.sh data-illustrative="needs-docker: the tests bring their own PostgreSQL"}
 ```
+```sql {data-test="i1"}
+```
 ````
+
+The language may come first, outside the braces (`sql {data-test="i1"}`): SuperFences reads it
+the same, and GitHub, which shows the mounted files in the repository, still highlights it. The
+mounted files use that form.
 
 - `data-test="<id>"`: a test in `e2e/tests/docs/` takes the sample from the page by its id
   (`docPage('<page>').sample('<id>')`) and runs it as the page has it: Python against a real
@@ -74,7 +80,9 @@ attributes render from):
   marked illustrative: `needs-docker` (the commands use Docker or Podman), `placeholder` (the code
   holds a `<placeholder>` the reader replaces), `excerpt` (its lines are consecutive lines of a
   tested sample of the same page, byte for byte, blank lines and trailing spaces included: only the
-  containers' indentation is removed from either), `fragment` (Python that doesn't compile on its own).
+  containers' indentation is removed from either), `fragment` (Python that doesn't compile on its
+  own, or JSON that doesn't parse), `diagram` (a Mermaid diagram).
 
 `tests/docs/samples.e2e.ts` fails on a sample that's neither, on an id no test runs, and on an
-illustrative reason that doesn't hold.
+illustrative reason that doesn't hold, on the site's own pages and on every file it mounts but the
+Python SDK's README, whose samples join with E21's slice 3.
