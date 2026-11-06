@@ -9,7 +9,7 @@
 import type { TestDb } from '../../fixtures/index.ts';
 import { expect, test } from '../../fixtures/index.ts';
 import { waitUntil } from '../../support/wait.ts';
-import { dbNow, enqueue, taskRow, taskState } from './support.ts';
+import { dbNow, enqueue, failClaimsOn, taskRow, taskState } from './support.ts';
 
 const COLUMNS =
   'task_id uuid, epoch bigint, lease_token uuid, lease_expires_at timestamptz, queue text, task text, handler_version int, payload jsonb, headers jsonb, failures int, max_attempts int, enqueued_at timestamptz, parent_id uuid, root_id uuid, deadline_at timestamptz, now timestamptz, more boolean, run int';
@@ -126,6 +126,23 @@ function msBetween(from: ClaimCall | undefined, to: ClaimCall | undefined): numb
 }
 
 test.describe('python sdk: the claim', () => {
+  // Review of wake arming round 5 (Astra, item 1): a round claims queue by queue, and each task it
+  // takes holds a slot and has its lease renewed at once. When a later queue's claim fails, the tasks
+  // the round already holds are dispatched all the same (after the keys go), and the failure then
+  // takes its own back-off: before, the failure dropped the round, and those tasks were renewed
+  // forever without a handler. The first round claims the queues in the order given.
+  for (const mode of ['wake-ups', 'poll-only'] as const) {
+    test(`a later queue's claim that fails doesn't strand the tasks the round already took: they run, and the failure backs off (${mode})`, { timeout: 60_000 }, async ({ db, python }) => {
+      await db.query("select * from ripresa_v1.put_queue('strand-a', '{}')");
+      await db.query("select * from ripresa_v1.put_queue('strand-b', '{}')");
+      await failClaimsOn(db, 'strand-b');
+      const id = await enqueue(db, 'strand-a', 'wake_job', {});
+      const worker = await python.worker(['--queues', 'strand-a,strand-b', '--poll', '0.5', '--concurrency', '2', ...(mode === 'poll-only' ? ['--no-wake-ups'] : [])]);
+      await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('succeeded');
+      await worker.waitForLine(/claim failed: .*the test fails every claim on this queue/, { timeoutMs: 20_000 });
+    });
+  }
+
   test("the claim's now is the database's time at the claim: a replayed sleep that wakes after it suspends again", { timeout: 60_000 }, async ({ db, python }) => {
     await wrapClaim(db, '1 hour');
     const worker = await python.worker(['--queues', 'work', '--lease', '10', '--concurrency', '1', '--poll', '0.1']);
@@ -186,17 +203,21 @@ test.describe('python sdk: the claim', () => {
     expect(worker.output()).not.toMatch(/quarantined|claim failed|Traceback/);
   });
 
-  // Review 6, R6-8 (STATUS, "The give-up backoff, in both SDKs"): the wait doubles from 10 ms to 1 s
-  // while every round of claims includes a give-up, whatever the other queues returned in it, and
-  // starts over when the slots fill or a claimed row says more. Queue giveup gives up on every call;
-  // queue work gets tasks that hold their slots (pause 60 s), so no freed slot ends a wait early,
-  // but for the one task that ends after 1 s in step 3. Times are the database's clock at each call.
-  test('with two queues, the backoff doubles while one gives up, even in rounds where the other returned rows, and starts over when the slots fill or a claim says more', { timeout: 90_000 }, async ({ db, python }) => {
+  // Review 6, R6-8 (STATUS, "The give-up backoff, in both SDKs"), with the back-off per shard since
+  // Python round 11 (section 7, Claims): the wait doubles from 10 ms to 1 s while giveup's shard keeps
+  // giving up, whatever another shard's queue returns meanwhile, and starts over when a round that
+  // claims giveup's shard fills the slots or a claimed row says more. Queue giveup gives up on every
+  // call; queue work, in another shard, and queue work2, put in giveup's shard, get tasks that hold
+  // their slots (pause 60 s), so no freed slot ends a wait early, but for the one task that ends after
+  // 1 s in step 3. Times are the database's clock at each call.
+  test('with two queues, the backoff doubles while one gives up, even when the other returned rows, and starts over when a round that claims its shard fills the slots or says more', { timeout: 90_000 }, async ({ db, python }) => {
     await wrapClaimTwoQueues(db);
-    const worker = await python.worker(['--queues', 'giveup,work', '--lease', '30', '--concurrency', '4', '--poll', '10']);
+    await db.query("select * from ripresa_v1.queue_channels(array['giveup', 'work'])");
+    await db.query("insert into ripresa.wake_queue_shards (queue, shard) select 'work2', shard from ripresa.wake_queue_shards where queue = 'giveup'");
+    const worker = await python.worker(['--queues', 'giveup,work,work2', '--lease', '30', '--concurrency', '4', '--poll', '10']);
 
-    // 1. Nine rounds bring the wait to 1 s. Then queue work returns a row, fewer than the free slots
-    // and without more, in a round where giveup gave up: the wait stays at 1 s.
+    // 1. Nine rounds bring the wait to 1 s. Then queue work, in another shard, returns a row, fewer
+    // than the free slots and without more: giveup's wait stays at 1 s.
     await giveUps(db, 9);
     await enqueue(db, 'work', 'pause', { secs: 60 });
     const claimed = await callMade(db, 'the claim of the first task', (c) => c.queue === 'work' && c.rows === 1);
@@ -208,21 +229,62 @@ test.describe('python sdk: the claim', () => {
     expect(first.length).toBeGreaterThanOrEqual(12);
     expect(gaps.filter(({ gap, min }) => !(gap >= min && gap < 5_000))).toEqual([]);
 
-    // 2. A claimed row says more: the next round comes at once, and the wait starts over at 10 ms.
+    // 2. A row of work2, in the round that claims giveup's shard, says more: the wait starts over at
+    // 10 ms, giveup's give-up in that round included.
     await db.query('insert into public.claim_more values (true)');
-    await enqueue(db, 'work', 'pause', { secs: 60 });
-    const more = await callMade(db, 'the claim that says more', (c) => c.queue === 'work' && c.more === true);
+    await enqueue(db, 'work2', 'pause', { secs: 60 });
+    const more = await callMade(db, 'the claim that says more', (c) => c.queue === 'work2' && c.more === true);
     // At once, then after 10, 20, 40 and 80 ms at most, plus the calls' own time; not 1 s apart.
     expect(msBetween(more, (await giveUps(db, 5, more))[4])).toBeLessThan(2_500);
 
-    // 3. Back at 1 s, the slots fill: one claim takes a task for each of the two free slots, one of
-    // which ends after 1 s. The round after its slot frees gives up again, and the waits after it
-    // start over at 10 ms (10 + 20 + 40 + 80 + 160 ms), not 1 s each.
+    // 3. Back at 1 s, the slots fill: work2's claim, in a round that claims giveup's shard, takes a
+    // task for each of the two free slots, one of which ends after 1 s. The round after its slot
+    // frees gives up again, and the waits after it start over at 10 ms (10 + 20 + 40 + 80 + 160 ms,
+    // or from 20 ms when giveup's give-up came first in the filling round), not 1 s each.
     await giveUps(db, 10, more);
-    await db.query(`select ripresa_v1.enqueue('work', 'pause', p, '{}') from (values ('{"secs": 1}'::jsonb), ('{"secs": 60}'::jsonb)) as v(p)`);
-    const filled = await callMade(db, 'the claim that fills the slots', (c) => c.queue === 'work' && c.rows === 2);
+    await db.query(`select ripresa_v1.enqueue('work2', 'pause', p, '{}') from (values ('{"secs": 1}'::jsonb), ('{"secs": 60}'::jsonb)) as v(p)`);
+    const filled = await callMade(db, 'the claim that fills the slots', (c) => c.queue === 'work2' && c.rows === 2);
     const after = await giveUps(db, 6, filled);
     expect(msBetween(after[0], after[5])).toBeLessThan(2_500);
+    expect(worker.output()).not.toMatch(/quarantined|claim failed|Traceback/);
+  });
+
+  // STATUS, "Section 7, both reviews of wake arming round 5" (section 7, Claims): the give-up back-off
+  // is per shard. Queue giveup gives up on every call; queue `other`, in another shard, gives up once
+  // when the test asks (its give-up row is logged with more, its empty claims without). Its give-up
+  // waits its own 10 ms, not giveup's 1 s; and its next round, without a give-up row, resets its own
+  // back-off only: giveup's calls stay 1 s apart, and the task it took doesn't bring giveup into step
+  // 3's "claim everything". Before the fix both shards shared one delay, and the other shard's round
+  // reset it for both. The poll interval (30 s) keeps the safety poll, which claims early, out of it.
+  test('the give-up back-off is per shard: a give-up on one shard neither waits for, nor resets, another\'s', { timeout: 90_000 }, async ({ db, python }) => {
+    await wrapClaimTwoQueues(db);
+    const candidates = ['other', 'other2', 'other3', 'other4', 'other5', 'other6'];
+    const assigned = await db.query<{ queue: string; channel: string }>('select queue, channel from ripresa_v1.queue_channels($1)', [['giveup', ...candidates]]);
+    const giveupChannel = assigned.find((a) => a.queue === 'giveup')?.channel;
+    const other = assigned.find((a) => a.queue !== 'giveup' && a.channel !== giveupChannel)?.queue;
+    if (other === undefined) throw new Error(`no candidate queue outside giveup's shard: ${JSON.stringify(assigned)}`);
+    await db.query('create table public.giveup_once (queue text primary key)');
+    await db.query(`alter function ripresa_v1.claim(uuid, text, jsonb, int, int) rename to claim_two_queues`);
+    await db.query(`create function ripresa_v1.claim(p_worker_id uuid, p_queue text, p_capabilities jsonb, p_limit int, p_lease_ms int)
+      returns table (${COLUMNS}) language plpgsql as $$
+      begin
+        delete from public.giveup_once as g where g.queue = p_queue;
+        if found then
+          return query select * from ripresa_v1.claim_two_queues(p_worker_id, 'giveup', p_capabilities, p_limit, p_lease_ms);
+          update public.claim_calls set queue = p_queue where n = (select max(n) from public.claim_calls);
+          return;
+        end if;
+        return query select * from ripresa_v1.claim_two_queues(p_worker_id, p_queue, p_capabilities, p_limit, p_lease_ms);
+      end $$`);
+    const worker = await python.worker(['--queues', `giveup,${other}`, '--lease', '30', '--concurrency', '4', '--poll', '30']);
+    await giveUps(db, 10); // giveup's delay is at 1 s by now
+    await db.query('insert into public.giveup_once values ($1)', [other]);
+    await enqueue(db, other, 'pause', { secs: 60 });
+    const gaveUp = await callMade(db, `${other}'s give-up`, (c) => c.queue === other && c.rows === 0 && c.more === true);
+    const took = await callMade(db, `${other}'s claim after it`, (c) => c.queue === other && c.rows === 1 && Number(c.n) > Number(gaveUp.n));
+    expect(msBetween(gaveUp, took)).toBeLessThan(700); // its own 10 ms, not giveup's 1 s
+    const later = await giveUps(db, 4, took);
+    for (let i = 1; i < later.length; i++) expect(msBetween(later[i - 1], later[i])).toBeGreaterThanOrEqual(998);
     expect(worker.output()).not.toMatch(/quarantined|claim failed|Traceback/);
   });
 });

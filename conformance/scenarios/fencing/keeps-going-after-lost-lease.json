@@ -1,0 +1,65 @@
+{
+  "$schema": "../../schema/scenario.schema.json",
+  "format": 1,
+  "id": "fencing/keeps-going-after-lost-lease",
+  "title": "a handler that ignores its lost lease gets nothing done: more than 1 s after the SDK was told, its step, its sleep and its outcome reach neither a body nor the wire",
+  "description": "Review B3: the SDK refuses, whether or not the application cooperates. Each handler ignores cancellation, the abort signal and every error the SDK raises: it holds at its keep_going point while the recording proxy holds the worker's next renewal, the clock passes the lease and tick reaps it; released, the renewal is answered lost. 1.2 s after that answer, past TS-4's 1 s grace, the suite lets the handlers go on: each attempts a step and a sleep, then returns (t-return) or raises (t-raise). The SDK must refuse every one itself: no step body runs, no seq is taken, and no lease-owned call of attempt 1 reaches the wire once the loss was told, which the safety audit checks (TS-4). The runner checks nothing on the SDK's behalf there. The next attempts replay the first step and complete.",
+  "guarantees": ["T1", "T3", "T4"],
+  "error_types": ["Flaky"],
+  "queues": { "q": { "default_retry": { "kind": "fixed", "delay_ms": 1000 } } },
+  "worker": { "lease_ms": 30000, "concurrency": 2 },
+  "handlers": {
+    "returns": [
+      { "op": "step", "name": "reserve", "returns": { "seat": "12A" } },
+      { "op": "keep_going", "name": "late", "then": ["step", "sleep"], "ends": "complete", "result": "late result", "on_attempts": [1] },
+      { "op": "complete", "result": "done" }
+    ],
+    "raises": [
+      { "op": "step", "name": "reserve", "returns": { "seat": "14C" } },
+      { "op": "keep_going", "name": "late", "then": ["step", "sleep"], "ends": "fail", "error": { "type": "Flaky", "message": "late failure" }, "on_attempts": [1] },
+      { "op": "complete", "result": "done" }
+    ]
+  },
+  "tasks": {
+    "t-return": { "queue": "q", "task": "returns", "payload": null },
+    "t-raise": { "queue": "q", "task": "raises", "payload": null }
+  },
+  "script": [
+    { "do": "start", "runner": "A" },
+    { "do": "enqueue", "task": "t-return" },
+    { "do": "enqueue", "task": "t-raise" },
+    { "do": "await_kill_point", "runner": "A", "task": "t-return", "point": "keep_going", "attempt": 1 },
+    { "do": "await_kill_point", "runner": "A", "task": "t-raise", "point": "keep_going", "attempt": 1 },
+    { "do": "hold_call", "runner": "A", "call": "renew" },
+    { "do": "advance_clock", "ms": 30001 },
+    { "do": "tick" },
+    { "do": "release_call", "runner": "A" },
+    { "do": "await_told", "runner": "A", "task": "t-return", "attempt": 1, "after_ms": 1200 },
+    { "do": "await_told", "runner": "A", "task": "t-raise", "attempt": 1, "after_ms": 1200 },
+    { "do": "continue", "runner": "A" },
+    { "do": "await_handler", "runner": "A", "task": "t-return", "attempt": 1, "outcome": "lease_lost" },
+    { "do": "await_handler", "runner": "A", "task": "t-raise", "attempt": 1, "outcome": "lease_lost" },
+    { "do": "advance_clock", "ms": 600000 },
+    { "do": "tick" },
+    { "do": "await_state", "task": "t-return", "state": "succeeded" },
+    { "do": "await_state", "task": "t-raise", "state": "succeeded" }
+  ],
+  "expect": {
+    "t-return": {
+      "state": "succeeded", "epoch": 2, "result": "done", "attempts": ["lost", "succeeded"],
+      "checkpoints": [{ "seq": 0, "kind": "step", "name": "reserve", "value": { "ok": { "seat": "12A" } }, "attempt": 1 }],
+      "effects": { "reserve": 1, "late": 0 }
+    },
+    "t-raise": {
+      "state": "succeeded", "epoch": 2, "result": "done", "attempts": ["lost", "succeeded"],
+      "checkpoints": [{ "seq": 0, "kind": "step", "name": "reserve", "value": { "ok": { "seat": "14C" } }, "attempt": 1 }],
+      "effects": { "reserve": 1, "late": 0 }
+    }
+  },
+  "compare": {
+    "ignore": {
+      "failures": "a lost lease is charged to the recovery budget (losses), not to failures, and recovers with its own backoff (STATUS: the recovery budget, revised OI-14)",
+      "transitions": "a lost lease is charged to the recovery budget (losses), not to failures, and recovers with its own backoff (STATUS: the recovery budget, revised OI-14)"
+    }
+  }
+}

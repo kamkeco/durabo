@@ -1,9 +1,11 @@
 // The user code a Python worker tracks, from the re-reviews: an outcome that ends an attempt
-// (complete, fail, sleep, release, quarantine) aborts the work its handler started and is written
-// once that work has ended (STATUS, SDK round 3); a step body its timeout gave up on can't keep the
-// task renewed forever; a handler that runs on after its suspension ends the process a second later.
+// (complete, fail, release, quarantine) aborts the work its handler started and is written once that
+// work has ended (STATUS, SDK round 3), while a sleep aborts nothing: it waits for the durable calls
+// before it (section 6, item 9); a step body its timeout gave up on can't keep the task renewed
+// forever; a handler that runs on after its suspension ends the process a second later.
 
 import { expect, test } from '../../fixtures/index.ts';
+import type { ExitStatus, ManagedProcess } from '../../support/processes.ts';
 import { waitUntil } from '../../support/wait.ts';
 import { dbNow, enqueue, fxSummary, sleep, taskEffects, taskRow, taskState, waitForEffect } from './support.ts';
 
@@ -15,17 +17,38 @@ const WORKER = ['--queues', 'work', '--lease', '10', '--concurrency', '2', '--po
 const SHORT_LEASE = ['--queues', 'work', '--lease', '2', '--concurrency', '2', '--poll', '0.1'];
 const EXIT_STUCK_HANDLER = 70;
 
+/**
+ * The process ended at or after the local lease deadline of attempt `epoch` of task `id`, which the
+ * abort at 2/3 of the lease precedes: the watchdog's exit (70) at the deadline or, when it couldn't run
+ * by then on a loaded machine, the faulthandler backstop's (1, with its traceback dump), half the
+ * margin later. exit_now writes the watchdog's CRITICAL record best-effort and ends the process 20 ms
+ * later whatever happens, so the record names the attempt when it was written, and may be missing.
+ */
+function endedAtDeadline(a: ManagedProcess, status: ExitStatus, id: string, epoch: number): void {
+  expect(a.output()).toMatch(new RegExp(`task ${id}: lease not renewed for \\S+ s \\(2/3 of the lease\\); aborting its handler`));
+  if (status.code === 1) {
+    expect(a.output()).toMatch(/Timeout \(0:00:\d\d(\.\d+)?\)!/);
+    return;
+  }
+  expect(status.code, a.output()).toBe(EXIT_STUCK_HANDLER);
+  const critical = /CRITICAL ripresa\.worker: task (\S+) \(epoch (\d+)\): user code of this attempt is still running (.+?) \(/.exec(a.output());
+  if (critical !== null) expect(critical.slice(1, 4)).toEqual([id, String(epoch), 'at its local lease deadline']);
+}
+
 test.describe('python sdk: tracked work', () => {
-  test('a short sleep aborts a task its handler started and never awaited, and is written once it has ended', { timeout: 60_000 }, async ({ db, fx, python }) => {
+  // Section 6 item 9 (decided: suspending calls drain, they don't abort): the sleep waits for no
+  // task that isn't a durable call, and aborts nothing before it is written; once it has suspended
+  // the attempt, the attempt's other code is aborted, and has its second to end.
+  test('a short sleep is written without aborting a task its handler started and never awaited, which is aborted once the attempt has suspended', { timeout: 60_000 }, async ({ db, fx, python }) => {
     await python.worker(WORKER);
     const id = await enqueue(db, 'work', 'escape_sleep', {});
     await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('succeeded');
-    // Aborted while the attempt still ran: the sleep was written after, and the task never got to
-    // its late effect.
-    expect(await fxSummary(fx, id)).toEqual({ 'late/aborted while running@1': 1, 'after/done@2': 1 });
-    const late = await waitForEffect(fx, id, 'late', { phase: 'aborted while running' });
+    // Aborted after the sleep was written, and the task never got to its late effect.
+    const summary = await fxSummary(fx, id);
+    expect(Object.keys(summary).sort()).toEqual(['after/done@2', expect.stringMatching(/^late\/aborted while (scheduled|ready|running)@1$/)]);
+    const late = (await taskEffects(fx, id)).find((e) => e.effect === `${id}/late`);
     const sleep = await db.one<{ created_at: Date }>("select created_at from ripresa.checkpoints where task_id = $1 and kind = 'sleep'", [id]);
-    expect(late.at.getTime()).toBeLessThanOrEqual(sleep.created_at.getTime());
+    expect(late?.at.getTime()).toBeGreaterThanOrEqual(sleep.created_at.getTime());
     expect(await taskRow(db, id)).toMatchObject({ result: 2, failures: 0 });
   });
 
@@ -42,14 +65,14 @@ test.describe('python sdk: tracked work', () => {
     });
   }
 
-  test('a sleep aborts a step running in a task its handler started; the replay runs it again', { timeout: 60_000 }, async ({ db, fx, python }) => {
+  test('a sleep waits for a step running in a task its handler started: its failure, survived, is recorded first, and the replay raises it without running the step', { timeout: 60_000 }, async ({ db, fx, python }) => {
     await python.worker(WORKER);
     const id = await enqueue(db, 'work', 'failure_while_waiting', {});
     await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('succeeded');
     expect(await taskRow(db, id)).toMatchObject({ result: 'caught background step failed', epoch: '2' });
-    // Aborted in epoch 1 before it failed, the step ran again in epoch 2, which checkpointed the
-    // failure it survived before completing.
-    expect(await fxSummary(fx, id)).toEqual({ 'bg/done@2': 1 });
+    // Not aborted by the sleep (section 6, item 9): the step failed in epoch 1, its failure, which the
+    // handler survived, was checkpointed before the sleep, and epoch 2 replayed it.
+    expect(await fxSummary(fx, id)).toEqual({ 'bg/done@1': 1 });
     const rows = await db.query<{ seq: number; name: string; value: unknown }>(
       'select seq, name, value from ripresa_v1.checkpoints($1) order by seq',
       [id],
@@ -73,8 +96,10 @@ test.describe('python sdk: tracked work', () => {
       const rows = await db.query<{ seq: number; name: string }>('select seq, name from ripresa_v1.checkpoints($1) order by seq', [id]);
       expect(rows.map((r) => `${r.seq} ${r.name}`)).toEqual(end === 'complete' ? ['0 slow_checkpoint'] : ['0 slow_checkpoint', '1 sleep']);
       expect(await taskRow(db, id)).toMatchObject({ result: end === 'complete' ? 1 : 2 });
-      // The step's effect ran once, never again on replay; the step after it never ran.
-      expect(await fxSummary(fx, id)).toEqual({ 'effect/done@1': 1, 'next/abandoned@1': 1 });
+      // The step's effect ran once, never again on replay; the step after it never ran: aborted by
+      // the completion, or, made while the sleep was in flight, held until the sleep suspended the
+      // attempt, and then refused with the suspension (section 6, item 9).
+      expect(await fxSummary(fx, id)).toEqual({ 'effect/done@1': 1, [end === 'complete' ? 'next/abandoned@1' : 'next/held@1']: 1 });
     });
   }
 
@@ -87,6 +112,19 @@ test.describe('python sdk: tracked work', () => {
     expect((await taskRow(db, id)).error).toMatchObject({ type: 'undecodable_checkpoint' });
     await waitForEffect(fx, id, 'late', { phase: 'aborted while running' });
     expect(await fxSummary(fx, id)).toEqual({ 'late/aborted while running@1': 1 });
+  });
+
+  // Astra's audit, PYA-B4, the other direction: the divergence is found in a task the handler started
+  // and never awaits. The quarantine is decided at once, aborting the handler, and recorded only once
+  // the handler, which works on for 400 ms, has settled: all that time it sees its task running.
+  // Before the fix the child wrote the quarantine at once, and the handler saw it quarantined.
+  test("a quarantine decided in a task the handler started is recorded only once the handler has settled", { timeout: 60_000 }, async ({ db, fx, python }) => {
+    const worker = await python.worker(WORKER);
+    const id = await enqueue(db, 'work', 'background_divergence', {});
+    await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('quarantined');
+    expect((await taskRow(db, id)).error).toMatchObject({ type: 'nondeterminism', seq: 0 });
+    expect(await fxSummary(fx, id)).toEqual({ 'seen/running@2': 1 });
+    expect(worker.output()).not.toMatch(/isn't recorded/);
   });
 
   test('a CancelledError the handler raises releases the task once the work it started, aborted, has ended', { timeout: 60_000 }, async ({ db, fx, python }) => {
@@ -286,15 +324,18 @@ test.describe('python sdk: user callbacks', () => {
   // work for the lease-deadline exit rule. Here a handler blocks on the quarantine record a replay
   // that returned early logs once its handler has settled: nothing else of the attempt runs, and
   // its lease isn't renewed any more. Before, the worker sat in the log handler while the lease
-  // expired and another worker could take the task over.
+  // expired and another worker could take the task over. Renewals stop when the handler settles, a
+  // third of a lease at most after the last one, so the local deadline comes within a lease of the
+  // block, and the backstop half the margin later: the wait allows three leases, well inside the
+  // handler's 30 s. Once under load the watchdog's CRITICAL record was lost (endedAtDeadline), and
+  // the test, which required it, failed though the process had ended (70) and nothing late ran.
   test("a log handler that blocks on a task's event after its handler settled ends the process at the local lease deadline (70); the outcome isn't written", { timeout: 90_000 }, async ({ db, python }) => {
-    const args = ['--queues', 'flow', '--lease', '6', '--concurrency', '1', '--poll', '0.1'];
+    const LEASE_S = 6;
+    const args = ['--queues', 'flow', '--lease', String(LEASE_S), '--concurrency', '1', '--poll', '0.1'];
     const a = await python.worker([...args, '--slow-log', 'quarantined: replay diverged'], { name: 'worker-a' });
     const id = await enqueue(db, 'flow', 'shrink', { secs: 0.2 });
     await a.waitForLine(/slow log handler: blocking 30 s on a record of quarantine/, { timeoutMs: 30_000 });
-    const status = await a.waitForExit({ timeoutMs: 20_000 });
-    expect(status.code).toBe(EXIT_STUCK_HANDLER);
-    expect(a.output()).toMatch(new RegExp(`task ${id} \\(epoch 2\\): user code of this attempt is still running at its local lease deadline`));
+    endedAtDeadline(a, await a.waitForExit({ timeoutMs: 3 * LEASE_S * 1000 }), id, 2);
     expect(a.output()).not.toMatch(/slow log handler: returned/);
     // The quarantine wasn't written by worker-a: another worker replays the task and writes it.
     expect(await taskRow(db, id)).toMatchObject({ state: 'running', epoch: '2' });
@@ -321,13 +362,11 @@ test.describe('python sdk: user callbacks', () => {
       await blocker.query('select 1 from ripresa.tasks where id = $1 for no key update', [id]);
       await db.query('insert into public.work_signal values ($1)', [id]);
       await a.waitForLine(new RegExp(`slow log handler: blocking 30 s on a record of _fetch_timed`), { timeoutMs: 30_000 });
-      const status = await a.waitForExit({ timeoutMs: 20_000 });
-      expect(status.code).toBe(EXIT_STUCK_HANDLER);
+      endedAtDeadline(a, await a.waitForExit({ timeoutMs: 20_000 }), id, 1);
     } finally {
       await blocker.query('rollback');
     }
     expect(a.output()).toMatch(new RegExp(`task ${id}: database call failed \\(.*\\); reconnecting, retry 1 of 3`));
-    expect(a.output()).toMatch(new RegExp(`task ${id} \\(epoch 1\\): user code of this attempt is still running at its local lease deadline`));
     expect(a.output()).not.toMatch(/slow log handler: returned/);
     // worker-a wrote no outcome: another worker runs the task again and completes it.
     expect(await taskRow(db, id)).toMatchObject({ state: 'running', epoch: '1' });
@@ -347,9 +386,7 @@ test.describe('python sdk: user callbacks', () => {
     const a = await python.worker([...args, '--slow-log', 'lease renewal connected'], { name: 'worker-a' });
     const id = await enqueue(db, 'work', 'pause', { secs: 30 });
     await a.waitForLine(/slow log handler: blocking 30 s on a record of _connection/, { timeoutMs: 30_000 });
-    const status = await a.waitForExit({ timeoutMs: 20_000 });
-    expect(status.code).toBe(EXIT_STUCK_HANDLER);
-    expect(a.output()).toMatch(new RegExp(`task ${id} \\(epoch 1\\): user code of this attempt is still running at its local lease deadline`));
+    endedAtDeadline(a, await a.waitForExit({ timeoutMs: 20_000 }), id, 1);
     expect(a.output()).not.toMatch(/slow log handler: returned/);
   });
 });

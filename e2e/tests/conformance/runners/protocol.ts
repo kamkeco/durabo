@@ -29,6 +29,8 @@ export interface StartCommand {
   database_url: string;
   worker: WorkerOptions;
   handlers: Record<string, Instruction[]>;
+  /** The unit of the SDK duration API the scenario is for (runner-protocol.md, "Commands"): the reference runner emulates it. */
+  duration_unit?: 'ms' | 's';
 }
 
 export type Command =
@@ -43,7 +45,9 @@ export type Command =
 /** Where a runner stops to ask the suite whether to go on (the suite may kill it there instead). */
 export type KillPoint =
   | 'after_claim' | 'before_step' | 'after_effect' | 'after_checkpoint' | 'before_sleep' | 'after_sleep'
-  | 'before_complete' | 'after_complete' | 'before_fail' | 'after_fail';
+  | 'before_complete' | 'after_complete' | 'before_fail' | 'after_fail'
+  /** A keep_going handler, which holds here ignoring every stop until the suite continues it (review B3). */
+  | 'keep_going';
 
 export type HandlerOutcome = 'completed' | 'failed' | 'suspended' | 'lease_lost' | 'cancelled' | 'released' | 'quarantined' | 'continued' | 'aborted';
 
@@ -99,7 +103,10 @@ export class Protocol {
     process.stdout.write(frame(event));
   }
 
-  /** Reports a kill point and returns once the suite says go on. The suite may kill us instead. */
+  /**
+   * Reports a kill point and returns once the suite says go on. The suite may kill us instead. A
+   * `continue` for a hold that ended without one (untilContinuedOrAborted) finds nothing to resume.
+   */
   killPoint(point: KillPoint, fields: { task_id: string; attempt: number; op?: number; name?: string }): Promise<void> {
     const id = ++this.#next;
     return new Promise((resolve) => {
@@ -192,6 +199,44 @@ function encodeObject(value: Record<string, unknown>, path: string, literal: boo
 }
 
 const MAX_DURATION_MS = 3_153_600_000_000; // 100 years (contract section 4)
+
+/**
+ * The unit of the SDK duration API the reference runner plays (the start command's duration_unit):
+ * a millisecond API refuses a fraction of a millisecond; a seconds API rounds it up to whole
+ * milliseconds on the wire, as the Python SDK does (scenario-format.md, "Durations").
+ */
+let durationUnit: 'ms' | 's' = 'ms';
+
+export function setDurationUnit(unit: unknown): void {
+  durationUnit = unit === 's' ? 's' : 'ms';
+}
+
+function durationText(value: unknown): string | undefined {
+  if (typeof value === 'number') return String(value);
+  if (value === null || typeof value !== 'object') return undefined;
+  const tagged = value as Record<string, unknown>;
+  return typeof tagged.$int === 'string' ? tagged.$int : typeof tagged.$float === 'string' ? tagged.$float : undefined;
+}
+
+/** A finite, non-negative fraction of a millisecond rounded up, under a seconds API; anything else as it is. */
+function roundedUp(n: number): number {
+  return durationUnit === 's' && Number.isFinite(n) && n >= 0 && !Number.isInteger(n) ? Math.ceil(n) : n;
+}
+
+/** Enqueue options as the API of the runner's duration unit sends them: under a seconds API, each fractional `*_ms` rounded up. */
+export function optionsInUnit(options: Record<string, unknown>): Record<string, unknown> {
+  if (durationUnit !== 's') return options;
+  const up = (v: unknown): unknown => {
+    const n = Number(durationText(v));
+    return Number.isFinite(n) && n >= 0 && !Number.isInteger(n) ? Math.ceil(n) : v;
+  };
+  const out: Record<string, unknown> = { ...options };
+  if (out.delay_ms !== undefined) out.delay_ms = up(out.delay_ms);
+  if (out.deadlines !== null && typeof out.deadlines === 'object' && !Array.isArray(out.deadlines)) {
+    out.deadlines = Object.fromEntries(Object.entries(out.deadlines as Record<string, unknown>).map(([k, v]) => [k, k.endsWith('_ms') ? up(v) : v]));
+  }
+  return out;
+}
 const MIN_INSTANT = Date.parse('1970-01-01T00:00:00Z');
 const MAX_INSTANT = Date.parse('9999-12-31T00:00:00Z');
 
@@ -200,13 +245,8 @@ const MAX_INSTANT = Date.parse('9999-12-31T00:00:00Z');
  * before the operation takes a sequence number: an integer from 0 to 100 years.
  */
 export function durationMs(value: unknown, path: string): number {
-  let text: string | undefined;
-  if (typeof value === 'number') text = String(value);
-  else if (value !== null && typeof value === 'object') {
-    const tagged = value as Record<string, unknown>;
-    text = typeof tagged.$int === 'string' ? tagged.$int : typeof tagged.$float === 'string' ? tagged.$float : undefined;
-  }
-  const n = Number(text);
+  const text = durationText(value);
+  const n = roundedUp(Number(text));
   if (text === undefined || !Number.isInteger(n) || n < 0 || n > MAX_DURATION_MS) {
     throw new ValueProfileError(`${path}: must be an integer from 0 to ${MAX_DURATION_MS}, not ${text ?? 'that'}`);
   }
@@ -216,7 +256,8 @@ export function durationMs(value: unknown, path: string): number {
 /** A step or wait name, checked before the operation takes a sequence number: UTF-8 without NUL, 1 to 255 bytes. */
 export function operationName(value: unknown, path: string): string {
   const bytes = typeof value === 'string' ? Buffer.byteLength(value, 'utf8') : 0;
-  if (typeof value !== 'string' || bytes < 1 || bytes > 255 || value.includes('\u0000') || !value.isWellFormed()) {
+  // A lone surrogate is a code point of category Cs to a u-mode regex (String#isWellFormed is ES2024, past the SDK's lib).
+  if (typeof value !== 'string' || bytes < 1 || bytes > 255 || value.includes('\u0000') || /\p{Cs}/u.test(value)) {
     throw new ValueProfileError(`${path}: must be UTF-8 text without NUL, 1 to 255 bytes`);
   }
   return value;
@@ -230,4 +271,24 @@ export function instant(value: unknown, path: string): string {
     throw new ValueProfileError(`${path}: must be ISO 8601 with Z or an offset, from 1970-01-01 to 9999-12-31`);
   }
   return text;
+}
+/**
+ * A kill point's hold as the SDK testing observer's ends (runner-protocol.md, "Kill points"; round
+ * 10, item 2): when the suite continues it, or when `signal`, the attempt's, aborts first (its lease
+ * lost, its cancellation reaching the worker, the worker stopping), whichever comes first. It never
+ * rejects for the abort: the caller checks its signal next, as after any kill point.
+ */
+export function untilContinuedOrAborted(held: Promise<void>, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return Promise.resolve();
+  return new Promise<void>((resolve, reject) => {
+    const done = (): void => {
+      signal.removeEventListener('abort', done);
+      resolve();
+    };
+    signal.addEventListener('abort', done, { once: true });
+    held.then(done, (error: unknown) => {
+      signal.removeEventListener('abort', done);
+      reject(error as Error);
+    });
+  });
 }

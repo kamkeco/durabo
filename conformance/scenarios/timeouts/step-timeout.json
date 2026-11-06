@@ -9,7 +9,7 @@
   "handlers": {
     "caught": [
       { "op": "step", "name": "before", "returns": "s3cr3t-before" },
-      { "op": "step", "name": "slow", "timeout_ms": 200, "hangs": true, "caught": true },
+      { "op": "step", "name": "slow", "timeout_ms": 200, "hangs": true, "caught": { "type": "step_timeout", "retryable": true } },
       { "op": "step", "name": "after", "returns": "s3cr3t-after" },
       { "op": "complete", "echo": "steps" }
     ],

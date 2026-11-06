@@ -10,9 +10,10 @@ import { timestampText } from '../runners/protocol.ts';
 import { loadSignatures } from './calls.ts';
 import { type HoldPolicy, RunnerProcess, type RunnerEvent } from './driver.ts';
 import { attemptRewrites, type Effect, installTransitionLog, readHistory } from './history.ts';
-import { canonical, isObject, type Json, type JsonObject, Num, obj, summarizeLong, toPlain } from './json.ts';
+import { auditLogs, type LogRecord, logRecords } from './logs.ts';
+import { canonical, fromPlain, isObject, type Json, type JsonObject, Num, obj, summarizeLong, toPlain } from './json.ts';
 import type { RunnerSpec, Scenario } from './scenario.ts';
-import { auditCalls, buildTraces, ENGINE_ERROR_TYPES } from './trace.ts';
+import { auditCalls, buildTraces, ENGINE_ERROR_TYPES, toldLost } from './trace.ts';
 import { RecordingProxy } from './wire.ts';
 
 export interface PlayFixtures {
@@ -36,12 +37,52 @@ export interface PlayOptions {
 }
 
 export interface PlayResult {
-  /** Script failures and unmet expectations, one line each. Empty when the scenario passed. */
+  /** Every problem, one line each: `safety`, then `settled`'s, then `expectations`. Empty when the scenario passed. */
   problems: string[];
+  /**
+   * What no known discrepancy may forgive (runners.json, "known"; review B2): a failed script step,
+   * a runner that didn't end its attempts or stop, and every finding of the safety audits (calls,
+   * events, logs, state predicates, attempt rewrites, stray tasks, traffic the proxy can't record).
+   */
+  safety: string[];
+  /** The scenario's own expectations against `actual` (checkExpectations), which known.ts checks again on the history it corrected. */
+  expectations: string[];
+  /**
+   * Each `await_state` for a final state that found its task in a state it doesn't leave by itself:
+   * another final state, or `scheduled` once the wait's deadline passed (the virtual clock never
+   * brings a retry due). The script went on, and the difference is the history's (a known entry's
+   * `state`).
+   */
+  settled: Settled[];
   /** The normalized history and trace of every task: what goldens hold. */
   actual: JsonObject;
   /** Every runner's events, for failure messages. */
   events: Map<string, RunnerEvent[]>;
+  /** Every runner's output as it kept it (stdout and stderr), by label: a mutation control reads it. */
+  output: Map<string, string>;
+  /** Every record the runners' SDKs logged (their `log` events), as the log audit read them. */
+  logs: LogRecord[];
+}
+
+/** States a task leaves only by a script's own action (resume_task): an await for another one is over. */
+const SETTLED = new Set(['succeeded', 'failed', 'cancelled', 'quarantined']);
+
+/**
+ * A script step that met another outcome than the scenario's, which the script can go on from: an
+ * `await_state` whose task is settled elsewhere (`what` absent: the history's `state`), or an
+ * `enqueue` refused with another error than expected (`what: "rejected"`, no task made either way).
+ */
+export interface Settled {
+  task: string;
+  want: string;
+  got: string;
+  what?: 'state' | 'rejected';
+  line?: string;
+}
+
+/** A settled script step as a problem line. */
+export function settledLine(s: Settled): string {
+  return s.line ?? `task ${s.task} is ${s.got}, not ${s.want}, and stays so unless the script acts`;
 }
 
 /** Scenario values in the tagged encoding, as the JSON an exact codec writes. */
@@ -68,6 +109,22 @@ export function untag(value: Json): Json {
 
 function num(value: Json | undefined): number | undefined {
   return value instanceof Num ? Number(value.text) : undefined;
+}
+
+/** The handler instructions of a task by alias, children (`t1/c1`) by their parents' spawns. */
+export function handlerOf(scenario: Scenario, alias: string): Json[] | undefined {
+  const task = scenario.tasks[alias]?.task;
+  if (task !== undefined) return scenario.handlers[task];
+  const cut = alias.lastIndexOf('/');
+  if (cut < 0) return undefined;
+  const spawn = handlerOf(scenario, alias.slice(0, cut))?.find((i) => isObject(i) && i.op === 'spawn' && (i.name ?? i.task) === alias.slice(cut + 1));
+  return isObject(spawn ?? null) && typeof (spawn as JsonObject).task === 'string' ? scenario.handlers[(spawn as JsonObject).task as string] : undefined;
+}
+
+/** What a `step` instruction declares its catch receives (`"caught": {...}`), or undefined (`true`, or no catch). */
+export function declaredCatch(scenario: Scenario, alias: string, op: number): JsonObject | undefined {
+  const ins = handlerOf(scenario, alias)?.[op];
+  return isObject(ins ?? null) && isObject((ins as JsonObject).caught ?? null) ? ((ins as JsonObject).caught as JsonObject) : undefined;
 }
 
 /**
@@ -116,7 +173,8 @@ export async function play(scenario: Scenario, fx: PlayFixtures, options: PlayOp
   const { db, procs, network, clock } = fx;
   const awaitMs = options.awaitTimeoutMs ?? 30_000;
   const waitMs = (a: JsonObject): number => Math.min(num(a.timeout_ms) ?? awaitMs, options.waitCapMs ?? Number.POSITIVE_INFINITY);
-  const problems: string[] = [];
+  const problems: string[] = []; // the safety list (PlayResult.safety)
+  const settled: PlayResult['settled'] = [];
   const ids = new Map<string, string>(); // alias → task id
   const aliases = new Map<string, string>(); // task id → alias
   const runners = new Map<string, { runner: RunnerProcess; proxy: FaultProxy }>();
@@ -294,7 +352,11 @@ export async function play(scenario: Scenario, fx: PlayFixtures, options: PlayOp
       const worker = { ...scenario.worker, ...(isObject(a.worker ?? null) ? (toPlain(a.worker!) as object) : {}) };
       const runner = await RunnerProcess.start({
         procs, label, spec: options.runner, policy, ...(options.args ? { args: options.args } : {}),
-        start: { protocol: 1, database_url: url.toString(), worker, handlers: toPlain(obj(Object.entries(scenario.handlers))) },
+        start: {
+          protocol: 1, database_url: url.toString(), worker, handlers: toPlain(obj(Object.entries(scenario.handlers))),
+          // The unit of the SDK duration API the scenario is for: the reference runner emulates it.
+          duration_unit: scenario.durationUnit ?? options.runner.duration_unit ?? 'ms',
+        },
       });
       runners.set(label, { runner, proxy });
       events.set(label, runner.events);
@@ -309,6 +371,19 @@ export async function play(scenario: Scenario, fx: PlayFixtures, options: PlayOp
     kill: async (a) => runnerFor(a.runner).kill(),
     pause: async (a) => runnerFor(a.runner).proc.pause(),
     resume: async (a) => runnerFor(a.runner).proc.resume(),
+    // Round 10, item 4: an exit the script expects, such as status 70 from a handler stuck past its
+    // local lease deadline (contract section 6, item 8). The runner is gone: the script's end skips
+    // it, as it does every runner no longer running, so no handler_done is asked of it.
+    await_exit: async (a) => {
+      const runner = runnerFor(a.runner);
+      const exit = await runner.proc.waitForExit({ timeoutMs: waitMs(a) });
+      if (exit.code !== num(a.code)) throw new Error(`runner ${runner.label} exited with ${JSON.stringify(exit)}, not code ${String(num(a.code))}`);
+    },
+    // Round 10, item 4: time on the suite's own clock while the database clock stands still, for what
+    // a runner measures on its own (a claim reply held past half the lease).
+    wait_real_time: async (a) => {
+      await new Promise((r) => setTimeout(r, num(a.ms) ?? 0));
+    },
     network: async (a) => {
       const proxy = runners.get(String(a.runner ?? 'A'))?.proxy;
       if (proxy === undefined) throw new Error(`no runner ${String(a.runner)}`);
@@ -336,9 +411,13 @@ export async function play(scenario: Scenario, fx: PlayFixtures, options: PlayOp
         }, awaitMs);
       }
       if (expect.rejected !== undefined) {
-        if (reply.event !== 'rejected' || reply.error !== expect.rejected) {
-          throw new Error(`enqueue ${alias}: expected a ${String(expect.rejected)} rejection, got ${JSON.stringify(reply)}`);
+        const said = `enqueue ${alias}: expected a ${String(expect.rejected)} rejection, got ${JSON.stringify(reply)}`;
+        // Refused with another error: no task either way, so the script goes on (a known entry's `rejected`).
+        if (reply.event === 'rejected' && reply.error !== expect.rejected) {
+          settled.push({ task: alias, want: String(expect.rejected), got: String(reply.error), what: 'rejected', line: said });
+          return;
         }
+        if (reply.event !== 'rejected') throw new Error(said);
         return;
       }
       if (reply.event !== 'enqueued') throw new Error(`enqueue ${alias}: ${JSON.stringify(reply)}`);
@@ -371,9 +450,14 @@ export async function play(scenario: Scenario, fx: PlayFixtures, options: PlayOp
       const id = await taskId(a.task, waitMs(a));
       const deadline = Date.now() + (waitMs(a));
       let state = await stateOf(id);
-      while (state !== a.state && Date.now() < deadline) {
+      const over = (): boolean => SETTLED.has(String(a.state)) && SETTLED.has(state); // settled elsewhere
+      while (state !== a.state && !over() && Date.now() < deadline) {
         await new Promise((r) => setTimeout(r, 25));
         state = await stateOf(id);
+      }
+      if (state !== a.state && (over() || (SETTLED.has(String(a.state)) && state === 'scheduled'))) {
+        settled.push({ task: String(a.task), want: String(a.state), got: state });
+        return;
       }
       if (state !== a.state) throw new Error(`task ${String(a.task)} is ${state}, not ${String(a.state)}, after ${waitMs(a)} ms`);
     },
@@ -395,7 +479,9 @@ export async function play(scenario: Scenario, fx: PlayFixtures, options: PlayOp
           reply = { event: 'sent', delivery: rows[0]!.status };
         } catch (error) {
           if ((error as { code?: string }).code !== 'RP003') throw error;
-          reply = { event: 'rejected', error: 'task_bound', bound: 'messages' }; // a send meets only the messages bound
+          // The bound the engine names in CONSTRAINT (E06's SDK rule 8), as a runner reads it.
+          const constraint = (error as { constraint?: string }).constraint;
+          reply = { event: 'rejected', error: 'task_bound', bound: constraint === 'max_task_messages' ? 'messages' : constraint === 'max_task_children' ? 'children' : null };
         }
       } else {
         reply = await runnerFor(a.via).request({ type: 'send', target, topic: String(a.topic), payload: toPlain(payload) }, awaitMs);
@@ -420,7 +506,7 @@ export async function play(scenario: Scenario, fx: PlayFixtures, options: PlayOp
     // A deterministic gate on a call the runner makes on its own schedule, such as a renewal (review F6).
     hold_call: async (a) => {
       const app = `conformance-${String(a.runner ?? 'A')}`;
-      recording.holdCall(app, String(a.call));
+      recording.holdCall(app, String(a.call), a.every === true);
       if (a.wait === false) return; // armed for whenever the call comes
       const deadline = Date.now() + (waitMs(a));
       while (!recording.holding(app)) {
@@ -428,8 +514,38 @@ export async function play(scenario: Scenario, fx: PlayFixtures, options: PlayOp
         await new Promise((r) => setTimeout(r, 10));
       }
     },
+    // With `call`, only that function's holds (round 10, item 3): a renewal released while the
+    // acknowledge_cancel it provokes stays held. Then until the calls it sent on have been answered,
+    // so the next clock step can't come while one still runs on the old time (setClock would wait
+    // only inFlightMs for it, and then fail the scenario).
     release_call: async (a) => {
-      recording.releaseCalls(`conformance-${String(a.runner ?? 'A')}`);
+      const app = `conformance-${String(a.runner ?? 'A')}`;
+      const fn = typeof a.call === 'string' ? a.call : undefined;
+      const from = recording.calls.length;
+      const released = recording.releaseCalls(app, fn);
+      if (fn === undefined || released === 0) return;
+      const pattern = new RegExp(`ripresa_v1"?\\s*\\.\\s*"?${fn}\\b`, 'i');
+      const deadline = Date.now() + waitMs(a);
+      while (recording.calls.slice(from).filter((c) => c.app === app && c.done && pattern.test(c.sql)).length < released) {
+        if (Date.now() > deadline) throw new Error(`runner ${String(a.runner ?? 'A')}: the ${released} ${fn} call(s) released weren't answered within ${waitMs(a)} ms`);
+        await new Promise((r) => setTimeout(r, 10));
+      }
+    },
+    // Review B3: until the runner was told the attempt's lease is lost (a renewal answered lost for
+    // it, or a call of it answered lease_lost), then `after_ms` more on the suite's clock: the
+    // moment from which TS-4's grace is over and the SDK may send nothing at all for the attempt.
+    await_told: async (a) => {
+      const id = await taskId(a.task, waitMs(a));
+      const app = `conformance-${String(a.runner ?? 'A')}`;
+      const epoch = String(num(a.attempt) ?? 1);
+      const deadline = Date.now() + waitMs(a);
+      let told: number | undefined;
+      while ((told = toldLost(recording.calls, signatures, app, id, epoch)) === undefined) {
+        if (Date.now() > deadline) throw new Error(`runner ${String(a.runner ?? 'A')} was not told within ${waitMs(a)} ms that ${String(a.task)}@${epoch} lost its lease`);
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      const rest = told + (num(a.after_ms) ?? 0) - Date.now();
+      if (rest > 0) await new Promise((r) => setTimeout(r, rest));
     },
     await_call: async (a) => {
       const from = recording.calls.length;
@@ -470,6 +586,12 @@ export async function play(scenario: Scenario, fx: PlayFixtures, options: PlayOp
         await session.query(`insert into ripresa.checkpoints (task_id, seq, kind, name, value, epoch, created_at)
           select t.id, $2, $3, $4, $5::jsonb, t.epoch, ripresa.now() from ripresa.tasks as t where t.id = $1
           on conflict (task_id, seq) do update set value = excluded.value`, [id, num(c.seq), String(c.kind), String(c.name), String(c.value)]);
+      }
+      // A resolved child wait's recorded row gone: a set of rows its record doesn't fit (E06, rule 7).
+      if (isObject(a.delete_wait_result ?? null)) {
+        const w = a.delete_wait_result as JsonObject;
+        const { rowCount } = await session.query('delete from ripresa.wait_results where task_id = $1 and seq = $2 and idx = $3', [id, num(w.seq), num(w.idx)]);
+        if (rowCount !== 1) throw new Error(`corrupt: ${String(a.task)} has no recorded row at seq ${num(w.seq)}, idx ${num(w.idx)}`);
       }
     },
     // Another writer of a task's checkpoint, for a first-write-wins race (review F12): the suite takes
@@ -552,6 +674,19 @@ export async function play(scenario: Scenario, fx: PlayFixtures, options: PlayOp
       continue;
     }
     const history = await readHistory(session, ids.get(alias), alias, effects, knownErrors, aliases);
+    // Review B4: what each declared catch received, live and on every replay, as the runner saw it,
+    // keeping the fields the scenario declares (a message only where the scenario chose it).
+    const caught = [...runners.values()]
+      .flatMap(({ runner }) => runner.events.filter((e) => e.event === 'caught' && aliases.get(e.task_id ?? '') === alias))
+      .flatMap((e) => {
+        const declared = declaredCatch(scenario, alias, e.op ?? -1);
+        if (declared === undefined) return [];
+        const got = isObject(fromPlain(e.error ?? null)) ? (fromPlain(e.error) as JsonObject) : {};
+        return [obj([['attempt', new Num(String(e.attempt))], ['op', new Num(String(e.op))], ['name', e.name ?? null],
+          ['error', obj(Object.keys(declared).sort().map((k) => [k, got[k] ?? null]))]])];
+      })
+      .sort((x, y) => Number((x.attempt as Num).text) - Number((y.attempt as Num).text) || Number((x.op as Num).text) - Number((y.op as Num).text));
+    if (caught.length > 0) history.caught = caught;
     if (scenario.ignore.trace === undefined) {
       history.producer_calls = traces.get(alias)?.producer ?? [];
       history.worker_calls = traces.get(alias)?.worker ?? [];
@@ -561,7 +696,7 @@ export async function play(scenario: Scenario, fx: PlayFixtures, options: PlayOp
   }
   // Long strings summarized (normalization.md, "Values", rule 5): a megabyte value is a length and a hash.
   const actual = summarizeLong(obj([['scenario', scenario.id], ['tasks', obj(tasks)]])) as JsonObject;
-  problems.push(...checkExpectations(scenario, actual));
+  const expectations = checkExpectations(scenario, actual);
   const { rows: violations } = await session.query<{ rule: string; id: string }>(STATE_PREDICATES);
   for (const v of violations) problems.push(`state predicate broken (T22): ${v.rule}, task ${aliases.get(v.id) ?? v.id}`);
   problems.push(...(await attemptRewrites(session, aliases)));
@@ -583,7 +718,11 @@ export async function play(scenario: Scenario, fx: PlayFixtures, options: PlayOp
     });
   }
   problems.push(...auditCalls(recording.calls, signatures, aliases, handlerDone));
-  return { problems, actual, events };
+  // Review B1: every SDK log record, message and fields, before anything is normalized.
+  const logs = [...events].flatMap(([label, list]) => logRecords(label, list));
+  problems.push(...auditLogs(logs, scenario));
+  const output = new Map([...runners].map(([label, { runner }]) => [label, runner.proc.output()]));
+  return { problems: [...problems, ...settled.map(settledLine), ...expectations], safety: problems, expectations, settled, actual, events, output, logs };
 }
 
 /**
@@ -662,11 +801,27 @@ export function checkExpectations(scenario: Scenario, actual: JsonObject): strin
         Object.entries(want as JsonObject).every(([k, v]) => canonical(summarizeLong(untag(v))) === canonical(got[i]![k] ?? null)));
       if (!ok) say('checkpoints', summarizeLong(expected.checkpoints), got);
     }
+    if (Array.isArray(expected.ledger)) {
+      // E08: what the task's transactional steps committed of their own SQL.
+      const got = (h.ledger as JsonObject[] | undefined) ?? [];
+      const ok = got.length === expected.ledger.length && expected.ledger.every((want, i) =>
+        Object.entries(want as JsonObject).every(([k, v]) => canonical(untag(v)) === canonical(got[i]![k] ?? null)));
+      if (!ok) say('ledger', expected.ledger, got);
+    }
     if (isObject(expected.effects ?? null)) {
       const got = (h.effects as JsonObject[] | undefined) ?? [];
       for (const [step, count] of Object.entries(expected.effects as JsonObject)) {
         const n = got.filter((e) => e.step === step).length;
         if (n !== num(count)) out.push(`${alias}: step ${step} ran ${n} time(s), expected ${canonical(count)}`);
+      }
+    }
+  }
+  // Review B4: every catch a runner reported, in any task, received what the scenario declares.
+    for (const [alias, h] of Object.entries(tasks)) {
+    for (const c of isObject(h) && Array.isArray(h.caught) ? h.caught.filter(isObject) : []) {
+      const declared = declaredCatch(scenario, alias, num(c.op) ?? -1);
+      if (declared !== undefined && canonical(obj(Object.keys(declared).sort().map((k) => [k, declared[k]!]))) !== canonical(c.error ?? null)) {
+        out.push(`${alias}: attempt ${canonical(c.attempt ?? null)}'s catch at op ${canonical(c.op ?? null)} (${String(c.name)}) received ${canonical(c.error ?? null)}, expected ${canonical(declared)}`);
       }
     }
   }

@@ -309,7 +309,7 @@ async def nap(ctx: Context, p: dict[str, Any]) -> str:
 @app.task("until", queue="flow")
 async def until(ctx: Context, p: dict[str, Any]) -> str:
     await ctx.step("before", lambda: fx(ctx, "before", "done"))
-    await ctx.sleep_until(datetime.fromisoformat(p["at"].replace("Z", "+00:00")))
+    await ctx.sleep_until(datetime.fromisoformat(p["at"]))
     await ctx.step("after", lambda: fx(ctx, "after", "done"))
     return "woke"
 
@@ -495,10 +495,17 @@ async def typed(ctx: Context, order: Order) -> Receipt:
 
 @app.task("bad_error", queue="basic")
 async def bad_error(ctx: Context, p: dict[str, Any]) -> None:
-    """An exception whose report needs cleaning: a NUL, a lone surrogate, or 160 KB of emoji."""
+    """An exception the value profile refuses (a NUL or a lone surrogate in its message), or whose
+    report must be cut (160 KB of emoji): non-retryable, or with ``retryable`` a plain exception."""
     fx(ctx, "bad_error", "done")
     messages = {"nul": "nul\0error", "surrogate": "lone \ud800 surrogate", "emoji": "😀" * 40_000}
+    if p.get("retryable"):
+        raise CardDeclined(messages[p["kind"]])
     raise ripresa.NonRetryable(messages[p["kind"]])
+
+
+class CardDeclined(Exception):
+    """A retryable exception of the application's own."""
 
 
 @app.task("big_result", queue="basic")

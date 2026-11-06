@@ -21,7 +21,6 @@
       "producer_calls": [],
       "worker_calls": [
         {"call":"claim","args":{"queue":"q"},"result":"t-big@1"},
-        {"call":"checkpoints"},
         {"call":"quarantine","lease":"t-big@1","args":{"reason":{"type":"undecodable_checkpoint"}},"result":"quarantined"}
       ]
     },
@@ -45,60 +44,71 @@
       "producer_calls": [],
       "worker_calls": [
         {"call":"claim","args":{"queue":"q"},"result":"t-frac@1"},
-        {"call":"checkpoints"},
         {"call":"quarantine","lease":"t-frac@1","args":{"reason":{"type":"undecodable_checkpoint"}},"result":"quarantined"}
       ]
     },
     "t-cp": {
       "state": "quarantined",
-      "epoch": 1,
-      "failures": 0,
+      "epoch": 2,
+      "failures": 1,
       "payload": null,
       "result": null,
       "error": {"type":"undecodable_checkpoint"},
       "transitions": [
         "enqueued ready",
         "ready → running (attempt 1)",
+        "running → scheduled",
+        "scheduled → ready",
+        "ready → running (attempt 2)",
         "running → quarantined"
       ],
       "attempts": [
-        {"attempt":1,"outcome":"quarantined","error":{"type":"undecodable_checkpoint"}}
+        {"attempt":1,"outcome":"failed","error":{"message":"not yet","type":"Flaky"}},
+        {"attempt":2,"outcome":"quarantined","error":{"type":"undecodable_checkpoint"}}
       ],
       "checkpoints": [
-        {"seq":0,"kind":"step","name":"reserve","value":{"ok":{"n":-9007199254740993,"note":"s3cr3t-cp"}},"attempt":0}
+        {"seq":0,"kind":"step","name":"reserve","value":{"ok":{"n":-9007199254740993,"note":"s3cr3t-cp"}},"attempt":1}
       ],
       "effects": [],
       "producer_calls": [],
       "worker_calls": [
         {"call":"claim","args":{"queue":"q"},"result":"t-cp@1"},
+        {"call":"fail","lease":"t-cp@1","args":{"error":{"message":"not yet","type":"Flaky"},"retryable":true},"result":"retry_scheduled"},
+        {"call":"claim","args":{"queue":"q"},"result":"t-cp@2"},
         {"call":"checkpoints"},
-        {"call":"quarantine","lease":"t-cp@1","args":{"reason":{"type":"undecodable_checkpoint"}},"result":"quarantined"}
+        {"call":"quarantine","lease":"t-cp@2","args":{"reason":{"type":"undecodable_checkpoint"}},"result":"quarantined"}
       ]
     },
     "t-env": {
       "state": "quarantined",
-      "epoch": 1,
-      "failures": 0,
+      "epoch": 2,
+      "failures": 1,
       "payload": null,
       "result": null,
       "error": {"type":"undecodable_checkpoint"},
       "transitions": [
         "enqueued ready",
         "ready → running (attempt 1)",
+        "running → scheduled",
+        "scheduled → ready",
+        "ready → running (attempt 2)",
         "running → quarantined"
       ],
       "attempts": [
-        {"attempt":1,"outcome":"quarantined","error":{"type":"undecodable_checkpoint"}}
+        {"attempt":1,"outcome":"failed","error":{"message":"not yet","type":"Flaky"}},
+        {"attempt":2,"outcome":"quarantined","error":{"type":"undecodable_checkpoint"}}
       ],
       "checkpoints": [
-        {"seq":0,"kind":"step","name":"reserve","value":{"neither":"s3cr3t-env"},"attempt":0}
+        {"seq":0,"kind":"step","name":"reserve","value":{"neither":"s3cr3t-env"},"attempt":1}
       ],
       "effects": [],
       "producer_calls": [],
       "worker_calls": [
         {"call":"claim","args":{"queue":"q"},"result":"t-env@1"},
+        {"call":"fail","lease":"t-env@1","args":{"error":{"message":"not yet","type":"Flaky"},"retryable":true},"result":"retry_scheduled"},
+        {"call":"claim","args":{"queue":"q"},"result":"t-env@2"},
         {"call":"checkpoints"},
-        {"call":"quarantine","lease":"t-env@1","args":{"reason":{"type":"undecodable_checkpoint"}},"result":"quarantined"}
+        {"call":"quarantine","lease":"t-env@2","args":{"reason":{"type":"undecodable_checkpoint"}},"result":"quarantined"}
       ]
     },
     "t-ok": {
@@ -121,7 +131,6 @@
       "producer_calls": [],
       "worker_calls": [
         {"call":"claim","args":{"queue":"q"},"result":"t-ok@1"},
-        {"call":"checkpoints"},
         {"call":"complete","lease":"t-ok@1","args":{"result":{"f":0.5,"m":-9007199254740991,"n":9007199254740991}},"result":"ok"}
       ]
     }

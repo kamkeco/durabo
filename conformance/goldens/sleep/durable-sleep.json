@@ -34,7 +34,6 @@
       ],
       "worker_calls": [
         {"call":"claim","args":{"queue":"q"},"result":"t1@1"},
-        {"call":"checkpoints"},
         {"call":"put_checkpoint","lease":"t1@1","args":{"kind":"step","name":"reserve","seq":0,"value":{"ok":{"seat":"12A"}}},"result":"stored"},
         {"call":"sleep","lease":"t1@1","args":{"delay_ms":60000,"name":"cool-off","seq":1},"result":"suspended"},
         {"call":"claim","args":{"queue":"q"},"result":"t1@2"},

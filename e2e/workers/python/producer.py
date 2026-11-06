@@ -8,7 +8,9 @@ producer.py decoding    PostgreSQL's input-decoding errors on a caller's connect
 producer.py decoding_debug   the same with debug_values: PostgreSQL's messages
 producer.py versions    timestamps from other SDKs, a step, a sleep and a typed result (any Python)
 producer.py hooks       a worker on the application's loop gives its executor and SIGTERM handler back
-producer.py migrate DSN install the engine when absent (exit 3 on a protocol mismatch)
+producer.py migrate DSN migrate(): install the engine when absent (exit 3 on a protocol mismatch)
+producer.py send TASK TOPIC PAYLOAD...   app.send: one in a transaction rolled back, then each
+                        payload (the first with the async API, the others with app.sync)
 """
 
 from __future__ import annotations
@@ -24,9 +26,10 @@ import shutil
 import signal
 import sys
 import tempfile
+import uuid
 from collections.abc import Awaitable, Callable
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -94,6 +97,33 @@ async def profile() -> dict[str, Any]:
         "delay_huge_float": lambda: task.enqueue({"a": 1}, delay=1e308),
         "delay_huge_int": lambda: task.enqueue({"a": 1}, delay=10**400),
         "minus_zeros_over": lambda: task.enqueue([-0.0] * (MAX_JSON_BYTES // 5 + 1)),  # type: ignore[arg-type]
+        # PY-3: every other argument check of the producer API raises the SDK's own error too.
+        "run_at_and_delay": lambda: task.enqueue({"a": 1}, run_at=datetime(2030, 1, 1, tzinfo=UTC), delay=1),
+        "run_at_and_delay_sync": lambda: _sync(
+            lambda: task.sync.enqueue({"a": 1}, run_at=datetime(2030, 1, 1, tzinfo=UTC), delay=1)
+        ),
+        "unknown_option": lambda: task.enqueue({"a": 1}, max_attemps=3),  # type: ignore[call-arg]
+        "retry_not_a_policy": lambda: task.enqueue({"a": 1}, retry={"kind": "none"}),  # type: ignore[typeddict-item]
+        "retry_kind": lambda: task.enqueue({"a": 1}, retry=ripresa.RetryPolicy(kind="later")),  # type: ignore[arg-type]
+        "retry_factor": lambda: task.enqueue({"a": 1}, retry=ripresa.RetryPolicy.exponential(factor="2")),  # type: ignore[arg-type]
+        "retry_seconds": lambda: task.enqueue({"a": 1}, retry=ripresa.RetryPolicy.fixed("1")),  # type: ignore[arg-type]
+        "headers_not_a_mapping": lambda: task.enqueue({"a": 1}, headers=["k"]),  # type: ignore[typeddict-item]
+        "enqueue_many_item": lambda: offline.enqueue_many([{"a": 1}]),  # type: ignore[list-item]
+        "enqueue_many_item_sync": lambda: _sync(lambda: offline.sync.enqueue_many([{"a": 1}])),  # type: ignore[list-item]
+        "result_task_id": lambda: offline.result("not-a-task-id"),
+        "cancel_task_id": lambda: offline.cancel(42),  # type: ignore[arg-type]
+        "info_task_id_sync": lambda: _sync(lambda: offline.sync.info("not-a-task-id")),
+        "result_timeout": lambda: offline.result(uuid.uuid4(), timeout=-1),
+        "result_timeout_sync": lambda: _sync(lambda: offline.sync.result(uuid.uuid4(), timeout=math.nan)),
+        # The deadlines option (contract section 5), validated as the engine validates it.
+        "deadline_negative": lambda: task.enqueue({"a": 1}, deadlines=ripresa.Deadlines(start=-1)),
+        "deadline_nan": lambda: task.enqueue({"a": 1}, deadlines=ripresa.Deadlines(run=math.nan)),
+        "deadline_text": lambda: task.enqueue({"a": 1}, deadlines=ripresa.Deadlines(total="1")),  # type: ignore[arg-type]
+        "deadline_century": lambda: task.enqueue(
+            {"a": 1}, deadlines=ripresa.Deadlines(progress=timedelta(days=36_501))
+        ),
+        "deadlines_mapping": lambda: task.enqueue({"a": 1}, deadlines={"start_ms": 1}),  # type: ignore[typeddict-item]
+        "deadline_sync": lambda: _sync(lambda: task.sync.enqueue({"a": 1}, deadlines=ripresa.Deadlines(start=-1))),
     }
     out: dict[str, Any] = {}
     for name, make in cases.items():
@@ -105,6 +135,11 @@ async def profile() -> dict[str, Any]:
         except BaseException as exc:  # noqa: BLE001 - reported to the test
             out[name] = {"error": type(exc).__name__, "message": str(exc)[:200]}
     return out
+
+
+async def _sync(call: Callable[[], Any]) -> Any:
+    """A call of the sync facade, for a table of coroutines: it raises before any round trip."""
+    return call()
 
 
 def _refusal(state: str, exc: BaseException | None) -> Any:
@@ -192,7 +227,7 @@ async def mapping() -> dict[str, Any]:
     seconds = timezone(timedelta(hours=1, seconds=30))
     ref = await add_async.enqueue({"a": 1, "b": 1}, queue="nobody", run_at=datetime(2030, 1, 1, tzinfo=seconds))
     info = await ref.info()
-    out["run_at"] = info.run_at.astimezone(timezone.utc).isoformat() if info and info.run_at else None
+    out["run_at"] = info.run_at.astimezone(UTC).isoformat() if info and info.run_at else None
     # Two injected serialization failures: the SDK's own call runs again; the caller's doesn't.
     async with await psycopg.AsyncConnection.connect(dsn, autocommit=True) as admin:
         await admin.execute("create sequence public.flaky_seq")
@@ -330,11 +365,31 @@ async def versions() -> dict[str, Any]:
     for name, text in texts.items():
         out[name] = await (await when.enqueue(text)).result(timeout=30)  # type: ignore[arg-type]
     out["sum"] = (await (await add_async.enqueue({"a": 2, "b": 3})).result(timeout=30))["sum"]
-    at = (datetime.now(timezone.utc) + timedelta(seconds=1)).isoformat().replace("+00:00", "Z")
+    at = (datetime.now(UTC) + timedelta(seconds=1)).isoformat().replace("+00:00", "Z")
     out["until"] = await (await until.enqueue({"at": at})).result(timeout=30)
-    order = Order("o-2", 5, datetime(2026, 1, 1, tzinfo=timezone.utc))
+    order = Order("o-2", 5, datetime(2026, 1, 1, tzinfo=UTC))
     out["typed"] = (await (await typed.enqueue(order)).result(timeout=30)).total
     await app.close()
+    return out
+
+
+async def deadlines() -> dict[str, Any]:
+    """The deadlines enqueue option (contract section 5), on a queue no worker serves: through
+    enqueue, enqueue_many and the sync facade, and a task without it. The test reads the rows."""
+    every = ripresa.Deadlines(start=1.5, run=2.0005, total=timedelta(minutes=1), progress=0.25)
+    out: dict[str, Any] = {}
+    out["every"] = str((await add_async.enqueue({"a": 1, "b": 1}, queue="deadlines_nobody", deadlines=every)).task_id)
+    many = await app.enqueue_many(
+        [add_async.item({"a": 2, "b": 2}, queue="deadlines_nobody", deadlines=ripresa.Deadlines(total=10))]
+    )
+    out["total"] = str(many[0].task_id)
+    start = ripresa.Deadlines(start=timedelta(seconds=3))
+    out["start_sync"] = str(add_sync.sync.enqueue({"a": 3, "b": 3}, queue="deadlines_nobody", deadlines=start).task_id)
+    out["none"] = str(
+        (await add_async.enqueue({"a": 4, "b": 4}, queue="deadlines_nobody", deadlines=ripresa.Deadlines())).task_id
+    )
+    await app.close()
+    app.sync.close()
     return out
 
 
@@ -346,9 +401,7 @@ async def api() -> dict[str, Any]:
     again = await add_async.enqueue({"a": 9, "b": 9}, idempotency_key="k-1")
     out["idempotency"] = {"same": first.task_id == again.task_id, "created": [first.created, again.created]}
     out["sync_result"] = add_sync.sync.enqueue({"a": 20, "b": 22}).result(timeout=15)
-    receipt = await (await typed.enqueue(Order("o-1", 21, datetime(2026, 1, 1, tzinfo=timezone.utc)))).result(
-        timeout=15
-    )
+    receipt = await (await typed.enqueue(Order("o-1", 21, datetime(2026, 1, 1, tzinfo=UTC)))).result(timeout=15)
     out["typed"] = {"class": type(receipt).__name__, "total": receipt.total, "lines": receipt.lines}
     try:
         await (await fails.enqueue({"non_retryable": True})).result(timeout=15)
@@ -373,7 +426,7 @@ async def api() -> dict[str, Any]:
 
 def migrate(dsn: str) -> int:
     try:
-        installed = ripresa.App(dsn).sync.migrate()
+        installed = ripresa.App(dsn).sync.migrate().installed
     except ripresa.ProtocolMismatch as exc:
         print(json.dumps({"error": "ProtocolMismatch", "message": str(exc)}))
         return 3
@@ -400,7 +453,7 @@ def migrate_retry(dsn: str, mode: str) -> int:
         with psycopg.connect(dsn, autocommit=True) as admin:
             admin.execute("create sequence public.migrate_probe")
         app = ripresa.App(dsn, sql_dir=tmp)
-        installed = asyncio.run(app.migrate()) if mode == "async" else app.sync.migrate()
+        installed = (asyncio.run(app.migrate()) if mode == "async" else app.sync.migrate()).installed
         with psycopg.connect(dsn, autocommit=True) as admin:
             row = admin.execute("select last_value from public.migrate_probe").fetchone()
             admin.execute("drop schema ripresa cascade; drop schema ripresa_v1 cascade")
@@ -418,10 +471,80 @@ def migrate_retry(dsn: str, mode: str) -> int:
     return 0
 
 
+async def refused_protocol() -> dict[str, Any]:
+    """Against a hello that raises RP002 (Astra's audit, PYA-B1): each producer call raises
+    ProtocolMismatch before its statement, the async and sync pools' and the caller's connection's
+    (in the caller's transaction, which stays open and uncommitted)."""
+    out: dict[str, Any] = {}
+
+    def name(exc: BaseException) -> str:
+        return type(exc).__name__
+
+    try:
+        await add_async.enqueue({"a": 1, "b": 2})
+        out["async"] = "enqueued"
+    except Exception as exc:  # noqa: BLE001 - reported to the test
+        out["async"] = name(exc)
+    try:
+        add_async.sync.enqueue({"a": 1, "b": 2})
+        out["sync"] = "enqueued"
+    except Exception as exc:  # noqa: BLE001 - reported to the test
+        out["sync"] = name(exc)
+    async with await psycopg.AsyncConnection.connect(os.environ["RIPRESA_DSN"]) as conn:
+        try:
+            await add_async.enqueue({"a": 1, "b": 2}, conn=conn)
+            out["caller"] = "enqueued"
+        except Exception as exc:  # noqa: BLE001 - reported to the test
+            out["caller"] = name(exc)
+        out["caller_status"] = conn.info.transaction_status.name
+        await conn.rollback()
+    try:
+        await app.info(uuid.uuid4())
+        out["info"] = "answered"
+    except Exception as exc:  # noqa: BLE001 - reported to the test
+        out["info"] = name(exc)
+    await app.close()
+    app.sync.close()
+    return out
+
+
+def _send_result(sent: ripresa.SendResult) -> dict[str, Any]:
+    return {"task_id": None if sent.task_id is None else str(sent.task_id), "delivery": sent.delivery}
+
+
+def _send_error(exc: Exception) -> dict[str, Any]:
+    return {"name": type(exc).__name__, "bound": getattr(exc, "bound", None), "message": str(exc)}
+
+
+async def send(task: str, topic: str, payloads: list[str]) -> dict[str, Any]:
+    """E06's producer send (rule 12): inside the caller's transaction, rolled back (the message is
+    unsent), then each payload for real, the first with the async API, the others with app.sync."""
+    async with await psycopg.AsyncConnection.connect(os.environ["RIPRESA_DSN"]) as conn:
+        rolled_back = _send_result(await app.send(task, topic, json.loads(payloads[0]), conn=conn))
+        await conn.rollback()
+    results: list[dict[str, Any]] = []
+    for i, payload in enumerate(payloads):
+        try:
+            if i == 0:
+                sent = await app.send({"task_id": task}, topic, json.loads(payload))
+            else:
+                sent = await asyncio.to_thread(app.sync.send, task, topic, json.loads(payload))
+            results.append(_send_result(sent))
+        except ripresa.RipresaError as exc:
+            results.append(_send_error(exc))
+    await app.close()
+    if len(payloads) > 1:
+        app.sync.close()
+    return {"rolled_back": rolled_back, "results": results}
+
+
 def main() -> int:
     command = sys.argv[1]
     if command == "migrate":
         return migrate(sys.argv[2])
+    if command == "send":
+        print(json.dumps(asyncio.run(send(sys.argv[2], sys.argv[3], sys.argv[4:]))))
+        return 0
     if command == "migrate_retry":
         return migrate_retry(sys.argv[2], sys.argv[3])
     scenarios = {
@@ -433,6 +556,8 @@ def main() -> int:
         "decoding_debug": decoding_debug,
         "versions": versions,
         "hooks": hooks,
+        "refused_protocol": refused_protocol,
+        "deadlines": deadlines,
     }
     scenario = scenarios[command]
     print(json.dumps(asyncio.run(scenario()), default=str))

@@ -1,0 +1,39 @@
+{
+  "scenario": "transactions/lost-commit-answer",
+  "tasks": {
+    "t1": {
+      "state": "succeeded",
+      "epoch": 1,
+      "failures": 0,
+      "payload": null,
+      "result": {"debit":{"balance":90}},
+      "error": null,
+      "transitions": [
+        "enqueued ready",
+        "ready → running (attempt 1)",
+        "running → succeeded"
+      ],
+      "attempts": [
+        {"attempt":1,"outcome":"succeeded"}
+      ],
+      "checkpoints": [
+        {"seq":0,"kind":"transaction","name":"debit","value":{"ok":{"balance":90}},"attempt":1}
+      ],
+      "ledger": [
+        {"name":"debit","attempt":1,"value":{"amount":10}}
+      ],
+      "effects": [
+        {"step":"debit","op":0,"attempt":1}
+      ],
+      "producer_calls": [
+        {"call":"enqueue","args":{"options":{},"payload":null,"queue":"q","task":"job"},"result":"created"}
+      ],
+      "worker_calls": [
+        {"call":"claim","args":{"queue":"q"},"result":"t1@1"},
+        {"call":"transaction_checkpoint","lease":"t1@1","args":{"name":"debit","seq":0,"value":{"ok":{"balance":90}}},"result":"stored"},
+        {"call":"transaction_checkpoint","lease":"t1@1","args":{"name":"debit","seq":0,"value":{"ok":{"balance":90}}},"result":"exists","rolled_back":true},
+        {"call":"complete","lease":"t1@1","args":{"result":{"debit":{"balance":90}}},"result":"ok"}
+      ]
+    }
+  }
+}

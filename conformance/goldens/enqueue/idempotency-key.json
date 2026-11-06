@@ -25,7 +25,6 @@
       ],
       "worker_calls": [
         {"call":"claim","args":{"queue":"q"},"result":"t1@1"},
-        {"call":"checkpoints"},
         {"call":"complete","lease":"t1@1","args":{"result":"once"},"result":"ok"}
       ]
     },

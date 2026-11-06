@@ -13,7 +13,7 @@ import { appendFileSync } from 'node:fs';
 import pg from 'pg';
 
 import type { TestDb } from '../fixtures/db.ts';
-import { backendPidOf, closeConnection, stopBackend } from './backends.ts';
+import { backendPidOf, closeConnection, destroySocket, stopBackend } from './backends.ts';
 import { EVIDENCE, type EvidenceSource } from './evidence.ts';
 import { INVARIANTS } from './invariant-catalog.ts';
 import { settlesWithin, sleep, within } from './wait.ts';
@@ -35,6 +35,19 @@ export const TEARDOWN_STATEMENT_TIMEOUT_MS = 10_000;
 export const TEARDOWN_BUDGET_MS = 25_000;
 /** No query starts with less than this left of the check's budget. */
 const MIN_QUERY_MS = 100;
+/**
+ * The client-side deadline, this long past the check's hard end (`budgetMs`): a query the server
+ * hasn't ended by then (it acted late on its statement_timeout) is stopped from a control connection.
+ */
+export const HARD_END_MARGIN_MS = 1_000;
+/**
+ * How the client-side deadline stops it: a cancel, then a terminate, each from a control connection
+ * with this deadline and followed by HARD_STOP_GRACE_MS for the query to end, then the socket
+ * dropped on the client's side. At most about 2 × (1,000 + 500) ms, so the teardown check ends by
+ * TEARDOWN_BUDGET_MS + HARD_END_MARGIN_MS + 3 s (29 s), inside the framework's 30 s.
+ */
+const HARD_STOP_SIGNAL_TIMEOUT_MS = 1_000;
+const HARD_STOP_GRACE_MS = 500;
 const OPT_OUT_HINT =
   "A test that leaves such data on purpose opts out of the teardown check, saying why: invariants.optOut('<why>', ['<id>']) (e2e/README.md, invariants).";
 const CONNECT_TIMEOUT_MS = 10_000;
@@ -94,6 +107,11 @@ export interface InvariantReport {
   /** The violated and broken (error) invariants. */
   readonly failures: readonly InvariantResult[];
   readonly ok: boolean;
+  /**
+   * How the client-side deadline (`controlUrl`) stopped a query the server ran past the hard end:
+   * the client's connection may be gone then, so release it with an error.
+   */
+  readonly stopped?: string;
 }
 
 export interface CheckOptions {
@@ -131,6 +149,15 @@ export interface CheckOptions {
   readonly unchecked?: 'skipped' | 'error';
   /** Abandons the check: once it aborts no query starts, and the check rejects with no verdict. */
   readonly signal?: AbortSignal;
+  /**
+   * With `budgetMs`, the URL of the checked database for a client-side deadline at the hard end plus
+   * HARD_END_MARGIN_MS (review 5 N1): a query the server still runs then, because it acted late on
+   * its statement_timeout, is cancelled, then its backend terminated, each from a control connection
+   * (stopBackend), then its socket dropped. Its invariant is 'error' (or 'violated', if a query of it
+   * already returned rows), the rest go unchecked, and the client's connection is gone: release it
+   * with an error. Default: no client-side deadline.
+   */
+  readonly controlUrl?: string;
 }
 
 /** Evaluates `invariants` against the database at `url`, on one snapshot. */
@@ -148,6 +175,24 @@ export async function checkInvariants(
   const selected = options.only === undefined ? invariants : invariants.filter((inv) => options.only?.includes(inv.id));
   const results: InvariantResult[] = [];
   signal?.throwIfAborted();
+  // The client-side deadline (`controlUrl`, review 5 N1): the violation query in flight at the hard
+  // end plus HARD_END_MARGIN_MS is stopped from a control connection; `stopping` says how.
+  let inFlight: Promise<unknown> | undefined;
+  let stopping: Promise<string> | undefined;
+  const controlUrl = options.controlUrl;
+  const timer = hardEnd === undefined || controlUrl === undefined ? undefined : setTimeout(() => {
+    const running = inFlight;
+    if (running === undefined) return; // between queries: no query starts past the hard end anyway
+    const pid = backendPidOf(client);
+    stopping = (pid === undefined ? Promise.resolve('unresponsive' as const) : stopBackend(controlUrl, pid, running, HARD_STOP_GRACE_MS, { timeoutMs: HARD_STOP_SIGNAL_TIMEOUT_MS }))
+      .catch(() => 'unresponsive' as const)
+      .then((how) => {
+        if (how === 'unresponsive') destroySocket(client);
+        return how === 'cancelled' ? 'cancelled from a control connection'
+          : how === 'terminated' ? 'cancelled, then its backend terminated, from a control connection'
+          : 'cancelled and terminated in vain from a control connection, then its socket dropped';
+      });
+  }, hardEnd - Date.now() + HARD_END_MARGIN_MS);
   await client.query('begin isolation level repeatable read read only');
   try {
     if (lockTimeoutMs !== undefined) {
@@ -215,13 +260,25 @@ export async function checkInvariants(
         const query = violations.trim().replace(/;+\s*$/, '');
         await client.query('savepoint invariant');
         try {
-          const result = await client.query(`select * from (\n${query}\n) as violations limit ${sampleRows + 1}`);
+          const running = client.query(`select * from (\n${query}\n) as violations limit ${sampleRows + 1}`);
+          inFlight = running;
+          const result = await running.finally(() => {
+            inFlight = undefined;
+          });
+          if (stopping !== undefined) throw new Error('stopped from the client'); // its connection may be gone
           await client.query('release savepoint invariant');
           rows.push(...result.rows.map((row) => (queries.length > 1 ? { check: index + 1, ...row } : row)));
           if (result.rows.length > 0) violated.push(named);
         } catch (error) {
           // Cancelled because the check was abandoned: no verdict on this invariant.
           if (signal?.aborted) throw error;
+          if (stopping !== undefined) {
+            // The server ran it past the hard end: no verdict, and nothing more on this connection.
+            const why = `did not finish ${HARD_END_MARGIN_MS} ms past the check's hard end (its ${budgetMs} ms budget), so it was ${await stopping}`;
+            failure = { reason: `${queries.length > 1 ? `check ${index + 1}: ` : ''}${why}`, query: named };
+            halted = `the check was stopped ${HARD_END_MARGIN_MS} ms past its ${budgetMs} ms budget`;
+            break;
+          }
           await client.query('rollback to savepoint invariant');
           const err = error as Error & { code?: string };
           const timedOut = err.code === '57014' && due.ms !== undefined && /statement timeout/.test(err.message);
@@ -256,9 +313,14 @@ export async function checkInvariants(
     }
     signal?.throwIfAborted();
     const failures = results.filter((r) => r.status === 'violated' || r.status === 'error');
-    return { at, results, failures, ok: failures.length === 0 };
+    return { at, results, failures, ok: failures.length === 0, ...(stopping === undefined ? {} : { stopped: await stopping }) };
   } finally {
-    await client.query('rollback');
+    clearTimeout(timer);
+    // After the client-side deadline the connection may be gone (the report says why): the rollback
+    // is tried, briefly.
+    const rollback = client.query('rollback');
+    if (stopping === undefined) await rollback;
+    else await settlesWithin(rollback.catch(() => {}), HARD_STOP_GRACE_MS);
   }
 }
 
@@ -266,14 +328,17 @@ export async function checkInvariants(
  * The teardown check's options, `spentMs` into the fixture's teardown: each query within
  * TEARDOWN_STATEMENT_TIMEOUT_MS and waiting at most TEARDOWN_LOCK_TIMEOUT_MS for a lock, none
  * running past what is left of TEARDOWN_BUDGET_MS, and every invariant it couldn't check (a
- * relation it requires is missing, or the check stopped before it) an error.
+ * relation it requires is missing, or the check stopped before it) an error. With `controlUrl`, the
+ * checked database's URL, a query the server runs past that hard end is stopped from the client
+ * HARD_END_MARGIN_MS later (review 5 N1).
  */
-export function teardownCheckOptions(spentMs = 0): CheckOptions {
+export function teardownCheckOptions(spentMs = 0, controlUrl?: string): CheckOptions {
   return {
     statementTimeoutMs: TEARDOWN_STATEMENT_TIMEOUT_MS,
     lockTimeoutMs: TEARDOWN_LOCK_TIMEOUT_MS,
     budgetMs: Math.max(0, TEARDOWN_BUDGET_MS - spentMs),
     unchecked: 'error',
+    ...(controlUrl === undefined ? {} : { controlUrl }),
   };
 }
 
@@ -513,7 +578,8 @@ export class InvariantChecks implements EvidenceSource {
   /**
    * Checks the test's database against the catalog, less the opt-outs, on one snapshot, with
    * teardownCheckOptions(): no query runs past TEARDOWN_BUDGET_MS from `since` (the start of the
-   * fixture's teardown; by default now), and an invariant it couldn't check fails it. Throws
+   * fixture's teardown; by default now), a query the server runs past it anyway is stopped from a
+   * control connection HARD_END_MARGIN_MS later, and an invariant it couldn't check fails it. Throws
    * InvariantViolation, naming each failing invariant, its queries and their rows, unless all
    * hold. With RIPRESA_E2E_CATALOG_LOG set to a file, appends a JSON line with the check's time to it.
    */
@@ -522,11 +588,12 @@ export class InvariantChecks implements EvidenceSource {
     if (invariants.length === 0) return undefined;
     const started = performance.now();
     const client = await this.#db.pool.connect();
-    let report: InvariantReport;
+    let report: InvariantReport | undefined;
     try {
-      report = await checkInvariants(client, invariants, teardownCheckOptions(Date.now() - since));
+      report = await checkInvariants(client, invariants, teardownCheckOptions(Date.now() - since, this.#db.directUrl));
     } finally {
-      client.release();
+      // A connection the client-side deadline stopped may be gone: the pool drops it.
+      client.release(report?.stopped === undefined ? undefined : new Error(`the teardown check's query was ${report.stopped}`));
     }
     const log = process.env['RIPRESA_E2E_CATALOG_LOG'];
     if (log !== undefined && log !== '') {

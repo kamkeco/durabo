@@ -19,7 +19,8 @@ sha256() { if command -v sha256sum >/dev/null; then sha256sum "$@"; else shasum 
 
 if [ -f "$root/sdk/python/pyproject.toml" ]; then
   echo '== sdk/python'
-  (cd "$root/sdk/python" && uv build --quiet --out-dir "$out/python")
+  # With the engine's bundle and install files inside the package (see the script).
+  "$root/sdk/python/scripts/build.sh" "$out/python"
 else
   echo 'skip: sdk/python (not present yet)'
 fi

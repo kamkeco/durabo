@@ -1,0 +1,77 @@
+{
+  "scenario": "transactions/values-stay-out-of-logs",
+  "tasks": {
+    "t1": {
+      "state": "succeeded",
+      "epoch": 2,
+      "failures": 0,
+      "payload": {"n":4242420001,"order":"s3cr3t-tx-order"},
+      "result": {"credit":{"ref":"s3cr3t-tx-ref","total":4242420030},"debit":{"balance":4242420090}},
+      "error": null,
+      "transitions": [
+        "enqueued ready",
+        "ready → running (attempt 1)",
+        "running → scheduled",
+        "scheduled → ready",
+        "ready → running (attempt 2)",
+        "running → succeeded"
+      ],
+      "attempts": [
+        {"attempt":1,"outcome":"suspended"},
+        {"attempt":2,"outcome":"succeeded"}
+      ],
+      "checkpoints": [
+        {"seq":0,"kind":"transaction","name":"debit","value":{"ok":{"balance":4242420090}},"attempt":1},
+        {"seq":1,"kind":"transaction","name":"credit","value":{"ok":{"ref":"s3cr3t-tx-ref","total":4242420030}},"attempt":1},
+        {"seq":2,"kind":"sleep","name":"nap","value":{"wake_at":"2030-01-05T21:50:42.000000Z"},"attempt":1}
+      ],
+      "ledger": [
+        {"name":"debit","attempt":1,"value":{"account":"s3cr3t-tx-account","amount":4242420010}},
+        {"name":"credit","attempt":1,"value":{"amount":4242420020}}
+      ],
+      "effects": [
+        {"step":"debit","op":0,"attempt":1},
+        {"step":"credit","op":1,"attempt":1}
+      ],
+      "producer_calls": [
+        {"call":"enqueue","args":{"options":{},"payload":{"n":4242420001,"order":"s3cr3t-tx-order"},"queue":"q","task":"job"},"result":"created"}
+      ],
+      "worker_calls": [
+        {"call":"claim","args":{"queue":"q"},"result":"t1@1"},
+        {"call":"transaction_checkpoint","lease":"t1@1","args":{"name":"debit","seq":0,"value":{"ok":{"balance":4242420090}}},"result":"stored"},
+        {"call":"transaction_checkpoint","lease":"t1@1","args":{"name":"debit","seq":0,"value":{"ok":{"balance":4242420090}}},"result":"exists","rolled_back":true},
+        {"call":"transaction_checkpoint","lease":"t1@1","args":{"name":"credit","seq":1,"value":{"ok":{"ref":"s3cr3t-tx-ref","total":4242420030}}},"result":"stored"},
+        {"call":"sleep","lease":"t1@1","args":{"delay_ms":424242000,"name":"nap","seq":2},"result":"suspended"},
+        {"call":"claim","args":{"queue":"q"},"result":"t1@2"},
+        {"call":"checkpoints"},
+        {"call":"complete","lease":"t1@2","args":{"result":{"credit":{"ref":"s3cr3t-tx-ref","total":4242420030},"debit":{"balance":4242420090}}},"result":"ok"}
+      ]
+    },
+    "d1": {
+      "state": "succeeded",
+      "epoch": 1,
+      "failures": 0,
+      "payload": {"decoy":"s3cr3t-decoy-1"},
+      "result": {"decoy":"s3cr3t-decoy-result"},
+      "error": null,
+      "transitions": [
+        "enqueued scheduled",
+        "scheduled → ready",
+        "ready → running (attempt 1)",
+        "running → succeeded"
+      ],
+      "attempts": [
+        {"attempt":1,"outcome":"succeeded"}
+      ],
+      "checkpoints": [],
+      "effects": [],
+      "producer_calls": [
+        {"call":"enqueue","args":{"options":{"delay_ms":86400000},"payload":{"decoy":"s3cr3t-decoy-1"},"queue":"q","task":"decoy"},"result":"created"}
+      ],
+      "worker_calls": [
+        {"call":"claim","args":{"queue":"q"},"result":"d1@1"},
+        {"call":"complete","lease":"d1@1","args":{"result":{"decoy":"s3cr3t-decoy-result"}},"result":"ok"}
+      ]
+    }
+  }
+}

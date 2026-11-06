@@ -19,7 +19,6 @@
       ],
       "worker_calls": [
         {"call":"claim","args":{"queue":"q"},"result":"t1@1"},
-        {"call":"checkpoints"},
         {"call":"complete","lease":"t1@1","args":{"result":{"try":1}},"result":"ok"}
       ]
     },
@@ -51,7 +50,6 @@
       ],
       "worker_calls": [
         {"call":"claim","args":{"queue":"q"},"result":"t4@1"},
-        {"call":"checkpoints"},
         {"call":"complete","lease":"t4@1","args":{"result":{"try":4}},"result":"ok"}
       ]
     }

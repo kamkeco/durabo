@@ -4,7 +4,113 @@
       "name": "sql",
       "description": "The SQL reference runner: a worker calling the ripresa_v1 functions directly, with no SDK",
       "command": ["node", "e2e/tests/conformance/runners/sql/main.ts"],
-      "reference": true
+      "reference": true,
+      "duration_unit": "ms"
+    },
+    {
+      "name": "typescript",
+      "description": "The TypeScript SDK's runner: the scenarios on the SDK's public API, a worker of sdk/typescript",
+      "command": ["node", "e2e/workers/typescript/conformance.ts"],
+      "reference": false,
+      "duration_unit": "ms",
+      "requires": "sdk/typescript/node_modules/pg/package.json",
+      "sdk": "sdk/typescript/package.json",
+      "pending": {
+        "transactions/cancelled-during-step": "E08: main's TypeScript SDK has no ctx.transaction (TypeScript round 10's, paused until 1.1)",
+        "transactions/commit-together": "E08: main's TypeScript SDK has no ctx.transaction (TypeScript round 10's, paused until 1.1)",
+        "transactions/failure-rolls-back": "E08: main's TypeScript SDK has no ctx.transaction (TypeScript round 10's, paused until 1.1)",
+        "transactions/kill-after-checkpoint": "E08: main's TypeScript SDK has no ctx.transaction (TypeScript round 10's, paused until 1.1)",
+        "transactions/lost-commit-answer": "E08: main's TypeScript SDK has no ctx.transaction (TypeScript round 10's, paused until 1.1)",
+        "transactions/values-stay-out-of-logs": "E08: main's TypeScript SDK has no ctx.transaction (TypeScript round 10's, paused until 1.1)",
+        "replay/no-seq-after-handler-cancel": "contract section 6, item 19(c): a TypeScript handler can't cancel a durable call while it runs (ctx.step takes no signal of the handler's own), so it has no cancellation of its own to make (round 10, item 4)",
+        "fencing/late-claim-reply-dropped": "contract section 6, item 5: the SDK's client-side query timeout (0.9 × lease / 3, conn.ts workerLimits) gives up on a claim held longer and claims again at once, so a held claim can't reach it more than half a lease after it was sent; its guard (worker.ts #late) is for a reply processed late, which a blocked event loop would make (round 10, item 4)"
+      },
+      "known": [
+        {
+          "id": "TS-1", "scenario": "codec/malformed-stored-values", "task": "t-big",
+          "why": "The SDK decodes a claimed payload and a stored checkpoint through doubles (worker.ts, the claim and history decoding): an unsafe fraction rounds into range and the task runs (t-frac), and an unsafe integer is refused late, failing the task as value_profile instead of quarantining it as undecodable_checkpoint (t-big, t-cp). Contract section 4 and section 6 step 6. TypeScript round 10, now 1.1.",
+          "differences": [
+            {"path":"state","expected":"quarantined","actual":"failed"},
+            {"path":"failures","expected":0,"actual":1},
+            {"path":"error","expected":{"type":"undecodable_checkpoint"},"actual":{"type":"value_profile"}},
+            {"path":"transitions[2]","expected":"running → quarantined","actual":"running → failed"},
+            {"path":"attempts[0]","expected":{"attempt":1,"outcome":"quarantined","error":{"type":"undecodable_checkpoint"}},"actual":{"attempt":1,"outcome":"failed","error":{"type":"value_profile"}}},
+            {"path":"worker_calls[1]","expected":{"call":"quarantine","lease":"t-big@1","args":{"reason":{"type":"undecodable_checkpoint"}},"result":"quarantined"},"actual":{"call":"fail","lease":"t-big@1","args":{"error":{"type":"value_profile"},"retryable":false},"result":"failed"}}
+          ]
+        },
+        {
+          "id": "TS-1", "scenario": "codec/malformed-stored-values", "task": "t-frac",
+          "why": "The SDK decodes a claimed payload and a stored checkpoint through doubles (worker.ts, the claim and history decoding): an unsafe fraction rounds into range and the task runs (t-frac), and an unsafe integer is refused late, failing the task as value_profile instead of quarantining it as undecodable_checkpoint (t-big, t-cp). Contract section 4 and section 6 step 6. TypeScript round 10, now 1.1.",
+          "differences": [
+            {"path":"state","expected":"quarantined","actual":"succeeded"},
+            {"path":"result","expected":null,"actual":{"n":9007199254740991,"note":"s3cr3t-frac"}},
+            {"path":"error","expected":{"type":"undecodable_checkpoint"},"actual":null},
+            {"path":"transitions[2]","expected":"running → quarantined","actual":"running → succeeded"},
+            {"path":"attempts[0]","expected":{"attempt":1,"outcome":"quarantined","error":{"type":"undecodable_checkpoint"}},"actual":{"attempt":1,"outcome":"succeeded"}},
+            {"path":"worker_calls[1]","expected":{"call":"quarantine","lease":"t-frac@1","args":{"reason":{"type":"undecodable_checkpoint"}},"result":"quarantined"},"actual":{"call":"complete","lease":"t-frac@1","args":{"result":{"n":9007199254740991,"note":"s3cr3t-frac"}},"result":"ok"}}
+          ]
+        },
+        {
+          "id": "TS-1", "scenario": "codec/malformed-stored-values", "task": "t-cp",
+          "why": "The SDK decodes a claimed payload and a stored checkpoint through doubles (worker.ts, the claim and history decoding): an unsafe fraction rounds into range and the task runs (t-frac), and an unsafe integer is refused late, failing the task as value_profile instead of quarantining it as undecodable_checkpoint (t-big, t-cp). Contract section 4 and section 6 step 6. TypeScript round 10, now 1.1.",
+          "differences": [
+            {"path":"state","expected":"quarantined","actual":"failed"},
+            {"path":"failures","expected":1,"actual":2},
+            {"path":"error","expected":{"type":"undecodable_checkpoint"},"actual":{"type":"value_profile"}},
+            {"path":"transitions[5]","expected":"running → quarantined","actual":"running → failed"},
+            {"path":"attempts[1]","expected":{"attempt":2,"outcome":"quarantined","error":{"type":"undecodable_checkpoint"}},"actual":{"attempt":2,"outcome":"failed","error":{"type":"value_profile"}}},
+            {"path":"worker_calls[4]","expected":{"call":"quarantine","lease":"t-cp@2","args":{"reason":{"type":"undecodable_checkpoint"}},"result":"quarantined"},"actual":{"call":"fail","lease":"t-cp@2","args":{"error":{"type":"value_profile"},"retryable":false},"result":"failed"}}
+          ]
+        },
+        {
+          "id": "TS-2", "scenario": "codec/size-bound", "task": "t-step-over",
+          "why": "A step value the value profile refuses fails the task as NonRetryableError instead of the SDK's value_profile error (context.ts wraps the refusal). Contract section 6 item 17, normalization.md rule 3. TypeScript round 10, now 1.1.",
+          "differences": [
+            {"path":"error","expected":{"type":"value_profile"},"actual":{"type":"NonRetryableError"}},
+            {"path":"attempts[0]","expected":{"attempt":1,"outcome":"failed","error":{"type":"value_profile"}},"actual":{"attempt":1,"outcome":"failed","error":{"type":"NonRetryableError"}}},
+            {"path":"worker_calls[1]","expected":{"call":"fail","lease":"t-step-over@1","args":{"error":{"type":"value_profile"},"retryable":false},"result":"failed"},"actual":{"call":"fail","lease":"t-step-over@1","args":{"error":{"type":"NonRetryableError"},"retryable":false},"result":"failed"}}
+          ]
+        },
+        {
+          "id": "TS-2", "scenario": "codec/results-out-of-profile", "task": "t-step",
+          "why": "A step value the value profile refuses fails the task as NonRetryableError instead of the SDK's value_profile error (context.ts wraps the refusal). Contract section 6 item 17, normalization.md rule 3. TypeScript round 10, now 1.1.",
+          "differences": [
+            {"path":"error","expected":{"type":"value_profile"},"actual":{"type":"NonRetryableError"}},
+            {"path":"attempts[0]","expected":{"attempt":1,"outcome":"failed","error":{"type":"value_profile"}},"actual":{"attempt":1,"outcome":"failed","error":{"type":"NonRetryableError"}}},
+            {"path":"worker_calls[1]","expected":{"call":"fail","lease":"t-step@1","args":{"error":{"type":"value_profile"},"retryable":false},"result":"failed"},"actual":{"call":"fail","lease":"t-step@1","args":{"error":{"type":"NonRetryableError"},"retryable":false},"result":"failed"}}
+          ]
+        },
+        {
+          "id": "TS-2", "scenario": "codec/results-out-of-profile", "task": "t-infinite-step",
+          "why": "A step value the value profile refuses fails the task as NonRetryableError instead of the SDK's value_profile error (context.ts wraps the refusal). Contract section 6 item 17, normalization.md rule 3. TypeScript round 10, now 1.1.",
+          "differences": [
+            {"path":"error","expected":{"type":"value_profile"},"actual":{"type":"NonRetryableError"}},
+            {"path":"attempts[0]","expected":{"attempt":1,"outcome":"failed","error":{"type":"value_profile"}},"actual":{"attempt":1,"outcome":"failed","error":{"type":"NonRetryableError"}}},
+            {"path":"worker_calls[1]","expected":{"call":"fail","lease":"t-infinite-step@1","args":{"error":{"type":"value_profile"},"retryable":false},"result":"failed"},"actual":{"call":"fail","lease":"t-infinite-step@1","args":{"error":{"type":"NonRetryableError"},"retryable":false},"result":"failed"}}
+          ]
+        },
+        {
+          "id": "TS-3", "scenario": "codec/results-out-of-profile", "task": "t-error",
+          "why": "An error the value profile refuses (a NUL in its message) is reported with its own type and retryability in the SDK's minimal fallback instead of a non-retryable value_profile failure, so the task retries (worker.ts, the failure encoding). Contract section 6 item 17. TypeScript round 10, now 1.1.",
+          "differences": [
+            {"path":"state","expected":"failed","actual":"scheduled"},
+            {"path":"error","expected":{"type":"value_profile"},"actual":{"message":"declined\ufffdhere","type":"card_declined"}},
+            {"path":"transitions[2]","expected":"running → failed","actual":"running → scheduled"},
+            {"path":"attempts[0]","expected":{"attempt":1,"outcome":"failed","error":{"type":"value_profile"}},"actual":{"attempt":1,"outcome":"failed","error":{"message":"declined\ufffdhere","type":"card_declined"}}},
+            {"path":"worker_calls[1]","expected":{"call":"fail","lease":"t-error@1","args":{"error":{"type":"value_profile"},"retryable":false},"result":"failed"},"actual":{"call":"fail","lease":"t-error@1","args":{"error":{"message":"declined\ufffdhere","type":"card_declined"},"retryable":true},"result":"retry_scheduled"}}
+          ]
+        }
+      ]
+    },
+    {
+      "name": "python",
+      "description": "The Python SDK's runner: the scenarios on the SDK's public API, a worker of sdk/python (Python 1.0's release gate)",
+      "command": ["python", "e2e/workers/python/conformance.py"],
+      "reference": false,
+      "duration_unit": "s",
+      "sdk": "sdk/python/pyproject.toml",
+      "known": [],
+      "pending": {}
     }
   ]
 }

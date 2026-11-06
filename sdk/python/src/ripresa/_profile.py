@@ -13,7 +13,8 @@ import math
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
+from fractions import Fraction
 from typing import Any, Literal, cast
 
 from ._errors import ValueProfileError
@@ -41,8 +42,9 @@ def member(path: str, key: str, index: int) -> str:
 
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
 _BAD_TEXT = re.compile("[\x00\ud800-\udfff]")
-_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
-_LAST = datetime(9999, 12, 31, tzinfo=timezone.utc)  # inclusive: every time zone still shows year 9999
+_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+_LAST = datetime(9999, 12, 31, tzinfo=UTC)  # inclusive: every time zone still shows year 9999
+EPOCH, LAST = _EPOCH, _LAST  # the profile's timestamp range, for values read back (stored_problem)
 MAX_BATCH = 1000  # enqueue_many items, renew leases, claim limit and capabilities
 
 
@@ -80,10 +82,21 @@ def check_int(field: str, value: object, lo: int, hi: int) -> int:
     return value
 
 
+def whole_ms(seconds: float) -> int:
+    """``seconds`` (finite, 0 or more) as whole milliseconds, a fraction rounded up (STATUS, an API
+    in seconds rounds up to whole milliseconds), on the decimal the float is written as, its shortest
+    repr, which is what the caller typed: 1.1 s is 1100 ms, though 1.1 * 1000 is 1100.0000000000002
+    in binary floating point. The arithmetic is exact, on that decimal as a fraction, so the
+    application's decimal context plays no part (PY12-S3; STATUS, numbers never depend on it):
+    ``Decimal * 1000`` rounds to the context's precision, and at precision 2 made 16.1 s 16000 ms."""
+    return math.ceil(Fraction(repr(float(seconds))) * 1000)
+
+
 def duration_ms(field: str, value: float | timedelta, hi: int = MAX_DURATION_MS) -> int:
     """A duration given in seconds (int or float) or as a timedelta, as whole milliseconds, rounded
-    up. The range is checked before any conversion, so a negative duration never rounds to zero and
-    a huge one raises ``ValueProfileError``, not ``OverflowError``."""
+    up (``whole_ms``; a timedelta's microseconds likewise). The range is checked before any
+    conversion, so a negative duration never rounds to zero and a huge one raises
+    ``ValueProfileError``, not ``OverflowError``."""
     outside = f"must be from 0 to {hi} ms"
     if isinstance(value, timedelta):
         if value < timedelta(0) or value > timedelta(milliseconds=hi):
@@ -99,10 +112,25 @@ def duration_ms(field: str, value: float | timedelta, hi: int = MAX_DURATION_MS)
         raise ValueProfileError(field, "must be finite")
     if value < 0 or value > hi / 1000:
         raise ValueProfileError(field, outside)
-    ms = math.ceil(value * 1000)
+    ms = whole_ms(value)
     if ms > hi:
         raise ValueProfileError(field, outside)
     return ms
+
+
+def check_seconds(field: str, value: object, *, positive: bool = False, hi: float = MAX_DURATION_MS / 1000) -> float:
+    """A local wait or interval in seconds, taken as a number (an int or a float, not a bool):
+    finite, 0 or more (above 0 with ``positive``) and at most ``hi`` (100 years by default). The range
+    is checked before any conversion to float, so a huge integer is refused like any value out of
+    range, with ``ValueProfileError`` naming ``field``, never an ``OverflowError`` (PY12-S2)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueProfileError(field, f"expected a number of seconds, got {type(value).__name__}")
+    if isinstance(value, float) and not math.isfinite(value):
+        raise ValueProfileError(field, "must be finite")
+    if value < 0 or (positive and value == 0) or value > hi:
+        floor = "above 0" if positive else "0 or more"
+        raise ValueProfileError(field, f"must be a number of seconds, {floor}, at most {hi:g}")
+    return float(value)
 
 
 def lease_ms(field: str, value: float | timedelta) -> int:
@@ -121,7 +149,7 @@ def check_timestamp(field: str, value: object) -> str:
     if not _EPOCH <= value <= _LAST:
         raise ValueProfileError(field, "must be from 1970-01-01T00:00:00Z to 9999-12-31T00:00:00Z")
     # In UTC: the engine refuses offsets with seconds, which old dates in some zones have.
-    return value.astimezone(timezone.utc).isoformat()
+    return value.astimezone(UTC).isoformat()
 
 
 def check_headers(field: str, value: Mapping[str, str]) -> dict[str, str]:
@@ -209,6 +237,31 @@ def check_json(field: str, value: Any, max_bytes: int = MAX_JSON_BYTES) -> None:
 
 
 @dataclass(frozen=True)
+class Deadlines:
+    """A task's deadlines (core contract, section 5, enqueue's ``deadlines``), each in seconds or a
+    timedelta, on the database's clock; a fraction of a millisecond rounds up. ``start`` runs from
+    the task's ``run_at`` to its first claim and ``total`` from its enqueue to its end: past either
+    the task fails for good. ``run`` bounds each attempt and ``progress`` the time between two of
+    an attempt's checkpoints: past either the attempt fails, as ``deadline_exceeded``, and the retry
+    policy may run the task again. None (the default) sets no such deadline."""
+
+    start: float | timedelta | None = None
+    run: float | timedelta | None = None
+    total: float | timedelta | None = None
+    progress: float | timedelta | None = None
+
+    def to_json(self, field: str = "deadlines") -> dict[str, int]:
+        """The engine's ``deadlines`` object: ``start_ms``, ``run_ms``, ``total_ms``, ``progress_ms``
+        for those set, each 0 to 100 years (``ValueProfileError`` naming it otherwise)."""
+        out: dict[str, int] = {}
+        for name in ("start", "run", "total", "progress"):
+            value: float | timedelta | None = getattr(self, name)
+            if value is not None:
+                out[f"{name}_ms"] = duration_ms(f"{field}.{name}", value)
+        return out
+
+
+@dataclass(frozen=True)
 class RetryPolicy:
     """How long to wait before each retry. Maps to the engine's retry policy JSON.
 
@@ -229,7 +282,7 @@ class RetryPolicy:
 
     @classmethod
     def fixed(cls, delay: float | timedelta) -> RetryPolicy:
-        return cls(kind="fixed", delay=_seconds(delay))
+        return cls(kind="fixed", delay=_seconds(delay, "retry.delay"))
 
     @classmethod
     def exponential(
@@ -241,17 +294,25 @@ class RetryPolicy:
         jitter: float = 0.2,
     ) -> RetryPolicy:
         return cls(
-            kind="exponential", delay=_seconds(base), factor=factor, max_delay=_seconds(max_delay), jitter=jitter
+            kind="exponential",
+            delay=_seconds(base, "retry.base"),
+            factor=factor,
+            max_delay=_seconds(max_delay, "retry.max_delay"),
+            jitter=jitter,
         )
 
     def to_json(self, field: str = "retry") -> dict[str, Any]:
+        """The engine's retry policy JSON; ``ValueProfileError`` naming the member for anything it
+        would refuse, a kind or a number of the wrong type included (PY-3)."""
         if self.kind == "none":
             return {"kind": "none"}
         if self.kind == "fixed":
             return {"kind": "fixed", "delay_ms": duration_ms(f"{field}.delay", self.delay, MAX_RETRY_DELAY_MS)}
-        if not 1 <= self.factor <= 10:
+        if self.kind != "exponential":
+            raise ValueProfileError(f"{field}.kind", "must be 'none', 'fixed' or 'exponential'")
+        if not _real(self.factor) or not 1 <= self.factor <= 10:
             raise ValueProfileError(f"{field}.factor", "must be 1 to 10")
-        if not 0 <= self.jitter <= 1:
+        if not _real(self.jitter) or not 0 <= self.jitter <= 1:
             raise ValueProfileError(f"{field}.jitter", "must be 0 to 1")
         return {
             "kind": "exponential",
@@ -271,5 +332,19 @@ class RetryPolicy:
         return raw * (1 - self.jitter * rand)
 
 
-def _seconds(value: float | timedelta) -> float:
-    return value.total_seconds() if isinstance(value, timedelta) else float(value)
+def _real(value: object) -> bool:
+    """A finite int or float, not a bool. An int is finite however large: it is never converted to
+    float here, so a huge one fails the caller's range check instead of raising ``OverflowError``."""
+    if isinstance(value, bool):
+        return False
+    return isinstance(value, int) or (isinstance(value, float) and math.isfinite(value))
+
+
+def _seconds(value: float | timedelta, field: str) -> float:
+    """A retry policy's delay as given: a timedelta becomes its seconds, and a number stays as it is
+    (an int isn't converted to float), so ``to_json`` checks its range, naming the member."""
+    if isinstance(value, timedelta):
+        return value.total_seconds()
+    if isinstance(value, bool) or not isinstance(value, (int, float)):  # pyright: ignore[reportUnnecessaryIsInstance]
+        raise ValueProfileError(field, f"expected seconds or a timedelta, got {type(value).__name__}")
+    return value

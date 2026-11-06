@@ -7,8 +7,10 @@ import { join, relative } from 'node:path';
 
 import { expect, test } from '../../fixtures/index.ts';
 import { goldenPath } from './harness/golden.ts';
-import { canonical, isObject, type Json, parseJson } from './harness/json.ts';
-import { CONFORMANCE, loadScenarios, ROOT, type Scenario, validate } from './harness/scenario.ts';
+import { canonical, isObject, type Json, type JsonObject, Num, parseJson } from './harness/json.ts';
+import { entryProblems } from './harness/known.ts';
+import { scenarioValues, SECRET_DIGITS } from './harness/logs.ts';
+import { CONFORMANCE, loadRunners, loadScenarios, plays, ROOT, type RunnerSpec, type Scenario, validate } from './harness/scenario.ts';
 import { SDK_ERROR_TYPES, SECRET_MARKER } from './harness/trace.ts';
 
 /**
@@ -125,11 +127,183 @@ test('conformance: in a scenario that reaches an SDK diagnostic, every value a d
     if (reached.length === 0) continue;
     for (const [k, action] of s.script.entries()) {
       if (action.do !== 'corrupt') continue;
+      if (action.payload === undefined && action.checkpoint === undefined && action.delete_wait_result !== undefined) continue; // deletes a row, stores no value
       const raw = action.payload ?? (isObject(action.checkpoint) ? action.checkpoint.value : undefined);
       if (typeof raw !== 'string' || !raw.includes(SECRET_MARKER)) problems.push(`${s.id} reaches ${reached.join(', ')}, but script[${k}] stores a value without the marker ${SECRET_MARKER}`);
     }
   }
   expect(problems).toEqual([]);
+});
+
+// Round 8's B1: the general scenarios' scalars are found in a log by name and value; the scenarios
+// that exist for the log audit hand the SDK sentinels only, found under any name or none.
+/** The values-stay-out scenarios: every value they hand an SDK is a sentinel. */
+const SENTINEL_SCENARIOS = ['codec/values-stay-out-of-logs', 'transactions/values-stay-out-of-logs', 'waits/values-stay-out-of-logs'];
+
+/** Whether a value (tagged encoding) holds a sentinel: a string with the leak marker, a number with its digits. */
+function holdsSentinel(v: Json): boolean {
+  if (typeof v === 'string') return v.includes(SECRET_MARKER);
+  if (v instanceof Num) return v.text.replace(/\D/g, '').includes(SECRET_DIGITS);
+  if (Array.isArray(v)) return v.some(holdsSentinel);
+  return isObject(v) && Object.values(v).some(holdsSentinel);
+}
+
+test('conformance: the values-stay-out scenarios hand the SDK sentinels only: strings with the leak marker, numbers with its digits', async () => {
+  const problems: string[] = [];
+  const scenarios = loadScenarios().filter((s) => s.id.endsWith('/values-stay-out-of-logs'));
+  expect(scenarios.map((s) => s.id).sort()).toEqual(SENTINEL_SCENARIOS);
+  for (const s of scenarios) {
+    let numbers = 0;
+    const visit = (v: Json, duration: boolean): void => {
+      if (Array.isArray(v)) return v.forEach((x) => visit(x, duration));
+      if (isObject(v)) return Object.values(v).forEach((x) => visit(x, duration));
+      if (v instanceof Num) numbers += 1;
+      if (!holdsSentinel(v)) problems.push(`${s.id} hands the SDK ${canonical(v)}, which isn't a sentinel`);
+      // Round 10's B1: a duration holds the digits in seconds too, the unit of Python's API.
+      else if (duration && !holdsSentinel(new Num(String(Number((v as Num).text) / 1000)))) problems.push(`${s.id} hands the SDK the duration ${(v as Num).text} ms, which isn't a sentinel in seconds`);
+    };
+    scenarioValues(s).forEach((h) => visit(h.value, h.duration === true));
+    if (s.id.startsWith('codec/') && numbers === 0) problems.push(`${s.id} hands the SDK no sentinel number`);
+  }
+  expect(problems).toEqual([]);
+});
+
+/**
+ * Round 10's B1: each field of the format through which a scenario hands an SDK a value, by its
+ * channel, the path the value takes through the SDK's API. The values-stay-out scenarios together
+ * hand a sentinel through every channel, and each runner plays one that does for every channel it
+ * has the API for, so an SDK that logs a value under any name, or none, fails one of them.
+ */
+const CHANNELS: Readonly<Record<string, string>> = {
+  'task.payload': 'payload',
+  'script.payload': 'payload', // corrupt: a stored payload, read as a payload is
+  'step.returns': 'step value',
+  'group.returns': 'step value',
+  'script.checkpoint': 'step value', // corrupt and lock_task: a stored checkpoint, read back as a step's value is
+  'transaction.writes': 'transaction writes',
+  'transaction.returns': 'transaction returns',
+  'complete.result': 'result',
+  'keep_going.result': 'result',
+  'send.payload': 'message sent',
+  'script.message': 'message received',
+  'spawn.payload': "child's payload",
+  'continue_as_new.payload': "new run's payload",
+  'sleep.delay_ms': 'sleep duration',
+  'receive.timeout_ms': 'receive timeout',
+  'wait.timeout_ms': 'wait timeout',
+  'continue_as_new.delay_ms': "new run's delay",
+};
+/** The format's fields that carry a value or a duration but are no channel the log audit looks in, and why. */
+const NOT_CHANNELS: Readonly<Record<string, string>> = {
+  'task.options': 'the enqueue options (a delay, a priority, attempts, a retry policy, a key, headers, deadlines): no payload, checkpoint value or result (contract section 6, item 18)',
+  'spawn.options': "a child's enqueue options, as task.options",
+  'step.timeout_ms': "a step's local timeout, never stored: the SDK's step_timeout error names it (Python: \"step timed out after 0.05 s\"), and an error's message may be logged",
+  'group.timeout_ms': "a grouped step's local timeout, as step.timeout_ms",
+  'sleep.until': 'an instant: timestamps are metadata a log may carry, which the audit never looks for',
+  'step.handler_timeout_ms': "the handler's own timer around the call (Python's asyncio.timeout), never handed to the SDK",
+};
+
+/**
+ * The format's fields that never carry a value an SDK is handed, by their names: names, modes, flags,
+ * matchers, an error (whose type and message a log may carry), and the script's own timing and
+ * checks. Every other field of the format is a channel (CHANNELS) or says why it is none
+ * (NOT_CHANNELS), so a field added to the format, whatever its type, is classified before it is used.
+ */
+const STRUCTURE: Readonly<Record<'instruction' | 'script', ReadonlySet<string>>> = {
+  instruction: new Set(['op', 'name', 'task', 'queue', 'topic', 'to', 'children', 'mode', 'cancel_on_timeout', 'steps', 'raises', 'error', 'retryable', 'hangs', 'caught', 'key', 'echo', 'then', 'child', 'ends', 'rejected', 'bound', 'on_attempts', 'on_runs', 'stuck', 'awaited']),
+  script: new Set(['do', 'runner', 'worker', 'grace_ms', 'mode', 'task', 'via', 'rollback', 'wait', 'every', 'blocked', 'transaction', 'topic', 'target', 'delete_wait_result', 'expect', 'point', 'call', 'op', 'name', 'attempt', 'state', 'outcome', 'ms', 'after_ms', 'at', 'timeout_ms', 'code']),
+};
+
+/** Every field of the format (`task.payload`, `sleep.delay_ms`, `script.message`), from its schema. */
+function formatFields(schema: JsonObject): string[] {
+  const defs = schema.$defs as JsonObject;
+  const out = new Set<string>();
+  const scan = (prefix: string, properties: Json | undefined): void => {
+    if (isObject(properties)) for (const name of Object.keys(properties)) out.add(`${prefix}.${name}`);
+  };
+  scan('task', (defs.task as JsonObject).properties);
+  for (const branch of ((defs.instruction as JsonObject).allOf as Json[]).filter(isObject)) {
+    const then = branch.then as JsonObject;
+    scan(String((((branch.if as JsonObject).properties as JsonObject).op as JsonObject).const), then.properties);
+    const steps = isObject(then.properties) ? then.properties.steps : undefined;
+    if (isObject(steps) && isObject(steps.items)) scan('group', steps.items.properties);
+  }
+  scan('script', (defs.action as JsonObject).properties);
+  return [...out].sort();
+}
+
+/** The fields a scenario uses (`task.payload`, `sleep.delay_ms`, `script.message`), each with the values it puts there. */
+function fieldsOf(s: Scenario): Map<string, Json[]> {
+  const out = new Map<string, Json[]>();
+  const put = (field: string, v: Json | undefined): void => {
+    if (v !== undefined) out.set(field, [...(out.get(field) ?? []), v]);
+  };
+  for (const t of Object.values(s.tasks)) {
+    put('task.payload', t.payload);
+    if (t.options !== null) put('task.options', t.options);
+  }
+  for (const ins of Object.values(s.handlers).flat().filter(isObject)) {
+    for (const [k, v] of Object.entries(ins)) put(`${String(ins.op)}.${k}`, v);
+    for (const m of Array.isArray(ins.steps) ? ins.steps.filter(isObject) : []) for (const [k, v] of Object.entries(m)) put(`group.${k}`, v);
+  }
+  for (const a of s.script) for (const [k, v] of Object.entries(a)) put(`script.${k}`, v);
+  return out;
+}
+
+/** What keeps the values-stay-out scenarios from covering every channel: for all runners together, and for each runner, every channel it has the API for. */
+function channelProblems(schema: JsonObject, scenarios: readonly Scenario[], runners: readonly RunnerSpec[]): string[] {
+  const problems: string[] = [];
+  const fields = formatFields(schema);
+  for (const f of fields) {
+    const structure = STRUCTURE[f.startsWith('script.') ? 'script' : 'instruction'].has(f.slice(f.indexOf('.') + 1));
+    if (CHANNELS[f] === undefined && NOT_CHANNELS[f] === undefined && !structure) {
+      problems.push(`the format's ${f} may hand an SDK a value, but coverage.e2e.ts names no channel for it (CHANNELS), nor why it is none (NOT_CHANNELS), nor that it is structure (STRUCTURE)`);
+    }
+  }
+  for (const f of [...Object.keys(CHANNELS), ...Object.keys(NOT_CHANNELS)]) if (!fields.includes(f)) problems.push(`coverage.e2e.ts classifies ${f}, which the format doesn't have`);
+  const used = new Map(scenarios.map((s) => [s.id, fieldsOf(s)]));
+  const exercises = (s: Scenario, channel: string): boolean => [...used.get(s.id)!].some(([f, values]) => CHANNELS[f] === channel && values.some(holdsSentinel));
+  for (const channel of new Set(Object.values(CHANNELS))) {
+    const through = Object.keys(CHANNELS).filter((f) => CHANNELS[f] === channel);
+    if (!scenarios.some((s) => SENTINEL_SCENARIOS.includes(s.id) && s.pending === undefined && exercises(s, channel))) {
+      problems.push(`no values-stay-out scenario hands an SDK a sentinel through its ${channel} (${through.join(', ')})`);
+    }
+    // A runner has the API for a channel when it plays a scenario that uses it: not pending for its SDK.
+    for (const runner of runners) {
+      const playing = scenarios.filter((s) => s.pending === undefined && plays(runner, s) && runner.pending?.[s.id] === undefined);
+      const uses = playing.find((s) => through.some((f) => used.get(s.id)!.has(f)));
+      if (uses !== undefined && !playing.some((s) => SENTINEL_SCENARIOS.includes(s.id) && exercises(s, channel))) {
+        problems.push(`${runner.name} plays ${uses.id}, which hands its SDK a value through its ${channel}, but no values-stay-out scenario it plays hands it a sentinel there`);
+      }
+    }
+  }
+  return problems;
+}
+
+test('conformance: the values-stay-out scenarios hand a sentinel through every channel of the format, to every runner that has its API', async () => {
+  const read = (): JsonObject => parseJson(readFileSync(join(CONFORMANCE, 'schema', 'scenario.schema.json'), 'utf8')) as JsonObject;
+  const scenarios = loadScenarios();
+  const runners = loadRunners();
+  expect(channelProblems(read(), scenarios, runners)).toEqual([]);
+  // Not vacuous: a field added to the format, whatever its type, fails until it is classified, a
+  // channel without its sentinel scenario fails, and so does a runner that has a channel's API but
+  // plays no sentinel for it.
+  const grown = read();
+  const branches = ((grown.$defs as JsonObject).instruction as JsonObject).allOf as JsonObject[];
+  const send = branches.find((b) => (((b.if as JsonObject).properties as JsonObject).op as JsonObject).const === 'send')!;
+  ((send.then as JsonObject).properties as JsonObject).headers = { type: 'object' };
+  expect(channelProblems(grown, scenarios, runners).join('\n')).toMatch(/the format's send\.headers may hand an SDK a value, but coverage\.e2e\.ts names no channel for it/);
+  const noTransactions = channelProblems(read(), scenarios.filter((s) => s.id !== 'transactions/values-stay-out-of-logs'), runners).join('\n');
+  expect(noTransactions).toMatch(/no values-stay-out scenario hands an SDK a sentinel through its transaction returns \(transaction\.returns\)/);
+  expect(noTransactions).toMatch(/python plays transactions\/[a-z-]+, which hands its SDK a value through its transaction writes/);
+  expect(noTransactions).not.toMatch(/typescript plays .* transaction (writes|returns)/); // no ctx.transaction: pending for its SDK
+  // Python's sentinel sleeps are in both values-stay-out scenarios now that it plays E06's waits
+  // (Python rounds 10 to 14), so only without both does the check see its sleep channel uncovered.
+  const noSleeps = channelProblems(read(), scenarios.filter((s) => s.id !== 'transactions/values-stay-out-of-logs' && s.id !== 'waits/values-stay-out-of-logs'), runners).join('\n');
+  expect(noSleeps).toMatch(/python plays [a-z-]+\/[a-z-]+, which hands its SDK a value through its sleep duration/);
+  const noWaits = channelProblems(read(), scenarios.filter((s) => s.id !== 'waits/values-stay-out-of-logs'), runners).join('\n');
+  expect(noWaits).toMatch(/typescript plays [a-z-]+\/[a-z-]+, which hands its SDK a value through its sleep duration/);
+  expect(noWaits).not.toMatch(/(python|sql) plays [a-z-]+\/[a-z-]+, which hands its SDK a value through its sleep duration/);
 });
 
 test('conformance: coverage.md numbers the guarantees as the specification does', async () => {
@@ -160,6 +334,46 @@ test('conformance: coverage.md numbers the guarantees as the specification does'
   }
   for (const g of table.keys()) if (/^T[0-9]+$/.test(g) && !spec.has(g)) problems.push(`coverage.md has ${g}, which the specification's traceability table doesn't`);
   for (const g of [...IN_SCOPE, ...LATER]) if (/^T[0-9]+$/.test(g) && !spec.has(g)) problems.push(`${g} is listed in coverage.e2e.ts, but the specification has no such row`);
+  expect(problems).toEqual([]);
+});
+
+/** The version an SDK's package file declares: package.json's `version`, pyproject.toml's `version = "..."`. */
+function sdkVersion(file: string): string {
+  const text = readFileSync(join(ROOT, file), 'utf8');
+  const version = file.endsWith('.json') ? (JSON.parse(text) as { version?: unknown }).version : /^version\s*=\s*"([^"]+)"/m.exec(text)?.[1];
+  if (typeof version !== 'string') throw new Error(`${file} declares no version`);
+  return version;
+}
+
+test("conformance: an SDK runner's known discrepancies and pending scenarios name scenarios that run, and are gone by the SDK's 1.0", async () => {
+  // E14's Done-when: both SDKs pass every scenario with the reference runner's goldens. Until then
+  // runners.json lists, per SDK, the discrepancies reported against it (known) and the scenarios it
+  // has no API for yet (pending); neither list may outlive the SDK's 0.x versions.
+  const byId = new Map(loadScenarios().map((s) => [s.id, s]));
+  const problems: string[] = [];
+  for (const runner of loadRunners()) {
+    const entries = [...new Set([...(runner.known ?? []).map((k) => k.scenario), ...Object.keys(runner.pending ?? {})])];
+    if (runner.reference && entries.length > 0) problems.push(`the reference runner ${runner.name} lists known or pending scenarios: the goldens are its own`);
+    for (const id of entries) {
+      const s = byId.get(id);
+      if (s === undefined) problems.push(`runners.json: ${runner.name} lists ${id}, but there is no such scenario`);
+      else if (s.pending !== undefined) problems.push(`runners.json: ${runner.name} lists ${id}, which is pending for every runner (${s.pending.waits_for})`);
+      else if (!plays(runner, s)) problems.push(`runners.json: ${runner.name} lists ${id}, which is for a ${String(s.durationUnit)} API, and it doesn't play it (its duration_unit is ${runner.duration_unit ?? 'ms'})`);
+    }
+    // Round 9, item 4: every runner declares the unit its SDK's duration API takes.
+    if (runner.duration_unit !== 'ms' && runner.duration_unit !== 's') problems.push(`runners.json: ${runner.name} declares no duration_unit (ms or s)`);
+    // Each known entry is structural (harness/known.ts; review B2): one task, the paths it differs at, both values.
+    for (const k of runner.known ?? []) problems.push(...entryProblems(k).map((p) => `runners.json: ${runner.name}'s known ${p}`));
+    for (const id of Object.keys(runner.pending ?? {})) if ((runner.known ?? []).some((k) => k.scenario === id)) problems.push(`runners.json: ${runner.name} lists ${id} as both known and pending`);
+    for (const [id, why] of Object.entries(runner.pending ?? {})) if (why === '') problems.push(`runners.json: ${runner.name}'s pending ${id} needs its reason`);
+    if (runner.reference) continue;
+    if (runner.sdk === undefined) {
+      problems.push(`runners.json: ${runner.name} names no sdk package file, so its version can't be checked`);
+      continue;
+    }
+    const major = Number(sdkVersion(runner.sdk).split('.')[0]);
+    if (major >= 1 && entries.length > 0) problems.push(`${runner.name}'s SDK is ${sdkVersion(runner.sdk)}, yet runners.json still lists ${entries.join(', ')} as known or pending for it`);
+  }
   expect(problems).toEqual([]);
 });
 
