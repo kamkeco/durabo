@@ -106,14 +106,14 @@ begin
   ),
   -- A retry due at or after the total deadline fails now instead.
   -- The attempt's outcome, one column for the attempt row and the task's provenance (E18).
-    h as (
-      select f.id, f.epoch, f.what, f.cancel_requested, f.error, f.failures_after,
-        case when f.total_deadline_at is null or f.retry_at < f.total_deadline_at then f.retry_at end as retry_at,
-        case f.what when 'reaped' then 'lost' when 'cancelled' then 'cancelled' else 'failed' end as outcome
-      from f
-    ),
-    ended as (
-      update ripresa.attempts as a set
+  h as (
+    select f.id, f.epoch, f.what, f.cancel_requested, f.error, f.failures_after,
+      case when f.total_deadline_at is null or f.retry_at < f.total_deadline_at then f.retry_at end as retry_at,
+      case f.what when 'reaped' then 'lost' when 'cancelled' then 'cancelled' else 'failed' end as outcome
+    from f
+  ),
+  ended as (
+    update ripresa.attempts as a set
       ended_at = p_now,
       outcome = h.outcome,
       error = h.error
