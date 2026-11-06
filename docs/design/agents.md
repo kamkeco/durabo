@@ -495,7 +495,14 @@ budget_id)`.
   `budgets` (`[{"scope": "task" | "tree", "unit", "limit"}]`) inserts them in the enqueue's
   transaction, so they exist before any call. Key budgets are made and changed by
   `put_budget(p_key, p_unit, p_options)` (`limit`, `currency`, `on_behalf_of`, `reason`;
-  administrator and producer; audited when an administrator changes a limit). A reservation is
+  administrator and producer; audited when an administrator changes a limit). **A limit change
+  keeps `spent`, `reserved` and the holds**: `put_budget` on an existing budget is one `UPDATE ...
+  SET budget_limit` under that row's lock (one row, so no order to keep; a change of a task's or
+  tree's limit, a 1.x addition, would lock its rows in id order like a reservation), never a
+  delete and insert. A limit lowered below `spent + reserved` is the administrator's: every
+  reservation answers `exhausted` until settlements or a raise make room; it isn't an overspend.
+  Probe (`probe_r2.py`): `(limit, spent, reserved)` `(1000, 25, 40)` → limit 50 → `(50, 25, 40)`,
+  the next reservation `exhausted`. A reservation is
   charged to every budget the call is under: the task's own of the units it reserves, its root's
   tree budgets, and the key budgets the call names (`ctx.model_call(..., budgets=["team:42"])`, or
   the worker's default list).
@@ -506,10 +513,58 @@ budget_id)`.
   `lease_lost`. `p_amounts` is `{"<unit>": n}`. In one transaction: `lock_lease`; the budgets,
   locked `FOR NO KEY UPDATE` in id order (so two reservations can't deadlock); all checked; all
   updated; the holds inserted; the task's `budget_held` flag set (a HOT update of a column no index
-  holds). The SDK reserves before the call: tool and model calls 1 each; tokens the request's input
-  tokens (counted by the provider's tokenizer where the SDK has one, else bytes / 2, an upper
-  bound for every tokenizer in use) plus `max_tokens`, which a call under a token budget must set;
-  cost from those and the price table.
+  holds). The SDK reserves before each try of the call: `model_calls` and `tool_calls` 1 each;
+  `tokens` and `cost` from a **proven upper bound** of the input (next item) plus `max_tokens`,
+  which a call under a token or cost budget must set (Q3, decided).
+- **The input bound (round 2, B2).** Round 1's fallback, UTF-8 bytes / 2, isn't a bound:
+  `'qz' * 1000` is 2,000 bytes and 2,000 `cl100k_base` tokens (Astra). Under a `tokens` or `cost`
+  budget a model call reserves `B_in + max_tokens` tokens, `B_in` an upper bound of the input
+  tokens the provider bills that the SDK can show from evidence, or **the call is refused before it
+  takes a `seq`** with `BudgetUnbounded` (stored type `budget_unbounded`, not retryable), whose
+  message names the reason (`no input-token count for provider 'groq'`, `the Gemini API's count
+  omits system instructions and tools`, `no price for model 'x'`; never a value). The decision is
+  made synchronously from the provider adapter and the request's shape, before the `seq`; the
+  count itself, an I/O call where the family needs one, runs inside the try after the `seq` and
+  before `budget_reserve`, and a failed count fails the try like a transport error (retried, no
+  reservation made). A replay counts nothing. Calls under `model_calls` and `tool_calls` budgets
+  alone need no bound. Overruns are still recorded (below). Per provider family, as Pydantic AI
+  2.66 exposes them (`Model.count_tokens`, `models/__init__.py:1323-1331`, which raises
+  `NotImplementedError` where a family has none):
+
+  | Family (Pydantic AI model) | `B_in` | Evidence | Refused when |
+  |---|---|---|---|
+  | OpenAI Responses (`OpenAIResponsesModel`, served by OpenAI) | OpenAI's input-token count of the same request: `POST /responses/input_tokens`, through `count_tokens`, which builds its parameters with the request's own `_build_responses_request_params` (instructions, input items with images and files, tools, tool choice, reasoning, text format) | `openai` 3.46.0 `resources/responses/input_tokens.py:48-161`; `pydantic_ai/models/openai.py:3914-3969` | the profile has no counting (`openai_supports_input_token_counting` false: the ChatGPT and Codex profiles, `profiles/openai_chatgpt.py:33`, `profiles/openai_codex.py:27`); any provider but OpenAI behind the model (an OpenAI-compatible endpoint's count, if it has one, is not OpenAI's) |
+  | OpenAI Chat Completions (`OpenAIChatModel`) | none in 1.0 | no counting endpoint (`count_tokens` isn't implemented for it). Its text alone has a proven bound: OpenAI's models map to byte-level BPE encodings in `tiktoken` 0.14 (`gpt-4o`, `gpt-4.1`, `o3`, `gpt-5` → `o200k_base`), every one of whose 256 single bytes is a token, and BPE only merges, so tokens ≤ UTF-8 bytes (`/tmp/e22r2/probe_tokens.py`: at most 1.0 token a byte on all seven encodings, reached by `'qz' * 1000` and by combining marks). Its framing per message and its rendering of tools and images aren't documented as bounds (OpenAI's cookbook calls its tool count an estimate) | always (Q8) |
+  | Google Gemini on Vertex AI (`GoogleModel`, Google Cloud) | Vertex's `countTokens` over the contents (images, documents and other parts included) with the system instruction, tools and generation config forwarded | `pydantic_ai/models/google.py:857-921`, `:880-904` | — |
+  | Google Gemini API (`GoogleModel`) | the Gemini API's `countTokens` over the contents | the same, `:880-881`: that endpoint takes neither system instruction nor tools, so its count omits them | the request has a system instruction or a tool |
+  | Anthropic (`AnthropicModel`, direct, on Bedrock or on Vertex) and Bedrock Converse (`BedrockConverseModel`, whose `CountTokens` serves Claude models) | none in 1.0 | a count exists (`models/anthropic/__init__.py:1357-1373`, `:2067-2233`; `bedrock.py:1304-1346`), but Pydantic AI drops the server tools the endpoint rejects, "which undercounts the prompt by their definitions", and can't send `mcp_servers` (`:2074-2083`); Anthropic's token-counting guide, which that comment cites, presents the count as an estimate (to be re-read against the live guide in P2: this round had no network) | always (Q8) |
+  | Groq, Mistral, Cohere, Hugging Face, xAI, OpenRouter and other OpenAI-compatible endpoints, Ollama, ... | none | no `count_tokens` | always |
+  | `FunctionModel`, `TestModel` and the SDK's fake provider (tests) | the fake's own rule, stated by the test (it bills, say, the UTF-8 bytes of the projected request), exact by construction | — | never |
+
+  **Cost** reserves `B_in × p_in + max_tokens × p_out` in micro-units, `p_in` the greatest price
+  per input token the request can be billed at (cache writes cost more than plain input on
+  Anthropic; a long-context tier applies from the tier `B_in` reaches) and `p_out` the output
+  price; reasoning tokens are output and inside `max_tokens` (`max_output_tokens` on OpenAI's
+  reasoning models); a model whose provider bills thinking outside `max_tokens` must bound it
+  (`thinking_budget`) and adds it. Prices from `genai-prices` (Pydantic AI's integration) or the
+  caller's table; no price, refused. **The model's precondition:** `AgentBudget.tla`'s `Proven(c)`:
+  only a call with a proven bound is admitted (`RefuseUnbounded` refuses the others before they
+  begin), and the provider bills such a call at most its reservation; `WithinReservation` and
+  `UnboundedNeverCalled` hold, and the `Estimate` variant (round 1's bytes / 2: an unproven call
+  admitted on an estimate it may exceed) breaks `NoOverspend`. **Tests** (all offline,
+  `tests/sdk-python/budgets.e2e.ts` and `pydantic-ai.e2e.ts`, against a fake OpenAI and a fake
+  Gemini HTTP server the test runs, answering the count and the call): tokenizer-hostile text
+  (`'qz' * 1000`, random code points, emoji ZWJ runs, combining marks, whitespace runs,
+  `<|endoftext|>` as text) counted by the fake with `o200k_base`, a budget of `count + max_tokens
+  − 1` answering `exhausted` before the provider is called and `count + max_tokens` admitting it;
+  a missing bound (an OpenAI-compatible provider, `OpenAIChatModel`, `AnthropicModel`, the Gemini
+  API with a system prompt, an unpriced model under a cost budget, no `max_tokens`) refused with
+  `budget_unbounded` before any `seq`: no checkpoint at that `seq`, no request at the fake, the
+  reason in the message; images (a Responses request with an image: the count request carries
+  the image and the reservation is its count plus `max_tokens`; the Gemini API with an image and
+  no system prompt: counted; `OpenAIChatModel` with an image: refused); a count answering 500 (the
+  try fails and is retried, no hold left); a fake billing the count plus one (the overrun
+  recorded, the budget `exhausted` once over).
 - **Settling.** `budget_settle(p_task_id, p_epoch, p_lease_token, p_seq int, p_usage jsonb)` →
   `settled` or `lease_lost`: deletes the call's holds and adds what it used to `spent` (a unit the
   usage doesn't name is charged its whole reservation). The SDK sends it with the call's
@@ -520,27 +575,47 @@ budget_id)`.
   with `budget_held` set (so other tasks pay nothing, as E09's `flow_held` does,
   `750_flow.sql:270`), charges every hold of the ending epoch in full and clears the flag, in the
   transaction that ends the attempt, whoever ends it: a crash reaped by `tick`, a lost lease, a
-  cancellation, a deadline, a completion or failure with a call still unsettled. The provider may
+  cancellation, a deadline, a completion or failure with a call still unsettled. **Every hold,
+  summed** (round 2, S1): an attempt may hold several (a `gather` of calls, a call under a task, a
+  tree and a key budget), several on one budget; round 1's prototype `UPDATE budgets ... FROM held`
+  updated each budget once however many holds joined it (Astra: `(spent, reserved)` `(0, 80)` →
+  `(40, 40)` with no hold left). So the charge locks the budgets of the attempt's holds `FOR NO
+  KEY UPDATE` in id order, deletes the holds, and updates each budget once by the **sum** of its
+  holds (`GROUP BY budget_id`); `budget_settle` locks a call's budgets in id order the same way.
+  Probe (`probe_r2.py`, three calls holding 40 + 5, 40 and 30 + 7 on two budgets): round 1's charge
+  leaves `(40, 70)` and `(5, 7)` with no holds; round 2's `(110, 0)` and `(12, 0)`. **Tests**
+  (`tests/agents/budgets.e2e.ts`), each with an attempt holding three holds on two budgets, two on
+  one: completion, failure, a release (`sleep`), a suspension on a `receive` and on `wait_tasks`,
+  quarantine, cancellation, `continue_as_new`, and `tick`'s reaping of an expired lease; each
+  asserts `spent` grew by the sum, `reserved` came back to what other attempts hold, no hold of the
+  epoch remains, and the flag is clear. The provider may
   have billed the call; charging the reservation, its upper bound, means a crash, a lost lease or a
   call whose outcome is unknown (no answer to the settle: contract section 6 item 19 (a)) never
   undercounts. A stale attempt's settle fails its fence (`lease_lost`); the hold it would have
   settled was charged already. Releasing the hold instead would let every crash spend for free.
-- **Overruns.** A provider that bills more than the reservation (an input count the estimate
-  missed, a call without `max_tokens` under a cost budget) makes `spent` exceed what was reserved.
+- **Overruns.** A provider that bills more than the reservation (a count that turned out low)
+  makes `spent` exceed what was reserved.
   Settle records the truth: `spent` grows by the usage, the excess goes to `overrun`, and a budget
   whose `spent + reserved` has passed its limit answers `exhausted` to every reservation until its
-  limit is raised. So the guarantee is exact for what the SDK can bound in advance (call counts,
-  tokens with `max_tokens` and a conservative input count) and reported where it can't.
-- **The proof.** `specs/AgentBudget.tla`: three calls of reservation 2 under a limit of 4, each made
-  by an attempt that may end at any step (and may still make its call after, as a stale attempt
-  does), the provider billing whatever the attempt then does; READ COMMITTED (169,220 states) and
-  REPEATABLE READ with the locking read's `40001` and a retry (308,743). Invariants: `NoOverspend`
-  (`spent + reserved <= limit`), `ReservedMatchesHolds`, `SpentAccounted` (every hold settled or
-  charged once, `spent` exactly their sum), `NoUndercount` (every billed call held, settled or
-  charged); `HoldsResolve` (liveness). Broken variants, each caught: `NoLock` (the room read by an
-  unlocked statement, then `reserved = reserved + n`) and `RRStale` (REPEATABLE READ deciding from
-  the snapshot without the locking read) and `Overrun` → `NoOverspend`; `ReleaseOnEnd` →
-  `NoUndercount`; `SettleUnfenced` → `SpentAccounted`.
+  limit is raised. So the guarantee is exact for what the SDK admits, every call it admits having a
+  proven bound (call counts; tokens and cost from a count and `max_tokens`), and reported where the
+  provider's count proves wrong.
+- **The proof.** `specs/AgentBudget.tla`: four calls of reservation 2 under a limit of 4, made by
+  three attempts, one of which makes two calls (so its end charges two holds at once), one call
+  with no proven bound; each attempt may end at any step (and its calls may still be made after,
+  as a stale attempt's are), the provider billing whatever the attempt then does; the limit
+  lowered to 2 once, at any point. READ COMMITTED (764,672 states) and REPEATABLE READ with the
+  locking read's `40001` and a retry (1,539,880). Invariants: `NoOverspend` (no reservation or
+  settlement takes `spent + reserved` past the limit), `ReservedMatchesHolds`, `SpentAccounted`
+  (every hold settled or charged once, `spent` exactly their sum), `NoUndercount` (every billed
+  call held, settled or charged), `WithinReservation`, `UnboundedNeverCalled`; `HoldsResolve`
+  (liveness); witnesses for an exhaustion, a charge, a stale settle, an end charging two holds, an
+  unbounded call refused and a limit lowered below `spent + reserved`. Broken variants, each
+  caught: `NoLock` (the room read by an unlocked statement, then `reserved = reserved + n`),
+  `RRStale` (REPEATABLE READ deciding from the snapshot without the locking read) and `Estimate`
+  (B2) → `NoOverspend`; `ReleaseOnEnd` → `NoUndercount`; `SettleUnfenced` → `SpentAccounted`;
+  `ChargeOnce` (S1) and `LimitResets` (a limit change rewriting the row) →
+  `ReservedMatchesHolds`.
 - **Isolation.** At READ COMMITTED the locking read returns each budget's latest version. At
   REPEATABLE READ and SERIALIZABLE a budget changed since the snapshot raises `40001` on the lock
   (contract section 3, a row that exists, locked `FOR NO KEY UPDATE`). The set of budgets is a
