@@ -730,8 +730,8 @@ advisory lock and report: a whole idle `tick` reads 41 buffers on `main` today).
   8 MiB (P3). A kept task moves once, to the newest bucket (review F6). L2 doubles a history's WAL
   (written once live, once moved; deleting it costs about 2.5%), which E22's sizing counts. The
   move passes the retention guard by naming its task in a transaction-local marker, and the six
-  cascading foreign keys on `ripresa.tasks` go, so the delete neither stays undone nor takes
-  pending history with it (P1).
+  foreign keys to `ripresa.tasks` go, so the delete neither stays undone nor takes pending history
+  with it nor, as 0.1's keys without cascade would, fails (P1).
 - Readers use one statement over both places, active first and newest bucket first, so a recently
   finished task is found by its first probes; `checkpoints()` reads the finished task's bucket once
   it knows it. Reads under a lease read only the live tables (review F7).
