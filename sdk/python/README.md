@@ -630,16 +630,24 @@ async def test_an_order_ships_a_day_later(ripresa_app, ripresa_worker):
 ### Virtual time
 
 `testing.VirtualClock(start=None)` moves only when the test moves it: `clock.advance(seconds or
-timedelta)` and `clock.set(when)` (forward moves the monotonic time too; backward only the
-engine's instant). `testing.install_clock(app, clock)` puts one app on it, never the process (two
-apps can differ), before the app opens a connection:
+timedelta)` and `clock.set(when)`. The monotonic time follows the engine's and is never ahead of
+it: it moves only while the wall instant passes the highest one the clock has reached, so a
+backward `set` moves only the engine's instant, and the way back up to that mark moves nothing
+local (a round trip expires no lease the engine still holds). `testing.install_clock(app, clock)`
+puts one app on it, never the process (two apps can differ), before the app opens a connection:
 
 - The engine follows it on a test install: before an engine call, each of the app's own connections
   (its producer pools, the worker's pool and transaction pools, the renewal connection and the
   listener's session) sets `ripresa.fake_now` to the clock's instant if the clock moved since that
   connection last set it. Durable sleeps, receive and wait timeouts, deadlines, lease expiry,
   schedules and `tick` all move with it. A connection you pass as `conn=` is yours: set it there
-  yourself. On an install that isn't a test install the engine ignores the setting.
+  yourself.
+- A test install only: the engine ignores `ripresa.fake_now` anywhere else, while the app's leases
+  would follow the clock, so the engine would reclaim leases whose handlers still run. An app on a
+  virtual clock asks the installation once, before its first producer call, `migrate`, worker
+  start or history read, and raises `RipresaError` naming the reason, before any claim, on a
+  database that isn't a test install (one installed with `ripresa.install_test=on`, as the pytest
+  plugin's template is). An app on the real clock never asks.
 - The SDK follows it for the leases (renewal cadence, the local lease deadline and its abort), a
   suspension's grace, step and transaction retry back-offs, and `result()`'s `timeout`. Sleeps on
   the clock end in deadline order when it moves, from any thread.
