@@ -370,8 +370,10 @@ when (old.state is distinct from new.state
                     or old.state in ('succeeded', 'failed', 'cancelled')))))
 execute function ripresa.tasks_wait_trigger();
 
--- Every child of a parent, whatever its state: whether a task still has children (retention).
-create index tasks_children on ripresa.tasks (parent_id) where parent_id is not null;
+-- Every child of a parent, whatever its state: whether a task still has children (retention), and
+-- a parent's children by id, a keyset page of `ripresa tasks list --parent` (CLI slice 6, item 11,
+-- by agreement: the id serves every lookup by parent as before).
+create index tasks_children on ripresa.tasks (parent_id, id) where parent_id is not null;
 
 -- Retention's rule (contract section "Waits, mailboxes and child workflows (E06)"): whether a
 -- finished task must be kept, because

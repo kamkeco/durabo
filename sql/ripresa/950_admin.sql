@@ -237,6 +237,78 @@ begin
   return 'resumed';
 end $$;
 
+-- Runs a finished task again, as a new task (CLI slice 6, item 10): the original's queue, task,
+-- handler version, payload, headers but the engine's reserved ones (ripresa-schedule and
+-- ripresa-fire-at, a schedule occurrence's), priority, max_attempts and retry policy, run_ms and
+-- progress_ms, and concurrency key; ready now, with no idempotency key (the original's reservation
+-- is the original's), no parent and no start or total deadline, and admitted as any enqueue is
+-- (enqueue_checked: max_outstanding counts it or refuses it with RP001, a concurrency limit holds
+-- it). The original is read under a share lock, so a cancel, resume or purge of it waits, and is
+-- left as it was. Only a finished task reruns (succeeded, failed or cancelled): an unfinished one
+-- is its worker's, or resume's when quarantined; one that retention or purge deleted is gone with
+-- its payload. Audited 'rerun' on the new task, with the original's id (rerun_of).
+-- Options: on_behalf_of (who asked, 1–255 bytes), reason (1–1,000 bytes).
+-- Returns (status, task_id): rerun and the new task's id, or not_finished or not_found and null.
+create function ripresa_v1.rerun(p_task_id uuid, p_options jsonb default '{}')
+returns table (status text, task_id uuid)
+language plpgsql security definer
+set search_path = pg_catalog, ripresa, pg_temp
+as $$
+#variable_conflict use_column
+declare
+  v_now timestamptz := ripresa.now();
+  v_opts jsonb;
+  v jsonb;
+  v_on_behalf_of text;
+  v_reason text;
+  v_task ripresa.tasks;
+  r ripresa.enqueue_request;
+  v_new uuid;
+begin
+  if p_task_id is null then
+    perform ripresa.invalid('task_id', 'must not be null');
+  end if;
+  v_opts := ripresa.check_options('options', p_options, array['on_behalf_of', 'reason']);
+  v := ripresa.opt(v_opts, 'on_behalf_of');
+  if v is not null then
+    v_on_behalf_of := ripresa.json_text('options.on_behalf_of', v, 255);
+  end if;
+  v := ripresa.opt(v_opts, 'reason');
+  if v is not null then
+    v_reason := ripresa.json_text('options.reason', v, 1000);
+  end if;
+  select * into v_task from ripresa.tasks as t where t.id = p_task_id for share;
+  if not found then
+    status := 'not_found';
+    return next;
+    return;
+  end if;
+  if v_task.state not in ('succeeded', 'failed', 'cancelled') then
+    status := 'not_finished';
+    return next;
+    return;
+  end if;
+  r.queue := v_task.queue;
+  r.task := v_task.task;
+  r.payload := v_task.payload;
+  r.run_at := v_now;
+  r.priority := v_task.priority;
+  r.max_attempts := v_task.max_attempts;
+  r.retry := v_task.retry;
+  r.handler_version := v_task.handler_version;
+  r.headers := coalesce((select jsonb_object_agg(h.key, h.value) from jsonb_each(v_task.headers) as h (key, value)
+                         where not starts_with(h.key, 'ripresa-')), '{}'::jsonb);
+  r.run_ms := v_task.run_ms;
+  r.progress_ms := v_task.progress_ms;
+  r.notify_result := false;
+  r.concurrency_key := v_task.flow_key;
+  v_new := (ripresa.enqueue_checked(r, v_now)).o_task_id;
+  perform ripresa.audit('rerun', v_new, v_on_behalf_of, jsonb_build_object('rerun_of', p_task_id, 'reason', v_reason));
+  status := 'rerun';
+  task_id := v_new;
+  return next;
+end $$;
+
 -- Registers or re-registers a worker. Info: queues (names), capabilities ([{"task", "version"}]),
 -- sdk (1–255 bytes), host (1–255 bytes), pid (integer).
 create function ripresa_v1.register_worker(p_worker_id uuid, p_info jsonb)

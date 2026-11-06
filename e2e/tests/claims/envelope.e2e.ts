@@ -13,7 +13,7 @@
 // on a truncated table, which vacuum scans in part and re-estimates, every vacuum did.
 
 import { expect, test } from '../../fixtures/index.ts';
-import { backlogId, callBuffers, claimSql, growBacklog, HEAVY, HEAVY_I5, lit, record, rolledBack, T0, vacuumTasks, warmClaim } from './helpers.ts';
+import { backlogId, callBuffers, claimSql, growBacklog, HEAVY, lit, record, rolledBack, T0, vacuumTasks, warmClaim } from './helpers.ts';
 
 const CAPS = [{ task: 'job', version: 1 }];
 // 1M deleted rows with RIPRESA_E2E_HEAVY=1 (the review's shape); 10k by default.
@@ -118,9 +118,7 @@ test.describe('the vacuum envelope', () => {
 
   test(`after vacuum a claim costs the same with ${BEHIND.map((n) => n.toLocaleString('en')).join(' and ')} ready tasks behind its head, and a claim that walks the ready index from its start fails that check`, { timeout: HEAVY ? 900_000 : 120_000 }, async ({
     db,
-    invariants,
   }) => {
-    if (HEAVY) invariants.optOut(HEAVY_I5, ['I5']);
     const s = await db.session();
     await s.query(`set ripresa.fake_now = ${lit(T0)}`);
     await s.query("select ripresa_v1.put_queue('q', '{}')");

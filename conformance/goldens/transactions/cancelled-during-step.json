@@ -1,0 +1,34 @@
+{
+  "scenario": "transactions/cancelled-during-step",
+  "tasks": {
+    "t1": {
+      "state": "cancelled",
+      "epoch": 1,
+      "failures": 0,
+      "cancel_requested": true,
+      "payload": null,
+      "result": null,
+      "error": null,
+      "transitions": [
+        "enqueued ready",
+        "ready → running (attempt 1)",
+        "cancel requested while running",
+        "running → cancelled"
+      ],
+      "attempts": [
+        {"attempt":1,"outcome":"cancelled"}
+      ],
+      "checkpoints": [],
+      "effects": [
+        {"step":"debit","op":0,"attempt":1}
+      ],
+      "producer_calls": [
+        {"call":"enqueue","args":{"options":{},"payload":null,"queue":"q","task":"job"},"result":"created"}
+      ],
+      "worker_calls": [
+        {"call":"claim","args":{"queue":"q"},"result":"t1@1"},
+        {"call":"acknowledge_cancel","lease":"t1@1","args":{},"result":"cancelled"}
+      ]
+    }
+  }
+}

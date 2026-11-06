@@ -23,7 +23,6 @@
       ],
       "worker_calls": [
         {"call":"claim","args":{"queue":"q"},"result":"t-result@1"},
-        {"call":"checkpoints"},
         {"call":"fail","lease":"t-result@1","args":{"error":{"type":"value_profile"},"retryable":false},"result":"failed"}
       ]
     },
@@ -51,7 +50,6 @@
       ],
       "worker_calls": [
         {"call":"claim","args":{"queue":"q"},"result":"t-step@1"},
-        {"call":"checkpoints"},
         {"call":"fail","lease":"t-step@1","args":{"error":{"type":"value_profile"},"retryable":false},"result":"failed"}
       ]
     },
@@ -77,7 +75,6 @@
       ],
       "worker_calls": [
         {"call":"claim","args":{"queue":"q"},"result":"t-error@1"},
-        {"call":"checkpoints"},
         {"call":"fail","lease":"t-error@1","args":{"error":{"type":"value_profile"},"retryable":false},"result":"failed"}
       ]
     },
@@ -103,7 +100,6 @@
       ],
       "worker_calls": [
         {"call":"claim","args":{"queue":"q"},"result":"t-nan-result@1"},
-        {"call":"checkpoints"},
         {"call":"fail","lease":"t-nan-result@1","args":{"error":{"type":"value_profile"},"retryable":false},"result":"failed"}
       ]
     },
@@ -131,7 +127,6 @@
       ],
       "worker_calls": [
         {"call":"claim","args":{"queue":"q"},"result":"t-infinite-step@1"},
-        {"call":"checkpoints"},
         {"call":"fail","lease":"t-infinite-step@1","args":{"error":{"type":"value_profile"},"retryable":false},"result":"failed"}
       ]
     }

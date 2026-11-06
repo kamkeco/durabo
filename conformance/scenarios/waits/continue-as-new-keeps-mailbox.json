@@ -9,7 +9,7 @@
   "handlers": {
     "loop": [
       { "op": "receive", "name": "next", "topic": "jobs" },
-      { "op": "continue_as_new", "payload": { "run": 2 }, "on_attempts": [1] },
+      { "op": "continue_as_new", "payload": { "run": 2 }, "on_runs": [1] },
       { "op": "complete", "echo": "steps" }
     ]
   },

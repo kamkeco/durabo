@@ -27,12 +27,14 @@ export const EXIT = {
   refused: 7,
   /** A bug in the CLI: anything unexpected. */
   internal: 70,
-  /** Interrupted (Ctrl-C). */
+  /** Interrupted (Ctrl-C, SIGINT), once its sessions have ended (stop.ts); or after 5 s, naming those that haven't; or saying it couldn't confirm their end, when the stop's second connection failed. */
   interrupted: 130,
+  /** Stopped by SIGTERM, likewise. */
+  terminated: 143,
 } as const;
 
 export type ExitCode = (typeof EXIT)[keyof typeof EXIT];
-export type ErrorKind = 'usage' | 'connection' | 'schema' | 'permission' | 'not_found' | 'held' | 'refused' | 'internal';
+export type ErrorKind = 'usage' | 'connection' | 'schema' | 'permission' | 'not_found' | 'held' | 'refused' | 'internal' | 'interrupted' | 'terminated';
 
 const EXIT_OF: Record<ErrorKind, ExitCode> = {
   usage: EXIT.usage,
@@ -43,6 +45,8 @@ const EXIT_OF: Record<ErrorKind, ExitCode> = {
   held: EXIT.held,
   refused: EXIT.refused,
   internal: EXIT.internal,
+  interrupted: EXIT.interrupted,
+  terminated: EXIT.terminated,
 };
 
 export class CliError extends Error {
@@ -155,6 +159,11 @@ export function toCliError(err: unknown, target?: Target, phase?: Phase): CliErr
   }
   if (state === '25006') {
     return new CliError('connection', `the server${where} is read-only: ${text}`, 'connect to the primary, not a standby');
+  }
+  // A queue's max_outstanding refused a new task (contract, "Flow control (E09)"): tasks rerun's.
+  if (state === 'RP001') {
+    return new CliError('refused', `the queue refused the new task${where}: ${text}`,
+      'the queue holds as many outstanding tasks as its max_outstanding allows: run the command again once some finish, or raise the limit (ripresa queues set <queue> max_outstanding=<n>)');
   }
   if (state !== undefined && /^(08|53|57P0)/.test(state)) {
     return new CliError('connection', `PostgreSQL${where} is unavailable: ${text}`, 'check the server, then run the command again');
