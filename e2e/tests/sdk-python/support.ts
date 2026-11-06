@@ -154,11 +154,37 @@ export async function failClaimsOn(db: TestDb, queue: string): Promise<void> {
 
 const COMMIT_GATE = 20261103;
 
+/**
+ * The in-doubt probe (sdk/python/src/ripresa/_transaction.py, `_probe`), waiting on the COMMIT `$1`
+ * for task `$2`: the transaction pool's backend (the worker's application_name) in this database, in
+ * the probe's own statement (`TRANSACTION_CHECKPOINT`, as psycopg binds it), blocked on a lock, with a
+ * tuple lock (held, or awaited behind another waiter) on the task's row, and the COMMIT among its
+ * blockers or its blockers' blockers. A renewal (`ripresa_v1.renew`) or any other backend on that row
+ * never matches. The probe's statement waiting means its READ COMMITTED snapshot is taken.
+ */
+const PROBE_WAITING = `
+  select 1
+    from pg_stat_activity a
+    join pg_locks l on l.pid = a.pid and l.locktype = 'tuple'
+    join (select tableoid, (ctid::text::point)[0]::int as page, (ctid::text::point)[1]::int as tuple
+            from ripresa.tasks where id = $2::uuid) t
+      on l.relation = t.tableoid and l.page = t.page and l.tuple = t.tuple
+   where a.datname = current_database() and a.application_name = 'ripresa-worker'
+     and a.state = 'active' and a.wait_event_type = 'Lock'
+     and a.query = 'select * from ripresa_v1.transaction_checkpoint($1, $2, $3, $4, $5, $6, $7::xid8)'
+     and ($1::int = any(pg_blocking_pids(a.pid))
+          or exists (select 1 from unnest(pg_blocking_pids(a.pid)) b where $1::int = any(pg_blocking_pids(b))))`;
+
 export interface CommitGate {
   /** Waits until the step's COMMIT is in flight, held at the gate; its backend's pid. */
   inFlight(): Promise<number>;
-  /** Waits until another backend waits on that COMMIT's locks (the SDK's probe, on the task's row). */
-  waitedOnBy(pid: number): Promise<void>;
+  /**
+   * Waits until the SDK's in-doubt probe for `task` waits on that COMMIT: a worker backend of this
+   * database running transaction_checkpoint, blocked on a lock, holding or awaiting the tuple lock on
+   * the task's row, with the COMMIT's backend among its blockers (directly, or behind a renewal that
+   * waits on it). Any other waiter, a renewal's included, leaves the gate closed (PY14-S2).
+   */
+  waitedOnBy(pid: number, task: string, options?: { timeoutMs?: number }): Promise<void>;
   /** Lets the COMMIT go on: it then runs the trigger's `end` and commits or fails. */
   open(): Promise<void>;
 }
@@ -194,11 +220,11 @@ export async function commitGate(db: TestDb, end = 'return null;'): Promise<Comm
         "the step's COMMIT in flight, held at the gate",
         { timeoutMs: 20_000, intervalMs: 20 },
       ),
-    waitedOnBy: async (pid) => {
+    waitedOnBy: async (pid, task, options = {}) => {
       await waitUntil(
-        async () => ((await db.query('select 1 from pg_stat_activity where $1::int = any(pg_blocking_pids(pid))', [pid])).length > 0 ? true : undefined),
-        `a backend waiting on the COMMIT's (pid ${pid}) locks`,
-        { timeoutMs: 20_000, intervalMs: 20 },
+        async () => ((await db.query(PROBE_WAITING, [pid, task])).length > 0 ? true : undefined),
+        `the SDK's in-doubt probe for task ${task} waiting on the COMMIT (pid ${pid})`,
+        { timeoutMs: options.timeoutMs ?? 20_000, intervalMs: 20 },
       );
     },
     open: async () => {
