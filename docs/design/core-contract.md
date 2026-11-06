@@ -950,8 +950,16 @@ An install from before `970_migrations.sql` has no machinery: the client stops a
 
 1.x adds functions, options and internals, and never removes or changes what a `ripresa_v1` signature means or returns:
 
-- **May:** add functions (new names, or overloads that can't make an existing call ambiguous); add option keys to a `jsonb` options argument, which older callers don't send; add internal tables, columns, indexes and `tick` jobs; change internal storage through expand and contract, the new function bodies reading what the old ones wrote; raise `protocol_range().max`.
+- **May:** add functions (new names, or overloads that can't make an existing call ambiguous); add option keys to a `jsonb` options argument, which older callers don't send; add internal tables, columns, indexes and `tick` jobs, as a compatible migration may (below); change internal storage by expanding it, the new function bodies reading what the old ones wrote; raise `protocol_range().max`.
 - **Never:** drop or rename a `ripresa_v1` function; change an argument's type, order, default or meaning; change a returned column's type or meaning, or add a column to a function's returned row (`RETURNS TABLE` changes only by dropping the function); return a status, state or SQLSTATE an existing call never returned (an older SDK can't interpret it), unless the caller opted in through a new option or function; raise `protocol_range().min`.
+
+**A compatible 1.x migration.** Every migration of a 1.x release is compatible: it only expands what an SDK touches, and it runs online.
+
+1. **What an SDK calls only gains.** New functions, and new option keys that are optional, so an SDK that never sends them gets what it got before. No signature changes (an argument's type, order or default), no result column is added, removed or changed, and no result type changes.
+2. **No new value in a set an SDK decodes strictly**: states, statuses, outcomes, checkpoint shapes, error objects and SQLSTATEs stay those an older SDK knows. A new one reaches only a caller that asked for it, through a new option, a new function or a new protocol version.
+3. **`protocol_range()`'s minimum is fixed within 1.x**: only its maximum rises (below).
+4. **Its storage changes are new tables, columns that are nullable or have a default, indexes built concurrently (`nontx` steps) and backfills in batches (`batch` steps), and only these**: no table is rewritten, and no column dropped, renamed or retyped. Function bodies change through `create or replace function`, within rules 1 and 2.
+5. **It runs online, under E17's lock budgets**: each step declares the lock it takes and its budget (**The bundle**: `locks`, `lock_budget_ms`), a step whose lock blocks writes is a `tx` step that runs under `lock_timeout` set to its budget and is retried, never waited for (**The loop**), and workers of the previous release keep calling `ripresa_v1` throughout.
 
 A behaviour an older SDK can't handle arrives behind a new protocol version that only newer SDKs ask for, never by changing what an older call does. Workers of the previous release keep calling `ripresa_v1` through a migration, and each call sees either the old function body or the new one: a replaced function takes effect for calls that start after its step commits.
 

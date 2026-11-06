@@ -84,7 +84,11 @@ upgrade path at all.
   all of 1.x. An SDK picks the highest version both sides support and stops at once, naming both
   ranges, when there is none.
 - 1.x adds functions, options and internals; it never removes or changes what a `ripresa_v1`
-  signature means or returns. Internal changes go through expand and contract.
+  signature means or returns. Every 1.x migration is a compatible one (contract, "What 1.x may
+  change"): new functions and optional option keys; no changed signatures, result columns or
+  result types; no new value in a set an SDK decodes strictly; `protocol_range()`'s minimum fixed;
+  storage changes that are new tables, nullable or defaulted columns, concurrent indexes and
+  batched backfills only; run online under the lock budgets.
 
 ### Who may hold the lock
 

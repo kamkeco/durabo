@@ -436,8 +436,8 @@ worker, `hello(2)` answered and `hello(3)` refused with `RP002`.
 
 - **May:** add functions (new names, or overloads that can't make an existing call ambiguous);
   add option keys to a `jsonb` options argument, ignored by older callers; add internal tables,
-  columns and indexes; change internal storage through expand and contract; add `tick` jobs;
-  raise `protocol_range().max`.
+  columns and indexes, as a compatible migration may (below); change internal storage by expanding
+  it; add `tick` jobs; raise `protocol_range().max`.
 - **Never:** drop or rename a `ripresa_v1` function; change an argument's type, order, default or
   meaning; change a returned column's type or meaning, or add a column to a function's returned row
   (`RETURNS TABLE` can only change by dropping the function); return a status, state or SQLSTATE an
@@ -446,6 +446,21 @@ worker, `hello(2)` answered and `hello(3)` refused with `RP002`.
 
 A behaviour an old SDK can't handle arrives behind a new protocol version that only new SDKs ask
 for (below), never by changing what an old call does.
+
+Every migration of a 1.x release is a **compatible 1.x migration** (round 8; the contract's text,
+"What 1.x may change", decided at the Python SDK's round 13 review): it only expands what an SDK
+touches, and runs online.
+
+1. What an SDK calls only gains: new functions and optional option keys; no changed signatures,
+   result columns or result types.
+2. No new value in a set an SDK decodes strictly (states, statuses, outcomes, checkpoint shapes,
+   error objects, SQLSTATEs), except to a caller that asked for it.
+3. `protocol_range()`'s minimum is fixed within 1.x.
+4. Its storage changes are new tables, nullable or defaulted columns, concurrent indexes and
+   batched backfills, and only these.
+5. It runs online, under E17's lock budgets ("Locks and budgets", above).
+
+No check enforces these yet; the round 8 report proposes one.
 
 ### How `protocol_range` moves
 
