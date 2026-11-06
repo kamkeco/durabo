@@ -749,6 +749,34 @@ would wait for the bucket's end; those are deleted row by row, by a bounded curs
   doesn't fit goes into `ripresa.retention_deferred (task_id, recheck_at)` with its recheck time
   (kept: a minute, doubling to an hour, as 0.1's job; locked: a second; history left: now), and the
   pass first takes due deferrals, oldest first, within the same bound.
+- **Deletion is one-way once it starts** (round 4; Astra's B4-R3, the rule ws/tick-jobs round 4
+  gives `main`'s engine, `tasks.deleting`). A task whose history doesn't fit one batch would stay
+  in its bucket with part of its history between ticks, and a `resume` then would revive it
+  without the checkpoints the first batch deleted, repeating their effects (Astra's
+  `partial_history_then_resume`: 496 of 501 deleted, `resumed` with 5). So the transaction that
+  deletes the first history row of a task without deleting the task sets `deleting` on its
+  finished row (the row the batch holds `FOR UPDATE`; the finished tables mirror the column);
+  a task deleted whole in one batch is never marked. From that commit the task is gone for every
+  action but the cursor's next batches: P1's Resume and `rerun` answer `not_found`, a READ
+  COMMITTED one after waiting for the batch's lock and reading the mark, a REPEATABLE READ or
+  SERIALIZABLE one whose snapshot predates it with `40001` at the row lock (contract section 3);
+  the keep rule isn't asked again (it was asked before the first deletion, and a parent resumed
+  later reads its child's recorded result from its own `wait_results`, not from the child's
+  history), so neither a keep-move nor job 72 moves it, `tick`'s bucket job counts it neither
+  as kept nor as pending (its bucket waits only while its `history_from` names one, until the
+  cursor's batches have emptied it there), and a reservation's countdown starts when the task row
+  goes, as for any deletion; reads return its row with `deleting: true` and none of its history
+  (`task` and `task_detail` say it is being deleted; `checkpoints`, `wait_results`, the OI-15
+  lookup and E22's reads answer as for a deleted task). The mark leaves with the task row. Its
+  cost is one HOT update of a task row per task whose history spans batches, in a transaction
+  that already deletes 8 MiB. E18's counts don't see it (its trigger watches `state`, `queue`,
+  `task` and `handler_version`). Retention by a whole bucket's drop needs none: the task and its
+  history go in the detach's catalog steps, history after the task (P2, step 5). On 17.11
+  (`/tmp/e17d4/e17d4_probe.py`, case `partial_history_then_resume`, a translation of the cursor's
+  batch and P1's Resume): without the mark Resume answers `resumed` with 5 of 501 checkpoints; with
+  it, `not_found` at READ COMMITTED and `40001` at REPEATABLE READ and SERIALIZABLE (`not_found`
+  on retry), and the next batch deletes the last 5 and the task; a task deleted in one batch is
+  never marked. Modelled with the cursor's batches in `specs/KeepMove.tla` (P2, step 3).
 - **The horizon: a fence, settled by the barrier, and the transitions' registration** (round 4;
   Astra's B3-R3). A final transition fixes `expire_at` from its transaction's start (`now()`, or
   `tick`'s `v_now`), and can commit much later, so the cursor must never pass a position behind
