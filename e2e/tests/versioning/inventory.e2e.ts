@@ -119,17 +119,17 @@ test.describe('version_inventory: capped sources (round 2, S2; round 3, S4)', ()
     expect(small).toMatchObject({ ready: 10, capped: [], oldest: { task_id: seriesIdText(2, 1), exact: true }, ready_since: head });
   });
 
-  test('held, waiting and quarantined: exact below 1,000, a lower bound in capped at 1,000', async ({ db, invariants }) => {
+  test('held, waiting and quarantined: exact when the range ended, exactly 1,000 included (the read takes 1,001), a lower bound in capped past it; the oldest exact from the indexed head either way (round 1b review, S2)', async ({ db, invariants }) => {
     invariants.optOut(DIRECT, OPT_OUT);
     const e = await Engine.open(db);
     let series = 10;
     for (const state of ['held', 'waiting', 'quarantined'] as const) {
-      for (const n of [999, 1001]) {
+      for (const n of [999, 1000, 1001]) {
         const queue = `${state}-${n}`;
         await e.putQueue(queue, {});
         await grow(e, { queue, state, series: series++, to: n });
         const r = (await inventory(e, queue)).versions[0] as InventoryRow;
-        expect([queue, r[state], r.capped, r.oldest?.exact]).toEqual([queue, Math.min(n, 1000), n < 1000 ? [] : [state], true]);
+        expect([queue, r[state], r.capped, r.oldest?.exact]).toEqual([queue, Math.min(n, 1000), n <= 1000 ? [] : [state], true]);
         expect(r.oldest?.task_id).toBe(seriesIdText(series - 1, 1));
       }
     }
