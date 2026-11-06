@@ -84,6 +84,17 @@ create table ripresa.migrations (
 -- ripresa.migrations: a migration recorded applied (the install's base, an adoption,
 -- migrate_done's last step through migration_step_finish) raises it; a delete, a truncation or an
 -- update that takes an applied migration away, which no engine call makes, counts it again.
+--
+-- It stays exact under concurrent writes by the owner (round 8, Astra's S3-R7). Every write that
+-- changes which migrations are applied updates the row, so they queue on its lock. A take-away
+-- locks the row in a statement of its own and counts in a later one: at READ COMMITTED that
+-- statement's snapshot is taken after the wait, so it sees what the session it waited for
+-- committed (counting in the same statement as the update read the migrations through the snapshot
+-- from before the wait: Astra's trace left 1 while 3 was applied). A raise sets the row to the
+-- greater of the two, which an update re-evaluates on the row's latest version after a wait, and it
+-- writes the row even when it changes nothing, so a take-away that counted before the raise
+-- committed waits for it, or at REPEATABLE READ and SERIALIZABLE, where a transaction's snapshot can
+-- be older than any of this, gets 40001 when it locks the row.
 create table ripresa.migration_applied (
   one boolean primary key default true check (one),
   version int not null default 0
@@ -97,9 +108,10 @@ as $$
 begin
   if tg_op = 'INSERT' or (tg_op = 'UPDATE' and (old.applied_at is null or (new.applied_at is not null and new.version = old.version))) then
     if new.applied_at is not null then
-      update ripresa.migration_applied as a set version = new.version where a.one and a.version < new.version;
+      update ripresa.migration_applied as a set version = greatest(a.version, new.version) where a.one;
     end if;
   elsif tg_op = 'TRUNCATE' or old.applied_at is not null then
+    perform 1 from ripresa.migration_applied as a where a.one for update;
     update ripresa.migration_applied as a
     set version = coalesce((select max(m.version) from ripresa.migrations as m where m.applied_at is not null), 0)
     where a.one;
