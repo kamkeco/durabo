@@ -21,7 +21,12 @@
 // serial's, deptype a; an identity column's, deptype i), and a row of its own for each extension
 // membership (deptype e: ALTER EXTENSION ... ADD) and ALTER ... DEPENDS ON EXTENSION (deptype x), and
 // for each sequence's ownership, whenever either side is outside the two schemas, so a Ripresa
-// object tied to an outside extension or column is seen too. Every other kind of pg_depend row is
+// object tied to an outside extension or column is seen too. An extension membership or DEPENDS ON
+// EXTENSION row is listed as well when its extension is outside the two schemas, wherever that
+// extension lives (round 9, Astra's B1-R8): pg_catalog's included, so a Ripresa function tied to
+// the always-present plpgsql, or made a member of an extension installed in pg_catalog, is seen,
+// as is every member of an extension created after initdb. The system's own rows (plpgsql's
+// functions in pg_catalog, members of a built-in extension) stay out. Every other kind of pg_depend row is
 // implied by a definition listed already (an index's, a constraint's, a default's, a view's, a
 // partition's bound, a type's), or made by the server alone (pinned, toast, row and array types).
 // Roles, memberships, tablespaces and parameter privileges are the cluster's, which other tests
@@ -153,6 +158,7 @@ select x.kind, x.name, x.owner, x.acl, x.definition from (
   union all
   select 'dependency', x.dependent || ' on ' || x.referenced, null, null, x.what
     from (select pg_describe_object(d.classid, d.objid, d.objsubid) as dependent, pg_describe_object(d.refclassid, d.refobjid, d.refobjsubid) as referenced,
+                 d.deptype, d.refobjid,
                  case d.deptype when 'e' then 'member of the extension' when 'x' then 'depends on the extension'
                                 when 'a' then 'sequence owned by the column' else 'identity sequence of the column' end as what,
                  array[coalesce(i.schema, case when d.classid = 'pg_namespace'::regclass then i.name end,
@@ -170,6 +176,10 @@ select x.kind, x.name, x.owner, x.acl, x.definition from (
                    and exists (select 1 from pg_class as s where s.oid = d.objid and s.relkind = 'S'))) as x
     where exists (select 1 from unnest(x.schemas) as s (name)
                   where s.name not in ('ripresa', 'ripresa_v1', 'pg_catalog', 'information_schema', 'pg_toast') and s.name !~ '^pg_(toast_)?temp_')
+         -- e and x rows reference the extension (schemas[2] is its schema): an extension outside the
+         -- two schemas, in pg_catalog too, with a Ripresa object or any object of a post-initdb extension.
+         or (x.deptype in ('e', 'x') and x.schemas[2] not in ('ripresa', 'ripresa_v1')
+             and (x.schemas[1] in ('ripresa', 'ripresa_v1') or x.refobjid >= 16384))
   union all
   select 'database', d.datname, pg_get_userbyid(d.datdba), d.datacl::text,
          concat_ws(' | ', (to_jsonb(d) - array['oid', 'datname', 'datdba', 'datacl', 'datfrozenxid', 'datminmxid'])::text,
