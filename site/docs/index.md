@@ -12,6 +12,8 @@ twice, never make a recorded result disappear. The specification's
 
 ## Where to go
 
+- **[Python quickstart](get-started/quickstart.md):** from nothing to a killed worker's workflow
+  finishing on another worker, in about ten minutes.
 - **Reference:** the [Python API](reference/python.md), generated from the SDK's docstrings; the
   [command-line interface](reference/cli.md); the [SQL protocol](reference/spec/sql-protocol.md)
   every SDK speaks; and the specification it rests on.

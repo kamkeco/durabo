@@ -70,6 +70,8 @@ validation:
 # their first page: none of them has a page yet, so none is listed.
 nav:
   - Home: index.md
+  - Get started:
+      - Python quickstart: get-started/quickstart.md
   - Reference:
       - Python SDK: reference/python-sdk.md
       - Python API: reference/python.md
