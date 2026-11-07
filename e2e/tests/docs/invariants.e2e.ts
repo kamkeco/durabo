@@ -64,26 +64,31 @@ test.describe('docs: the invariants page', () => {
     // A legal workload: finished, failed and retried, sleeping, running, ready and a rolled-back
     // enqueue, with checkpoints and a patch.
     const e = await Engine.open(db);
-    const done = await e.enqueue('q', 'job', { n: 1 });
-    const retried = await e.enqueue('q', 'job', { n: 2 });
-    const sleeping = await e.enqueue('q', 'job', { n: 3 });
-    const running = await e.enqueue('q', 'job', { n: 4 });
-    const ready = await e.enqueue('q', 'job', { n: 5 });
+    // Each task's part is the order it's claimed in: tasks enqueued in the same millisecond tie on
+    // run_at, and their ids (UUIDv7) don't order them within it.
+    const enqueued = new Set<string>();
+    for (let n = 1; n <= 5; n += 1) enqueued.add(await e.enqueue('q', 'job', { n }));
+    const claimed = (id: string): string => {
+      expect(enqueued.delete(id), `${id} is one of the workload's tasks, claimed once`).toBe(true);
+      return id;
+    };
     const a = await e.claimOne('q');
-    expect(a.task_id).toBe(done);
+    const done = claimed(a.task_id);
     await e.putCheckpoint(a, 0, 'step', 'charge', { ok: { charged: true } });
     await e.complete(a, { total: 1 });
     const b = await e.claimOne('q');
-    expect(b.task_id).toBe(retried);
+    claimed(b.task_id);
     await e.fail(b);
     const c = await e.claimOne('q');
-    expect(c.task_id).toBe(sleeping);
+    claimed(c.task_id);
     await e.putCheckpoint(c, 0, 'step', 'first', { ok: 1 });
     await e.sleep(c, 1, 'nap', { delayMs: 60_000 });
     const d = await e.claimOne('q', { worker: WORKER_B });
-    expect(d.task_id).toBe(running);
+    claimed(d.task_id);
     await e.putCheckpoint(d, 0, 'step', 'first', { ok: 'x' });
     await e.tick();
+    expect(enqueued.size).toBe(1);
+    const [ready] = [...enqueued] as [string];
     expect((await e.task(ready)).state).toBe('ready');
 
     await e.client.query('begin');
