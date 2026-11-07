@@ -173,7 +173,7 @@ begin
     v_status := 'cancel_requested';
   else
     perform ripresa.request_cancel(p_task_id, v_now);
-    update ripresa.tasks as t set state = 'cancelled', finished_at = v_now,
+    update ripresa.tasks as t set state = 'cancelled', finished_at = v_now, rate_admitted = false,
       expire_at = ripresa.add_ms(v_now, (select q.retention_ms from ripresa.queues as q where q.name = t.queue))
     where t.id = p_task_id;
     v_status := 'cancelled';

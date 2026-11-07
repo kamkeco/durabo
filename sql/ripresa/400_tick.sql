@@ -424,7 +424,7 @@ begin
     delete from ripresa.leases as l where l.task_id = p_task_id;
     update ripresa.tasks as t set
       state = 'quarantined', error = v_error, worker_id = null, lease_token = null,
-      attempt_deadline_at = null
+      attempt_deadline_at = null, rate_admitted = false
     where t.id = p_task_id;
   exception
     when serialization_failure or deadlock_detected then raise;

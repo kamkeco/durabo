@@ -80,10 +80,19 @@ end $$;
 -- the task ready, so a free in this transaction that missed a lowering never lends its token to a
 -- take here (review B1). Every statement is an index probe, with LIMIT only as the constant 1
 -- (200_claim.sql).
+--
+-- Rate limits (contract: "Rate limits"; 780_flow_rates.sql): with every slot found, and before any
+-- slot moves, it takes a token of each rate bucket the task is under (flow_rate_claim), with the
+-- settings the claim read from the queue's row when it started (p_rate_*). A bucket without a token
+-- parks the task on that bucket, o_rate true, and no slot moves and no token is spent (design
+-- section 1: slots first, then the buckets, nothing changed until every one said yes). o_park is
+-- what the bigint result was: 0, a limit's or a bucket's id, or -1.
 create function ripresa.flow_claim(
   p_task_id uuid, p_epoch bigint, p_queue text, p_own boolean, p_per_key boolean, p_key text,
-  p_held boolean, p_now timestamptz)
-returns bigint
+  p_held boolean, p_now timestamptz,
+  p_rate_limit int, p_rate_interval_ms int, p_rate_burst int,
+  p_rate_limit_key int, p_rate_interval_ms_key int, p_rate_burst_key int,
+  out o_park bigint, out o_rate boolean)
 language plpgsql
 as $$
 declare
@@ -96,6 +105,7 @@ declare
   v_paid int;
   r record;
 begin
+  o_rate := false;
   if p_own then
     select k.id into v_id from ripresa.flow_keys as k where k.queue = p_queue and k.key is null;
     if found then
@@ -107,7 +117,8 @@ begin
     if not found then
       v_id := ripresa.flow_new_key(p_queue, p_key, p_now);
       if v_id is null then
-        return -1;
+        o_park := -1;
+          return;
       end if;
     end if;
     if v_id <> 0 then
@@ -124,7 +135,8 @@ begin
       v_slots := v_slots || 0::bigint;
     else
       if not ripresa.flow_fresh(v_limits[i]) then
-        return -1;
+        o_park := -1;
+          return;
       end if;
       loop
         -- Whether the limit owes, rows other transactions hold included.
@@ -134,19 +146,22 @@ begin
         if v_debt then
           v_paid := coalesce(v_paid, nullif(current_setting('ripresa.flow_paid', true), '')::int, 0);
           if v_paid >= 100 then
-            return -1;
+            o_park := -1;
+            return;
           end if;
         end if;
         select f.slot into v_slot from ripresa.flow_free as f
         where f.key_id = v_limits[i] limit 1 for update skip locked;
         if not found then
-          return v_limits[i];
+          o_park := v_limits[i];
+          return;
         end if;
         exit when not v_debt;
         select o.slot into v_owed from ripresa.flow_owed as o
         where o.key_id = v_limits[i] limit 1 for update skip locked;
         if not found then
-          return v_limits[i];
+          o_park := v_limits[i];
+          return;
         end if;
         delete from ripresa.flow_free as f where f.key_id = v_limits[i] and f.slot = v_slot;
         delete from ripresa.flow_owed as o where o.key_id = v_limits[i] and o.slot = v_owed;
@@ -156,6 +171,15 @@ begin
       v_slots := v_slots || v_slot;
     end if;
   end loop;
+  -- Every slot found: the rate buckets' tokens, spent only if every bucket has one.
+  if p_rate_limit is not null or (p_rate_limit_key is not null and p_key is not null) then
+    o_park := ripresa.flow_rate_claim(p_queue, p_key, p_rate_limit, p_rate_interval_ms, p_rate_burst,
+      p_rate_limit_key, p_rate_interval_ms_key, p_rate_burst_key, p_now);
+    if o_park <> 0 then
+      o_rate := o_park > 0;
+      return;
+    end if;
+  end if;
   if p_held then
     -- A kept slot of a limit the task is no longer under goes back to that limit (a debt paid or a
     -- token), or to nothing when the limit is gone (flow_release); the others follow the task.
@@ -174,7 +198,7 @@ begin
       values (v_limits[i], v_slots[i], p_task_id, p_epoch, p_now);
     end if;
   end loop;
-  return 0;
+  o_park := 0;
 end $$;
 
 -- Enqueue's hold (T01): the limit a new ready task waits for, or NULL. A limit holds it while the

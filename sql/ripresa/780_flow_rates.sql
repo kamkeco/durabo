@@ -36,6 +36,21 @@ create index flow_rates_due on ripresa.flow_rates (held_due) where held_due is n
 -- Every start updates a row (HOT: tat isn't indexed): vacuum it as often as the slot tables.
 alter table ripresa.flow_rates set (autovacuum_vacuum_scale_factor = 0, autovacuum_vacuum_threshold = 500);
 
+-- A task its rate buckets admitted (jointly: every bucket it is under, design section 3a) and no
+-- claim has taken yet. True only in the admission-bearing states, ready and held (by a slot limit,
+-- which keeps it): every writer that moves a task out of them clears it in the same UPDATE, and one
+-- that forgets fails with 23514 (Astra's B2), so a cancelled, failed or quarantined task never
+-- charges a bucket's room, and a task that comes back to ready (resume) never returns admitted.
+-- Added NOT VALID: on an upgrade E17's batch step validates it, so adding it scans nothing under an
+-- exclusive lock; every row written since is checked.
+alter table ripresa.tasks
+  add column rate_admitted boolean not null default false,
+  add constraint tasks_rate_admitted_live check (not rate_admitted or state in ('ready', 'held')) not valid;
+-- A bucket's rate-admitted tasks: the queue's own by the prefix, a key's by one exact probe. The
+-- state predicate is the index's own, so a finished, running or waiting row is never in a room
+-- count's bounded scan.
+create index tasks_rate_admitted on ripresa.tasks (queue, flow_key) where rate_admitted and state in ('ready', 'held');
+
 -- put_queue's rate options (contract: "Rate limits"), checked before anything changes: each an
 -- integer in range or JSON null, and the interval or burst never set beside a rate_limit the same
 -- call removes. p_suffix is '' for the queue's own, '_per_key' for each key's.
@@ -339,4 +354,189 @@ begin
     return 'taken';
   end if;
   return case when r.o_id is null then 'busy' else 'held' end;
+end $$;
+
+-- The claim's take (T03), for a task of queue p_queue with concurrency key p_key at fence time
+-- p_at, over every bucket it is under in lock order: the queue's own (p_limit set), then its key's
+-- (p_limit_key set and the task has a key). Called by flow_claim after the slots said yes; it
+-- spends one token in each bucket only when every bucket has one (design sections 1 and 2: a start
+-- spends, whatever attempt it is). Returns 0 when it spent; a bucket's id when that bucket had no
+-- token (every shard locked here and empty), and the caller parks the task as held by it; -1 when a
+-- bucket is locked by another transaction or being made, and the caller leaves the task ready.
+-- Holding off the ready structure's no-overtaking (a bucket with held_due set) is round 2's.
+create function ripresa.flow_rate_claim(
+  p_queue text, p_key text, p_limit int, p_interval_ms int, p_burst int,
+  p_limit_key int, p_interval_ms_key int, p_burst_key int, p_at timestamptz)
+returns bigint
+language plpgsql
+as $$
+declare
+  v_own record;
+  v_key record;
+begin
+  if p_limit is not null then
+    select * into v_own from ripresa.flow_rate_try(p_queue, '', p_limit, p_interval_ms, p_burst, p_at);
+    if v_own.o_shard is null then
+      return coalesce(v_own.o_id, -1);
+    end if;
+  end if;
+  if p_limit_key is not null and p_key is not null then
+    select * into v_key from ripresa.flow_rate_try(p_queue, p_key, p_limit_key, p_interval_ms_key, p_burst_key, p_at);
+    if v_key.o_shard is null then
+      return coalesce(v_key.o_id, -1);
+    end if;
+    perform ripresa.flow_rate_spend(v_key.o_id, v_key.o_shard, v_key.o_tat);
+  end if;
+  if p_limit is not null then
+    perform ripresa.flow_rate_spend(v_own.o_id, v_own.o_shard, v_own.o_tat);
+  end if;
+  return 0;
+end $$;
+
+-- A bucket's room for admissions at p_at (design sections 3a and 5): the available tokens of the
+-- shards this transaction holds locked (shard 0 first, FOR NO KEY UPDATE SKIP LOCKED; a shard it
+-- can't lock counts 0), minus the rate-admitted tasks under the bucket no claim has taken yet,
+-- counted in a bounded scan of tasks_rate_admitted with the index's own predicate (at most 1,001
+-- rows: a saturated count is no room, as flow_admit's). o_id NULL when shard 0 is locked by another
+-- transaction or the bucket is being made: the admitter skips its tasks this round. A bucket not
+-- yet made is made, full.
+create function ripresa.flow_rate_room(
+  p_queue text, p_key text, p_limit int, p_interval_ms int, p_burst int, p_at timestamptz,
+  out o_id bigint, out o_room int)
+language plpgsql
+as $$
+declare
+  v_interval int := coalesce(p_interval_ms, 1000);
+  v_burst int := coalesce(p_burst, p_limit);
+  v_s int := ripresa.flow_rate_shards(p_limit, v_interval, v_burst);
+  v_t numeric := ripresa.flow_rate_t(p_limit, v_interval) * v_s;
+  v_at numeric := ripresa.flow_rate_us(p_at);
+  v_tat numeric;
+  v_tokens int;
+  v_admitted int;
+begin
+  select r.id, r.tat into o_id, v_tat from ripresa.flow_rates as r
+  where r.queue = p_queue and r.key = p_key and r.shard = 0
+  for no key update skip locked;
+  if not found then
+    if exists (select 1 from ripresa.flow_rates as r where r.queue = p_queue and r.key = p_key and r.shard = 0)
+       or not ripresa.flow_rate_make(p_queue, p_key, v_s, p_at) then
+      return;
+    end if;
+    select r.id, r.tat into o_id, v_tat from ripresa.flow_rates as r
+    where r.queue = p_queue and r.key = p_key and r.shard = 0
+    for no key update skip locked;
+    if not found then
+      return;
+    end if;
+  end if;
+  v_tokens := ripresa.flow_rate_tokens(v_tat, v_at, v_t, ripresa.flow_rate_share(v_burst, v_s, 0));
+  for s in 1 .. v_s - 1 loop
+    select r.tat into v_tat from ripresa.flow_rates as r
+    where r.queue = p_queue and r.key = p_key and r.shard = s
+    for no key update skip locked;
+    if found then
+      v_tokens := v_tokens + ripresa.flow_rate_tokens(v_tat, v_at, v_t, ripresa.flow_rate_share(v_burst, v_s, s));
+    end if;
+  end loop;
+  if p_key = '' then
+    select count(*) into v_admitted from (
+      select 1 from ripresa.tasks as t
+      where t.queue = p_queue and t.rate_admitted and t.state in ('ready', 'held')
+      limit 1001) as a;
+  else
+    select count(*) into v_admitted from (
+      select 1 from ripresa.tasks as t
+      where t.queue = p_queue and t.flow_key = p_key and t.rate_admitted and t.state in ('ready', 'held')
+      limit 1001) as a;
+  end if;
+  o_room := case when v_admitted > least(v_burst, 1000) then 0 else greatest(0, v_tokens - v_admitted) end;
+end $$;
+
+-- Joint admission (T21 by a bucket, design section 3a) of up to p_max tasks held by bucket
+-- (p_queue, p_key) (key '' for the queue's own), oldest first, at p_at: a task whose every bucket
+-- has room is admitted (ready, rate_admitted, held_by NULL) and charges each of them; one whose
+-- holding bucket has room but another of its buckets hasn't moves to the first such bucket in lock
+-- order (held_by := it), keeping its place in claim order; the walk stops at the first task its
+-- holding bucket has no room for. A bucket it can't lock skips the task (all or nothing). Every
+-- bucket is held, shard 0 first, until the caller's transaction ends. Returns the tasks admitted.
+-- Round 2's flow job (paths 1 and 3) and the claim's path 2 call it; round 1's tests drive it.
+create function ripresa.flow_rate_admit(p_queue text, p_key text, p_at timestamptz, p_max int) returns int
+language plpgsql
+as $$
+declare
+  v_queue ripresa.queues;
+  v_id bigint;
+  v_room jsonb := '{}';
+  v_ids jsonb := '{}';
+  v_admitted int := 0;
+  v_buckets text[];
+  v_to text;
+  v_ok boolean;
+  b text;
+  rr record;
+  t record;
+begin
+  select * into v_queue from ripresa.queues as q where q.name = p_queue;
+  select r.id into v_id from ripresa.flow_rates as r where r.queue = p_queue and r.key = p_key and r.shard = 0;
+  if not found then
+    return 0;
+  end if;
+  for t in
+    select h.id, h.flow_key from ripresa.tasks as h
+    where h.state = 'held' and h.held_by = v_id
+    order by h.claim_rank, h.run_at, h.id
+    limit 500
+  loop
+    exit when v_admitted >= p_max;
+    -- Its buckets, in lock order: the queue's own, then its key's.
+    v_buckets := '{}';
+    if v_queue.rate_limit is not null then
+      v_buckets := v_buckets || ''::text;
+    end if;
+    if v_queue.rate_limit_per_key is not null and t.flow_key is not null then
+      v_buckets := v_buckets || t.flow_key;
+    end if;
+    v_ok := true;
+    v_to := null;
+    foreach b in array v_buckets loop
+      if not v_room ? b then
+        if b = '' then
+          select * into rr from ripresa.flow_rate_room(p_queue, '', v_queue.rate_limit, v_queue.rate_interval_ms,
+            v_queue.rate_burst, p_at);
+        else
+          select * into rr from ripresa.flow_rate_room(p_queue, b, v_queue.rate_limit_per_key,
+            v_queue.rate_interval_ms_per_key, v_queue.rate_burst_per_key, p_at);
+        end if;
+        v_room := v_room || jsonb_build_object(b, rr.o_room);
+        v_ids := v_ids || jsonb_build_object(b, rr.o_id);
+      end if;
+      if v_room ->> b is null then
+        v_ok := false;
+      elsif (v_room ->> b)::int <= 0 and v_to is null then
+        v_to := b;
+      end if;
+    end loop;
+    -- The holding bucket itself, locked: no room stops the walk; a bucket the task is no longer under
+    -- (its settings changed) is left to round 2's release.
+    if not v_room ? p_key or v_room ->> p_key is null then
+      exit;
+    end if;
+    exit when (v_room ->> p_key)::int <= 0;
+    continue when not v_ok;
+    -- The task's own row, without waiting; a task another transaction holds is left for later.
+    perform 1 from ripresa.tasks as h where h.id = t.id and h.state = 'held' and h.held_by = v_id
+    for no key update skip locked;
+    continue when not found;
+    if v_to is null then
+      update ripresa.tasks as h set state = 'ready', held_by = null, rate_admitted = true where h.id = t.id;
+      foreach b in array v_buckets loop
+        v_room := jsonb_set(v_room, array[b], to_jsonb((v_room ->> b)::int - 1));
+      end loop;
+      v_admitted := v_admitted + 1;
+    else
+      update ripresa.tasks as h set held_by = (v_ids ->> v_to)::bigint where h.id = t.id;
+    end if;
+  end loop;
+  return v_admitted;
 end $$;

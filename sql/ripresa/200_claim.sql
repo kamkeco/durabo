@@ -132,6 +132,9 @@ declare
   v_counted boolean;
   -- Whether the task is under a concurrency limit, and the limit that holds it, if one does.
   v_flow boolean;
+  -- Whether it is under a rate bucket (780_flow_rates.sql), and whether a bucket parked it.
+  v_rates boolean;
+  v_rate_park boolean;
   v_park bigint;
   v_task ripresa.tasks;
   v_claimed int := 0;
@@ -229,7 +232,7 @@ begin
       if v_got then
         v_which := case when v_total_deadline <= v_at then 'total' else 'start' end;
         update ripresa.tasks as t set
-          state = 'failed', finished_at = v_at, expire_at = ripresa.add_ms(v_at, v_queue.retention_ms),
+          state = 'failed', finished_at = v_at, expire_at = ripresa.add_ms(v_at, v_queue.retention_ms), rate_admitted = false,
           error = jsonb_build_object('type', 'deadline_exceeded', 'deadline', v_which,
             'message', format('the task passed its %s deadline', v_which))
         where t.ctid = v_ctid;
@@ -248,11 +251,18 @@ begin
       -- key limit being made, left ready for the next claim: either way a head not taken.
       v_flow := v_flow_held or v_queue.max_running is not null
         or (v_queue.max_running_per_key is not null and v_flow_key is not null);
-      if v_flow then
-        v_park := ripresa.flow_claim(v_h_id[v_j], v_epoch + 1, p_queue, v_queue.max_running is not null,
-          v_queue.max_running_per_key is not null, v_flow_key, v_flow_held, v_at);
+      v_rates := v_queue.rate_limit is not null or (v_queue.rate_limit_per_key is not null and v_flow_key is not null);
+        if v_flow or v_rates then
+          select f.o_park, f.o_rate into v_park, v_rate_park
+        from ripresa.flow_claim(v_h_id[v_j], v_epoch + 1, p_queue, v_queue.max_running is not null,
+          v_queue.max_running_per_key is not null, v_flow_key, v_flow_held, v_at,
+            v_queue.rate_limit, v_queue.rate_interval_ms, v_queue.rate_burst,
+          v_queue.rate_limit_per_key, v_queue.rate_interval_ms_per_key, v_queue.rate_burst_per_key) as f;
         if v_park > 0 then
-          update ripresa.tasks as t set state = 'held', held_by = v_park where t.ctid = v_ctid;
+          -- A rate park clears the task's rate admission, a slot park keeps it (design 3a).
+          update ripresa.tasks as t set state = 'held', held_by = v_park,
+            rate_admitted = t.rate_admitted and not v_rate_park
+          where t.ctid = v_ctid;
         end if;
         v_got := v_park = 0;
       end if;
@@ -271,6 +281,7 @@ begin
           cancel_lease_ms = null,
           flow_held = v_flow,
           held_by = null,
+          rate_admitted = false,
           counted = t.counted or v_queue.max_outstanding is not null
         where t.ctid = v_ctid
         returning t.* into v_task;
