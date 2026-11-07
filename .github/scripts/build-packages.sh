@@ -2,7 +2,8 @@
 # Build every package a release would publish, whichever exist, into <out>:
 #   <out>/python/      the Python SDK's sdist and wheel (uv build)
 #   <out>/npm/         a tarball per public npm package under sdk/ and tools/ (npm pack), and the
-#                      CLI's (cli/packaging/build.sh, which says what else it builds)
+#                      CLI's (cli/packaging/build.sh)
+#   <out>/wheels/      the CLI's PyPI wheel for this machine's platform: its single executable
 #   <out>/SHA256SUMS   their checksums: the subjects for signing and build provenance
 # Timestamps come from SOURCE_DATE_EPOCH (by default the last commit's time), so two builds of one
 # commit should be identical byte for byte; the release dry run builds twice to check.
@@ -54,7 +55,7 @@ fi
 
 cd "$out"
 # Skips the .gitignore that uv build writes into its output directory.
-files=$(find python npm -type f ! -name '.*' 2>/dev/null | LC_ALL=C sort || true)
+files=$(find python npm wheels -type f ! -name '.*' 2>/dev/null | LC_ALL=C sort || true)
 if [ -z "$files" ]; then
   : >SHA256SUMS
   echo 'nothing to build yet'

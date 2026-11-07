@@ -1,10 +1,11 @@
 // The CLI's packages (CLI slice 7), installed the way a user installs them and run away from the
-// repository by cli/packaging/smoke.sh: the npm package from its packed tarball. Nothing here
-// publishes anything; the release dry run builds the same packages twice and compares them.
+// repository by cli/packaging/smoke.sh: the npm package from its packed tarball, the container
+// image (heavy: it builds the image), and the wheel in a virtualenv. Nothing here publishes
+// anything; the release dry run builds the same packages twice and compares them.
 
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
 
@@ -73,6 +74,47 @@ test('CLI slice 7, item 2 (heavy): the image built from the checkout runs versio
     await run('docker', ['image', 'rm', '-f', tag]);
   }
 });
+
+const WHEEL = join(CLI_DIR, 'packaging', 'wheel.py');
+
+test('CLI slice 7, item 3: the wheel carries the executable as its ripresa script, twice identically, beside the SDK\'s ripresa package, and installed into a virtualenv it runs version, migrate and doctor', { timeout: 300_000 }, async ({ db }) => {
+  const bundle = await cliBundle();
+  await withTemp(async (dir) => {
+    // The single executable when the run has one (CI's CLI job), else a stand-in that runs the
+    // bundle with this Node: the wheel carries whichever it's given, byte for byte.
+    let exe = process.env.RIPRESA_CLI_BIN ?? '';
+    if (exe === '') {
+      exe = join(dir, 'ripresa');
+      writeFileSync(exe, `#!/bin/sh\nexec '${process.execPath}' '${bundle}' "$@"\n`, { mode: 0o755 });
+    }
+    const wheels: string[] = [];
+    for (const name of ['one', 'two']) {
+      const built = await run('python3', [WHEEL, '--exe', exe, '--out', join(dir, name)], { env: { SOURCE_DATE_EPOCH: '1794017180' } });
+      expect(built.code, built.stderr).toBe(0);
+      wheels.push(built.stdout.trim());
+    }
+    expect(wheels[0]).toMatch(/\/ripresa_cli-\d+\.\d+\.\d+-py3-none-(manylinux_2_28_(x86_64|aarch64)|macosx_13_0_(arm64|x86_64))\.whl$/);
+    expect(sha256(wheels[1] ?? '')).toBe(sha256(wheels[0] ?? ''));
+
+    const listed = await run('python3', ['-c', 'import sys, zipfile; z = zipfile.ZipFile(sys.argv[1]); [print(i.filename, oct(i.external_attr >> 16)) for i in z.infolist()]', wheels[0] ?? '']);
+    expect(listed.code, listed.stderr).toBe(0);
+    const entries = listed.stdout.trim().split('\n').map((line) => line.split(' '));
+    const names = entries.map(([name]) => name);
+    // Nothing of the SDK's import package: the two distributions share no file.
+    expect(names.filter((n) => n?.startsWith('ripresa/'))).toEqual([]);
+    expect(entries.filter(([n]) => /^ripresa_cli-[^/]+\.data\/scripts\/ripresa$/.test(n ?? '')).map(([, mode]) => mode)).toEqual(['0o100755']);
+    expect(names).toEqual(expect.arrayContaining(['ripresa_cli/__init__.py', 'ripresa_cli/__main__.py']));
+    expect(names.at(-1)).toMatch(/\.dist-info\/RECORD$/);
+    // The SDK installs no script of its own, so the CLI's `ripresa` script is the only one.
+    expect(readFileSync(join(CLI_DIR, '..', 'sdk', 'python', 'pyproject.toml'), 'utf8')).not.toMatch(/^\[project\.(scripts|gui-scripts)\]/m);
+
+    const smoke = await run(SMOKE, ['wheel', wheels[0] ?? ''], { env: { RIPRESA_URL: db.directUrl } });
+    expect(smoke.code, smoke.stdout + smoke.stderr).toBe(0);
+    expect(smoke.stdout).toMatch(/^wheel: \{ "cli": "\d+\.\d+\.\d+", "protocol": 1, .*"engine_sources": "[0-9a-f]+"/m);
+    expect(smoke.stdout).toContain('wheel: migrate and doctor passed');
+  });
+});
+
 
 
 async function withTemp<T>(fn: (dir: string) => Promise<T>): Promise<T> {
