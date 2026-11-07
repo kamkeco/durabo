@@ -27,6 +27,7 @@ import { waitUntil } from '../../support/wait.ts';
 const BIN = pgBin();
 /** The process that owns the scratch servers in these tests, and runs their sweeps. */
 const OWNER = join(E2E_DIR, 'tests', 'versioning', 'scratch-owner.ts');
+const HEAVY = process.env.RIPRESA_E2E_HEAVY === '1';
 const SCRATCH = '/tmp/ripresa-scratch-';
 
 test("E11 engine round 1f, B2: a port startScratchPrimary can't have (listen fails with EMFILE) rejects the start and leaves no directory behind", { timeout: 60_000, skip: skipWithoutPg(BIN) }, async ({ procs }) => {
@@ -192,8 +193,69 @@ test('E11 engine round 1g: a scratch pair whose owner and guardian were both kil
   try {
     expect(await sweep(procs, [pair.dir])).toEqual({ removed: [pair.dir], unknown: [] });
     expect(existsSync(pair.dir)).toBe(false);
-    // Its servers stop by themselves within about a minute.
+    // Its servers stop by themselves within about a minute: the heavy variant below waits for it.
   } finally {
     await dropPair(pair);
   }
 });
+
+test('E11 engine round 1g: the orphaned servers of a directory the sweep removed exit by themselves within 90 s (the postmaster rechecks its postmaster.pid once a minute)', { timeout: 300_000, skip: skipWithoutPg(BIN) || (HEAVY ? false : 'heavy: set RIPRESA_E2E_HEAVY=1 to run it') }, async ({ procs }) => {
+  const pair = await orphanPair(procs);
+  try {
+    expect(await sweep(procs, [pair.dir])).toEqual({ removed: [pair.dir], unknown: [] });
+    await waitUntil(() => (gone(pair) ? true : undefined), `the orphaned postmasters ${pair.pids.join(', ')} to exit`, { timeoutMs: 90_000, intervalMs: 500 });
+  } finally {
+    await dropPair(pair);
+  }
+});
+
+test('E11 engine round 1g: the sweep leaves, and reports, a scratch directory without a guardian socket (one being made)', { timeout: 60_000 }, async ({ procs }) => {
+  const bare = mkdtempSync(SCRATCH);
+  try {
+    writeFileSync(join(bare, 'owner.json'), JSON.stringify({ pid: process.pid, start: 'Thu Jan 1 00:00:00 1970', bin: BIN }));
+    expect(await sweep(procs, [bare])).toEqual({ removed: [], unknown: [bare] });
+    expect(existsSync(bare)).toBe(true);
+  } finally {
+    rmSync(bare, { recursive: true, force: true });
+  }
+});
+
+test("E11 engine round 1g: two sweeps racing over the same gone guardian's directory both succeed, and it's gone", { timeout: 60_000 }, async ({ procs }) => {
+  const fake = orphan();
+  try {
+    for (let i = 0; i < 20; i++) {
+      mkdirSync(join(fake, `d${i}`));
+      for (let j = 0; j < 20; j++) writeFileSync(join(fake, `d${i}`, `f${j}`), 'x');
+    }
+    const both = await Promise.all([sweep(procs, [fake]), sweep(procs, [fake])]);
+    expect(both.flatMap((s) => s.removed).length).toBeGreaterThanOrEqual(1);
+    expect(existsSync(fake)).toBe(false);
+  } finally {
+    rmSync(fake, { recursive: true, force: true });
+  }
+});
+
+for (const outcome of ['passes', 'fails'] as const) {
+  test(`E11 engine round 1g: when the callback of withScratch ${outcome}, both servers are stopped and the directory removed by the time it returns`, { timeout: 180_000, skip: skipWithoutPg(BIN) }, async () => {
+    let dir = '';
+    let pids: number[] = [];
+    const result = withScratch(BIN, { standby: true }, async (s) => {
+      dir = s.primary.dir;
+      pids = ['data', 'standby'].map((d) => postmaster(join(s.primary.dir, d)));
+      if (outcome === 'fails') throw new Error('the callback failed');
+      return 'done';
+    });
+    try {
+      const settled = await result.then(
+        (value) => value,
+        (error: unknown) => `rejected: ${(error as Error).message}`,
+      );
+      expect(settled).toBe(outcome === 'fails' ? 'rejected: the callback failed' : 'done');
+      expect(dir).not.toBe('');
+      expect(existsSync(dir)).toBe(false);
+      expect(pids.map(alive)).toEqual([false, false]);
+    } finally {
+      if (dir !== '') rmSync(dir, { recursive: true, force: true });
+    }
+  });
+}
