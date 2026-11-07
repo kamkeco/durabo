@@ -243,7 +243,7 @@ def on_files(files: Files, config: MkDocsConfig, **_: Any) -> Files:
             raise ValueError(f"site/docs/{site_path} would hide {repo_path}: mounted files have no copy")
         content = _snapshot(repo_path)
         if isinstance(content, str):
-            raise ValueError(f"{repo_path} can't be mounted: {content}")
+            raise ValueError(f"{repo_path} can't be mounted: {content}")  # noqa: TRY004 (a refusal: _snapshot's str says why, not a wrong type)
         files.append(File.generated(config, site_path, content=content))
     return files
 
