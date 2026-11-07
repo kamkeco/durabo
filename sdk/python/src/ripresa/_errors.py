@@ -44,7 +44,9 @@ class ProtocolMismatch(RipresaError):
 
 class NotATestInstall(RipresaError):
     """An App on a virtual clock met a database that isn't a test install (PY15-B1, PY16-B2): the
-    engine ignores ``ripresa.fake_now`` there while the App's leases would follow the clock."""
+    engine ignores ``ripresa.fake_now`` there, so the test points at a database that may be
+    production. Since Python round 18 the lease timers are real, so this guards the test's target,
+    not a lease's safety."""
 
 
 class NotInstalled(RipresaError):

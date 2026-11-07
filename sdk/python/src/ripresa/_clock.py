@@ -59,8 +59,8 @@ def refusal(installed: bool) -> NotATestInstall:
     )
     return NotATestInstall(
         f"this App runs on a virtual clock (ripresa.testing.VirtualClock), and {why}: the engine ignores"
-        " ripresa.fake_now there while the App's leases would follow the virtual clock, so the engine would"
-        " reclaim leases whose handlers still run. Use a virtual clock against a test install only"
+        " ripresa.fake_now there, so the clock can't move its time, and a test on this App would run"
+        " against a database that may be production. Use a virtual clock against a test install only"
         " (installed with ripresa.install_test=on, as the pytest plugin's template is)"
     )
 

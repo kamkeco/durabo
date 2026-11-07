@@ -4,7 +4,8 @@
 // due or running, then moves the clock to the next due moment: a workflow with a step, an hour's
 // sleep, a child and a message comes to its result without waiting for any of that time. A sync
 // handler still running past its local lease deadline raises testing.StuckHandler in the test,
-// where a production worker ends the process with 70.
+// where a production worker ends the process with 70: since round 18 on real time, with a short
+// lease whose renewals' answers a fault point drops (the clock can't move while the attempt runs).
 
 import { expect, test } from '../../fixtures/index.ts';
 

@@ -1,8 +1,11 @@
-"""Virtual time (Python round 15, item 1): one app on ``ripresa.testing.VirtualClock`` and a worker in
-this process, on a test install. Each scenario waits until its task is parked, then moves the clock
-and measures the wall time until the outcome; prints one JSON line per scenario.
+"""Virtual time (Python round 15, item 1; round 18): one app on ``ripresa.testing.VirtualClock`` and a
+worker in this process, on a test install. Each scenario waits until its task is parked (no attempt
+runs), then moves the clock and measures the wall time until the outcome; prints one JSON line per
+scenario. Lease expiry and renewal aren't here: since round 18 a VirtualClock moves only the
+engine's time, never while a lease is held, and the SDK's lease timers are real (they're tested with
+short real leases: work.e2e.ts, fencing.e2e.ts, virtual-clock-leases.e2e.ts).
 
-virtual_time.py   runs: sleep_day, receive_timeout, deadline, lease_expiry, schedule, cadence
+virtual_time.py   runs: sleep_day, receive_timeout, deadline, schedule
 """
 
 from __future__ import annotations
@@ -11,7 +14,6 @@ import asyncio
 import json
 import logging
 import time
-from datetime import timedelta
 from typing import Any
 
 import psycopg
@@ -21,7 +23,6 @@ from ripresa import testing
 clock = testing.VirtualClock()
 app = ripresa.App(owner="vt-owner")
 testing.install_clock(app, clock)
-held: dict[str, Any] = {"aborted": 0}
 
 
 @app.task("vt_sleep", queue="vt")
@@ -39,17 +40,6 @@ async def vt_receive(ctx: ripresa.Context, p: dict[str, Any]) -> str:
 @app.task("vt_idle", queue="vt-nobody")
 async def vt_idle(ctx: ripresa.Context, p: dict[str, Any]) -> str:
     return "never runs"
-
-
-@app.task("vt_hold", queue="vt")
-async def vt_hold(ctx: ripresa.Context, p: dict[str, Any]) -> str:
-    if ctx.epoch == 1:
-        try:
-            await asyncio.sleep(3_600)  # real: only the lease's deadline ends it
-        except asyncio.CancelledError:
-            held["aborted"] += 1
-            raise
-    return f"epoch {ctx.epoch}"
 
 
 @app.task("vt_tick", queue="vt")
@@ -82,7 +72,7 @@ async def parked_then(
     await asyncio.sleep(0.3)  # nothing moves on its own while the clock stands still
     still = await until(db, STATE, (task_id,), parked, within=0)
     start = time.perf_counter()
-    clock.advance(seconds)
+    await clock.advance(seconds)
     after = await until(db, STATE, (task_id,), done)
     return {"parked": before, "still": still, "state": after, "wall": time.perf_counter() - start}
 
@@ -103,37 +93,11 @@ async def main() -> None:
         ref = await vt_idle.enqueue({}, deadlines=ripresa.Deadlines(start=600))
         out["deadline"] = await parked_then(db, ref.task_id, "ready", 601, "failed")
 
-        ref = await vt_hold.enqueue({})
-        expires = "select expires_at from ripresa.leases where task_id = %s"
-        await until(db, "select epoch from ripresa.tasks where id = %s", (ref.task_id,), 1)
-        first = await until(db, expires, (ref.task_id,), lambda v: v is not None)
-        # A lease of 6 s is renewed every 2 s and due locally 4 s after its renewal, of the clock's
-        # time: 4.5 s of real time later, neither has happened.
-        await asyncio.sleep(4.5)
-        unmoved = await until(db, expires, (ref.task_id,), lambda v: True)
-        aborted_before = held["aborted"]
-        wall = clock.advance(2.1)  # a renewal is due
-        renewed = await until(db, expires, (ref.task_id,), lambda v: v != first, within=5.0)
-        out["cadence"] = {
-            "first": first.isoformat(), "unmoved": unmoved.isoformat(), "aborted": aborted_before,
-            "renewed": renewed.isoformat(), "expected": (wall + timedelta(seconds=6)).isoformat(),
-        }  # fmt: skip
-        start = time.perf_counter()
-        clock.advance(20)  # past the local deadline and the lease's expiry: aborted, and expired by tick
-        state = await until(db, STATE, (ref.task_id,), lambda s: s != "running")
-        wall_s = time.perf_counter() - start
-        clock.advance(3_600)  # past the retry's back-off, on the same clock
-        out["lease_expiry"] = {
-            "expired_to": state, "aborted": held["aborted"], "wall": wall_s,
-            "state": await until(db, STATE, (ref.task_id,), "succeeded"),
-            "result": await asyncio.wait_for(app.result(ref.task_id), 10.0),
-        }  # fmt: skip
-
         count = "select count(*) from ripresa.tasks where task = 'vt_tick' and state = 'succeeded'"
         await asyncio.sleep(0.3)
         fired = await until(db, count, (), lambda n: True)
         start = time.perf_counter()
-        clock.advance(3_601)
+        await clock.advance(3_601)
         now_fired = await until(db, count, (), lambda n: n > fired)
         out["schedule"] = {"before": fired, "after": now_fired, "wall": time.perf_counter() - start}
 

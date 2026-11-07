@@ -641,43 +641,55 @@ async def test_an_order_ships_a_day_later(ripresa_app, ripresa_worker):
 
 ### Virtual time
 
-`testing.VirtualClock(start=None)` moves only when the test moves it: `clock.advance(seconds or
-timedelta)` and `clock.set(when)`. It never moves backward: it starts at `start` (default: the real
-time then), and a `set` to an instant earlier than the clock's current one raises `ValueError`,
-before and after any use. Every `advance` and forward `set` moves the wall instant, which the
-engine sees, and the SDK's monotonic time by the same amount, so the engine's lease expiry and the
-worker's local deadlines never part. A database clock that jumps back while workers run is a fault
-for E15's fault injection to inject, not something the testing clock does.
-`testing.install_clock(app, clock)`
-puts one app on it, never the process (two apps can differ), before the app opens a connection:
+`testing.VirtualClock(start=None)` is **the engine's clock**, moved only by the test: `await
+clock.advance(seconds or timedelta)` and `await clock.set(when)`. Time skips only while nothing
+runs, as in Temporal's test server. `testing.install_clock(app, clock)` puts one app on it, never
+the process (two apps can differ), before the app opens a connection.
 
-- The engine follows it on a test install: before an engine call, each of the app's own connections
-  (its producer pools, the worker's pool and transaction pools, the renewal connection and the
-  listener's session) sets `ripresa.fake_now` to the clock's instant if the clock moved since that
-  connection last set it. Durable sleeps, receive and wait timeouts, deadlines, lease expiry,
-  schedules and `tick` all move with it. A connection you pass as `conn=` is yours: set it there
-  yourself.
-- A test install only: the engine ignores `ripresa.fake_now` anywhere else, while the app's leases
-  would follow the clock, so the engine would reclaim leases whose handlers still run. An app on a
-  virtual clock asks on every connection of its own, in the same statement that sets
-  `ripresa.fake_now` (so a pooler can't route the two apart, and a reinstall is seen at that
-  connection's next sync), and once more before each worker start's first claim, before `migrate`
-  and before a call on a connection you pass as `conn=`; the answer is never cached. On a database
-  that isn't a test install (one installed with `ripresa.install_test=on`, as the pytest plugin's
-  template is) it raises `RipresaError` naming the reason, and a worker stops before claiming. An
-  app on the real clock never asks: no check, no setting, no cost per statement.
-- The SDK follows it for the leases (renewal cadence, the local lease deadline and its abort), a
-  suspension's grace, step and transaction retry back-offs, and `result()`'s `timeout`. Sleeps on
-  the clock end in deadline order when it moves, from any thread.
-- Real on purpose: libpq's and PostgreSQL's own timers (connect timeout, keepalives, TCP user
-  timeout, `statement_timeout`, `lock_timeout`); the worker's I/O cadences (claim polling, `tick`,
-  the listener's reconnects and pings, health) so a worker under a stopped clock still claims what
-  is due; `result()`'s polling pause; and step and transaction `timeout=`, which bound real work.
-- A jump can pass an attempt's abort and its local lease deadline at once: on a virtual clock, code
-  past a limit gets 1 s of real time to end before it counts as stuck, and the faulthandler
-  backstop (a real-time timer) is never armed.
+What moves with it, on a test install: before an engine call, each of the app's own connections
+(its producer pools, the worker's pool and transaction pools, the renewal connection and the
+listener's session) sets `ripresa.fake_now` to the clock's instant if the clock moved since that
+connection last set it, so durable sleeps, receive and wait timeouts, start and total deadlines,
+schedules and `tick` see the clock's time. A connection you pass as `conn=` is yours: set it there
+yourself.
 
-The real clock is the default, at the cost of one method call over `time.monotonic()`.
+What never moves with it: **the SDK's own timers are always real time** (monotonic): the lease
+renewal cadence, the local lease deadline and its abort, the stuck-handler exit (and
+`testing.StuckHandler`), the late-claim rule, a suspension's grace, step and transaction retry
+back-offs, `result()`'s `timeout`, claim polling and back-offs, the listener's reconnects, health,
+and step and transaction `timeout=`. A task's steps run in real time.
+
+It never moves while an attempt runs. `advance` and `set` hold back new claims of every worker of
+the clock's apps in this process, wait for claims in flight to come back (`timeout=30` real seconds),
+and raise `testing.AttemptRunning`, naming the attempts, if any holds a lease or still runs code
+(one that is just ending gets half a second); otherwise they move the engine's time and let claims
+go on. So no lease is ever held when the engine's time jumps, and an attempt's code always sees real
+time. `w.drain(auto_advance=True)` advances only when nothing is ready or running. The clock never
+moves backward either: a `set` to an earlier instant raises `ValueError` and moves nothing.
+
+The contract, plainly:
+
+- **One VirtualClock per database, and every worker on that database runs in this process under
+  that clock.** A worker in another process, or on an app with another clock, would see the
+  engine's time jump under its leases: the clock can't hold it back.
+- **A test may** move the clock between attempts: to wake a durable sleep, time a receive or wait
+  out, pass a start or total deadline, fire a schedule, or let `drain(auto_advance=True)` do all of
+  that. Moves while workers sit idle and poll are fine.
+- **A test may not** move the clock while a handler runs (it raises `AttemptRunning`), nor use
+  virtual time to expire or renew a lease: a worker under a stopped clock renews in real time
+  against an engine whose time stands still, so its leases never expire. Test lease expiry and
+  renewal with a short real lease on the real clock (`app.worker(lease=2.0)`), or with the fault
+  points (`renew.answer_lost` to lose every renewal, `claim.sent` to hold a claim).
+- **A test install only:** the engine ignores `ripresa.fake_now` anywhere else. An app on a virtual
+  clock asks on every connection of its own, in the same statement that sets `ripresa.fake_now` (so
+  a pooler can't route the two apart, and a reinstall is seen at that connection's next sync), and
+  once more before each worker start's first claim, before `migrate` and before a call on a
+  connection you pass as `conn=`; the answer is never cached. On a database that isn't a test
+  install (one installed with `ripresa.install_test=on`, as the pytest plugin's template is) it
+  raises `NotATestInstall` (a `RipresaError`) naming the reason, and a worker stops. This tells you
+  that a test points at a production database; it isn't what keeps a lease safe (the real-time
+  lease timers are). An app on the real clock never asks: no check, no setting, no cost per
+  statement.
 
 ### The in-process worker
 
@@ -688,8 +700,8 @@ on the test's own event loop.
 - `await w.drain(auto_advance=False, timeout=30)`: claims and ticks until no task of its queues is
   due or running. With `auto_advance=True` (a virtual clock), it then moves the clock to the next
   due moment of those queues (a task's `run_at`, a wait's timeout, a start or total deadline, a
-  schedule's next fire), or, while only handlers asleep on the clock run (a step's retry back-off),
-  to the end of the earliest such sleep, and goes on until nothing is due.
+  schedule's next fire), only while nothing is ready or running, and goes on until nothing is due.
+  A step's retry back-off is real time: the drain waits for it.
 - `await w.until(ref, "succeeded", timeout=30)` and `w.stop()`; leaving the block stops the worker.
 - One difference from production: user code still running past a limit (the local lease deadline,
   a suspension's grace) doesn't end the process with 70; the worker stops and the test gets

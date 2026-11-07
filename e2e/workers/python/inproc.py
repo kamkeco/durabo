@@ -3,8 +3,8 @@ loop, with a virtual clock. Prints one JSON line per scenario.
 
 inproc.py flow    a workflow with a step, an hour's sleep, a child and a message, drained to its
                   result with auto_advance
-inproc.py stuck   a sync handler that can't be interrupted, past its lease's local deadline: the
-                  test gets StuckHandler, and the process doesn't end with 70
+inproc.py stuck   a sync handler that can't be interrupted, past its short real lease's local
+                  deadline: the test gets StuckHandler, and the process doesn't end with 70
 """
 
 from __future__ import annotations
@@ -68,8 +68,11 @@ async def stuck() -> dict[str, Any]:
     try:
         async with testing.worker(stuck_app, queues=["ip-stuck"], clock=clock, lease=3.0) as w:
             ref = await ip_stuck.enqueue({})
+            # Every renewal's answer lost (a fault point), so real time passes the abort (2 s) and the
+            # local lease deadline (2.85 s): the lease timers are real whatever the clock (Python round
+            # 18), and the clock can't move while the attempt runs.
+            testing.arm("renew.answer_lost", "raise", times=1_000)
             await w.until(ref, "running")
-            clock.advance(10)  # past the abort (2 s) and the local lease deadline (2.85 s)
             await w.drain(timeout=15.0)
     except testing.StuckHandler as exc:
         out = {"stuck": True, "message": str(exc)}

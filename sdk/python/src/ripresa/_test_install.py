@@ -1,9 +1,10 @@
 """A virtual clock runs against a test install only (PY15-B1, Python rounds 16 and 17).
 
 The engine honours ``ripresa.fake_now`` on a test install only (``ripresa.fake_now()``,
-000_schemas.sql: the installation's ``test_install`` flag) and ignores it everywhere else. An App on a
-``VirtualClock`` would then freeze its own lease renewal and watchdog time while the engine's clock
-runs on: the engine reclaims a lease whose handler still runs, and two attempts act.
+000_schemas.sql: the installation's ``test_install`` flag) and ignores it everywhere else, so a test
+on an App with a ``VirtualClock`` would run against a database that may be production. Since Python
+round 18 the SDK's lease timers are real whatever the clock, so this guard tells the user where the
+test points; it isn't what keeps a lease safe.
 
 The answer is per connection and never cached (PY16-B2): every SDK-owned connection asks in the
 statement that sets ``fake_now`` (``_clock.sync_fake_now``), so a reinstall is seen at its next sync.
