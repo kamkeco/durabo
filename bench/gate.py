@@ -235,9 +235,7 @@ def fold_and_promote(url_s: str, s) -> tuple[dict, dict]:
     s.execute("vacuum (analyze) ripresa.tasks")
     sleep_until(s, due_at)
     expect_tick(long_tick_report(s), "tick_promote_fold_buffers_per_task", PROMOTED, PROMOTED)
-    numbers["tick_promote_fold_buffers_per_task"] = (
-        call_buffers(s, LONG_TICK, None, reps=3, warmup=1) / PROMOTED
-    )
+    numbers["tick_promote_fold_buffers_per_task"] = call_buffers(s, LONG_TICK, None, reps=3, warmup=1) / PROMOTED
     promote_all(s, "sched")
     fold_all(s)
 
