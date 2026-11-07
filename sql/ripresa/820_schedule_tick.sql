@@ -468,6 +468,9 @@ create function ripresa.tick_schedules(p_now timestamptz, p_budget_end timestamp
 returns jsonb
 language plpgsql
 set timezone_abbreviations = 'Default'
+-- Every statement probes by key or an index head (rule g): generic plans, so an idle call doesn't
+-- plan its statements afresh (E09 round 4).
+set plan_cache_mode = force_generic_plan
 as $$
 declare
   v_started timestamptz := clock_timestamp();
