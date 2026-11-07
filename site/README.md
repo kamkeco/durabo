@@ -47,6 +47,11 @@ The build fails, naming the page and the link, on a link
   that ignores case; private names are compared case-folded too), or a file with more than one hard
   link, since another of its names may be private.
 
+What's published is the bytes that were checked, never the path read again: each published file and
+each mounted page is opened once, a path component at a time and without following a symlink, its
+name, type and link count are checked on that descriptor, and its bytes, read from it, are what
+MkDocs writes. A file swapped for a symlink after the check changes nothing on the site.
+
 A link to Markdown outside the public trees (an ADR, an epic, a research report) still shows as its
 text and path, and publishes nothing of the file.
 
@@ -86,7 +91,9 @@ mounted files use that form.
   containers' indentation is removed from either), `fragment` (Python that doesn't compile on its
   own, or JSON that doesn't parse), `diagram` (a Mermaid diagram), `own-checks` (shell commands that
   are only the repository's own checks and suites, `OWN_CHECKS` in `support.ts`: `uv sync`,
-  `uv run mypy`, `scripts/e2e.sh` and the like, which `scripts/lint.sh` and CI run).
+  `uv run mypy`, `scripts/e2e.sh` and the like, which `scripts/lint.sh` and CI run; each line holds
+  only plain words, quotes, `&&`, `||`, `;` and a comment, and the suite's own `RIPRESA_...=`
+  settings before a command: any other shell syntax, a single `&` among it, fails the check).
 
 `tests/docs/samples.e2e.ts` fails on a sample that's neither, on an id no test runs, and on an
 illustrative reason that doesn't hold, on the site's own pages and on every file it mounts.
