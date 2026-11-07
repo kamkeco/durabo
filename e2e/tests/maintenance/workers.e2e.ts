@@ -19,7 +19,7 @@ async function workers(e: Engine): Promise<number> {
 }
 
 test.describe('worker registrations', () => {
-  test('a registration not seen for a week is deleted; one that heartbeats within the week stays, and its next due time is a week after its last heartbeat', async ({ db }) => {
+  test('a registration not seen for a week is deleted; one that heartbeats within the week stays, and its next due time is a week after its last heartbeat, reported no later than the next look', async ({ db }) => {
     const e = await Engine.open(db);
     const live = '01a1b21d-0000-7000-8000-000000000001';
     const dead = '01a1b21d-0000-7000-8000-000000000002';
@@ -38,8 +38,11 @@ test.describe('worker registrations', () => {
     ({ report } = await e.tick(60_000));
     expect(report.retention).toMatchObject({ workers_deleted: 1, more: false, errors: 0 });
     expect(await e.query('select id from ripresa.workers')).toEqual([{ id: live }]);
-    // Nothing else pending: retention is next due when the live one would have been silent a week.
-    expect(new Date(report.retention!.next_due_at as string).getTime()).toBe(e.now.getTime() - 1001 + WEEK);
+    // Nothing else pending: the live one falls due when it would have been silent a week, which the
+    // sweep row keeps; retention reports the earlier next look, at the cursor's restart a minute on.
+    const sweep = await e.one<{ workers_next: Date }>('select workers_next from ripresa.retention_sweep');
+    expect(sweep.workers_next.getTime()).toBe(e.now.getTime() - 1001 + WEEK);
+    expect(new Date(report.retention!.next_due_at as string).getTime()).toBe(e.now.getTime() + 60_000);
 
     // A deleted worker that comes back registers again on its heartbeat.
     await e.query('select ripresa_v1.heartbeat_worker($1)', [dead]);
