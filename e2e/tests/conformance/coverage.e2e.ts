@@ -296,8 +296,11 @@ test('conformance: the values-stay-out scenarios hand a sentinel through every c
   const noTransactions = channelProblems(read(), scenarios.filter((s) => s.id !== 'transactions/values-stay-out-of-logs'), runners).join('\n');
   expect(noTransactions).toMatch(/no values-stay-out scenario hands an SDK a sentinel through its transaction returns \(transaction\.returns\)/);
   expect(noTransactions).toMatch(/python plays transactions\/[a-z-]+, which hands its SDK a value through its transaction writes/);
-  expect(noTransactions).toMatch(/python plays [a-z-]+\/[a-z-]+, which hands its SDK a value through its sleep duration/); // its only sentinel sleep
   expect(noTransactions).not.toMatch(/typescript plays .* transaction (writes|returns)/); // no ctx.transaction: pending for its SDK
+  // Python's sentinel sleeps are in both values-stay-out scenarios now that it plays E06's waits
+  // (Python rounds 10 to 14), so only without both does the check see its sleep channel uncovered.
+  const noSleeps = channelProblems(read(), scenarios.filter((s) => s.id !== 'transactions/values-stay-out-of-logs' && s.id !== 'waits/values-stay-out-of-logs'), runners).join('\n');
+  expect(noSleeps).toMatch(/python plays [a-z-]+\/[a-z-]+, which hands its SDK a value through its sleep duration/);
   const noWaits = channelProblems(read(), scenarios.filter((s) => s.id !== 'waits/values-stay-out-of-logs'), runners).join('\n');
   expect(noWaits).toMatch(/typescript plays [a-z-]+\/[a-z-]+, which hands its SDK a value through its sleep duration/);
   expect(noWaits).not.toMatch(/(python|sql) plays [a-z-]+\/[a-z-]+, which hands its SDK a value through its sleep duration/);

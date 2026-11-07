@@ -50,8 +50,8 @@ async def _late(ctx: Context, secs: float) -> None:
 
 @app.task("escape_sleep", queue="work")
 async def escape_sleep(ctx: Context, p: dict[str, Any]) -> int:
-    """Starts a task it never awaits, then sleeps briefly: the sleep aborts the task, and is
-    written once it has ended."""
+    """Starts a task it never awaits, then sleeps briefly: the sleep is written without aborting it
+    (section 6, item 9), and the task is aborted once the attempt has suspended."""
     if ctx.epoch == 1:
         _keep(asyncio.create_task(_late(ctx, 1.0)))
         await asyncio.sleep(0.05)  # the task has started: an abort interrupts it, not prevents it
@@ -97,9 +97,9 @@ async def _catching(call: Any) -> str:
 
 @app.task("failure_while_waiting", queue="work")
 async def failure_while_waiting(ctx: Context, p: dict[str, Any]) -> str:
-    """A step running in a task the handler doesn't await when the handler sleeps: the sleep aborts
-    it before it fails, so nothing is checkpointed for it, and the replay runs it, fails it and
-    checkpoints the failure the handler survives before the completion."""
+    """A step running in a task the handler doesn't await when the handler sleeps: the sleep waits
+    for it (section 6, item 9), its failure, which the handler survives, is checkpointed before the
+    sleep, and the replay raises it again without running the step."""
     step = ctx.step("bg", lambda: _fails_later(ctx))
     background = asyncio.create_task(_catching(step))
     _keep(background)
@@ -142,8 +142,9 @@ async def linger_after_sleep(ctx: Context, p: dict[str, Any]) -> int:
 async def step_returns_as_attempt_ends(ctx: Context, p: dict[str, Any]) -> int:
     """A step in a task the handler started returns, and while its checkpoint is written (a trigger
     the test adds holds that write 1 s) the handler completes, or sleeps (``end``). The checkpoint
-    is still written, so a replay doesn't run the step again; the task's next durable call raises
-    Abandoned (core contract, section 6, item 9)."""
+    is still written, so a replay doesn't run the step again. The task's next durable call raises
+    Abandoned after a completion (recorded as ``next/abandoned``), and the suspension after a sleep,
+    which held it until it was answered (``next/held``) (core contract, section 6, item 9)."""
     returned = asyncio.Event()
 
     def effect() -> int:
@@ -158,6 +159,9 @@ async def step_returns_as_attempt_ends(ctx: Context, p: dict[str, Any]) -> int:
                 await ctx.step("next", lambda: fx(ctx, "next", "done", fenced=False))
             except ripresa.Abandoned:
                 fx(ctx, "next", "abandoned", fenced=False)
+                raise
+            except ripresa.Suspended:
+                fx(ctx, "next", "held", fenced=False)
                 raise
         return got
 
@@ -179,6 +183,30 @@ async def quarantine_with_work(ctx: Context, p: dict[str, Any]) -> int:
     the task, and is written once it has ended."""
     _keep(asyncio.create_task(_late(ctx, 0.5)))
     return await ctx.step("text", lambda: "not a number", returns=int)
+
+
+@app.task("background_divergence", queue="work")
+async def background_divergence(ctx: Context, p: dict[str, Any]) -> int:
+    """Epoch 1 records a step named "original" and sleeps. Epoch 2 starts ``ctx.step("changed")``, a
+    divergence at the same seq, in a task it never awaits, and works on for 400 ms whatever aborts
+    it, watching its own task's state; then records what it saw (Astra's audit, PYA-B4: the child's
+    quarantine was written at once, while this handler still acted)."""
+    if ctx.epoch == 1:
+        await ctx.step("original", lambda: 0)
+        await ctx.sleep(0.05)
+        return 0
+    child = asyncio.create_task(ctx.step("changed", lambda: 1))
+    child.add_done_callback(lambda t: None if t.cancelled() else t.exception())
+    seen: set[str] = set()
+    until = time.monotonic() + 0.4
+    while time.monotonic() < until:
+        try:
+            await asyncio.sleep(0.02)
+        except asyncio.CancelledError:
+            pass  # an abort: this handler works on regardless, as user code may
+        seen.add(_task_state(ctx))
+    fx(ctx, "seen", ",".join(sorted(seen)), fenced=False)
+    return ctx.epoch
 
 
 @app.task("cancelled_with_work", queue="work")
