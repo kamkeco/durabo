@@ -109,6 +109,7 @@ wlog = log.getChild("worker")
 SETTLED = "its handler has settled"
 _ALL = "*"  # every queue, as one shard, while the engine's shards aren't known
 _RETRYABLE_DB = (psycopg.OperationalError, PoolTimeout)
+_DUE_NOW_FLOOR_S = 0.01  # the maintenance loop's pause between ticks while tick reports something due now
 P = ParamSpec("P")
 T = TypeVar("T")
 
@@ -1021,18 +1022,26 @@ class Worker:
         return interval if due_in is None else min(interval, max(0.01, due_in))
 
     async def _tick_loop(self) -> None:
-        """At least one tick a second even when every slot is busy, and a heartbeat every 5 s."""
+        """At least one tick a second even when every slot is busy, and a heartbeat every 5 s. A
+        tick whose report says something is due now (``due_in`` 0: a job stopped at its bound with
+        more to do) is followed by another at once, after a floor of 10 ms, while the reports say
+        so: each tick is bounded by its 100 ms, and the floor lets claims, handlers and other
+        workers' ticks in between (Python round 18, item 4)."""
         beat = 0.0
+        again = False
         while True:
-            await asyncio.sleep(max(0.05, self._last_tick + 1.0 - time.monotonic()))
+            pause = _DUE_NOW_FLOOR_S if again else max(0.05, self._last_tick + 1.0 - time.monotonic())
+            await asyncio.sleep(pause)
             try:
-                if time.monotonic() - self._last_tick >= 0.95:
-                    await self._tick()
+                if again or time.monotonic() - self._last_tick >= 0.95:
+                    due_in = await self._tick()
+                    again = due_in is not None and due_in <= 0.0
                 if time.monotonic() - beat >= 5.0:
                     beat = time.monotonic()
                     await self.fetch(HEARTBEAT_WORKER, (self.worker_id, self._stopping), retries=0)
             except Exception as exc:  # noqa: BLE001 - logged and retried next second
                 self._last_tick = time.monotonic()
+                again = False
                 wlog.warning("tick or heartbeat failed: %s", self._describe(exc))
 
     # -- running a handler ---------------------------------------------------------------------
