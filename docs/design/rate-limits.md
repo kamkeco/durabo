@@ -54,12 +54,23 @@ concurrency key.
     copied into the build.
   - **Rounding.** `numeric` is finite precision: a division is rounded (PostgreSQL gives 3 a
     second as 333,333.333333333333 µs, rounded down). So `T` is computed once per claim with
-    integer operations and rounded **up** at 12 decimals,
-    `T = (div(I·10¹², L) + (mod(I·10¹², L) > 0)::int) / 10¹²` for `I = rate_interval_ms · 1000`
-    and `L = rate_limit` (3 a second: 333,333.333333333334, three of them 1,000,000.000000000002):
-    every take adds at least the exact interval, so the bound below holds for the exact rate, and
-    the rate lost is under 10⁻¹² µs a start (a microsecond after 10¹² starts). Additions,
-    subtractions, products and `div`/`mod` are exact; the only rounding is `T`'s, upward. A
+    integer operations and rounded **up** at 12 decimals, with no division after the ceiling:
+    `T = (div(I·10¹², L) + (mod(I·10¹², L) > 0)::int) * 0.000000000001` for
+    `I = rate_interval_ms · 1000` and `L = rate_limit`, the factor the exact `numeric` literal
+    10⁻¹² (scale 12), so the product is the integer ceiling at scale 12, exactly (a product's scale
+    is the sum of its factors'). Round 2 divided the ceiling by the integer 10¹², and a division
+    rounds again at a scale PostgreSQL picks from its arguments: 13 a day gave
+    6,646,153,846.15384615 (scale 8, rounded down), whose 13 multiples are
+    86,399,999,999.99999995, below the day, and Astra's witness at 430 a day, burst 2, fits one
+    start more than the exact bound in a window ending in year 3329 (Astra's B3). With the product,
+    13 a day is 6,646,153,846.153846153847 and 430 a day 200,930,232.558139534884 (`L·T − I`
+    0.000000000011 and 0.000000000120), 3 a second 333,333.333333333334 (three of them
+    1,000,000.000000000002): **`L·T ≥ I` exactly for every setting**, since `T·10¹²` is the integer
+    ceiling of `I·10¹²/L`, so every take adds at least the exact interval, the bound below holds
+    for the exact rate, and the rate lost is under 10⁻¹² µs a start (`L·T − I < L·10⁻¹²`, at most
+    10⁻⁶ µs an interval). Additions, subtractions, products and `div`/`mod` are exact; the only
+    rounding is `T`'s ceiling, upward. The build writes `T` only this way (no `/` anywhere in it,
+    no cast to a bounded `numeric(p, s)`, which would round the rounded quotient). A
     `timestamptz` `tat` rounded to the microsecond would instead drift 0.5 µs a start (0.5% at
     10,000 a second). Magnitudes stay small for `numeric`: `tat` is at most about
     `now + 10⁶ · 8.64·10¹⁰` µs (a full burst at one a day), 17 digits.
@@ -656,6 +667,18 @@ bucket's witness rule is `FlowRates`').
     at or after its exact time (`T` rounded up), `tat` within 10⁻⁶ µs of the exact value; the
     minimum and maximum intervals and rates (1 ms, a day; 1, 1,000,000) and burst 1,000,000:
     available tokens and `next_token_at` computed without error on PostgreSQL 15 to 18;
+    - the interval rounded up exactly (Astra's B3; 13 and 430 a day fail on round 2's division by
+    10¹²): the build's `T` for 13 a day, 430 a day, 7 an hour, 3 a second, 1 a day, 1 a ms,
+    1,000,000 a day and 1,000,000 a ms, read back from the function that computes it (the take's
+    own helper), each with `scale(T) = 12`, `L · T ≥ rate_interval_ms · 1000` compared exactly
+    in `numeric`, and `L · T − I < L · 10⁻¹²` (the ceiling, not more); then 430 a day, burst 2:
+    two takes at a bucket's creation and a take at the fake clock's `ceil(k · T)` µs for
+    k = 1, 2, 3, each allowed and each the earliest allowed (refused 1 µs before); and Astra's
+    long trace by its closed form, in SQL: with the build's `T` the k = 204,762,130th fence is
+    41,142,902,400,000,001 µs and its k + 2 starts satisfy the window bound in multiplied form,
+    `(k + 2) · I ≤ L · w + burst · I` (with round 2's `T` the fence is 1 µs short of 476,191 days
+    and the inequality is false). The bound is always compared multiplied out: its divided form
+    `L · w / I + burst` is itself a rounded division, and passes round 2's witness;
   - hot key: 8 claimers in-process on a sharded bucket (`S` = 8 at 1,000 a second) never exceed the
     bound (the property, not the throughput);
   - costs: claim plans stay index probes (E04's guard), a queue without a rate reads the same
