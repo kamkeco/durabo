@@ -67,13 +67,26 @@ select name, max_running, max_running_per_key, max_outstanding
 from ripresa_v1.put_queue('emails', '{"max_running": 5, "max_running_per_key": 1, "max_outstanding": 10000}');
 ```
 
-- `max_running`: at most this many of the queue's tasks run at once.
-- `max_running_per_key`: at most this many tasks with the same concurrency key run at once (an
-  enqueue's `concurrency_key`; tasks without a key aren't limited by it). The Python SDK's
-  `enqueue` doesn't take a concurrency key yet; SQL's `enqueue` does.
+- `max_running`: no slot of the queue's own limit is granted while this many of its tasks hold
+  one, so a claim starts at most this many at once.
+- `max_running_per_key`: the same for the tasks with one concurrency key (an enqueue's
+  `concurrency_key`; tasks without a key aren't limited by it). The Python SDK's `enqueue` doesn't
+  take a concurrency key yet; SQL's `enqueue` does.
 - `max_outstanding`: admission. `enqueue` refuses a task with `RP001` while the queue has this
   many tasks in any state but succeeded, failed and cancelled: backpressure for producers.
-- A limit is removed with JSON `null`, and a change applies at once.
+- A limit is removed with JSON `null`.
+
+A limit governs the slots granted from the change on, not the tasks already running. Lowering it
+preempts nothing: tasks holding slots above the new limit keep running, and the limit owes the
+difference, a debt the slots they free pay as they finish, so no slot is granted until the tasks
+running under it are below the new limit. A limit set on a queue whose tasks are running doesn't
+count them at all: they hold no slot of it, and claims fill its slots beside them. So a limit set or
+lowered to protect a downstream service bounds its load only once the tasks running before the
+change have finished. A raised or removed limit takes effect for the next claim, but tasks it already
+holds may wait for the next maintenance pass (`tick`'s `flow` job) to be admitted
+([a lowered limit takes slots back as tasks finish, and a raised one's held tasks are admitted by the next tick](../../../e2e/tests/flow/limits.e2e.ts);
+the core contract's [Flow control (E09)](../reference/core-contract.md#flow-control-e09), and
+invariant [I7](../reference/spec/invariants.md): never granted at the limit in force).
 
 A task over a limit is *held*: it leaves the ready tasks, costs claims nothing, and is admitted
 when a slot frees. A slot comes back however the attempt ends (complete, fail, release, a
