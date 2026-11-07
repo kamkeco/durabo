@@ -107,7 +107,8 @@ test('the one rule\'s settings: every read function sets them but role_map, whic
     `select p.proname as name, p.prosecdef as definer, coalesce(p.proconfig, '{}') as config from pg_proc as p
       where p.pronamespace = 'ripresa_v1'::regnamespace and p.proname = any ($1) order by p.proname`, [reads]);
   const searchPath = 'search_path=pg_catalog, ripresa, pg_temp';
-  const rule = [searchPath, 'jit=off', 'enable_seqscan=off', 'enable_bitmapscan=off', 'enable_sort=off', 'enable_incremental_sort=off'].sort();
+  // One generic plan a statement too (CLI slice 8, item 1): no plan reads an index's end for the values in hand.
+  const rule = [searchPath, 'jit=off', 'enable_seqscan=off', 'enable_bitmapscan=off', 'enable_sort=off', 'enable_incremental_sort=off', 'plan_cache_mode=force_generic_plan'].sort();
   expect(rows.map((r) => ({ name: r.name, definer: r.definer, config: [...r.config].sort() }))).toEqual([...reads].sort().map((name) => ({
     name, definer: true, config: name === 'role_map' ? [searchPath] : rule,
   })));
