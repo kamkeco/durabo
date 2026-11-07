@@ -9,7 +9,9 @@
     "ripresa": "dist/ripresa.cjs"
   },
   "files": [
-    "dist/ripresa.cjs"
+    "dist/ripresa.cjs",
+    "LICENSE",
+    "NOTICE"
   ],
   "engines": {
     "node": ">=22.0.0"

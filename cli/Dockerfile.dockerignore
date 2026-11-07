@@ -11,3 +11,4 @@
 !sdk/typescript/src
 !sql/ripresa
 !sql/migrations
+!scripts/build-cli.sh
