@@ -22,6 +22,8 @@
 //                  byte for byte: blank lines and trailing spaces included
 //   fragment       Python that doesn't compile on its own, or JSON that doesn't parse
 //   diagram        a Mermaid diagram (lang mermaid): a picture, not code
+//   own-checks     shell commands that are only the repository's own checks and test suites
+//                  (OWN_CHECKS), which scripts/lint.sh and CI run: a docs test is part of the suite
 
 import { execFile, execFileSync } from 'node:child_process';
 import { mkdtempSync, readdirSync, readFileSync } from 'node:fs';
@@ -168,7 +170,22 @@ export function docPage(path: string): DocPage {
 
 // --- The rules every sample follows ----------------------------------------------------------------
 
-export const REASONS = ['needs-docker', 'placeholder', 'excerpt', 'fragment', 'diagram'] as const;
+export const REASONS = ['needs-docker', 'placeholder', 'excerpt', 'fragment', 'diagram', 'own-checks'] as const;
+
+/** The repository's own checks and suites: the only commands an "own-checks" sample may hold. */
+export const OWN_CHECKS = ['uv sync', 'uv run mypy', 'uv run pyright', 'uv run ruff check', 'uv run ruff format --check', 'scripts/e2e.sh', 'scripts/lint.sh', 'scripts/build-docs.sh'] as const;
+
+/** The commands of a shell sample that aren't the repository's own checks (comments and blank lines aside). */
+export function notOwnChecks(code: string): string[] {
+  const commands = code.split('\n').flatMap((line) => line.replace(/(^|\s)#.*$/, '').split(/&&|\|\||;/));
+  return commands
+    .map((c) => c.trim())
+    .filter((c) => c !== '')
+    .filter((c) => {
+      const command = c.replace(/^(?:[A-Z_][A-Z0-9_]*=[\w.:/-]*\s+)+/, '');
+      return !OWN_CHECKS.some((own) => command === own || command.startsWith(`${own} `)) || /[|<>`$()]/.test(command);
+    });
+}
 
 /** Is this one JSON document? */
 export function jsonParses(code: string): boolean {
@@ -259,6 +276,11 @@ export function sampleProblems(samples: readonly Sample[], claimed: ReadonlySet<
         case 'diagram':
         if (s.lang !== 'mermaid') problems.push(`${where}: "diagram" is for a Mermaid diagram; this sample is ${s.lang || 'untyped'}`);
         break;
+        case 'own-checks': {
+        const others = s.lang === 'sh' || s.lang === 'bash' || s.lang === 'shell' ? notOwnChecks(s.code) : [`a ${s.lang || 'untyped'} sample`];
+        if (others.length > 0) problems.push(`${where}: "own-checks", but ${others.map((c) => `"${c}"`).join(', ')} isn't one of the repository's own checks (${OWN_CHECKS.join(', ')}): a test can run it`);
+        break;
+        }
       default:
         problems.push(`${where}: unknown reason "${reason}" (one of ${REASONS.join(', ')})`);
     }

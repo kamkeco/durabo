@@ -3,7 +3,7 @@
 // support.ts gives the rules, site/README.md the form.
 
 import { expect, test } from '../../fixtures/index.ts';
-import { claimedSamples, DocPage, parseSamples, sampleProblems, scanPages, sitePages, mountedFiles } from './support.ts';
+import { claimedSamples, DocPage, mountedFiles, OWN_CHECKS, parseSamples, sampleProblems, scanPages, sitePages } from './support.ts';
 
 const fence = '```';
 
@@ -11,11 +11,10 @@ test.describe('docs: samples', () => {
   test('every sample on every page is tested by a docs test, or illustrative for a reason that holds', async () => {
     const claims = claimedSamples();
     const problems: string[] = [];
-    // The site's own pages and the files it mounts, but the Python SDK's README: its samples join
-    // with E21's slice 3, once the SDK's rounds 10 to 15 are in main.
-    const pending = new Set(['sdk/python/README.md']);
-    const mounted = [...mountedFiles()].filter(([repo]) => !pending.has(repo)).map(([, site]) => site);
-    expect(mounted.length).toBeGreaterThanOrEqual(9);
+    // The site's own pages and every file it mounts, the Python SDK's README included.
+    const mounted = [...mountedFiles().values()];
+    expect(mounted).toContain('reference/python-sdk.md');
+    expect(mounted.length).toBeGreaterThanOrEqual(10);
     const pages = DocPage.all([...sitePages(), ...mounted]);
     for (const page of pages) {
       problems.push(...page.problems, ...sampleProblems(page.samples, claims.get(page.path) ?? new Set()));
@@ -156,6 +155,34 @@ test.describe('docs: samples', () => {
     expect(sampleProblems(samples, new Set(['claimed']))).toEqual([
       'forms.md:4: "fragment", but the JSON parses: a test can check it',
       'forms.md:7: "diagram" is for a Mermaid diagram; this sample is sql',
+    ]);
+  });
+
+  test('"own-checks" holds only for shell commands that are the repository\'s own checks and suites', () => {
+    const page = [
+      `${fence}sh {data-illustrative="own-checks: the SDK's checks"}`,
+      'uv sync                      # Python 3.13',
+      'uv run mypy && uv run pyright   # strict',
+      'uv run ruff check && uv run ruff format --check',
+      'RIPRESA_PYTHON=3.14 scripts/e2e.sh tests/sdk-python  # another CPython',
+      fence,
+      // Each of these is a command a test can run.
+      `${fence}sh {data-illustrative="own-checks: but it runs a program"}`,
+      'uv sync',
+      'uv run python -m ripresa migrate',
+      fence,
+      `${fence}sh {data-illustrative="own-checks: but it pipes"}`,
+      'scripts/e2e.sh tests/docs | tee log',
+      fence,
+      `${fence}python {data-illustrative="own-checks: but it is Python"}`,
+      'print(1)',
+      fence,
+    ].join('\n');
+    const problems = sampleProblems(parseSamples(page, 'checks.md'), new Set());
+    expect(problems).toEqual([
+      `checks.md:7: "own-checks", but "uv run python -m ripresa migrate" isn't one of the repository's own checks (${OWN_CHECKS.join(', ')}): a test can run it`,
+      `checks.md:11: "own-checks", but "scripts/e2e.sh tests/docs | tee log" isn't one of the repository's own checks (${OWN_CHECKS.join(', ')}): a test can run it`,
+      `checks.md:14: "own-checks", but "a python sample" isn't one of the repository's own checks (${OWN_CHECKS.join(', ')}): a test can run it`,
     ]);
   });
 

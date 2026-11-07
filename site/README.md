@@ -81,8 +81,9 @@ mounted files use that form.
   holds a `<placeholder>` the reader replaces), `excerpt` (its lines are consecutive lines of a
   tested sample of the same page, byte for byte, blank lines and trailing spaces included: only the
   containers' indentation is removed from either), `fragment` (Python that doesn't compile on its
-  own, or JSON that doesn't parse), `diagram` (a Mermaid diagram).
+  own, or JSON that doesn't parse), `diagram` (a Mermaid diagram), `own-checks` (shell commands that
+  are only the repository's own checks and suites, `OWN_CHECKS` in `support.ts`: `uv sync`,
+  `uv run mypy`, `scripts/e2e.sh` and the like, which `scripts/lint.sh` and CI run).
 
 `tests/docs/samples.e2e.ts` fails on a sample that's neither, on an id no test runs, and on an
-illustrative reason that doesn't hold, on the site's own pages and on every file it mounts but the
-Python SDK's README, whose samples join with E21's slice 3.
+illustrative reason that doesn't hold, on the site's own pages and on every file it mounts.
