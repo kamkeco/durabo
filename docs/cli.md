@@ -32,7 +32,9 @@ smoke-tests all three without publishing anything. Until then, build them from a
 
 - **PyPI** (not yet published): a wheel per platform wrapping that platform's single executable, as
   ruff and uv ship theirs, for Linux x86_64 and aarch64 (glibc 2.28 or later, so no musl) and macOS
-  13 or later on arm64 and x86_64. It installs the executable as the environment's `ripresa`
+  13.5 or later on arm64 and x86_64 (Node 24's floor; the wheel's tag, `macosx_13_0`, names the
+  major version only, so pip also installs it on 13.0 to 13.4, where the executable won't start).
+  It installs the executable as the environment's `ripresa`
   script, and `python -m ripresa_cli` runs it too. It's `ripresa-cli`, not `ripresa`, which is the
   Python SDK: the two install side by side, sharing no file (the SDK installs no script, and its
   import package is `ripresa`, the CLI's `ripresa_cli`), so `python -m ripresa migrate` stays the

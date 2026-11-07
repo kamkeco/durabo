@@ -108,14 +108,33 @@ test('CLI slice 7, item 4: the release dry run builds every CLI package (a wheel
   const code = workflow.split('\n').filter((line) => !line.trimStart().startsWith('#')).join('\n');
   expect(code).not.toMatch(/npm publish|twine upload|gh-action-pypi-publish|push: true/);
 
+  // CLI slice 8, item 2 (CLI Astra review 5, S1): the SBOMs are written after the packages' list,
+  // so both jobs add them to their artifact's list, and the inventory holds every file there is.
+  expect(packages.indexOf("Add the SBOMs to the artifact's checksums")).toBeGreaterThan(packages.lastIndexOf('output-file: dist/sbom/'));
+  expect(wheels.indexOf("Add the SBOM to the artifact's checksums")).toBeGreaterThan(wheels.lastIndexOf('output-file: dist/sbom/'));
+  const sha = (text: string): string => createHash('sha256').update(text).digest('hex');
   await withTemp(async (dir) => {
-    mkdirSync(join(dir, 'release-dry-run', 'wheels'), { recursive: true });
-    mkdirSync(join(dir, 'release-dry-run-cli-image'));
-    writeFileSync(join(dir, 'release-dry-run', 'SHA256SUMS'), `${'a'.repeat(64)}  wheels/x.whl\n${'b'.repeat(64)}  npm/y.tgz\n`);
-    writeFileSync(join(dir, 'release-dry-run-cli-image', 'SHA256SUMS'), `${'c'.repeat(64)} *ripresa-cli.oci.tar\n`);
+    // As the packages job leaves its artifact before the SBOMs' step: the packages listed, an SBOM
+    // beside them unlisted; and an image artifact whose list marks its file binary.
+    const files: Record<string, string> = {
+      'release-dry-run/wheels/x.whl': 'wheel', 'release-dry-run/npm/y.tgz': 'tarball', 'release-dry-run/sbom/ripresa-cli.spdx.json': '{"spdxVersion": "SPDX-2.3"}',
+      'release-dry-run-cli-image/ripresa-cli.oci.tar': 'image',
+    };
+    for (const [name, text] of Object.entries(files)) {
+      mkdirSync(dirname(join(dir, name)), { recursive: true });
+      writeFileSync(join(dir, name), text);
+    }
+    writeFileSync(join(dir, 'release-dry-run', 'SHA256SUMS'), `${sha('wheel')}  wheels/x.whl\n${sha('tarball')}  npm/y.tgz\n`);
+    writeFileSync(join(dir, 'release-dry-run-cli-image', 'SHA256SUMS'), `${sha('image')} *ripresa-cli.oci.tar\n`);
     const collected = await run(join(GITHUB, 'scripts', 'collect-checksums.sh'), [dir]);
     expect(collected.code, collected.stderr).toBe(0);
-    expect(collected.stdout).toBe(`${'c'.repeat(64)}  release-dry-run-cli-image/ripresa-cli.oci.tar\n${'a'.repeat(64)}  release-dry-run/wheels/x.whl\n${'b'.repeat(64)}  release-dry-run/npm/y.tgz\n`);
+    expect(collected.stdout).toBe([
+      'release-dry-run/npm/y.tgz', 'release-dry-run/sbom/ripresa-cli.spdx.json', 'release-dry-run/wheels/x.whl', 'release-dry-run-cli-image/ripresa-cli.oci.tar',
+    ].map((name) => `${sha(files[name] ?? '')}  ${name}\n`).join(''));
+    // A file that isn't what its job listed fails the inventory rather than being signed.
+    writeFileSync(join(dir, 'release-dry-run', 'npm', 'y.tgz'), 'changed');
+    const changed = await run(join(GITHUB, 'scripts', 'collect-checksums.sh'), [dir]);
+    expect({ code: changed.code, stderr: changed.stderr }).toEqual({ code: 1, stderr: "collect-checksums.sh: release-dry-run/npm/y.tgz doesn't match its job's SHA256SUMS\n" });
   });
 });
 
@@ -125,6 +144,9 @@ test('CLI slice 7, item 5: docs/cli.md\'s Installing section gives the three way
   expect(start).toBeGreaterThan(0);
   const section = page.slice(start, page.indexOf('\n## ', start + 1));
   for (const way of ['**npm** (not yet published)', '**Container image** (not yet published)', '**PyPI** (not yet published)', '**From a checkout, today.**']) expect(section).toContain(way);
+  // CLI slice 8, item 2 (CLI Astra review 5, S2): Node 24's macOS floor, 13.5, which the wheel's tag can't say.
+  expect(section.replace(/\s+/g, ' ')).toContain('macOS 13.5 or later on arm64 and x86_64');
+  expect(readFileSync(WHEEL, 'utf8')).toContain('its macOS builds macOS 13.5');
   for (const command of ['npm install --global ripresa-cli@<version>', 'pip install ripresa-cli==<version>', 'cli/packaging/build.sh <out>', 'docker build -f cli/Dockerfile -t ripresa-cli .']) expect(section).toContain(command);
   const fences = [...section.matchAll(/^ *```(.*)$/gm)].map((m) => m[1] ?? '');
   const openings = fences.filter((_, i) => i % 2 === 0);
