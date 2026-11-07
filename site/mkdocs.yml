@@ -69,12 +69,19 @@ validation:
   unrecognized_links: warn
   anchors: warn
 
-# The 1.0 nav. Sections a later slice of E21 writes (Concepts, Guides, Operations) join it with
-# their first page: none of them has a page yet, so none is listed.
+# The 1.0 nav. Sections a later slice of E21 writes (Guides, Operations) join it with their first
+# page: neither has a page yet, so neither is listed.
 nav:
   - Home: index.md
   - Get started:
       - Python quickstart: get-started/quickstart.md
+  - Concepts:
+      - Workflows and steps: concepts/workflows.md
+      - Replay and determinism: concepts/replay.md
+      - Leases and fencing: concepts/leases.md
+      - Queues and flow control: concepts/queues.md
+      - Waits and child workflows: concepts/waits.md
+      - Time: concepts/time.md
   - The failure model: failure-model.md
   - Reference:
       - Python SDK: reference/python-sdk.md
