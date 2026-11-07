@@ -1,0 +1,275 @@
+// A PostgreSQL primary of the test's own, and a streaming hot standby of it (E11 engine round 1e):
+// for tests that need a standby, or a cluster where no other run's transaction holds the xmin
+// horizon back. Nothing here touches the shared servers: the dev standby of :55440 is retired.
+//
+// startScratchPrimary: initdb into a mkdtemp directory under /tmp (the socket's path must stay
+// short), user ripresa with password ripresa, wal_level = replica, a pg_hba.conf that trusts the
+// socket (ordinary and replication connections) and takes 127.0.0.1 by SCRAM, started on a free
+// port with pg_ctl. withScratch builds on it: a database with the engine installed exactly as
+// e2e/fixtures/db.ts installs it into a test database (installEngine), optionally a standby made
+// with `pg_basebackup -R` beside it (its slot lives on the scratch primary and dies with it), and
+// teardown in a `finally`: `pg_ctl stop -m immediate` for both, and the directory removed.
+//
+// The binaries, as e2e/tests/cli/tls-server.ts finds them: RIPRESA_E2E_PG_BIN, else Homebrew's and
+// Debian's places. Without them a test skips (skipWithoutPg), but not with CI set: there it runs
+// and fails, saying why, as the TLS tests do. tls-server.ts can adopt this helper in its next slice.
+
+import { execFile, execFileSync } from 'node:child_process';
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:net';
+import { join } from 'node:path';
+
+import pg from 'pg';
+
+import { engineSql, installEngine, type QueryOptions, type TestDb } from '../fixtures/db.ts';
+import { waitUntil } from './wait.ts';
+
+/** The binaries a scratch primary and its standby need. */
+const NEEDED = ['initdb', 'pg_ctl', 'pg_basebackup'];
+
+const hasPg = (d: string | undefined): d is string => d !== undefined && d !== '' && NEEDED.every((b) => existsSync(join(d, b)));
+
+/**
+ * A directory with initdb, pg_ctl and pg_basebackup, or undefined: RIPRESA_E2E_PG_BIN when it is
+ * set (alone: a directory without them isn't replaced by another), else Homebrew's and Debian's
+ * places, 17 first.
+ */
+export function pgBin(): string | undefined {
+  const given = process.env.RIPRESA_E2E_PG_BIN;
+  if (given) return hasPg(given) ? given : undefined;
+  const candidates: string[] = [];
+  for (const v of ['17', '18', '16', '15']) candidates.push(`/opt/homebrew/opt/postgresql@${v}/bin`, `/usr/local/opt/postgresql@${v}/bin`, `/usr/lib/postgresql/${v}/bin`);
+  return candidates.find(hasPg);
+}
+
+/**
+ * Why a test that needs a scratch server skips, or false. Without the binaries it skips, visibly,
+ * but not with CI set: there it runs and fails (withScratch says why), so CI never passes a test it
+ * didn't run.
+ */
+export function skipWithoutPg(bin: string | undefined): string | false {
+  return bin === undefined && !process.env.CI ? 'no initdb, pg_ctl and pg_basebackup found: set RIPRESA_E2E_PG_BIN' : false;
+}
+
+export async function freePort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const server = createServer();
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      const port = (server.address() as { port: number }).port;
+      server.close(() => resolve(port));
+    });
+  });
+}
+
+const run = (bin: string, cmd: string, args: string[]): Promise<void> =>
+  new Promise((resolve, reject) => {
+    execFile(join(bin, cmd), args, { timeout: 120_000 }, (err, _stdout, stderr) => {
+      if (err === null) resolve();
+      else reject(new Error(`${cmd} ${args.join(' ')} failed: ${err.message}\n${stderr}`));
+    });
+  });
+
+const stopServer = (bin: string, data: string): void => {
+  try {
+    execFileSync(join(bin, 'pg_ctl'), ['-D', data, '-m', 'immediate', '-w', '-t', '60', 'stop'], { stdio: 'pipe' });
+  } catch {
+    // Already gone.
+  }
+};
+
+/** Runs one statement on a new connection over the socket in `host`, as ripresa. */
+async function sqlOn<R extends pg.QueryResultRow>(host: string, port: number, database: string, text: string, values: unknown[] = []): Promise<R[]> {
+  const client = new pg.Client({ host, port, user: 'ripresa', database, connectionTimeoutMillis: 10_000 });
+  client.on('error', () => {});
+  await client.connect();
+  try {
+    return (await client.query<R>(text, values)).rows;
+  } finally {
+    await client.end().catch(() => {});
+  }
+}
+
+export interface ScratchPrimary {
+  readonly port: number;
+  /** Its directory under /tmp: the data directory is `data` in it, its socket and log are here. */
+  readonly dir: string;
+  /** A URL for `database` over 127.0.0.1, as ripresa with its password. */
+  url(database?: string): string;
+  /** Runs SQL as ripresa, over the socket, in database `postgres`. */
+  sql<R extends pg.QueryResultRow = Record<string, unknown>>(text: string, values?: unknown[]): Promise<R[]>;
+  /** pg_ctl stop -m immediate (standbys made in `dir` first), then removes `dir`. */
+  stop(): void;
+}
+
+function missingBin(): Error {
+  const given = process.env.RIPRESA_E2E_PG_BIN;
+  return new Error(
+    `no initdb, pg_ctl and pg_basebackup ${given ? `in RIPRESA_E2E_PG_BIN (${given})` : 'found'}, and CI is set, so this test must run, not skip: point RIPRESA_E2E_PG_BIN at the directory of a PostgreSQL server's binaries`,
+  );
+}
+
+export async function startScratchPrimary(bin: string | undefined): Promise<ScratchPrimary> {
+  if (bin === undefined) throw missingBin();
+  const dir = mkdtempSync('/tmp/ripresa-scratch-');
+  const data = join(dir, 'data');
+  const port = await freePort();
+  const standbys: string[] = [];
+  let started = false;
+  const stop = (): void => {
+    for (const s of standbys.splice(0)) stopServer(bin, s);
+    if (started) stopServer(bin, data);
+    started = false;
+    rmSync(dir, { recursive: true, force: true });
+  };
+  try {
+    writeFileSync(join(dir, 'password'), 'ripresa\n');
+    await run(bin, 'initdb', ['-D', data, '-U', 'ripresa', `--pwfile=${join(dir, 'password')}`, '--auth-local=trust', '--auth-host=scram-sha-256', '-E', 'UTF8', '--no-sync', '--no-instructions']);
+    writeFileSync(join(data, 'postgresql.auto.conf'), [
+      `port = ${port}`, "listen_addresses = '127.0.0.1'", `unix_socket_directories = '${dir}'`,
+      // synchronous_commit stays on: a commit has then reached pg_current_wal_lsn() when it returns,
+      // which `replayed` waits for (with it off, the last commits can still be in WAL buffers).
+      'fsync = off', 'shared_buffers = 16MB', 'max_connections = 40',
+      'wal_level = replica', 'max_wal_senders = 5', 'max_replication_slots = 5', '',
+    ].join('\n'));
+    writeFileSync(join(data, 'pg_hba.conf'), [
+      'local all all trust',
+      'local replication all trust',
+      'host all ripresa 127.0.0.1/32 scram-sha-256',
+      'host replication ripresa 127.0.0.1/32 scram-sha-256', '',
+    ].join('\n'));
+    started = true;
+    await run(bin, 'pg_ctl', ['-D', data, '-l', join(dir, 'primary.log'), '-w', '-t', '60', 'start']);
+    const primary: ScratchPrimary & { standbys: string[] } = {
+      port,
+      dir,
+      standbys,
+      url: (database = 'postgres') => `postgresql://ripresa:ripresa@127.0.0.1:${port}/${database}`,
+      sql: (text, values) => sqlOn(dir, port, 'postgres', text, values),
+      stop,
+    };
+    return primary;
+  } catch (err) {
+    stop();
+    throw err;
+  }
+}
+
+/** A TestDb on a scratch server's database: Engine.open and `new Sessions(db)` take it as they take the fixture's. */
+function scratchDb(host: string, port: number, name: string): TestDb & { end(): Promise<void> } {
+  const config = { host, port, user: 'ripresa', database: name, connectionTimeoutMillis: 10_000 };
+  const pool = new pg.Pool({ ...config, max: 4 });
+  pool.on('error', () => {});
+  const clients: pg.Client[] = [];
+  const query = async <R extends pg.QueryResultRow>(text: string, params: unknown[] = [], options: QueryOptions = {}): Promise<R[]> => {
+    options.signal?.throwIfAborted();
+    return (await pool.query<R>(text, params)).rows;
+  };
+  const url = `postgresql://ripresa:ripresa@127.0.0.1:${port}/${name}`;
+  return {
+    name,
+    url,
+    directUrl: url,
+    pool,
+    query,
+    one: async <R extends pg.QueryResultRow>(text: string, params: unknown[] = [], options: QueryOptions = {}): Promise<R> => {
+      const rows = await query<R>(text, params, options);
+      if (rows.length !== 1) throw new Error(`expected one row, got ${rows.length}: ${text}`);
+      return rows[0] as R;
+    },
+    session: async () => {
+      const client = new pg.Client(config);
+      client.on('error', () => {});
+      await client.connect();
+      clients.push(client);
+      return client;
+    },
+    end: async () => {
+      await Promise.all(clients.splice(0).map((c) => c.end().catch(() => {})));
+      await pool.end().catch(() => {});
+    },
+  };
+}
+
+export interface Scratch {
+  readonly primary: ScratchPrimary;
+  /** The database with the engine installed, on the primary, as a TestDb. */
+  readonly db: TestDb;
+  /** With `standby`: the standby's port; its socket is in primary.dir. */
+  readonly standbyPort: number | undefined;
+  /** With `standby`: a client on the standby's copy of `db` (ended at teardown). */
+  standby(): Promise<pg.Client>;
+  /** With `standby`: waits until the standby has replayed the primary's current WAL position. */
+  replayed(timeoutMs?: number): Promise<void>;
+  /** How long making all of it took, in milliseconds. */
+  readonly madeInMs: number;
+}
+
+export const SCRATCH_DB = 'ripresa_scratch';
+
+/**
+ * Runs `fn` on a scratch primary with the engine installed in database ripresa_scratch, and with
+ * `standby` a streaming hot standby of it that answers pg_is_in_recovery(); then stops both and
+ * removes their directory, whether `fn` passed or failed.
+ */
+export async function withScratch<T>(bin: string | undefined, options: { standby?: boolean }, fn: (scratch: Scratch) => Promise<T>): Promise<T> {
+  const began = Date.now();
+  const primary = await startScratchPrimary(bin);
+  const ends: (() => Promise<void>)[] = [];
+  try {
+    const pgbin = bin as string;
+    await primary.sql(`create database ${SCRATCH_DB}`);
+    await installEngine(primary.url(SCRATCH_DB), engineSql());
+    const db = scratchDb(primary.dir, primary.port, SCRATCH_DB);
+    ends.push(db.end);
+    let standbyPort: number | undefined;
+    if (options.standby) {
+      const sdata = join(primary.dir, 'standby');
+      mkdirSync(sdata, { mode: 0o700 });
+      standbyPort = await freePort();
+      await run(pgbin, 'pg_basebackup', ['-h', primary.dir, '-p', String(primary.port), '-U', 'ripresa', '-D', sdata, '-R', '-X', 'stream', '-c', 'fast', '-C', '-S', 'scratch_standby', '--no-sync']);
+      // The copy carries the primary's settings: later lines win.
+      appendFileSync(join(sdata, 'postgresql.auto.conf'), `port = ${standbyPort}\nhot_standby = on\n`);
+      (primary as ScratchPrimary & { standbys: string[] }).standbys.push(sdata);
+      await run(pgbin, 'pg_ctl', ['-D', sdata, '-l', join(primary.dir, 'standby.log'), '-w', '-t', '60', 'start']);
+      const port = standbyPort;
+      await waitUntil(
+        async () => ((await sqlOn<{ r: boolean }>(primary.dir, port, 'postgres', 'select pg_is_in_recovery() as r'))[0]?.r === true ? true : undefined),
+        `the scratch standby on port ${port} to answer pg_is_in_recovery()`,
+        { timeoutMs: 60_000, intervalMs: 100 },
+      );
+    }
+    const needStandby = (): number => {
+      if (standbyPort === undefined) throw new Error('this scratch primary has no standby: pass { standby: true }');
+      return standbyPort;
+    };
+    const scratch: Scratch = {
+      primary,
+      db,
+      standbyPort,
+      madeInMs: Date.now() - began,
+      standby: async () => {
+        const client = new pg.Client({ host: primary.dir, port: needStandby(), user: 'ripresa', database: SCRATCH_DB, connectionTimeoutMillis: 10_000 });
+        client.on('error', () => {});
+        await client.connect();
+        ends.push(() => client.end().catch(() => {}));
+        return client;
+      },
+      replayed: async (timeoutMs = 60_000) => {
+        const port = needStandby();
+        const [at] = await primary.sql<{ lsn: string }>('select pg_current_wal_lsn()::text as lsn');
+        const lsn = (at as { lsn: string }).lsn;
+        await waitUntil(
+          async () =>
+            (await sqlOn<{ ok: boolean }>(primary.dir, port, 'postgres', 'select pg_last_wal_replay_lsn() >= $1::pg_lsn as ok', [lsn]))[0]?.ok === true ? true : undefined,
+          `the scratch standby to replay the primary's WAL up to ${lsn}`,
+          { timeoutMs, intervalMs: 50 },
+        );
+      },
+    };
+    return await fn(scratch);
+  } finally {
+    for (const end of ends.splice(0).reverse()) await end();
+    primary.stop();
+  }
+}

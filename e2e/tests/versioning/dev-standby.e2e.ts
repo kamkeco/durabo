@@ -16,7 +16,7 @@ import pg from 'pg';
 import { REPO_ROOT } from '../../fixtures/db.ts';
 import { expect, test } from '../../fixtures/index.ts';
 import { waitUntil } from '../../support/wait.ts';
-import { freePort, pgBin, type ScratchPrimary, startScratchPrimary } from './scratch-postgres.ts';
+import { freePort, pgBin, type ScratchPrimary, startScratchPrimary } from '../../support/scratch-postgres.ts';
 
 const SCRIPT = join(REPO_ROOT, 'scripts', 'dev-standby.sh');
 const bin = pgBin();
