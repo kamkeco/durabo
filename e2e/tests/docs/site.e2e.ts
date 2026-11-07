@@ -320,4 +320,85 @@ test.describe('docs: the site', () => {
       rmSync(copy, { recursive: true, force: true });
     }
   });
+
+  // Review S1 (slice 4), Astra's snapshot probe: a writer overwriting a public file in place after
+  // the hook read its first MiB made _snapshot return one MiB of the old version and the rest of the
+  // new. The probe drives the hook itself (RIPRESA_REPO is a scratch repository), wrapping os.read to
+  // rewrite the whole file, same size, after the first chunk of a read: once, or at every read.
+  test('a file rewritten in place while the hook reads it is read again or refused, never mixed; one above 16 MiB is refused', { timeout: 280_000 }, async () => {
+    await syncSite();
+    const root = mkdtempSync(join(tmpdir(), 'ripresa-docs-snapshot-'));
+    const probe = join(root, 'probe.py');
+    writeFileSync(
+      probe,
+      [
+        'import importlib.util, json, os, sys, time',
+        "spec = importlib.util.spec_from_file_location('repository_hook', sys.argv[1])",
+        'hook = importlib.util.module_from_spec(spec)',
+        'spec.loader.exec_module(hook)',
+        "os.makedirs(os.path.join(os.environ['RIPRESA_REPO'], 'sdk'))",
+        "path = os.path.join(os.environ['RIPRESA_REPO'], 'sdk', 'sample.txt')",
+        'MIB = 1 << 20',
+        'real_read = os.read',
+        'def case(size, rewrites):',
+        "    with open(path, 'wb') as f: f.write(b'A' * size)",
+        '    time.sleep(0.05)  # past the filesystem timestamp granularity',
+        "    state = {'left': rewrites, 'letter': ord('A')}",
+        '    def rewriting_read(fd, n):',
+        '        out = real_read(fd, n)',
+        "        if out and state['left'] > 0 and os.lseek(fd, 0, os.SEEK_CUR) == len(out):",
+        "            state['left'] -= 1",
+        "            state['letter'] += 1",
+        '            time.sleep(0.05)',
+        "            with open(path, 'r+b') as f: f.write(bytes([state['letter']]) * size)",
+        '        return out',
+        '    os.read = rewriting_read',
+        '    try:',
+        "        got = hook._snapshot('sdk/sample.txt')",
+        '    finally:',
+        '        os.read = real_read',
+        "    return {'refused': got} if isinstance(got, str) else {'bytes': len(got), 'letters': sorted({chr(b) for b in set(got)})}",
+        "print(json.dumps({'steady': case(4 * MIB, 0), 'once': case(4 * MIB, 1), 'always': case(4 * MIB, 100),",
+        "                  'at_limit': case(16 * MIB, 0), 'above': case(16 * MIB + 1, 0)}))",
+        '',
+      ].join('\n'),
+    );
+    const repo = join(root, 'repo');
+    mkdirSync(repo);
+    try {
+      const { stdout } = await promisify(execFile)(
+        'uv',
+        ['run', '--project', SITE_DIR, '--frozen', '--offline', '--no-sync', 'python', probe, join(SITE_DIR, 'hooks', 'repository.py')],
+        { env: { ...process.env, RIPRESA_REPO: repo, UV_OFFLINE: '1' }, maxBuffer: 16 * 1024 * 1024, timeout: 240_000 },
+      );
+      const r = JSON.parse(stdout.trim().split('\n').at(-1) ?? '{}') as Record<string, { bytes?: number; letters?: string[]; refused?: string }>;
+      expect(r.steady).toEqual({ bytes: 4 << 20, letters: ['A'] });
+      // Rewritten once: the read that saw the change is done again, and returns the new version whole.
+      expect(r.once).toEqual({ bytes: 4 << 20, letters: ['B'] });
+      // Rewritten at every read: refused, named, after the bounded retries.
+      expect(r.always?.refused).toBe('sdk/sample.txt changed while it was read, 3 times (its size, mtime or ctime); publish it once nothing writes it');
+      expect(r.at_limit).toEqual({ bytes: 16 << 20, letters: ['A'] });
+      expect(r.above?.refused).toBe(`sdk/sample.txt is ${(16 << 20) + 1} bytes, more than the site publishes (16777216 bytes, 16 MiB)`);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test('a strict build fails on a link to a file above 16 MiB, naming the file and the limit', { timeout: 280_000 }, async () => {
+    await syncSite();
+    const id = `ripresa-docs-large-${process.pid}-${Date.now()}`;
+    const large = join(REPO_ROOT, 'e2e', 'tests', 'docs', `${id}.txt`);
+    const { dir: copy, build: run } = siteCopy();
+    try {
+      writeFileSync(large, Buffer.alloc((16 << 20) + 1, 0x41));
+      const index = join(copy, 'docs', 'index.md');
+      writeFileSync(index, readFileSync(index, 'utf8') + `\n[the large file](../../e2e/tests/docs/${id}.txt)\n`);
+      const strict = await run();
+      expect(strict.code, strict.output).not.toBe(0);
+      expect(strict.output).toContain(`links to '../../e2e/tests/docs/${id}.txt', which the site doesn't publish: e2e/tests/docs/${id}.txt is ${(16 << 20) + 1} bytes, more than the site publishes (16777216 bytes, 16 MiB)`);
+    } finally {
+      rmSync(large, { force: true });
+      rmSync(copy, { recursive: true, force: true });
+    }
+  });
 });

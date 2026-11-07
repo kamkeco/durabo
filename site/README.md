@@ -52,6 +52,13 @@ each mounted page is opened once, a path component at a time and without followi
 name, type and link count are checked on that descriptor, and its bytes, read from it, are what
 MkDocs writes. A file swapped for a symlink after the check changes nothing on the site.
 
+That read isn't an atomic snapshot against a writer changing the file in place while the build
+reads it. The hook compares the file's size, mtime and ctime before and after each read and reads
+again when they changed, at most three times (`READ_TRIES`), then fails the build naming the file; a
+change that keeps the size within the filesystem's timestamp granularity can't be seen. Don't build
+while something rewrites the linked files. A linked or mounted file larger than 16 MiB
+(`MAX_SOURCE_BYTES`) fails the build too, named, before it's read.
+
 A link to Markdown outside the public trees (an ADR, an epic, a research report) still shows as its
 text and path, and publishes nothing of the file.
 

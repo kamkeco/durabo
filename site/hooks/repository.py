@@ -30,6 +30,12 @@ following a symlink anywhere; its name, its type and its link count are checked 
 and its bytes, read from it, are what MkDocs is given (``File.generated(content=...)``). A file
 replaced by a symlink after the check is never reopened, so it can't swap in a private one.
 
+The read isn't an atomic snapshot: a writer changing the file in place while it's read could mix
+two versions. So the file's size, mtime and ctime are compared before and after each read, and a
+read they say the file changed during is done again, at most ``READ_TRIES`` times, then the file is
+refused, named. (A change that keeps the size and falls within the filesystem's timestamp granularity
+can't be seen this way.) A file larger than ``MAX_SOURCE_BYTES`` is refused, named, before it's read.
+
 A link to a file that doesn't exist is left alone, and MkDocs' strict build fails on it.
 """
 
@@ -58,6 +64,9 @@ DOCS = "site/docs"
 PUBLIC = ("bench", "cli", "conformance", "docs", "e2e", "scripts", "sdk", "specs", "sql")
 # Never linked at all, wherever they are: they hold private notes, other checkouts, git's own files.
 PRIVATE_NAMES = ("node_modules", "__pycache__")
+# The largest file the site publishes or mounts, and how many reads a file may change during.
+MAX_SOURCE_BYTES = 16 << 20
+READ_TRIES = 3
 
 log = logging.getLogger("mkdocs.hooks.repository")
 
@@ -145,13 +154,38 @@ def _snapshot(inside: str) -> bytes | str:
             return f"{inside} isn't a regular file"
         if opened.st_nlink > 1:
             return f"{inside} has {opened.st_nlink} hard links, and another name for it may be private"
-        chunks: list[bytes] = []
-        while chunk := os.read(fds[-1], 1 << 20):
-            chunks.append(chunk)
-        return b"".join(chunks)
+        return _read_steady(fds[-1], inside)
     finally:
         for fd in fds:
             os.close(fd)
+
+
+def _unchanged(before: os.stat_result, after: os.stat_result) -> bool:
+    return (before.st_size, before.st_mtime_ns, before.st_ctime_ns) == (after.st_size, after.st_mtime_ns, after.st_ctime_ns)
+
+
+def _read_steady(fd: int, inside: str) -> bytes | str:
+    """The regular file's bytes, read from its descriptor while its metadata stayed the same, or why not.
+
+    Not an atomic snapshot (see the module's docstring): a read during which the size, mtime or ctime
+    changed is done again, and after ``READ_TRIES`` such reads the file is refused.
+    """
+    limit = f"more than the site publishes ({MAX_SOURCE_BYTES} bytes, {MAX_SOURCE_BYTES >> 20} MiB)"
+    data = bytearray()
+    for _ in range(READ_TRIES):
+        before = os.fstat(fd)
+        if before.st_size > MAX_SOURCE_BYTES:
+            return f"{inside} is {before.st_size} bytes, {limit}"
+        os.lseek(fd, 0, os.SEEK_SET)
+        data = bytearray()
+        while len(data) <= MAX_SOURCE_BYTES and (chunk := os.read(fd, 1 << 20)):
+            data += chunk
+        after = os.fstat(fd)
+        if _unchanged(before, after) and len(data) == after.st_size:
+            return bytes(data)
+    if len(data) > MAX_SOURCE_BYTES:
+        return f"{inside} grew past {MAX_SOURCE_BYTES} bytes while it was read, {limit}"
+    return f"{inside} changed while it was read, {READ_TRIES} times (its size, mtime or ctime); publish it once nothing writes it"
 
 
 def _refusal(resolved: str, canonical: Path) -> str | None:
