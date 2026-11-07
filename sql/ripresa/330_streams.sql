@@ -251,8 +251,9 @@ end $$;
 -- (a watch_stream renewing one holds it; it's passed over and goes in a later tick), then deleted by
 -- key. A delete can't raise a row's own error, so the job opens no exception scope, and it isn't in
 -- tick_jobs(), whose names each keep a minimum share of scopes from the jobs before them: it runs
--- last, after retention, on one line of ripresa_v1.tick (490_tick_api.sql). Idle, it reads
--- the index's head twice: the selector's empty range and the next due time. This file comes before
+-- last, after retention, on one line of ripresa_v1.tick (490_tick_api.sql). It reads the index's
+-- head first, which is its next due time: idle (nothing expired), that one probe is all it reads,
+-- and the oldest due watch otherwise, its lag. This file comes before
 -- the runner's types (400_tick.sql, 401_tick_run.sql), so the job holds its ripresa.tick_run in a
 -- record, typed by tick_start's result when the job runs.
 create function ripresa.stream_watches_next_due() returns timestamptz
@@ -268,13 +269,19 @@ set plan_cache_mode = force_generic_plan
 as $$
 declare
   v_run record;
+  v_next timestamptz;
   v_ids uuid[];
   v_n int;
 begin
+  v_next := ripresa.stream_watches_next_due();
   if not ripresa.tick_lock(100) then
-    return ripresa.tick_skipped(ripresa.stream_watches_next_due());
+    return ripresa.tick_skipped(v_next);
   end if;
   v_run := ripresa.tick_start(100, 'stream_watches', p_subxacts, false, p_now, '{"deleted": 0}');
+  if v_next is null or v_next > p_now then
+    return ripresa.tick_report(v_run, v_next, null);
+  end if;
+  v_run.oldest := v_next;
   loop
     -- The first batch always runs, so the job gets its share of a tick (490_tick_api.sql).
     if v_run.batches > 0 and clock_timestamp() >= p_budget_end then
@@ -288,9 +295,6 @@ begin
       limit ripresa.tick_batch_size()
       for update skip locked);
     exit when cardinality(v_ids) = 0;
-    if v_run.oldest is null then
-      v_run.oldest := (select w.until from ripresa.stream_watches as w where w.task_id = v_ids[1]);
-    end if;
     delete from ripresa.stream_watches as w
     where w.task_id = any (v_ids) and (select w.until <= p_now);
     get diagnostics v_n = row_count;

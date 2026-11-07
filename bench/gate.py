@@ -29,6 +29,11 @@ Two databases: S with 2,000 ready tasks and L with 100,000, so each has an index
   log_append_buffers             buffers of a log_append of one 20 KB entry to a log of 500 (E22)
   log_window_buffers             buffers of a log_tail of 40 over a log of 500 entries of 20 KB, the
                                  values read (E22: a turn's window)
+  stream_append_buffers          buffers of a stream_append of one 200-byte chunk, unwatched, to a
+                                 stream of 400 whose ring keeps 500 (E22)
+  stream_append_full_buffers     the same with the ring full: the append trims the oldest chunk
+  stream_append_watched_buffers  the same, full and watched: the watch probe finds the watch and
+                                 notifies
   recovery_overshoot_ms          recovery past a 1 s lease after a killed worker, worst of 3 trials
   burst_fresh_keys_ratio         32 claimers taking 1,000 tasks of fresh concurrency keys one at a
                                  time at READ COMMITTED, with no back-off: claim calls per task, over
@@ -91,6 +96,9 @@ GATES = {
     "tick_promote_buffers_per_task": (True, None),
     "log_append_buffers": (True, None),
     "log_window_buffers": (True, None),
+    "stream_append_buffers": (True, None),
+    "stream_append_full_buffers": (True, None),
+    "stream_append_watched_buffers": (True, None),
     "recovery_overshoot_ms": (False, 1000),
     "burst_fresh_keys_ratio": (True, 1.5),
 }
@@ -289,6 +297,11 @@ def measure(url_s: str, url_l: str) -> tuple[dict, dict]:
     )
     s.execute(claims.COMPLETE, claimed)
     numbers["log_append_buffers"], numbers["log_window_buffers"] = log_buffers(s)
+    (
+        numbers["stream_append_buffers"],
+        numbers["stream_append_full_buffers"],
+        numbers["stream_append_watched_buffers"],
+    ) = stream_buffers(s)
     # Flow control (E09) holding work (review B1): a queue whose one slot a claimed task takes, with a
     # ready task beside it. An enqueue there is held, and a claim parks the ready task: each is a
     # transition into held, which the CLI's tasks_listed (E19) and E11's tasks_versions each index.
@@ -342,6 +355,38 @@ def log_buffers(conn) -> tuple[float, float]:
     )
     conn.execute(claims.COMPLETE, claimed)
     return appended, window
+
+
+def stream_buffers(conn) -> tuple[float, float, float]:
+    """E22's stream: a claimed task of a queue whose ring keeps 500 chunks. An append of one
+    200-byte chunk (a model's text delta batch) to its stream of 400, unwatched; then with the ring
+    full (600 appended, 500 kept), when the append also deletes the oldest chunk; then watched too.
+    Each rolled back."""
+    conn.execute("select ripresa_v1.put_queue('streams', '{}')")
+    conn.execute("update ripresa.queues set stream_keep = 500 where name = 'streams'")
+    conn.execute("select * from ripresa_v1.enqueue('streams', 'job', '{}')")
+    claimed = conn.execute(
+        "select task_id, epoch, lease_token from ripresa_v1.claim(%s, 'streams', %s::jsonb, 1, 600000)",
+        (claims.WORKER, claims.CAPS),
+    ).fetchone()
+    append = "select status from ripresa_v1.stream_append(%s, %s, %s, 0, 1, %s::jsonb)"
+
+    def chunks(n: int) -> str:
+        return json.dumps([{"type": "text_delta", "text": os.urandom(80).hex()} for _ in range(n)])
+
+    def fill(n: int) -> None:
+        assert conn.execute(append, (*claimed, chunks(n))).fetchone()[0] == "stored"
+        conn.execute("vacuum (analyze) ripresa.stream_chunks")
+        conn.execute("vacuum (analyze) ripresa.stream_heads")
+
+    fill(400)
+    unwatched = call_buffers(conn, append, (*claimed, chunks(1)))
+    fill(200)
+    full = call_buffers(conn, append, (*claimed, chunks(1)))
+    conn.execute("select ripresa_v1.watch_stream(%s, 600000)", (claimed[0],))
+    watched = call_buffers(conn, append, (*claimed, chunks(1)))
+    conn.execute(claims.COMPLETE, claimed)
+    return unwatched, full, watched
 
 
 def recovery_overshoot(conn, url: str, trials: int = 3) -> float:
