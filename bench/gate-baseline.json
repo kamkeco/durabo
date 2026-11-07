@@ -14,6 +14,8 @@
     "tick_idle_buffers": 74,
     "tick_idle_buffers_growth": 1.0137,
     "tick_promote_buffers_per_task": 14.6376,
+    "log_append_buffers": 77,
+    "log_window_buffers": 235,
     "complete_buffers": 49,
     "sleep_buffers": 50,
     "enqueue_held_buffers": 21,

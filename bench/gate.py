@@ -26,6 +26,9 @@ Two databases: S with 2,000 ready tasks and L with 100,000, so each has an index
   tick_idle_buffers              buffers of an idle tick on L
   tick_idle_buffers_growth       that over an idle tick on S
   tick_promote_buffers_per_task  buffers of the tick that promotes 5,000 due tasks, per task
+  log_append_buffers             buffers of a log_append of one 20 KB entry to a log of 500 (E22)
+  log_window_buffers             buffers of a log_tail of 40 over a log of 500 entries of 20 KB, the
+                                 values read (E22: a turn's window)
   recovery_overshoot_ms          recovery past a 1 s lease after a killed worker, worst of 3 trials
   burst_fresh_keys_ratio         32 claimers taking 1,000 tasks of fresh concurrency keys one at a
                                  time at READ COMMITTED, with no back-off: claim calls per task, over
@@ -86,6 +89,8 @@ GATES = {
     "tick_idle_buffers": (True, None),
     "tick_idle_buffers_growth": (True, 1.5),
     "tick_promote_buffers_per_task": (True, None),
+    "log_append_buffers": (True, None),
+    "log_window_buffers": (True, None),
     "recovery_overshoot_ms": (False, 1000),
     "burst_fresh_keys_ratio": (True, 1.5),
 }
@@ -283,6 +288,7 @@ def measure(url_s: str, url_l: str) -> tuple[dict, dict]:
         s, "select * from ripresa_v1.sleep(%s, %s, %s, 0, 'nap', null, 3600000)", claimed
     )
     s.execute(claims.COMPLETE, claimed)
+    numbers["log_append_buffers"], numbers["log_window_buffers"] = log_buffers(s)
     # Flow control (E09) holding work (review B1): a queue whose one slot a claimed task takes, with a
     # ready task beside it. An enqueue there is held, and a claim parks the ready task: each is a
     # transition into held, which the CLI's tasks_listed (E19) and E11's tasks_versions each index.
@@ -308,6 +314,34 @@ def measure(url_s: str, url_l: str) -> tuple[dict, dict]:
     s.close()
     l_.close()
     return numbers, extra
+
+
+def log_buffers(conn) -> tuple[float, float]:
+    """E22's message log: a claimed task whose log holds 500 entries of 20 KB (incompressible text,
+    so each is TOASTed out of line, as a conversation's messages are). An append of one more entry,
+    and a turn's window, the last 40 read with their values, each rolled back."""
+    conn.execute("select * from ripresa_v1.enqueue('other', 'job', '{}')")
+    claimed = conn.execute(
+        "select task_id, epoch, lease_token from ripresa_v1.claim(%s, 'other', %s::jsonb, 1, 600000)",
+        (claims.WORKER, claims.CAPS),
+    ).fetchone()
+    append = "select status from ripresa_v1.log_append(%s, %s, %s, %s, 'chat', %s::jsonb)"
+
+    def entry() -> dict:
+        return {"role": "user", "text": os.urandom(10_000).hex()}
+
+    for seq in range(5):
+        batch = json.dumps([entry() for _ in range(100)])
+        assert conn.execute(append, (*claimed, seq, batch)).fetchone()[0] == "stored"
+    conn.execute("vacuum (analyze) ripresa.log_entries")
+    appended = call_buffers(conn, append, (*claimed, 5, json.dumps([entry()])))
+    window = call_buffers(
+        conn,
+        "select count(*), sum(octet_length(value::text)) from ripresa_v1.log_tail(%s, 'chat', 40)",
+        (claimed[0],),
+    )
+    conn.execute(claims.COMPLETE, claimed)
+    return appended, window
 
 
 def recovery_overshoot(conn, url: str, trials: int = 3) -> float:
