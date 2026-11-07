@@ -1,0 +1,21 @@
+# The documentation site's own project: MkDocs, the Material theme and mkdocstrings, pinned here and
+# locked in uv.lock. scripts/build-docs.sh builds it offline; site/README.md says how it's laid out.
+[project]
+name = "ripresa-site"
+version = "0.0.1"
+description = "The Ripresa documentation site"
+requires-python = ">=3.13"
+dependencies = [
+    "mkdocs==1.6.1",
+    "mkdocs-material==9.8.0",
+    "mkdocstrings[python]==1.0.8",
+    "mkdocstrings-python==2.0.10",
+    "pymdown-extensions==12.3",
+]
+
+[tool.uv]
+package = false
+
+[tool.ruff]
+line-length = 120
+target-version = "py313"
