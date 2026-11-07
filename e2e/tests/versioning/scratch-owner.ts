@@ -13,6 +13,14 @@
 //                                          `postmaster <pid>` too
 //   node scratch-owner.ts hold             a primary and its standby in withScratch: prints
 //                                          `ready <json>` (dir, ports) and waits to be killed
+//   node scratch-owner.ts checkout-throws  withScratch with a standby, whose callback opens a standby
+//                                          client, checks out a pool client and throws (round 1h's
+//                                          B5): prints `ready <json>` (dir, postmasters' pids,
+//                                          guardian's pid), `threw`, then `rejected <message>`, and
+//                                          stays alive until killed
+//   node scratch-owner.ts query-hangs      the same, whose callback hangs on a query to the primary;
+//                                          2 s after `ready <json>` the test's own timeout fires:
+//                                          prints `timed out`, abandons the callback, and exits
 //   node scratch-owner.ts sweep <dir>...   sweepScratch narrowed to <dir>...: prints
 //                                          `swept <json>` ({removed, unknown}) and exits
 //   node scratch-owner.ts harmless         a process that isn't a server: prints `received <sig>`
@@ -100,6 +108,44 @@ if (mode === 'harmless') {
         setInterval(() => {}, 60_000);
       });
     });
+  } else if (mode === 'checkout-throws' || mode === 'query-hangs') {
+    let ready: () => void = () => {};
+    const isReady = new Promise<void>((resolved) => {
+      ready = resolved;
+    });
+    const outcome = withScratch(pgBin(), { standby: true }, async (s) => {
+      const pids = ['data', 'standby'].map((d) => Number(fs.readFileSync(join(s.primary.dir, d, 'postmaster.pid'), 'utf8').split('\n')[0]));
+      const guardian = Number(fs.readFileSync(join(s.primary.dir, 'guardian.pid'), 'utf8'));
+      await s.standby();
+      console.log(`ready ${JSON.stringify({ dir: s.primary.dir, pids, guardian })}`);
+      ready();
+      if (mode === 'query-hangs') {
+        await s.db.query('select pg_sleep(3600)');
+        return;
+      }
+      await s.db.pool.connect(); // Never released.
+      console.log('threw');
+      throw new Error('callback failed after pool checkout');
+    });
+    if (mode === 'checkout-throws') {
+      outcome.then(
+        () => console.log('resolved'),
+        (error: unknown) => console.log(`rejected ${(error as Error).message}`),
+      );
+      setInterval(() => {}, 60_000);
+    } else {
+      // As a test runner does when a test's timeout fires: the body is abandoned, still hanging, and
+      // its worker exits later (here half a second after, its output flushed).
+      outcome.then(
+        () => console.log('resolved'),
+        (error: unknown) => console.log(`rejected ${(error as Error).message}`),
+      );
+      await isReady;
+      await new Promise((elapsed) => setTimeout(elapsed, 2_000));
+      console.log('timed out');
+      await new Promise((elapsed) => setTimeout(elapsed, 500));
+      process.exit(0);
+    }
   } else if (mode === 'sweep') {
     const dirs = process.argv.slice(3);
     const unknown: string[] = [];

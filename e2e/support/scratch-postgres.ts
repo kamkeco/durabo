@@ -8,7 +8,9 @@
 // port. withScratch builds on it: a database with the engine installed exactly as
 // e2e/fixtures/db.ts installs it into a test database (installEngine), optionally a standby made
 // with `pg_basebackup -R` beside it (its slot lives on the scratch primary and dies with it), and
-// teardown in a `finally`: both servers stopped, and the directory removed.
+// teardown in a `finally`: both servers stopped and the directory removed first, unconditionally,
+// then its pools and clients ended, each for at most END_MS (round 1i, round 1h's B5: a pool's
+// end() waits forever for a client the callback checked out and never released).
 //
 // The servers are the children of the directory's guardian (scratch-guardian.ts, round 1g), which
 // this process starts, detached, right after mkdtemp, with a pipe to its stdin: this process asks it
@@ -46,6 +48,22 @@ interface Guardian {
 /** How long the guardian has to print `ready`, and to exit once its stdin ends, before it's killed. */
 const GUARDIAN_READY_MS = 60_000;
 const GUARDIAN_STOP_MS = 90_000;
+/** How long teardown waits for one pool or client on a scratch server to end before abandoning it. */
+const END_MS = 5_000;
+
+/**
+ * Waits for `work` to settle, for at most `ms`, and never rejects (round 1i). For ending a pool or
+ * a client: once its server is stopped its sockets fail fast, and a promise that still waits (a
+ * pool's end() with a client checked out) no longer matters.
+ */
+async function bounded(work: () => Promise<unknown>, ms: number): Promise<void> {
+  let timer: NodeJS.Timeout | undefined;
+  const settled = Promise.resolve().then(work).then(() => {}, () => {});
+  await Promise.race([settled, new Promise<void>((done) => {
+    timer = setTimeout(done, ms);
+  })]);
+  clearTimeout(timer);
+}
 
 /**
  * Spawns the guardian of `dir` and returns its handle at once (round 1h, round 1g's B4): from the
@@ -202,7 +220,7 @@ async function sqlOn<R extends pg.QueryResultRow>(host: string, port: number, da
   try {
     return (await client.query<R>(text, values)).rows;
   } finally {
-    await client.end().catch(() => {});
+    await bounded(() => client.end(), END_MS);
   }
 }
 
@@ -281,6 +299,9 @@ function scratchDb(host: string, port: number, name: string): TestDb & { end(): 
   const config = { host, port, user: 'ripresa', database: name, connectionTimeoutMillis: 10_000 };
   const pool = new pg.Pool({ ...config, max: 4 });
   pool.on('error', () => {});
+  // The pool listens for errors on an idle client only: one checked out when its server stops would
+  // otherwise throw its 'error' at this process (round 1i).
+  pool.on('connect', (client) => client.on('error', () => {}));
   const clients: pg.Client[] = [];
   const query = async <R extends pg.QueryResultRow>(text: string, params: unknown[] = [], options: QueryOptions = {}): Promise<R[]> => {
     options.signal?.throwIfAborted();
@@ -305,9 +326,9 @@ function scratchDb(host: string, port: number, name: string): TestDb & { end(): 
       clients.push(client);
       return client;
     },
-    end: async () => {
-      await Promise.all(clients.splice(0).map((c) => c.end().catch(() => {})));
-      await pool.end().catch(() => {});
+    // Each bounded (round 1i): pool.end() waits for every checked-out client to be released.
+      end: async () => {
+      await Promise.all([...clients.splice(0).map((c) => bounded(() => c.end(), END_MS)), bounded(() => pool.end(), END_MS)]);
     },
   };
 }
@@ -331,7 +352,8 @@ export const SCRATCH_DB = 'ripresa_scratch';
 /**
  * Runs `fn` on a scratch primary with the engine installed in database ripresa_scratch, and with
  * `standby` a streaming hot standby of it that answers pg_is_in_recovery(); then stops both and
- * removes their directory, whether `fn` passed or failed.
+ * removes their directory, whether `fn` passed or failed, before anything else (round 1i): the
+ * pools and clients on them are ended after, each for at most END_MS.
  */
 export async function withScratch<T>(bin: string | undefined, options: { standby?: boolean }, fn: (scratch: Scratch) => Promise<T>): Promise<T> {
   const began = Date.now();
@@ -372,7 +394,7 @@ export async function withScratch<T>(bin: string | undefined, options: { standby
         const client = new pg.Client({ host: primary.dir, port: needStandby(), user: 'ripresa', database: SCRATCH_DB, connectionTimeoutMillis: 10_000 });
         client.on('error', () => {});
         await client.connect();
-        ends.push(() => client.end().catch(() => {}));
+        ends.push(() => client.end());
         return client;
       },
       replayed: async (timeoutMs = 60_000) => {
@@ -389,7 +411,14 @@ export async function withScratch<T>(bin: string | undefined, options: { standby
     };
     return await fn(scratch);
   } finally {
-    for (const end of ends.splice(0).reverse()) await end();
-    await primary.stop();
+    // The servers first, and nothing before them (round 1i, round 1h's B5): primary.stop() is
+    // bounded (stopGuardian), and a client the callback still holds can't keep them up. Then each
+      // pool and client, bounded: their server is gone, their sockets fail fast.
+    const pending = ends.splice(0);
+    try {
+      await primary.stop();
+    } finally {
+      await Promise.all(pending.map((end) => bounded(end, END_MS)));
+    }
   }
 }

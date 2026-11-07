@@ -212,13 +212,17 @@ async function guard(dir: string, bin: string): Promise<void> {
   const running: Running[] = [];
   let ending: Promise<void> | undefined;
 
-  /** SIGQUIT through the child's handle, then waiting for its exit; SIGKILL after 30 s. */
+  /**
+   * SIGQUIT through the child's handle, then waiting for its exit; SIGKILL after 30 s, and 10 s more
+   * at most for that (round 1i: every wait on the teardown path is bounded). A server that outlives
+   * it stops by itself once the directory is gone (sweepScratch says how).
+   */
   const stop = async (r: Running): Promise<void> => {
     if (r.done) return;
     r.child.kill('SIGQUIT');
     const stopped = await Promise.race([r.exited.then(() => true), delay(30_000, false)]);
     if (!stopped && !r.done) r.child.kill('SIGKILL');
-    await r.exited;
+    await Promise.race([r.exited, delay(10_000)]);
   };
 
   const start = async (name: string): Promise<Reply> => {

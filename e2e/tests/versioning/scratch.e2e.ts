@@ -113,6 +113,59 @@ for (const failure of ['pidfile', 'start'] as const) {
   });
 }
 
+/** What a scratch-owner.ts checkout-throws or query-hangs owner holds: its `ready` line. */
+interface Held {
+  readonly dir: string;
+  /** The primary's and the standby's postmasters. */
+  readonly pids: readonly number[];
+  readonly guardian: number;
+}
+
+const held = (owner: ManagedProcess): Held => JSON.parse((/^ready (.*)$/m.exec(owner.output('out')) as RegExpExecArray)[1] as string) as Held;
+
+/** Which of a held pair's processes are alive, and whether its directory is there. */
+const left = (h: Held): { guardian: boolean; postmasters: boolean[]; directory: boolean } => ({ guardian: alive(h.guardian), postmasters: h.pids.map(alive), directory: existsSync(h.dir) });
+const NOTHING_LEFT = { guardian: false, postmasters: [false, false], directory: false };
+
+/** After a test: its owner killed, its guardian given time to tear down, the directory removed. */
+async function dropHeld(owner: ManagedProcess, h: Held | undefined): Promise<void> {
+  await owner.kill().catch(() => {});
+  if (h === undefined) return;
+  await waitUntil(() => (alive(h.guardian) ? undefined : true), 'the guardian gone', { timeoutMs: 30_000 }).catch(() => {});
+  rmSync(h.dir, { recursive: true, force: true });
+}
+
+// Round 1i (round 1h's B5): withScratch stops its servers before it ends a pool or a client, and
+// ends each for a bounded time, so a client the callback never released can't hold the teardown.
+test("E11 engine round 1i (round 1h's B5): when the callback of withScratch checks out a pool client and throws, withScratch rejects within 15 s with its guardian, servers and directory gone, while the owner lives on", { timeout: 240_000, skip: skipWithoutPg(BIN) }, async ({ procs }) => {
+  const owner = await procs.node('scratch-owner', OWNER, ['checkout-throws'], { env: { RIPRESA_E2E_PG_BIN: BIN }, ready: /^threw$/, readyTimeoutMs: 200_000 });
+  const h = held(owner);
+  try {
+    expect(h.pids).toHaveLength(2);
+    // At 7958637f it never settles: pool.end() waits for the checked-out client, before the servers stop.
+    const settled = await owner.waitForLine(/^(rejected|resolved)\b.*$/, { timeoutMs: 15_000 });
+    expect(settled.text).toBe('rejected callback failed after pool checkout');
+    expect({ owner: owner.exitStatus, ...left(h) }).toEqual({ owner: undefined, ...NOTHING_LEFT });
+  } finally {
+    await dropHeld(owner, h);
+  }
+});
+
+test("E11 engine round 1i: when the callback of withScratch hangs on a query to the scratch server and the test's own timeout fires, its guardian, servers and directory are gone within the guardian's bound once the owner exits", { timeout: 240_000, skip: skipWithoutPg(BIN) }, async ({ procs }) => {
+  const owner = await procs.node('scratch-owner', OWNER, ['query-hangs'], { env: { RIPRESA_E2E_PG_BIN: BIN }, ready: /^ready /, readyTimeoutMs: 200_000 });
+  const h = held(owner);
+  try {
+    await owner.waitForLine(/^timed out$/, { timeoutMs: 30_000 });
+    expect(await owner.waitForExit({ timeoutMs: 30_000 })).toEqual({ code: 0, signal: null });
+    // The abandoned callback never settled: nothing in the owner tore down.
+    expect(owner.output('out')).not.toMatch(/^(rejected|resolved)\b/m);
+    // The guardian's bound: 30 s for each server's immediate shutdown, then SIGKILL and 10 s more.
+    await waitUntil(() => (JSON.stringify(left(h)) === JSON.stringify(NOTHING_LEFT) ? true : undefined), `the guardian, servers and directory of ${h.dir} gone`, { timeoutMs: 90_000, intervalMs: 100 });
+  } finally {
+    await dropHeld(owner, h);
+  }
+});
+
 
 const gone = (pair: Pair): boolean => !existsSync(pair.dir) && pair.pids.every((pid) => !alive(pid));
 
