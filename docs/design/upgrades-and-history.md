@@ -2093,6 +2093,20 @@ the late budget was the only writer the single statement missed and the two stat
 defence in depth. New witnesses: a retiring holding the row while a pin names the bucket
 (`NeverLockedWithPin`), and, in `LateLocked`, a retiring holding the row of the bucket the late
 budget pinned (`NeverLateRefused`).
+On PostgreSQL 17.11 (`/tmp/e17d6/e17d6_probe.py`, a hand translation; Astra's advisory-lock pause
+after the retiring statement's snapshot, before its lock): round 5's gate and late writer still
+retire and leave one orphaned budget and one stranded pin (the control); round 6's late writer is
+refused and the bucket retires with no orphan; round 5's late writer against round 6's two
+statements gives `locked: [[2]], retired: []`; a keep-move out of the bucket committing in the
+pause is seen by the second statement (`retired: []`), and the bucket retires once the batches
+have drained `history_from`, the task, its two history rows and its pin all in the destination;
+round 5's single statement on that schedule refuses too, on the keep its snapshot saw; a keep-move
+and a Resume arriving while the retiring holds the row wait for it, the keep-move proceeding after
+a refusal and Resume answering `not_found` after a retirement. *The build's test* (P2, step 4):
+the same pause in `tick`'s retiring, with a keep-move out of the bucket and a Resume committing
+in it and waiting behind its lock, and an enqueue repeated with a `budgets` option for a finished
+task (B, "The handoff to E22's Engine C"), each ending with no orphaned task, history, budget or
+pin.
 
 ### P4. The migration loop
 

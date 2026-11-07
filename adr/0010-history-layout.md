@@ -76,7 +76,12 @@ that goes with its task.
   its bucket, until the cursor's batches have deleted it (round 5).
 - A task owning a task or tree budget leaves by the cursor, and its bucket stays pinned (a
   `budget_owners` row, moved with a keep-move) until the cursor has deleted it with its budgets
-  (round 5), so a bucket holding such tasks retires behind the cursor's backlog.
+  (round 5), so a bucket holding such tasks retires behind the cursor's backlog. Task and tree
+  budgets exist only from their task's enqueue or spawn, never added to a final task, so the pin
+  is written by the owner's own final transition (round 6).
+- Retiring locks the bucket's row in one statement and checks every pin in a later statement of
+  the same transaction, so a writer that commits before the lock is seen and one after it waits
+  and is refused (round 6).
 - Detaching needs owner credentials in a process of the deployment's (the CLI, or a worker given
   them); without it partitions are still created and retention still works, row by row, and the
   status function says so.
