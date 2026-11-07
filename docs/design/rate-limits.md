@@ -230,6 +230,38 @@ slots.
 Under contention a claim so passes over the admitted heads of a busy bucket (at most its room, which
 is what is ready of it) and moves on.
 
+**Removing a rate** (`put_queue` with `rate_limit` or `rate_limit_per_key` null) writes only the
+queue's row (section 1). The `flow` job retires the buckets the settings no longer name, in its
+batches, and **releases every task a bucket holds before the bucket goes**:
+1. It locks all the bucket's shards `FOR NO KEY UPDATE SKIP LOCKED` (shard 0 first); if any is
+   locked (a claim taking), it leaves the bucket for its next call, so it never waits. In the same
+   statement it reads the queue's settings as committed then (READ COMMITTED; the job runs at it):
+   a rate set again (re-enabled) leaves the bucket live, `tat` kept, as any change of settings.
+2. Otherwise it releases up to 500 held tasks of the bucket, oldest first: a task under another
+   bucket still set **moves** to it (section 3a's move: `held_by` := it, its `held_due` set under its
+   shard 0's lock); one under no bucket becomes `ready` with `held_by` NULL, and its claim applies
+   whatever limits then exist. `rate_admitted` stays as it is: it is still counted by the remaining
+   buckets, and its claim clears it.
+3. When it finds no task held by the bucket, it deletes the bucket's rows, still holding them all,
+   in the same transaction. Until then the bucket keeps its rows, so nothing is held by a missing
+   bucket on the job's account.
+
+- **Late holds.** A claim parks only holding shard 0, so none parks on a deleted bucket: once the
+  delete commits, its lock finds no row and it leaves the head ready (as for a bucket being made).
+  Enqueue holds by a plain read of `held_due`, in a transaction that may still see the old
+  settings, so it can commit a task held by the deleted bucket's id after step 3. Path 3's visit,
+  which walks `held_by` values round-robin, treats a `held_by` that names neither a bucket nor a
+  slot limit as released and applies step 2 to its tasks (slice 5's visit already re-points tasks
+  of a removed slot limit, `760_flow_tick.sql`), within one round of the visit: the slots'
+  `NeverStranded` bound.
+- **Concurrent re-enable.** A `put_queue` that sets the rate again commits before step 1's
+  statement (the bucket stays) or after it: then the bucket the new setting would have reused is
+  retired, and the first claim under the new setting makes a fresh one, full: re-enabling is a
+  change of settings, which may start a new burst (section 1). A claim with the new settings that
+  finds the old bucket's rows locked by the job leaves its head ready, and finds them gone, or
+  live, after the job commits.
+- Not modelled (`FlowRates` keeps the settings fixed); round 2's tests below execute it.
+
 **Alternatives.**
 - *Reservations as `scheduled` tasks*: section 2, rejected (the catch-up burst).
 - *Leave it ready* and let claims retry it: every claim would re-read every rate-limited head, the
@@ -398,12 +430,27 @@ below 1), so the bound is the sum of theirs, `(b − a)/T + burst`, exactly the 
 - A take tries the shards from a per-backend offset (`pg_backend_pid() % S`), each `FOR NO KEY
   UPDATE SKIP LOCKED`, and takes the first with a token: at most `S` probes. All locked or empty with
   one locked: the head is left ready. All empty and none locked: the task is parked.
-- `held_due` lives on shard 0: a park holds every shard (it looked at them all), and the job and
-  path 2's clearing lock shard 0, so section 3's stranding argument holds on shard 0's lock. The
-  no-overtaking check reads shard 0's `held_due` as the claim's lock or plain read returns it, a
-  hint. Room is the sum of the tokens of the shards the job could lock (a locked one counts 0).
-- `S` follows the settings, read when the claim starts; shards past `S` are ignored, and a shard
-  made later starts full, which a change of rate allows anyway (section 1).
+- **Shard 0 is the bucket's admission row,** shared by every admission decision: it alone carries
+  `held_due`, and every step that reads or writes `held_due` or admits locks it first. A park holds
+  every shard (it found them all empty and none locked) and writes shard 0's `held_due`. The job's
+  paths 1 and 3, its moves, joint admission (shard 0 of each bucket, in lock order) and removal lock
+  shard 0 and then the other shards they count; path 2 holds shard 0 when its take used it, and
+  otherwise tries it `SKIP LOCKED` and skips admitting when it can't. So section 3's stranding
+  argument and section 3a's joint admission hold on shard 0's lock, which is the modelled bucket's
+  row in `FlowRates` and `FlowRatesJoint`; takes on the other shards are the modelled take on
+  independent buckets. The no-overtaking check reads shard 0's `held_due` as the claim's lock or
+  plain read returns it, a hint.
+- **Room** of a sharded bucket is the sum of the available tokens (each clamped to its share,
+  section 1) of the shards the admitter holds locked, a shard it couldn't lock counting 0, minus
+  the rate-admitted tasks under the bucket.
+- **`next_token_at`** of a sharded bucket is NULL when any usable shard (`s < S`) has a token, and
+  otherwise the earliest usable shard's next token time (section 1's formula with `T·S` and the
+  shard's share), never one arbitrary shard's; the due time's base is the same earliest time.
+- `S` follows the settings, read when the claim starts; the shares are recomputed from them
+  (`floor(burst / S)`, one more for the first `burst mod S` shards); shards past `S` are ignored,
+  their debt kept. **A change that adds shards is a new burst:** a shard made later starts full, so
+  the window spanning the change gets the new regime's bound beside the old one's, not one
+  unchanged bound (section 1; the contract says so).
 - Measured, never-binding rate, one key, claim(1) and complete, `:55442` (section 6): 8 shards
   give 1,309 tasks/s under 8 claimers (76% of no rate) and 1,456 under 32 (90%), against 1,053 and
   366 for one row.
@@ -553,7 +600,8 @@ bucket's witness rule is `FlowRates`').
   rate throughout (a backlog of 1.5 × 600 × N, held from the start, plus 50 a second enqueued), real
   clock, 10 minutes. Asserts: starts by `attempts.started_at` in the 600 s window between `0.99 ·
   600·N` and `600·N + burst`; every 1 s sliding window at most `N + burst`; no task held without a
-  due time at the end. Then again at 1,000 a second (5 shards) and with 32 workers.
+  due time at the end. Then again at 1,000 a second (8 shards: `clamp(ceil(1000 / 100), 1,
+    least(8, 1000))`) and with 32 workers.
 - **Default suite, test clock (`ripresa.fake_now`), e2e/tests/flow/rates.e2e.ts:**
   - burst then rate: with N 10 a second and burst 5, 20 ready tasks: 5 claimed at once, then none
     until the clock moves 100 ms, then one each 100 ms; the starts' times satisfy the bound;
@@ -587,8 +635,15 @@ bucket's witness rule is `FlowRates`').
     READ COMMITTED it decides from the new `tat`; `put_queue` changing a rate at REPEATABLE READ
     succeeds and the next claim uses it;
   - settings: validation (`22023` for interval or burst without a rate, out of range), removal (the
-    job admits the bucket's held tasks and drops the row), `flow_status`'s rate rows and
-    `explain`'s text;
+    job releases every task the bucket holds, moving those under the queue's bucket to it, before
+    it deletes the rows; with 1,200 held, the rows survive the first two calls), removal racing a
+    re-enable (two sessions: `put_queue` setting the rate again between the job's lock and its
+    commit, and before it: no task left held by a missing bucket, the re-enabled bucket full),
+    removal racing a late hold (enqueue with the old settings in its snapshot committing a task held
+    by the deleted bucket: the next visit releases it), `flow_status`'s rate rows and `explain`'s
+    text; a sharded bucket's `next_token_at` is its earliest shard's (8 shards with distinct debts);
+    a raised rate adding shards: the starts in the window spanning it stay within the two regimes'
+    summed bound and may exceed the new one alone by the new shards' shares;
   - arithmetic at the bounds (Astra's S2; each fails on the prototype's `int` cast or unclamped
     count): one token spent at 1 a day (debt 86,400,000,000 µs), then the rate raised to
     1,000,000 a ms (`T` 0.001 µs) and the burst to 1,000,000: no error, 0 tokens in
