@@ -39,7 +39,13 @@ Two databases: S with 2,000 ready tasks and L with 100,000, so each has an index
   tick_idle_buffers              buffers of an idle tick on L, the metrics job's idle check included,
                                  every delta folded and the cut published within 10 s
   tick_idle_buffers_growth       that over an idle tick on S
-  tick_promote_buffers_per_task  buffers of the tick that promotes 5,000 due tasks, per task
+  fold_buffers_per_delta         buffers of the tick whose metrics job folds exactly 1,000 committed
+                                 deltas, its flush, apply and publication included, per delta (E18)
+  tick_promote_buffers_per_task  buffers of the tick that promotes 5,000 due tasks, per task: their
+                                 enqueues' deltas folded while they were in the future, and the metrics
+                                 job held off (another session holds tick_lock(80)), so no fold work
+  tick_promote_fold_buffers_per_task  the combined tick a busy install meets: 5,000 due tasks and their
+                                 enqueues' 5,000 deltas unfolded, promoted and folded in one tick, per task
   recovery_overshoot_ms          recovery past a 1 s lease after a killed worker, worst of 3 trials
   burst_fresh_keys_ratio         32 claimers taking 1,000 tasks of fresh concurrency keys one at a
                                  time at READ COMMITTED, with no back-off: claim calls per task, over
@@ -110,12 +116,18 @@ GATES = {
     "metric_key_now_buffers": (True, None),
     "tick_idle_buffers": (True, None),
     "tick_idle_buffers_growth": (True, 1.5),
+    "fold_buffers_per_delta": (True, None),
     "tick_promote_buffers_per_task": (True, None),
+    "tick_promote_fold_buffers_per_task": (True, None),
     "recovery_overshoot_ms": (False, 1000),
     "burst_fresh_keys_ratio": (True, 1.5),
 }
 TIMED = {"claim_p50_ratio", "recovery_overshoot_ms"}
 BURST_TASKS, BURST_CLAIMERS = 1_000, 32
+FOLD_DELTAS, PROMOTED = 1_000, 5_000
+# How far ahead promotion's own tasks fall due: time to fold their enqueues' deltas first.
+PROMOTE_LEAD_S = 20
+LONG_TICK = "select * from ripresa_v1.tick(null, 60000)"
 
 
 def claim_p50_ratio(conn_s, conn_l, reps: int = 300) -> float:
@@ -156,6 +168,100 @@ def fold_all(conn) -> int:
             conn.execute(f"vacuum (analyze) {METRIC_TABLES}")
             return ticks
     raise RuntimeError("the metrics job didn't fold the backlog's deltas in 5,000 ticks")
+
+
+def unfolded_deltas(conn) -> int:
+    """Deltas the published round hasn't folded: those from its low mark on."""
+    return conn.execute(
+        """select count(*)::int from ripresa.metric_deltas as d where d.id >= coalesce(
+             (select pb.low from ripresa.metric_published as pb order by pb.gen desc limit 1), 0)"""
+    ).fetchone()[0]
+
+
+def long_tick_report(conn) -> dict:
+    """The report of the measured tick, run once in a transaction that's rolled back."""
+    with conn.transaction(force_rollback=True):
+        return conn.execute(LONG_TICK.replace("*", "report", 1)).fetchone()[0]
+
+
+def expect_tick(report: dict, what: str, promoted: int, folded: int | None) -> None:
+    """Checks that the measured tick does the work its number is named after: `promoted` tasks
+    promoted, and the metrics job folding `folded` deltas through to a published round, or (None)
+    skipped, with no fold work at all."""
+    m = report.get("metrics") or {}
+    got = (report["promote"].get("promoted", 0), m.get("skipped", False), m.get("folded", 0), m.get("published"))
+    if folded is None:
+        ok = got[0] == promoted and got[1] is True and not any(m.get(k) for k in ("folded", "flushed", "applied"))
+    else:
+        ok = got[0] == promoted and not got[1] and got[2] == folded and got[3] is not None and not m.get("more")
+    if not ok:
+        raise RuntimeError(f"{what}: the tick promoted {got[0]}, metrics {m}; expected {promoted} and folded {folded}")
+
+
+def sleep_until(conn, at) -> None:
+    time.sleep(max(0.0, float(conn.execute("select extract(epoch from %s - clock_timestamp())", (at,)).fetchone()[0])))
+
+
+def promote_all(conn, queue: str) -> None:
+    """Ticks, committed, until no task of the queue is left scheduled."""
+    for _ in range(100):
+        if not conn.execute(
+            "select exists (select 1 from ripresa.tasks where queue = %s and state = 'scheduled')", (queue,)
+        ).fetchone()[0]:
+            return
+        conn.execute(LONG_TICK).fetchall()
+    raise RuntimeError(f"{queue}'s tasks weren't promoted in 100 ticks")
+
+
+def fold_and_promote(url_s: str, s) -> tuple[dict, dict]:
+    """E18's fold and the promoting tick on S, each measured alone (review B1 of round 1c), and the
+    tick that does both, named apart."""
+    numbers: dict = {}
+    # Folding alone: exactly FOLD_DELTAS committed deltas, one for each task enqueued (ready, so the
+    # tick's other jobs have nothing to do), folded by one tick whose metrics job seals, folds,
+    # flushes, applies and publishes. The rest of that tick is an idle tick's, about 0.1 a delta.
+    s.execute("select ripresa_v1.put_queue('fold', '{}')")
+    fold_all(s)
+    enqueue_backlog(url_s, "fold", FOLD_DELTAS)
+    if (n := unfolded_deltas(s)) != FOLD_DELTAS:
+        raise RuntimeError(f"{n} deltas unfolded before the fold is measured, not {FOLD_DELTAS}")
+    expect_tick(long_tick_report(s), "fold_buffers_per_delta", 0, FOLD_DELTAS)
+    numbers["fold_buffers_per_delta"] = call_buffers(s, LONG_TICK, None, reps=3, warmup=1) / FOLD_DELTAS
+    fold_all(s)
+
+    # Both at once, as round 1c measured them: PROMOTED due tasks and their enqueues' deltas.
+    due_at = s.execute("select clock_timestamp() + interval '3 seconds'").fetchone()[0]
+    enqueue_backlog(url_s, "sched", PROMOTED, options={"run_at": due_at.isoformat()})
+    s.execute("vacuum (analyze) ripresa.tasks")
+    sleep_until(s, due_at)
+    expect_tick(long_tick_report(s), "tick_promote_fold_buffers_per_task", PROMOTED, PROMOTED)
+    numbers["tick_promote_fold_buffers_per_task"] = (
+        call_buffers(s, LONG_TICK, None, reps=3, warmup=1) / PROMOTED
+    )
+    promote_all(s, "sched")
+    fold_all(s)
+
+    # Promotion alone: PROMOTED tasks due PROMOTE_LEAD_S ahead, their enqueues' deltas folded while
+    # they're still in the future; then, once due, the promoting tick with the metrics job held off
+    # by another session holding its lock, tick_lock(80), as no production path does.
+    due_at = s.execute("select clock_timestamp() + make_interval(secs => %s)", (PROMOTE_LEAD_S,)).fetchone()[0]
+    enqueue_backlog(url_s, "sched_alone", PROMOTED, options={"run_at": due_at.isoformat()})
+    fold_all(s)
+    waiting, future = s.execute(
+        """select count(*)::int, clock_timestamp() < %s from ripresa.tasks
+           where queue = 'sched_alone' and state = 'scheduled'""",
+        (due_at,),
+    ).fetchone()
+    if waiting != PROMOTED or not future or unfolded_deltas(s) != 0:
+        raise RuntimeError("promotion's tasks fell due before their deltas were folded: raise PROMOTE_LEAD_S")
+    s.execute("vacuum (analyze) ripresa.tasks")
+    sleep_until(s, due_at)
+    with connect(url_s) as holder, holder.transaction(force_rollback=True):
+        if not holder.execute("select ripresa.tick_lock(80)").fetchone()[0]:
+            raise RuntimeError("couldn't take the metrics job's lock")
+        expect_tick(long_tick_report(s), "tick_promote_buffers_per_task", PROMOTED, None)
+        numbers["tick_promote_buffers_per_task"] = call_buffers(s, LONG_TICK, None, reps=3, warmup=1) / PROMOTED
+    return numbers, {"promoted": PROMOTED, "folded": FOLD_DELTAS}
 
 
 def scrape_buffers(conn) -> dict:
@@ -332,15 +438,8 @@ def measure(url_s: str, url_l: str) -> tuple[dict, dict]:
     numbers["tick_idle_buffers"] = tick_buffers(l_)
     numbers["tick_idle_buffers_growth"] = numbers["tick_idle_buffers"] / tick_buffers(s)
 
-    due_at = s.execute("select clock_timestamp() + interval '3 seconds'").fetchone()[0]
-    enqueue_backlog(url_s, "sched", 5000, options={"run_at": due_at.isoformat()})
-    s.execute("vacuum (analyze) ripresa.tasks")
-    time.sleep(max(0.0, float(s.execute("select extract(epoch from %s - clock_timestamp())", (due_at,)).fetchone()[0])))
-    with s.transaction(force_rollback=True):
-        promoted = s.execute("select report from ripresa_v1.tick(null, 60000)").fetchone()[0]["promote"]["promoted"]
-    numbers["tick_promote_buffers_per_task"] = (
-        call_buffers(s, "select * from ripresa_v1.tick(null, 60000)", None, reps=3, warmup=1) / promoted
-    )
+    fold_numbers, fold_extra = fold_and_promote(url_s, s)
+    numbers.update(fold_numbers)
     # A final transition: one complete of a task claimed in a queue that exists, the same claim each
     # time, since each measured call rolls back; then completed for good, so no lease runs out under
     # what is measured next.
@@ -389,7 +488,7 @@ def measure(url_s: str, url_l: str) -> tuple[dict, dict]:
     s.execute(claims.COMPLETE, taken)
     s.execute(claims.COMPLETE, s.execute(claim_one, limited).fetchone())
     extra = {
-        "promoted": promoted,
+        **fold_extra,
         "claim_buffers_small": claim_s,
         "tick_idle_buffers_empty": empty_tick,
         "fold_ticks": folds,

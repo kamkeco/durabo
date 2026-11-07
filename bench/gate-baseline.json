@@ -21,14 +21,16 @@
     "heartbeat_buffers": 12,
     "tick_idle_buffers": 81,
     "tick_idle_buffers_growth": 1.0125,
-    "tick_promote_buffers_per_task": 28.0838,
-    "complete_buffers": 44,
-    "sleep_buffers": 56,
-    "fail_retry_buffers": 46,
+    "fold_buffers_per_delta": 5.209,
+    "tick_promote_fold_buffers_per_task": 28.8372,
+    "tick_promote_buffers_per_task": 21.779,
+    "complete_buffers": 43,
+    "sleep_buffers": 55,
+    "fail_retry_buffers": 45,
     "fail_retry_now_buffers": 46,
-    "fail_final_buffers": 46,
-    "enqueue_held_buffers": 26,
-    "claim_park_buffers": 37,
-    "burst_fresh_keys_ratio": 1.0
+    "fail_final_buffers": 45,
+    "enqueue_held_buffers": 25,
+    "claim_park_buffers": 39,
+    "burst_fresh_keys_ratio": 1.0011
   }
 }
