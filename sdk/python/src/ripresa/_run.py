@@ -64,6 +64,7 @@ from ._errors import (
     Suspended,
     TaskBound,
     ValueProfileError,
+    WaitDeadlock,
     WorkerStopping,
 )
 from ._failure import bounded, clean_json, describe, error_object, traceback_of
@@ -91,8 +92,8 @@ if TYPE_CHECKING:
 wlog = log.getChild("worker")
 T = TypeVar("T")
 # How an engine call fails past the worker's retries: a database error, no connection, or the
-# error call_async maps one to: the value profile's (22023, an input-decoding error), RP003's.
-_FAILED = (psycopg.Error, PoolTimeout, ValueProfileError, TaskBound)
+# error call_async maps one to: the value profile's (22023, an input-decoding error), RP003's, RP005's.
+_FAILED = (psycopg.Error, PoolTimeout, ValueProfileError, TaskBound, WaitDeadlock)
 _POLL = 0.005  # how often a held or draining call looks again
 
 

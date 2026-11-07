@@ -180,6 +180,16 @@ class TaskBound(RipresaError):
         return str(self.args[0])
 
 
+class WaitDeadlock(RipresaError, NonRetryable):
+    """``ctx.wait_all`` or ``ctx.wait_first`` without a timeout, by a task that keeps the only slot of
+    a concurrency limit, for a child that needs that slot (RP005, core contract, "Flow control
+    (E09)"): the wait could never end, so the engine refuses it before storing anything. A
+    programming error of the workflow: the task fails without retrying unless the handler catches
+    it, and no durable call may follow it (its sequence number has no record). Give the wait a
+    timeout, the child a deadline or another key, or let the limit not keep slots. Stored with the
+    type ``wait_deadlock``."""
+
+
 class WaitCancelled(RipresaError, NonRetryable):
     """A replayed wait (``ctx.receive``, ``ctx.wait_all``, ``ctx.wait_first``) recorded the outcome
     cancelled: the task was cancelled while it waited, and an administrator has resumed it since. The
@@ -246,6 +256,7 @@ TRANSACTION_ENDED = "transaction_ended"  # a transactional step's code ended its
 DATABASE_ERROR = "DatabaseError"  # a database error the server sent: {"type", "message", "sqlstate"}
 TASK_BOUND = "task_bound"  # RP003, a per-task bound (E06)
 WAIT_CANCELLED = "wait_cancelled"  # a replayed wait that recorded a cancellation (E06)
+WAIT_DEADLOCK = "wait_deadlock"  # RP005, a wait that would deadlock a concurrency limit (E09)
 SDK_ERROR_TYPES: dict[type[BaseException], str] = {
     ValueProfileError: VALUE_PROFILE,
     StepTimeout: STEP_TIMEOUT,
@@ -253,6 +264,7 @@ SDK_ERROR_TYPES: dict[type[BaseException], str] = {
     TransactionEnded: TRANSACTION_ENDED,
     TaskBound: TASK_BOUND,
     WaitCancelled: WAIT_CANCELLED,
+    WaitDeadlock: WAIT_DEADLOCK,
 }
 """The stored type of each SDK exception class a task error or a step failure record can hold."""
 SDK_ERROR_CLASSES: dict[str, type[Exception]] = {
@@ -262,6 +274,7 @@ SDK_ERROR_CLASSES: dict[str, type[Exception]] = {
     TRANSACTION_ENDED: TransactionEnded,
     TASK_BOUND: TaskBound,
     WAIT_CANCELLED: WaitCancelled,
+    WAIT_DEADLOCK: WaitDeadlock,
 }
 """The class a replay raises for each stored type of ``SDK_ERROR_TYPES``."""
 

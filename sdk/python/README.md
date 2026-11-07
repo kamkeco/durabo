@@ -270,7 +270,11 @@ the engine's answer) and `schema_version`.
     beyond the target's `max_task_messages` (`bound` says which, read from the error's CONSTRAINT
     field); no durable call may follow it in that attempt. `WaitCancelled` (`wait_cancelled`, not
     retried): a replayed wait that recorded a cancellation (the task was cancelled while it waited,
-    then resumed).
+    then resumed). `WaitDeadlock` (`wait_deadlock`, not retried; `RP005`): `wait_all`/`wait_first`
+    without a timeout by a task that keeps the only slot of a concurrency limit, for a child that
+    needs that slot, which could never end; the engine refuses it before storing anything, and no
+    durable call may follow it in that attempt. Give the wait a timeout, or the child a deadline or
+    another key.
 - `ctx.idempotency_key(step)`: `{task_id}:{seq}:{step}` in the task's first run,
   `{task_id}:r{run}:{seq}:{step}` from its second (`ctx.run`), for calls to external systems.
 - `ctx.fencing_token`: `FencingToken(task_id, epoch)` (`str()` gives `"<task_id>:<epoch>"`). An

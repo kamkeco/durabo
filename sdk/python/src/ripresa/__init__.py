@@ -43,6 +43,7 @@ from ._errors import (
     TransactionEnded,
     ValueProfileError,
     WaitCancelled,
+    WaitDeadlock,
     WorkerStopping,
     WrongDatabase,
 )
@@ -132,6 +133,7 @@ __all__ = [
     "TransactionEnded",
     "ValueProfileError",
     "WaitCancelled",
+    "WaitDeadlock",
     "Worker",
     "WorkerStopping",
     "WrongDatabase",
