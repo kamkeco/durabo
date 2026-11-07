@@ -3,6 +3,7 @@
 // yet, says when its capped walks can't exclude any (due_unknown), and gives each field its own time.
 import { expect, test } from '../../fixtures/index.ts';
 import { Engine } from '../engine/helpers.ts';
+import { type Workflow, drain, waitRow } from '../waits/helpers.ts';
 import { settle } from './helpers.ts';
 
 interface Demand {
@@ -75,6 +76,37 @@ test.describe('waking from zero', () => {
     expect(await demand(e, 'first', 100)).toMatchObject({ ready: '100', due: '0', due_unknown: false });
     expect(await demand(e, 'later', 100)).toMatchObject({ due: '0', due_unknown: false });
     expect(await keda(e, 'later', 100)).toBe(0);
+  });
+
+  test("a wait whose timeout has passed is due with no worker and no tick; a capped walk past other queues' says unknown", async ({ db }) => {
+    const e = await Engine.open(db);
+    const short: Workflow = (ctx) => ctx.receive('r', 'never-sent', 1_000);
+    const long: Workflow = (ctx) => ctx.receive('r', 'never-sent', 2_000);
+    await e.enqueue('other', 'short', 1);
+    await e.enqueue('other', 'short', 2);
+    const id = await e.enqueue('timed', 'long', {});
+    expect(await drain(e, { short }, 'other')).toEqual(['waiting', 'waiting']);
+    expect(await drain(e, { long }, 'timed')).toEqual(['waiting']);
+    expect(await waitRow(e, id)).toMatchObject({ kind: 'receive', deadline_at: new Date(e.now.getTime() + 2_000) });
+    expect(await demand(e, 'timed')).toMatchObject({ ready: '0', running: '0', due: '0', due_unknown: false });
+    expect(await keda(e, 'timed')).toBe(0);
+    // The other queue's two waits time out first: the walk orders by deadline, so a cap of 1 stops
+    // on them with entries still due and can't exclude this queue's; uncapped it can.
+    await e.advance(1_999);
+    expect(await demand(e, 'timed')).toMatchObject({ due: '0', due_unknown: false });
+    expect(await demand(e, 'timed', 1)).toMatchObject({ due: '0', due_unknown: true });
+    expect(await keda(e, 'timed', 1)).toBe(1);
+    expect(await demand(e, 'other')).toMatchObject({ due: '2', due_unknown: false });
+    await e.advance(1);
+    const d = await demand(e, 'timed');
+    expect(d).toMatchObject({ ready: '0', running: '0', due: '1', due_unknown: false });
+    expect(d.due_as_of.getTime()).toBe(e.now.getTime());
+    expect(await keda(e, 'timed')).toBe(1);
+    // A tick resolves the timed-out waits: the tasks are ready, and nothing is due any more.
+    expect((await e.tick(60_000)).report.waits).toMatchObject({ resolved: 3 });
+    await settle(e.client);
+    expect(await demand(e, 'timed', 1)).toMatchObject({ ready: '1', due: '0', due_unknown: false, counts_exact: true });
+    expect(await demand(e, 'other', 1)).toMatchObject({ ready: '2', due: '0', due_unknown: false });
   });
 
   test('a REPEATABLE READ or SERIALIZABLE call raises 25000 with its hint', async ({ db }) => {

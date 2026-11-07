@@ -2,6 +2,11 @@
 // metrics job (901_metrics_fold.sql) seals a snapshot, folds exactly the deltas it sees over as
 // many batches and runs as that takes, applies them into cut rows and publishes the round; it runs
 // once per transaction, and each batch writes at most 500 rows.
+import { randomBytes } from 'node:crypto';
+
+import pg from 'pg';
+
+import { ADMIN_URL, urlFor } from '../../fixtures/db.ts';
 import { expect, test } from '../../fixtures/index.ts';
 import { HEAVY } from '../claims/helpers.ts';
 import { Engine } from '../engine/helpers.ts';
@@ -118,6 +123,69 @@ test.describe('rounds', () => {
     expect(await readyOf(e)).toBe(1);
   });
 });
+
+// The seal records the running transactions of this database only (metric_running_xids filters
+// pg_stat_activity by datname, and prepared transactions by database): the shared server's other
+// databases have transactions the fold never waits for (design 3.2, the xid 20360662 that stopped
+// the prototype's mark).
+test("a transaction holding an xid in another database doesn't stop the mark; one in this database does until it ends", async ({ db }) => {
+  const e = await Engine.open(db);
+  const name = `t_${Date.now()}_e18xdb${randomBytes(3).toString('hex')}`;
+  const admin = new pg.Client({ connectionString: ADMIN_URL });
+  await admin.connect();
+  let other: pg.Client | undefined;
+  // The last delta id allocated (the fold deletes what it folds, so not the table's max).
+  const lastId = async () => Number((await e.one<{ n: string }>('select ripresa.metric_last() as n')).n);
+  const unfolded = async () => total(await scrape(e.client, { histograms: false }), 'ripresa_metrics_unfolded');
+  try {
+    await admin.query(`create database "${name}"`);
+    other = new pg.Client({ connectionString: urlFor(name) });
+    await other.connect();
+    await other.query('begin');
+    const xid = (await other.query<{ x: string }>('select pg_current_xact_id()::text as x')).rows[0]?.x;
+    // Running for the test's whole duration, and in the set E11's barrier reads, but of another database.
+    const seen = await e.one<{ n: string; status: string }>(
+      `select (select count(*) from pg_stat_activity where datname = $1 and backend_xid = xid($2::xid8)) as n,
+              pg_xact_status($2::xid8) as status`,
+      [name, xid],
+    );
+    expect(seen).toEqual({ n: '1', status: 'in progress' });
+    await e.enqueue('q', 'job', 'a');
+    await settle(e.client);
+    const a = await lastId();
+    expect(a).toBeGreaterThan(0);
+    // Past the open transaction: every delta folded and the mark beyond them, exact-now with nothing to add.
+    expect((await published(e.client)).low).toBeGreaterThan(a);
+    expect(await unfolded()).toBe(0);
+    expect(await readyOf(e)).toBe(1);
+    expect(await readyOf(e, { fresh: true })).toBe(1);
+
+    // The control: a transaction of this database holding an xid stops the mark until it ends.
+    const w = await Engine.open(db);
+    await w.query('begin');
+    await w.query('select pg_current_xact_id()');
+    await e.enqueue('q', 'job', 'b');
+    await settle(e.client);
+    const b = await lastId();
+    expect((await published(e.client)).low).toBeLessThanOrEqual(b);
+    expect(await unfolded()).toBeGreaterThan(0);
+    expect(await readyOf(e)).toBe(2);
+    await w.query('commit');
+    await settle(e.client);
+    expect((await published(e.client)).low).toBeGreaterThan(b);
+    expect(await unfolded()).toBe(0);
+    // The other database's transaction is still open throughout.
+    expect((await e.one<{ s: string }>('select pg_xact_status($1::xid8) as s', [xid])).s).toBe('in progress');
+    expect(await belowLow(e.client)).toBe(0);
+    expect(await publishedDiffs(e.client)).toEqual([]);
+  } finally {
+    await other?.query('rollback').catch(() => {});
+    await other?.end().catch(() => {});
+    await admin.query(`drop database if exists "${name}" with (force)`).catch(() => {});
+    await admin.end();
+  }
+});
+
 
 test.describe('R2-B1: the folder as a writer', () => {
   test('enqueue, tick twice (one run) and commit in one transaction: counted once, nothing below low', async ({ db }) => {
