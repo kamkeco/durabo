@@ -119,6 +119,20 @@ test('CLI slice 7, item 4: the release dry run builds every CLI package (a wheel
   });
 });
 
+test('CLI slice 7, item 5: docs/cli.md\'s Installing section gives the three ways, each not yet published, and building from a checkout, every sample marked', async () => {
+  const page = readFileSync(join(CLI_DIR, '..', 'docs', 'cli.md'), 'utf8');
+  const start = page.indexOf('\n## Installing\n');
+  expect(start).toBeGreaterThan(0);
+  const section = page.slice(start, page.indexOf('\n## ', start + 1));
+  for (const way of ['**npm** (not yet published)', '**Container image** (not yet published)', '**PyPI** (not yet published)', '**From a checkout, today.**']) expect(section).toContain(way);
+  for (const command of ['npm install --global ripresa-cli@<version>', 'pip install ripresa-cli==<version>', 'cli/packaging/build.sh <out>', 'docker build -f cli/Dockerfile -t ripresa-cli .']) expect(section).toContain(command);
+  const fences = [...section.matchAll(/^ *```(.*)$/gm)].map((m) => m[1] ?? '');
+  const openings = fences.filter((_, i) => i % 2 === 0);
+  expect(openings.length).toBeGreaterThanOrEqual(5);
+  for (const fence of openings) expect(fence).toMatch(/^\w+ \{data-(test="[\w-]+"|illustrative="(placeholder|needs-docker): [^"]+")\}$/);
+});
+
+
 
 test('CLI slice 7, item 3: the wheel carries the executable as its ripresa script, twice identically, beside the SDK\'s ripresa package, and installed into a virtualenv it runs version, migrate and doctor', { timeout: 300_000 }, async ({ db }) => {
   const bundle = await cliBundle();
