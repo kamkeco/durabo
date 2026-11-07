@@ -110,7 +110,10 @@ def engine(task_id: Any, tick: bool = False, synced: bool = False) -> list[Any] 
 async def running(warm: bool = False) -> dict[str, Any]:
     await app.info(uuid.uuid4())  # opens the async producer pool
     app.sync.info(uuid.uuid4())  # and the sync one
-    worker = app.worker(queues=["leases"], lease=6.0, concurrency=1, poll_interval=0.05, handle_signals=False)
+    # Warm: every connection of the worker opened and synced before the reinstall, and kept (one pool
+    # connection, no listener, which would reconnect while the schemas are gone and be refused).
+    kept: dict[str, Any] = {"wake_ups": False, "pool_size": 1} if warm else {}
+    worker = app.worker(queues=["leases"], lease=6.0, concurrency=1, poll_interval=0.05, handle_signals=False, **kept)
     runner = asyncio.ensure_future(worker.run())
     out: dict[str, Any] = {}
     try:
