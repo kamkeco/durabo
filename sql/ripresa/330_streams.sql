@@ -40,11 +40,38 @@ create table ripresa.stream_chunks (
   primary key (task_id, position)
 );
 
+-- Watches (contract "Notifications" as E22 extends it): one row per watched task, until when a
+-- reader asked for notifications of its appends, upserted by watch_stream with the greater until. A
+-- hint, not history: no foreign key to tasks (E17's layout moves a finished task's rows out of
+-- ripresa.tasks, which one would block), and nothing deletes it at the final transition (a finished
+-- task can't append, so its watch notifies nothing); tick's stream_watches job deletes watches whose
+-- until has passed, through the index on until.
+create table ripresa.stream_watches (
+  task_id uuid primary key,
+  until timestamptz not null
+);
+create index stream_watches_until on ripresa.stream_watches (until, task_id);
+
 -- The ring: chunks kept per stream, a queue setting like max_log_entries (320_logs.sql), set the
 -- same way. An append deletes the chunks older than the newest stream_keep in its own transaction.
 alter table ripresa.queues
   add column stream_keep int not null default 10000
     check (stream_keep between 1 and 1000000);
+
+-- A task's stream channel: ripresa_stream_<the task's id as 32 hex digits>.
+create function ripresa.stream_channel_name(p_task_id uuid) returns text
+language sql immutable parallel safe
+as $$ select 'ripresa_stream_' || replace(p_task_id::text, '-', '') $$;
+
+-- Whether stream notifications go out for a queue now (the installation's alone for NULL): the
+-- streams switch of ripresa.notify_settings, a column 610_notify_api.sql adds, both scopes on.
+create function ripresa.streams_enabled(p_queue text) returns boolean
+language plpgsql stable
+as $$
+begin
+  return (select coalesce(bool_and(s.streams), true) from ripresa.notify_settings as s
+          where s.scope = any (array['*', p_queue]));
+end $$;
 
 -- An append's chunks: a JSON array of 1 to 1,000 values, each of the profile and at most 64 KiB as
 -- JSON text, 1 MiB in all. Raises 22023 otherwise; returns the count.
@@ -75,7 +102,9 @@ end $$;
 -- the attempt). Status: stored (the chunks are at first_position .. last_position) or lease_lost
 -- (nothing written). In one transaction: lock_lease; the head's upsert, in a later statement; the
 -- chunks, with a plain INSERT (the head never goes back, so a conflict is a bug and fails loudly);
--- the ring's trim.
+-- the ring's trim; the watch probe, which notifies the task's channel (empty payload) while a watch's
+-- until is after the append's fence time, the streams switches are on and PostgreSQL's notification
+-- queue is below notify_queue_limit(). One primary-key probe when nobody watches.
 create function ripresa_v1.stream_append(
   p_task_id uuid, p_epoch bigint, p_lease_token uuid, p_seq int, p_try int, p_chunks jsonb)
 returns table (status text, first_position bigint, last_position bigint)
@@ -123,6 +152,13 @@ begin
     delete from ripresa.stream_chunks as c
     where c.task_id = p_task_id and c.position < v_first + v_n - v_keep;
   end if;
+  -- The watch probe, in a statement after the lock's: at READ COMMITTED it sees every watch that
+  -- committed before the lock was granted (watch_stream locks the task row FOR SHARE first).
+  if (select w.until > v_now from ripresa.stream_watches as w where w.task_id = p_task_id)
+     and ripresa.streams_enabled(v_task.queue)
+     and pg_notification_queue_usage() < ripresa.notify_queue_limit() then
+    perform pg_notify(ripresa.stream_channel_name(p_task_id), '');
+  end if;
   status := 'stored';
   first_position := v_first;
   last_position := v_first + v_n - 1;
@@ -155,4 +191,112 @@ begin
     where c.task_id = p_task_id and c.position > p_after
     order by c.position
     limit p_limit;
+end $$;
+
+-- The channel to LISTEN on before watching a task's stream, and whether stream notifications are on
+-- for its queue now (for an unknown task, for the installation).
+create function ripresa_v1.stream_channel(p_task_id uuid)
+returns table (channel text, enabled boolean)
+language plpgsql stable security definer
+set search_path = pg_catalog, ripresa, pg_temp
+as $$
+#variable_conflict use_column
+begin
+  if p_task_id is null then
+    perform ripresa.invalid('task_id', 'must not be null');
+  end if;
+  return query
+    select ripresa.stream_channel_name(p_task_id),
+           ripresa.streams_enabled((select t.queue from ripresa.tasks as t where t.id = p_task_id));
+end $$;
+
+-- Asks for notifications of a task's appends for p_ms (1,000 to 600,000) from now: locks the task
+-- row FOR SHARE, which waits for an append in flight, then records the watch until fence_now() plus
+-- p_ms, or keeps a later one. A reader LISTENs on stream_channel and commits that, watches, then
+-- reads from its cursor: an append that committed before the watch is in that read, and a later
+-- one, whose lock waits for the watch's commit, reads the watch in a later statement and notifies
+-- (at READ COMMITTED, the level SDKs append at; an appender whose REPEATABLE READ snapshot predates
+-- the watch doesn't see it, and the reader's poll bounds the delay). Renewed every p_ms / 2.
+-- Returns the task's state (a final one records nothing: a finished task appends nothing), or
+-- not_found.
+create function ripresa_v1.watch_stream(p_task_id uuid, p_ms int)
+returns text
+language plpgsql security definer
+set search_path = pg_catalog, ripresa, pg_temp
+as $$
+declare
+  v_state text;
+  v_until timestamptz;
+begin
+  if p_task_id is null then
+    perform ripresa.invalid('task_id', 'must not be null');
+  end if;
+  perform ripresa.check_int('ms', p_ms, 1000, 600000);
+  select t.state into v_state from ripresa.tasks as t where t.id = p_task_id for share;
+  if not found then
+    return 'not_found';
+  end if;
+  if v_state in ('succeeded', 'failed', 'cancelled') then
+    return v_state;
+  end if;
+  v_until := ripresa.add_ms(ripresa.fence_now(), p_ms);
+  insert into ripresa.stream_watches as w (task_id, until) values (p_task_id, v_until)
+  on conflict (task_id) do update set until = excluded.until where w.until < excluded.until;
+  return v_state;
+end $$;
+
+-- Job 100, stream_watches (contract section 8, E22's block): deletes the watches whose until has
+-- passed. A watch is a hint that names no other row, so a batch touches only the watches it takes:
+-- tick_batch_size() of them at most, from the head of stream_watches_until, FOR UPDATE SKIP LOCKED
+-- (a watch_stream renewing one holds it; it's passed over and goes in a later tick), then deleted by
+-- key. A delete can't raise a row's own error, so the job opens no exception scope, and it isn't in
+-- tick_jobs(), whose names each keep a minimum share of scopes from the jobs before them: it runs
+-- last, after retention, on one line of ripresa_v1.tick (490_tick_api.sql). Idle, it reads
+-- the index's head twice: the selector's empty range and the next due time. This file comes before
+-- the runner's types (400_tick.sql, 401_tick_run.sql), so the job holds its ripresa.tick_run in a
+-- record, typed by tick_start's result when the job runs.
+create function ripresa.stream_watches_next_due() returns timestamptz
+language sql stable
+as $$
+  select w.until from ripresa.stream_watches as w order by w.until, w.task_id limit 1
+$$;
+
+create function ripresa.tick_stream_watches(p_now timestamptz, p_budget_end timestamptz, p_subxacts int)
+returns jsonb
+language plpgsql
+set plan_cache_mode = force_generic_plan
+as $$
+declare
+  v_run record;
+  v_ids uuid[];
+  v_n int;
+begin
+  if not ripresa.tick_lock(100) then
+    return ripresa.tick_skipped(ripresa.stream_watches_next_due());
+  end if;
+  v_run := ripresa.tick_start(100, 'stream_watches', p_subxacts, false, p_now, '{"deleted": 0}');
+  loop
+    -- The first batch always runs, so the job gets its share of a tick (490_tick_api.sql).
+    if v_run.batches > 0 and clock_timestamp() >= p_budget_end then
+      v_run.more := true;
+      exit;
+    end if;
+    v_ids := array(
+      select w.task_id from ripresa.stream_watches as w
+      where w.until <= p_now
+      order by w.until, w.task_id
+      limit ripresa.tick_batch_size()
+      for update skip locked);
+    exit when cardinality(v_ids) = 0;
+    if v_run.oldest is null then
+      v_run.oldest := (select w.until from ripresa.stream_watches as w where w.task_id = v_ids[1]);
+    end if;
+    delete from ripresa.stream_watches as w
+    where w.task_id = any (v_ids) and (select w.until <= p_now);
+    get diagnostics v_n = row_count;
+    v_run.counts := ripresa.tick_add_counts(v_run.counts, jsonb_build_object('deleted', v_n));
+    v_run.batches := v_run.batches + 1;
+    exit when cardinality(v_ids) < ripresa.tick_batch_size();
+  end loop;
+  return ripresa.tick_report(v_run, ripresa.stream_watches_next_due(), null);
 end $$;

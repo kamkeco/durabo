@@ -80,6 +80,7 @@ begin
     ripresa.tick_flow(v_now, v_end, ripresa.tick_subxacts_left(v_report)));
   v_report := ripresa.tick_add(v_report, 'retention',
     ripresa.tick_retention(v_now, v_end, ripresa.tick_subxacts_left(v_report)));
+  v_report := ripresa.tick_add(v_report, 'stream_watches', ripresa.tick_stream_watches(v_now, v_end, ripresa.tick_subxacts_left(v_report)));
   -- E11's drain signal (855_drains.sql), after the jobs: two reads, and no scope or wait.
   perform ripresa.catch_up_drain_signal();
 

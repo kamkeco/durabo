@@ -404,6 +404,7 @@ Every lock the engine takes is the two-key form `(1380536402, n)` (`ripresa.lock
 | 70 | the migration lock, session level, held by a migration client for its whole run (section "Upgrades and history (E17)") | E17 |
 | 71 | the maintenance lock, session level, held by the owner's maintenance loop for each pass and by a migration client for its whole run | E17 |
 | 60–99 | | E11, E17 (70–79), E18, E20, in that order of blocks |
+| 100–109 | 100 `stream_watches` (expired stream watches; runs after `retention`, opens no exception scope, and isn't in `tick_jobs()`'s shares) | E22 |
 
 Collision risk: advisory locks are database-wide, so an application that takes a two-key lock with first key 1380536402 makes the job with that number skip while it holds it. Nothing breaks (the job runs on a later call) and nothing is silent (`skipped`), but the application should pick another first key. One-key (`bigint`) locks never collide with these: PostgreSQL keeps the two forms apart.
 
