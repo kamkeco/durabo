@@ -42,7 +42,7 @@ Several workers may *run* the same task at once: a worker cut off by a partition
 
 **SQL check** (1):
 
-```sql
+```sql {data-test="i1"}
 -- More than one running attempt for a task.
 SELECT task_id FROM ripresa.attempts
 WHERE outcome = 'running' GROUP BY task_id HAVING count(*) > 1;
@@ -72,7 +72,7 @@ Once committed, a row never changes (first write wins): a later holder write to 
 
 **SQL check.** Every timestamp involved is a `ripresa.fence_now()` sample taken under the task's row lock (state-machine §5), and transactions on one task take that lock one at a time, so on a database clock that doesn't run backwards their samples are in commit order. A backward clock jump breaks that order, and these queries can then report rows that were written correctly (failure-model, clock jumps).
 
-```sql
+```sql {data-test="i2"}
 -- A holder row whose epoch has no attempt, or written outside that attempt's lifetime.
 SELECT c.task_id, c.seq, c.epoch
 FROM ripresa.checkpoints c
@@ -111,7 +111,7 @@ The resolver query reads E06's `ripresa.waits (task_id, seq, epoch, …)`, which
 
 Immutability: snapshot `ripresa.checkpoints` into `saved` before a fault-injection run and check afterwards that no saved row changed or disappeared while its task still exists:
 
-```sql
+```sql {data-test="i2-immutable"}
 SELECT s.task_id, s.seq FROM saved s
 LEFT JOIN ripresa.checkpoints c USING (task_id, seq)
 WHERE (c.task_id IS NULL AND EXISTS (SELECT 1 FROM ripresa.tasks t WHERE t.id = s.task_id))
@@ -140,7 +140,7 @@ Only a `waiting` task has an open wait, and it has exactly one: the one its late
 
 **SQL check**, against E06's tables on `main`: `ripresa.waits (task_id, seq, kind, name, epoch, topic, children, mode, deadline_at, …)`, one row per task, which exists exactly while the wait is open; `ripresa.messages (task_id, topic, position, payload, …)`, the messages not yet received; and `ripresa.wait_results (task_id, seq, idx, child_id, state, result, error, finished_at, recorded)`, what a child wait recorded when it resolved, one row per child in the caller's order (mode `all`) or the winner (mode `first`), immutable. A resolved wait leaves no `waits` row behind; its outcome is the checkpoint at its `seq`, a resolver row (I2) unless it resolved at once, and a child wait's outcome `{"outcome": "value", "value": {"mode": "all", "count"}}` or `{"mode": "first", "count": 1, "index"}` points at its rows.
 
-```sql
+```sql {data-test="i3"}
 -- A waiting task without its wait, a wait on a task that isn't waiting, or a wait
 -- not registered by the task's latest attempt, which must have ended `waiting`.
 SELECT coalesce(t.id, w.task_id) AS task_id, t.state, w.seq
@@ -259,7 +259,7 @@ A backward jump of the database clock breaks this as the clock reads, though not
 
 **SQL check:**
 
-```sql
+```sql {data-test="i4"}
 -- A ready task that isn't due. Uses the checking session's clock, so it is
 -- only meaningful when that session runs on the scenario's clock (not in the catalog).
 SELECT id FROM ripresa.tasks WHERE state = 'ready' AND run_at > ripresa.now();
@@ -320,7 +320,7 @@ The catalog inlines `sleeps` into each query. A malformed stored sleep is a viol
 
 **SQL check**, assuming the task's audit rows are retained (as every check assumes of retention):
 
-```sql
+```sql {data-test="i5"}
 -- Attempt epochs are not exactly 1..epoch.
 SELECT t.id FROM ripresa.tasks t
 LEFT JOIN (SELECT task_id, count(*) AS n, min(epoch) AS lo, max(epoch) AS hi
@@ -385,7 +385,7 @@ Monotonicity: the workbench samples `(task_id, epoch)` repeatedly and checks no 
 
 **SQL check**, with the workbench's record `wb.enqueues (task_id, idempotency_key, queue, committed boolean)`:
 
-```sql
+```sql {data-test="i6"}
 SELECT e.task_id, e.committed FROM wb.enqueues e
 LEFT JOIN ripresa.tasks t ON t.id = e.task_id
 WHERE (e.committed AND t.id IS NULL)
@@ -406,7 +406,7 @@ Liveness is model-checked under exactly these conditions, written as fairness an
 
 **SQL check** (`invariant-catalog.ts`, `I7`, checks 1 to 3, which the workbench runs on every test's database at teardown):
 
-```sql
+```sql {data-test="i7"}
 -- 1. Conservation: tokens + holders - owed = max_running, and no slot is both a token and a holder.
 SELECT k.id AS key_id, k.queue, k.key, k.max_running, f.n AS tokens, s.n AS holders, o.n AS owed
   FROM ripresa.flow_keys k
@@ -444,7 +444,7 @@ These three return nothing at every commit, a dead holder's slot included: until
 
 **Workbench checks** (`e2e/tests/flow/helpers.ts`, `I7_QUERIES`, besides the three above), which the flow tests run where their condition holds, and the catalog leaves out because it doesn't hold on every database:
 
-```sql
+```sql {data-test="i7-holders"}
 -- A running task without a slot of a limit it is under (valid while no limit was set after
 -- the claims of the tasks running).
 SELECT t.id, k.id FROM ripresa.tasks t
@@ -489,7 +489,7 @@ The promise of (3) is checked per pass: `e2e/tests/flow/crashes.e2e.ts` snapshot
 
 **SQL check** for the stored side (the SDK side is E14's conformance corpus):
 
-```sql
+```sql {data-test="i8"}
 -- The JSON rules, for every JSON value with its field's size limit.
 WITH vals (field, row_id, val, max_bytes) AS (
   SELECT 'tasks.payload', id::text, payload, 1048576 FROM ripresa.tasks
@@ -565,7 +565,7 @@ The catalog adds checkpoint names (1–255 bytes). `priority` needs no check: it
 
 E06's stored values outside checkpoints (catalog `I8w`, needs `ripresa.messages` and `ripresa.wait_results`): a queued message must fit the profile in the form a `receive` stores it, `{"outcome": "value", "value": <payload>}`, 31 bytes and one level more (`send` checks exactly that), and a recorded child's result and error follow the task's rules:
 
-```sql
+```sql {data-test="i8w"}
 WITH vals (field, row_id, val, max_bytes, max_depth) AS (
   SELECT 'messages.payload', task_id::text || '/' || topic || '/' || position, payload, 1048545, 63
   FROM ripresa.messages
@@ -598,7 +598,7 @@ The engine at 93add9e accepted fractional numbers beyond 2⁵³ − 1 up to the 
 
 **SQL check** (catalog id `I9`; `expire_at` is read through `to_jsonb`, once a row, and checked only where the row has it, so the query finds nothing on an engine from before E17):
 
-```sql
+```sql {data-test="i9"}
 SELECT t.id AS task_id, t.state, t.finished_at, x.expire_at
   FROM ripresa.tasks t
   CROSS JOIN LATERAL (SELECT to_jsonb(t) -> 'expire_at' AS expire_at OFFSET 0) x
@@ -617,7 +617,7 @@ The retention r itself isn't stored: the check can't tell a wrong one from a que
 
 **SQL check** (catalog id `I10`; on an engine before E11 every checkpoint is at a seq of 0 or more and none is a patch, so it finds nothing):
 
-```sql
+```sql {data-test="i10"}
 SELECT task_id, seq, kind FROM ripresa.checkpoints
  WHERE (kind = 'patch') <> (seq < 0) OR seq < -1000;
 
@@ -634,7 +634,7 @@ The second query relies on `(task_id, seq)` being the key: distinct negative seq
 
 From [state-machine §3](state-machine.md#3-states). One query (catalog id `S`), empty when all hold:
 
-```sql
+```sql {data-test="s"}
 SELECT t.id AS task_id, t.state FROM ripresa.tasks t
 LEFT JOIN ripresa.leases l ON l.task_id = t.id
 WHERE (t.state IN ('succeeded', 'failed', 'cancelled')) <> (t.finished_at IS NOT NULL) -- S1

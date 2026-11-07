@@ -318,7 +318,7 @@ Everything in this section is an SDK rule. The engine can't see a worker's user 
 
 A job is one function in its owner's file range plus one line in `ripresa_v1.tick` (`490_tick_api.sql`) and its name in `ripresa.tick_jobs()`; `ripresa.tick_promote` in `405_tick_promote.sql` is the template, and `400_tick.sql` and `401_tick_run.sql` are the runner every job uses. The job's line passes `ripresa.tick_subxacts_left(v_report)`: the scopes the jobs before it left.
 
-```sql
+```sql {data-illustrative="placeholder: the signature every job has, its name for <job>"}
 create function ripresa.tick_<job>(p_now timestamptz, p_budget_end timestamptz, p_subxacts int)
 returns jsonb language plpgsql
 ```
@@ -914,7 +914,7 @@ Migrations, in `sql/ripresa/970`–`974` ([ADR 0009](../../adr/0009-migrations.m
 
 A bundle is a JSON document the SDKs and the CLI ship byte for byte: the engine's is `sql/migrations/bundle.json`. A client reads the file's text and passes it to the engine as a `jsonb` parameter, never parsing, rewriting or re-encoding it; the engine checks it all. Format 1:
 
-```json
+```json {data-illustrative="fragment: the bundle's shape, with ... and <placeholders> for what each migration holds"}
 {"format": 1, "migrations": [
   {"version": 1, "name": "base: the protocol 1 install", "checksum": "<64 hex digits>",
    "adopt": {"protocol": 1, "requires": [{"relation": "ripresa.installation"}, {"function": "ripresa_v1.hello(integer,jsonb)"},
