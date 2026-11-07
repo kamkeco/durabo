@@ -5,8 +5,11 @@ import { expect, test } from '../../fixtures/index.ts';
 import { Engine } from '../engine/helpers.ts';
 import { events, gaugeDiffs, publishedDiffs, runFold, settle } from './helpers.ts';
 
-const recount = (e: Engine, queue = 'q') =>
-  e.query<{ task: string; version: number; state: string; corrected: string }>('select * from ripresa_v1.recount_metrics($1)', [queue]);
+const recount = (e: Engine, queue = 'q', options: Record<string, unknown> = {}) =>
+  e.query<{ task: string; version: number; state: string; was: string; now: string; corrected: string }>(
+    'select task, version, state, was, now, (now - was)::text as corrected from ripresa_v1.recount_metrics($1, $2)',
+    [queue, JSON.stringify(options)],
+  );
 
 /** A task enqueued with the trigger off (as the owner): a drift of one missing ready task. */
 async function missing(e: Engine, payload: unknown): Promise<void> {
@@ -42,7 +45,8 @@ test.describe('recount_metrics', () => {
     await missing(e, 4);
     expect((await gaugeDiffs(e.client)).length).toBeGreaterThan(0);
     const edges = await events(e.client, "kind in ('m', 'o')", 'op_name');
-    const fixed = await recount(e);
+    const fixed = await recount(e, 'q', { reason: 'drift by hand', on_behalf_of: 'ops' });
+    expect(fixed.map((r) => [r.was, r.now])).toEqual([['0', '1']]);
     // One task moved to quarantined and one created, both by hand: ready is right by chance (2 for
     // 2), quarantined one short.
     expect(fixed.map((r) => [r.task, r.version, r.state, Number(r.corrected)])).toEqual([['job', 1, 'quarantined', 1]]);

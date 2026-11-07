@@ -106,7 +106,7 @@ const MATRIX: Record<string, Role[]> = {
   'metrics(text,boolean,boolean)': ['observer', 'administrator'],
   'demand(text,integer)': ['observer', 'administrator'],
   // The repair of the counts is an administrator's (decided).
-  'recount_metrics(text)': ['administrator'],
+  'recount_metrics(text,jsonb)': ['administrator'],
 };
 
 interface Fn {
