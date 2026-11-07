@@ -529,7 +529,7 @@ begin
     for no key update skip locked;
     continue when not found;
     if v_to is null then
-      update ripresa.tasks as h set state = 'ready', held_by = null, rate_admitted = true where h.id = t.id;
+      update ripresa.tasks as h set state = 'ready', run_at = p_at, held_by = null, rate_admitted = true where h.id = t.id;
       foreach b in array v_buckets loop
         v_room := jsonb_set(v_room, array[b], to_jsonb((v_room ->> b)::int - 1));
       end loop;

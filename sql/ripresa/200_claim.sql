@@ -67,7 +67,8 @@ end $$;
 -- Flow control (contract: "Flow control (E09)"): a task under a concurrency limit runs only with a slot of
 -- each limit it is under, which the claim takes without waiting (ripresa.flow_claim). Without one,
 -- the task is held (T20): out of the ready structure until a slot frees, so a full key with any
--- number of tasks behind it costs claims nothing.
+-- number of tasks behind it costs claims nothing. After the slots, a token of each rate limit
+-- (contract: "Rate limits"; 780_flow_rates.sql), or the task is held by the bucket.
 --
 -- The claimed rows are returned at the end, read back by id, so that every row carries the call's
 -- final more.

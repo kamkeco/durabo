@@ -2,8 +2,11 @@
 
 Design for E09's last scope line, "**Rate limits** per key: token buckets on the database clock,
 refilled lazily. A task without a token waits for the refill time, rather than being retried", and
-its Done-when "A limit of N per second holds within 1% over 10 minutes across 8 workers". Designed,
-not built: no engine code exists yet. Model-checked by `specs/FlowRates.tla` and, for two buckets,
+its Done-when "A limit of N per second holds within 1% over 10 minutes across 8 workers". Being
+built in section 11's three rounds: round 1 (`sql/ripresa/780_flow_rates.sql`: the bucket, the take
+in the claim, the park, `rate_admitted`, joint admission as a function the tests drive) is on
+`ws/flow-rates`; holding, `held_due` and the flow job's paths (round 2) and visibility (round 3)
+are not built yet. Model-checked by `specs/FlowRates.tla` and, for two buckets,
 `specs/FlowRatesJoint.tla`; decided in
 [ADR 0014](../../adr/0014-rate-limits.md); the contract's draft is the paragraph marked *Draft* in
 "Flow control (E09)". It builds on flow control as slice 5 leaves it (`ws/flow-r4`:
@@ -344,10 +347,14 @@ circulated between the two lists with both buckets full and no start, for ever (
     (`405_tick_promote.sql:20`), a wait's resolution (`500_waits.sql:261`, `530_wait_jobs.sql:81`)
     and slice 5's admissions (`750_flow.sql:257`, `760_flow_tick.sql:38`) enter or stay in
     `ready`, from states where it is false or keeping it; retention (`430_tick_retention.sql:149`)
-    and purge (`435_purge.sql`) delete finished rows, whose marker is false; `rerun` and
-    `continue_as_new`'s fresh run start at the default false.
-  A future writer out of `ready`/`held` (an administrative move of queue or key, say) clears it
-  the same way; the constraint makes forgetting a test failure. The constraint is added `not
+    and purge (`435_purge.sql`) delete finished rows, whose marker is false; `rerun` inserts a
+    new row at the default false; `continue_as_new` creates no row: it moves the same `running`
+     row to its next run, keeping the marker the claim already cleared (Astra's N1).
+  The constraint guards exits from `ready` and `held`, not a change that leaves a task in them: a
+  future writer that changes a held or ready task's queue or concurrency key (an administrative
+  move, say) moves it out from under the buckets that admitted it while the CHECK still holds, so
+  it must clear the marker in the same update and be tested for it; the CHECK doesn't detect it.
+  The constraint is added `not
   valid` with the column and validated by the upgrade's batch step (E17), so adding it doesn't scan
   `tasks` under an exclusive lock.
 - **Joint admission.** A held task is admitted only when each of its buckets has room, and the
