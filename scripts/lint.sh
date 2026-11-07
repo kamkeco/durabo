@@ -3,7 +3,8 @@
 #   shell scripts        ShellCheck; scripts with a shebang must be executable
 #   sql/ripresa          engine files are named NNN_area.sql
 #   Python               Ruff (lint and format) on sdk/python, e2e/workers/python, bench and site, with the
-#                        version sdk/python/uv.lock pins
+#                        version sdk/python/uv.lock pins; mypy --strict and pyright (strict) on the
+#                        SDK and its examples, from its locked dev group
 #   TypeScript           the package's lint and typecheck scripts, or tsc, in e2e and sdk/typescript
 #   .github/workflows    actionlint, installed or through Docker
 # Every check runs even when an earlier one fails; the exit status says whether all of them passed.
@@ -129,6 +130,12 @@ else
   # Ruff reads each file's settings from the nearest pyproject.toml or ruff.toml.
   check "$ruff_label check" "${ruff[@]}" check "${python_paths[@]}"
   check "$ruff_label format --check" "${ruff[@]}" format --check "${python_paths[@]}"
+  if [ -f sdk/python/uv.lock ]; then
+    # Both type checkers, each with the settings sdk/python/pyproject.toml gives it (E12): the package
+    # and the examples, which use the API the way an application does.
+    check 'mypy --strict (sdk/python)' in_dir sdk/python uv run --quiet --frozen mypy
+    check 'pyright, strict (sdk/python)' in_dir sdk/python uv run --quiet --frozen pyright
+  fi
 fi
 
 section 'TypeScript'

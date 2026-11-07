@@ -18,20 +18,38 @@ test.describe('python sdk: worker', () => {
     expect((await taskRow(db, s)).result).toMatchObject({ sum: 7, thread: expect.stringMatching(/^ripresa-handler/) });
   });
 
+  // Python round 11, item 9: the batch claim is read from a log of the claims, each with the tasks it
+  // took, not inferred from start times 300 ms apart, which a loaded machine exceeded (309 ms).
   test('free slots fill with one batch claim, and a freed slot is refilled at once', { timeout: 60_000 }, async ({ db, fx, python }) => {
+    const sig = await db.one<{ args: string; result: string }>(
+      "select pg_get_function_identity_arguments(p.oid) as args, pg_get_function_result(p.oid) as result from pg_proc p where p.oid = 'ripresa_v1.claim'::regproc",
+    );
+    const names = sig.args.split(',').map((arg) => arg.trim().split(' ')[0]).join(', ');
+    await db.query("create table public.claim_log (n bigserial primary key, took text[] not null)");
+    await db.query(`alter function ripresa_v1.claim(${sig.args}) rename to claim_unlogged`);
+    await db.query(
+      `create function ripresa_v1.claim(${sig.args}) returns ${sig.result}
+       language sql security definer set search_path = pg_catalog, ripresa, pg_temp as $$
+         with c as (select * from ripresa_v1.claim_unlogged(${names})),
+         logged as (insert into public.claim_log (took)
+           select coalesce(array_agg(c.payload->>'name') filter (where c.task_id is not null), '{}') from c)
+         select * from c $$`,
+    );
     // Claimed in priority order: A blocks for 20 s, B and C take 0.5 s each.
     const a = await enqueue(db, 'slots', 'hold', { name: 'A', secs: 20 }, { priority: 10 });
     const b = await enqueue(db, 'slots', 'hold', { name: 'B', secs: 0.5 }, { priority: 5 });
     const c = await enqueue(db, 'slots', 'hold', { name: 'C', secs: 0.5 }, { priority: 0 });
-    // A 5 s poll interval: only the freed slot, not polling, can explain a fast start of C.
+    // A 5 s poll interval (4 s at the earliest, jittered): only the freed slot, not polling, can
+    // explain a start of C within 3 s of B's end.
     await python.worker(['--queues', 'slots', '--concurrency', '2', '--poll', '5']);
 
-    const aStart = await waitForEffect(fx, a, 'A', { phase: 'start' });
-    const bStart = await waitForEffect(fx, b, 'B', { phase: 'start' });
     const bEnd = await waitForEffect(fx, b, 'B', { phase: 'end' });
     const cStart = await waitForEffect(fx, c, 'C', { phase: 'start' });
-    expect(Math.abs(seconds(aStart.at, bStart.at))).toBeLessThan(0.3);
-    expect(seconds(bEnd.at, cStart.at)).toBeLessThan(0.5);
+    const taking = (await db.query<{ took: string[] }>('select took from public.claim_log order by n'))
+      .filter((call) => call.took.length > 0)
+      .map((call) => [...call.took].sort());
+    expect(taking).toEqual([['A', 'B'], ['C']]); // one claim filled both free slots; the freed one took C
+    expect(seconds(bEnd.at, cStart.at)).toBeLessThan(3);
     expect(await taskEffects(fx, a)).toHaveLength(1); // A is still running
   });
 
@@ -97,5 +115,14 @@ test.describe('python sdk: worker', () => {
     await worker.waitForLine(/ERROR ripresa\.worker: task \S+ failed for good on attempt 2/);
     const retry = /WARNING ripresa\.worker: task \S+ failed on attempt 1; retry at [^\n]+:\nTraceback \(most recent call last\):\n[\s\S]*?\nRuntimeError: boom\n/;
     await waitUntil(() => (retry.test(worker.output()) ? true : undefined), 'the first failure and its traceback in the log', { timeoutMs: 10_000 });
+  });
+
+  // Astra's audit, PYA-S1: a stopped keeper's logging thread waited on its queue for good, so each
+  // worker started and stopped in one process left one ripresa-watchdog-log thread behind.
+  test('workers started and stopped one after the other in one process leave no lease keeper thread behind', { timeout: 90_000 }, async ({ python }) => {
+    const run = await python.run('restarts.py', ['3'], { timeoutMs: 80_000 });
+    expect(run.code).toBe(0);
+    const rounds = run.stdout.split('\n').filter((line) => line.startsWith('{')).map((line) => JSON.parse(line) as unknown);
+    expect(rounds).toEqual([0, 1, 2].map((round) => ({ round, alive: {} })));
   });
 });

@@ -61,7 +61,9 @@ import psycopg
 from psycopg.rows import dict_row
 
 from ._conn import log
+from ._errors import ProtocolMismatch
 from ._failure import describe
+from ._hello import greet_sync
 from ._sql import RENEW
 
 Reason = Literal["lost", "deadline", "cancel_requested", "stopping"]
@@ -387,6 +389,7 @@ class Keeper:
         lease_ms: int,
         on_abort: Callable[[Lease], None],
         stuck_handler: StuckHandler = "exit",
+        on_refused: Callable[[ProtocolMismatch], None] | None = None,
     ) -> None:
         self._conninfo = conninfo
         self._kwargs = connect_kwargs
@@ -395,6 +398,7 @@ class Keeper:
         self._interval = lease_ms / 3000
         self._call_timeout = self._interval * 0.9
         self._on_abort = on_abort
+        self._on_refused = on_refused  # hello refused on the renewal connection: the worker stops (PY11-B2)
         self._stuck_handler = stuck_handler
         self._leases: dict[tuple[uuid.UUID, int], Lease] = {}
         self._lock = threading.Lock()
@@ -403,9 +407,11 @@ class Keeper:
         self._dropped = False
         self._in_flight_since: float | None = None
         self._renewer = threading.Thread(target=_vital, args=(self._renew_loop,), name="ripresa-renewer", daemon=True)
-        self._watchdog = threading.Thread(target=_vital, args=(self._watch_loop,), name="ripresa-watchdog", daemon=True)
+        self._watchdog = threading.Thread(target=self._watch_then_end_log, name="ripresa-watchdog", daemon=True)
         self._arm_lock: Any = _backstop.lock  # the backstop is computed and set under it (_rearm)
-        self._logs: queue.SimpleQueue[tuple[Lease | None, int, str, tuple[Any, ...]]] = queue.SimpleQueue()
+        # The watchdog's records, emitted by the logging thread; None, put once the watchdog has ended,
+        # ends that thread too (Astra's audit, PYA-S1: a stopped keeper left it blocked here for good).
+        self._logs: queue.SimpleQueue[tuple[Lease | None, int, str, tuple[Any, ...]] | None] = queue.SimpleQueue()
         self._logger = threading.Thread(target=self._log_loop, name="ripresa-watchdog-log", daemon=True)
 
     def start(self) -> None:
@@ -420,6 +426,10 @@ class Keeper:
         self._renewer.join(timeout)
         if not any(lease.running > 0 for lease in self.snapshot()):
             self._watchdog.join(timeout)
+            if not self._watchdog.is_alive():
+                # Bounded: a log handler that blocks holds up neither the stop nor any fencing, and
+                # the thread ends once it returns. A watchdog still fencing ends it when it ends.
+                self._logger.join(timeout)
         conn, self._conn = self._conn, None
         if conn is not None:
             conn.close()
@@ -448,6 +458,19 @@ class Keeper:
         with self._lock:
             return list(self._leases.values())
 
+    def alive(self) -> bool:
+        """Whether the renewal thread and the watchdog run (``Worker.health()``). Either dying ends
+        the process (``EXIT_KEEPER_FAILED``), so this is a last line of defence."""
+        return self._renewer.is_alive() and self._watchdog.is_alive()
+
+    def problem(self) -> str | None:
+        """Why lease renewal isn't connected (``Worker.health()``), or None. Its connection opens at
+        the first renewal, so a worker that has held no lease yet has nothing wrong with it; after a
+        failed renewal, it is wrong until a renewal connects again, while there is a lease to renew."""
+        if self._dropped and any(lease.renewable for lease in self.snapshot()):
+            return "lease renewal isn't connected: its last renewal failed, and it is connecting again"
+        return None
+
     def _forget(self, lease: Lease) -> None:
         if self._leases.get((lease.task_id, lease.epoch)) is lease:
             del self._leases[(lease.task_id, lease.epoch)]
@@ -466,6 +489,8 @@ class Keeper:
             try:
                 rows, sent = self._renew(leases)
             except Exception as exc:  # noqa: BLE001 - every failure is logged and retried
+                if isinstance(exc, ProtocolMismatch) and self._on_refused is not None:
+                    self._on_refused(exc)  # thread-safe: the worker stops, as at shutdown
                 failures += 1
                 Lease.log_all(
                     leases, logging.WARNING, "lease renewal failed (attempt %d): %s; reconnecting", failures,
@@ -519,7 +544,13 @@ class Keeper:
         """The renewal connection, opened at the first renewal and after a failure. Each opening
         is logged with its backend pid: the renewer's report that it is working."""
         if self._conn is None or self._conn.closed:
-            self._conn = psycopg.connect(self._conninfo, autocommit=True, **self._kwargs)
+            conn = psycopg.connect(self._conninfo, autocommit=True, **self._kwargs)
+            try:
+                greet_sync(conn)  # hello first, on each renewal connection (PYA-B1)
+            except BaseException:
+                conn.close()
+                raise
+            self._conn = conn
             pid = self._conn.info.backend_pid
             if self._dropped:
                 self._dropped = False
@@ -670,9 +701,17 @@ class Keeper:
         event of ``lease``'s attempt when it is one (``Lease.log``)."""
         self._logs.put((lease, level, message, args))
 
+    def _watch_then_end_log(self) -> None:
+        """The watchdog thread: its loop, then the end of the logging thread, after its last record."""
+        _vital(self._watch_loop)
+        self._logs.put(None)
+
     def _log_loop(self) -> None:
         while True:
-            lease, level, message, args = self._logs.get()
+            item = self._logs.get()
+            if item is None:
+                return  # the watchdog has ended: nothing logs here any more
+            lease, level, message, args = item
             try:
                 if lease is not None:
                     lease.log(level, message, *args)
