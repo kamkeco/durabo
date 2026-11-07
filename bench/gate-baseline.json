@@ -24,11 +24,11 @@
     "fold_buffers_per_delta": 5.18,
     "tick_promote_fold_buffers_per_task": 29.9416,
     "tick_promote_buffers_per_task": 21.8308,
-    "complete_buffers": 44,
+    "complete_buffers": 81,
     "sleep_buffers": 56,
     "fail_retry_buffers": 46,
     "fail_retry_now_buffers": 47,
-    "fail_final_buffers": 46,
+    "fail_final_buffers": 82,
     "enqueue_held_buffers": 25,
     "claim_park_buffers": 39,
     "burst_fresh_keys_ratio": 0.9889

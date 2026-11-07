@@ -142,41 +142,21 @@ const ALLOW = {
       'the type by format_type and the default by pg_get_expr from the live column, both PostgreSQL deparsing its own catalog',
     templates: [['alter table %s add column %I %s%s', 'v_twin regclass', 'v_name text', 'v_type text', 'v_default text']],
   },
-  // The move (E17, P1): its statements name a member's tables, written by PostgreSQL from their OIDs
-  // in ripresa.history_tables or as ripresa.tasks' twins, the column lists history_columns builds
-  // from the catalog with %I, the size column and ordering key the member's row names (each %I);
-  // every value is passed with USING. No role may call them.
-  'ripresa.history_move_rows(uuid,regclass,regclass,timestamp with time zone,bigint,integer)': {
-    why: "a member's rows moved between its live table and its twin (sql/ripresa/070_history.sql)",
+  // The move's statements (E17, P1; B2, item 1), built once: history_compile replaces five functions
+  // whose signatures the install file declares, each body a static PL/pgSQL text that names the
+  // members' tables with their schemas and their columns (from ripresa.history_tables and the
+  // catalog, each quoted with %I), passed whole as one literal (%L). Nothing in a body comes from a
+  // client, and this checker reads each installed body from pg_proc like any other function's, so
+  // what it writes is held to every rule here (history_members_back is on the writers' list). No role
+  // may call them; their callers are the install, an upgrade's steps and history_add_member.
+  'ripresa.history_compile()': {
+    why: "the move's five static functions rewritten for the members and columns there are (sql/ripresa/070_history.sql)",
     templates: [
-      ['with r as (select x.ctid as c, sum(x.%I) over w as s, row_number() over w as n from %s as x ' +
-        'where x.task_id = $1 window w as (order by %s)), ' +
-        'm as (delete from %s as l using r where l.ctid = r.c and r.s <= $2 and r.n <= $3 returning l.*), ' +
-        'i as (insert into %s (%s, bucket_at) select %s, $4 from m returning %I) ' +
-        'select (select count(*) from i)::int, (select coalesce(sum(%I), 0) from i)::bigint, (select count(*) from r)::int',
-      'v_size text', 'p_from regclass', 'v_keys text', 'p_from regclass', 'p_to regclass', 'v_cols text', 'v_cols text', 'v_size text', 'v_size text'],
-      ['with m as (delete from %s as f where f.task_id = $1 returning f.*), ' +
-        'i as (insert into %s (%s) overriding system value select %s from m returning 1) ' +
-        'select count(*)::int from i', 'p_from regclass', 'p_to regclass', 'v_cols text', 'v_cols text'],
-    ],
-  },
-  'ripresa.history_move_out(uuid)': {
-    why: "the task row copied into its bucket's table or the overflow table",
-    templates: [['insert into %s (%s, bucket_at, bucket, row_delete) select %s, $2, $3, $4 from ripresa.tasks as t where t.id = $1',
-      'v_target regclass', 'v_cols text', 'v_cols text']],
-  },
-  'ripresa.history_locate(uuid,boolean)': {
-    why: 'a finished row read and locked as a ripresa.tasks row',
-    templates: [
-      ['select row(%s)::ripresa.tasks as task, f.bucket, f.bucket_at from %s as f where f.id = $1 for share', 'v_cols text', 'v_table regclass'],
-      ['select row(%s)::ripresa.tasks as task, f.bucket, f.bucket_at from %s as f where f.id = $1 for update', 'v_cols text', 'v_table regclass'],
-    ],
-  },
-  'ripresa.history_move_back(uuid)': {
-    why: 'the finished row copied back into ripresa.tasks and deleted',
-    templates: [
-      ['insert into ripresa.tasks (%s) select %s from %s as f where f.id = $1', 'v_cols text', 'v_cols text', 'v_target regclass'],
-      ['delete from %s as f where f.id = $1', 'v_target regclass'],
+      ['create or replace function ripresa.history_members_out(p_id uuid, p_bucket_at timestamptz) returns boolean language plpgsql as %L', 'v_body text'],
+      ['create or replace function ripresa.history_members_back(p_id uuid) returns void language plpgsql as %L', 'v_body text'],
+      ['create or replace function ripresa.history_task_out(p_task ripresa.tasks, p_bucket_at timestamptz, p_bucket bigint, p_row_delete boolean) returns void language plpgsql as %L', 'v_body text'],
+      ['create or replace function ripresa.history_task_back(p_id uuid, p_overflow boolean) returns void language plpgsql as %L', 'v_body text'],
+      ['create or replace function ripresa.history_locate(p_id uuid, p_share boolean, out o_task ripresa.tasks, out o_bucket bigint, out o_bucket_at timestamptz) language plpgsql as %L', 'v_body text'],
     ],
   },
   'ripresa.history_reset_entries()': {

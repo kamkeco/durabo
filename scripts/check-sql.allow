@@ -192,6 +192,7 @@ writer ripresa.resolve_wait       a resolver: send_to locks the waiting task FOR
 writer ripresa.tasks_wait_trigger a cancellation's outcome, fired by the UPDATE of the task's state, which holds its row (500_waits.sql)
 writer ripresa.time_out_waits     tick's wait timeouts, on the batch tick_waits locked FOR NO KEY UPDATE SKIP LOCKED (530_wait_jobs.sql)
 writer ripresa_v1.patched         its own negative seqs only, under lock_lease (850_patches.sql)
+writer ripresa.history_members_back resume's move back of a finished task's checkpoints, under the finished row's FOR UPDATE that history_locate took first; the task isn't live until resume's update commits (070_history.sql, written by history_compile)
 
 # This transaction's own counts of the rows it wrote in a relation, by OID, from the backend's
 # pending statistics (973_migrate_steps.sql's migration_grants_touched, E17): whether a batch run may

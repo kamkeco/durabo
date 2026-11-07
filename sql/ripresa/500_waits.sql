@@ -442,19 +442,33 @@ end $$;
 -- The delete guard: any delete of a task retention_keeps says to keep is skipped, whoever
 -- issues it, so a caller that doesn't check first can't orphan a live descendant or drop a result
 -- a parent still needs. Retention should check first, so kept tasks don't fill its batches. A
--- move's delete (E17, P1) passes: the internal move code names the task it moves in the
--- transaction-local marker ripresa.moving, and the guard confirms it: the move has already copied
--- the task into a finished table, which no caller can write, so a caller that sets the marker to a
--- kept task's id changes nothing (an ordinary owner can't store SET ripresa.moving on the public
--- entries on 15 and later: 070_history.sql's history_reset_entries).
+-- move's delete (E17, P1) passes: the internal move code names the task it moves and its partition
+-- key in the transaction-local marker ripresa.moving ('<id>@<bucket_at in microseconds since the
+-- epoch>', or '<id>@overflow' for the overflow table), and the
+-- guard confirms it: the move has already copied the task there, which no caller can write, so a
+-- caller that sets the marker to a kept task's id changes nothing (an ordinary owner can't store
+-- SET ripresa.moving on the public entries on 15 and later: 070_history.sql's
+-- history_reset_entries). The partition key names the one partition to probe.
 create function ripresa.tasks_retention_guard() returns trigger
 language plpgsql
 as $$
+declare
+  v_marker text := coalesce(current_setting('ripresa.moving', true), '');
+  v_at text;
 begin
-  if current_setting('ripresa.moving', true) = old.id::text
-     and (exists (select 1 from ripresa.finished as f where f.id = old.id)
-          or exists (select 1 from ripresa.finished_overflow as f where f.id = old.id)) then
-    return old;
+  if split_part(v_marker, '@', 1) = old.id::text then
+    v_at := split_part(v_marker, '@', 2);
+    if v_at = 'overflow' then
+      if exists (select 1 from ripresa.finished_overflow as f where f.id = old.id) then
+        return old;
+      end if;
+    elsif v_at ~ '^-?[0-9]{1,18}$' then
+      if exists (select 1 from ripresa.finished as f
+                 where f.id = old.id
+                   and f.bucket_at = timestamptz '1970-01-01 00:00:00+00' + v_at::bigint * interval '1 microsecond') then
+        return old;
+      end if;
+    end if;
   end if;
   if ripresa.retention_keeps(old.id) then
     return null;
