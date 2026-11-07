@@ -53,10 +53,11 @@ create index tasks_cascade on ripresa.tasks (finished_at, id)
   where cascade_pending and state in ('succeeded', 'failed', 'cancelled');
 
 -- The wait of a waiting task: at most one per task. Its outcome becomes the checkpoint for seq.
--- Like every table that names a task, its foreign key doesn't cascade: retention deletes what
--- names a task before the task (430_tick_retention.sql), and a row it missed fails the delete.
+-- Like every table that names a task, it has no foreign key (E17, P1: 070_history.sql): retention
+-- deletes what names a task before the task (430_tick_retention.sql), and every writer locks the
+-- task's row first.
 create table ripresa.waits (
-  task_id uuid primary key references ripresa.tasks (id),
+  task_id uuid primary key,
   seq int not null check (seq >= 0),
   -- The checkpoint kind: receive (a message on topic) or wait (children).
   kind text not null check (kind in ('receive', 'wait')),
@@ -85,13 +86,15 @@ create index waits_deadline on ripresa.waits (deadline_at, task_id) where deadli
 -- message it takes, whose payload lives on as the receive's checkpoint. Those a finished task
 -- leaves unreceived, up to max_task_messages, retention deletes in bounded chunks before the task.
 create table ripresa.messages (
-  task_id uuid not null references ripresa.tasks (id),
+  task_id uuid not null,
   topic text not null,
   position bigint not null,
   payload jsonb not null,
   sent_at timestamptz not null,
   -- The sending task, for a send from inside a workflow.
   sender_id uuid,
+  -- The row's stored size as the value profile measures it (E17: the move's bounds).
+  stored_size int not null generated always as (octet_length(payload::text)) stored,
   primary key (task_id, topic, position)
 );
 
@@ -130,7 +133,7 @@ create index abandoned_owner on ripresa.abandoned (owner_id);
 -- Deleted before the task, in retention's bounded chunks, or with its checkpoints by
 -- continue_as_new.
 create table ripresa.wait_results (
-  task_id uuid not null references ripresa.tasks (id),
+  task_id uuid not null,
   seq int not null,
   -- The child's position in the list the caller passed, from 0.
   idx int not null,
@@ -145,8 +148,15 @@ create table ripresa.wait_results (
   -- its row lock and the sequence isn't cached, so for one parent this is the order its waits
   -- resolved in, whichever session wrote them.
   recorded bigint generated always as identity,
+  -- The row's stored size as the value profile measures it (E17: the move's bounds).
+  stored_size int not null generated always as (
+    coalesce(octet_length(result::text), 0) + coalesce(octet_length(error::text), 0)) stored,
   primary key (task_id, seq, idx)
 );
+-- History members (E17, 070_history.sql): messages by topic and position, wait results by
+-- recording order, which job 72 and the move take oldest first.
+select ripresa.history_add_member('ripresa.messages', 'finished_messages', '{topic,position}', 'stored_size', 'rows', 30);
+select ripresa.history_add_member('ripresa.wait_results', 'finished_wait_results', '{recorded}', 'stored_size', 'rows', 40);
 -- Whether a parent recorded a child: retention's pin, and a later wait on a deleted child, which
 -- takes the most recent record.
 create index wait_results_child on ripresa.wait_results (child_id, task_id, recorded);

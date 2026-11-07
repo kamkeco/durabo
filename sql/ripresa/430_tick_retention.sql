@@ -67,16 +67,10 @@ $$;
 alter table ripresa.tasks add column deleting boolean not null default false;
 
 -- Nothing deletes a task's history by cascading from the task row: retention_rows drains every
--- table that names a task first, in bounded chunks taken without waiting, so a table it forgot
--- fails the task's delete loudly (23503) instead of deleting its rows outside the batch's bound,
--- and the report counts what was really deleted. E06's tables (waits, messages, wait_results)
--- declare theirs the same way in 500_waits.sql.
-alter table ripresa.leases drop constraint leases_task_id_fkey,
-  add constraint leases_task_id_fkey foreign key (task_id) references ripresa.tasks (id);
-alter table ripresa.attempts drop constraint attempts_task_id_fkey,
-  add constraint attempts_task_id_fkey foreign key (task_id) references ripresa.tasks (id);
-alter table ripresa.checkpoints drop constraint checkpoints_task_id_fkey,
-  add constraint checkpoints_task_id_fkey foreign key (task_id) references ripresa.tasks (id);
+-- table that names a task first, in bounded chunks taken without waiting, and the task row goes
+-- only once nothing names it, so the report counts what was really deleted. No table names a task
+-- by a foreign key (E17, P1: 070_history.sql), so a table it forgot would leave rows behind
+-- instead of failing the delete: every member of ripresa.history_tables is drained.
 
 -- Rows one retention batch writes for each candidate besides its history (rule f): its task, its
 -- reservation, its purge_expiry row and its deferral (set aside, or done with), at most one each.

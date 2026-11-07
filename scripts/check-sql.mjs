@@ -113,6 +113,45 @@ const ALLOW = {
       ['revoke grant option for %s on %s from %s cascade', 'p_privilege text', 'v_target text', 'v_role text'],
     ],
   },
+  // The history layout's DDL (E17, 070_history.sql): no role may call these (the lock-down revokes
+  // PUBLIC's EXECUTE and the role map grants them to none), and their callers are the install, an
+  // upgrade's steps and the owner's own functions, passing constants or what they read from the
+  // catalogs and ripresa.history_tables.
+  'ripresa.history_create_twin(text,boolean)': {
+    why:
+      "a finished twin's empty table, named by its caller's constant with %I (sql/ripresa/070_history.sql)",
+    templates: [
+      ['create table ripresa.%I (bucket_at timestamptz not null) partition by range (bucket_at)', 'p_twin text'],
+      ['create table ripresa.%I (bucket_at timestamptz not null)', 'p_twin text'],
+    ],
+  },
+  'ripresa.history_create_partition(regclass,bigint,timestamp with time zone,timestamp with time zone)': {
+    why:
+      "a bucket's partition of a finished table: the name from the table's relname and the bucket's id with " +
+      '%I, the table written by PostgreSQL from its OID, the bounds two timestamps as literals (%L)',
+    templates: [['create table ripresa.%I partition of %s for values from (%L) to (%L)', 'v_name text', 'p_twin regclass', 'v_lo text', 'v_hi text']],
+  },
+  'ripresa.history_add_member(regclass,text,text[],text,text,integer)': {
+    why:
+      "a member's twin index: its name and the twin's with %I, its columns the member's ordering key, each quoted with %I",
+    templates: [['create index %I on ripresa.%I (task_id, %s)', 'v_index text', 'p_twin text', 'v_keys text']],
+  },
+  'ripresa.history_mirror()': {
+    why:
+      "a twin's column copied from its live table's catalog row: the twin written from its OID, the name with %I, " +
+      'the type by format_type and the default by pg_get_expr from the live column, both PostgreSQL deparsing its own catalog',
+    templates: [['alter table %s add column %I %s%s', 'v_twin regclass', 'v_name text', 'v_type text', 'v_default text']],
+  },
+};
+
+/**
+ * ripresa functions that are SECURITY DEFINER, with why (every other must not be): the history
+ * layout's deferred check (E17, 070_history.sql), a constraint trigger that fires at the caller's
+ * commit, outside every engine call, as whatever role the session is then, and reads one row of
+ * ripresa.tasks by the id of the row that fired it.
+ */
+const DEFINERS = {
+  'ripresa.tasks_final_moved()': 'a deferred constraint trigger runs as the committing session, which needn\'t read ripresa.tasks',
 };
 
 /**
@@ -864,7 +903,7 @@ async function check(client, sqlDir) {
     if (fn.schema === 'ripresa_v1' && !(fn.secdef && (fn.config ?? []).includes(SEARCH_PATH))) {
       violations.push(`definer ${fn.signature}: must be SECURITY DEFINER with SET ${SEARCH_PATH.replace('=', ' = ')}`);
     }
-    if (fn.schema !== 'ripresa_v1' && fn.secdef) {
+    if (fn.schema !== 'ripresa_v1' && fn.secdef && !(fn.signature in DEFINERS && (fn.config ?? []).includes('search_path=pg_catalog, pg_temp'))) {
       violations.push(`definer ${fn.signature}: only ripresa_v1 functions may be SECURITY DEFINER`);
     }
   }

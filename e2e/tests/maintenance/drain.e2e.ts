@@ -163,13 +163,16 @@ test.describe('retention drains what names a task before the task, within its bo
     expect(await exists(e, parent)).toBe(false);
   });
 
-  test("a delete of a task that names rows it didn't drain fails instead of cascading", async ({ db }) => {
+  // E17 (L2, P1): no table names a task by a foreign key, since a final transition moves the task
+  // and leaves the history its bound didn't fit behind. So a hand-written delete neither cascades
+  // nor fails: it leaves the rows it didn't drain, which is why operators use purge.
+  test("a delete of a task that names rows it didn't drain doesn't cascade", async ({ db }) => {
     const e = await Engine.open(db);
     const id = await e.enqueue('q', 'job', {});
     expect((await send(e, id, 't', 1)).status).toBe('queued');
-    expect(await e.complete(await e.claimOne('q', { caps: CAPS }), null)).toBe('ok');
-    expect((await sqlError(e.query('delete from ripresa.tasks where id = $1', [id])))?.code).toBe('23503');
-    expect(await exists(e, id)).toBe(true);
+    await e.query('delete from ripresa.tasks where id = $1', [id]);
+    expect(await exists(e, id)).toBe(false);
+    expect(await e.query('select topic from ripresa.messages where task_id = $1', [id])).toEqual([{ topic: 't' }]);
   });
 
   test('purge reads at most its 10,000 rows of history across 1,000 ids, and deletes a mailbox through retention', async ({ db }) => {

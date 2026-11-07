@@ -157,6 +157,7 @@ function has_type_privilege   whether a role may use a type
 function pg_has_role          whether a role is a member of another (E19's role_map: is the caller mapped; migrate_lock: is the lock holder's login role a member of the owner, 971_migrate_lock.sql; migration_grants_touched: which roles the owner can become, 973_migrate_steps.sql)
 function has_parameter_privilege whether a role may set a server parameter (973_migrate_steps.sql: whether the owner, or a role it can become, could turn track_counts off)
 function pg_describe_object   an object's kind and qualified name, from its catalog's OID and its own (960_roles.sql's owner_check: names each object another role owns); it reads only that object's catalog rows
+function pg_get_expr          a column default's text, deparsed from the node tree pg_attrdef stores (070_history.sql's history_mirror: a finished twin's copy of its live table's columns); it runs nothing and reads no row
 
 # Which cluster, database and installation a connection reaches (700_transactions.sql's
 # engine_database, E08), so an SDK refuses a transactional step on a connection to another database.
