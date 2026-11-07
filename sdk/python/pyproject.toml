@@ -4,17 +4,17 @@ version = "0.0.1"
 description = "Durable execution on plain PostgreSQL: producers and workers for the Ripresa engine"
 readme = "README.md"
 license = "Apache-2.0"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 dependencies = [
     "psycopg>=3.2",
     "psycopg-pool>=3.2",
 ]
 classifiers = [
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "Typing :: Typed",
 ]
 
@@ -27,6 +27,10 @@ sqlalchemy = [
 django = [
     "django>=4.2",
 ]
+# ripresa.encryption.AesGcmSiv, the reference encryption hook (AES-GCM-SIV is in cryptography 42+).
+encryption = [
+    "cryptography>=42",
+]
 
 [dependency-groups]
 dev = [
@@ -37,6 +41,7 @@ dev = [
     "ruff==0.17.3",
     "sqlalchemy[asyncio]>=2.0",
     "django>=4.2",
+    "cryptography>=42",
 ]
 
 [build-system]
@@ -45,13 +50,13 @@ build-backend = "uv_build"
 
 [tool.ruff]
 line-length = 120
-target-version = "py310"
+target-version = "py311"
 
 # Type checkers, not tests: `uv run mypy` and `uv run pyright` must both be clean on the package and
 # on the examples, which use the API the way an application would.
 [tool.mypy]
 strict = true
-python_version = "3.10"
+python_version = "3.11"
 files = ["src", "examples"]
 warn_unused_ignores = true
 
@@ -62,7 +67,7 @@ ignore_missing_imports = true
 
 [tool.pyright]
 include = ["src", "examples"]
-pythonVersion = "3.10"
+pythonVersion = "3.11"
 typeCheckingMode = "strict"
 reportUnnecessaryTypeIgnoreComment = "error"
 # Each checker honours only its own suppressions, so each must catch the examples' errors itself.

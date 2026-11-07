@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 import psycopg
 from pydantic import BaseModel
@@ -44,9 +44,9 @@ async def charge_order(ctx: ripresa.Context, order: Order) -> Receipt:
     key = ctx.idempotency_key("charge")
     charged = await ctx.step("charge", lambda: charge(order, key), max_attempts=3, timeout=10)
     await ctx.sleep(timedelta(minutes=5))
-    await ctx.sleep_until(datetime(2030, 1, 1, tzinfo=timezone.utc))
+    await ctx.sleep_until(datetime(2030, 1, 1, tzinfo=UTC))
     assert reserved == charged
-    return Receipt(order_id=order.order_id, charged=charged, at=datetime.now(timezone.utc))
+    return Receipt(order_id=order.order_id, charged=charged, at=datetime.now(UTC))
 
 
 @app.task("nightly-report", queue="reports")

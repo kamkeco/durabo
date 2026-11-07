@@ -14,7 +14,6 @@ from __future__ import annotations
 import asyncio
 import os
 import select
-import sys
 import time
 import uuid
 from collections.abc import Mapping, Sequence
@@ -28,18 +27,19 @@ from psycopg_pool import AsyncConnectionPool, ConnectionPool
 
 from ._conn import Limits, connect_kwargs, log
 from ._dberrors import call_async, call_sync
+from ._encryption import Codec, Encryption
 from ._errors import ResultTimeout, RipresaError, ValueProfileError
-from ._migrate import migrate_async, migrate_sync, migration_failed, sql_dir
-from ._profile import MAX_BATCH, RetryPolicy
-from ._sql import CANCEL, ENQUEUE_MANY, TASK, CancelOutcome, TaskInfo, first
+from ._hello import greet, greet_sync
+from ._migrate import LOCK_WAIT, MigrateResult, migrate_dsn, migrate_dsn_async
+from ._profile import MAX_BATCH, RetryPolicy, check_int, check_seconds, check_text
+from ._schedules import Reconciled, Schedule, items, owner_name, reconciled
+from ._sql import CANCEL, ENQUEUE_MANY, RECONCILE_SCHEDULES, SEND, TASK, CancelOutcome, TaskInfo, first
 from ._task import EnqueueItem, SyncTaskRef, Task, TaskDecorator, TaskRef, outcome
+from ._waits import Child, SendResult, message_json, target_json, task_uuid
 from ._work import untracked
 
 if TYPE_CHECKING:
-    if sys.version_info >= (3, 11):
-        from typing import Self
-    else:
-        from typing_extensions import Self
+    from typing import Self
 
     from ._worker import Worker
 
@@ -51,19 +51,38 @@ class App:
     """A Ripresa application: register tasks with ``@app.task``, enqueue, and run workers.
 
     ``dsn`` defaults to ``RIPRESA_DSN``. ``sql_dir`` is where ``migrate()`` reads the engine's
-    SQL files (default: ``RIPRESA_SQL_DIR`` or the repository's ``sql/ripresa``).
+    install files for a database without Ripresa (default: ``RIPRESA_SQL_DIR`` or the package's).
     """
 
     def __init__(
-        self, dsn: str | None = None, *, pool_size: int = 4, sql_dir: str | os.PathLike[str] | None = None
+        self,
+        dsn: str | None = None,
+        *,
+        pool_size: int = 4,
+        sql_dir: str | os.PathLike[str] | None = None,
+        owner: str | None = None,
+        encryption: Encryption | None = None,
+        read_plaintext: bool = False,
     ) -> None:
+        """``owner`` names the application for the schedules it declares (``schedule``): the set
+        ``reconcile_schedules`` makes the database's, which another application's never touches.
+
+        ``encryption`` encrypts every payload, result, step value and message this application
+        stores, end to end (``ripresa.encryption.AesGcmSiv``, or your own ``ripresa.Encryption``),
+        and decrypts what it reads. It then reads encrypted values only, unless ``read_plaintext``:
+        set it while encryption is being turned on, for the values stored before. Every process of
+        the application needs the same keys."""
         resolved = dsn or os.environ.get("RIPRESA_DSN")
         if not resolved:
             raise RipresaError("no database: pass a DSN or set RIPRESA_DSN")
         self.dsn: str = resolved
-        self.pool_size = pool_size
+        self.pool_size = check_int("pool_size", pool_size, 1, MAX_BATCH)
+        self.owner = owner_name(owner)
+        self.codec = Codec(encryption, read_plaintext=read_plaintext)
+        """How values are stored: encrypted or not (``ripresa._encryption``)."""
         self._sql_dir = Path(sql_dir) if sql_dir is not None else None
         self._tasks: dict[str, Task[Any, Any]] = {}
+        self._schedules: dict[str, Schedule] = {}
         self._pool: AsyncConnectionPool[psycopg.AsyncConnection[Any]] | None = None
         self._sync: SyncApp | None = None
 
@@ -93,6 +112,34 @@ class App:
     @property
     def tasks(self) -> Mapping[str, Task[Any, Any]]:
         return self._tasks
+
+    def schedule(self, name: str, task: Task[Any, Any], **definition: Any) -> Schedule:
+        """Declares schedule ``name``, which runs ``task`` on ``cron`` or ``every`` (see
+        ``Schedule`` for the rest); ``task.schedule(name, ...)`` says the same. Checked now, as far as
+        the SDK can. Workers reconcile the declared set at startup, and so does
+        ``reconcile_schedules``: what the code no longer declares is deleted, and an operator's pause
+        stays. Needs ``App(owner=...)``."""
+        if self.owner is None:
+            raise RipresaError("declaring schedules needs the application's name: App(owner=...)")
+        if name in self._schedules:
+            raise RipresaError(f"schedule {name!r} is already declared")
+        if task.name not in self._tasks or self._tasks[task.name] is not task:
+            raise RipresaError(f"schedule {name!r}: its task must be one of this app's (@app.task)")
+        declared = Schedule(name, task, **definition)
+        declared.item(self.codec)  # refused now rather than at the next start
+        self._schedules[name] = declared
+        return declared
+
+    @property
+    def schedules(self) -> Mapping[str, Schedule]:
+        """The schedules this application declares, by name."""
+        return self._schedules
+
+    async def reconcile_schedules(self) -> list[Reconciled]:
+        """Makes this application's schedules in the database exactly the declared ones (core
+        contract, "Schedules (E10)"), as a worker does at startup; returns what happened to each."""
+        listed = items(self.owner, self._schedules, self.codec)
+        return reconciled(await self._rows(RECONCILE_SCHEDULES, (self.owner, Jsonb(listed))))
 
     def worker(self, **settings: Any) -> Worker:
         """A worker for this app's tasks; see ``Worker`` for the settings."""
@@ -132,6 +179,7 @@ class App:
             caller = conn
 
             async def on_caller() -> list[dict[str, Any]]:
+                await greet(caller)  # in the caller's transaction, never committed, never retried
                 cur = caller.cursor(row_factory=dict_row)
                 await cur.execute(sql, params)
                 return await cur.fetchall()
@@ -147,44 +195,74 @@ class App:
                         ended += 1
                         await own.close()  # the pool replaces it; nothing was sent on it
                         continue
+                    await greet(own)  # hello first on every new connection (PYA-B1)
                     cur = own.cursor(row_factory=dict_row)
                     await cur.execute(sql, params)
                     return await cur.fetchall()
 
         return await call_async(on_pool)
 
-    async def migrate(self) -> bool:
-        """Installs the engine when the database has none; returns True if it installed. Raises
-        ``ProtocolMismatch`` when the installed engine doesn't speak this SDK's protocol."""
-        kwargs = connect_kwargs(self.dsn, Limits.for_producer(), "ripresa-migrate")
-
-        async def attempt() -> bool:
-            async with await psycopg.AsyncConnection.connect(self.dsn, autocommit=True, **kwargs) as conn:
-                await conn.execute("set statement_timeout = 0")
-                return await migrate_async(conn, self._sql_dir or sql_dir())
-
-        try:
-            return await call_async(attempt)  # a serialization failure or deadlock reruns it all
-        except psycopg.Error as exc:
-            raise migration_failed(exc) from None
+    async def migrate(
+        self,
+        *,
+        dry_run: bool = False,
+        takeover: bool = False,
+        role: str | None = None,
+        lock_wait: float = LOCK_WAIT,
+        bundle: str | os.PathLike[str] | None = None,
+    ) -> MigrateResult:
+        """Brings the database to this SDK's bundle with the migration loop (core contract, "Upgrades
+        and history (E17)"), as the owner of Ripresa's schemas: installs the engine first into a
+        database without it, then runs every migration the bundle has and the database hasn't, on a
+        connection of its own, closed on every exit. ``dry_run`` says what a run would do and writes
+        nothing. ``role``: connect as a member of the owner and ``SET ROLE`` to it. Another session
+        holding the migration lock is waited for up to ``lock_wait`` seconds, then
+        ``MigrationLockHeld``, with the engine's advice; ``takeover`` ends a stuck session of the
+        owner, or of this login role, instead. ``bundle``: another bundle file than the package's.
+        Raises ``MigrationError`` naming the call or step that failed, ``ProtocolMismatch`` when the
+        result doesn't speak this SDK's protocol."""
+        return await migrate_dsn_async(
+            self.dsn, install_dir=self._sql_dir, bundle=bundle, takeover=takeover, lock_wait=lock_wait,
+            role=role, dry_run=dry_run,
+        )  # fmt: skip
 
     async def enqueue(
         self, task: Task[Any, R], payload: Any, *, conn: psycopg.AsyncConnection[Any] | None = None, **options: Any
     ) -> TaskRef[R]:
-        """``task.enqueue(payload, ...)``; prefer the handle's method, which is type-checked."""
+        """``task.enqueue(payload, ...)``; prefer the handle's method, which is type-checked. ``task``
+        must be this App's (``@app.task``): another App's raises ``ValueProfileError`` naming it."""
+        _own_task(self, task)
         return (await self.enqueue_many([task.item(payload, **options)], conn=conn))[0]
 
     async def enqueue_many(
         self, items: Sequence[EnqueueItem[R]], *, conn: psycopg.AsyncConnection[Any] | None = None
     ) -> list[TaskRef[R]]:
-        """Enqueues all items or none, in one call; returns refs in request order."""
+        """Enqueues all items or none, in one call; returns refs in request order. Each item must be
+        one this App's tasks made (``Task.item``): another App's raises ``ValueProfileError`` naming
+        it (``items[i]``) before any database call, so the batch writes nothing."""
         if not items:
             return []
-        _check_batch(items)
+        _check_batch(items, self)
         rows = await self._rows(ENQUEUE_MANY, (Jsonb([item.to_json() for item in items]),), conn)
         return [
             TaskRef(row["task_id"], bool(row["created"]), self, items[i].task.result_type) for i, row in enumerate(rows)
         ]
+
+    async def send(
+        self, target: Any, topic: str, payload: Any, *, conn: psycopg.AsyncConnection[Any] | None = None
+    ) -> SendResult:
+        """Sends a message on ``topic`` to a task's mailbox from outside any workflow (a webhook, an
+        API handler, another service). ``target`` is a task id, a task reference or a ``Child``, or
+        ``{"queue": ..., "idempotency_key": ...}``, the task holding that key. Returns what the send
+        did, ``delivered`` (it woke the task's waiting receive), ``queued``, ``finished`` (the task is
+        final: nothing is stored) or ``not_found``, and the task it reached. The payload must fit the
+        value profile inside its outcome envelope (1,048,545 bytes, 63 levels). With ``conn`` it runs
+        inside your open transaction: rolling it back unsends the message. ``TaskBound`` (RP003) when
+        the task holds its queue's bound of unconsumed messages. A task reference or a ``Child``
+        another App made raises ``ValueProfileError`` naming ``target``: its task reads messages with
+        that App's encryption, so send with that App. A task id is sent with this App's."""
+        args = _send_args(target, topic, payload, self)
+        return _sent(await self._rows(SEND, args, conn))
 
     async def cancel(self, task_id: uuid.UUID | str) -> CancelOutcome:
         """Cancels a task: at once unless it's running, when its handler is asked to stop."""
@@ -196,13 +274,13 @@ class App:
 
     async def result(self, task_id: uuid.UUID | str, *, timeout: float | None = None, result_type: Any = Any) -> Any:
         """Polls until the task finishes; returns its decoded result or raises."""
-        deadline = None if timeout is None else time.monotonic() + timeout
+        deadline = _deadline(timeout)
         pause = 0.05
         while True:
             info = await self.info(task_id)
             if info is None:
                 raise RipresaError(f"no task {task_id}")
-            finished, value = outcome(info, result_type)
+            finished, value = outcome(info, result_type, self.codec)
             if finished:
                 return value
             if deadline is not None and time.monotonic() >= deadline:
@@ -252,6 +330,7 @@ class SyncApp:
             caller = conn
 
             def on_caller() -> list[dict[str, Any]]:
+                greet_sync(caller)
                 cur = caller.cursor(row_factory=dict_row)
                 cur.execute(sql, params)
                 return cur.fetchall()
@@ -267,53 +346,65 @@ class SyncApp:
                         ended += 1
                         own.close()  # as in App._rows
                         continue
+                    greet_sync(own)
                     cur = own.cursor(row_factory=dict_row)
                     cur.execute(sql, params)
                     return cur.fetchall()
 
         return call_sync(on_pool)
 
-    def migrate(self) -> bool:
-        kwargs = connect_kwargs(self.app.dsn, Limits.for_producer(), "ripresa-migrate")
-        directory = self.app._sql_dir or sql_dir()  # pyright: ignore[reportPrivateUsage]
-
-        def attempt() -> bool:
-            with psycopg.connect(self.app.dsn, autocommit=True, **kwargs) as conn:
-                conn.execute("set statement_timeout = 0")
-                return migrate_sync(conn, directory)
-
-        try:
-            return call_sync(attempt)
-        except psycopg.Error as exc:
-            raise migration_failed(exc) from None
+    def migrate(
+        self,
+        *,
+        dry_run: bool = False,
+        takeover: bool = False,
+        role: str | None = None,
+        lock_wait: float = LOCK_WAIT,
+        bundle: str | os.PathLike[str] | None = None,
+    ) -> MigrateResult:
+        """``App.migrate``, synchronously."""
+        return migrate_dsn(
+            self.app.dsn, install_dir=self.app._sql_dir, bundle=bundle, takeover=takeover,  # pyright: ignore[reportPrivateUsage]
+            lock_wait=lock_wait, role=role, dry_run=dry_run,
+        )  # fmt: skip
 
     def enqueue_many(
         self, items: Sequence[EnqueueItem[R]], *, conn: psycopg.Connection[Any] | None = None
     ) -> list[SyncTaskRef[R]]:
+        """``App.enqueue_many``, synchronously: this App's items only."""
         if not items:
             return []
-        _check_batch(items)
+        _check_batch(items, self.app)
         rows = self._rows(ENQUEUE_MANY, (Jsonb([item.to_json() for item in items]),), conn)
         return [
             SyncTaskRef(row["task_id"], bool(row["created"]), self.app, items[i].task.result_type)
             for i, row in enumerate(rows)
         ]
 
+    def send(self, target: Any, topic: str, payload: Any, *, conn: psycopg.Connection[Any] | None = None) -> SendResult:
+        """Sends a message to a task's mailbox; see ``App.send``."""
+        return _sent(self._rows(SEND, _send_args(target, topic, payload, self.app), conn))
+
     def cancel(self, task_id: uuid.UUID | str) -> CancelOutcome:
         return cast("CancelOutcome", first(self._rows(CANCEL, (_uuid(task_id),))[0]))
+
+    def reconcile_schedules(self) -> list[Reconciled]:
+        """See ``App.reconcile_schedules``."""
+        listed = items(self.app.owner, self.app.schedules, self.app.codec)
+        return reconciled(self._rows(RECONCILE_SCHEDULES, (self.app.owner, Jsonb(listed))))
 
     def info(self, task_id: uuid.UUID | str) -> TaskInfo | None:
         rows = self._rows(TASK, (_uuid(task_id),))
         return TaskInfo.from_row(rows[0]) if rows else None
 
     def result(self, task_id: uuid.UUID | str, *, timeout: float | None = None, result_type: Any = Any) -> Any:
-        deadline = None if timeout is None else time.monotonic() + timeout
+        deadline = _deadline(timeout)
         pause = 0.05
         while True:
             info = self.info(task_id)
             if info is None:
                 raise RipresaError(f"no task {task_id}")
-            finished, value = outcome(info, result_type)
+            finished, value = outcome(info, result_type, self.app.codec)
             if finished:
                 return value
             if deadline is not None and time.monotonic() >= deadline:
@@ -331,6 +422,44 @@ class SyncApp:
 
     def __exit__(self, *exc: object) -> None:
         self.close()
+
+
+# Why an App takes only its own handles, items and references (PY13-B1): what it stores is sealed
+# with its encryption, or left plain without one, and a task reads with its own App's.
+_OWN = "each App stores its values under its own encryption policy"
+
+
+def _own_task(app: App, task: object) -> None:
+    """``App.enqueue``'s ``task``: a handle of this App's, refused before ``Task.item`` seals anything."""
+    if not isinstance(task, Task):
+        raise ValueProfileError("task", "must be a task handle (@app.task)")
+    if task.app is not app:
+        raise ValueProfileError("task", f"belongs to another App: enqueue it with the App that registered it ({_OWN})")
+
+
+def _maker(made: object) -> App | None:
+    """The App a task handle, a task reference or a ``Child`` belongs to; None for anything else."""
+    if isinstance(made, (Task, TaskRef, SyncTaskRef, Child)):
+        return made.app
+    return None
+
+
+def _send_args(target: Any, topic: str, payload: Any, app: App) -> tuple[Any, ...]:
+    """The producer's send's target, topic and payload, checked as the engine would (E06 rule 2). A
+    task reference or a ``Child`` belongs to the App that made it, whose encryption its task reads
+    messages with: another App's is refused (PY13-B1). A task id names no App."""
+    owner = _maker(target)
+    if owner is not None and owner is not app:
+        raise ValueProfileError("target", f"belongs to another App: send to it with the App that made it ({_OWN})")
+    to = target_json(target)
+    check_text("topic", topic, 255)
+    return (Jsonb(to), topic, Jsonb(message_json("payload", payload, app.codec)))
+
+
+def _sent(rows: list[dict[str, Any]]) -> SendResult:
+    row = rows[0] if rows else {}
+    task_id = row.get("task_id")
+    return SendResult(task_id if isinstance(task_id, uuid.UUID) else None, row.get("status", "not_found"))
 
 
 def _found_ended(conn: psycopg.Connection[Any] | psycopg.AsyncConnection[Any]) -> bool:
@@ -366,13 +495,36 @@ def _readable(fd: int) -> bool:
     return bool(readable)
 
 
-def _check_batch(items: Sequence[object]) -> None:
+def _check_batch(items: Sequence[object], app: App) -> None:
+    """``enqueue_many``'s items: 1 to 1,000 of what ``Task.item`` makes (PY-3: the SDK's error), each
+    made by one of ``app``'s tasks, with its encryption (PY13-B1): all checked before any database
+    call, so a batch holding another App's item writes nothing."""
+    if isinstance(items, (str, bytes)) or not isinstance(items, Sequence):  # pyright: ignore[reportUnnecessaryIsInstance]
+        raise ValueProfileError("items", "must be a list of the items Task.item makes")
     if len(items) > MAX_BATCH:
         raise ValueProfileError("items", f"at most {MAX_BATCH} per enqueue_many, got {len(items)}")
+    for i, item in enumerate(items):
+        if not isinstance(item, EnqueueItem):
+            raise ValueProfileError(f"items[{i}]", "must be an item Task.item made")
+        if item.app is None:  # built by hand: no App sealed its payload
+            raise ValueProfileError(f"items[{i}]", "must be an item Task.item made")
+        if item.app is not app or item.task.app is not app:  # pyright: ignore[reportUnknownMemberType]
+            raise ValueProfileError(
+                f"items[{i}]", f"belongs to another App: enqueue it with the App whose task made it ({_OWN})"
+            )
 
 
 def _uuid(value: uuid.UUID | str) -> uuid.UUID:
-    return value if isinstance(value, uuid.UUID) else uuid.UUID(value)
+    """A task id: a ``uuid.UUID`` or its text; ``ValueProfileError`` otherwise (PY-3)."""
+    return task_uuid("task_id", value)
+
+
+def _deadline(timeout: float | None) -> float | None:
+    """When ``result`` stops waiting: ``timeout`` seconds from now, a finite number, 0 or more, at
+    most 100 years; checked before it is converted, so a huge one is refused naming it (PY12-S2)."""
+    if timeout is None:
+        return None
+    return time.monotonic() + check_seconds("timeout", timeout)
 
 
 __all__ = ["App", "SyncApp"]
