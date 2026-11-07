@@ -177,6 +177,101 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  # The CLI's image (cli/Dockerfile): the single executable on a distroless base, for this runner's
+  # platform (linux/amd64). Built twice like the tools image, compared by digest, then built once
+  # more into the local Docker from the first builder's cache and smoke-tested against PostgreSQL.
+  cli-image:
+    name: Build the CLI image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: ripresa
+          POSTGRES_PASSWORD: ripresa
+          POSTGRES_DB: smoke
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U ripresa"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: build
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: rebuild
+          persist-credentials: false
+      - name: Pin build timestamps to the commit
+        run: |
+          echo "SOURCE_DATE_EPOCH=$(git -C build log -1 --format=%ct)" >>"$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/image" "$RUNNER_TEMP/rebuild-image"
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        id: builder
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          builder: ${{ steps.builder.outputs.name }}
+          context: build
+          file: build/cli/Dockerfile
+          no-cache: true
+          push: false
+          sbom: true
+          provenance: mode=max
+          tags: ripresa-cli:dry-run
+          outputs: type=oci,dest=${{ runner.temp }}/image/ripresa-cli.oci.tar,rewrite-timestamp=true
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        id: rebuilder
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          builder: ${{ steps.rebuilder.outputs.name }}
+          context: rebuild
+          file: rebuild/cli/Dockerfile
+          no-cache: true
+          push: false
+          sbom: true
+          provenance: mode=max
+          tags: ripresa-cli:dry-run
+          outputs: type=oci,dest=${{ runner.temp }}/rebuild-image/ripresa-cli.oci.tar,rewrite-timestamp=true
+      - name: Check that the two images are identical, and write the checksums
+        run: |
+          digests=build/.github/scripts/oci-image-digests.sh
+          "$digests" "$RUNNER_TEMP/image/ripresa-cli.oci.tar" >"$RUNNER_TEMP/image/ripresa-cli.digests"
+          "$digests" "$RUNNER_TEMP/rebuild-image/ripresa-cli.oci.tar" >"$RUNNER_TEMP/rebuild-image/ripresa-cli.digests"
+          cat "$RUNNER_TEMP/image/ripresa-cli.digests"
+          if ! diff "$RUNNER_TEMP/image/ripresa-cli.digests" "$RUNNER_TEMP/rebuild-image/ripresa-cli.digests"; then
+            echo "::error::two builds of the CLI image differ, so it isn't reproducible"
+            exit 1
+          fi
+          cd "$RUNNER_TEMP/image"
+          sha256sum ripresa-cli.oci.tar ripresa-cli.digests >SHA256SUMS
+          cat SHA256SUMS
+          ls -l ripresa-cli.oci.tar
+      # Loaded from the first builder's cache, so it's the image just checked.
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          builder: ${{ steps.builder.outputs.name }}
+          context: build
+          file: build/cli/Dockerfile
+          push: false
+          load: true
+          tags: ripresa-cli:dry-run
+      - name: Smoke-test the image (version --json, migrate and doctor)
+        env:
+          RIPRESA_URL: postgresql://ripresa:ripresa@127.0.0.1:5432/smoke
+          RIPRESA_DOCKER_RUN_ARGS: --network host
+        run: build/cli/packaging/smoke.sh image ripresa-cli:dry-run
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-dry-run-cli-image
+          path: ${{ runner.temp }}/image/
+          if-no-files-found: error
+          retention-days: 7
+
   sign:
     name: Sign and attest the packages and the tools image
     needs: [packages, image]

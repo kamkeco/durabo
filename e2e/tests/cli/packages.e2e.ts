@@ -30,6 +30,51 @@ function run(file: string, args: readonly string[], options: { cwd?: string; env
   });
 }
 
+const DOCKERFILE = join(CLI_DIR, 'Dockerfile');
+const HEAVY = process.env.RIPRESA_E2E_HEAVY === '1';
+
+test('CLI slice 7, item 2: the image holds the single executable alone on a distroless base, both bases pinned by digest, no Node or shell at run time', async () => {
+  const text = readFileSync(DOCKERFILE, 'utf8');
+  const froms = [...text.matchAll(/^FROM\s+(\S+)/gm)].map((m) => m[1] ?? '');
+  expect(froms).toHaveLength(2);
+  for (const from of froms) expect(from).toMatch(/@sha256:[0-9a-f]{64}$/);
+  expect(froms[1]).toMatch(/^gcr\.io\/distroless\/cc-debian\d+:nonroot@/);
+  const runtime = text.slice(text.lastIndexOf('\nFROM '));
+  expect(runtime).toContain('COPY --from=build /src/cli/dist/ripresa /usr/local/bin/ripresa');
+  expect(runtime).toMatch(/^ENTRYPOINT \["\/usr\/local\/bin\/ripresa"\]$/m);
+  expect(runtime).not.toMatch(/^(RUN|USER)\b/m);
+  expect(runtime).not.toMatch(/node(?!:)|tini/i);
+  expect(readFileSync(join(CLI_DIR, 'Dockerfile.dockerignore'), 'utf8')).toMatch(/^!scripts\/build-cli\.sh$/m);
+});
+
+/** Whether a Docker daemon answers here. */
+async function dockerReady(): Promise<boolean> {
+  return (await run('docker', ['info', '--format', '{{.ServerVersion}}'])).code === 0;
+}
+
+test('CLI slice 7, item 2 (heavy): the image built from the checkout runs version --json, migrate and doctor against the test database', { timeout: 900_000, skip: HEAVY ? false : 'RIPRESA_E2E_HEAVY=1 builds the image' }, async ({ db }) => {
+  if (!(await dockerReady())) {
+    expect(process.env.CI, 'CI runs this test where Docker is available').toBeUndefined();
+    return;
+  }
+  const tag = `ripresa-cli:e2e-${process.pid}-${Date.now()}`;
+  try {
+    const built = await run('docker', ['build', '-q', '-f', DOCKERFILE, '-t', tag, join(CLI_DIR, '..')]);
+    expect(built.code, built.stderr).toBe(0);
+    // Docker Desktop and Rancher Desktop reach the host's loopback as host.docker.internal; on Linux
+    // the container shares the host's network.
+    const url = new URL(db.directUrl);
+    const desktop = process.platform === 'darwin';
+    if (desktop && (url.hostname === '127.0.0.1' || url.hostname === 'localhost')) url.hostname = 'host.docker.internal';
+    const smoke = await run(SMOKE, ['image', tag], { env: { RIPRESA_URL: url.toString(), RIPRESA_DOCKER_RUN_ARGS: desktop ? '' : '--network host' } });
+    expect(smoke.code, smoke.stdout + smoke.stderr).toBe(0);
+    expect(smoke.stdout).toContain('image: migrate and doctor passed');
+  } finally {
+    await run('docker', ['image', 'rm', '-f', tag]);
+  }
+});
+
+
 async function withTemp<T>(fn: (dir: string) => Promise<T>): Promise<T> {
   const dir = mkdtempSync(join(tmpdir(), 'ripresa-packages-'));
   try {

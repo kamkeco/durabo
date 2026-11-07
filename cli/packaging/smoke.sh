@@ -50,7 +50,7 @@ case $kind in
   image)
     extra=()
     read -r -a extra <<<"${RIPRESA_DOCKER_RUN_ARGS---network host}"
-    run=(docker run --rm "${extra[@]}" -e RIPRESA_URL "$artifact")
+    run=(docker run --rm ${extra[@]+"${extra[@]}"} -e RIPRESA_URL "$artifact")
     ;;
   *)
     echo "smoke.sh: unknown package kind $kind (npm, wheel or image)" >&2
