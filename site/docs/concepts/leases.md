@@ -18,7 +18,11 @@ and retried, and the lost lease counts as a failed attempt
 
 A claim whose reply came late runs nothing: before the handler's first line the worker checks that
 at least half of the lease is left, and drops the task otherwise, to be recovered when its lease
-runs out ([a late claim mints a lease that runs from when it took the task](../../../e2e/tests/claims/late.e2e.ts)).
+runs out
+([a claim reply that arrives with less than half the lease left is dropped unrun and not released: its lease runs out, then the task is recovered (PY-4)](../../../e2e/tests/sdk-python/late-claim.e2e.ts)).
+The worker counts the lease from when it sent the claim; the engine's lease runs from when the claim
+took the task, which is never earlier, so the worker's count errs on the safe side
+([a late claim mints a lease that runs from when it took the task](../../../e2e/tests/claims/late.e2e.ts)).
 
 ## Fencing
 
