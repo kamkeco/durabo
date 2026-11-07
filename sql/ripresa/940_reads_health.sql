@@ -194,8 +194,9 @@ end $$;
 -- to 3,600,000), and of those the draining ones finish their tasks and claim no more; the silent
 -- ones are registered but weren't seen within p_live_ms, though within p_stale_ms (p_live_ms to
 -- 7 days), most recently seen first; the stale ones weren't seen for p_stale_ms, registrations
--- that processes since gone left behind (nothing deletes registrations; a live worker's next
--- heartbeat registers it again), oldest first. Each range is read to 1,001 entries at most, so
+-- that processes since gone left behind, oldest first, each with deleted_at: when retention
+-- deletes it, at its first call after retention_worker_ms() (a week) from last_seen_at
+-- (430_tick_retention.sql; a live worker's next heartbeat registers it again). Each range is read to 1,001 entries at most, so
 -- each count stops at 1,000 (capped), and each list holds p_limit (1 to 100) workers, as
 -- list_workers shows them but without running. Returns {"live": {"count", "capped"}, "draining",
 -- "silent", "stale": {"count", "capped", "workers"}}; draining counts among the live entries read,
@@ -244,6 +245,7 @@ begin
     'draining', v_draining,
     'silent', v_silent,
     'stale', jsonb_build_object('count', least(cardinality(v_ws), v_cap), 'capped', cardinality(v_ws) > v_cap,
-      'workers', to_jsonb(array(select ripresa.cli_worker_item(w, v_now, p_live_ms, '{}') - 'running'
+      'workers', to_jsonb(array(select (ripresa.cli_worker_item(w, v_now, p_live_ms, '{}') - 'running')
+                                  || jsonb_build_object('deleted_at', ripresa.iso(ripresa.add_ms_saturating(w.last_seen_at, ripresa.retention_worker_ms())))
                                 from unnest(v_ws[1:p_limit]) as w))));
 end $$;
