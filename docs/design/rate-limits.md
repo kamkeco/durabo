@@ -70,8 +70,9 @@ concurrency key.
   costs `burst` rows a bucket (a million for a large one), an indexed `ready_at` updated by every
   start (no HOT), and rows recycle from when they were spent, not when they were due, so a claim
   `δ` late loses `δ/(burst·T)` of the rate (0.5% at 5 ms on a 1 s cycle) unless they keep their
-  schedule, which then breaks the sliding window. Section 5 measures whether one row is enough; it
-  is, so the rows stay a 1.x option behind the same settings.
+  schedule, which then breaks the sliding window. Section 5 measures whether one row is enough: it
+  isn't above a few hundred starts a second, so a fast bucket is split into at most 8 GCRA shards,
+  each still one value, which spreads claims as token rows would at 8 rows instead of `burst`.
 - *A sliding-window log* (at most N starts in any interval): exact per window, but it is a slot
   limit whose slots free themselves after the interval, and loses throughput to every late claim
   (the slot recycles from its use). E09 asks for token buckets.
@@ -197,7 +198,8 @@ is what is ready of it) and moves on.
 
 ## 4. Isolation and the Snapshots rule
 
-**Decision.** The bucket row is the witness of every decision on it (contract section 3): every
+**Decision.** The bucket row (each shard's, section 5; `held_due`'s decisions on shard 0's) is the
+witness of every decision on it (contract section 3): every
 take, park and admission locks it `FOR NO KEY UPDATE SKIP LOCKED` and decides from the version the
 lock returns, and every one of them writes it.
 
@@ -241,3 +243,188 @@ lock returns, and every one of them writes it.
   level, only slower; refusing would break claims made inside applications' transactions.
 - *An advisory lock per bucket* instead of the row lock: it orders transactions but leaves a stale
   snapshot as it was (section 3), so RR would still need the row's `40001`.
+
+## 5. Hot keys
+
+**Decision: shard a fast bucket.** One row serialises every take on it from the take to the claim's
+commit, and a claim that finds it locked passes over the head. Measured (below), one row holds
+about 1,000 starts a second under 8 claimers and collapses to about 400 under 32, against 1,500 to
+2,000 for the same key without a rate. So a bucket has `S = clamp(ceil(r / 100), 1, least(8,
+burst))` shards, `r` its rate per second: one row up to 100 starts a second, 8 from 700. Each shard
+is a GCRA bucket of its own with `T·S` and a share of the burst (the shares sum to `burst`, none
+below 1), so the bound is the sum of theirs, `(b − a)/T + burst`, exactly the unsharded one.
+
+- A take tries the shards from a per-backend offset (`pg_backend_pid() % S`), each `FOR NO KEY
+  UPDATE SKIP LOCKED`, and takes the first with a token: at most `S` probes. All locked or empty with
+  one locked: the head is left ready. All empty and none locked: the task is parked.
+- `held_due` lives on shard 0: a park holds every shard (it looked at them all), and the job and
+  path 2's clearing lock shard 0, so section 3's stranding argument holds on shard 0's lock. The
+  no-overtaking check reads shard 0's `held_due` as the claim's lock or plain read returns it, a
+  hint. Room is the sum of the tokens of the shards the job could lock (a locked one counts 0).
+- `S` follows the settings, read when the claim starts; shards past `S` are ignored, and a shard
+  made later starts full, which a change of rate allows anyway (section 1).
+- Measured, never-binding rate, one key, claim(1) and complete, `:55442` (section 6): 8 shards
+  give 1,309 tasks/s under 8 claimers (76% of no rate) and 1,456 under 32 (90%), against 1,053 and
+  366 for one row.
+
+**What `FlowRates` covers:** one shard. Shards are independent buckets, so their bound is the sum of
+the modelled one's; their shared `held_due` on shard 0 is the modelled bucket's row. Not measured:
+the Done-when's accuracy with shards (the prototype's sharded take has no park or admission); the
+build measures it (section 10).
+
+**Also in the build:** a claim that finds a bucket busy remembers it for the rest of its transaction
+(a transaction-local setting, as `ripresa.flow_paid` is) and passes over that bucket's later heads
+without trying its rows; with 32 claimers the 66% of empty claims above each locked up to 100 heads
+of the hot key before giving up.
+
+**Alternatives.** *One row* (measured: enough below about 200 starts a second under 8 claimers, the
+Done-when's shape at 200; not above). *Token rows* (section 1). *Waiting on the bucket row* with a
+short `lock_timeout`: a claim would wait for a claim made inside an application's transaction, and
+catching the timeout costs a subtransaction a head.
+
+## 6. Costs
+
+Prototype: `/tmp/flowrates/proto.sql` and `bench_rates.py` on `ws/flow-r4`'s engine (`ab19c71`),
+the bucket and the take as sections 1 to 4 have them, settings in a side table, the take called by a
+redefined `flow_claim` after the slots; each run in a fresh database `flowrates_*` on `:55442`
+(PostgreSQL 17, durable settings) under the bench lock, dropped after. Load average 8 to 39 during
+the runs (117 in one, marked), a shared machine: indicative only.
+
+| Measure | Result |
+|---|---|
+| claim(1) buffers, rolled back, median of 9 | no key 43; a key with a slot limit 60; a key with a slot limit and a rate 71 (+11: the bucket's lock, read and update, the task's `held_by`; the prototype's settings probe included, which the design reads from the queue's row) |
+| a queue without a rate | nothing: the claim tests two columns of the queue's row it already read |
+| hot key, never-binding rate, 8 claimers (two runs) | 904 and 1,053 tasks/s (p50 4.1 and 3.9 ms) against 2,012 and 1,715 without (p50 1.5, 1.8) |
+| hot key, 32 claimers | 401 and 366 tasks/s, 66% empty claims (p50 13.5, 15.1 ms) against 1,489 and 1,615 |
+| hot key, 8 shards | 1,309 (8 claimers), 1,456 (32; 1.6% empty) |
+| a binding rate, 8 workers, 200/s, burst 200, 120 s, backlog held | 21,598 starts in the 108 s window after 10 s of warm-up, of 21,600 (99.99%); 179 to 220 a second; the bound never exceeded (every 1 s sliding window checked) |
+| 50/s, burst 5, 8 workers, 120 s (backlog ready, parked by claims) | 5,386 of 5,400 (99.74%), 45 to 53 a second |
+| 800/s, one row, 8 workers | 45% (backlog held) and 22% (ready): above one row's ceiling under load |
+| 200/s, one row, 32 workers | 73% (load 117) and 67%: the hot-key collapse above |
+| 200/s, one row, 8 workers, backlog ready | 95.8%: the claims spent the first seconds parking 33,000 ready tasks, 100 a claim (section 3's one-time cost) |
+
+- **The idle tick:** the `flow` job adds one index-head probe (`flow_rates_due`'s head) inside its
+  existing early exit, which `flow_sweep.active` already skips on installs without flow settings
+  (`put_queue` sets it for a rate too): 0 buffers without flow control, about 2 with a limit.
+- **The `flow` job with rates:** one probe for its due time; per due bucket a lock, the room's three
+  probes (admitted, held, the shards' rows), and its admissions; 100 buckets a call, so its cost
+  follows the buckets due, not those that exist. The visit (path 3) adds a probe of `flow_rates` per
+  held limit it visits.
+- **Enqueue:** a plain read of shard 0's `held_due` for a task under a rate (one probe).
+- **Vacuum:** a take is a HOT update of a narrow row; `flow_rates` gets the slots' autovacuum
+  settings (500 dead rows, no scale factor).
+
+## 7. The model
+
+`specs/FlowRates.tla` (16 checks, about 2 minutes; specs/README.md has its row). It models one
+bucket in GCRA form on a finite clock, claims as three steps (the task's lock and, under
+REPEATABLE READ, the snapshot; the bucket's lock and read; the decision at the clock's current time
+and the commit), claims that die between them, attempts that end in a retry, release or lost lease,
+enqueue's unlocked hold, and the three admission paths.
+
+- **Properties:** `StartsWithinRate` (in every window `[a, b]` at most `(b − a)/T + B` starts:
+  the guarantee, checked on the starts' own times); `TokensBounded` (tokens never above the burst
+  nor below zero); `HeldEventuallyRuns` (liveness, in `FlowRatesLive`, where the clock never stops:
+  at its end the bucket's times move back instead).
+- **Witnesses:** a task held, the spending claim admitting (`NeverClaimAdmits`), a burst at one
+  instant, a retry started, the rate's bound reached exactly, a REPEATABLE READ claim reaching the
+  lock with a stale snapshot, and a task held with no due time (`NeverStrandedHeld`, burst 1).
+- **Broken variants, each caught:** `UnlockedRefill`, `NoSpend` (a retry's start spends nothing)
+  and `StaleSnapshot` → `StartsWithinRate`; `NoVisit` (no path 3) → `HeldEventuallyRuns`.
+- **TLC runs** (host JDK 21, 2 workers, `scripts/check-tla.sh --module FlowRates`): `FlowRates`
+  384,495 states 12 s, `FlowRatesB1` 237,967 / 11 s, `FlowRatesRR` 377,499 / 13 s, `FlowRatesLive`
+  222,004 / 39 s; every witness reached, every broken variant caught: all 16 checks behaved as
+  expected. Larger bounds (3 tasks, clock 0..5; Live with 2 claimers) didn't finish in 10 minutes.
+- **The proof of the bound** for takes in lock order with any timestamps (`FlowRates` checks it on
+  small bounds): after takes 1..k, `tat_k ≥ t_j + (k − j + 1)·T` for each `j ≤ k` (induction on
+  `tat_k = max(tat_{k−1}, t_k) + T`). Let `m` takes have times in `[a, b]`, `j` the first and `k`
+  the last of them in lock order; takes `j..k−1` include `m − 1` of them, so
+  `tat_{k−1} ≥ t_j + (m − 1)·T`, and take `k` was allowed: `tat_{k−1} ≤ t_k + (B − 1)·T`. So
+  `(m − 1)·T ≤ t_k − t_j + (B − 1)·T ≤ (b − a) + (B − 1)·T`, and `m ≤ (b − a)/T + B`.
+- **Not modelled:** shards (section 5), FIFO among held tasks, slot limits beside the rate (a slot
+  refusal touches no bucket), the queue's own bucket beside a key's (two independent buckets, each a
+  model), and changes of the settings (section 1's transient).
+
+## 8. Visibility
+
+- **`flow_status`** gains rows of `kind` `rate`, one per bucket of the queue (the queue's own first,
+  then keys in order): `max_running` = `rate_limit`, `in_use` = the tokens spent and not yet
+  refilled (`burst − tokens(now)`), `held` = the tasks it holds, and new columns `rate_interval_ms`,
+  `burst`, `next_token_at` (`tat − (burst − 1)·T` when no token is left, else NULL), NULL on other
+  kinds. Read without a lock, as of the statement: an operator's call.
+- **E18's metrics** (observability.md, 2.1): T20 and T21 are counted already with their limit's
+  kind; a hold for a rate counts as `held` with `reason = 'rate'`, and the scrape adds a gauge
+  `ripresa_rate_tokens{queue, key}` only for buckets with held tasks (bounded by the job's due set,
+  not by keys).
+- **`explain(task)`** for a task held by a bucket: `held by key K's rate limit: N per I ms, burst B,
+  next token at T` (the queue's own: `held by queue Q's rate limit`), from `next_token_at`; for an
+  admitted one, `admitted by key K's rate limit at T, waiting for a claim`.
+
+## 9. The SDKs and the CLI
+
+- **Python** (`put_queue` options, and its typed `QueueOptions`): `rate_limit`, `rate_interval_ms`,
+  `rate_burst` and the three `_per_key`; a `RateLimit(limit, per=timedelta(seconds=1), burst=None)`
+  helper that maps to them. TypeScript the same in camel case (`rateLimit: {limit, perMs, burst}`).
+  Both read the new columns back.
+- **CLI:** `ripresa queues set Q --rate 100/s [--burst 200] [--rate-per-key 10/min]` (units `ms`,
+  `s`, `min`, `h`, mapped to `rate_limit` and `rate_interval_ms`), `--no-rate`; `queues show` and
+  `flow status` print the rate rows.
+- **Doctor:** warns when `rate_burst` is below a tenth of a second's rate (`q` of section 3: tokens
+  may be lost between admissions when idle), when a rate is set on a queue whose workers claim inside
+  their own transactions at REPEATABLE READ (from `pg_stat_activity`: busy buckets raise `40001`),
+  and when a bucket has held tasks and no `held_due` for longer than a minute (path 3 not running:
+  `tick` not called).
+- No new SQLSTATE: a held task is not an error. SDKs need nothing new to claim: rate-held tasks are
+  never returned, and admitted ones are ordinary ready tasks.
+
+## 10. Tests
+
+- **The Done-when, outside the default suite** (`RIPRESA_E2E_HEAVY=1`, e2e/tests/flow/rates-heavy.e2e.ts,
+  and bench/flow_rates.py for the same on `:55442`): 8 worker processes (the workbench's `procs`),
+  a queue at N = 200 a second (burst 200) on one key and on the queue's own limit, demand above the
+  rate throughout (a backlog of 1.5 × 600 × N, held from the start, plus 50 a second enqueued), real
+  clock, 10 minutes. Asserts: starts by `attempts.started_at` in the 600 s window between `0.99 ·
+  600·N` and `600·N + burst`; every 1 s sliding window at most `N + burst`; no task held without a
+  due time at the end. Then again at 1,000 a second (5 shards) and with 32 workers.
+- **Default suite, test clock (`ripresa.fake_now`), e2e/tests/flow/rates.e2e.ts:**
+  - burst then rate: with N 10 a second and burst 5, 20 ready tasks: 5 claimed at once, then none
+    until the clock moves 100 ms, then one each 100 ms; the starts' times satisfy the bound;
+  - spending: a retry, a release, a lost lease (the reaper) and `continue_as_new` each make the next
+    claim spend one more; a claim rolled back spends none (`tat` unchanged);
+  - held, not retried: the 6th task is `held` with `held_by` the bucket, absent from `tasks_ready`,
+    and claims don't see it (buffers unchanged behind 10,000 held, 1,000,000 with HEAVY);
+  - admission: `tick` at `held_due` admits `q` tasks; a claim spending a token admits the room
+    after it; `tick`'s `due_in_ms` is the bucket's due time;
+  - no overtaking: a task enqueued while the bucket holds tasks is held at once; a ready one a claim
+    finds then is parked, not started;
+  - stranding: enqueue's hold racing the job's clearing (two sessions, the job between enqueue's read
+    and commit) is admitted by the next visit;
+  - both limits: a task under a slot limit and a rate is parked by the slot without spending a
+    token; under both rates, parked by the queue's own first;
+  - isolation: a claim at REPEATABLE READ whose snapshot predates another's take raises `40001`, at
+    READ COMMITTED it decides from the new `tat`; `put_queue` changing a rate at REPEATABLE READ
+    succeeds and the next claim uses it;
+  - settings: validation (`22023` for interval or burst without a rate, out of range), removal (the
+    job admits the bucket's held tasks and drops the row), `flow_status`'s rate rows and
+    `explain`'s text;
+  - hot key: 8 claimers in-process on a sharded bucket (`S` = 8 at 1,000 a second) never exceed the
+    bound (the property, not the throughput);
+  - costs: claim plans stay index probes (E04's guard), a queue without a rate reads the same
+    buffers as before, the idle `flow` job within the existing bound.
+- The access matrix and `check-sql` for the changed functions; no new public function (rates
+  ride `put_queue`, `flow_status` and `explain`).
+
+## 11. The build plan
+
+One builder, flow control's owner (files `750`–`799`), three rounds, each reviewed by GPT-6 Astra.
+
+| Round | Files | What | Tests |
+|---|---|---|---|
+| 1: the bucket and the claim | `sql/ripresa/780_flow_rates.sql` (new: `flow_rates`, its shards, the take, the park, path 2), `755_flow_claim.sql` (`flow_claim` calls the take after the slots), `100_queues.sql` (the six options and columns; outside 750–799, 30 lines, agreed with the queue's owner), `200_claim.sql` (none expected: `flow_claim`'s return already parks or leaves ready) | sections 1, 2, 4, 5 | rates.e2e.ts's burst, spending, isolation, both-limits, hot-key; claims' plan guard |
+| 2: holding and admission | `760_flow_tick.sql` (path 1, path 3 in the visit, the due time, retiring buckets of removed settings), `755_flow_claim.sql` (`flow_enqueue_hold` reads `held_due`), `770_flow_status.sql` | section 3 | held, admission, no overtaking, stranding, removal, idle tick; FlowRates against the SQL |
+| 3: visibility, SDKs, CLI, the Done-when | `770_flow_status.sql`, E18's `explain` (with its owner), `sdk/python`, `sdk/typescript`, the CLI, doctor, `bench/flow_rates.py`, rates-heavy.e2e.ts | sections 8 to 10 | the heavy run's numbers; both SDKs' option tests |
+
+Each round updates the contract's "Flow control (E09)" (the draft paragraph becomes the section
+"Rate limits" inside it), `docs/spec/state-machine.md` (T20's reason `rate`, T21 by a bucket), I7's
+text in `docs/spec/invariants.md` (a rate's bound as I7(4)), and the bench gate's baseline if the
+idle tick moves.
