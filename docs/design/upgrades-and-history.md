@@ -2059,7 +2059,8 @@ each start live (pending), in its bucket or in `history_from`'s, every combinati
 budget, a task budget or a root's tree budget, kept or not, `row_delete` or not (always for an
 owner); job 72, the keep-move with the owner's pin, the cursor's one-row batches with the mark
 and its last batch deleting the task, budgets and pin, Resume and a second final transition, and
-each of three buckets' retiring and detach as separate steps (4,560 states). Invariants: no
+each of three buckets' retiring and detach as separate steps (round 5: 4,560 states; round 6:
+19,728, below). Invariants: no
 history left once the task is gone (`NoOrphanHistory`, Astra's `orphan_live_checkpoints`), no
 budget outliving its owner (`NoOrphanBudget`, `orphan_owned_budgets`), the pin naming the owner's
 bucket (`PinFollowsTask`), a descendant finding its root's tree budget (`TreeHeld`),
@@ -2074,6 +2075,24 @@ history, such a task drained by the cursor and its bucket gone after, an owner's
 holding its bucket, an owner deleted over batches, a kept owner moved with its pin, a root kept
 by a descendant then deleted, a resumed owner finishing again with its pin, and a task without
 a budget going with its bucket after job 72 moved its pending rows.
+
+**Round 6 (Astra's B1-R5).** The retiring is two steps (P2, step 4): a statement that locks the
+bucket's row, then a later one that checks every pin on a fresh snapshot and retires or refuses,
+releasing the lock. Every writer that updates the bucket's row (the keep-move out of it, a batch
+out of `history_from`, Resume) waits while a retiring holds it, and the newest bucket seals only
+once no live task may finish into it, after which nothing finishes or keep-moves into it (19,728
+states; `RetireCursorLive` still checks `AllRetired`, with strong fairness for job 72 and the
+keep-move, which a refused retiring's lock disables for a step). Broken variant caught:
+`OneStatement`, round 5's single statement deciding on a snapshot taken before its lock, with
+round 5's late budget committing between the two, violates `NoOrphanBudget` in 5 states with
+Astra's trace: the snapshot sees `b2` free, the late budget pins `b2` and commits, the statement
+locks the row and retires `b2`, the detach takes the task and leaves its budget. Two controls
+pass: `LateLocked`, the late writer kept with the lock-then-check order (27,368 states), and
+`StaleNoLate`, round 5's single statement with only the writers round 6 keeps (29,460 states), so
+the late budget was the only writer the single statement missed and the two statements are
+defence in depth. New witnesses: a retiring holding the row while a pin names the bucket
+(`NeverLockedWithPin`), and, in `LateLocked`, a retiring holding the row of the bucket the late
+budget pinned (`NeverLateRefused`).
 
 ### P4. The migration loop
 
