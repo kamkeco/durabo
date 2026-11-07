@@ -9,6 +9,8 @@
 -- The history layout's twins (E17, 070_history.sql) gain every column their live tables gained
 -- after them, so the move copies whole rows.
 select ripresa.history_mirror();
+-- And every public entry starts with the move's marker empty (P1, S2).
+select ripresa.history_reset_entries();
 
 -- PUBLIC can use nothing in Ripresa's schemas: no schema, no table, no function. Clients reach
 -- the API only through the roles configure_grants (960_roles.sql) maps onto their own roles.

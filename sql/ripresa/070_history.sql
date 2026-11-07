@@ -355,12 +355,345 @@ alter table ripresa.finished_overflow add primary key (id);
 create index finished_overflow_parent on ripresa.finished_overflow (parent_id);
 
 -- The first two members; E06's messages and wait results join in 500_waits.sql, E22's five with
--- E22's engine. Attempts by epoch, checkpoints by seq.
-select ripresa.history_add_member('ripresa.attempts', 'finished_attempts', '{epoch}', 'stored_size', 'rows', 10);
+-- E22's engine. Checkpoints by seq; attempts by epoch, last: the move stops at the first member it
+-- leaves rows of, so a checkpoint left pending always has its attempt beside it in the live tables.
 select ripresa.history_add_member('ripresa.checkpoints', 'finished_checkpoints', '{seq}', 'stored_size', 'rows', 20);
+select ripresa.history_add_member('ripresa.attempts', 'finished_attempts', '{epoch}', 'stored_size', 'rows', 90);
 
 -- The install's buckets, from today to the horizon.
 select ripresa.history_ensure_buckets(clock_timestamp());
 
--- Off until the move is in place (P1: every final transition moves its task in its transaction).
-alter table ripresa.tasks disable trigger tasks_final_moved;
+-- The move (P1). ------------------------------------------------------------------------------
+
+-- A table's columns as a list for a statement: every column, or (p_insertable) those an INSERT may
+-- name, without generated ones. In column order, so a list of ripresa.tasks' columns read from a
+-- twin builds a ripresa.tasks row.
+create function ripresa.history_columns(p_rel regclass, p_insertable boolean) returns text
+language sql stable
+as $$
+  select string_agg(format('%I', a.attname), ', ' order by a.attnum)
+  from pg_catalog.pg_attribute as a
+  where a.attrelid = p_rel and a.attnum > 0 and not a.attisdropped and (not p_insertable or a.attgenerated = '')
+$$;
+
+-- The transaction-local marker (P1, S2): the id of the task the internal move code is moving, so
+-- the retention guard lets its delete through. Only history_move_out and history_move_back set it;
+-- every public entry starts with it empty (SET ripresa.moving TO '', 990_finish.sql).
+create function ripresa.history_moving(p_id uuid) returns void
+language sql
+as $$ select set_config('ripresa.moving', coalesce(p_id::text, ''), true) $$;
+
+-- At REPEATABLE READ or SERIALIZABLE, a final transition whose snapshot predates a closing (P2,
+-- step 2) gets 40001; READ COMMITTED reads nothing.
+create function ripresa.history_check_signal() returns void
+language plpgsql
+as $$
+begin
+  if current_setting('transaction_isolation') in ('repeatable read', 'serializable')
+     and coalesce(pg_sequence_last_value('ripresa.bucket_signal'), 0) <> (select a.signal from ripresa.bucket_ack as a) then
+    raise exception using errcode = '40001',
+      message = 'a history bucket closed after this transaction''s snapshot: retry the transaction';
+  end if;
+end $$;
+
+-- Moves rows of a member from one table to another, oldest first by its ordering key, while the
+-- rows moved total at most p_bytes and p_rows (P1, step 5); p_bucket_at, when given, is the twin's
+-- partition key. Returns the rows and bytes moved, and the rows the task had there.
+create function ripresa.history_move_rows(
+  p_task_id uuid, p_from regclass, p_to regclass, p_bucket_at timestamptz, p_bytes bigint, p_rows int,
+  out o_rows int, out o_bytes bigint, out o_had int)
+language plpgsql
+as $$
+declare
+  v_member record;
+  v_size text;
+  v_keys text;
+  v_cols text;
+begin
+  select h.size_column, h.order_key into v_member from ripresa.history_tables as h
+  where h.live = p_from or h.twin = p_from;
+  v_size := v_member.size_column;
+  v_keys := (select string_agg(format('x.%I', u.k), ', ' order by u.n) from unnest(v_member.order_key) with ordinality as u(k, n));
+  if p_bucket_at is not null then
+    -- Out: every live column, and the partition key.
+    v_cols := ripresa.history_columns(p_from, false);
+    execute format('with r as (select x.ctid as c, sum(x.%I) over w as s, row_number() over w as n from %s as x '
+                   'where x.task_id = $1 window w as (order by %s)), '
+                   'm as (delete from %s as l using r where l.ctid = r.c and r.s <= $2 and r.n <= $3 returning l.*), '
+                   'i as (insert into %s (%s, bucket_at) select %s, $4 from m returning %I) '
+                   'select (select count(*) from i)::int, (select coalesce(sum(%I), 0) from i)::bigint, (select count(*) from r)::int',
+                   v_size, p_from, v_keys, p_from, p_to, v_cols, v_cols, v_size, v_size)
+    into o_rows, o_bytes, o_had using p_task_id, p_bytes, p_rows, p_bucket_at;
+  else
+    -- Back: every column the live table takes, whatever the bound (Resume moves all).
+    v_cols := ripresa.history_columns(p_to, true);
+    execute format('with m as (delete from %s as f where f.task_id = $1 returning f.*), '
+                   'i as (insert into %s (%s) overriding system value select %s from m returning 1) '
+                   'select count(*)::int from i', p_from, p_to, v_cols, v_cols)
+    into o_rows using p_task_id;
+    o_had := o_rows;
+  end if;
+end $$;
+
+-- The bound of a final transition's move (P1, step 5): 1 MiB and 500 rows over every member.
+create function ripresa.history_move_bytes() returns bigint language sql immutable as $$ select 1048576::bigint $$;
+create function ripresa.history_move_rows_max() returns int language sql immutable as $$ select 500 $$;
+
+-- Where a final task goes (P1, step 3): the open bucket holding p_expire_at, else the first open one
+-- after it, with bucket_at raised to its start; else the overflow table (bucket 0).
+create function ripresa.history_route(p_expire_at timestamptz, out o_bucket bigint, out o_bucket_at timestamptz,
+  out o_hi timestamptz)
+language sql stable
+as $$
+  select coalesce(b.id, 0), greatest(b.lo, p_expire_at), b.hi
+  from (select) as one
+  left join lateral (select x.id, x.lo, x.hi from ripresa.history_buckets as x
+                     where x.state = 'open' and x.hi > p_expire_at order by x.hi limit 1) as b on true
+$$;
+
+-- Moves final task p_id out of ripresa.tasks (P1, steps 2 to 6), in the transaction of its final
+-- update, under its row lock: the bucket signal, the route, row_delete with its due entry and the
+-- fence's registration, the history within the bound (the rest pending, for job 72), the task row
+-- with its reservation's bucket and, for a final parent with a cascade pending, its side row; then
+-- the delete, which the retention guard lets through by the marker and E18's delete trigger skips
+-- (a final row). Called by tasks_final_move, so every final transition moves its task.
+create function ripresa.history_move_out(p_id uuid) returns void
+language plpgsql
+as $$
+declare
+  v_task record;
+  v_route record;
+  v_row_delete boolean;
+  v_fence timestamptz;
+  v_signal bigint;
+  v_target regclass;
+  v_cols text;
+  v_member record;
+  v_moved record;
+  v_bytes bigint := ripresa.history_move_bytes();
+  v_rows int := ripresa.history_move_rows_max();
+  v_pending boolean := false;
+begin
+  select t.id, t.queue, t.expire_at, t.finished_at, t.idempotency_key, t.cascade_pending,
+         (select q.retention_ms from ripresa.queues as q where q.name = t.queue) as retention_ms
+  into v_task from ripresa.tasks as t where t.id = p_id and t.state in ('succeeded', 'failed', 'cancelled');
+  if v_task.id is null then
+    return;
+  end if;
+  perform ripresa.history_check_signal();
+  v_route := ripresa.history_route(v_task.expire_at);
+  -- B, "Retention per queue inside a bucket": it leaves by the cursor when its bucket ends more
+  -- than its queue's own width after its expiry; an overflow task always does.
+  v_row_delete := v_route.o_bucket = 0 or v_route.o_hi - v_task.expire_at > make_interval(days => greatest(1, -floor(
+    -coalesce(v_task.retention_ms, 0)::numeric / 86400000 / (ripresa.history_cap() - 2))::int));
+  if v_row_delete then
+    insert into ripresa.retention_due (expire_at, task_id) values (v_task.expire_at, p_id) on conflict do nothing;
+    -- The registration (B, "The horizon").
+    select c.published_fence, c.signal into v_fence, v_signal from ripresa.retention_cursor as c;
+    if v_task.expire_at <= v_fence
+       or (current_setting('transaction_isolation') in ('repeatable read', 'serializable')
+           and coalesce(pg_sequence_last_value('ripresa.retention_signal'), 0) <> v_signal) then
+      insert into ripresa.retention_deferred (task_id, recheck_at) values (p_id, ripresa.fence_now())
+      on conflict (task_id) do update set recheck_at = least(ripresa.retention_deferred.recheck_at, excluded.recheck_at);
+    end if;
+  end if;
+  -- task and tree budgets' pins (budget_owners) come with E22's budgets, which don't exist yet.
+  perform ripresa.history_moving(p_id);
+  if v_route.o_bucket > 0 then
+    for v_member in select m.live, m.twin from ripresa.history_members() as m loop
+      v_moved := ripresa.history_move_rows(p_id, v_member.live, v_member.twin, v_route.o_bucket_at,
+                                           greatest(v_bytes, 0), greatest(v_rows, 0));
+      v_bytes := v_bytes - v_moved.o_bytes;
+      v_rows := v_rows - v_moved.o_rows;
+      if v_moved.o_had > v_moved.o_rows then
+        -- Once a member leaves rows, the later ones stay whole in the live tables (job 72 moves
+        -- them in the same order), so nothing is moved ahead of what it belongs to.
+        v_pending := true;
+        v_bytes := 0;
+        v_rows := 0;
+      end if;
+    end loop;
+    v_target := 'ripresa.finished';
+  else
+    v_target := 'ripresa.finished_overflow';
+  end if;
+  v_cols := ripresa.history_columns('ripresa.tasks', false);
+  execute format('insert into %s (%s, bucket_at, bucket, row_delete) select %s, $2, $3, $4 from ripresa.tasks as t where t.id = $1',
+                 v_target, v_cols, v_cols)
+  using p_id, v_route.o_bucket_at, v_route.o_bucket, v_row_delete;
+  if v_pending then
+    update ripresa.finished as f set history_pending = true where f.id = p_id and f.bucket_at = v_route.o_bucket_at;
+    insert into ripresa.history_moves (task_id, bucket) values (p_id, v_route.o_bucket)
+    on conflict (task_id) do update set bucket = excluded.bucket;
+  end if;
+  if v_task.idempotency_key is not null then
+    update ripresa.idempotency_keys as k set bucket = v_route.o_bucket
+    where k.queue = v_task.queue and k.key = v_task.idempotency_key and k.task_id = p_id;
+  end if;
+  if v_task.cascade_pending then
+    insert into ripresa.final_parents (task_id, finished_at) values (p_id, v_task.finished_at) on conflict do nothing;
+  end if;
+  delete from ripresa.tasks as t where t.id = p_id;
+  perform ripresa.history_moving(null);
+end $$;
+
+-- A finished task as a ripresa.tasks row, locked (FOR UPDATE, or FOR SHARE when p_share), from its
+-- bucket's partition or the overflow table; NULL when it is in neither. The finished row's
+-- deleting and history_pending are its own.
+create function ripresa.history_locate(p_id uuid, p_share boolean, out o_task ripresa.tasks, out o_bucket bigint,
+  out o_bucket_at timestamptz)
+language plpgsql
+as $$
+declare
+  v_cols text := ripresa.history_columns('ripresa.tasks', false);
+  v_table regclass;
+  v_found record;
+begin
+  foreach v_table in array array['ripresa.finished'::regclass, 'ripresa.finished_overflow'::regclass] loop
+    if p_share then
+      execute format('select row(%s)::ripresa.tasks as task, f.bucket, f.bucket_at from %s as f where f.id = $1 for share', v_cols, v_table)
+      into v_found using p_id;
+    else
+      execute format('select row(%s)::ripresa.tasks as task, f.bucket, f.bucket_at from %s as f where f.id = $1 for update', v_cols, v_table)
+      into v_found using p_id;
+    end if;
+    if v_found.bucket is not null then
+      o_task := v_found.task;
+      o_bucket := v_found.bucket;
+      o_bucket_at := v_found.bucket_at;
+      exit;
+    end if;
+  end loop;
+end $$;
+
+-- Moves finished task p_id back into ripresa.tasks with its history (P1, Resume), under its
+-- finished row's lock, which history_locate took in an earlier statement of the caller (a batch of
+-- job 72 that held it has committed by now). It records itself in its bucket's moved_mark by an
+-- update that requires the bucket not retiring (P2, step 3), and answers false, moving nothing,
+-- when the bucket is retiring or the task's deletion has begun (deleting). The row goes back with
+-- its final state (E18's insert trigger skips a final row); the caller's update to ready is the
+-- transition counted. Its history pending in the live tables is there already.
+create function ripresa.history_move_back(p_id uuid) returns boolean
+language plpgsql
+as $$
+declare
+  v_found record;
+  v_member record;
+  v_target regclass;
+  v_cols text := ripresa.history_columns('ripresa.tasks', true);
+begin
+  v_found := ripresa.history_locate(p_id, false);
+  if (v_found.o_task).id is null or (v_found.o_task).deleting then
+    return false;
+  end if;
+  if v_found.o_bucket > 0 then
+    update ripresa.history_buckets as b
+    set moved_mark = greatest(coalesce(b.moved_mark, '0'::xid8), pg_current_xact_id())
+    where b.id = v_found.o_bucket and b.state in ('open', 'closing', 'sealed');
+    if not found then
+      return false;
+    end if;
+    v_target := 'ripresa.finished';
+  else
+    v_target := 'ripresa.finished_overflow';
+  end if;
+  perform ripresa.history_moving(p_id);
+  execute format('insert into ripresa.tasks (%s) select %s from %s as f where f.id = $1', v_cols, v_cols, v_target)
+  using p_id;
+  if v_found.o_bucket > 0 then
+    for v_member in select m.live, m.twin from ripresa.history_members() as m loop
+      perform ripresa.history_move_rows(p_id, v_member.twin, v_member.live, null, null, null);
+    end loop;
+  end if;
+  execute format('delete from %s as f where f.id = $1', v_target) using p_id;
+  update ripresa.tasks as t set history_pending = false where t.id = p_id and t.history_pending;
+  delete from ripresa.retention_due as d where d.expire_at = (v_found.o_task).expire_at and d.task_id = p_id;
+  delete from ripresa.retention_deferred as d where d.task_id = p_id;
+  delete from ripresa.history_moves as m where m.task_id = p_id;
+  delete from ripresa.budget_owners as o where o.bucket = v_found.o_bucket and o.task_id = p_id;
+  delete from ripresa.final_parents as p where p.task_id = p_id;
+  update ripresa.idempotency_keys as k set bucket = null where k.task_id = p_id and k.bucket is not null;
+  perform ripresa.history_moving(null);
+  return true;
+end $$;
+
+-- Step 0 (P1): a final update defers the check itself, inside the engine, so a caller's SET
+-- CONSTRAINTS ALL IMMEDIATE can't make it fire between the update and the move.
+create function ripresa.tasks_final_defer() returns trigger
+language plpgsql
+as $$
+begin
+  set constraints ripresa.tasks_final_moved deferred;
+  return new;
+end $$;
+create trigger tasks_final_defer before update of state on ripresa.tasks
+for each row when (new.state in ('succeeded', 'failed', 'cancelled') and old.state not in ('succeeded', 'failed', 'cancelled'))
+execute function ripresa.tasks_final_defer();
+
+-- Steps 2 to 6 (P1): after the final update, once every other trigger on it has fired (PostgreSQL
+-- fires a row's AFTER triggers in name order, and this name sorts last), so E06's, E07's, flow
+-- control's and E18's triggers see the update on the active row as before, the task moves out.
+create function ripresa.tasks_final_move() returns trigger
+language plpgsql
+as $$
+begin
+  perform ripresa.history_move_out(new.id);
+  return null;
+end $$;
+create trigger tasks_zz_final_move after update of state on ripresa.tasks
+for each row when (new.state in ('succeeded', 'failed', 'cancelled') and old.state not in ('succeeded', 'failed', 'cancelled'))
+execute function ripresa.tasks_final_move();
+
+-- The marker can't be spoofed (P1, S2): every public entry, each ripresa_v1 function, carries SET
+-- ripresa.moving TO '', so PostgreSQL empties the marker on entry, whatever the caller set, and
+-- restores the caller's value on exit. Run by 990_finish.sql at the end of every install and
+-- upgrade, after every entry is (re)created. Returns how many it set.
+create function ripresa.history_reset_entries() returns int
+language plpgsql
+as $$
+declare
+  v_fn regprocedure;
+  v_n int := 0;
+begin
+  for v_fn in
+    select p.oid::regprocedure from pg_catalog.pg_proc as p
+    where p.pronamespace = 'ripresa_v1'::regnamespace
+      and not coalesce('ripresa.moving=' = any (p.proconfig), false)
+  loop
+    execute format('alter function %s set ripresa.moving to ''''', v_fn);
+    v_n := v_n + 1;
+  end loop;
+  return v_n;
+end $$;
+
+-- LeaseCall (P1): a lease-owned call that finds no active row because a final transition moved the
+-- task answers an exact repeat of the call that finished it from the finished row and its
+-- attempts, in the same statement; a live task's repeat reads the live tables as before
+-- (055_attempt_responses.sql, whose contract this keeps).
+create or replace function ripresa.recorded_response(
+  p_task_id uuid, p_epoch bigint, p_lease_token uuid, p_operation text, p_request_hash bytea,
+  p_error jsonb default null, p_result jsonb default null,
+  out o_status text, out o_at timestamptz)
+language sql stable
+as $$
+  select a.response_status, a.response_at
+  from (select) as one
+  left join (
+    select x.response_status, x.response_at from ripresa.attempts as x
+    where x.task_id = p_task_id and x.epoch = p_epoch and x.lease_token = p_lease_token
+      and x.operation = p_operation and x.request_hash = p_request_hash
+      and (p_error is null or x.error = p_error)
+      and (p_result is null
+           or exists (select 1 from ripresa.tasks as t where t.id = p_task_id and t.result = p_result)
+           -- An overflow task's history stays live (B, round 4).
+           or exists (select 1 from ripresa.finished_overflow as f where f.id = p_task_id and f.result = p_result))
+    union all
+    select x.response_status, x.response_at from ripresa.finished_attempts as x
+    where x.task_id = p_task_id and x.epoch = p_epoch and x.lease_token = p_lease_token
+      and x.operation = p_operation and x.request_hash = p_request_hash
+      and (p_error is null or x.error = p_error)
+      and (p_result is null or exists (
+        select 1 from ripresa.finished as f where f.id = p_task_id and f.result = p_result))
+  ) as a on true
+  limit 1
+$$;

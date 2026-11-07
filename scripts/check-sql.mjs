@@ -142,6 +142,47 @@ const ALLOW = {
       'the type by format_type and the default by pg_get_expr from the live column, both PostgreSQL deparsing its own catalog',
     templates: [['alter table %s add column %I %s%s', 'v_twin regclass', 'v_name text', 'v_type text', 'v_default text']],
   },
+  // The move (E17, P1): its statements name a member's tables, written by PostgreSQL from their OIDs
+  // in ripresa.history_tables or as ripresa.tasks' twins, the column lists history_columns builds
+  // from the catalog with %I, the size column and ordering key the member's row names (each %I);
+  // every value is passed with USING. No role may call them.
+  'ripresa.history_move_rows(uuid,regclass,regclass,timestamp with time zone,bigint,integer)': {
+    why: "a member's rows moved between its live table and its twin (sql/ripresa/070_history.sql)",
+    templates: [
+      ['with r as (select x.ctid as c, sum(x.%I) over w as s, row_number() over w as n from %s as x ' +
+        'where x.task_id = $1 window w as (order by %s)), ' +
+        'm as (delete from %s as l using r where l.ctid = r.c and r.s <= $2 and r.n <= $3 returning l.*), ' +
+        'i as (insert into %s (%s, bucket_at) select %s, $4 from m returning %I) ' +
+        'select (select count(*) from i)::int, (select coalesce(sum(%I), 0) from i)::bigint, (select count(*) from r)::int',
+      'v_size text', 'p_from regclass', 'v_keys text', 'p_from regclass', 'p_to regclass', 'v_cols text', 'v_cols text', 'v_size text', 'v_size text'],
+      ['with m as (delete from %s as f where f.task_id = $1 returning f.*), ' +
+        'i as (insert into %s (%s) overriding system value select %s from m returning 1) ' +
+        'select count(*)::int from i', 'p_from regclass', 'p_to regclass', 'v_cols text', 'v_cols text'],
+    ],
+  },
+  'ripresa.history_move_out(uuid)': {
+    why: "the task row copied into its bucket's table or the overflow table",
+    templates: [['insert into %s (%s, bucket_at, bucket, row_delete) select %s, $2, $3, $4 from ripresa.tasks as t where t.id = $1',
+      'v_target regclass', 'v_cols text', 'v_cols text']],
+  },
+  'ripresa.history_locate(uuid,boolean)': {
+    why: 'a finished row read and locked as a ripresa.tasks row',
+    templates: [
+      ['select row(%s)::ripresa.tasks as task, f.bucket, f.bucket_at from %s as f where f.id = $1 for share', 'v_cols text', 'v_table regclass'],
+      ['select row(%s)::ripresa.tasks as task, f.bucket, f.bucket_at from %s as f where f.id = $1 for update', 'v_cols text', 'v_table regclass'],
+    ],
+  },
+  'ripresa.history_move_back(uuid)': {
+    why: 'the finished row copied back into ripresa.tasks and deleted',
+    templates: [
+      ['insert into ripresa.tasks (%s) select %s from %s as f where f.id = $1', 'v_cols text', 'v_cols text', 'v_target regclass'],
+      ['delete from %s as f where f.id = $1', 'v_target regclass'],
+    ],
+  },
+  'ripresa.history_reset_entries()': {
+    why: "SET ripresa.moving TO '' on a ripresa_v1 function, written by PostgreSQL from its OID (P1, S2)",
+    templates: [["alter function %s set ripresa.moving to ''", 'v_fn regprocedure']],
+  },
 };
 
 /**
@@ -194,6 +235,8 @@ const DYNAMIC = { PLpgSQL_stmt_dynexecute: 'query', PLpgSQL_stmt_dynfors: 'query
 const EXECUTABLE = new Set([
   'SelectStmt', 'InsertStmt', 'UpdateStmt', 'DeleteStmt', 'MergeStmt', 'CallStmt', 'DoStmt', 'LockStmt', 'GrantStmt',
   'AlterDefaultPrivilegesStmt', 'TruncateStmt',
+  // SET CONSTRAINTS (E17, 070_history.sql's tasks_final_defer): it names constraints and runs nothing.
+  'ConstraintsSetStmt',
 ]);
 
 /**

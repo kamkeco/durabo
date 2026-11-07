@@ -92,9 +92,13 @@ end $$;
 -- An insert; an update of the state or of the routing key; the delete of a live task. The WHEN
 -- clauses are evaluated in C without calling the function, so the other updates of a task (its
 -- progress, wait version, mailbox, flags) and the deletes of finished tasks (retention, purge),
--- which no gauge counts, cost nothing per row.
+-- which no gauge counts, cost nothing per row. E17 (P1, E18's handoff): a final transition's move
+-- deletes the final row (skipped, as a final task's delete), and Resume's move back inserts the row
+-- with its final state, which no enqueue writes: skipped, so the resume's update to ready is the one
+-- transition counted.
 create trigger tasks_metric_insert after insert on ripresa.tasks
-for each row execute function ripresa.metric_moved();
+for each row when (new.state not in ('succeeded', 'failed', 'cancelled'))
+execute function ripresa.metric_moved();
 create trigger tasks_metric_update after update of state, queue, task, handler_version on ripresa.tasks
 for each row when ((old.state, old.queue, old.task, old.handler_version)
                    is distinct from (new.state, new.queue, new.task, new.handler_version))

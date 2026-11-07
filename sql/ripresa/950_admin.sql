@@ -159,6 +159,10 @@ begin
   end if;
   select * into v_task from ripresa.tasks as t where t.id = p_task_id for no key update;
   if not found then
+    -- A finished task has left ripresa.tasks (E17, P1: LeaseCall answers from the finished row).
+    if ((ripresa.history_locate(p_task_id, true)).o_task).id is not null then
+      return 'already_finished';
+    end if;
     return 'not_found';
   end if;
   -- The time of the transition: the fence clock, read once the row is locked (section 1).
@@ -218,7 +222,22 @@ begin
   end if;
 
   select * into v_task from ripresa.tasks as t where t.id = p_task_id for no key update;
-  if not found or v_task.deleting then
+  if not found then
+    -- A finished task is in its bucket (E17, P1, Resume): its finished row's lock first, in a
+    -- statement of its own, then, in later ones, the move back of the task and its history.
+    v_task := (ripresa.history_locate(p_task_id, false)).o_task;
+    if v_task.id is null or v_task.deleting then
+      return 'not_found';
+    end if;
+    if v_task.state not in ('quarantined', 'failed', 'cancelled') then
+      return 'not_resumable';
+    end if;
+    if not ripresa.history_move_back(p_task_id) then
+      return 'not_found';
+    end if;
+    select * into v_task from ripresa.tasks as t where t.id = p_task_id for no key update;
+  end if;
+  if v_task.deleting then
     return 'not_found';
   end if;
   if v_task.state not in ('quarantined', 'failed', 'cancelled') then
@@ -283,7 +302,11 @@ begin
     v_reason := ripresa.json_text('options.reason', v, 1000);
   end if;
   select * into v_task from ripresa.tasks as t where t.id = p_task_id for share;
-  if not found or v_task.deleting then
+  if not found then
+    -- A finished task is in its bucket (E17, P1).
+    v_task := (ripresa.history_locate(p_task_id, true)).o_task;
+  end if;
+  if v_task.id is null or v_task.deleting then
     status := 'not_found';
     return next;
     return;

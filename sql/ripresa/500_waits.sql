@@ -441,11 +441,17 @@ end $$;
 
 -- The delete guard: any delete of a task retention_keeps says to keep is skipped, whoever
 -- issues it, so a caller that doesn't check first can't orphan a live descendant or drop a result
--- a parent still needs. Retention should check first, so kept tasks don't fill its batches.
+-- a parent still needs. Retention should check first, so kept tasks don't fill its batches. A
+-- move's delete (E17, P1) passes: the internal move code names the task it moves in the
+-- transaction-local marker ripresa.moving, which every public entry resets on entry, so no caller
+-- can name one.
 create function ripresa.tasks_retention_guard() returns trigger
 language plpgsql
 as $$
 begin
+  if current_setting('ripresa.moving', true) = old.id::text then
+    return old;
+  end if;
   if ripresa.retention_keeps(old.id) then
     return null;
   end if;
