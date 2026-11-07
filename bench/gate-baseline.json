@@ -11,7 +11,7 @@
     "enqueue_delayed_buffers": 12,
     "enqueue_many_buffers_per_task": 11.13,
     "heartbeat_buffers": 12,
-    "tick_idle_buffers": 45,
+    "tick_idle_buffers": 48,
     "tick_idle_buffers_growth": 1.0227,
     "tick_promote_buffers_per_task": 14.6376,
     "log_append_buffers": 77,
