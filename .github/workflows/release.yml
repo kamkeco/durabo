@@ -3,6 +3,11 @@
 # GitHub release. Run it by hand from the Actions tab. Signing and build provenance are prepared
 # in the "sign" job, which only runs when asked to because it writes to the public Sigstore log.
 #
+# It builds the Python SDK, the npm packages, the tools image when tools/Dockerfile exists, and the
+# CLI three ways (CLI slice 7): its npm package, its container image (cli-image) and a PyPI wheel
+# per platform (linux x86_64 in packages, the others in cli-wheels), each smoke-tested as a user
+# installs it (cli/packaging/smoke.sh). The checksums job lists every artifact's checksum.
+#
 # A real release will add PyPI trusted publishing (with its PEP 740 attestations), npm publish
 # --provenance and an image push. Those wait for the project lead: they need the package names
 # and accounts. Nothing here needs secrets.
@@ -107,6 +112,16 @@ jobs:
           path: build/tools
           format: spdx-json
           output-file: dist/sbom/ripresa-tools.spdx.json
+          upload-artifact: false
+      # The CLI's npm package and linux x86_64 wheel: the bundle's dependencies (cli/package-lock.json)
+      # and the executable, which is Node 24.
+      - name: SBOM for the CLI
+        if: hashFiles('build/cli/package.json') != ''
+        uses: anchore/sbom-action@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c # v0.24.3
+        with:
+          path: build/cli
+          format: spdx-json
+          output-file: dist/sbom/ripresa-cli.spdx.json
           upload-artifact: false
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -361,9 +376,42 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  # Every artifact's checksum in one list, in the run's summary and as an artifact of its own.
+  checksums:
+    name: List every artifact's checksum
+    needs: [packages, image, cli-image, cli-wheels]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: release-dry-run*
+          path: artifacts
+      - name: Collect the checksums
+        run: |
+          mkdir -p checksums
+          .github/scripts/collect-checksums.sh artifacts >checksums/SHA256SUMS
+          {
+            echo '### Release dry run: every artifact (nothing published)'
+            echo '```'
+            cat checksums/SHA256SUMS
+            echo '```'
+          } >>"$GITHUB_STEP_SUMMARY"
+          cat checksums/SHA256SUMS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: checksums
+          path: checksums/
+          if-no-files-found: error
+          retention-days: 7
+
   sign:
-    name: Sign and attest the packages and the tools image
-    needs: [packages, image]
+    name: Sign and attest the packages and the images
+    needs: [packages, image, cli-image, cli-wheels]
     if: inputs.sign
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -372,27 +420,24 @@ jobs:
       id-token: write # keyless Sigstore signing with GitHub's OIDC token
       attestations: write # build provenance attestations
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+      # Every artifact of the run, each in a directory of its own: the packages, the CLI's wheels,
+      # and the images whose Dockerfiles exist.
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: release-dry-run
-          path: dist
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        if: needs.image.outputs.built == 'true'
-        with:
-          name: release-dry-run-image
-          path: image
-      # Every file the packages' and the image's SHA256SUMS list is signed, and the two lists
-      # together are the subjects of the provenance attestation.
+          pattern: release-dry-run*
+          path: artifacts
+      # Every file the artifacts' SHA256SUMS list is signed, and the lists together are the
+      # subjects of the provenance attestation.
       - name: List what to sign
         id: subjects
         run: |
+          .github/scripts/collect-checksums.sh artifacts >SHA256SUMS
           files=()
-          : >SHA256SUMS
-          for dir in dist image; do
-            [ -s "$dir/SHA256SUMS" ] || continue
-            cat "$dir/SHA256SUMS" >>SHA256SUMS
-            while read -r _ name; do files+=("$dir/${name#\*}"); done <"$dir/SHA256SUMS"
-          done
+          while read -r _ name; do files+=("artifacts/$name"); done <SHA256SUMS
           echo "files=${files[*]}" >>"$GITHUB_OUTPUT"
           [ ${#files[@]} -gt 0 ] || echo "::notice::there's nothing to sign yet"
       - uses: sigstore/gh-action-sigstore-python@790bc6befb9d733738f18d8f895854b453640ec9 # v3.5.0

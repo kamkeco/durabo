@@ -77,6 +77,49 @@ test('CLI slice 7, item 2 (heavy): the image built from the checkout runs versio
 
 const WHEEL = join(CLI_DIR, 'packaging', 'wheel.py');
 
+const GITHUB = join(CLI_DIR, '..', '.github');
+
+test('CLI slice 7, item 4: the release dry run builds every CLI package (a wheel for each platform wheel.py knows), smoke-tests them, and lists and signs every artifact\'s checksum', async () => {
+  const workflow = readFileSync(join(GITHUB, 'workflows', 'release.yml'), 'utf8');
+  const job = (name: string): string => {
+    const start = workflow.indexOf(`\n  ${name}:\n`);
+    expect(start, name).toBeGreaterThan(0);
+    const next = workflow.slice(start + 1).search(/\n {2}[a-z][\w-]*:\n/);
+    return workflow.slice(start, next < 0 ? undefined : start + 1 + next);
+  };
+  const packages = job('packages');
+  expect(packages).toContain('cli/packaging/smoke.sh npm dist/npm/ripresa-cli-*.tgz');
+  expect(packages).toContain('cli/packaging/smoke.sh wheel dist/wheels/ripresa_cli-*-manylinux_2_28_x86_64.whl');
+  expect(packages).toContain('output-file: dist/sbom/ripresa-cli.spdx.json');
+  const image = job('cli-image');
+  expect(image.match(/file: (build|rebuild)\/cli\/Dockerfile/g)).toHaveLength(3);
+  expect(image).toContain('oci-image-digests.sh');
+  expect(image).toContain('smoke.sh image ripresa-cli:dry-run');
+  expect(image).not.toMatch(/push: true/);
+  const wheels = job('cli-wheels');
+  // linux x86_64 from the packages job (ubuntu-24.04), the other platforms each on its own runner.
+  const tags = [...readFileSync(WHEEL, 'utf8').matchAll(/: "((?:manylinux|macosx)_\w+)"/g)].map((m) => m[1]);
+  expect(tags.sort()).toEqual(['macosx_13_0_arm64', 'macosx_13_0_x86_64', 'manylinux_2_28_aarch64', 'manylinux_2_28_x86_64']);
+  for (const tag of tags.filter((t) => t !== 'manylinux_2_28_x86_64')) expect(wheels).toContain(`- platform: ${tag}\n`);
+  expect(wheels).toContain('cli/packaging/build.sh --wheel-only dist');
+  expect(wheels).toContain('smoke.sh wheel');
+  for (const name of ['checksums', 'sign']) expect(job(name)).toContain('needs: [packages, image, cli-image, cli-wheels]');
+  expect(job('sign')).toContain('if: inputs.sign');
+  const code = workflow.split('\n').filter((line) => !line.trimStart().startsWith('#')).join('\n');
+  expect(code).not.toMatch(/npm publish|twine upload|gh-action-pypi-publish|push: true/);
+
+  await withTemp(async (dir) => {
+    mkdirSync(join(dir, 'release-dry-run', 'wheels'), { recursive: true });
+    mkdirSync(join(dir, 'release-dry-run-cli-image'));
+    writeFileSync(join(dir, 'release-dry-run', 'SHA256SUMS'), `${'a'.repeat(64)}  wheels/x.whl\n${'b'.repeat(64)}  npm/y.tgz\n`);
+    writeFileSync(join(dir, 'release-dry-run-cli-image', 'SHA256SUMS'), `${'c'.repeat(64)} *ripresa-cli.oci.tar\n`);
+    const collected = await run(join(GITHUB, 'scripts', 'collect-checksums.sh'), [dir]);
+    expect(collected.code, collected.stderr).toBe(0);
+    expect(collected.stdout).toBe(`${'c'.repeat(64)}  release-dry-run-cli-image/ripresa-cli.oci.tar\n${'a'.repeat(64)}  release-dry-run/wheels/x.whl\n${'b'.repeat(64)}  release-dry-run/npm/y.tgz\n`);
+  });
+});
+
+
 test('CLI slice 7, item 3: the wheel carries the executable as its ripresa script, twice identically, beside the SDK\'s ripresa package, and installed into a virtualenv it runs version, migrate and doctor', { timeout: 300_000 }, async ({ db }) => {
   const bundle = await cliBundle();
   await withTemp(async (dir) => {
