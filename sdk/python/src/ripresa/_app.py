@@ -304,8 +304,7 @@ class App:
 
     async def result(self, task_id: uuid.UUID | str, *, timeout: float | None = None, result_type: Any = Any) -> Any:
         """Polls until the task finishes; returns its decoded result or raises."""
-        clock = self._clock
-        deadline = _deadline(clock, timeout)
+        deadline = _deadline(timeout)
         pause = 0.05
         while True:
             info = await self.info(task_id)
@@ -314,10 +313,9 @@ class App:
             finished, value = outcome(info, result_type, self.codec)
             if finished:
                 return value
-            if deadline is not None and clock.now() >= deadline:
+            if deadline is not None and time.monotonic() >= deadline:
                 raise ResultTimeout(f"task {task_id} is still {info.state} after {timeout} s")
-            # The poll's pause is real I/O cadence; the timeout is on the app's clock.
-            wait = pause if deadline is None or clock.virtual else max(0.0, min(pause, deadline - clock.now()))
+            wait = pause if deadline is None else max(0.0, min(pause, deadline - time.monotonic()))
             await asyncio.sleep(wait)
             pause = min(pause * 1.5, 1.0)
 
@@ -439,8 +437,7 @@ class SyncApp:
         return TaskInfo.from_row(rows[0]) if rows else None
 
     def result(self, task_id: uuid.UUID | str, *, timeout: float | None = None, result_type: Any = Any) -> Any:
-        clock = self.app.clock
-        deadline = _deadline(clock, timeout)
+        deadline = _deadline(timeout)
         pause = 0.05
         while True:
             info = self.info(task_id)
@@ -449,9 +446,9 @@ class SyncApp:
             finished, value = outcome(info, result_type, self.app.codec)
             if finished:
                 return value
-            if deadline is not None and clock.now() >= deadline:
+            if deadline is not None and time.monotonic() >= deadline:
                 raise ResultTimeout(f"task {task_id} is still {info.state} after {timeout} s")
-            time.sleep(pause if deadline is None or clock.virtual else max(0.0, min(pause, deadline - clock.now())))
+            time.sleep(pause if deadline is None else max(0.0, min(pause, deadline - time.monotonic())))
             pause = min(pause * 1.5, 1.0)
 
     def close(self) -> None:
@@ -579,12 +576,13 @@ def _uuid(value: uuid.UUID | str) -> uuid.UUID:
     return task_uuid("task_id", value)
 
 
-def _deadline(clock: Clock, timeout: float | None) -> float | None:
-    """When ``result`` stops waiting: ``timeout`` seconds from now, a finite number, 0 or more, at
-    most 100 years; checked before it is converted, so a huge one is refused naming it (PY12-S2)."""
+def _deadline(timeout: float | None) -> float | None:
+    """When ``result`` stops waiting: ``timeout`` real seconds from now (whatever the app's clock), a
+    finite number, 0 or more, at most 100 years; checked before it is converted, so a huge one is
+    refused naming it (PY12-S2)."""
     if timeout is None:
         return None
-    return clock.deadline(check_seconds("timeout", timeout))
+    return time.monotonic() + check_seconds("timeout", timeout)
 
 
 __all__ = ["App", "SyncApp"]

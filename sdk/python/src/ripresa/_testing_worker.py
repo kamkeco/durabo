@@ -120,9 +120,9 @@ class InProcessWorker:
     async def drain(self, *, auto_advance: bool = False, timeout: float = 30.0, max_advances: int = 10_000) -> None:
         """Claims and ticks until no task of the worker's queues is due or running (seen twice,
         a poll apart). With ``auto_advance`` (a virtual clock only), then moves the clock to the
-        engine's next due moment for those queues and goes on, until nothing more is due; and when
-        only running handlers are left, each asleep on the clock (a step's retry back-off), to the
-        end of the earliest such sleep. ``timeout`` is real seconds."""
+        engine's next due moment for those queues and goes on, until nothing more is due. It moves
+        the clock only while nothing is ready or running: a running attempt's code always sees real
+        time. ``timeout`` is real seconds."""
         if auto_advance and self.clock is None:
             raise ValueError("drain(auto_advance=True) needs the worker's virtual clock")
         give_up = time.monotonic() + timeout
@@ -134,13 +134,12 @@ class InProcessWorker:
                 row = await self._query(_STATES, (self.worker.queues,))
                 raise TimeoutError(f"drain: still busy after {timeout:g} s ({row[0] if row else None})")
             running, ready = await self._busy()
-            sleeping = self.clock.next_due() if auto_advance and self.clock is not None else None
-            if ready > 0 or (running > 0 and sleeping is None):
+            if ready > 0 or running > 0:
                 quiet = 0
             else:
                 quiet += 1
                 if quiet >= 2:
-                    due = sleeping if running > 0 else await self._next_due() if auto_advance else None
+                    due = await self._next_due() if auto_advance else None
                     if due is None:
                         return
                     advances += 1

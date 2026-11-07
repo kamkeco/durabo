@@ -99,11 +99,11 @@ __all__ = [
 
 
 def install_clock(app: App, clock: VirtualClock) -> VirtualClock:
-    """Puts ``app`` and every worker made from it on ``clock`` (``ripresa._clock``): the leases, the
-    renewal cadence, the local lease deadlines, step retry back-offs and ``result()``'s timeout
-    follow it, and so does the engine on a test install, through ``ripresa.fake_now`` on each of the
-    app's connections. Only this app: another one in the process keeps its own clock. Install it
-    before the app opens a connection or makes a worker; returns the clock."""
+    """Puts ``app`` and every worker made from it on ``clock`` (``ripresa._clock``): the engine of a
+    test install follows it, through ``ripresa.fake_now`` on each of the app's connections. The SDK's
+    own timers (leases, renewals, the local lease deadline, retry back-offs, ``result()``'s timeout)
+    stay real. Only this app: another one in the process keeps its own clock. Install it before the
+    app opens a connection or makes a worker; returns the clock."""
     app.clock = clock  # refused once the app has opened a pool
     return clock
 

@@ -61,7 +61,7 @@ import psycopg
 from psycopg.rows import dict_row
 
 from . import _faults
-from ._clock import REAL, Clock, sync_fake_now_sync
+from ._clock import REAL, Clock, sync_fake_now_sync  # the engine's time on the renewal connection only
 from ._conn import log
 from ._errors import NotATestInstall, ProtocolMismatch
 from ._failure import describe
@@ -85,10 +85,6 @@ _TICK_S = 0.05
 _REDELIVER_S = 0.1
 
 wlog = log.getChild("worker")
-
-
-VIRTUAL_STUCK_GRACE_S = 1.0
-"""On a virtual clock, the real time user code past a limit has to end before it counts as stuck."""
 
 
 def deadline_margin(lease_s: float) -> float:
@@ -190,10 +186,9 @@ class Work:
 class Lease:
     """What this process knows about one lease. Shared between the event loop and the threads."""
 
-    def __init__(
-        self, task_id: uuid.UUID, epoch: int, token: Any, lease_s: float, sent_at: float, clock: Clock = REAL
-    ) -> None:
-        self.clock = clock  # the app's (``_clock.py``): every time of this lease is on it
+    def __init__(self, task_id: uuid.UUID, epoch: int, token: Any, lease_s: float, sent_at: float) -> None:
+        # Every time of a lease is real monotonic time, whatever the app's clock (Python round 18):
+        # a VirtualClock moves only the engine's time, and never while a lease is held.
         self.task_id = task_id
         self.epoch = epoch
         self.token = token
@@ -206,7 +201,7 @@ class Lease:
         self.suspended_at: float | None = None  # when the attempt suspended (monotonic)
         self.abort_queued = False  # an abort waits for the event loop
         self.stuck_logged = False
-        self.overdue_real: float | None = None  # on a virtual clock: when (real) it was first found overdue
+
         self._abort_sent = False
         self._redeliver_at = 0.0
         self._lock = threading.Lock()
@@ -227,12 +222,12 @@ class Lease:
 
     def left(self) -> float:
         """Seconds of the lease left, measured from before the last successful claim or renew."""
-        return self.renewed_at + self.lease_s - self.clock.now()
+        return self.renewed_at + self.lease_s - time.monotonic()
 
     def state(self) -> Reason | None:
         """None while the lease is good; otherwise why it isn't. Checks the deadline itself, so it
         is right even when the watchdog hasn't run yet (after SIGCONT, for example)."""
-        if self.reason is None and self.clock.now() > self.deadline:
+        if self.reason is None and time.monotonic() > self.deadline:
             self.mark("deadline")
         return self.reason
 
@@ -251,7 +246,7 @@ class Lease:
             if self.reason is None or self._abort_sent:
                 return False
             self._abort_sent = True
-            self._redeliver_at = self.clock.now() + _REDELIVER_S
+            self._redeliver_at = time.monotonic() + _REDELIVER_S
             return True
 
     def take_redelivery(self, now: float) -> bool:
@@ -355,7 +350,7 @@ class Lease:
         if lock is None or not self.held or self.final:
             return None
         with lock:
-            if _overdue(self, self.clock.now(), *_limits(self)) is not None:
+            if _overdue(self, time.monotonic(), *_limits(self)) is not None:
                 return None
             return self.start(None)
 
@@ -364,7 +359,7 @@ class Lease:
         more renewals, and its code must end within ``SUSPEND_GRACE_S``, which the backstop then
         enforces too, before the handler hears of it."""
         self.held = False
-        self.suspended_at = self.clock.now()
+        self.suspended_at = time.monotonic()
         self.changed()
 
     def changed(self) -> None:
@@ -403,6 +398,8 @@ class Keeper:
         clock: Clock = REAL,
         on_stuck: Callable[[str], None] | None = None,
     ) -> None:
+        # The app's clock, for the engine's time on the renewal connection only (``sync_fake_now``):
+        # the renewal cadence and every deadline here are real monotonic time (Python round 18).
         self._clock = clock
         # The in-process testing worker's (``ripresa.testing.worker``): user code still running past a
         # limit goes to it instead of ending the process (``StuckHandler`` in the test).
@@ -494,13 +491,12 @@ class Keeper:
     # -- the renewer ---------------------------------------------------------------------------
 
     def _renew_loop(self) -> None:
-        clock = self._clock
-        next_at = clock.now()
+        next_at = time.monotonic()
         failures = 0
-        while not clock.wait_event(self._stop, max(0.0, next_at - clock.now())):
+        while not self._stop.wait(max(0.0, next_at - time.monotonic())):
             leases = [lease for lease in self.snapshot() if lease.renewable]
             if not leases:
-                next_at = clock.now() + min(self._interval, 0.2)
+                next_at = time.monotonic() + min(self._interval, 0.2)
                 continue
             # The renewer's records are events of the attempts it renews (Lease.log_all).
             try:
@@ -514,7 +510,7 @@ class Keeper:
                     describe(exc),
                 )  # fmt: skip
                 self._drop(leases)
-                next_at = clock.now() + min(0.1 * failures, self._interval / 3)
+                next_at = time.monotonic() + min(0.1 * failures, self._interval / 3)
                 continue
             if failures:
                 Lease.log_all(leases, logging.WARNING, "lease renewal recovered after %d failed attempts", failures)
@@ -529,10 +525,10 @@ class Keeper:
         payload = json.dumps(
             [{"task_id": str(x.task_id), "epoch": x.epoch, "lease_token": _token(x.token)} for x in leases]
         )
-        sync_fake_now_sync(self._clock, conn)  # the engine on the app's clock (a virtual one only)
+        sync_fake_now_sync(self._clock, conn)  # the engine's time on the app's clock (a virtual one only)
         cur = conn.cursor(row_factory=dict_row)
-        sent = self._clock.now()
-        self._in_flight_since = time.monotonic()  # a hung call is an I/O timer: real time
+        sent = time.monotonic()
+        self._in_flight_since = sent
         try:
             cur.execute(RENEW, (self._worker_id, payload, self._lease_ms))
             rows = cur.fetchall()
@@ -594,7 +590,7 @@ class Keeper:
     def _watch_loop(self) -> None:
         cut_for: float | None = None
         while True:
-            now = self._clock.now()
+            now = time.monotonic()
             leases = self.snapshot()
             if self._stop.is_set() and not any(lease.running > 0 for lease in leases) and self._quit():
                 return
@@ -616,7 +612,7 @@ class Keeper:
                     self._on_abort(lease)
                 if lease.running > 0 and not lease.final:
                     grace, given_up = _limits(lease)
-                    late = self._virtual_grace(lease, _overdue(lease, now, grace, given_up))
+                    late = _overdue(lease, now, grace, given_up)
                     if late is not None:
                         self._stuck(lease, late)
                     else:
@@ -629,10 +625,7 @@ class Keeper:
                 cut_for = since
                 self._cut()
                 self._log(30, "lease renewal hung for %.1f s; closed its connection", time.monotonic() - since)
-            # At most a tick of real time: on a virtual clock the deadlines move only when the test
-            # moves it, and the watchdog looks again every tick (with the real clock, wake is never
-            # more than a tick away anyway).
-            time.sleep(max(0.0, min(_TICK_S, wake - self._clock.now())))
+            time.sleep(max(0.0, min(_TICK_S, wake - time.monotonic())))
 
     def _stuck(self, lease: Lease, when: str) -> None:
         """User code of the attempt still runs when it must not any more."""
@@ -665,8 +658,8 @@ class Keeper:
         """When the backstop ends the process: half the margin after the earliest moment the
         watchdog would end it itself (the local deadline, the suspension grace, a given-up step
         body's deadline of an attempt whose user code runs); None when nothing would."""
-        if self._stuck_handler != "exit" or self._clock.virtual or self._on_stuck is not None:
-            return None  # no real-time backstop for virtual deadlines, nor in a test's own process
+        if self._stuck_handler != "exit" or self._on_stuck is not None:
+            return None  # no backstop in a test's own process (``testing.worker``)
         out: float | None = None
         for lease in leases:
             if lease.running <= 0 or lease.final:
@@ -676,18 +669,6 @@ class Keeper:
                     backstop = limit + deadline_margin(lease.lease_s) / 2
                     out = backstop if out is None else min(out, backstop)
         return out
-
-    def _virtual_grace(self, lease: Lease, late: str | None) -> str | None:
-        """``late`` as is with the real clock. On a virtual one a test's jump can pass the abort
-        and the local lease deadline at once, leaving the aborted code no time to end: it is stuck
-        only once still past its limit ``VIRTUAL_STUCK_GRACE_S`` of real time later."""
-        if late is None or not self._clock.virtual:
-            return late
-        first = lease.overdue_real
-        if first is None:
-            lease.overdue_real = time.monotonic()
-            return None
-        return late if time.monotonic() - first >= VIRTUAL_STUCK_GRACE_S else None
 
     def _changed(self, lease: Lease) -> None:
         """``lease.changed()``: what can move the backstop changed. A lease no longer watched is
@@ -699,7 +680,7 @@ class Keeper:
         if lease.running > 0 and not lease.final:
             with self._lock:
                 self._leases.setdefault((lease.task_id, lease.epoch), lease)
-            late = self._virtual_grace(lease, _overdue(lease, self._clock.now(), *_limits(lease)))
+            late = _overdue(lease, time.monotonic(), *_limits(lease))
             if late is not None:
                 self._stuck(lease, late)  # ends the process, unless stuck_handler='warn'
         self._rearm()

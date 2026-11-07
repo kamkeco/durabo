@@ -226,7 +226,9 @@ class Worker:
         self.listener_dsn = listener_dsn or app.dsn
         self._listener: Listener | None = None
         self._kwargs = connect_kwargs(app.dsn, Limits.for_lease(self.lease_ms), "ripresa-worker")
-        self._clock = app.clock  # the app's (``_clock.py``): leases, renewals and the engine's now()
+        # The app's clock (``_clock.py``): the engine's now() only. Leases, renewals and every cadence of
+        # the worker are real monotonic time (Python round 18).
+        self._clock = app.clock
         # Set by ``ripresa.testing.worker`` only, before ``run()``: user code past a limit is reported
         # to the test (``testing.StuckHandler``) instead of ending the process.
         self.on_stuck: Callable[[str], None] | None = None
@@ -508,7 +510,7 @@ class Worker:
                 if _faults.ARMED is not None and (point := _fault_at(_FAULT_BEFORE, sql)) is not None:
                     await _faults.fire(point)
                 cur = conn.cursor(row_factory=dict_row)
-                sent = self._clock.now()
+                sent = time.monotonic()
                 await cur.execute(sql, params)
                 rows = await cur.fetchall()
                 self._answered = time.monotonic()  # health(): the pool answered
@@ -913,9 +915,7 @@ class Worker:
                 raise
             for claimed in parsed:
                 got.more = got.more or claimed.more is True
-                lease = Lease(
-                    claimed.task_id, claimed.epoch, claimed.lease_token, self.lease_ms / 1000, sent, self._clock
-                )
+                lease = Lease(claimed.task_id, claimed.epoch, claimed.lease_token, self.lease_ms / 1000, sent)
                 slot = _Slot(claimed, lease)
                 self._running[claimed.task_id] = slot
                 self._keeper.add(lease)
@@ -1382,7 +1382,7 @@ class Worker:
                 wlog.error("work a handler started is still running; waiting for it before stopping")
             while lingering:
                 warn = self.stuck_handler == "warn" or self.on_stuck is not None  # the testing worker's too
-                if warn and self._clock.now() >= max(lease.expires for lease in lingering):
+                if warn and time.monotonic() >= max(lease.expires for lease in lingering):
                     wlog.critical(
                         "user code of %d attempts still runs at their local lease deadline; stopping without it"
                         " (stuck_handler='warn'): it runs on unguarded, and another worker may take its tasks over",

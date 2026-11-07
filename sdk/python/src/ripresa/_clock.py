@@ -1,35 +1,27 @@
-"""The SDK's one clock (E12's testing kit, E15's virtual time; Python round 15).
+"""The engine's clock for tests (E12's testing kit, E15's virtual time; Python rounds 15 and 18).
 
-Every timing decision of an ``App`` and its worker about a lease, a renewal, a step's retry back-off,
-``result()``'s polling and the engine's own clock goes through the app's ``Clock``: ``now()``
-(monotonic seconds), ``sleep``/``sleep_sync``, ``wait_event`` and ``deadline``. By default it is
-``REAL``, which is ``time.monotonic()``, ``asyncio.sleep()`` and ``time.sleep()`` one method call
-away. ``ripresa.testing.VirtualClock`` replaces it on one ``App`` (never process-wide), and then:
+An ``App``'s ``clock`` is ``REAL`` by default. ``ripresa.testing.VirtualClock`` replaces it on one
+``App`` (never process-wide), and then it moves **the engine's time only**: each SDK-owned connection
+gets ``ripresa.fake_now`` set to the clock's wall instant before its next engine call whenever the
+clock moved since that connection last set it (``sync_fake_now``: the pools' checkout, the renewal
+connection and the listener's session). The engine honours the setting on a test install only
+(``ripresa.fake_now()``, 000_schemas.sql), so the statement that sets it asks the installation too
+(PY16-B2): a pooler can't route the two apart, a reinstall is seen at the connection's next sync, and
+nothing is cached across connections. A database that isn't a test install raises
+``NotATestInstall`` (a ``RipresaError``) and sets nothing; ``_test_install`` asks once more before a
+worker's first claim and before ``migrate``.
 
-- the engine follows it: each SDK-owned connection gets ``ripresa.fake_now`` set to the clock's wall
-  instant before its next engine call whenever the clock moved since that connection last set it
-  (``sync_fake_now``: the pools' checkout, the renewal connection and the listener's session). The
-  engine honours the setting on a test install only (``ripresa.fake_now()``, 000_schemas.sql), so the
-  statement that sets it asks the installation too (PY16-B2): a pooler can't route the two apart, a
-  reinstall is seen at the connection's next sync, and nothing is cached across connections. A
-  database that isn't a test install raises ``NotATestInstall`` (a ``RipresaError``) and sets
-  nothing; ``_test_install`` asks once more before a worker's first claim and before ``migrate``;
-- the SDK's sleeps on it end only when the test moves the clock (``advance``/``set``), in deadline
-  order, from any thread.
-
-Real on purpose, with either clock: libpq's and PostgreSQL's own timers (connect timeout, keepalives,
-TCP user timeout, ``statement_timeout``, ``lock_timeout``), the worker's I/O cadences (claim polling,
-``tick``, the listener's reconnects and pings, health), so a worker under a stopped clock still claims
-what is due, and step and transaction ``timeout=`` on user code, which bound real work.
+The SDK's own timers are always real monotonic time, whatever the app's clock (Python round 18, the
+coordinator's decision after PY17-B1 and PY17-B2): the lease renewal cadence, the local lease
+deadline and the watchdog, the stuck-handler exit, the late-claim rule, step retry back-offs,
+``result()``'s timeout, claim polling, back-offs, ``tick``, the listener's reconnects and health. So a
+worker's leases follow the same time as an engine that runs in real time (a production install
+ignores ``fake_now``), and a virtual clock that stands still never freezes them.
 """
 
 from __future__ import annotations
 
-import asyncio
-import heapq
-import itertools
 import threading
-import time
 import weakref
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
@@ -77,26 +69,11 @@ def _translated(exc: psycopg.Error) -> BaseException:
 
 
 class Clock:
-    """The real clock: monotonic seconds, real sleeps. Stateless; ``REAL`` is the one instance."""
+    """The engine's real clock: ``ripresa.fake_now`` stays unset. Stateless; ``REAL`` is the one
+    instance."""
 
     __slots__ = ("__weakref__",)
     virtual: ClassVar[bool] = False
-
-    def now(self) -> float:
-        return time.monotonic()
-
-    def deadline(self, seconds: float) -> float:
-        return self.now() + seconds
-
-    async def sleep(self, seconds: float) -> None:
-        await asyncio.sleep(seconds)
-
-    def sleep_sync(self, seconds: float) -> None:
-        time.sleep(seconds)
-
-    def wait_event(self, event: threading.Event, seconds: float) -> bool:
-        """``event.wait(seconds)`` on this clock: True once the event is set."""
-        return event.wait(seconds)
 
     @property
     def generation(self) -> int:
@@ -111,20 +88,18 @@ REAL: Clock = Clock()
 
 
 class VirtualClock(Clock):
-    """Time moved only by the test: ``advance(seconds)`` and ``set(when)``.
+    """The engine's time, moved only by the test: ``advance(seconds)`` and ``set(when)``.
 
     Install it on an ``App`` (``ripresa.testing.install_clock(app, clock)``) before the app opens a
-    connection or makes a worker. ``now()`` starts at the process's monotonic time when the clock is
-    made, and ``wall`` at ``start`` (default: the real time then, UTC); both stay put until moved.
-    Thread-safe: sync handlers and the lease keeper's threads sleep on it too.
+    connection or makes a worker. ``wall`` starts at ``start`` (default: the real time then, UTC) and
+    stays put until moved; the engine of a test install sees it as its ``now()``. The SDK's own
+    timers never follow it: they are real monotonic time (see the module's docstring). Thread-safe.
 
     It never moves backward (PY16-B1): ``set`` to an instant earlier than ``wall`` raises
-    ``ValueError``, before and after any use, and every ``advance`` and forward ``set`` moves
-    ``wall`` and ``now()`` by the same amount, so the engine's time and the worker's local deadlines
-    never part. A database clock that jumps back under running workers is a fault for E15's fault
-    injection, not something the testing clock does."""
+    ``ValueError`` and moves nothing. A database clock that jumps back under running workers is a
+    fault for E15's fault injection, not something the testing clock does."""
 
-    __slots__ = ("_gen", "_lock", "_mono", "_seq", "_sleepers", "_wall")
+    __slots__ = ("_gen", "_lock", "_wall")
     virtual: ClassVar[bool] = True
 
     def __init__(self, start: datetime | None = None) -> None:
@@ -132,18 +107,10 @@ class VirtualClock(Clock):
         if when.tzinfo is None:
             raise ValueError("VirtualClock: start must be timezone-aware")
         self._lock = threading.Lock()
-        self._mono = time.monotonic()
         self._wall = when.astimezone(UTC)
         self._gen = 1
-        self._seq = itertools.count()
-        # (when, order, wake, internal): internal sleeps are the SDK's own cadences (the keeper's),
-        # which ``next_due`` doesn't count, so a drain doesn't move the clock for them.
-        self._sleepers: list[tuple[float, int, Callable[[], None], bool]] = []
 
     # -- reading --------------------------------------------------------------------------------
-
-    def now(self) -> float:
-        return self._mono
 
     @property
     def wall(self) -> datetime:
@@ -158,32 +125,20 @@ class VirtualClock(Clock):
     def fake_now(self) -> str:
         return self._wall.isoformat(timespec="microseconds")
 
-    def next_due(self) -> float | None:
-        """Seconds until the earliest sleep of user code on this clock ends (a step's retry
-        back-off, say), or None when none sleeps."""
-        with self._lock:
-            due = [at for at, _, _, internal in self._sleepers if not internal]
-            return max(0.0, min(due) - self._mono) if due else None
-
     # -- moving ---------------------------------------------------------------------------------
 
     def advance(self, seconds: float | timedelta) -> datetime:
-        """Moves the wall clock and ``now()`` forward by ``seconds``; ends every sleep now due,
-        earliest first. Returns ``wall``."""
+        """Moves the engine's wall clock forward by ``seconds``. Returns ``wall``."""
         s = seconds.total_seconds() if isinstance(seconds, timedelta) else float(seconds)
         if not s >= 0:
             raise ValueError("VirtualClock.advance: seconds must be 0 or more")
         with self._lock:
             self._move(self._wall + timedelta(seconds=s))
-            due = self._due()
-        for wake in due:
-            wake()
         return self._wall
 
     def set(self, when: datetime) -> datetime:
-        """Sets the wall instant, which the engine sees, and moves ``now()`` by as much; what is
-        then due ends. ``when`` earlier than ``wall`` raises ``ValueError`` and moves nothing: the
-        clock never goes backward (PY16-B1)."""
+        """Sets the wall instant, which the engine sees. ``when`` earlier than ``wall`` raises
+        ``ValueError`` and moves nothing: the clock never goes backward (PY16-B1)."""
         if when.tzinfo is None:
             raise ValueError("VirtualClock.set: when must be timezone-aware")
         target = when.astimezone(UTC)
@@ -194,63 +149,13 @@ class VirtualClock(Clock):
                     " a virtual clock never moves backward (start it where the test begins)"
                 )
             self._move(target)
-            due = self._due()
-        for wake in due:
-            wake()
         return self._wall
 
     def _move(self, when: datetime) -> None:
-        """Under the lock: ``wall`` forward to ``when``, and ``now()`` by the same amount."""
-        self._mono += (when - self._wall).total_seconds()
+        """Under the lock: ``wall`` forward to ``when`` (computed by the caller, so an overflow
+        raises before anything moves)."""
         self._wall = when
         self._gen += 1
-
-    def _due(self) -> list[Callable[[], None]]:
-        out: list[Callable[[], None]] = []
-        while self._sleepers and self._sleepers[0][0] <= self._mono:
-            out.append(heapq.heappop(self._sleepers)[2])
-        return out
-
-    def _register(self, at: float, wake: Callable[[], None], internal: bool = False) -> bool:
-        """Adds a sleeper; False (not added) when ``at`` has come already."""
-        with self._lock:
-            if at <= self._mono:
-                return False
-            heapq.heappush(self._sleepers, (at, next(self._seq), wake, internal))
-            return True
-
-    # -- sleeping -------------------------------------------------------------------------------
-
-    async def sleep(self, seconds: float) -> None:
-        loop = asyncio.get_running_loop()
-        fut: asyncio.Future[None] = loop.create_future()
-
-        def wake() -> None:
-            loop.call_soon_threadsafe(_resolve, fut)
-
-        if not self._register(self._mono + max(0.0, seconds), wake):
-            await asyncio.sleep(0)
-            return
-        await fut
-
-    def sleep_sync(self, seconds: float) -> None:
-        woke = threading.Event()
-        if self._register(self._mono + max(0.0, seconds), woke.set):
-            woke.wait()
-
-    def wait_event(self, event: threading.Event, seconds: float) -> bool:
-        woke = threading.Event()
-        if not self._register(self._mono + max(0.0, seconds), woke.set, internal=True):
-            return event.is_set()
-        while not woke.is_set():
-            if event.wait(0.01):  # the stop event is real: polled every 10 ms of real time
-                return True
-        return event.is_set()
-
-
-def _resolve(fut: asyncio.Future[None]) -> None:
-    if not fut.done():
-        fut.set_result(None)
 
 
 # Per clock, the generation each connection last set (weak on both: a closed connection drops out).

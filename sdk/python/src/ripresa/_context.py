@@ -538,7 +538,7 @@ class Context(_Base):
                     except Exception as exc:
                         if attempt >= max_attempts or policy.kind == "none":
                             raise
-                        await self._run.lease.clock.sleep(self._retrying(name, attempt, max_attempts, exc, policy))
+                        await asyncio.sleep(self._retrying(name, attempt, max_attempts, exc, policy))
                         attempt += 1
                         fn = reconcile or fn  # it has started: a retry reconciles
                 plain = run.codec.step(value, f"step {name!r}")  # sealed, and checked inside {"ok": ...}
@@ -678,7 +678,7 @@ class Context(_Base):
                     except Exception as exc:
                         if attempt >= max_attempts or policy.kind == "none":
                             raise
-                        await self._run.lease.clock.sleep(self._retrying(name, attempt, max_attempts, exc, policy))
+                        await asyncio.sleep(self._retrying(name, attempt, max_attempts, exc, policy))
                         attempt += 1
             except Exception as exc:
                 delivered = run.step_failed(seq, name, exc, "transaction")
@@ -1085,7 +1085,7 @@ class SyncContext(_Base):
                     except Exception as exc:
                         if attempt >= max_attempts or policy.kind == "none":
                             raise
-                        self._run.lease.clock.sleep_sync(self._retrying(name, attempt, max_attempts, exc, policy))
+                        time.sleep(self._retrying(name, attempt, max_attempts, exc, policy))
                         attempt += 1
                         fn = reconcile or fn  # it has started: a retry reconciles
                 plain = run.codec.step(value, f"step {name!r}")  # sealed, and checked inside {"ok": ...}
@@ -1157,7 +1157,7 @@ class SyncContext(_Base):
                     except Exception as exc:
                         if attempt >= max_attempts or policy.kind == "none":
                             raise
-                        self._run.lease.clock.sleep_sync(self._retrying(name, attempt, max_attempts, exc, policy))
+                        time.sleep(self._retrying(name, attempt, max_attempts, exc, policy))
                         attempt += 1
             except Exception as exc:
                 delivered = run.step_failed(seq, name, exc, "transaction")
