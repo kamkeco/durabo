@@ -17,7 +17,8 @@ E09 promises rate limits per key, "token buckets on the database clock, refilled
 
 ## Consequences
 
-- The guarantee: in any window `[a, b]`, starts ≤ `(b − a)/T + burst`, for takes in lock order with any timestamps (proof in the design, section 7; `specs/FlowRates.tla` checks it, and catches an unlocked refill, an unspent retry and a stale snapshot). At N a second with burst N, 10 minutes allow at most 0.17% over.
+- Debt (`tat − t`) and every comparison stay `numeric`, `T` rounded up at 12 decimals (so the bound holds for the exact rate); available tokens are clamped to `0..burst` before any integer conversion, so a raised rate or a backward clock step shows 0 tokens, never an overflow or a negative count.
+- The guarantee: in any window `[a, b]` with unchanged settings, starts ≤ `(b − a)/T + burst`, for takes in lock order with any timestamps; a window spanning changes gets the sum of each regime's bound (a change may start a new burst) (proof in the design, section 7; `specs/FlowRates.tla` checks it, and catches an unlocked refill, an unspent retry and a stale snapshot). At N a second with burst N, 10 minutes allow at most 0.17% over.
 - A queue without a rate pays nothing; a claim under one about 11 buffers; held tasks cost claims nothing; a rate hold, unlike a slot hold, has a due time, so an idle SDK ticks when the bucket refills.
 - One row serialises a bucket's takes (about 1,000 a second under 8 claimers, 400 under 32, measured); shards remove that, at up to 8 probes for a take and a burst split eight ways.
 - Retries and resumptions consume the rate. A workflow that sleeps often and calls a rate-limited API once puts the call in a child task on the rate-limited queue.

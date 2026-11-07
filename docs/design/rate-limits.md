@@ -34,14 +34,39 @@ concurrency key.
   `rate_interval_ms` and `rate_burst` without their `rate_limit` are refused (`22023`), as is a
   burst over 1,000,000. The key is the task's `concurrency_key`: one key per task limits both its
   slots and its rate.
-- **The bucket.** The emission interval is `T = rate_interval_ms / rate_limit` (exact: `tat` is
-  `numeric` microseconds since the epoch, so 3 per second is 333,333.33… µs, with no rounding
-  drift; a `timestamptz` rounded to the microsecond would drift 0.5 µs a start, 0.5% at
-  10,000 a second). At time `t` the bucket holds
-  `tokens(t) = burst − ceil((tat − t) / T)` tokens when `tat > t`, and `burst` otherwise. A start at
-  `t` is allowed when `tokens(t) ≥ 1`, that is `tat − t ≤ (burst − 1)·T`, and sets
-  `tat = greatest(tat, t) + T`. Nothing refills it: the refill is the arithmetic, done by the next
-  reader, so an idle bucket costs nothing and a new one is full (`tat` = its creation time).
+- **The bucket.** `tat` is `numeric` microseconds since the epoch, and so is the emission interval
+  `T`. The bucket's state is its **debt** at time `t` (the fence time, `numeric` µs),
+  `d = tat − t`, which may be any size: negative (idle), or above `burst·T` after a setting change
+  or a backward clock step (below). Every comparison and every `tat` is `numeric`; nothing is cast
+  to a bounded type before the clamp.
+  - **A start at `t` is allowed** when `d ≤ (burst − 1)·T` (a product and a comparison, both exact
+    in `numeric`), and sets `tat = greatest(tat, t) + T`. Nothing refills it: the refill is the
+    arithmetic, done by the next reader, so an idle bucket costs nothing and a new one is full
+    (`tat` = its creation time).
+  - **Available tokens** (room, `flow_status`, `explain`, the gauge) are the debt's count clamped
+    to `0..burst` before any conversion: `burst` when `d ≤ 0`, else
+    `greatest(0, burst − c)` with `c = div(d, T) + (mod(d, T) > 0)::int` (`ceil(d / T)` from
+    `numeric`'s exact integer quotient and remainder, not from a rounded quotient), and only then
+    `::int` (it is in `0..1,000,000`). A debt above `burst·T` is 0 tokens, never a negative
+    count, and the debt itself (`tat`) is kept as it is. The prototype's
+    `burst − ceil(d / T)::int` (`proto.sql`) overflows on legal settings and goes negative after
+    a clock step back (Astra's S2: `22003` at 1 a day raised to 1,000,000 a ms, and −1); it is not
+    copied into the build.
+  - **Rounding.** `numeric` is finite precision: a division is rounded (PostgreSQL gives 3 a
+    second as 333,333.333333333333 µs, rounded down). So `T` is computed once per claim with
+    integer operations and rounded **up** at 12 decimals,
+    `T = (div(I·10¹², L) + (mod(I·10¹², L) > 0)::int) / 10¹²` for `I = rate_interval_ms · 1000`
+    and `L = rate_limit` (3 a second: 333,333.333333333334, three of them 1,000,000.000000000002):
+    every take adds at least the exact interval, so the bound below holds for the exact rate, and
+    the rate lost is under 10⁻¹² µs a start (a microsecond after 10¹² starts). Additions,
+    subtractions, products and `div`/`mod` are exact; the only rounding is `T`'s, upward. A
+    `timestamptz` `tat` rounded to the microsecond would instead drift 0.5 µs a start (0.5% at
+    10,000 a second). Magnitudes stay small for `numeric`: `tat` is at most about
+    `now + 10⁶ · 8.64·10¹⁰` µs (a full burst at one a day), 17 digits.
+  - **`next_token_at`** (visibility, and the due time's base) is `t + (d − (burst − 1)·T)` when
+    no token is available, converted to `timestamptz` rounded **up** to the microsecond (never
+    before the token), at most one old burst's time ahead (about 2,700 years at the extremes, inside
+    `timestamptz`'s range); NULL when a token is available.
 - **What it guarantees.** For takes serialised by the bucket's row lock (section 4), in any window
   `[a, b]` of the clock the starts number at most `(b − a)/T + burst`, whatever order the takes'
   timestamps come in (proof in section 7). Over 10 minutes at N a second with the default burst N,
@@ -51,8 +76,16 @@ concurrency key.
   `put_queue` never touches a bucket row, needs no flow lock for them, and changes them at every
   isolation level (no `25000`, unlike `max_running_per_key`). A change applies to claims that start
   after it commits. The bucket's `tat` is kept across a change and read with the new `T` and
-  burst: a lowered rate finds the bucket at most full (a burst of the new size, never more); a
-  raised one may find it over-spent and waits at most one old burst's time, `old burst × old T`.
+  burst, clamped as above: a lowered rate or burst finds the bucket at most full (a burst of the
+  new size, never more); a raised rate may find it over-spent (a debt above the new `burst·T`: 0
+  tokens, not a negative count) and waits at most one old burst's time, `old burst × old T`, the
+  transient. **A backward clock step** (a fence time below an earlier take's) makes `d` larger
+  without changing `tat`: the bucket shows fewer tokens, clamped at 0, until the clock passes the
+  old times again: it delays starts and never mints more (section 7's proof holds for any
+  timestamps in lock order). **The bound across a change** is not one unchanged bound: a window
+  that spans changes is bounded by the sum of each settings regime's bound over its part,
+  `(bᵢ − aᵢ)/Tᵢ + burstᵢ`, because a change may start a new burst at once (a raised burst, or a
+  raised rate that adds shards, each new shard starting full: section 5).
 - **A task under both a slot limit and a rate limit** runs only with a slot of each slot limit and
   a token of each rate limit. The claim checks the slot limits first (the queue's own, then its
   key's), then the rate buckets in lock order (the queue's own, then its key's: section 3a), and
@@ -482,8 +515,10 @@ bucket's witness rule is `FlowRates`').
 
 - **`flow_status`** gains rows of `kind` `rate`, one per bucket of the queue (the queue's own first,
   then keys in order): `max_running` = `rate_limit`, `in_use` = the tokens spent and not yet
-  refilled (`burst − tokens(now)`), `held` = the tasks it holds, and new columns `rate_interval_ms`,
-  `burst`, `next_token_at` (`tat − (burst − 1)·T` when no token is left, else NULL), NULL on other
+  refilled (`burst` minus the available tokens, clamped as section 1 says, so `0..burst` even after
+  a setting change or a clock step back), `held` = the tasks it holds, and new columns
+  `rate_interval_ms`, `burst`, `next_token_at` (section 1's, when no token is available, else
+  NULL; a sharded bucket's: section 5), NULL on other
   kinds. Read without a lock, as of the statement: an operator's call.
 - **E18's metrics** (observability.md, 2.1): T20 and T21 are counted already with their limit's
   kind; a hold for a rate counts as `held` with `reason = 'rate'`, and the scrape adds a gauge
@@ -554,6 +589,18 @@ bucket's witness rule is `FlowRates`').
   - settings: validation (`22023` for interval or burst without a rate, out of range), removal (the
     job admits the bucket's held tasks and drops the row), `flow_status`'s rate rows and
     `explain`'s text;
+  - arithmetic at the bounds (Astra's S2; each fails on the prototype's `int` cast or unclamped
+    count): one token spent at 1 a day (debt 86,400,000,000 µs), then the rate raised to
+    1,000,000 a ms (`T` 0.001 µs) and the burst to 1,000,000: no error, 0 tokens in
+    `flow_status`, the task held with a `next_token_at` a day ahead, and the start allowed at that
+    time; the reverse (1,000,000 a ms with a full burst spent, lowered to 1 a day, burst 1): 0
+    tokens, then 1 after the old debt clears, never more than the new burst; the clock stepped
+    back by 1 s (`fake_now`) after a take at burst 1: 0 tokens (not −1), `tat` unchanged, and the
+    next start when the clock passes the old `tat`; 3 a second for 300,000 takes on a fake
+    clock advanced by exactly 1 s per 3 takes, by SQL in one statement: every take allowed only
+    at or after its exact time (`T` rounded up), `tat` within 10⁻⁶ µs of the exact value; the
+    minimum and maximum intervals and rates (1 ms, a day; 1, 1,000,000) and burst 1,000,000:
+    available tokens and `next_token_at` computed without error on PostgreSQL 15 to 18;
   - hot key: 8 claimers in-process on a sharded bucket (`S` = 8 at 1,000 a second) never exceed the
     bound (the property, not the throughput);
   - costs: claim plans stay index probes (E04's guard), a queue without a rate reads the same
