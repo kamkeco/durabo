@@ -369,7 +369,10 @@ JSON: `{"tasks": [{"task_id", "queue", "task", "state",
 One task: state, attempts used, times, idempotency key, its worker and lease, deadlines, its wait,
 parent, payload size (never the payload), result or error, its last 20 attempts, its checkpoints
 (counted to 1,000) and its audit entries. Exit 6 when it doesn't exist or retention deleted it.
-JSON: `{"task": {...}}`, as `ripresa_v1.task_detail` returns it.
+JSON: `{"task": {...}}`, as `ripresa_v1.task_detail` returns it. A task whose deletion retention
+has begun (a batch deleted part of its history and left its row for the next) shows `deleting:
+being deleted by retention; resume and rerun treat it as gone, and its attempts and checkpoints may
+be partial` (JSON: `"deleting": true`).
 
 For a task that looks stuck, it says why (E19's walkthrough, each case a test in
 e2e/tests/cli/walkthrough.e2e.ts): a lease that expired on the database clock (its worker stopped
