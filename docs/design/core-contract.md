@@ -1194,7 +1194,7 @@ fence time and the switches allow (`configure_notifications` option `streams`, t
 | Function | Returns |
 |---|---|
 | `stream_append(p_task_id, p_epoch, p_lease_token, p_seq int, p_try int, p_chunks jsonb)` | `(status, first_position bigint, last_position bigint)`: `stored` or `lease_lost`. 1 to 1,000 chunks, each a JSON value of at most 64 KiB, at most 1 MiB in all. `p_try` the try of the call at `p_seq` within the attempt, from 1. Worker |
-| `stream_read(p_task_id uuid, p_after bigint default -1, p_limit int default 100)` | `setof (position, epoch, seq, value, created_at, first_position)`: positions after `p_after` in order, and the oldest still stored, so a reader whose cursor is behind it knows the gap. No lease. Worker, producer, observer |
+| `stream_read(p_task_id uuid, p_after bigint default -1, p_limit int default 100)` | `setof (position bigint, run int, seq int, epoch bigint, try int, value jsonb, created_at timestamptz, first_position bigint)`: positions after `p_after` in order, each chunk with its stream identity `(run, seq, epoch, try)`, and the oldest still stored, so a reader whose cursor is behind it knows the gap. No lease. Worker, producer, observer |
 | `stream_channel(p_task_id uuid)` | `(channel text, enabled boolean)`. Worker, producer, observer |
 | `watch_stream(p_task_id uuid, p_ms int)` | `text`: the task's state or `not_found`. Locks the task row `FOR SHARE`, then records a watch until `ripresa.fence_now()` plus `p_ms` (1,000 to 600,000). Subscribe, watch, read, as for results (**Notifications**). Worker, producer, observer |
 
@@ -1250,7 +1250,8 @@ with `22023`.
    failure the handler survives.
 4. An approval is a `receive` on `ripresa:approval:<name>` with the handler's timeout (section
    "Waits, mailboxes and child workflows (E06)", SDK rules).
-5. A stream's chunks carry `(run, seq, epoch, try)`; a reader presenting them to a person restarts
+5. A stream's chunks carry `(run, seq, epoch, try)`, which `stream_read` returns with each and an
+   SDK's stream iterator gives with each chunk event; a reader presenting them to a person restarts
    a call's output (the call is `(run, seq)`) when its chunks come from a later try (a later epoch,
-   or the same epoch and a greater try). A stream append is a short transaction of its own, never
+   or the same epoch and a greater try), and treats a later `run`'s chunks as another call. A stream append is a short transaction of its own, never
    open around the provider call.

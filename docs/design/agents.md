@@ -453,7 +453,9 @@ B1 of Astra's review.)
   and cancellation need). Several calls of one attempt may stream at once (a `gather` of model
   calls, each on its own connection): their appends take the row lock one at a time.
 - **The cursor.** `stream_read(p_task_id, p_after bigint default -1, p_limit int default 100)` →
-  `setof (position, epoch, seq, value, created_at, first_position)`, `p_limit` 1 to 1,000, in
+  `setof (position bigint, run int, seq int, epoch bigint, try int, value jsonb, created_at
+  timestamptz, first_position bigint)` (round 3, S3: each chunk's stream identity, below; round 2
+  stored it and returned only `epoch` and `seq`), `p_limit` 1 to 1,000, in
   position order, read without a lease, the page and `first_position` from one statement's
   snapshot. **A reader never skips a chunk whose transaction commits after a later one, nor sees
   one twice**, because there is no such chunk: an append takes its positions from the head after
@@ -489,15 +491,30 @@ B1 of Astra's review.)
   repeats after `continue_as_new` (Astra). A chunk therefore carries its **stream identity**
   `(run, seq, epoch, try)`: the call is `(run, seq)`, and `(epoch, try)` orders its tries (a later
   epoch, or the same epoch and a greater `try`, is a later try; the SDK numbers a step's tries
-  from 1 within an attempt). The SDK's reader (`app.stream(task_id, after=cursor)`, an async
-  iterator) yields a `restart` event when a call's chunks come from a later try than those it
-  yielded before, and a UI drops the partial output it showed for that call; chunks of an earlier
+  from 1 within an attempt). `stream_read` returns all four with each chunk (round 3, S3: round 2's
+  `(position, epoch, seq, ...)` couldn't tell two tries of one attempt apart, nor a new run's call
+  from a retry: Astra). The SDK's reader (`app.stream(task_id, after=cursor)`, an async iterator)
+  yields events `StreamChunk(position, run, seq, epoch, try, value, created_at)`, so a consumer
+  sees which call and try a chunk belongs to, and a `StreamRestart(position, run, seq, epoch,
+  try)` event before the first chunk of a call's later try than those it yielded before; a UI drops
+  the partial output it showed for that call; chunks of an earlier
   try that arrive after a later one's (they can't: positions are commit order) would be dropped.
   The reconnect cursor is the reader's own (a position), kept apart from what a renderer drew.
-  A replayed step streams nothing: nothing was called. Tests: a step whose first try streams and
-  fails, its second streams and succeeds (one `restart`, the second try's text only); a crash in
-  mid-stream and the next attempt's (one `restart`); a `continue_as_new` whose next run's call has
-  the same `seq` (no `restart`: another call).
+  A replayed step streams nothing: nothing was called. The prototype (`/tmp/e22r3/proto_r3.sql`,
+  `probe_s3.py` on :55440, scratch database dropped): one task streams seq 0 try 1 (`a1`, `a2`),
+  try 2 in the same attempt (`b1`), the next attempt after a `release` (`c1`, then seq 1 `c2`),
+  and after `continue_as_new` run 2's seq 0 (`d1`); `stream_read` returns rows `(0, 1, 0, 1, 1)`,
+  `(1, 1, 0, 1, 1)`, `(2, 1, 0, 1, 2)`, `(3, 1, 0, 2, 1)`, `(4, 1, 1, 2, 1)`, `(5, 2, 0, 3, 1)`
+  as `(position, run, seq, epoch, try)`, and the rule yields `a1 a2 restart b1 restart c1 c2 d1`;
+  the same rule on round 2's `(epoch, seq)` yields `a1 a2 b1 restart c1 c2 restart d1`, gluing the
+  retry to the failed try's text and dropping `c1` for another call. **Tests**
+  (`tests/agents/streams.e2e.ts` on the SQL, `tests/sdk-python/streams.e2e.ts` on the iterator,
+  and conformance's stream vectors): `stream_read`'s columns and each row's identity in these
+  three cases; a step whose first try streams and fails, its second streams and succeeds in the
+  same attempt (same `run`, `seq` and `epoch`, `try` 1 then 2: one `restart`, the second try's text
+  only); a crash in mid-stream and the next attempt's (a later `epoch`, `try` 1: one `restart`); a
+  `continue_as_new` whose next run's call has the same `seq` (a later `run`: no `restart`, another
+  call).
 - **Notifications** follow E07's rules: hints with an empty payload on `ripresa_stream_<task as 32
   hex digits>` (`stream_channel(p_task_id)` names it), opt-in because NOTIFY serializes notifying
   commits in the cluster (`core-contract.md:488`). `watch_stream(p_task_id, p_ms int)` (1,000 to
