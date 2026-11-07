@@ -689,7 +689,8 @@ twice L1's CPU a read (review F7). So:
     its final transition or keep-move and deleted with it, replaces the partial `finished_due`
     index, and `ripresa.history_moves (task_id, bucket, from_bucket)`, a row while a task has
     history pending or a keep-move's batches under way, written by the transaction that leaves
-    history behind and deleted by the batch that moves the last, replaces the partial index on
+    history behind and deleted by the batch that moves the last (or, for a task being deleted,
+    the cursor's batch that deletes the last: round 5, B1-R4), replaces the partial index on
     `history_from` (the column stays on the finished row, which readers read). No read names
     either, so a finished partition carries only its id and `parent_id` indexes: f = 3 (the
     partition and two indexes) instead of 5. The cursor's seek is then one descent of one index,
@@ -850,9 +851,13 @@ would wait for the bucket's end; those are deleted row by row, by a bounded curs
   the cursor `(expire_at, id)` from `ripresa.retention_cursor`; probe `retention_due` for the first
   row past it with `expire_at` at or before the pass's horizon (below); take up to a batch of such
   rows by key from `unnest()`, each `FOR UPDATE SKIP LOCKED`; for each, ask E06's keep rule (P2's,
-  over both places), then delete its history in both places (the finished history tables and, if
-  `history_pending`, the live ones; job 72 takes the same row lock, so nothing is split) and the
-  row, through the retention guard, within the batch's bound (500 rows and 8 MiB, P3's); set the
+  over both places), then delete its history in every place (the finished history tables of its
+  bucket and of the bucket `history_from` names and, if `history_pending`, the live ones; job 72
+  takes the same row lock, so nothing is split; each batch updates the task's `history_moves` row
+  as those places empty, clearing `history_pending` with the last live row and `history_from`
+  with the last row there, and deletes it with the last: round 5, B1-R4) and the row, with its
+  `task` and `tree` budgets and its `budget_owners` row in the batch that deletes it (round 5,
+  B2-R4), through the retention guard, within the batch's bound (500 rows and 8 MiB, P3's); set the
   task's reservation to run out one retention period after the deletion, as 0.1's contract has it;
   advance the cursor past what it deleted or set aside. A task kept, locked, or whose history
   doesn't fit goes into `ripresa.retention_deferred (task_id, recheck_at)` with its recheck time
@@ -871,9 +876,21 @@ would wait for the bucket's end; those are deleted row by row, by a bounded curs
   SERIALIZABLE one whose snapshot predates it with `40001` at the row lock (contract section 3);
   the keep rule isn't asked again (it was asked before the first deletion, and a parent resumed
   later reads its child's recorded result from its own `wait_results`, not from the child's
-  history), so neither a keep-move nor job 72 moves it, `tick`'s bucket job counts it neither
-  as kept nor as pending (its bucket waits only while its `history_from` names one, until the
-  cursor's batches have emptied it there), and a reservation's countdown starts when the task row
+  history), so neither a keep-move nor job 72 moves it, `tick`'s bucket job doesn't count it as
+  kept, **but still counts it as pending while it has history outside its bucket: the mark stops
+  keeps, moves and Resume, never the retirement pin** (round 5, Astra's B1-R4: round 4 counted it
+  as neither, so the bucket of a task with live pending history and no `history_from` retired
+  between two of the cursor's batches, and the cursor could no longer find the task whose 5 live
+  checkpoints were left, `marked_pending_then_retire`). Its `history_moves` row stays, naming its
+  bucket and its `history_from`, both pinned (P2, step 4), until the cursor's batches have
+  deleted its last live row and its last row in `history_from`'s bucket, updated as each empties
+  and deleted with the last; a budget owner's bucket stays pinned by its `budget_owners` row
+  until the batch that deletes the task (B2-R4, "Budgets" below). Modelled in
+  [`specs/RetireCursor.tla`](../../specs/RetireCursor.tla) (P3). The build's test: Astra's
+  `marked_pending_then_retire` (501 pending live checkpoints, no `history_from`, a batch of 496
+  marking the task) with `tick`'s retiring refused until the next batch deletes the last 5 and
+  the task, then retiring, and no orphan; the same with the remaining rows in `history_from`'s
+  bucket. And a reservation's countdown starts when the task row
   goes, as for any deletion; reads return its row with `deleting: true` and none of its history
   (`task` and `task_detail` say it is being deleted; `checkpoints`, `wait_results`, the OI-15
   lookup and E22's reads answer as for a deleted task). The mark leaves with the task row. Its
@@ -1091,6 +1108,34 @@ advisory lock and report: a whole idle `tick` reads 41 buffers on `main` today).
     a key budget is removed only by an administrator, and a tree budget only with its root.
     What it costs: a budget-owning task pays L1's per-task delete (B, "What it costs") instead
     of leaving with its bucket; open question 11 asks whether to avoid it.
+  - *The owner's pin* (round 5, Astra's B2-R4). `row_delete` only puts a task on the cursor's due
+    list, and a bounded cursor need not reach an owner before its expired bucket retires: round
+    4's gate then let the drop take the task and leave its budget, which no cursor can find
+    again (`budget_owner_then_retire_before_cursor`: `orphan_owned_budgets: 1`). **Decided: the
+    owner's bucket stays pinned until the cursor has deleted it.** `ripresa.budget_owners (bucket,
+    task_id)`, unpartitioned, keyed by both, holds a row per finished task in a bucket that owns a
+    `task` or `tree` budget: inserted by the final transition (P1, step 3, in the transaction that
+    inserts T into `finished(b)`, from the probe of `budgets` by owner that fixes `row_delete`);
+    moved to the destination by a keep-move, in the transaction that moves the task row (a kept
+    root, a tree budget's usual case, moves with its pin); deleted by Resume (a live task's
+    budgets need no pin) and by the cursor's batch that deletes the task with its budgets. A task
+    routed to the overflow table writes none: nothing drops it. P2's retiring requires no row for
+    the bucket, one probe of the key. A budget created later for an existing task (none in 1.0:
+    task and tree budgets come only with the enqueue or spawn, E22's 2.4; a 1.x `put_budget` for a
+    task or tree would) locks the owning task's row first, as every budget writer does, and when
+    that row is finished inserts the pin in its transaction, recording itself in the bucket's row
+    by an update requiring it not retiring and answering `not_found` otherwise, as a move does. So
+    a bucket holding an owner retires only once the cursor has deleted the owner, budgets and all,
+    or the owner has moved out with its pin; nothing runs at detach. *Costs:* an index entry
+    inserted at each owner's final transition and deleted in the cursor's batch that deletes it
+    (beside the budget rows' own delete), an update per keep-move of an owner, a probe per
+    retiring; a row per finished owner not yet deleted. Retirement of a bucket holding owners
+    trails the cursor, its backlog and the fence's barrier (B, "The horizon"): conservative, never
+    incorrect, and `history_status()` lists the pinned buckets with their owner counts. *Rejected:*
+    owners in the overflow table (Astra's other fix): the overflow table has no history twins, so
+    an agent workload, where most tasks own a budget, would keep every log entry and stream chunk
+    live for its whole retention, growing the live tables L2 exists to keep small, and the
+    overflow table would carry those tasks' delete churn unpartitioned.
   - *Not history.* `ripresa.stream_watches` is deleted by the final transition (a finished task
     has nothing to stream) and by `tick` once `until` has passed; it never moves, and Resume
     doesn't restore it (a reader watches again). `ripresa.budget_holds` has no row left at the
@@ -1110,7 +1155,15 @@ advisory lock and report: a whole idle `tick` reads 41 buffers on `main` today).
     finishing, keep-moved over two batches and resumed, its next append taking the head's next
     position; a task with heads deleted over two of the cursor's batches, its heads gone only in
     the last; the orphan checks of every member after each; a task budget and a root's tree
-    budget deleted with their task by the cursor, a key budget untouched.
+    budget deleted with their task by the cursor, a key budget untouched. Round 5 (B2-R4):
+    retirement racing a cursor that ran out of budget, for a task budget and for a tree budget: a
+    sealed, expired bucket holding an owner, the cursor's batch bound spent before it reaches the
+    owner (and, a second case, the owner's history spanning two batches, so it is marked between
+    them), `tick`'s retiring refused while the owner's `budget_owners` row names the bucket, then
+    the cursor's next batch deleting the task, its budgets and its pin, and the bucket retiring
+    after; the root kept while a descendant reserves against its tree budget, keep-moved with its
+    pin (the source retires at once, the destination only after the cursor deletes the root);
+    Astra's `budget_owner_then_retire_before_cursor` with no orphaned budget.
 
 Why not L3, although it measured cheaper at the final transition and on reads (decided, with the
 review's reasons): its stragglers are E06's and E22's long-lived tasks, the ones with the largest
@@ -1267,7 +1320,7 @@ each, every one with its e2e tests:
    partitioned by `bucket_at` with the logical `expire_at`, `row_delete` and `history_from`
    beside it (and `deleting`, round 4's B4-R3), only the id and `parent_id` indexes on the finished
    tables, `retention_due` and `history_moves` (round 4's S1-R3, in place of round 3's partial
-   indexes), `retention_cursor` with its fence and `ripresa.retention_signal`, and
+   indexes), `budget_owners` (round 5's B2-R4), `retention_cursor` with its fence and `ripresa.retention_signal`, and
    `retention_deferred` (round 3's B3, round 4's B3-R3), the overflow table (no history twins), E06's side table for final parents,
    `tasks_final_moved` with its `SECURITY DEFINER` function (D; round 3, B2). `050_tables.sql` and
    `060_constraints.sql`: `history_pending`, the stored sizes, the reservation's bucket, the
@@ -1538,7 +1591,8 @@ Variables: per task, its row's place (`active`, `finished(b)`, gone) and its his
      (B, "Retention per queue inside a bucket"); for a `row_delete` row, read the cursor's
      published fence (and at REPEATABLE READ or SERIALIZABLE the retention signal) and register
      a deferral when `expire_at` is at or before it or the signal is stale (B, "The horizon";
-     round 4, Astra's B3-R3);
+     round 4, Astra's B3-R3); for a task owning a `task` or `tree` budget routed to a bucket,
+     insert its `budget_owners` row (B, "The owner's pin"; round 5, B2-R4);
   4. set the transaction-local marker `ripresa.moving` to T's id (S2, round 3: before the move's
      first INSERT, not only its DELETE), insert T into `finished(b)`, and set its reservation's
      bucket to `b` (C);
@@ -1651,7 +1705,8 @@ Variables: per task, its row's place (`active`, `finished(b)`, gone) and its his
   `not_found`, as for a task retention deleted. So it answers when the row it locked carries
   `deleting` (round 4, B4-R3: the cursor's first batch deleted part of T's history), at READ
   COMMITTED after waiting for that batch, and with `40001` at REPEATABLE READ or SERIALIZABLE when
-  its snapshot predates the mark; `rerun` likewise. T's row goes back into `ripresa.tasks` with its
+  its snapshot predates the mark; `rerun` likewise. It deletes T's `budget_owners` row, if any
+  (round 5, B2-R4). T's row goes back into `ripresa.tasks` with its
   final state, its `head` members back into their live tables in the same statements (round 4,
   E22: the stream head with its `next_position` and the log count, so positions continue and the
   seventeenth log is still refused; nothing appends before them, since an append needs a claim
@@ -1775,7 +1830,8 @@ lock on the partitioned table (review F1).
    `ripresa.tasks` or any `finished(b)` by `parent_id`, the finished row's cascade flag. A kept task
    moves once, to the newest bucket that exists, under its row lock: its task row, its history in
    batches of at most 8 MiB (each a short transaction under the finished row's lock, job 72's
-   shape), its idempotency reservation's bucket (C), the guard passed with the marker (P1).
+   shape), its idempotency reservation's bucket (C), its `budget_owners` row if it owns a budget
+   (round 5, B2-R4), the guard passed with the marker (P1).
    **A move in several batches** (round 3; Astra's follow-up), from source `s` to destination
    `d`:
    - *Metadata.* The first transaction moves the task row to `d` and writes `history_from = s` on
@@ -1818,8 +1874,12 @@ lock on the partitioned table (review F1).
    greatest(moved_mark, pg_current_xact_id())`) by an update that requires `b` not retiring, so a
    mover holds `b`'s row lock until it commits.
 4. **Retiring.** `tick` marks `b` retiring in one statement that locks `b`'s row `FOR UPDATE SKIP
-   LOCKED` (a mover still holds it: the next tick tries again), finds no task the keep rule needs
-   and none pending, and advances the bucket signal as the closing does. That commit freezes
+   LOCKED` (a mover still holds it: the next tick tries again), finds no unmarked task the keep
+   rule needs, no `history_moves` row naming `b` as a task's bucket or its `history_from`, a
+   marked task's included (round 5, B1-R4), and no `budget_owners` row naming `b` (round 5,
+   B2-R4), each one probe of a key, and advances the bucket signal as the closing does. No new
+   pin can appear in a bucket already sealed: pending history and pins are written only by a final
+   transition into an open bucket or a move into the newest, and job 72 moves only what is pending. That commit freezes
    `moved_mark`, the detach's mark: from then on nothing moves into or out of `b`.
 5. **Detach.** The owner's maintainer hands out `DETACH PARTITION ... CONCURRENTLY` of `b`'s
    **task** table first, then of each history table, once `xact_barrier(moved_mark, p_xids =>
@@ -1914,7 +1974,8 @@ A task whose history exceeds the transition's bound (1 MiB or 500 rows) finishes
 rows oldest first in batches of at most 8 MiB, each under the finished task's row lock (`FOR UPDATE
 SKIP LOCKED`), inserting into `b` and deleting from the live tables in one short transaction, and
 clears the flag with the last; it never moves a task whose deletion has begun (`deleting`: the
-cursor deletes its rows wherever they are); its statements probe rows by key from `unnest()`, as section 8's
+cursor deletes its rows wherever they are), which stays pending, its bucket pinned, until the
+cursor's batches have deleted them (round 5, B1-R4); its statements probe rows by key from `unnest()`, as section 8's
 rule (g) requires of every `tick` job. A 1 GiB history moves in about 128 batches, none writing more
 than a few milliseconds of WAL. Readers read both places (P1); Resume takes the same row lock in a
 statement of its own and reads what to move back in a later one. A bucket is never retired while
@@ -1922,6 +1983,28 @@ one of its tasks is pending (P2, step 4): with no foreign keys left, the task's 
 orphaned when its bucket goes. Invariants, modelled with P1 in `specs/TaskMove.tla`: every history
 row is in exactly one place (`HistoryOnce`), never split from a resumed task (`NoSplit`), never left
 behind (`NoOrphan`); variants `NoLock72`, `ResumeOneStatement` and `RetirePending`.
+
+**Retirement with the cursor** (round 5, Astra's B1-R4 and B2-R4), modelled in
+[`specs/RetireCursor.tla`](../../specs/RetireCursor.tla): a finished task whose two history rows
+each start live (pending), in its bucket or in `history_from`'s, every combination, owning no
+budget, a task budget or a root's tree budget, kept or not, `row_delete` or not (always for an
+owner); job 72, the keep-move with the owner's pin, the cursor's one-row batches with the mark
+and its last batch deleting the task, budgets and pin, Resume and a second final transition, and
+each of three buckets' retiring and detach as separate steps (4,560 states). Invariants: no
+history left once the task is gone (`NoOrphanHistory`, Astra's `orphan_live_checkpoints`), no
+budget outliving its owner (`NoOrphanBudget`, `orphan_owned_budgets`), the pin naming the owner's
+bucket (`PinFollowsTask`), a descendant finding its root's tree budget (`TreeHeld`),
+`HistoryOnce`, `MarkedStaysGone`; `RetireCursorLive` checks that every bucket goes in every fair
+behaviour (`AllRetired`), so no pin holds one for ever. Broken variants caught: round 4's gate
+counting a marked task as neither kept nor pending (`R4Exclusion` → `NoOrphanHistory`: the
+cursor's batch marks the task with a live row left, the bucket retires and detaches, 4 states:
+Astra's trace), round 4's gate without the owner's pin (`NoPin` → `NoOrphanBudget`: Astra's
+second trace) and a keep-move leaving the pin behind (`KeepLeavesPin` → `NoOrphanBudget`, the
+destination retiring with the owner). Its eight witnesses are reached: a marked task with live
+history, such a task drained by the cursor and its bucket gone after, an owner's budget pin alone
+holding its bucket, an owner deleted over batches, a kept owner moved with its pin, a root kept
+by a descendant then deleted, a resumed owner finishing again with its pin, and a task without
+a budget going with its bucket after job 72 moved its pending rows.
 
 ### P4. The migration loop
 
@@ -2072,4 +2155,6 @@ checked only by a report that changed privileges, and memberships not at all (ro
     budgeted tasks at the cost of a sixth E22 member and a budget row in two places for
     `budget_reserve` to find. *Recommended: row-delete for the beta (simple, correct, and the cost
     is measured by E22's agent benchmark); revisit if budgeted tasks dominate an install's
-    finished tasks.*
+    finished tasks.* Round 5 (B2-R4) adds the owner's pin (B, "The owner's pin"): a bucket
+    holding owners retires only after the cursor has deleted them, so its drop trails the
+    cursor's backlog; the `head` alternative would also lift that wait for task budgets.

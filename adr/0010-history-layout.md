@@ -72,7 +72,11 @@ that goes with its task.
   tasks; a pass with nothing due reads at most 23 buffers at 10M finished tasks and no dead row.
 - A task whose deletion spans batches is marked in the first (`deleting`) and is gone from then
   for Resume, `rerun`, keeps and moves (round 4), as `main`'s engine does since ws/tick-jobs
-  round 4.
+  round 4; never for its bucket's retirement, which waits while the task has history outside
+  its bucket, until the cursor's batches have deleted it (round 5).
+- A task owning a task or tree budget leaves by the cursor, and its bucket stays pinned (a
+  `budget_owners` row, moved with a keep-move) until the cursor has deleted it with its budgets
+  (round 5), so a bucket holding such tasks retires behind the cursor's backlog.
 - Detaching needs owner credentials in a process of the deployment's (the CLI, or a worker given
   them); without it partitions are still created and retention still works, row by row, and the
   status function says so.
