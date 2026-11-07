@@ -340,11 +340,12 @@ class Worker:
         return Health(not live, not live and not ready, tuple(live), tuple(live + ready))
 
     async def _run(self) -> None:
+        # The stop events first: a stop() after a start that fails below finds them (PY16-S1).
+        self._wake, self._force = asyncio.Event(), asyncio.Event()
         # A virtual clock against a database that isn't a test install raises here, before the pool,
-        # the keeper, the listener or any claim (PY15-B1).
+        # the keeper, the listener or any claim (PY15-B1), asked at every start (PY16-B2).
         await require_test_install(self.app)
         loop = asyncio.get_running_loop()
-        self._wake, self._force = asyncio.Event(), asyncio.Event()
         self._executor = ThreadPoolExecutor(self.threads, thread_name_prefix="ripresa-handler")
         kwargs = {"autocommit": True, **self._kwargs}
         self._pool = AsyncConnectionPool(
@@ -1313,7 +1314,8 @@ class Worker:
             )  # fmt: skip
 
     def _request_stop(self) -> None:
-        assert self._wake is not None and self._force is not None
+        if self._wake is None or self._force is None:
+            return  # its start failed before it had anything to stop (PY16-S1)
         if self._stopping:
             if not self._forced:
                 self._forced = True

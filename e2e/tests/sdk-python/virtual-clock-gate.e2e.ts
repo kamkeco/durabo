@@ -21,6 +21,9 @@ test.describe('python sdk: a virtual clock against a production install', () => 
       expect(out[call], `${call} raises RipresaError`).toEqual(expect.stringContaining(REASON));
       expect(out[call]).toContain('virtual clock');
     }
+    // PY16-S1 (Python round 17): stop() twice after the refused start logs no exception.
+    expect(out.stop_errors).toEqual([]);
+    expect(run.process.output()).not.toContain('Exception in callback');
     expect(out.task).toEqual(['ready', 0]); // the real-clock App's task, never claimed
     expect(out.epochs).toEqual([]);
     expect(await db.one("select count(*)::int as n from ripresa.tasks")).toEqual({ n: 1 });

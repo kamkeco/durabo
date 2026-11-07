@@ -63,6 +63,16 @@ async def production() -> dict[str, Any]:
     }
     worker = app.worker(queues=["gate"], lease=3.0, poll_interval=0.05, handle_signals=False)
     out["worker"] = await refused(lambda: asyncio.wait_for(worker.run(), 30.0))
+    # PY16-S1: stop() after the refused start, as a `finally: worker.stop()` does. Before the fix its
+    # callback raised AssertionError in the event loop ("Exception in callback Worker._request_stop").
+    loop = asyncio.get_running_loop()
+    errors: list[str] = []
+    loop.set_exception_handler(lambda _loop, context: errors.append(repr(context.get("exception") or context)))
+    worker.stop()
+    worker.stop()
+    await asyncio.sleep(0.2)
+    loop.set_exception_handler(None)
+    out["stop_errors"] = errors
     async with await psycopg.AsyncConnection.connect(app.dsn, autocommit=True) as db:
         row = await (
             await db.execute("select state, epoch from ripresa.tasks where id = %s", (ref.task_id,))
