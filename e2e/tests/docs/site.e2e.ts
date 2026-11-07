@@ -3,7 +3,7 @@
 // the Python API reference is generated from the SDK's docstrings.
 
 import { execFile } from 'node:child_process';
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
@@ -225,6 +225,52 @@ test.describe('docs: the site', () => {
       for (const path of made) rmSync(path, { force: true });
       for (const path of dirsMade.reverse()) rmSync(path, { recursive: true, force: true });
       rmSync(outside, { recursive: true, force: true });
+      rmSync(copy, { recursive: true, force: true });
+    }
+  });
+
+  // Review B1, second round: macOS's filesystem ignores case, so `NoDe_MoDuLeS` opened
+  // node_modules past a case-sensitive check, and a hard link gave a private file a public name.
+  test('no alias publishes a private file: a private name in another case, a hard link', { timeout: 280_000 }, async () => {
+    await syncSite();
+    const id = `ripresa-docs-alias-${process.pid}-${Date.now()}`;
+    const docsTests = join(REPO_ROOT, 'e2e', 'tests', 'docs');
+    const made: string[] = [];
+    const write = (path: string): void => {
+      mkdirSync(join(REPO_ROOT, path, '..'), { recursive: true });
+      writeFileSync(join(REPO_ROOT, path), `CANARY ${path}\n`);
+    };
+    const { dir: copy, build: run } = siteCopy();
+    try {
+      for (const dir of ['node_modules', '__pycache__']) {
+        expect(existsSync(join(docsTests, dir)), `e2e/tests/docs/${dir} is the test's own`).toBe(false);
+        made.push(join(docsTests, dir));
+        write(`e2e/tests/docs/${dir}/${id}.txt`);
+      }
+      made.push(existsSync(join(REPO_ROOT, '.empryo')) ? join(REPO_ROOT, '.empryo', `${id}.txt`) : join(REPO_ROOT, '.empryo'));
+      write(`.empryo/${id}.txt`);
+      made.push(join(docsTests, `${id}-hard.txt`));
+      linkSync(join(REPO_ROOT, '.empryo', `${id}.txt`), join(docsTests, `${id}-hard.txt`));
+      // On a filesystem that ignores case these open the files above; on one that doesn't, they don't exist.
+      const refused = [`e2e/tests/docs/NoDe_MoDuLeS/${id}.txt`, `e2e/tests/docs/__PyCache__/${id}.txt`, `e2e/tests/docs/${id}-hard.txt`];
+
+      const index = join(copy, 'docs', 'index.md');
+      writeFileSync(index, readFileSync(index, 'utf8') + '\n' + refused.map((p, i) => `[alias ${i}](../../${p})`).join('\n') + '\n');
+      const leaked = (): string[] =>
+        existsSync(join(copy, 'build')) ? files(join(copy, 'build')).filter((f) => !statSync(f).isDirectory() && readFileSync(f).includes('CANARY')) : [];
+      // Even a build that isn't strict publishes no byte of either canary.
+      const lax = await run(false);
+      expect(lax.code, lax.output).toBe(0);
+      expect(leaked(), lax.output).toEqual([]);
+      // The strict build fails, and names each link.
+      rmSync(join(copy, 'build'), { recursive: true, force: true });
+      const strict = await run();
+      expect(strict.code, strict.output).not.toBe(0);
+      expect(leaked(), strict.output).toEqual([]);
+      for (const p of refused) expect(strict.output, `the build names the link to ${p}`).toContain(`links to '../../${p}', which the site doesn't publish`);
+      expect(strict.output).toContain(`e2e/tests/docs/${id}-hard.txt has 2 hard links`);
+    } finally {
+      for (const path of made) rmSync(path, { recursive: true, force: true });
       rmSync(copy, { recursive: true, force: true });
     }
   });
