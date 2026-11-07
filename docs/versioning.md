@@ -34,6 +34,11 @@ For a release `MAJOR.MINOR.PATCH`:
 Some details:
 
 - Adding metrics, spans, attributes or labels is a minor change. Renaming or removing them, or changing a type, a unit or a meaning, is a major one.
+  - Closed vocabularies: a label's or attribute's values from a fixed list (`state`, `outcome`, `cause`, `job`, `explain`'s reasons and actions) are covered. A minor release may add a value, never rename or remove one.
+  - Histogram buckets are fixed for 1.x: a minor release may add a boundary (existing series keep their meaning), never remove or move one.
+  - Span kinds are part of a span's meaning.
+  - Followed conventions: `messaging.*` and `error.type` follow the pinned OpenTelemetry semantic-conventions release. Moving to a newer release that renames one is minor, with both names emitted until the next major.
+  - Logs: attribute names are covered, messages aren't. `explain`'s `message` isn't covered; its reason, facts and actions are.
 - A default can change in a minor release when the old value stays available and the changelog says so. A default that a guarantee depends on changes only in a major release.
 - Features documented as experimental are off by default and can change or go away in a minor release, until they're declared stable.
 - The published performance envelope is enforced in CI. Falling outside it is a bug, but performance isn't an interface.
