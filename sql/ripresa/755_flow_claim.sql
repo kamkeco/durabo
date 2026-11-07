@@ -256,7 +256,7 @@ begin
   -- The first flow setting of the installation wakes tick's flow job, which exits at once until
   -- then (760_flow_tick.sql): one write of its row, ever.
   if (p_new.max_running is not null or p_new.max_running_per_key is not null
-      or p_new.max_outstanding is not null)
+      or p_new.max_outstanding is not null or p_new.rate_limit is not null or p_new.rate_limit_per_key is not null)
      and not (select s.active from ripresa.flow_sweep as s where s.one) then
     update ripresa.flow_sweep as s set active = true where s.one and not s.active;
   end if;

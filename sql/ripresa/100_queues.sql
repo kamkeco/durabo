@@ -11,7 +11,20 @@ alter table ripresa.queues
   add column keep_slots_per_key boolean not null default false,
   -- Admission: enqueue refuses a task with RP001 while the queue has this many outstanding
   -- (every state but succeeded, failed and cancelled).
-  add column max_outstanding bigint check (max_outstanding between 1 and 1000000000);
+  add column max_outstanding bigint check (max_outstanding between 1 and 1000000000),
+  -- Rate limits (contract: "Flow control (E09)", "Rate limits"; 780_flow_rates.sql): at most
+  -- rate_limit starts per rate_interval_ms (NULL: 1,000) with a burst of rate_burst (NULL:
+  -- rate_limit), for the queue's tasks and for each concurrency key's. Read from this row when a
+  -- claim starts, never copied into a bucket.
+  add column rate_limit int check (rate_limit between 1 and 1000000),
+  add column rate_interval_ms int check (rate_interval_ms between 1 and 86400000),
+  add column rate_burst int check (rate_burst between 1 and 1000000),
+  add column rate_limit_per_key int check (rate_limit_per_key between 1 and 1000000),
+  add column rate_interval_ms_per_key int check (rate_interval_ms_per_key between 1 and 86400000),
+  add column rate_burst_per_key int check (rate_burst_per_key between 1 and 1000000),
+  add constraint queues_rate_whole check (
+    (rate_limit is not null or (rate_interval_ms is null and rate_burst is null))
+    and (rate_limit_per_key is not null or (rate_interval_ms_per_key is null and rate_burst_per_key is null)));
 
 -- A retry policy, validated and normalized with every key present:
 --   {"kind": "none"}                         never retry
@@ -178,7 +191,8 @@ returns table (
   name text, paused boolean, retention_ms bigint, default_max_attempts int,
   default_retry jsonb, default_lease_ms int, created_at timestamptz, updated_at timestamptz,
   max_running int, max_running_per_key int, keep_slots boolean, keep_slots_per_key boolean,
-  max_outstanding bigint)
+  max_outstanding bigint, rate_limit int, rate_interval_ms int, rate_burst int,
+  rate_limit_per_key int, rate_interval_ms_per_key int, rate_burst_per_key int)
 language plpgsql security definer
 set search_path = pg_catalog, ripresa, pg_temp
 as $$
@@ -201,7 +215,11 @@ begin
   perform ripresa.check_name('name', p_name);
   v_opts := ripresa.check_options('options', p_options,
     array['paused', 'retention_ms', 'default_max_attempts', 'default_retry', 'default_lease_ms',
-          'max_running', 'max_running_per_key', 'keep_slots', 'keep_slots_per_key', 'max_outstanding']);
+          'max_running', 'max_running_per_key', 'keep_slots', 'keep_slots_per_key', 'max_outstanding',
+          'rate_limit', 'rate_interval_ms', 'rate_burst',
+          'rate_limit_per_key', 'rate_interval_ms_per_key', 'rate_burst_per_key']);
+  perform ripresa.flow_rate_options(v_opts, '');
+  perform ripresa.flow_rate_options(v_opts, '_per_key');
   v := ripresa.opt(v_opts, 'keep_slots');
   if v is not null then
     v_keep := ripresa.json_bool('options.keep_slots', v);
@@ -275,11 +293,16 @@ begin
     updated_at = v_now
   where q.name = p_name
   returning q.* into v_new;
+  v_new := ripresa.flow_rate_settings(v_new, v_opts);
   perform ripresa.flow_configure(v_old, v_new, v_now);
 
   return query
     select q.name, q.paused, q.retention_ms, q.default_max_attempts, q.default_retry,
            q.default_lease_ms, q.created_at, q.updated_at, q.max_running, q.max_running_per_key,
-           q.keep_slots, q.keep_slots_per_key, q.max_outstanding
+           q.keep_slots, q.keep_slots_per_key, q.max_outstanding,
+           q.rate_limit, coalesce(q.rate_interval_ms, case when q.rate_limit is not null then 1000 end),
+           coalesce(q.rate_burst, q.rate_limit), q.rate_limit_per_key,
+           coalesce(q.rate_interval_ms_per_key, case when q.rate_limit_per_key is not null then 1000 end),
+           coalesce(q.rate_burst_per_key, q.rate_limit_per_key)
     from ripresa.queues as q where q.name = p_name;
 end $$;
