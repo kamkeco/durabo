@@ -6,7 +6,7 @@ supports the versions still supported upstream at its release (3.10's support en
 2026), and CI runs each, 3.11 to 3.14; 3.15 runs too while in beta, allowed to fail, and is required
 from 3.15.0. The engine contract is
 [`docs/design/core-contract.md`](../../docs/design/core-contract.md); the plan is
-[E12](../../epics/E12-python-sdk.md). This is the first slice of E12.
+[E12](../../epics/E12-python-sdk.md).
 
 ```python
 import asyncio
@@ -775,9 +775,10 @@ lists the points in order: `worker_ready`, `after_claim`, `after_checkpoint`, `b
   PgBouncer refuses unless told to ignore it, and psycopg prepares statements it reuses, which needs
   PgBouncer 1.21 or later with `max_prepared_statements`. Untested so far.
 - A worker runs at most 1,000 handlers at once and 1,000 task types: the engine's batch limits.
-- Not in this slice yet: send/receive, child workflows, patches, continue as
-  new, liveness endpoints (the listener's state and last ping aren't reported yet), OpenTelemetry,
-  replaying a task's handler against its history in tests, and packaged SQL files.
+- Not yet: patches (they come with E11's Python round), the listener's state and last ping in the
+  health endpoint, OpenTelemetry, replaying a task's handler against its history in tests, and
+  packaged SQL files. Send, receive, child workflows (`ctx.spawn`) and `ctx.continue_as_new` are
+  described above.
 
 ## Development
 
