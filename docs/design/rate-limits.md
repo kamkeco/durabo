@@ -3,7 +3,8 @@
 Design for E09's last scope line, "**Rate limits** per key: token buckets on the database clock,
 refilled lazily. A task without a token waits for the refill time, rather than being retried", and
 its Done-when "A limit of N per second holds within 1% over 10 minutes across 8 workers". Designed,
-not built: no engine code exists yet. Model-checked by `specs/FlowRates.tla`; decided in
+not built: no engine code exists yet. Model-checked by `specs/FlowRates.tla` and, for two buckets,
+`specs/FlowRatesJoint.tla`; decided in
 [ADR 0014](../../adr/0014-rate-limits.md); the contract's draft is the paragraph marked *Draft* in
 "Flow control (E09)". It builds on flow control as slice 5 leaves it (`ws/flow-r4`:
 `sql/ripresa/750`–`775`), whose words it uses: a *limit*, a *token*, *held* (T20), *admitted*
@@ -54,12 +55,14 @@ concurrency key.
   raised one may find it over-spent and waits at most one old burst's time, `old burst × old T`.
 - **A task under both a slot limit and a rate limit** runs only with a slot of each slot limit and
   a token of each rate limit. The claim checks the slot limits first (the queue's own, then its
-  key's), then the rate limits (the queue's own, then its key's), and changes nothing until every
-  one has said yes: a refusal parks the task as held by the first limit that refused, and no token
-  is spent and no slot moved (slots the claim locked stay as they are until it commits, as today).
-  Slots first, because a slot refusal waits for an event (a free) and needn't touch the bucket row,
-  which is the contended one; and the take is the claim's last step before the transition, so the
-  bucket row is locked for the shortest time, from the take to the commit.
+  key's), then the rate buckets in lock order (the queue's own, then its key's: section 3a), and
+  changes nothing until every one has said yes: a refusal parks the task as held by the first limit
+  that stopped it, and no token is spent and no slot moved (slots the claim locked stay as they are
+  until it commits, as today). Slots first, because a slot refusal waits for an event (a free) and
+  needn't touch the bucket row, which is the contended one; and the take is the claim's last step
+  before the transition, so the bucket row is locked for the shortest time, from the take to the
+  commit. Under two rate limits a held task is admitted by both at once (section 3a): round 1's
+  admission by one bucket let tasks circulate between the two forever (Astra's B1).
 
 **Alternatives.**
 - *A counter and a refill time* (`tokens numeric, refilled_at`), the textbook bucket: two columns,
@@ -135,10 +138,11 @@ rate throughout, the count is at most `600·N + burst` (never more: the bound) a
 ## 3. A task without a token
 
 **Decision.** It is **held** (T20, `held_by` = the bucket's id), out of the ready structure, exactly
-as flow control holds tasks for slots, and **admitted** (T21) when the bucket has room: room is
-`tokens(now)` minus the tasks the bucket admitted that no claim has taken yet (`tasks_admitted`),
-so the rate is spent at the claim and admission never over-commits it. Three paths admit, and a
-fourth keeps a task from overtaking the held ones:
+as flow control holds tasks for slots, and **admitted** (T21) when every bucket it is under has
+room: a bucket's room is its available tokens (section 1, clamped: section 1's S2 note) minus the
+rate-admitted tasks under it that no claim has taken yet, so the rate is spent at the claim and
+admission never over-commits it. Admission under two buckets is joint (section 3a). Three paths
+admit, and a fourth keeps a task from overtaking the held ones:
 
 1. **The `flow` job at the bucket's due time.** A bucket that holds tasks has `held_due`, the time
    its next admission is worth making, in a partial index (`flow_rates_due (held_due) where
@@ -156,9 +160,11 @@ fourth keeps a task from overtaking the held ones:
    `tasks_held`), which now also visits buckets: the backstop for a task held while `held_due` was
    being cleared (below). A visited bucket with room admits; one with held tasks and no `held_due`
    gets one.
-4. **No overtaking.** A claim that finds `held_due` set parks a task the bucket didn't admit
-   (`held_by` isn't the bucket's id) instead of spending a token on it, so new or retried work queues behind the held
-   tasks in claim order.
+4. **No overtaking.** A claim that finds `held_due` set on one of the task's buckets parks a task
+   its rate buckets didn't admit (`rate_admitted` false, section 3a) instead of spending a token on
+   it, so new or retried work queues behind the held tasks in claim order. It applies to that case
+   only: a task the rate buckets admitted is never parked by a bucket's no-overtaking, only by a
+   bucket without a token (section 3a says where this matters).
 
 **The next admission time** is when the bucket will hold `q` tokens beyond those it admitted,
 `q = least(burst, greatest(1, ceil(100 ms / T)))`: the time of the next token for slow rates, and
@@ -202,6 +208,101 @@ is what is ready of it) and moves on.
   the SDK ticks once a second, so a bucket whose burst is under a second's rate would lose tokens.
 - *Enqueue locks the bucket to hold* (no stranding window): a producer's transaction would hold the
   bucket row against every claim for as long as it ran.
+
+## 3a. A task under two rate limits: joint admission
+
+Round 1 let each bucket admit by itself, with one `held_by`, and parked any task a bucket didn't
+admit while it held tasks. Under a queue's rate and a key's rate (both holding tasks) a task the
+queue's bucket admitted was parked on the key's, and one the key's admitted on the queue's: tasks
+circulated between the two lists with both buckets full and no start, for ever (Astra's B1: queue
+2/s, key 1/s, burst 1). `FlowRatesJointOneBucket` is that rule, and fails `HeldUnderBothRuns`.
+
+**Decision.** Admission is joint; a held task waits on one bucket, the one that lacked room for it.
+
+- **A task's buckets** are the queue's own (when `rate_limit` is set) and its key's (when
+  `rate_limit_per_key` is set and the task has a `concurrency_key`; a keyless task is under the
+  queue's only, and under no bucket when the queue has only a per-key rate). **Lock order:** the
+  queue's bucket, then the key's; within a bucket, shard 0 first for anything that reads or writes
+  `held_due` (section 5). Every lock is `FOR NO KEY UPDATE SKIP LOCKED`, so nothing waits and no
+  order can deadlock; the order fixes which bucket a refusal names, and keeps two transactions from
+  each holding one of a task's buckets and both giving up.
+- **`rate_admitted`** (a new `boolean not null default false` on `tasks`, with a partial index
+  `tasks_rate_admitted (queue, flow_key) where rate_admitted`) marks a task its rate buckets
+  admitted. A bucket's room counts the rate-admitted tasks under it: the queue's bucket the
+  queue's (an index prefix), the key's those of its key (one exact probe), each a bounded count of
+  at most `least(burst, 1000) + 1` rows, a saturated count meaning no room (conservative, as
+  `flow_admit`'s count). One admission so charges every bucket the task is under, whichever list
+  it waited in. `held_by` keeps slice 5's meaning: the limit a held task waits for, or the slot
+  limit that admitted a ready one. The claim that makes the attempt clears `rate_admitted`.
+- **Joint admission.** A held task is admitted only when each of its buckets has room, and the
+  admission takes that room in all of them at once: the admitter holds every one of the task's
+  buckets (shard 0 of each, in lock order) and sets `rate_admitted` (and `state = 'ready'`) in one
+  statement; a bucket it can't lock skips the task this round (all or nothing). Admitted means
+  admitted by all its buckets.
+- **Where a held task waits.** A claim parks a task on the first of its buckets, in lock order,
+  that stopped it (no token, or `held_due` set and the task not rate-admitted). The admitter
+  (path 1 at the bucket's due time, the visit of path 3) walks the bucket's held tasks oldest
+  first: one whose every bucket has room is admitted; one whose holding bucket has room but
+  another of its buckets hasn't is **moved** to the first such bucket (`held_by` := it, its
+  `held_due` set if NULL, under its shard 0's lock, the same write as a park), so the queue's list
+  never waits behind a slow key; the walk stops at the first task its holding bucket has no room
+  for. A task moves only from a bucket with room to one without; it keeps its place in claim order
+  (`tasks_held` orders by `claim_rank, run_at, id`, not by when it was held).
+- **Path 2** (the claim that spends tokens) admits jointly too: holding shard 0 of each bucket it
+  took from (when its take used another shard, it tries shard 0 `SKIP LOCKED` and skips path 2 if
+  it can't), it admits held tasks whose every bucket it holds, up to the room after its take in
+  each: for a keyed claim, tasks of its key (held by either bucket) and keyless tasks the queue's
+  holds; for a keyless claim, keyless tasks the queue's holds. It reads at most 100 rows of each
+  list and moves nothing; the job admits the rest.
+- **The claim of an admitted task** checks every bucket's token as any claim does (the take, not
+  admission, guards the bound: `FlowRatesJointTrust` lets an admitted task start unchecked and
+  breaks the key's bound) but no bucket's no-overtaking. A bucket without a token for it (another
+  start took the token after the job cleared `held_due`: section 3's no-overtaking applies only
+  while a bucket holds tasks) parks it on that bucket with `rate_admitted` cleared; it is admitted
+  again jointly.
+- **No-overtaking applies** exactly to a task with `rate_admitted` false, on the first of its
+  buckets with `held_due` set: a new, retried or slot-admitted task queues behind the held ones.
+  It never applies to a rate-admitted task, in any bucket, so no rule parks a task one bucket
+  admitted on another that also had room.
+- **Beside slot limits.** The claim checks slots first, as slice 5 does. A rate-admitted task that
+  a slot limit stops (no slot, or the slot limit's own no-overtaking) is parked on the slot limit
+  and **keeps `rate_admitted`**: its rate room stays reserved while it waits for the slot (at most
+  `burst` tasks a bucket, `AdmittedWithinBurst`), and when the slot limit admits it the rates
+  don't park it again. A slot-admitted task a rate bucket stops is parked on the bucket and loses
+  its slot admission (`held_by` names the bucket; the slot's room no longer counts it), and comes
+  back through the slot check after the buckets admit it; with its rate admission kept there, a
+  task crosses from slot to rate to slot at most once per refusal, never round a loop. RP005 is
+  untouched: it reads slot holders and keys, not `rate_admitted`.
+- **`held_due`** of a bucket is set while it holds tasks and cleared, under its shard 0's lock,
+  when it holds none (section 3); a move sets the destination's.
+
+**Why it terminates.** A task leaves a held list only admitted by all its buckets, and an admitted
+task is parked again only by a bucket without a token, that is after a start took one. So in any
+stretch with held tasks and no start, no token is spent: every bucket fills to its burst, the
+admitted tasks (whose tokens nothing took) are claimed and start, and the due bucket's job admits
+its oldest held task jointly — contradiction. Moves can't loop without a start either: a move from
+`h` to `x` needs `h` with room and `x` without, the move back the reverse, and with no start rooms
+only grow. `FlowRatesJointLive` checks `HeldEventuallyRuns` and `HeldUnderBothRuns` (a task held
+under both runs once both have tokens) on B1's shape.
+
+**Costs.** A claim under two rates locks one more row (the key's shard) than under one; the job's
+admission of a queue bucket's batch locks the keys' shard 0 rows of the tasks it walks (row locks,
+no lock-table entries), up to the 500-row batch; a move is one task update and, at most once per
+hold episode, one `held_due` write. `rate_admitted` adds one bounded probe of
+`tasks_rate_admitted` per bucket to each room computation (the job and path 2, never a plain take).
+
+**Alternatives.**
+- *Admission by either bucket, no overtaking per bucket* (round 1): B1's circulation.
+- *Admission by either bucket, no no-overtaking for a task any bucket admitted*: no circulation,
+  but the other bucket's room isn't reserved, so the admitted task's claim is often refused there
+  and re-held: the queue's tokens go to tasks whose key is empty.
+- *Staged reservation* (the key's bucket reserves, then the task waits in the queue's list): no
+  circulation and single-bucket admissions, but a token reserved in one bucket while the task
+  waits for the other, and two kinds of admitted task.
+- *All of a queue's held tasks on its own bucket*, admitting those whose key has room: the walk
+  reads past every task of a slow key (a million behind one empty key).
+- *A counter of admitted tasks on the bucket row*: a cancelled admitted task would have to lock
+  the bucket to decrement it, or leave it too high for ever; the indexed count needs no repair.
 
 ## 4. Isolation and the Snapshots rule
 
@@ -348,9 +449,34 @@ enqueue's unlocked hold, and the three admission paths.
   the last of them in lock order; takes `j..k−1` include `m − 1` of them, so
   `tat_{k−1} ≥ t_j + (m − 1)·T`, and take `k` was allowed: `tat_{k−1} ≤ t_k + (B − 1)·T`. So
   `(m − 1)·T ≤ t_k − t_j + (B − 1)·T ≤ (b − a) + (B − 1)·T`, and `m ≤ (b − a)/T + B`.
-- **Not modelled:** shards (section 5), FIFO among held tasks, slot limits beside the rate (a slot
-  refusal touches no bucket), the queue's own bucket beside a key's (two independent buckets, each a
-  model), and changes of the settings (section 1's transient).
+- **Not modelled here:** shards (section 5), FIFO among held tasks, slot limits beside the rate (a
+  slot refusal touches no bucket), changes of the settings (section 1's transient), and two buckets
+  (`FlowRatesJoint`, below).
+
+`specs/FlowRatesJoint.tla` (12 checks) models section 3a: the queue's bucket and a key's, keyed
+tasks under both and a keyless task under the queue's only; a claim locks its buckets one step at a
+time in lock order (`SKIP LOCKED`: one locked releases the others and leaves the head ready), then
+decides all or nothing; joint admission by the job at a bucket's due time (with the move to the
+bucket without room), by the spending claim, and the visit; enqueue's unlocked hold; theft of an
+admitted task's token by a ready task after `held_due` was cleared. READ COMMITTED only (each
+bucket's witness rule is `FlowRates`').
+
+- **Properties:** `StartsWithinRateQ` and `StartsWithinRateK` (each bucket's bound on the starts
+  under it), `TokensBounded`, `AdmittedWithinBurst` (rate-admitted tasks under a bucket never more
+  than its burst), and in `FlowRatesJointLive` (B1's shape: four keyed tasks, queue `T` 1 and key
+  `T` 2, burst 1 each, both spent at the start, the clock never stopping) `HeldEventuallyRuns` and
+  `HeldUnderBothRuns`.
+- **Witnesses:** both buckets holding tasks at once, a keyed task admitted, a task held by the
+  key's bucket, a keyless task starting while the key's bucket holds tasks, the job due to move a
+  task to the bucket without room (`NeverMoveDue`, also in the Live configuration), and each
+  bucket's bound reached exactly.
+- **Broken variants, each caught:** `FlowRatesJointOneBucket` (round 1's rule: admission by the
+  holding bucket alone, room counted by `held_by`, no overtaking per bucket) → `HeldUnderBothRuns`:
+  TLC's counterexample is B1's circulation, both buckets full (`tat` 0 at time 2), a task admitted
+  by the queue's bucket parked on the key's and admitted there, then parked on the queue's, for
+  ever, with no start; `FlowRatesJointTrust` (an admitted task starts without its buckets' check)
+  → `StartsWithinRateK`: the job admits a keyed task and clears `held_due`, a ready task takes the
+  key's token, and the admitted one starts too.
 
 ## 8. Visibility
 
