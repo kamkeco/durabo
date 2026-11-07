@@ -16,7 +16,9 @@ as $$ select jsonb_build_object('count', least(p_read, 1000), 'capped', p_read >
 -- their keys, never flow_status over every key. For a stuck task's other causes (E19's walkthrough):
 -- whether its lease expired on the database clock, its child wait's first 10 children, the sleep a
 -- scheduled task is in (its last checkpoint), and whether its queue is paused. Every part is read
--- by its index: at most 4,085 entries in all, well within ripresa.cli_scan_rows().
+-- by its index: at most 4,085 entries in all, well within ripresa.cli_scan_rows(). deleting says
+-- retention has begun deleting the task (430_tick_retention.sql, B4-R3): resume and rerun treat it
+-- as gone, and its attempts and checkpoints may be partial.
 --
 -- Who sees what (contract, "Operator reads (E19)"): the result goes only to a caller that may
 -- already read it through ripresa_v1.task, which the role map gives to producers and observers
@@ -35,7 +37,7 @@ set enable_sort = off
 set enable_incremental_sort = off
 as $$
   select jsonb_build_object(
-    'task_id', t.id, 'queue', t.queue, 'task', t.task, 'state', t.state, 'version', t.handler_version,
+    'task_id', t.id, 'queue', t.queue, 'task', t.task, 'state', t.state, 'deleting', t.deleting, 'version', t.handler_version,
     'priority', t.priority, 'idempotency_key', t.idempotency_key,
     'run_at', ripresa.iso(t.run_at), 'enqueued_at', ripresa.iso(t.enqueued_at),
     'started_at', ripresa.iso(t.started_at), 'finished_at', ripresa.iso(t.finished_at),

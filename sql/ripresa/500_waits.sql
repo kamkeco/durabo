@@ -390,6 +390,15 @@ create index tasks_children on ripresa.tasks (parent_id, id) where parent_id is 
 -- a parent written after the snapshot raises 40001 instead, which tick never catches (the caller
 -- reruns it). Nothing else raises: the other reads take no lock. It replaces the hot path's stub
 -- (430_tick_retention.sql), same signature, VOLATILE.
+-- A task whose deletion began (tasks.deleting, B4-R3) is never kept: it was asked before the
+-- first deletion and said no, and its deletion is one-way. Nothing it read then could have needed
+-- the history since deleted: a marked task is final and can't be resumed, so it gains no children
+-- and no cascade. A parent resumed since reads the child as child_states does: while the marked
+-- row stands, its final state, result, error and finished_at, which the deletion never changes
+-- (only its own history goes first: checkpoints, attempts, messages and the results it recorded
+-- of its own children); once the row is deleted, the parent's own record of it in wait_results,
+-- or, if it never recorded one, missing, as it would a child deleted whole. It never reads the
+-- child's partial history.
 create or replace function ripresa.retention_keeps(p_task_id uuid) returns boolean
 language plpgsql volatile
 as $$
@@ -398,7 +407,7 @@ declare
   v_parent_state text;
 begin
   select * into v_task from ripresa.tasks as t where t.id = p_task_id;
-  if not found then
+  if not found or v_task.deleting then
     return false;
   end if;
   if v_task.cascade_pending
