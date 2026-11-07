@@ -5,9 +5,8 @@
 // missed the drain is left and no live task of the version remains, and every result it records or
 // reports belongs to the generation (the drain's mark) it read.
 
-import pg from 'pg';
-
 import { expect, test } from '../../fixtures/index.ts';
+import { pgBin, skipWithoutPg, withScratch } from '../../support/scratch-postgres.ts';
 import { waitUntil } from '../../support/wait.ts';
 import { Engine, type Lease, sqlError } from '../engine/helpers.ts';
 import { Scheduler } from '../schedules/helpers.ts';
@@ -15,6 +14,8 @@ import { continueAsNew, receive, sessionAt, spawn } from '../waits/helpers.ts';
 import { DRAIN_STATUS_SQL, drain, drainRow, drainStatus, drainsOf, undrain, xid32, xidOf } from './helpers.ts';
 
 const ENQUEUE_SQL = 'select * from ripresa_v1.enqueue($1, $2, $3, $4)';
+/** The binaries for a scratch primary and standby of the test's own (e2e/support/scratch-postgres.ts). */
+const BIN = pgBin();
 const DRAINED = 'version drained: queue q task job version 1 takes no new tasks';
 const AT_T0 = '2030-01-01T00:00:00.000000Z';
 const NOTHING = { ready: false, scheduled: false, held: false, waiting: false, quarantined: false, running: false };
@@ -324,31 +325,18 @@ test.describe("drain_status's refusals", () => {
     expect(await drainStatus(s, 'q', 'job', 1)).toMatchObject({ state: 'empty' });
   });
 
-  test('a hot standby: 25006 (RIPRESA_E2E_STANDBY_URL)', async ({ db }) => {
-    const url = process.env.RIPRESA_E2E_STANDBY_URL;
-    test.skip(url === undefined || url === '', 'RIPRESA_E2E_STANDBY_URL is unset: there is no hot standby to call drain_status on');
-    const standby = new URL(url as string);
-    standby.pathname = `/${db.name}`;
-    // The test's database reaches the standby once its creation has been replayed.
-    const client = await waitUntil(
-      async () => {
-        const c = new pg.Client({ connectionString: standby.toString() });
-        try {
-          await c.connect();
-          return c;
-        } catch {
-          await c.end().catch(() => undefined);
-          return undefined;
-        }
-      },
-      `database ${db.name} to reach the standby`,
-      { timeoutMs: 30_000, intervalMs: 200 },
-    );
-    try {
-      expect((await sqlError(client.query(DRAIN_STATUS_SQL, ['q', 'job', 1])))?.code).toBe('25006');
-    } finally {
-      await client.end();
-    }
+  // On a scratch primary and its streaming standby, made and destroyed by the test (round 1e): the
+  // drain is written on the primary, and drain_status is called on the standby once it has replayed it.
+  test('a hot standby: 25006', { timeout: 180_000, skip: skipWithoutPg(BIN) }, async () => {
+    await withScratch(BIN, { standby: true }, async (scratch) => {
+      const e = await Engine.open(scratch.db);
+      expect(await drain(e, 'q', 'job', 1)).toBe('draining');
+      await scratch.replayed();
+      const standby = await scratch.standby();
+      expect((await standby.query('select pg_is_in_recovery() as r')).rows[0]).toEqual({ r: true });
+      expect((await standby.query("select count(*)::int as n from ripresa.version_drains where queue = 'q' and task = 'job' and version = 1")).rows[0]).toEqual({ n: 1 });
+      expect((await sqlError(standby.query(DRAIN_STATUS_SQL, ['q', 'job', 1])))?.code).toBe('25006');
+    });
   });
 });
 

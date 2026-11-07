@@ -5,16 +5,16 @@
 // REPEATABLE READ or SERIALIZABLE READ ONLY transaction, holding no xid, that read its first page
 // (round 3's B3, round 4's xid check), so its lines come from one snapshot or never get an end line.
 
-import pg from 'pg';
-
 import { expect, test } from '../../fixtures/index.ts';
 import type { Sessions } from '../../fixtures/index.ts';
-import { waitUntil } from '../../support/wait.ts';
+import { pgBin, skipWithoutPg, withScratch } from '../../support/scratch-postgres.ts';
 import { Engine, type Lease, sqlError } from '../engine/helpers.ts';
 import { continueAsNew, type Runner, sessionAt } from '../waits/helpers.ts';
 import { exportPage, type Line, patched } from './helpers.ts';
 
 const MIB_32 = 33_554_432;
+/** The binaries for a scratch primary and standby of the test's own (e2e/support/scratch-postgres.ts). */
+const BIN = pgBin();
 const BIG = 'x'.repeat(1_048_000);
 // A session's errors carry its label first ("rc: ...").
 const REFUSED = expect.stringContaining('export continues a task only in the transaction that began it');
@@ -304,31 +304,15 @@ test.describe('export_page: bounds and one snapshot per task', () => {
     });
   }
 
-  test('on a hot standby: two calls in one REPEATABLE READ READ ONLY transaction, the end line on the second (RIPRESA_E2E_STANDBY_URL)', async ({ db }) => {
-    const url = process.env.RIPRESA_E2E_STANDBY_URL;
-    test.skip(url === undefined || url === '', 'RIPRESA_E2E_STANDBY_URL is unset: there is no hot standby to export from');
-    const e = await Engine.open(db);
-    const { id } = await bigTask(e);
-    const standby = new URL(url as string);
-    standby.pathname = `/${db.name}`;
-    // The test's database and the task reach the standby once replayed.
-    const client = await waitUntil(
-      async () => {
-        const c = new pg.Client({ connectionString: standby.toString() });
-        try {
-          await c.connect();
-          const { rows } = await c.query("select count(*)::int as n from ripresa.checkpoints where task_id = $1 and kind = 'step'", [id]);
-          if (rows[0]?.n === 33) return c;
-        } catch {
-          // not there yet
-        }
-        await c.end().catch(() => undefined);
-        return undefined;
-      },
-      `task ${id} to reach the standby`,
-      { timeoutMs: 60_000, intervalMs: 250 },
-    );
-    try {
+  // On a scratch primary and its streaming standby, made and destroyed by the test (round 1e): the
+  // task is written on the primary, and exported from the standby once it has replayed it.
+  test('on a hot standby: two calls in one REPEATABLE READ READ ONLY transaction, the end line on the second', { timeout: 180_000, skip: skipWithoutPg(BIN) }, async () => {
+    await withScratch(BIN, { standby: true }, async (scratch) => {
+      const e = await Engine.open(scratch.db);
+      const { id } = await bigTask(e);
+      await scratch.replayed();
+      const client = await scratch.standby();
+      expect((await client.query("select count(*)::int as n from ripresa.checkpoints where task_id = $1 and kind = 'step'", [id])).rows[0]).toEqual({ n: 33 });
       const r: Runner = {
         query: async (sql, params) => (await client.query(sql, params)).rows,
         one: async (sql, params) => (await client.query(sql, params)).rows[0],
@@ -344,8 +328,6 @@ test.describe('export_page: bounds and one snapshot per task', () => {
       const err = await sqlError(exportPage(r, { task_ids: [id], which: 'all' }, first.page.next));
       expect([err?.code, err?.message]).toEqual(['25000', REFUSED]);
       await client.query('rollback');
-    } finally {
-      await client.end();
-    }
+    });
   });
 });
