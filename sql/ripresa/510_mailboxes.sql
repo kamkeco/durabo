@@ -84,6 +84,18 @@ begin
   return 'queued';
 end $$;
 
+-- Topics starting ripresa: are reserved (E22: approvals receive on ripresa:approval:<name>, and only
+-- decide sends there), so both forms of send refuse them with 22023 before writing anything or, for
+-- the durable form, taking a seq. A receive on such a topic stays allowed.
+create function ripresa.check_send_topic(p_topic text) returns void
+language plpgsql stable parallel safe
+as $$
+begin
+  if p_topic like 'ripresa:%' then
+    perform ripresa.invalid('topic', 'must not start with ripresa: (reserved for the engine)');
+  end if;
+end $$;
+
 -- A producer's send, from outside any workflow: a webhook, an API handler, another service.
 -- Callable inside the caller's own transaction. Returns the status and the task it reached.
 create function ripresa_v1.send(p_target jsonb, p_topic text, p_payload jsonb)
@@ -99,6 +111,7 @@ declare
 begin
   v_target := ripresa.check_target('target', p_target);
   perform ripresa.check_text('topic', p_topic, 255);
+  perform ripresa.check_send_topic(p_topic);
   v_payload := ripresa.check_message('payload', p_payload);
   v_id := ripresa.resolve_target(v_target);
   task_id := v_id;
@@ -146,6 +159,7 @@ begin
   perform ripresa.check_text('name', p_name, 255);
   v_target := ripresa.check_target('target', p_target);
   perform ripresa.check_text('topic', p_topic, 255);
+  perform ripresa.check_send_topic(p_topic);
   v_payload := ripresa.check_message('payload', p_payload);
 
   v_id := ripresa.resolve_target(v_target);
