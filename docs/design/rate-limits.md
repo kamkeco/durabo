@@ -330,7 +330,7 @@ circulated between the two lists with both buckets full and no start, for ever (
   - the claim's deadline failure of a ready head (`200_claim.sql:231`, T18 before a start):
     clears it;
   - `cancel` (`950_admin.sql:176`, ready or held → `cancelled`): clears it;
-  - the cascade's `cancel_rows` (`530_wait_jobs.sql:258`, a child not running → `cancelled`):
+  - the cascade's `cancel_tasks` (`530_wait_jobs.sql:258`, a child not running → `cancelled`):
     clears it;
   - the `deadlines` job's `deadline_rows` (`420_tick_deadlines.sql:11`, ready or held →
     `failed`): clears it;
@@ -763,7 +763,7 @@ One builder, flow control's owner (files `750`–`799`), three rounds, each revi
 
 | Round | Files | What | Tests |
 |---|---|---|---|
-| 1: the bucket and the claim | `sql/ripresa/780_flow_rates.sql` (new: `flow_rates`, its shards, `tasks.rate_admitted` and `tasks_rate_admitted`, the take over every bucket, the park, path 2's joint admission), `755_flow_claim.sql` (`flow_claim` calls the take after the slots), `100_queues.sql` (the six options and columns; outside 750–799, 30 lines, agreed with the queue's owner), `200_claim.sql` (outside 750–799, about 15 lines, agreed with the hot path's owner: the dispatch predicate, rate settings plumbed to `flow_claim`, `rate_admitted` at the park and the start; below), and the exits that clear `rate_admitted` (outside 750–799, one assignment in each existing `UPDATE`, agreed with each file's owner: `200_claim.sql`'s deadline failure, `950_admin.sql`'s `cancel`, `530_wait_jobs.sql`'s `cancel_rows`, `420_tick_deadlines.sql`, `400_tick.sql`'s `quarantine_row`, `500_waits.sql`'s missing-child quarantine; section 3a) | sections 1, 2, 3a, 4, 5 | rates.e2e.ts's burst, spending, isolation, both-limits, rate-only, live room, hot-key; claims' plan guard |
+| 1: the bucket and the claim | `sql/ripresa/780_flow_rates.sql` (new: `flow_rates`, its shards, `tasks.rate_admitted` and `tasks_rate_admitted`, the take over every bucket, the park, path 2's joint admission), `755_flow_claim.sql` (`flow_claim` calls the take after the slots), `100_queues.sql` (the six options and columns; outside 750–799, 30 lines, agreed with the queue's owner), `200_claim.sql` (outside 750–799, about 15 lines, agreed with the hot path's owner: the dispatch predicate, rate settings plumbed to `flow_claim`, `rate_admitted` at the park and the start; below), and the exits that clear `rate_admitted` (outside 750–799, one assignment in each existing `UPDATE`, agreed with each file's owner: `200_claim.sql`'s deadline failure, `950_admin.sql`'s `cancel`, `530_wait_jobs.sql`'s `cancel_tasks`, `420_tick_deadlines.sql`, `400_tick.sql`'s `quarantine_row`, `500_waits.sql`'s missing-child quarantine; section 3a) | sections 1, 2, 3a, 4, 5 | rates.e2e.ts's burst, spending, isolation, both-limits, rate-only, live room, hot-key; claims' plan guard |
 | 2: holding and admission | `760_flow_tick.sql` (path 1's joint admission and moves, path 3 in the visit, the due time, retiring buckets of removed settings), `755_flow_claim.sql` (`flow_enqueue_hold` reads `held_due`), `770_flow_status.sql` | section 3 | held, admission, no overtaking, stranding, removal, idle tick; FlowRates against the SQL |
 | 3: visibility, SDKs, CLI, the Done-when | `770_flow_status.sql`, E18's `explain` (with its owner), `sdk/python`, `sdk/typescript`, the CLI, doctor, `bench/flow_rates.py`, rates-heavy.e2e.ts | sections 8 to 10 | the heavy run's numbers; both SDKs' option tests |
 
