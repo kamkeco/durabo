@@ -102,6 +102,11 @@ const MATRIX: Record<string, Role[]> = {
   'drain_version(text,text,integer,jsonb)': ['administrator'],
   'undrain_version(text,text,integer,jsonb)': ['administrator'],
   'drain_status(text,text,integer)': ['administrator'],
+  // E22 (durable AI agents): an append is lease-owned; a log is read like checkpoints.
+  'log_append(uuid,bigint,uuid,integer,text,jsonb)': ['worker'],
+  'log_entries(uuid,text,bigint,integer)': ['worker', 'observer'],
+  'log_tail(uuid,text,integer)': ['worker', 'observer'],
+  'log_head(uuid,text)': ['worker', 'observer'],
 };
 
 interface Fn {

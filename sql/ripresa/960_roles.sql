@@ -78,6 +78,11 @@ from (values
   -- E11: a patch is lease-owned; a replay's outline is read without a lease, like checkpoints.
   ('worker', 'patched(uuid,bigint,uuid,integer,text)'),                                  -- E11
   ('worker,observer', 'replay_outline(uuid)'),                                           -- E11
+  -- E22: a log append is lease-owned; a log is read without a lease, like checkpoints.
+  ('worker', 'log_append(uuid,bigint,uuid,integer,text,jsonb)'),                         -- E22
+  ('worker,observer', 'log_entries(uuid,text,bigint,integer)'),                          -- E22
+  ('worker,observer', 'log_tail(uuid,text,integer)'),                                    -- E22
+  ('worker,observer', 'log_head(uuid,text)'),                                            -- E22
   -- E11: draining a version, undoing it and its report are an operator's, audited.
   ('administrator', 'drain_version(text,text,integer,jsonb)'),                           -- E11
   ('administrator', 'undrain_version(text,text,integer,jsonb)'),                         -- E11

@@ -1151,13 +1151,16 @@ and `otelSpanID` (with `otelTraceSampled` false for a non-recording one), as [ob
 
 ## Durable AI agents (E22)
 
-> **Draft, from E22's design round 3 (2026-11-07), for Astra's review: nothing here is built.**
-> Design, alternatives and measurements: [agents](agents.md); decisions: ADR 0013; models:
-> `specs/AgentBudget.tla`, `specs/StreamCursor.tla`. Files `320`–`349` if the coordinator assigns
-> them (agents.md, Part 4, Q1). When built, `RP003` gains the constraints `max_log_entries` and
-> `max_task_logs`, section 5 the kind `log`, section 6 item 17 the stored types `budget_exhausted`,
-> `budget_unbounded`, `approval_rejected` and `approval_timed_out`, and "Roles, privileges and audit (E20)" the rows and
-> audit actions below.
+> **Built (Engine A): "Positions under the row lock" as it applies to logs, "Message logs", and
+> "Reserved topics".** The rest (streams, budgets, approvals, the SDK rules) is still a **draft**,
+> from E22's design round 3 (2026-11-07), for Engines B and C. Design, alternatives and
+> measurements: [agents](agents.md); decisions: ADR 0013; models: `specs/AgentBudget.tla`,
+> `specs/StreamCursor.tla`. Files `320`–`349` (`320_logs.sql`). Built: `RP003`'s CONSTRAINT field
+> also names `max_log_entries` and `max_task_logs`, and section 5's engine kinds include `log`
+> (`{"from", "count"}`, written by `log_append` only; `put_checkpoint` still writes `step` only).
+> When the rest is built, section 6 item 17 gains the stored types `budget_exhausted`,
+> `budget_unbounded`, `approval_rejected` and `approval_timed_out`, and "Roles, privileges and
+> audit (E20)" the rows and audit actions below.
 
 **Positions under the row lock.** Message logs and streams number their rows 0, 1, 2, ... per log
 or per task. A writer takes the task row lock (`lock_lease`, section 3), then, in a later statement,
@@ -1172,17 +1175,48 @@ SERIALIZABLE writer whose snapshot predates another append raises `40001` on the
 first append creates its directory row and adds one to the task's `ripresa.log_counts` row, by
 which the 16-log bound holds at every isolation level.
 
-**Message logs.** `ripresa.log_entries (task_id, log, position, run, seq, value, created_at)`. A
-log name is 1 to 255 bytes of UTF-8 without NUL; a task holds at most 16 logs, each at most its
-queue's `max_log_entries` entries (default 100,000). `continue_as_new` and `resume` keep a task's
-logs; retention and `purge` delete them with its history. Entries never change once committed.
+**Message logs.** `ripresa.log_entries (task_id, log, position, run, seq, value, created_at)`,
+`run` and `seq` the append that wrote the entry and `created_at` its fence time; the directory
+`ripresa.logs (task_id, log)` and the count's witness `ripresa.log_counts (task_id, logs)`. A log
+name is 1 to 255 bytes of UTF-8 without NUL (the step-name profile: any text, compared byte for
+byte). An entry is a JSON value of the profile (1 MiB). A task holds at most 16 logs, each at most
+its queue's `max_log_entries` entries (a column of `ripresa.queues`, default 100,000, 1 to
+10,000,000, set as `max_task_messages` is). Past either bound `log_append` raises `RP003`, the
+CONSTRAINT field `max_log_entries` or `max_task_logs`, and writes nothing; an append of 0 or more
+than 100 entries, more than 8 MiB of JSON text, or an entry outside the profile is `22023`.
+`continue_as_new` and `resume` keep a task's logs; retention and `purge` delete them with its
+history. Entries never change once committed, and positions are never reused: a rolled-back
+append leaves no row.
+
+- **Appending.** `lock_lease`; then, in later statements, the replay check of `p_seq` (`exists`
+  answers the checkpoint's positions, whatever entries a repeat sends, and the committed values
+  stay; a corrupt checkpoint quarantines as section 5 says), the log's greatest position plus one,
+  the bounds, for a log's first append its directory row (`ON CONFLICT DO NOTHING`) and, when that
+  inserted one, `log_counts` plus one `WHERE logs < 16`, the entries (`ON CONFLICT DO NOTHING`) and
+  the checkpoint, in one transaction. A stale attempt's append is `lease_lost` and writes nothing.
+- **Isolation.** At READ COMMITTED concurrent appends of one task (several connections of one
+  attempt) wait for each other's row lock and take dense positions in commit order. At REPEATABLE
+  READ and SERIALIZABLE an append whose snapshot predates another append of the same log raises
+  `40001` on the position, and one creating a log after another log's creation since its snapshot
+  raises `40001` on the directory row or the count; the retry, in a new transaction, gets the next
+  positions or `RP003`.
+- **Reading.** No lease, at any isolation level, by keyset on the primary key `(task_id, log,
+  position)`: every snapshot holds a prefix of each log, so a reader that asks for the positions
+  after its last neither skips nor repeats one. Their cost depends on the window, not the log's
+  length (`log_head` one index probe).
 
 | Function | Returns |
 |---|---|
 | `log_append(p_task_id, p_epoch, p_lease_token, p_seq int, p_log text, p_entries jsonb)` | `(status, first_position bigint, count int)`: `stored`, `exists` (the stored positions), `conflict`, `quarantined` or `lease_lost`; `RP003` past a bound. A durable operation of kind `log`, checkpoint `{"from", "count"}`. `p_entries`: a JSON array of 1 to 100 values of the profile, at most 8 MiB in all. Worker |
-| `log_entries(p_task_id uuid, p_log text, p_after bigint default -1, p_limit int default 100)` | `setof (position bigint, run int, seq int, value jsonb, created_at timestamptz)`, positions after `p_after` in order, `p_limit` 1 to 1,000. No lease. Worker, producer, observer |
+| `log_entries(p_task_id uuid, p_log text, p_after bigint default -1, p_limit int default 100)` | `setof (position bigint, run int, seq int, value jsonb, created_at timestamptz)`, positions after `p_after` (-1 to 2⁵³−1) in order, `p_limit` 1 to 1,000. No lease. Worker, observer (as `checkpoints`) |
 | `log_tail(p_task_id uuid, p_log text, p_limit int default 100)` | the last `p_limit` entries, in position order. As `log_entries` |
 | `log_head(p_task_id uuid, p_log text)` | `bigint`: the next position (0 for an empty or unknown log). As `log_entries` |
+
+**Reserved topics.** Both forms of `send` (section "Waits, mailboxes and child workflows (E06)")
+refuse a topic starting `ripresa:` with `22023` (`topic: must not start with ripresa: ...`),
+before resolving the target or writing anything, and the durable form before locking the lease
+or taking its `seq`, which stays free. `receive` on such a topic is allowed: an approval waits on
+`ripresa:approval:<name>`, which only `decide` (below, a draft) will send to.
 
 **Streams.** `ripresa.stream_chunks (task_id, position, epoch, run, seq, try, value, created_at)`, one stream
 per task, a ring of its queue's `stream_keep` newest chunks (default 10,000). An append is
