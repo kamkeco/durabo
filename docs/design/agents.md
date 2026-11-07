@@ -1,8 +1,9 @@
 # Durable AI agents (E22): design
 
-**Draft, design round 2 (2026-11-07), after GPT-6 Astra's review of round 1
+**Draft, design round 3 (2026-11-07), after GPT-6 Astra's reviews of round 1
 (`.empryo/rv_e22_design_astra1.md`: B1 to B3, S1, S2 and the build requirements, each marked
-"round 2" where it changed the design): nothing here is built.** Epic:
+"round 2" where it changed the design) and of round 2 (`.empryo/rv_e22_design_astra2.md`: B2,
+S2 and S3, marked "round 3"): nothing here is built.** Epic:
 [E22](../../epics/E22-durable-ai-agents.md). Decisions: [ADR 0013](../../adr/0013-durable-agents.md).
 Contract: section "Durable AI agents (E22)" of [core-contract](core-contract.md), a draft. Models:
 [`specs/AgentBudget.tla`](../../specs/AgentBudget.tla) and [`specs/StreamCursor.tla`](../../specs/StreamCursor.tla).
@@ -581,19 +582,75 @@ budget_id)`.
   count itself, an I/O call where the family needs one, runs inside the try after the `seq` and
   before `budget_reserve`, and a failed count fails the try like a transport error (retried, no
   reservation made). A replay counts nothing. Calls under `model_calls` and `tool_calls` budgets
-  alone need no bound. Overruns are still recorded (below). Per provider family, as Pydantic AI
-  2.66 exposes them (`Model.count_tokens`, `models/__init__.py:1323-1331`, which raises
-  `NotImplementedError` where a family has none):
+  alone need no bound. Overruns are still recorded (below).
+
+  **The rule (round 3, decided): a request is proven only when its count covers every input the
+  provider bills for it.** Round 2 admitted Gemini requests naming explicit cached content: Pydantic
+  AI 2.66 sends `cached_content` with the generation and drops it from the count on both Google
+  families (`google.py:1241,1299` against `:877-904`), so the count of a short prompt bounds none of
+  the cache's tokens, which Google bills as input (Astra's `rv_e22B_google.py`: generation
+  `cached_content=cachedContents/reviewer-fixture`, count `None`, reservation 5 + 10 = 15). So for
+  each family it admits the design lists what the provider bills as input and where the count
+  covers it (the second table), and a request that uses anything outside that list is refused,
+  under a token or cost budget, with `budget_unbounded`, unless the application vouches with
+  `input_tokens_at_most=` (decided at round 2: vouched, not proven, its overrun the application's
+  and recorded like any). The **preflight** that decides it is synchronous over the typed request
+  (the settings, `ModelRequestParameters`, the message parts): nothing is built or downloaded before
+  the `seq`. Per provider family, as Pydantic AI 2.66 exposes them (`Model.count_tokens`,
+  `models/__init__.py:1323-1331`, which raises `NotImplementedError` where a family has none):
 
   | Family (Pydantic AI model) | `B_in` | Evidence | Refused when |
   |---|---|---|---|
-  | OpenAI Responses (`OpenAIResponsesModel`, served by OpenAI) | OpenAI's input-token count of the same request: `POST /responses/input_tokens`, through `count_tokens`, which builds its parameters with the request's own `_build_responses_request_params` (instructions, input items with images and files, tools, tool choice, reasoning, text format) | `openai` 3.46.0 `resources/responses/input_tokens.py:48-161`; `pydantic_ai/models/openai.py:3914-3969` | the profile has no counting (`openai_supports_input_token_counting` false: the ChatGPT and Codex profiles, `profiles/openai_chatgpt.py:33`, `profiles/openai_codex.py:27`); any provider but OpenAI behind the model (an OpenAI-compatible endpoint's count, if it has one, is not OpenAI's) |
+  | OpenAI Responses (`OpenAIResponsesModel`, served by OpenAI) | OpenAI's input-token count of the same request: `POST /responses/input_tokens`, through `count_tokens`, which builds its parameters with the request's own `_build_responses_request_params` (instructions, input items with images and files, tools, tool choice, reasoning, text format) | `openai` 3.46.0 `resources/responses/input_tokens.py:48-161`; `pydantic_ai/models/openai.py:3914-3969` | the profile has no counting (`openai_supports_input_token_counting` false: the ChatGPT and Codex profiles, `profiles/openai_chatgpt.py:33`, `profiles/openai_codex.py:27`); any provider but OpenAI behind the model (an OpenAI-compatible endpoint's count, if it has one, is not OpenAI's); a server-side tool; a `conversation`; server-side compaction; a media URL; `extra_body` (second table) |
   | OpenAI Chat Completions (`OpenAIChatModel`) | none in 1.0 | no counting endpoint (`count_tokens` isn't implemented for it). Its text alone has a proven bound: OpenAI's models map to byte-level BPE encodings in `tiktoken` 0.14 (`gpt-4o`, `gpt-4.1`, `o3`, `gpt-5` → `o200k_base`), every one of whose 256 single bytes is a token, and BPE only merges, so tokens ≤ UTF-8 bytes (`/tmp/e22r2/probe_tokens.py`: at most 1.0 token a byte on all seven encodings, reached by `'qz' * 1000` and by combining marks). Its framing per message and its rendering of tools and images aren't documented as bounds (OpenAI's cookbook calls its tool count an estimate) | always (Q8) |
-  | Google Gemini on Vertex AI (`GoogleModel`, Google Cloud) | Vertex's `countTokens` over the contents (images, documents and other parts included) with the system instruction, tools and generation config forwarded | `pydantic_ai/models/google.py:857-921`, `:880-904` | — |
-  | Google Gemini API (`GoogleModel`) | the Gemini API's `countTokens` over the contents | the same, `:880-881`: that endpoint takes neither system instruction nor tools, so its count omits them | the request has a system instruction or a tool |
-  | Anthropic (`AnthropicModel`, direct, on Bedrock or on Vertex) and Bedrock Converse (`BedrockConverseModel`, whose `CountTokens` serves Claude models) | none in 1.0 | a count exists (`models/anthropic/__init__.py:1357-1373`, `:2067-2233`; `bedrock.py:1304-1346`), but Pydantic AI drops the server tools the endpoint rejects, "which undercounts the prompt by their definitions", and can't send `mcp_servers` (`:2074-2083`); Anthropic's token-counting guide, which that comment cites, presents the count as an estimate (to be re-read against the live guide in P2: this round had no network) | always (Q8) |
+  | Google Gemini on Vertex AI (`GoogleModel`, Google Cloud) | Vertex's `countTokens` over the contents with the system instruction, tools and generation config (response schema and thinking included) forwarded | `pydantic_ai/models/google.py:857-921`, `:880-904` | explicit cached content (`google_cached_content`); media (images, documents, audio, video: Vertex counts them by an estimate); a server-side tool (second table) |
+  | Google Gemini API (`GoogleModel`) | the Gemini API's `countTokens` over the contents | the same, `:877-881`: the count sends only the contents (that endpoint takes neither system instruction nor tools, nor here the response schema) | as on Vertex, and a system instruction (instructions or a prompted output template included), a tool, or a native response schema |
+  | Anthropic (`AnthropicModel`, direct, on Bedrock or on Vertex) and Bedrock Converse (`BedrockConverseModel`, whose `CountTokens` serves Claude models) | none in 1.0 | a count exists (`models/anthropic/__init__.py:1357-1373`, `:2067-2233`; `bedrock.py:1304-1346`), but Pydantic AI drops the server tools the endpoint rejects, "which undercounts the prompt by their definitions", and can't send `mcp_servers` (`:2074-2083`); Anthropic's token-counting guide, which that comment cites, says "The token count is an estimate ... the actual number of input tokens used when creating a message might differ by a small amount" (re-read at round 3, docs.claude.com `token-counting`) | always (Q8) |
   | Groq, Mistral, Cohere, Hugging Face, xAI, OpenRouter and other OpenAI-compatible endpoints, Ollama, ... | none | no `count_tokens` | always |
   | `FunctionModel`, `TestModel` and the SDK's fake provider (tests) | the fake's own rule, stated by the test (it bills, say, the UTF-8 bytes of the projected request), exact by construction | — | never |
+
+  **What each admitted family bills as input, and its count** (round 3; `openai.py` and `google.py`
+  are Pydantic AI 2.66's adapters; provider pages fetched 2026-11-07, saved in `/tmp/e22r3/`):
+
+  | Billed as input | OpenAI Responses | Gemini on Vertex AI | Gemini API |
+  |---|---|---|---|
+  | Messages: user text, assistant text, tool calls and their results, and what the provider handed back to be resent (OpenAI's encrypted reasoning items, Gemini's thought signatures) | counted: `input` (`openai.py:3952`) | counted: `contents` (`google.py:910`) | counted: `contents` |
+  | System instructions (Pydantic AI's instructions and system prompts, a prompted-output template) | counted: `instructions` (`:3953`) | counted: `system_instruction` (`:887`) | not counted (`:877-881` sends none; Google's tokens guide: "System instructions are counted as part of the input tokens"): **refused** |
+  | Tool definitions and tool choice | counted: `tools`, `tool_choice`, `parallel_tool_calls` (`:3954-3956`) | counted: `tools` (`:888`). `tool_config`, not forwarded, isn't content: a decoding constraint over the declared tools (Google's function-calling guide: `any` "constrained to always predict a function call"), billed nowhere | not counted: **refused** |
+  | The structured-output schema | counted: `text` (`:3960`) | counted: `response_json_schema` in `generation_config` (`:902`) | not counted: **refused** |
+  | Images, documents, audio, video | counted as bytes (a data URI) or an uploaded file's id, immutable (OpenAI's counting guide: the endpoint handles images and files and "returns the exact count the model will receive"); a URL **refused**: OpenAI fetches it at the count and again at the call, which may differ, and Pydantic AI's `force_download` downloads it once per builder (`:5990-5992`) | **refused**: "Token counts for multimodal inputs (images, video, audio) are an estimation based on the chosen media_resolution ... may not match the final consumed tokens" (Vertex's countTokens page) | **refused**, as on Vertex (the same models) |
+  | Cached input | OpenAI's prompt caching is automatic over the counted input and bills it at or below `p_in` | implicit caching: cached tokens are part of the counted prompt, billed at a discount; **explicit cached content** (`google_cached_content`): "For both implicit and explicit caching, you're billed for the input tokens used" (Vertex's context-cache overview), sent with the generation, dropped from the count (`:1299` against `:877-904`): **refused** | as on Vertex: explicit cached content **refused** |
+  | Earlier turns held by the provider | `previous_response_id`: counted (`:3957`), a stored response doesn't change; `conversation`: counted (`:3958`) but mutable (the Conversations API adds and deletes items, `openai/resources/conversations/items.py:50,228`), so the count may not be what the call bills: **refused** | none (Pydantic AI sends the history) | none |
+  | Reasoning and thinking | the `reasoning` setting counted (`:3959`); earlier reasoning items are input items, counted; this call's reasoning is output, inside `max_output_tokens` | thoughts are output: `max_output_tokens` "sets the maximum number of tokens a response can generate, including thought tokens" (Gemini's thinking guide); `thinking_config` counted (`:899`) | as on Vertex (`thinking_config` not sent to the count; it governs output only) |
+  | Server-side tools: web and file search, code execution, URL context, MCP, computer use | **refused**: they add input during the call that no count sees (OpenAI's pricing: web search's "search content tokens are billed as a fixed block of 8,000 input tokens per call" on its mini models) | **refused** (Gemini's pricing: code execution's results "billed ... as Input tokens when used by the model", URL context "Charged as input tokens"; usage's `tool_use_input_tokens`) | **refused** |
+  | Server-side compaction (`openai_context_management`) | not counted (`:3950-3965` omits `context_management`), and a compaction pass runs inference within the call (OpenAI's compaction guide): **refused** | — | — |
+  | `extra_body` | arbitrary fields: **refused** | — | — |
+
+  Not input, so outside the bound: sampling settings, output bounds, safety settings, labels, logprobs,
+  `store`, `include`, moderation, cache routing keys; a service tier sets `p_in` (below), not `B_in`.
+  **The audit** (`/tmp/e22r3/preflight.py`, its output in `preflight.log`)
+  runs the adapters' real generation and count builders with the count mocked, on both Google
+  families and seven shapes (text; Astra's cached request; system prompt, tool and tool result;
+  native schema; an image; web search; code execution), and classifies every field the generation
+  sets: an admitted shape has no billed field missing from its count or different there, and every
+  field Pydantic AI sets is classified. For Responses it lists every `responses.create` field the
+  count omits (`_ResponsesCreateParams`, `openai.py:900-926`: `context_management`, `include`,
+  `max_output_tokens`, `moderation`, three cache routing fields, `service_tier`, `store`,
+  `temperature`, `top_logprobs`, `top_p`, `user`) and classifies each. Result: 0 admitted shapes
+  with an uncounted billed or unclassified field; Astra's request refused on both families
+  (`explicit cached content (google_cached_content) is billed as input and isn't in Vertex AI's
+  count`). The audit is a CI test of the package: a field a later Pydantic AI sets is unclassified
+  and fails the latest-Pydantic-AI job, so no new input passes unexamined.
+
+  **Count accuracy.** OpenAI's guide calls its count exact. Google's tokens guide says the count
+  "Returns the total number of tokens in the input", but Vertex's page calls countTokens results
+  estimates (and says billed usage is known only after execution), which coverage alone can't
+  settle. So the admitted shapes of both families are **gated on P2's calibration**: one live call
+  per admitted shape (text; system prompt, tool and tool result; response schema; on Responses also
+  a previous response and image bytes) comparing the count with the billed prompt tokens
+  (`usage_metadata.prompt_token_count`, `usage.input_tokens`); a shape whose bill exceeds its count
+  moves to refused, and until the calibration has run every shape is refused. The calls are paid:
+  the coordinator's (Part 4, Q10).
 
   **Cost** reserves `B_in × p_in + max_tokens × p_out` in micro-units, `p_in` the greatest price
   per input token the request can be billed at (cache writes cost more than plain input on
@@ -612,11 +669,17 @@ budget_id)`.
   `<|endoftext|>` as text) counted by the fake with `o200k_base`, a budget of `count + max_tokens
   − 1` answering `exhausted` before the provider is called and `count + max_tokens` admitting it;
   a missing bound (an OpenAI-compatible provider, `OpenAIChatModel`, `AnthropicModel`, the Gemini
-  API with a system prompt, an unpriced model under a cost budget, no `max_tokens`) refused with
-  `budget_unbounded` before any `seq`: no checkpoint at that `seq`, no request at the fake, the
-  reason in the message; images (a Responses request with an image: the count request carries
-  the image and the reservation is its count plus `max_tokens`; the Gemini API with an image and
-  no system prompt: counted; `OpenAIChatModel` with an image: refused); a count answering 500 (the
+  API with a system prompt, a tool or a native schema, an unpriced model under a cost budget, no
+  `max_tokens`) refused with `budget_unbounded` before any `seq`: no checkpoint at that `seq`, no
+  request at the fake, the reason in the message; each refused row of the second table, on each
+  family it names (round 3): `google_cached_content` on the Gemini API and on Vertex (Astra's
+  shape), an image on either Google family, a web search and a code execution tool on all three,
+  and on Responses a `conversation`, `openai_context_management`, an image URL and `extra_body`;
+  each again with `input_tokens_at_most=` (admitted, reserving the vouched bound plus
+  `max_tokens`); admitted shapes whose count request the fake checks field by field: Vertex with a
+  system prompt, a tool and a response schema (the count carries all three), a Responses request
+  with image bytes and with a `previous_response_id` (the count carries them, the reservation is
+  its count plus `max_tokens`); `OpenAIChatModel` with an image: refused; a count answering 500 (the
   try fails and is retried, no hold left); a fake billing the count plus one (the overrun
   recorded, the budget `exhausted` once over).
 - **Settling.** `budget_settle(p_task_id, p_epoch, p_lease_token, p_seq int, p_usage jsonb)` →
@@ -1179,7 +1242,7 @@ round 2 no longer encodes it (2.7).
 ## Part 4: open questions for the coordinator
 
 Questions 1 to 7 are round 1's, decided (`epics/STATUS.md`, "E22's design, its seven
-questions"); kept for reference. Round 2 adds 8 and 9.
+questions"); kept for reference. Round 2 adds 8 and 9, round 3 adds 10.
 
 1. **The engine's files.** E22 has no range (`core-contract.md:13-27`). Recommended: `320`–`349`
    (engine core's 300 range, beside checkpoints and sleep, whose kind of lease-owned durable call
@@ -1210,7 +1273,8 @@ questions"); kept for reference. Round 2 adds 8 and 9.
 8. **Families without a proven input bound** (new, B2). Under the decided rule, 1.0 refuses
    token and cost budgets on Anthropic (direct, Bedrock, Vertex), Bedrock Converse, OpenAI's Chat
    Completions, the Gemini API with a system prompt or tools, and every other provider: only
-   OpenAI's Responses API and Gemini on Vertex AI have one (2.4's table). Call-count budgets work
+   OpenAI's Responses API and Gemini on Vertex AI have one (2.4's table; round 3 narrows both to
+   the shapes whose count covers every billed input, and Q10 gates them). Call-count budgets work
    everywhere. Options: (a) as written; (b) also accept a count the provider documents as an
    estimate (Anthropic), the overrun recorded; (c) let the application vouch for a bound
    (`input_tokens_at_most=` on the agent, recorded in the call's value, its overruns reported as the
@@ -1223,3 +1287,11 @@ questions"); kept for reference. Round 2 adds 8 and 9.
    that name and answers `not_waiting` otherwise; an approval UI decides on what `tasks show`
    says is waiting. The alternative, a per-wait topic (`ripresa:approval:<name>#<run>.<seq>`),
    lets an early decision queue, at the cost of a topic the approver must learn from the task.
+10. **The input-count calibration** (new, round 3, B2). Coverage is shown from the adapters and
+   the providers' pages (2.4's second table), but Vertex calls countTokens results estimates and
+   no page promises the count bounds the bill. Recommended: P2 makes one live call per admitted
+   shape on each family (about a dozen calls, cents in all), comparing the count with the billed
+   prompt tokens, and a shape whose bill exceeds its count moves to refused; until it has run, no
+   shape is admitted under a token or cost budget (call-count budgets and `input_tokens_at_most=`
+   still work). The calls are paid: Duy's decision. The alternative, admitting on the documented
+   coverage alone, relies on the overrun record for a count that proves low.

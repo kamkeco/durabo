@@ -1151,7 +1151,7 @@ and `otelSpanID` (with `otelTraceSampled` false for a non-recording one), as [ob
 
 ## Durable AI agents (E22)
 
-> **Draft, from E22's design round 2 (2026-11-07), for Astra's review: nothing here is built.**
+> **Draft, from E22's design round 3 (2026-11-07), for Astra's review: nothing here is built.**
 > Design, alternatives and measurements: [agents](agents.md); decisions: ADR 0013; models:
 > `specs/AgentBudget.tla`, `specs/StreamCursor.tla`. Files `320`–`349` if the coordinator assigns
 > them (agents.md, Part 4, Q1). When built, `RP003` gains the constraints `max_log_entries` and
@@ -1239,8 +1239,10 @@ with `22023`.
    for, those a read returned, and, on `exists`, the committed entries at those positions (never
    the values the repeat sent).
 3. A call under a budget reserves before each try (a token or cost budget requires `max_tokens`
-   and a proven upper bound of the input tokens; without one the call is refused before it takes a
-   `seq`, `budget_unbounded`), and settles in the transaction that records it; a try that fails is settled before the next
+   and a proven upper bound of the input tokens: a count that covers every input the provider
+   bills for the request, cached content, tools, schemas, media, server-held context and
+   server-side tools included, or a bound the application vouches for; without one the call is
+   refused before it takes a `seq`, `budget_unbounded`), and settles in the transaction that records it; a try that fails is settled before the next
    reserves; `exhausted` raises the SDK's budget error before the call, recorded like any step
    failure the handler survives.
 4. An approval is a `receive` on `ripresa:approval:<name>` with the handler's timeout (section

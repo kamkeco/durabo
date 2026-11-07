@@ -1,6 +1,6 @@
 # ADR 0013 · Durable agents: a message log a turn reads a window of, streams by position under the row lock, budgets charged in full when an attempt ends
 
-**Status:** proposed (E22): design round 2, after Astra's review of round 1, for her review · **Date:** 2026-11-07 ·
+**Status:** proposed (E22): design round 3, after Astra's reviews of rounds 1 and 2, for her review · **Date:** 2026-11-07 ·
 **Epic:** E22 · **Design:** [agents](../docs/design/agents.md) · **Contract:** "Durable AI agents
 (E22)" (draft) · **Models:** `specs/AgentBudget.tla`, `specs/StreamCursor.tla`
 
@@ -40,7 +40,10 @@ context, so the question is what a resume should read, not how fast it reads eve
   ends an attempt charges all its unsettled reservations in full, summed by budget, so a crash, a
   lost lease or an unknown outcome never undercounts. A token or cost reservation is a proven
   upper bound of the input (the provider's count of the same request where it has one) plus
-  `max_tokens`; a call with no proven bound is refused under such a budget. Overruns past a
+  `max_tokens`; a bound is proven only when the count covers every input the provider bills for
+  the request (explicit cached content, server-side tools, media a count only estimates, mutable
+  server state are outside every 1.0 count), and a call with no proven bound is refused under such
+  a budget unless the application vouches for one. Overruns past a
   reservation are recorded and reported. Every tool call an integration dispatches is a budgeted,
   hashed tool call.
 - **Approvals are E06 receives** on reserved `ripresa:` topics, fed only by an audited `decide`,
@@ -60,7 +63,9 @@ context, so the question is what a resume should read, not how fast it reads eve
   stream watches and budget holds with their own cleanup, and a budgets table with an attempt-end
   trigger in the style of flow control's.
 - Token and cost budgets work in 1.0 only on providers with a proven input bound (OpenAI's
-  Responses API, Gemini on Vertex AI); call-count budgets work everywhere.
+  Responses API, Gemini on Vertex AI, and the Gemini API for plain text), for the request shapes
+  whose count covers every billed input, once a live calibration per shape has passed;
+  call-count budgets work everywhere.
 - A shared budget serializes its reservations on one row: about 1,600 calls a second on the shared
   development machine, enough for thousands of agents; sharding is a later option.
 - `send` refusing `ripresa:` topics is the one change that must ship in 1.0 even if E22 moves to
