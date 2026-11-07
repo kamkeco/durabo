@@ -24,6 +24,12 @@ nothing it wasn't meant to. No alias gets past that either: private names are co
 only under the exact name each of its directories lists for it, and never when it has more than one
 hard link (another name for it may be private).
 
+The site publishes the bytes it checked, never a path read again later: each published file (and
+each mounted page) is opened once, one path component at a time from the repository's root, without
+following a symlink anywhere; its name, its type and its link count are checked on that descriptor,
+and its bytes, read from it, are what MkDocs is given (``File.generated(content=...)``). A file
+replaced by a symlink after the check is never reopened, so it can't swap in a private one.
+
 A link to a file that doesn't exist is left alone, and MkDocs' strict build fails on it.
 """
 
@@ -33,6 +39,7 @@ import logging
 import os
 import posixpath
 import re
+import stat
 from pathlib import Path
 from typing import Any
 
@@ -74,7 +81,8 @@ _CODE_SPAN = re.compile(r"(`+)(?:(?!\1).)+?\1")
 _LINK = re.compile(r"(?<!!)\[(?P<text>(?:[^\[\]]|\[[^\]]*\])*)\]\((?P<target>[^()\s]+)\)")
 _EXTERNAL = re.compile(r"^[a-z][a-z0-9+.-]*:", re.IGNORECASE)
 
-_linked: set[str] = set()
+# Repository path -> the bytes checked and published for it.
+_linked: dict[str, bytes] = {}
 
 
 def _repo_path(page: Page) -> str:
@@ -97,27 +105,53 @@ def _private(parts: tuple[str, ...]) -> bool:
     return any(part.startswith(".") or part.casefold() in PRIVATE_NAMES for part in parts)
 
 
-def _alias(inside: str) -> str | None:
-    """Why this existing repository path isn't the file's own name, or None.
+def _snapshot(inside: str) -> bytes | str:
+    """This repository file's bytes, or why the site may not publish them.
 
-    A filesystem that ignores case (or Unicode normalization) opens a file under names its
-    directories don't list; only the listed name, compared exactly, is the file's.
+    The file is opened once, a component at a time from the repository's root, and no symlink is
+    followed (``O_NOFOLLOW`` on every component): what's checked and read is one descriptor, so a
+    path changed after the check changes nothing. A filesystem that ignores case (or Unicode
+    normalization) opens a file under names its directories don't list; only the listed name,
+    compared exactly, is the file's, and the listed entry must be the opened one (same inode).
     """
-    here = REPO
-    for part in inside.split("/"):
+    parts = inside.split("/")
+    fds: list[int] = []
+    try:
         try:
-            names = os.listdir(here)
-        except OSError:
-            return f"{here.relative_to(REPO).as_posix() or '.'} can't be listed"
-        if part not in names:
-            listed = [n for n in names if n.casefold() == part.casefold()]
-            real = (here / listed[0]).relative_to(REPO).as_posix() if listed else "a name its directory doesn't list"
-            return f"{inside} isn't the file's own name (the filesystem has it as {real}); link to it as it's named"
-        here = here / part
-    links = os.stat(here).st_nlink
-    if links > 1:
-        return f"{inside} has {links} hard links, and another name for it may be private"
-    return None
+            fds.append(os.open(REPO, os.O_RDONLY | os.O_DIRECTORY))
+        except OSError as e:
+            return f"the repository can't be opened ({e.strerror})"
+        for i, part in enumerate(parts):
+            here, last = fds[-1], i == len(parts) - 1
+            done = "/".join(parts[: i + 1])
+            flags = os.O_RDONLY | os.O_NOFOLLOW | (os.O_NONBLOCK if last else os.O_DIRECTORY)
+            try:
+                fd = os.open(part, flags, dir_fd=here)
+            except OSError as e:
+                return f"{done} can't be opened without following a symlink ({e.strerror}); link to the file itself"
+            fds.append(fd)
+            try:
+                names = os.listdir(here)
+                entry = os.stat(part, dir_fd=here, follow_symlinks=False)
+            except OSError as e:
+                return f"{done} can't be listed ({e.strerror})"
+            opened = os.fstat(fd)
+            if part not in names or (entry.st_dev, entry.st_ino) != (opened.st_dev, opened.st_ino):
+                listed = [n for n in names if n.casefold() == part.casefold()]
+                real = "/".join([*parts[:i], listed[0]]) if listed else "a name its directory doesn't list"
+                return f"{inside} isn't the file's own name (the filesystem has it as {real}); link to it as it's named"
+        opened = os.fstat(fds[-1])
+        if not stat.S_ISREG(opened.st_mode):
+            return f"{inside} isn't a regular file"
+        if opened.st_nlink > 1:
+            return f"{inside} has {opened.st_nlink} hard links, and another name for it may be private"
+        chunks: list[bytes] = []
+        while chunk := os.read(fds[-1], 1 << 20):
+            chunks.append(chunk)
+        return b"".join(chunks)
+    finally:
+        for fd in fds:
+            os.close(fd)
 
 
 def _refusal(resolved: str, canonical: Path) -> str | None:
@@ -167,10 +201,11 @@ def _rewrite_link(match: re.Match[str], page: Page, pages: dict[str, str]) -> st
         return _refuse(page, target, text, f"{inside} is outside the public source trees ({', '.join(PUBLIC)})")
     if inside != resolved:
         return _refuse(page, target, text, f"it is a symlink (to {inside}); link to the file itself")
-    why = _alias(inside)
-    if why is not None:
-        return _refuse(page, target, text, why)
-    _linked.add(resolved)
+    if resolved not in _linked:
+        snapshot = _snapshot(inside)
+        if isinstance(snapshot, str):
+            return _refuse(page, target, text, snapshot)
+        _linked[resolved] = snapshot
     return f"[{text}]({posixpath.relpath(f'{SOURCE}/{resolved}', site_here or '.')}{fragment})"
 
 
@@ -202,17 +237,21 @@ def _rewrite(markdown: str, page: Page, pages: dict[str, str]) -> str:
 
 
 def on_files(files: Files, config: MkDocsConfig, **_: Any) -> Files:
+    _linked.clear()  # every build reads its files afresh (mkdocs serve rebuilds in one process)
     for repo_path, site_path in MOUNTS.items():
         if files.get_file_from_path(site_path) is not None:
             raise ValueError(f"site/docs/{site_path} would hide {repo_path}: mounted files have no copy")
-        files.append(File.generated(config, site_path, abs_src_path=str(REPO / repo_path)))
+        content = _snapshot(repo_path)
+        if isinstance(content, str):
+            raise ValueError(f"{repo_path} can't be mounted: {content}")
+        files.append(File.generated(config, site_path, content=content))
     return files
 
 
 def on_page_markdown(markdown: str, page: Page, config: MkDocsConfig, files: Files, **_: Any) -> str:
     rewritten = _rewrite(markdown, page, _site_pages(files))
-    for repo_path in sorted(_linked):
+    for repo_path, content in sorted(_linked.items()):
         uri = f"{SOURCE}/{repo_path}"
         if files.get_file_from_path(uri) is None:
-            files.append(File.generated(config, uri, abs_src_path=str(REPO / repo_path)))
+            files.append(File.generated(config, uri, content=content))
     return rewritten

@@ -3,7 +3,7 @@
 // the Python API reference is generated from the SDK's docstrings.
 
 import { execFile } from 'node:child_process';
-import { cpSync, existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
@@ -269,6 +269,52 @@ test.describe('docs: the site', () => {
       expect(leaked(), strict.output).toEqual([]);
       for (const p of refused) expect(strict.output, `the build names the link to ${p}`).toContain(`links to '../../${p}', which the site doesn't publish`);
       expect(strict.output).toContain(`e2e/tests/docs/${id}-hard.txt has 2 hard links`);
+    } finally {
+      for (const path of made) rmSync(path, { recursive: true, force: true });
+      rmSync(copy, { recursive: true, force: true });
+    }
+  });
+
+  // Review B1, third round: the hook checked a path and MkDocs opened it again to copy it, so a
+  // checked public file replaced by a symlink into .empryo/ in between was published. A test-only
+  // hook makes that replacement after every page's links are checked and before MkDocs copies.
+  test('the site publishes the bytes it checked: a file swapped for a symlink to a private one after the check', { timeout: 280_000 }, async () => {
+    await syncSite();
+    const id = `ripresa-docs-race-${process.pid}-${Date.now()}`;
+    const publicFile = join(REPO_ROOT, 'e2e', 'tests', 'docs', `${id}.txt`);
+    const privateFile = join(REPO_ROOT, '.empryo', `${id}.txt`);
+    const made = [publicFile, existsSync(join(REPO_ROOT, '.empryo')) ? privateFile : join(REPO_ROOT, '.empryo')];
+    const safe = `SAFE ${id}\n`;
+    const { dir: copy, build: run } = siteCopy();
+    try {
+      mkdirSync(join(REPO_ROOT, '.empryo'), { recursive: true });
+      writeFileSync(privateFile, `CANARY ${id}\n`);
+      // on_env runs once every page's Markdown (and so every link) has been through the hook, and
+      // before MkDocs copies the files it was handed.
+      writeFileSync(
+        join(copy, 'hooks', 'swap.py'),
+        ['import os', '', '', 'def on_env(env, **kwargs):', `    os.unlink(${JSON.stringify(publicFile)})`, `    os.symlink(${JSON.stringify(privateFile)}, ${JSON.stringify(publicFile)})`, '    return env', ''].join('\n'),
+      );
+      for (const config of ['mkdocs.yml', 'mkdocs-lax.yml']) {
+        const text = readFileSync(join(copy, config), 'utf8');
+        expect(text).toContain('\n  - hooks/repository.py\n');
+        writeFileSync(join(copy, config), text.replace('\n  - hooks/repository.py\n', '\n  - hooks/repository.py\n  - hooks/swap.py\n'));
+      }
+      const index = join(copy, 'docs', 'index.md');
+      writeFileSync(index, readFileSync(index, 'utf8') + `\n[the race](../../e2e/tests/docs/${id}.txt)\n`);
+      const published = join(copy, 'build', 'source', 'e2e', 'tests', 'docs', `${id}.txt`);
+      for (const strict of [false, true]) {
+        rmSync(publicFile, { force: true });
+        writeFileSync(publicFile, safe);
+        rmSync(join(copy, 'build'), { recursive: true, force: true });
+        const result = await run(strict);
+        expect(lstatSync(publicFile).isSymbolicLink(), `the swap hook ran (${strict ? 'strict' : 'lax'})`).toBe(true);
+        expect(result.code, result.output).toBe(0);
+        // What's published is the file as it was checked, byte for byte, and no byte of the private one.
+        expect(readFileSync(published, 'utf8'), result.output).toBe(safe);
+        const leaked = files(join(copy, 'build')).filter((f) => !statSync(f).isDirectory() && readFileSync(f).includes('CANARY'));
+        expect(leaked, result.output).toEqual([]);
+      }
     } finally {
       for (const path of made) rmSync(path, { recursive: true, force: true });
       rmSync(copy, { recursive: true, force: true });
