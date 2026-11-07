@@ -642,10 +642,13 @@ async def test_an_order_ships_a_day_later(ripresa_app, ripresa_worker):
 ### Virtual time
 
 `testing.VirtualClock(start=None)` moves only when the test moves it: `clock.advance(seconds or
-timedelta)` and `clock.set(when)`. The monotonic time follows the engine's and is never ahead of
-it: it moves only while the wall instant passes the highest one the clock has reached, so a
-backward `set` moves only the engine's instant, and the way back up to that mark moves nothing
-local (a round trip expires no lease the engine still holds). `testing.install_clock(app, clock)`
+timedelta)` and `clock.set(when)`. It never moves backward: it starts at `start` (default: the real
+time then), and a `set` to an instant earlier than the clock's current one raises `ValueError`,
+before and after any use. Every `advance` and forward `set` moves the wall instant, which the
+engine sees, and the SDK's monotonic time by the same amount, so the engine's lease expiry and the
+worker's local deadlines never part. A database clock that jumps back while workers run is a fault
+for E15's fault injection to inject, not something the testing clock does.
+`testing.install_clock(app, clock)`
 puts one app on it, never the process (two apps can differ), before the app opens a connection:
 
 - The engine follows it on a test install: before an engine call, each of the app's own connections

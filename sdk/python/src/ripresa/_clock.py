@@ -79,13 +79,13 @@ class VirtualClock(Clock):
     made, and ``wall`` at ``start`` (default: the real time then, UTC); both stay put until moved.
     Thread-safe: sync handlers and the lease keeper's threads sleep on it too.
 
-    Monotonic time follows the engine's time and is never ahead of it (PY15-B2): it advances only
-    while ``wall`` passes the highest instant it has reached (its high-water mark). A backward
-    ``set`` moves the engine's instant and nothing local, and the way back up to the mark adds
-    nothing, so a round trip of the wall clock never expires a local deadline (a lease the engine
-    still holds) while no engine time passed."""
+    It never moves backward (PY16-B1): ``set`` to an instant earlier than ``wall`` raises
+    ``ValueError``, before and after any use, and every ``advance`` and forward ``set`` moves
+    ``wall`` and ``now()`` by the same amount, so the engine's time and the worker's local deadlines
+    never part. A database clock that jumps back under running workers is a fault for E15's fault
+    injection, not something the testing clock does."""
 
-    __slots__ = ("_gen", "_high", "_lock", "_mono", "_seq", "_sleepers", "_wall")
+    __slots__ = ("_gen", "_lock", "_mono", "_seq", "_sleepers", "_wall")
     virtual: ClassVar[bool] = True
 
     def __init__(self, start: datetime | None = None) -> None:
@@ -95,7 +95,6 @@ class VirtualClock(Clock):
         self._lock = threading.Lock()
         self._mono = time.monotonic()
         self._wall = when.astimezone(UTC)
-        self._high = self._wall  # the highest wall instant reached: monotonic time moves past it only
         self._gen = 1
         self._seq = itertools.count()
         # (when, order, wake, internal): internal sleeps are the SDK's own cadences (the keeper's),
@@ -130,9 +129,8 @@ class VirtualClock(Clock):
     # -- moving ---------------------------------------------------------------------------------
 
     def advance(self, seconds: float | timedelta) -> datetime:
-        """Moves the wall clock forward, and ``now()`` by as much of it as passes the high-water mark
-        (all of it unless a backward ``set`` came before); ends every sleep now due, earliest first.
-        Returns ``wall``."""
+        """Moves the wall clock and ``now()`` forward by ``seconds``; ends every sleep now due,
+        earliest first. Returns ``wall``."""
         s = seconds.total_seconds() if isinstance(seconds, timedelta) else float(seconds)
         if not s >= 0:
             raise ValueError("VirtualClock.advance: seconds must be 0 or more")
@@ -144,23 +142,27 @@ class VirtualClock(Clock):
         return self._wall
 
     def set(self, when: datetime) -> datetime:
-        """Sets the wall instant, which the engine sees. ``now()`` moves by as much as ``when``
-        passes the high-water mark, and what is then due ends; backward, or forward short of the
-        mark, only the engine's instant moves (PY15-B2)."""
+        """Sets the wall instant, which the engine sees, and moves ``now()`` by as much; what is
+        then due ends. ``when`` earlier than ``wall`` raises ``ValueError`` and moves nothing: the
+        clock never goes backward (PY16-B1)."""
         if when.tzinfo is None:
             raise ValueError("VirtualClock.set: when must be timezone-aware")
+        target = when.astimezone(UTC)
         with self._lock:
-            self._move(when.astimezone(UTC))
+            if target < self._wall:
+                raise ValueError(
+                    f"VirtualClock.set: {target.isoformat()} is earlier than the clock's {self._wall.isoformat()}:"
+                    " a virtual clock never moves backward (start it where the test begins)"
+                )
+            self._move(target)
             due = self._due()
         for wake in due:
             wake()
         return self._wall
 
     def _move(self, when: datetime) -> None:
-        """Under the lock: ``wall`` to ``when``, and ``now()`` by what ``when`` passes the mark."""
-        if when > self._high:
-            self._mono += (when - self._high).total_seconds()
-            self._high = when
+        """Under the lock: ``wall`` forward to ``when``, and ``now()`` by the same amount."""
+        self._mono += (when - self._wall).total_seconds()
         self._wall = when
         self._gen += 1
 
