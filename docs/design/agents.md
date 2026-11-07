@@ -1300,6 +1300,26 @@ to the stale appender at REPEATABLE READ and SERIALIZABLE, position 5 at READ CO
 `(80, 0)`. `rv_e22a_pydantic.py` still fails to encode `cache_key` (`PydanticSerializationError`):
 round 2 no longer encodes it (2.7).
 
+### 3.6 Round 3's probes (`/tmp/e22r3/`)
+
+Offline, pydantic-ai-slim 2.66.0 and google-genai 3.0.0 (Astra's `/tmp/rv_e22b_deps`), every
+provider call mocked; provider pages fetched on 2026-11-07 and kept beside the probes as text.
+`preflight.log` (B2, 2.4): Astra's cached request refused on both Google families; per family and
+shape, the generation fields against the count's, 0 admitted shapes with a billed field the count
+misses or an unclassified field. `probe_s2.log` (S2, 2.1 and 2.7): JCS numbers equal node's
+`String(x)` on 100,030 doubles; the four builders' field reads all hashed. `proto_pydantic.log`:
+round 2's dispatch and hash checks unchanged, five native output object variants, five hashes.
+`probe_s3.log` (S3, 2.3): on :55440, scratch database `e22r3_probe`, dropped. **Astra's three
+probes rerun:** `rv_e22B_google.py` (`rv_google_r3.log`) still shows the adapter's count without
+`cached_content` on both families (the adapter is unchanged; the design no longer admits that
+request); `rv_e22B_projection.py` against round 3's prototype (`rv_projection_r3.log`) prints
+different hashes for the `string` and `integer` schemas and fails its closing equality assert;
+`rv_e22B_probe.py` in its three modes against this branch's engine (`rv_sql_r3.log`, databases
+renamed `e22r3_astra_*`, dropped) gives her results: round 1's append `stored, 1, 1` at
+REPEATABLE READ and SERIALIZABLE, round 2's `40001` then 5; the charge `(40, 70)`, `(5, 7)` against
+`(110, 0)`, `(12, 0)`; the limit change `(50, 25, 40)` and `exhausted`; `exists` keeping
+`original`; the head's append 22 and 31 buffers, 6 and 7 WAL records, 648 and 702 bytes.
+
 ## Part 4: open questions for the coordinator
 
 Questions 1 to 7 are round 1's, decided (`epics/STATUS.md`, "E22's design, its seven
