@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Build every package a release would publish, whichever exist, into <out>:
 #   <out>/python/      the Python SDK's sdist and wheel (uv build)
-#   <out>/npm/         a tarball per public npm package under sdk/ and tools/ (npm pack)
+#   <out>/npm/         a tarball per public npm package under sdk/ and tools/ (npm pack), and the
+#                      CLI's (cli/packaging/build.sh, which says what else it builds)
 #   <out>/SHA256SUMS   their checksums: the subjects for signing and build provenance
 # Timestamps come from SOURCE_DATE_EPOCH (by default the last commit's time), so two builds of one
 # commit should be identical byte for byte; the release dry run builds twice to check.
@@ -45,6 +46,11 @@ for package in $packages; do
   )
 done
 [ -n "$packages" ] || echo 'skip: npm packages (none under sdk/ or tools/ yet)'
+
+if [ -f "$root/cli/packaging/build.sh" ]; then
+  echo '== cli'
+  "$root/cli/packaging/build.sh" "$out"
+fi
 
 cd "$out"
 # Skips the .gitignore that uv build writes into its output directory.
