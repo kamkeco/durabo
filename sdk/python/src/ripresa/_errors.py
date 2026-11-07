@@ -46,6 +46,42 @@ class NotInstalled(RipresaError):
     """The database has no Ripresa engine installed; call ``migrate()`` first."""
 
 
+class MigrationError(RipresaError):
+    """``migrate()`` stopped. ``call`` names the engine call that failed outside a step; for a
+    step's failure, ``version``, ``step``, ``kind`` and ``phase`` name the step, whose error the
+    engine recorded. ``sqlstate`` is the error's, None when the session ended. The next run resumes
+    where this one stopped (core contract, "Upgrades and history (E17)", the loop, call 6)."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        sqlstate: str | None = None,
+        call: str | None = None,
+        version: int | None = None,
+        step: int | None = None,
+        kind: str | None = None,
+        phase: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.sqlstate = sqlstate
+        self.call = call
+        self.version = version
+        self.step = step
+        self.kind = kind
+        self.phase = phase
+
+
+class MigrationLockHeld(MigrationError):
+    """Another session held the migration lock until the wait ran out (``migrate_lock`` answered
+    ``held``). ``advice`` is the engine's: who holds it, and who may end it; ``pid`` its session."""
+
+    def __init__(self, message: str, *, advice: str, pid: int | None) -> None:
+        super().__init__(message, sqlstate="55P03", call="migrate_lock")
+        self.advice = advice
+        self.pid = pid
+
+
 class TaskFailed(RipresaError):
     """The awaited task ended in ``failed``. ``error`` is the engine's error object."""
 
@@ -80,16 +116,27 @@ class StepError(RipresaError):
     """A step failed with an exception a replay couldn't raise again: its class can't be imported
     (one defined inside a function, say) or rebuilt. The handler gets this instead, on the first
     run and on every replay alike, so both take the same branch. ``type_name`` is the original
-    exception's ``module.QualifiedName`` and ``message`` its message."""
+    exception's ``module.QualifiedName`` and ``message`` its message.
 
-    def __init__(self, type_name: str, message: str, retryable: bool = True) -> None:
+    A database error the server sent (psycopg's errors with an SQLSTATE) is stored as
+    ``{"type": "DatabaseError", "message", "sqlstate"}`` (core contract, section 6, item 17) and
+    reaches the handler as a ``StepError`` whose ``type_name`` is ``DatabaseError`` and whose
+    ``sqlstate`` is the code (``"23505"``), on the first run as on replay; ``sqlstate`` is None for
+    any other."""
+
+    sqlstate: str | None = None
+
+    def __init__(self, type_name: str, message: str, retryable: bool = True, sqlstate: str | None = None) -> None:
         super().__init__(type_name, message)
         self.type_name = type_name
         self.message = message
         self.retryable = retryable  # False when it stands for a NonRetryable: fails the task for good
+        if sqlstate is not None:
+            self.sqlstate = sqlstate
 
     def __str__(self) -> str:
-        return f"{self.type_name}: {self.message}"
+        text = f"{self.type_name}: {self.message}"
+        return text if self.sqlstate is None else f"{text} (SQLSTATE {self.sqlstate})"
 
 
 class NonRetryable(Exception):
@@ -108,6 +155,29 @@ class TransactionEnded(RipresaError, NonRetryable):
     checkpoint is written and the step doesn't run again; the task fails without retrying unless the
     handler catches it, and if the handler retries the task, the SQL the step committed may run
     again."""
+
+
+class TaskBound(RipresaError):
+    """A per-task bound of the engine (RP003): a spawn beyond its queue's ``max_task_children``
+    children that aren't final (``bound`` is ``"children"``), or a send beyond the target's
+    ``max_task_messages`` unconsumed messages (``"messages"``). The engine names the bound in the
+    error's CONSTRAINT field, which is what ``bound`` reads; None when it names neither. Stored with
+    the type ``task_bound``. A spawn or a durable send that raises it leaves its sequence number
+    without a record, so the attempt makes no durable call after it (it may continue as new)."""
+
+    def __init__(self, message: str, bound: str | None = None) -> None:
+        super().__init__(message, bound)  # both: a replay builds it again from its args
+        self.bound = bound
+
+    def __str__(self) -> str:
+        return str(self.args[0])
+
+
+class WaitCancelled(RipresaError, NonRetryable):
+    """A replayed wait (``ctx.receive``, ``ctx.wait_all``, ``ctx.wait_first``) recorded the outcome
+    cancelled: the task was cancelled while it waited, and an administrator has resumed it since. The
+    handler may catch it; the task fails without retrying otherwise. Stored with the type
+    ``wait_cancelled``."""
 
 
 class ControlFlow(BaseException):
@@ -141,6 +211,11 @@ class Nondeterminism(Quarantined):
     """The code diverged from the checkpoints it is replaying; the task is quarantined."""
 
 
+class ContinuedAsNew(Suspended):
+    """``ctx.continue_as_new`` ended the run: the attempt succeeded, the history is gone, and the
+    task runs again from the new payload, as its next run. Never catch it."""
+
+
 class WorkerStopping(ControlFlow):
     """The worker is shutting down and released the task; it will run again elsewhere."""
 
@@ -161,11 +236,16 @@ VALUE_PROFILE = "value_profile"
 STEP_TIMEOUT = "step_timeout"
 WRONG_DATABASE = "wrong_database"  # a transactional step on a connection to another database
 TRANSACTION_ENDED = "transaction_ended"  # a transactional step's code ended its transaction
+DATABASE_ERROR = "DatabaseError"  # a database error the server sent: {"type", "message", "sqlstate"}
+TASK_BOUND = "task_bound"  # RP003, a per-task bound (E06)
+WAIT_CANCELLED = "wait_cancelled"  # a replayed wait that recorded a cancellation (E06)
 SDK_ERROR_TYPES: dict[type[BaseException], str] = {
     ValueProfileError: VALUE_PROFILE,
     StepTimeout: STEP_TIMEOUT,
     WrongDatabase: WRONG_DATABASE,
     TransactionEnded: TRANSACTION_ENDED,
+    TaskBound: TASK_BOUND,
+    WaitCancelled: WAIT_CANCELLED,
 }
 """The stored type of each SDK exception class a task error or a step failure record can hold."""
 SDK_ERROR_CLASSES: dict[str, type[Exception]] = {
@@ -173,6 +253,8 @@ SDK_ERROR_CLASSES: dict[str, type[Exception]] = {
     STEP_TIMEOUT: StepTimeout,
     WRONG_DATABASE: WrongDatabase,
     TRANSACTION_ENDED: TransactionEnded,
+    TASK_BOUND: TaskBound,
+    WAIT_CANCELLED: WaitCancelled,
 }
 """The class a replay raises for each stored type of ``SDK_ERROR_TYPES``."""
 

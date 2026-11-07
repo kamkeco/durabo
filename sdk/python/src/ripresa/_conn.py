@@ -5,16 +5,33 @@ statement timeout, so a partitioned process notices quickly instead of waiting f
 TCP retransmission timeout (15 minutes on Linux). For workers they derive from the lease: all of
 them are shorter than ``lease / 3``, where libpq allows it (its connect timeout can't go below 2 s
 and keepalive settings are whole seconds; the renewal connection is also bounded client-side).
+
+Every connection the SDK opens for its own engine calls also runs at READ COMMITTED, whatever the
+role's, the database's or the DSN's own default (core contract, section 6, item 21): the producers'
+pools, the worker's pool, the transaction pools (whose steps state their own level in ``BEGIN``),
+the renewal connection and the migration client's session here, the listener in ``_listener``. A
+connection the application lends (``conn=``, a transactional step's ``connection``) keeps its own.
+
+The SDK's connections decode JSON exactly or not at all (``EXACT_JSON``; section 6, item 14): a
+number the profile refuses is never rounded into its range on the way in, so the checks that hold
+payloads, checkpoints, E06 outcomes and children's rows to the profile see it as it is stored.
 """
 
 from __future__ import annotations
 
+import json
 import logging
 import math
 from dataclasses import dataclass
+from decimal import Decimal
 from typing import Any
 
+import psycopg
+from psycopg.adapt import AdaptersMap
 from psycopg.conninfo import conninfo_to_dict
+from psycopg.types.json import set_json_loads
+
+from ._profile import MAX_SAFE_INT
 
 log = logging.getLogger("ripresa")
 
@@ -59,10 +76,58 @@ class Limits:
         )
 
 
+READ_COMMITTED = "-c default_transaction_isolation=read\\ committed"
+"""The startup option that makes a session's transactions READ COMMITTED (section 6, item 21)."""
+
+_BOUND = float(MAX_SAFE_INT)  # 2^53 - 1, a double exactly
+_EXACT_BOUND = Decimal(MAX_SAFE_INT)
+
+
+def _exact_float(text: str) -> float:
+    """A JSON fraction (or exponent) as a double, never rounded into the profile's range: one written
+    beyond ±(2^53 - 1) whose nearest double is the bound itself (``9007199254740991.4``) decodes to
+    the first double beyond it, which the profile's checks refuse, as they refuse every number beyond
+    the bound (PY-1). Within the bound a fraction is the nearest double, as JSON parsers make it:
+    the contract lets a round trip change its digits (section 4).
+
+    The test is exact whatever the application's decimal context (PY12-B2; STATUS, numbers never
+    depend on it): a ``Decimal`` made from a string keeps every digit, ``copy_abs`` is exact, and so
+    is comparing two decimals. ``abs()`` isn't: it rounds to the context's precision, so at the
+    default 28 digits ``9007199254740991.0000000000001`` came back as the bound itself."""
+    value = float(text)
+    if abs(value) == _BOUND and Decimal(text).copy_abs() > _EXACT_BOUND:
+        return math.copysign(_BOUND + 1, value)
+    return value
+
+
+_DECODER = json.JSONDecoder(parse_float=_exact_float)
+
+
+def exact_loads(data: bytes | bytearray | memoryview | str) -> Any:
+    """``json.loads`` with ``_exact_float``: integers decode exactly anyway (Python's ``int``)."""
+    if isinstance(data, str):
+        return _DECODER.decode(data)
+    raw = bytes(data)
+    return _DECODER.decode(raw.decode(json.detect_encoding(raw), "surrogatepass"))
+
+
+EXACT_JSON = AdaptersMap(psycopg.adapters)
+"""The adapters every connection of the SDK's own starts from (``connect_kwargs``): psycopg's, with
+``json`` and ``jsonb`` decoded by ``exact_loads``. Connections an application lends keep theirs."""
+set_json_loads(exact_loads, EXACT_JSON)
+
+
 def connect_kwargs(dsn: str, limits: Limits, application_name: str) -> dict[str, Any]:
-    """Keyword arguments for psycopg's connect, merged over what ``dsn`` already says."""
+    """Keyword arguments for psycopg's connect, merged over what ``dsn`` already says. The startup
+    options come after the DSN's own, so they win over those, and over a role's or a database's
+    defaults: READ COMMITTED (engine calls are single-statement transactions, designed for it; a
+    stronger level only adds 40001 retries, and share locks with their MultiXacts in flow control),
+    the statement timeout and the idle-in-transaction timeout. JSON decodes exactly (``EXACT_JSON``)."""
     given = conninfo_to_dict(dsn)
-    settings = f"-c statement_timeout={limits.statement_ms} -c idle_in_transaction_session_timeout={max(limits.statement_ms * 4, 10_000)}"
+    idle_ms = max(limits.statement_ms * 4, 10_000)
+    settings = (
+        f"{READ_COMMITTED} -c statement_timeout={limits.statement_ms} -c idle_in_transaction_session_timeout={idle_ms}"
+    )
     options = f"{given['options']} {settings}" if given.get("options") else settings
     kwargs: dict[str, Any] = {
         "connect_timeout": max(2, math.ceil(limits.connect)),
@@ -72,6 +137,7 @@ def connect_kwargs(dsn: str, limits: Limits, application_name: str) -> dict[str,
         "keepalives_count": limits.keepalive_count,
         "tcp_user_timeout": limits.tcp_user_timeout_ms,
         "options": options,
+        "context": EXACT_JSON,
     }
     if not given.get("application_name"):
         kwargs["application_name"] = application_name

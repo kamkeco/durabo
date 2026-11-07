@@ -64,5 +64,17 @@ test.describe('python sdk: the transaction pools', () => {
       expect(lines.find((line) => 'stop' in line)?.stop).toBe('returned');
       expect(run.code).toBe(0);
     });
+
+    // Astra's audit, PYA-B3: the attempt is checked right before the step's function, after the
+    // connection is acquired, BEGIN has run and the transaction's id is read. The pool hook marks the
+    // lease lost as the keeper would, and lets the step go on; the function must not start in that
+    // attempt, but in the next one, after the lease ran out. Before the fix it started at epoch 1.
+    for (const where of ['acquire', 'xact'] as const) {
+      test(`a lease lost while a transactional step's connection is acquired or its transaction begins: the function never starts in that attempt (${kind} handlers, ${where})`, { timeout: 90_000 }, async ({ python }) => {
+        const run = await python.run('txloss.py', [kind, where], { timeoutMs: 80_000 });
+        expect(run.code).toBe(0);
+        expect(report(run.stdout).at(-1)).toEqual({ lost: [1], started: [2], state: 'succeeded', epoch: 2, result: 2 });
+      });
+    }
   }
 });

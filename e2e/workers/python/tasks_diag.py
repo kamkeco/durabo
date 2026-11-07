@@ -69,9 +69,8 @@ async def validator_quotes(ctx: Context, p: Secretive) -> str:
 
 def _inline_db_error() -> None:
     with psycopg.connect(os.environ["RIPRESA_DSN"], autocommit=True) as conn:
-        conn.execute(
-            "do $$ begin raise exception using errcode = 'P0001', message = 'safe message', detail = 'RV_SECRET_INLINE'; end $$"
-        )
+        # One line: a traceback quotes only a statement's first line before Python 3.13.
+        conn.execute("do $$ begin raise exception using errcode = 'P0001', message = 'safe message', detail = 'RV_SECRET_INLINE'; end $$")  # fmt: skip
 
 
 def _decoding_db_error() -> None:
@@ -87,8 +86,12 @@ async def decoding_db_error(ctx: Context, p: dict[str, Any]) -> None:
 
 @app.task("inline_db_error", queue="diag")
 async def inline_db_error(ctx: Context, p: dict[str, Any]) -> None:
-    """The statement, with its values, is written out on the line that fails."""
-    _inline_db_error()
+    """The statement, with its values, is written out on the line that fails, and the database error
+    is wrapped: the stored error keeps a traceback, which a database error's alone doesn't."""
+    try:
+        _inline_db_error()
+    except psycopg.Error as exc:
+        raise RuntimeError("wrapped inline") from exc
 
 
 def _secret_line() -> None:

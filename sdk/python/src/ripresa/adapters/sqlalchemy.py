@@ -15,7 +15,7 @@ commits, and not at all if it rolls back. Ripresa never commits, rolls back or r
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import psycopg
 from sqlalchemy import Connection
@@ -42,7 +42,7 @@ def connection(target: Session | Connection) -> psycopg.Connection[Any]:
     raw = conn.connection.driver_connection
     if not isinstance(raw, psycopg.Connection):
         raise TypeError(f"{_DRIVER}, not {type(raw).__module__}")
-    return raw
+    return cast("psycopg.Connection[Any]", raw)  # type: ignore[redundant-cast]  # mypy: Any already; pyright: Unknown
 
 
 async def async_connection(target: AsyncSession | AsyncConnection) -> psycopg.AsyncConnection[Any]:
@@ -59,4 +59,4 @@ async def async_connection(target: AsyncSession | AsyncConnection) -> psycopg.As
     raw = (await conn.get_raw_connection()).driver_connection
     if not isinstance(raw, psycopg.AsyncConnection):
         raise TypeError(f"{_DRIVER}, not {type(raw).__module__}")
-    return raw
+    return cast("psycopg.AsyncConnection[Any]", raw)  # type: ignore[redundant-cast]  # as above

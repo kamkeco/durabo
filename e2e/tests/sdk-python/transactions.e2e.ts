@@ -8,7 +8,7 @@ import { createTestDb, urlFor } from '../../fixtures/db.ts';
 import type { TestDb } from '../../fixtures/index.ts';
 import { expect, test } from '../../fixtures/index.ts';
 import { waitUntil } from '../../support/wait.ts';
-import { enqueue, fxSummary, taskEffects, taskRow, taskState, waitForEffect } from './support.ts';
+import { commitGate, enqueue, fxSummary, taskEffects, taskRow, taskState, waitForEffect } from './support.ts';
 
 const WORKER = ['--queues', 'tx', '--lease', '10', '--concurrency', '2', '--poll', '0.1'];
 
@@ -169,23 +169,24 @@ test.describe('python sdk: transactional steps', () => {
   // failure, as raised. A step whose code caught an error of its own SQL without a savepoint left its
   // transaction aborted, so the checkpoint call fails with 25P02: the handler gets that error (not the
   // value-profile error, which isn't retryable and would say the result is invalid), the step's rows
-  // roll back, and the failure the handler survived is recorded. A psycopg error can't be rebuilt
-  // exactly on replay, so the handler gets it as a StepError naming it, on the first run already.
+  // roll back, and the failure the handler survived is recorded, as a database error is (section 6,
+  // item 17): {type: DatabaseError, message, sqlstate}, which the handler gets as a StepError
+  // carrying the SQLSTATE, on the first run already.
   test("a step whose code leaves its transaction aborted fails with the checkpoint call's 25P02, as raised", { timeout: 60_000 }, async ({ db, python }) => {
   await ledgerTable(db);
   await python.worker(WORKER);
   const id = await enqueue(db, 'tx', 'tx_aborted', {});
   await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('succeeded');
   const { result } = await taskRow(db, id);
-  expect(result).toMatchObject({ caught: 'StepError', type_name: 'psycopg.errors.InFailedSqlTransaction' });
-  expect((result as { message: string }).message).toMatch(/current transaction is aborted/);
+  expect(result).toMatchObject({ caught: 'StepError', type_name: 'DatabaseError' });
+  expect((result as { message: string }).message).toMatch(/^DatabaseError: current transaction is aborted.* \(SQLSTATE 25P02\)$/);
   expect(await rows(db, id)).toEqual([]);
   expect(await checkpoints(db, id)).toEqual([
     {
       seq: 0,
       kind: 'transaction',
       name: 'debit',
-      value: { error: expect.objectContaining({ type: 'StepError', args: ['psycopg.errors.InFailedSqlTransaction', expect.stringMatching(/\(SQLSTATE 25P02\)$/)] }) },
+      value: { error: { type: 'DatabaseError', message: expect.stringMatching(/^current transaction is aborted/), sqlstate: '25P02' } },
     },
   ]);
   });
@@ -195,22 +196,19 @@ test.describe('python sdk: transactional steps', () => {
   // handler survived that, and its failure, written later, found the step committed (exists) and
   // was ignored: the run acted on a failure its history doesn't hold. Now the same checkpoint call,
   // in a new transaction rolled back, waits on the task's row lock for that COMMIT and answers
-  // exists. The proxy forwards the COMMIT; a deferred trigger keeps it in flight for 1.5 s, during
-  // which the test cuts the connection.
+  // exists. The proxy forwards the COMMIT; a deferred trigger holds it in flight at the test's gate
+  // (commitGate), where the test cuts the connection, then opens the gate once the probe waits on it.
   test("a COMMIT whose answer is lost while it is still in flight is settled under the task's row lock: the step committed, and the handler gets its result", { timeout: 60_000 }, async ({ db, network, python }) => {
     await ledgerTable(db);
-    await db.query('create function public.tx_slow_commit() returns trigger language plpgsql as $$ begin perform pg_sleep(1.5); return null; end $$');
-    await db.query('create constraint trigger tx_slow_commit after insert on public.tx_ledger deferrable initially deferred for each row execute function public.tx_slow_commit()');
+    const gate = await commitGate(db);
     const proxy = await network.proxy();
     const worker = await python.worker(WORKER);
     const id = await enqueue(db, 'tx', 'tx_in_doubt', { url: proxy.url });
-    await waitUntil(
-      async () => ((await db.query("select 1 from pg_stat_activity where application_name = 'tx-in-doubt' and state = 'active' and query = 'COMMIT'")).length > 0 ? true : undefined),
-      'the step\'s COMMIT in flight',
-      { timeoutMs: 20_000, intervalMs: 10 },
-    );
-    proxy.reset();
+    const commit = await gate.inFlight();
+    proxy.reset(); // at the step's COMMIT itself, sent and unanswered
     proxy.pass();
+    await gate.waitedOnBy(commit); // the probe waits on the task's row lock that COMMIT holds
+    await gate.open();
     await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('succeeded');
     expect(await taskRow(db, id)).toMatchObject({ result: { step: { ok: { debited: 1 } }, epoch: 1 }, epoch: '1' });
     expect(await rows(db, id)).toEqual([{ epoch: '1', n: 1 }]);
@@ -231,18 +229,15 @@ test.describe('python sdk: transactional steps', () => {
       await ledgerTable(db);
       await db.query(`alter database "${db.name}" set default_transaction_isolation = 'repeatable read'`);
       const end = outcome === 'commits' ? 'return null;' : "raise exception 'the deferred check fails';";
-      await db.query(`create function public.tx_slow_commit() returns trigger language plpgsql as $$ begin perform pg_sleep(1.5); ${end} end $$`);
-      await db.query('create constraint trigger tx_slow_commit after insert on public.tx_ledger deferrable initially deferred for each row execute function public.tx_slow_commit()');
+      const gate = await commitGate(db, end);
       const proxy = await network.proxy();
       const worker = await python.worker(WORKER);
       const id = await enqueue(db, 'tx', 'tx_in_doubt', { url: proxy.url });
-      await waitUntil(
-        async () => ((await db.query("select 1 from pg_stat_activity where application_name = 'tx-in-doubt' and state = 'active' and query = 'COMMIT'")).length > 0 ? true : undefined),
-        "the step's COMMIT in flight",
-        { timeoutMs: 20_000, intervalMs: 10 },
-      );
-      proxy.reset();
+      const commit = await gate.inFlight();
+      proxy.reset(); // at the step's COMMIT itself, sent and unanswered
       proxy.pass();
+      await gate.waitedOnBy(commit); // the probe's snapshot is taken: it waits on the task's row lock
+      await gate.open();
       await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('succeeded');
       const defaults = await db.query<{ setconfig: string[] }>(
         'select setconfig from pg_db_role_setting where setrole = 0 and setdatabase = (select oid from pg_database where datname = current_database())',

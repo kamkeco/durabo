@@ -16,6 +16,7 @@ import contextvars
 import functools
 import logging
 import os
+import random
 import signal
 import socket
 import threading
@@ -39,11 +40,14 @@ from ._context import Context, SyncContext
 from ._dberrors import answerless, call_async, unanswered
 from ._errors import (
     UNKNOWN_TASK,
+    VALUE_PROFILE,
     Cancelled,
     CodecError,
+    ContinuedAsNew,
     ControlFlow,
     LeaseLost,
     NonRetryable,
+    ProtocolMismatch,
     Quarantined,
     RipresaError,
     StepError,
@@ -52,11 +56,16 @@ from ._errors import (
     WorkerStopping,
 )
 from ._failure import describe, minimal_error
+from ._health import Health
+from ._health import serve as serve_health
+from ._hello import greet
 from ._lease import EXIT_STUCK_HANDLER, Keeper, Lease, StuckHandler
 from ._listener import Listener
 from ._migrate import check_protocol
-from ._profile import MAX_BATCH, check_int, check_name, lease_ms
+from ._profile import MAX_BATCH, check_int, check_name, check_seconds, lease_ms
 from ._run import Returned, Run
+from ._schedules import items as schedule_items
+from ._schedules import log_reconciled, reconciled
 from ._sql import (
     ACKNOWLEDGE_CANCEL,
     CLAIM,
@@ -65,6 +74,7 @@ from ._sql import (
     HEARTBEAT_WORKER,
     PROTOCOL_RANGE,
     QUARANTINE,
+    RECONCILE_SCHEDULES,
     REGISTER_WORKER,
     RELEASE,
     TICK,
@@ -73,7 +83,9 @@ from ._sql import (
 )  # fmt: skip
 from ._task import Task
 from ._transaction import EngineDatabase, engine_database
+from ._waits import profile_problem
 from ._work import CountingExecutor, begin, task_factory
+from .testing import Boundary, BoundaryInfo, BoundarySignal, hold
 
 if TYPE_CHECKING:
     from ._app import App
@@ -92,18 +104,24 @@ class _Slot:
     lease: Lease
     runner: asyncio.Future[None] | None = None
     handler: asyncio.Future[Any] | None = None
+    job: asyncio.Future[Any] | None = None  # a sync handler's, once it is handed to the executor
     warned: bool = False
 
 
 @dataclass
 class _Claimed:
     """What a round of claims took: its slots, not started yet, whether a claimed row said ``more``,
-    and the queues whose claim gave up (the row without a task) or took a task."""
+    the queues whose claim answered (those the round got to), and those whose claim gave up (the row
+    without a task) or took a task."""
 
     slots: list[_Slot] = field(default_factory=list[_Slot])
     more: bool = False
+    answered: set[str] = field(default_factory=set[str])
     gave_up: set[str] = field(default_factory=set[str])
     took: set[str] = field(default_factory=set[str])
+    # A later queue's claim that failed once the round held tasks: they're dispatched all the same,
+    # and the failure then takes the failed claim's back-off.
+    failed: Exception | None = None
 
 
 class Worker:
@@ -113,8 +131,9 @@ class Worker:
     * ``concurrency``: handlers running at once; free slots are filled with one batch claim, and a
       freed slot is refilled at once;
     * ``lease``: seconds (or a timedelta) each claim holds a task; renewed every ``lease / 3``;
-    * ``poll_interval``: the longest idle wait between claims, in seconds: with wake-ups, the safety
-      poll that finds what no notification announced;
+    * ``poll_interval``: the idle wait between claims, in seconds, each a uniformly random 0.8 to
+      1.2 times it, so a fleet doesn't poll in step: with wake-ups, the safety poll that finds what
+      no notification announced;
     * ``wake_ups``: listen for wake-up notifications (the default), so an idle worker claims a task
       as soon as it's enqueued; ``False`` only polls. The listener is one session of its own, on
       ``listener_dsn`` (default: the app's DSN): a direct or session-pooled connection, never through
@@ -126,7 +145,14 @@ class Worker:
       attempt's local lease deadline, after it was aborted. ``"exit"`` (the default) logs CRITICAL
       and ends the process at once with exit status ``EXIT_STUCK_HANDLER`` (70), so no code of an
       attempt runs once another worker can take its task over; every other attempt in the process
-      ends with it. ``"warn"`` only logs, and the handler may act after another worker took over.
+      ends with it. ``"warn"`` only logs, and the handler may act after another worker took over;
+    * ``boundary``: the testing observer (``ripresa.testing``), awaited at fixed points of each
+      attempt; for tests only, and free when absent;
+    * ``health_port``: serve ``GET /livez`` and ``GET /readyz`` on this port (0: any free one, then
+      ``health_address``), on ``health_host`` (default 127.0.0.1), from the start of ``run()`` to its
+      end: 200 or 503 with ``health()`` as JSON. None (the default) serves nothing;
+    * ``liveness_bound``: the seconds one pass of the claim loop may take outside its waits before
+      the worker isn't live (default: 60, or twice the lease if longer).
     """
 
     def __init__(
@@ -147,23 +173,38 @@ class Worker:
         debug_values: bool = False,
         wake_ups: bool = True,
         listener_dsn: str | None = None,
+        boundary: Boundary | None = None,
+        health_port: int | None = None,
+        health_host: str = "127.0.0.1",
+        liveness_bound: float | None = None,
+        reconcile_schedules: bool = True,
     ) -> None:
         self.app = app
+        self.codec = app.codec  # every attempt's values sealed and opened with the app's encryption
+        if not isinstance(reconcile_schedules, bool):  # pyright: ignore[reportUnnecessaryIsInstance]
+            raise ValueProfileError("reconcile_schedules", "must be True or False")
+        self.reconcile_schedules = reconcile_schedules
+        if boundary is not None and not callable(boundary):
+            raise ValueProfileError("boundary", "must be a function: boundary(point, info, signal)")
+        self.boundary = boundary
         names = list(queues) if queues else sorted({task.queue for task in app.tasks.values()}) or ["default"]
         self.queues = [check_name("queue", q) for q in names]
         # The engine takes at most 1,000 leases per renew and 1,000 tasks per claim.
         self.concurrency = check_int("concurrency", concurrency, 1, MAX_BATCH)
         self.lease_ms = lease_ms("lease", lease)
-        self.poll_interval = max(0.01, poll_interval)
-        self.shutdown_grace = max(0.0, shutdown_grace)
-        self.pool_size = pool_size or min(self.concurrency, 4) + 1
-        self.threads = threads or self.concurrency
+        # Numbers are checked before they're converted (PY12-S2): a huge one is refused, naming it.
+        self.poll_interval = max(0.01, check_seconds("poll_interval", poll_interval, positive=True))
+        self.shutdown_grace = check_seconds("shutdown_grace", shutdown_grace)
+        self.pool_size = (
+            min(self.concurrency, 4) + 1 if pool_size is None else check_int("pool_size", pool_size, 1, MAX_BATCH)
+        )
+        self.threads = self.concurrency if threads is None else check_int("threads", threads, 1, MAX_BATCH)
         self.worker_id = worker_id or uuid.uuid4()
         self.handle_signals = handle_signals
         self.checkpoint_page = check_int("checkpoint_page", checkpoint_page, 1, MAX_BATCH)
         policy: object = stuck_handler
         if policy not in ("exit", "warn"):
-            raise ValueError(f"stuck_handler must be 'exit' or 'warn', got {policy!r}")
+            raise ValueProfileError("stuck_handler", "must be 'exit' or 'warn'")
         self.stuck_handler: StuckHandler = stuck_handler
         self.debug_values = debug_values
         self.wake_ups = bool(wake_ups)
@@ -178,6 +219,7 @@ class Worker:
         self._running: dict[uuid.UUID, _Slot] = {}
         self._stopping = False
         self._forced = False
+        self._refusal: ProtocolMismatch | None = None  # the protocol refusal that stopped the worker
         self._loop: asyncio.AbstractEventLoop | None = None
         self._wake: asyncio.Event | None = None
         self._force: asyncio.Event | None = None
@@ -189,6 +231,17 @@ class Worker:
         self._tx_pool: AsyncConnectionPool[psycopg.AsyncConnection[Any]] | None = None
         self._tx_sync_pool: ConnectionPool[psycopg.Connection[Any]] | None = None
         self._engine_db: EngineDatabase | None = None
+        # health(): what it reads (Python round 12, item 9).
+        self.health_port = None if health_port is None else check_int("health_port", health_port, 0, 65_535)
+        self.health_host = health_host
+        bound = None if liveness_bound is None else check_seconds("liveness_bound", liveness_bound, positive=True)
+        self.liveness_bound = bound if bound is not None else max(60.0, 2 * self.lease_ms / 1000)
+        self.health_address: tuple[str, int] | None = None  # where the endpoint listens, once run() started it
+        self._phase = "new"  # then starting, running, stopped
+        self._registered = False
+        self._answered: float | None = None  # monotonic: when the pool last answered a statement
+        self._claim_since: float | None = None  # monotonic: the claim loop's stretch outside a wait began; None in one
+        self._ticker: asyncio.Task[None] | None = None
 
     # -- public --------------------------------------------------------------------------------
 
@@ -206,7 +259,68 @@ class Worker:
                 pass
 
     async def run(self) -> None:
-        self._loop = loop = asyncio.get_running_loop()
+        """Runs the worker until SIGTERM/SIGINT or ``stop()``. With ``health_port``, the health
+        endpoint answers from the start, while the pool connects, to the end of the shutdown."""
+        self._loop = asyncio.get_running_loop()
+        self._phase = "starting"
+        server: asyncio.Server | None = None
+        try:
+            if self.health_port is not None:
+                server = await serve_health(self.health_host, self.health_port, self.health, str(self.worker_id))
+                host, port = server.sockets[0].getsockname()[:2]
+                self.health_address = (str(host), int(port))
+                wlog.info("health endpoint listening on http://%s:%d (GET /livez, GET /readyz)", host, port)
+            await self._run()
+        finally:
+            self._phase = "stopped"
+            if server is not None:
+                server.close()
+                with contextlib.suppress(Exception):
+                    await asyncio.wait_for(server.wait_closed(), 1.0)
+
+    def health(self) -> Health:
+        """Whether the worker is live and whether it's ready, with the reasons (``Health``). Cheap
+        and thread-safe: it reads the worker's state and asks the database nothing."""
+        now = time.monotonic()
+        live: list[str] = []
+        ready: list[str] = []
+        if self._phase == "new":
+            live.append("the worker isn't running: run() hasn't started")
+        elif self._phase == "stopped":
+            live.append("the worker has stopped")
+        elif self._phase == "running" and not self._stopping:
+            ticker = self._ticker
+            if ticker is not None and ticker.done():
+                live.append("the tick loop has ended")
+            if self._keeper is not None and not self._keeper.alive():
+                live.append("lease renewal's threads have ended")
+            since = self._claim_since
+            if since is not None and now - since > self.liveness_bound:
+                live.append(
+                    f"the claim loop has been in one pass for {now - since:.1f} s, past its bound of"
+                    f" {self.liveness_bound:g} s"
+                )
+        if not self._registered:
+            ready.append("not registered yet")
+        if self._stopping:
+            running = len(self._running)
+            ready.append(
+                f"draining: a stop was asked for, and {running} running handlers get their grace period"
+                if running and not self._forced
+                else "stopping"
+            )
+        answered, recent = self._answered, max(5.0, self.lease_ms / 3000)
+        if answered is None:
+            ready.append("the pool hasn't answered yet")
+        elif now - answered > recent:
+            ready.append(f"the pool hasn't answered for {now - answered:.1f} s")
+        problem = self._keeper.problem() if self._keeper is not None else None
+        if problem is not None:
+            ready.append(problem)
+        return Health(not live, not live and not ready, tuple(live), tuple(live + ready))
+
+    async def _run(self) -> None:
+        loop = asyncio.get_running_loop()
         self._wake, self._force = asyncio.Event(), asyncio.Event()
         self._executor = ThreadPoolExecutor(self.threads, thread_name_prefix="ripresa-handler")
         kwargs = {"autocommit": True, **self._kwargs}
@@ -234,9 +348,13 @@ class Worker:
             info = {"queues": self.queues, "capabilities": self._caps, "sdk": f"{SDK_NAME}/{SDK_VERSION}",
                     "host": socket.gethostname(), "pid": os.getpid()}  # fmt: skip
             await self.fetch(REGISTER_WORKER, (self.worker_id, Jsonb(info)))
+            self._registered = True
+            if self.reconcile_schedules and self.app.owner is not None:
+                await self._reconcile(self.app.owner)
             self._keeper = Keeper(
-                self.app.dsn, self._kwargs, self.worker_id, self.lease_ms, self._abort_threadsafe, self.stuck_handler
-            )
+                self.app.dsn, self._kwargs, self.worker_id, self.lease_ms, self._abort_threadsafe, self.stuck_handler,
+                on_refused=lambda exc: self.refused(exc, "the renewal connection"),
+            )  # fmt: skip
             self._keeper.start()
             if self.handle_signals and threading.current_thread() is threading.main_thread():
                 for sig in (signal.SIGTERM, signal.SIGINT):
@@ -252,7 +370,10 @@ class Worker:
                 "+1" if self.wake_ups else "", self.stuck_handler,
             )  # fmt: skip
             await self._open_transaction_pools()
-            ticker = asyncio.ensure_future(self._tick_loop())
+            ticker = self._ticker = asyncio.ensure_future(self._tick_loop())
+            if self.boundary is not None:
+                await self._ready(self.boundary)
+            self._phase, self._claim_since = "running", time.monotonic()
             await self._claim_loop()
         finally:
             await self._shutdown(ticker)
@@ -264,6 +385,8 @@ class Worker:
                 with contextlib.suppress(AttributeError):
                     setattr(loop, "_default_executor", previous_executor)  # noqa: B010 - asyncio has no other way back
                 default_executor.shutdown(wait=False)
+        if self._refusal is not None:
+            raise self._refusal  # a refusal on another connection than the pool's stopped it: run() says so
 
     # -- database ------------------------------------------------------------------------------
 
@@ -271,6 +394,64 @@ class Worker:
         """An error for the logs: type and bounded message; a database error's primary message and
         SQLSTATE only, unless ``debug_values``."""
         return describe(exc, debug=self.debug_values)
+
+    async def _greet(self, conn: Any) -> None:
+        """``hello`` first on each of the worker's connections, a replacement's included (PYA-B1). A
+        database that refuses this SDK's protocol stops the worker, as at shutdown: no more claims."""
+        try:
+            await greet(conn)
+        except ProtocolMismatch as exc:
+            self.refused(exc, "the worker's pool")
+            raise
+
+    def refused(self, exc: ProtocolMismatch, where: str) -> None:
+        """The database refused this SDK's protocol (``RP002``) on ``where``, a connection of the
+        worker's own: its pool's, the listener's, the renewal connection or a transaction pool's.
+        Whichever it was, the worker stops as at shutdown (PYA-B1; PY11-B2), and ``run()`` raises it.
+        Thread-safe: the keeper's thread and sync handlers' steps call it too."""
+        loop = self._loop
+        if loop is None:
+            return
+        try:
+            here = asyncio.get_running_loop() is loop
+        except RuntimeError:
+            here = False
+        if here:
+            self._stop_refused(exc, where)
+            return
+        with contextlib.suppress(RuntimeError):  # the loop is closed: the worker has stopped
+            loop.call_soon_threadsafe(self._stop_refused, exc, where)
+
+    def _stop_refused(self, exc: ProtocolMismatch, where: str) -> None:
+        if self._refusal is None:
+            self._refusal = exc
+        if self._wake is not None and not self._stopping:
+            wlog.error("%s; the worker stops (%s)", exc, where)
+            self._request_stop()
+
+    async def _reconcile(self, owner: str) -> None:
+        """The app's schedules as its code declares them made the owner's set, before the first
+        claim (core contract, "Schedules (E10)"; ``ripresa._schedules``). A definition the engine
+        refuses stops the worker: the code declares something the database can't hold."""
+        listed = schedule_items(owner, self.app.schedules, self.codec)
+        log_reconciled(owner, reconciled(await self.fetch(RECONCILE_SCHEDULES, (owner, Jsonb(listed)))))
+
+    async def _ready(self, observer: Boundary) -> None:
+        """The testing observer's ``worker_ready``: registered, before the first claim. Its signal
+        aborts once the worker is stopping; what it raises is logged."""
+        signal = BoundarySignal(lambda: "stopping" if self._stopping else None)
+        raised = await hold(observer, "worker_ready", BoundaryInfo(), signal)
+        if raised is not None:
+            wlog.warning("the testing observer raised at worker_ready (%s)", self._describe(raised))
+
+    async def _listen(self, lst: Listener) -> bool:
+        """Step 1, ``lst.connect()``: a database that refuses this SDK's protocol on the listener's
+        session stops the worker, as on any other connection of its own (PY11-B2)."""
+        try:
+            return await lst.connect()
+        except ProtocolMismatch as exc:
+            self.refused(exc, "the listener's connection")
+            raise
 
     async def fetch(
         self, sql: Any, params: tuple[Any, ...], retries: int = 3, *, lease: Lease | None = None
@@ -296,10 +477,13 @@ class Worker:
 
         async def once() -> tuple[list[dict[str, Any]], float]:
             async with pool.connection() as conn:
+                await self._greet(conn)
                 cur = conn.cursor(row_factory=dict_row)
                 sent = time.monotonic()
                 await cur.execute(sql, params)
-                return await cur.fetchall(), sent
+                rows = await cur.fetchall()
+                self._answered = time.monotonic()  # health(): the pool answered
+                return rows, sent
 
         while True:
             try:
@@ -394,25 +578,31 @@ class Worker:
             self._wake.clear()
             try:
                 got = await self._claim(free, self._rotated(start))
-                backoff = 0.0
+            except ProtocolMismatch:
+                raise  # a claimed row this SDK refuses: the worker stops (_refuse)
             except Exception as exc:  # noqa: BLE001 - logged, then retried with backoff
-                backoff = min(max(0.1, backoff * 2), 5.0)
-                wlog.warning("claim failed: %s; retrying in %.1f s", self._describe(exc), backoff)
-                await self._wait(backoff)
+                backoff = await self._claim_failed(exc, backoff)
                 continue
             self._start(got.slots)
+            if got.failed is not None:
+                backoff = await self._claim_failed(got.failed, backoff)  # after the tasks it held started
+                continue
+            backoff = 0.0
             start = (start + 1) % len(self.queues)
-            if len(got.slots) >= free or got.more:
-                again = 0.0
-                continue  # every slot taken, or a claim that stopped early: more may be waiting
+            filled = len(got.slots) >= free or got.more  # every slot taken, or a real task row's more
             if got.gave_up:
                 # A claim stopped at its bound of heads it couldn't take (locked, or parked by flow
-                # control) with nothing taken: work may be waiting behind them. Claim again soon,
-                # 10 ms doubling to 1 s while that repeats, or once a slot frees.
-                again = min(max(0.01, again * 2), 1.0)
+                # control): work may be waiting behind them. Every queue counts as one shard here
+                # (section 7, Claims): claim again after the give-up back-off, 10 ms doubling to 1 s
+                # while rounds keep giving up, or once a slot frees. The give-up row takes precedence
+                # over the immediate repeat: a round that also filled every slot or said more resets
+                # the delay, and still waits 10 ms.
+                again = 0.01 if filled else min(max(0.01, again * 2), 1.0)
                 await self._wait(again)
                 continue
             again = 0.0
+            if filled:
+                continue  # every slot taken, or a claim that stopped early: more may be waiting
             # Every queue gave fewer than asked, so none has more ready now: tick, then wait for a
             # freed slot, the next due time or the poll interval.
             await self._wait(await self._idle_tick())
@@ -423,74 +613,116 @@ class Worker:
         time. A shard sleeps on its key until a notification, its back-off or the safety poll (the
         poll interval, or ``tick``'s next due time if sooner) ends the wait. A freed slot, or the
         safety poll, claims everything. Without a listener (it couldn't connect, or it was lost),
-        the loop polls, and connects again meanwhile (step 8)."""
+        the loop polls, and connects again meanwhile (step 8). Once a stop is asked for, no new
+        listener call starts (step 7, S8): the stop is checked again after every awaited call, the
+        listener's or the pool's, before the next one, and ``connect`` checks it between its own."""
         assert self._wake is not None
-        if await lst.resolve(self.queues):
-            await lst.connect()  # step 1
-        todo: set[str] | None = None  # the shards to claim now; None claims everything
+        lst.halt = lambda: self._stopping
+        if not self._stopping and await lst.resolve(self.queues) and not self._stopping:
+            await self._listen(lst)  # step 1
+        todo: set[str] | None = None  # the shards to claim now; None claims every one, back-offs included
         after_work: set[str] = set()  # claimed right after a 'work' answer: nothing found backs off
-        # The give-up row's back-off (STATUS, "The give-up backoff"): its delay, the shards whose last
-        # claim gave up (the run it doubles in), and those waiting until giveup_at to claim again.
-        giveup, giveup_at = 0.0, None
-        giveup_run: set[str] = set()
-        giveup_wait: set[str] = set()
+        # The give-up back-off, per shard (section 7, Claims; STATUS, "Section 7, both reviews of wake
+        # arming round 5"): a shard whose last claim gave up waits its own delay, 10 ms doubling to 1 s
+        # while its rounds keep giving up, and a give-up on another shard leaves it alone. Until its due
+        # time it's left out of every "claim everything" and isn't armed; a flag of it, a freed slot or
+        # the safety poll claims it early, which ends the wait without resetting its delay.
+        giveup_delay: dict[str, float] = {}  # a shard's delay, while its rounds give up
+        giveup_due: dict[str, float] = {}  # when a shard on its back-off is claimed again (monotonic)
+
+        def everything() -> set[str]:
+            """Claiming everything (step 1's, step 3's, the repeat, a failed claim's): every shard but
+            those on their give-up back-off. One whose due time has passed is claimed again."""
+            now = time.monotonic()
+            for shard in [shard for shard, at in giveup_due.items() if at <= now]:
+                del giveup_due[shard]
+            return (set(lst.shards) or {_ALL}) - set(giveup_due)
+
         poll_at, start, failing = 0.0, 0, 0.0
+        releasing: set[str] = set()  # flagged shards whose keys go beside the next claim (step 5)
         while not self._stopping:
             if lst.lost is not None:
                 await lst.lose(lst.lost, "its connection")
             reconnect = lst.conn is None and not lst.disabled and time.monotonic() >= lst.reconnect_at
-            if reconnect and (lst.shards or await lst.resolve(self.queues)) and await lst.connect():
-                todo = None
+            resolved: bool = reconnect and not self._stopping and bool(lst.shards or await lst.resolve(self.queues))
+            if resolved and not self._stopping and await self._listen(lst):
+                todo = everything()  # step 1
+            if self._stopping:
+                break  # quiet before step 7 (S8): no claim and no listener call after the stop
             free = self.concurrency - len(self._running)
             if free <= 0:
                 # Every slot busy: a notification meanwhile only sets its flag. The owed handovers
                 # are still paid (step 6): this worker holds no key now, and a covered worker may be
-                # idle beside new work. So the wait ends at a freed slot or at the debt's next try,
-                # or at the reconnect that brings a session to pay it on, whichever comes first.
+                # idle beside new work. So the wait ends at a freed slot or at the debt's next try (on
+                # the session, or from the pool in poll-only mode), or at the reconnect that brings a
+                # session to pay it on, whichever comes first.
+                if releasing:
+                    await lst.release(sorted(releasing))
+                    releasing = set()
+                    if self._stopping:
+                        break
                 due = lst.debt_due()
                 await self._wait(None if due is None else max(0.0, due - time.monotonic()))
-                if lst.conn is not None:
-                    await lst.pay()
+                if self._stopping:
+                    break  # quiet before step 7, which pays and releases: no new listener call (S8)
+                await lst.pay()
                 todo = None
                 continue
             to_check: set[str] = set()
-            every = set(lst.shards) or {_ALL}  # without the engine's shards, every queue is one
+            every = set(lst.shards) or {_ALL}  # until step 0 answers, every queue counts as one shard
+            if lst.shards and _ALL in giveup_delay:
+                del giveup_delay[_ALL]  # step 0 answered: each shard has its own back-off from now on
+                giveup_due.pop(_ALL, None)
             if todo is None or todo:
                 claimed_shards = every if todo is None else set(todo)
-                queues = (
-                    self._rotated(start) if todo is None or _ALL in claimed_shards
-                    else lst.queues_of(sorted(claimed_shards))
-                )  # fmt: skip
+                # The claimed shards' queues, from one further at each round: no queue always goes first.
+                queues = [
+                    q for q in self._rotated(start) if _ALL in claimed_shards or lst.shard_of(q) in claimed_shards
+                ]
                 start = (start + 1) % len(self.queues)
                 self._wake.clear()
+                beside, releasing = releasing, set[str]()
                 try:
-                    got = await self._claim(free, queues)
-                    failing = 0.0
+                    got = await self._claim_beside(free, queues, lst, beside)
+                except ProtocolMismatch:
+                    raise  # a claimed row this SDK refuses: the worker stops (_refuse)
                 except Exception as exc:  # noqa: BLE001 - logged, then retried with backoff
-                    failing = min(max(0.1, failing * 2), 5.0)
-                    wlog.warning("claim failed: %s; retrying in %.1f s", self._describe(exc), failing)
-                    await self._wait_any(lst, failing)
-                    todo = None
+                    failing = await self._claim_failed(exc, failing)
+                    todo = everything()
                     continue
-                todo = set()
+                todo = set[str]()
                 if got.slots:
                     try:
-                        await lst.release(lst.holding())  # step 3: before a task runs, every key goes
+                        if not self._stopping:  # at stop no new listener call starts: step 7 releases (S8)
+                            await lst.release(lst.holding())  # step 3: before a task runs, every key goes
                     finally:
                         self._start(got.slots)
-                if len(got.slots) >= free or got.more:
-                    giveup, todo = 0.0, None
-                    continue  # every slot taken, or a claim that stopped early: more may be waiting
+                # The give-up back-off: a shard's delay resets when the round got to it and had no
+                # give-up row from it, filled every free slot, or returned a real task row that says
+                # more (the give-up row never counts as more). Each shard that gave up then waits its
+                # own delay, doubled, or 10 ms after a reset, keeping its key (no wake_arm meanwhile).
                 gave: set[str] = {lst.shard_of(q) or _ALL for q in got.gave_up}
+                reached: set[str] = {lst.shard_of(q) or _ALL for q in got.answered}
+                filled = len(got.slots) >= free or got.more
+                for shard in reached if filled else reached - gave:
+                    giveup_delay.pop(shard, None)
+                    giveup_due.pop(shard, None)
+                now = time.monotonic()
+                for shard in gave:
+                    giveup_delay[shard] = min(max(0.01, giveup_delay.get(shard, 0.0) * 2), 1.0)
+                    giveup_due[shard] = now + giveup_delay[shard]
+                if got.failed is not None:
+                    # A later queue's claim failed: the tasks the round held run, and it backs off.
+                    failing = await self._claim_failed(got.failed, failing)
+                    todo = everything()
+                    continue
+                failing = 0.0
+                if filled:
+                    # More may be waiting: again at once, but a shard that gave up waits for its
+                    # back-off first (the give-up row takes precedence over the immediate repeat).
+                    todo = everything()
+                    continue
                 took: set[str] = {lst.shard_of(q) or _ALL for q in got.took}
-                if gave:
-                    # Those shards are claimed again after the back-off, keeping their keys; no wake_arm.
-                    giveup = min(max(0.01, giveup * 2), 1.0)
-                    giveup_at = time.monotonic() + giveup
-                    giveup_wait |= gave
-                elif claimed_shards & giveup_run:
-                    giveup = 0.0  # a round that claimed them again had no give-up
-                giveup_run = (giveup_run - claimed_shards) | gave
                 for channel in claimed_shards - gave - took - {_ALL}:
                     if channel in after_work:
                         lst.back_off(channel, "locked")  # the claim lost the row the test found, or refused it
@@ -498,48 +730,89 @@ class Worker:
                         to_check.add(channel)
                 after_work -= claimed_shards
                 if got.slots:
-                    todo = every - giveup_wait  # claim everything while a slot is free
+                    todo = everything()  # step 3: claim everything while a slot is free
                     if todo:
                         continue
-            # Nothing left to claim now.
+            if self._stopping:
+                # Section 7, step 7 (S8): the claim loop is quiet before the final release. No new
+                # listener call starts once the stop is asked for, and the call in flight has been
+                # awaited, within its deadline, before the shutdown pays the debts and releases.
+                break
+            # Nothing left to claim now. Each call below may outlast a stop asked for meanwhile (a
+            # tick, the health ping, a payment, a check): the stop is checked after each (S8).
             polled = time.monotonic() >= poll_at
             if polled:
                 poll_at = time.monotonic() + await self._idle_tick()
+                if self._stopping:
+                    break
             if lst.conn is not None:
                 await lst.health()
-                await lst.pay()  # step 6
+                if self._stopping:
+                    break
+            await lst.pay()  # step 6: on the session, or from the pool in poll-only mode
+            if self._stopping:
+                break
             if lst.conn is not None and to_check:
                 for channel, state in (await lst.check(sorted(to_check))).items():
                     self._wake_state(lst, channel, state, todo, after_work)
+                if self._stopping:
+                    break
             if lst.conn is not None:
-                idle = lst.idle(exclude=giveup_wait)
+                idle = lst.idle(exclude=set(giveup_due))
                 if idle:
                     for channel, state in (await lst.arm(idle)).items():  # step 2
                         self._wake_state(lst, channel, state, todo, after_work)
                 elif polled and not to_check:
                     await lst.round_trip()
-            if todo:
+            if todo or self._stopping:
                 continue
             # Step 4: wait for a flag that counts, a back-off, the safety poll or a freed slot.
-            dues = [poll_at, lst.next_due(), giveup_at, lst.owed_due(), lst.ping_due()]
+            dues = [poll_at, lst.next_due(), min(giveup_due.values(), default=None), lst.owed_due(), lst.ping_due()]
             if lst.conn is None and not lst.disabled:
                 dues.append(lst.reconnect_at)
             deadline = min(due for due in dues if due is not None)
             await self._wait_any(lst, max(0.0, deadline - time.monotonic()))
             if self._stopping:
                 break
-            # Step 5: act on what ended it.
+            # Step 5: act on what ended it. A flagged shard's key goes beside its claim (a sentinel
+            # unlocks first, then hands over), and every other shard keeps its own.
             now = time.monotonic()
             for channel in lst.take_flags():
                 if lst.shards[channel].key is not None:
-                    await lst.release([channel])  # a sentinel unlocks first, then hands over
+                    releasing.add(channel)
                 todo.add(channel)
             todo.update(lst.ended_back_offs(now))
-            if giveup_at is not None and now >= giveup_at:
-                todo |= giveup_wait
-                giveup_wait, giveup_at = set[str](), None
+            for shard in [shard for shard, at in giveup_due.items() if now >= at]:
+                todo.add(shard)  # its back-off is over: claimed again, its delay kept until a round resets it
+                del giveup_due[shard]
             if self._wake.is_set() or now >= poll_at or _ALL in todo:
                 todo = None  # a freed slot, or the safety poll: claim everything
+
+    async def _claim_failed(self, exc: BaseException, delay: float) -> float:
+        """A claim that failed (an error, not an answer): logged, then its back-off, 0.1 s doubling to
+        5 s while claims keep failing, which a claim that answers resets. Returns the delay. The
+        back-off holds whatever the listener's flags say (review 10, L6): only step 5 clears its
+        event, after a claim succeeds, so waiting on it here would make one failing claim a pass. A
+        freed slot or a stop still ends the wait; the flags and a lost session stay for the next pass."""
+        delay = min(max(0.1, delay * 2), 5.0)
+        wlog.warning("claim failed: %s; retrying in %.1f s", self._describe(exc), delay)
+        await self._wait(delay)
+        return delay
+
+    async def _claim_beside(self, free: int, queues: Sequence[str], lst: Listener, releasing: set[str]) -> _Claimed:
+        """Step 5's claim, with the release of the flagged shards' keys sent at once beside it: the
+        release on the listener, the claim on the pool, so a wake-up costs the slower round trip
+        instead of both in series, and either may answer first (``WakeArmingParallel``,
+        ``WakeArmingClaimFirst``). It returns once both have answered: a task the claim took starts
+        only after the release (step 3), whatever the release's outcome (a failure is step 8's)."""
+        if not releasing:
+            return await self._claim(free, queues)
+        claim = asyncio.ensure_future(self._claim(free, queues))
+        try:
+            await lst.release(sorted(releasing))
+        finally:
+            got = await claim
+        return got
 
     @staticmethod
     def _wake_state(lst: Listener, channel: str, state: str, todo: set[str], after_work: set[str]) -> None:
@@ -560,15 +833,19 @@ class Worker:
         handlers, the stop request and the SDK's own tasks in; each due in ``timeout`` is one the
         loop then acts on, so a due in the past is cleared or moved, never waited on again."""
         assert self._wake is not None
-        if self._wake.is_set() or lst.event.is_set() or timeout <= 0:
-            await asyncio.sleep(0)
-            return
-        waits = [asyncio.ensure_future(self._wake.wait()), asyncio.ensure_future(lst.event.wait())]
+        self._claim_since = None  # health(): the claim loop waits
         try:
-            await asyncio.wait(waits, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
+            if self._wake.is_set() or lst.event.is_set() or timeout <= 0:
+                await asyncio.sleep(0)
+                return
+            waits = [asyncio.ensure_future(self._wake.wait()), asyncio.ensure_future(lst.event.wait())]
+            try:
+                await asyncio.wait(waits, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                for waiting in waits:
+                    waiting.cancel()
         finally:
-            for waiting in waits:
-                waiting.cancel()
+            self._claim_since = time.monotonic()
 
     def _rotated(self, start: int) -> list[str]:
         """Every queue, from the ``start``-th on: no queue always goes first."""
@@ -579,17 +856,31 @@ class Worker:
         """Claims up to ``free`` tasks from ``queues``, queue by queue. Each claimed task holds a slot
         and its lease is renewed from now on, but its handler starts only with ``_start``: a
         listener gives up its keys first (section 7, step 3). Stops at a claim that gave up with
-        nothing taken: its one row has no task (STATUS, a claim reports work it couldn't take)."""
+        nothing taken: its one row has no task (STATUS, a claim reports work it couldn't take). A
+        claim that fails raises, unless the round already holds tasks: it then ends the round, and
+        is returned in ``failed`` beside them, since the tasks already taken are always dispatched
+        (section 7, Claims: "a task: take it"), whatever a later queue's claim does."""
         assert self._keeper is not None
         got = _Claimed()
         for queue in queues:
             params = (self.worker_id, queue, Jsonb(self._caps), free - len(got.slots), self.lease_ms)
-            rows, sent = await self._fetch_timed(CLAIM, params, retries=0)
+            try:
+                rows, sent = await self._fetch_timed(CLAIM, params, retries=0)
+            except Exception as exc:
+                if not got.slots:
+                    raise
+                got.failed = exc
+                break
+            got.answered.add(queue)
             if any(row.get("task_id") is None for row in rows):
                 got.gave_up.add(queue)
                 rows = [row for row in rows if row.get("task_id") is not None]
-            for row in rows:
-                claimed = ClaimedTask.from_row(row)
+            try:
+                parsed = [ClaimedTask.from_row(row) for row in rows]
+            except ProtocolMismatch as refused:
+                await self._refuse(refused, got.slots, rows)
+                raise
+            for claimed in parsed:
                 got.more = got.more or claimed.more is True
                 lease = Lease(claimed.task_id, claimed.epoch, claimed.lease_token, self.lease_ms / 1000, sent)
                 slot = _Slot(claimed, lease)
@@ -602,17 +893,49 @@ class Worker:
                 break
         return got
 
+    async def _refuse(self, refused: ProtocolMismatch, slots: list[_Slot], rows: list[dict[str, Any]]) -> None:
+        """A claimed row this SDK refuses (one without ``run``): no row of the claim starts. Each one,
+        the refused ones included, is released with its own task id, epoch and token, so its attempt
+        ends ``released``, as at shutdown, and isn't charged; then the worker stops (section 6, item
+        20). One that can't be released keeps its lease until it expires."""
+        assert self._keeper is not None
+        wlog.error("claim refused: %s; the worker stops", refused)
+        for slot in slots:
+            if self._running.get(slot.claimed.task_id) is slot:
+                del self._running[slot.claimed.task_id]
+            self._keeper.finish(slot.lease)
+        fences: list[tuple[Any, Any, Any]] = [slot.claimed.fence for slot in slots]
+        fences += [(row.get("task_id"), row.get("epoch"), row.get("lease_token")) for row in rows]
+        for task_id, epoch, token in fences:
+            try:
+                status = first((await self.fetch(RELEASE, (task_id, epoch, token)))[0])
+            except Exception as exc:  # noqa: BLE001 - logged; its lease expires and tick recovers it
+                wlog.warning("task %s: couldn't release it (%s); its lease will expire", task_id, self._describe(exc))
+                continue
+            if status in ("ok", "cancelled"):  # cancelled: requested meanwhile, and the attempt still ends released
+                wlog.warning(
+                    "task %s released: this worker refused the claim that took it (attempt %s ends released, not"
+                    " charged)", task_id, epoch,
+                )  # fmt: skip
+            else:
+                wlog.warning("task %s: release answered %s; its lease will expire", task_id, status)
+
     def _start(self, slots: list[_Slot]) -> None:
         """Starts the handlers of claimed slots."""
         for slot in slots:
             slot.runner = _create(slot.lease, self._execute(slot))
 
     async def _wait(self, timeout: float | None) -> None:
+        """The claim loop's wait for a freed slot (or a stop), up to ``timeout``: a back-off, the
+        poll, or no bound while every slot is busy. ``health()`` counts none of it in a pass."""
         assert self._wake is not None
+        self._claim_since = None
         try:
             await asyncio.wait_for(self._wake.wait(), timeout)
-        except asyncio.TimeoutError:
+        except TimeoutError:
             pass
+        finally:
+            self._claim_since = time.monotonic()
         self._wake.clear()
 
     async def _tick(self) -> float | None:
@@ -622,12 +945,17 @@ class Worker:
         return None if due_in is None else float(due_in)
 
     async def _idle_tick(self) -> float:
+        """Ticks, and returns how long the idle loop may wait before it polls (poll-only mode) or
+        makes its safety poll (with wake-ups): a uniformly random 0.8 to 1.2 times the poll
+        interval, so a fleet started together doesn't poll in step (STATUS, "Jitter"), or ``tick``'s
+        next due time if that is sooner."""
+        interval = self.poll_interval * random.uniform(0.8, 1.2)
         try:
             due_in = await self._tick()
         except Exception as exc:  # noqa: BLE001 - logged; the next poll retries
             wlog.warning("tick failed: %s", self._describe(exc))
-            return self.poll_interval
-        return self.poll_interval if due_in is None else min(self.poll_interval, max(0.01, due_in))
+            return interval
+        return interval if due_in is None else min(interval, max(0.01, due_in))
 
     async def _tick_loop(self) -> None:
         """At least one tick a second even when every slot is busy, and a heartbeat every 5 s."""
@@ -650,13 +978,19 @@ class Worker:
         claimed, lease = slot.claimed, slot.lease
         codec_debug.set(self.debug_values)  # this task's context, and the handler's
         run = Run(self, claimed, lease)
+        if self.boundary is not None:  # the testing observer: its signal also aborts once the worker stops
+            run.observer = self.boundary
+            run.signal = BoundarySignal(lambda: lease.state() or ("stopping" if self._stopping else None))
         task = self.app.tasks.get(claimed.task)
         loop = asyncio.get_running_loop()
         final = False  # the reported outcome ended the task: nobody can take it over
         try:
             try:
+                if run.observer is not None:
+                    await run.observe("after_claim")
                 if task is None:
                     await self._quarantine_unknown(claimed, lease)
+                    run.outcome = "quarantined"
                     return
                 await run.load(0)
                 self._watch_hooks(loop)
@@ -665,13 +999,17 @@ class Worker:
                 if task.is_async:
                     entry = _enter_async(run, task, Context(run), claimed.payload)
                     handler: asyncio.Future[Returned] = _create(lease, entry)
+                    handler.add_done_callback(run.settled)
                     slot.handler = handler
                     returned = await handler
                 else:
                     sync_ctx = SyncContext(run, loop)
                     entry_sync = functools.partial(_enter_sync, run, task, sync_ctx, claimed.payload)
                     call = functools.partial(contextvars.copy_context().run, entry_sync)
-                    returned = await loop.run_in_executor(self._executor, call)
+                    job = loop.run_in_executor(self._executor, call)
+                    slot.job = job
+                    job.add_done_callback(run.settled)
+                    returned = await job
                 run.check()
                 # The handler has settled. What it started and still runs is aborted: it ends
                 # before the history is checked and the outcome written.
@@ -681,6 +1019,8 @@ class Worker:
                     raise returned.error  # the result couldn't be encoded: that fails the task
                 result = returned.plain
                 await run.flush()  # the failures it survived, before the completion
+                if run.observer is not None:
+                    await run.observe("before_complete")
             except ControlFlow as flow:
                 final = await self._after(run, flow)
                 return
@@ -725,8 +1065,11 @@ class Worker:
                 )
                 status = None
             final = status == "ok"
+            run.outcome = "completed" if final else "lease_lost" if status == "lease_lost" else run.outcome
             if status is not None:
                 self._reported(lease, final)
+                if run.observer is not None:
+                    await run.observe("after_complete", outcome=str(status), go_on=False)
             if status == "lease_lost":
                 lease.log(
                     logging.WARNING,
@@ -742,6 +1085,8 @@ class Worker:
             if self._running.get(claimed.task_id) is slot:
                 del self._running[claimed.task_id]
             self._wake.set()
+            if run.observer is not None:  # last: every call of the attempt answered or abandoned
+                await run.observe("attempt_ended", outcome=run.outcome, go_on=False)
 
     def _watch_hooks(self, loop: asyncio.AbstractEventLoop) -> None:
         """Installs the worker's task factory again if the application replaced it: tasks created
@@ -755,23 +1100,30 @@ class Worker:
         """Reports what ended the attempt; True when that ended the task."""
         tid, log = run.task_id, run.lease.log
         if isinstance(flow, Suspended):
+            run.outcome = "completed" if isinstance(flow, ContinuedAsNew) else "suspended"
             log(logging.DEBUG, "task %s suspended: %s", tid, flow)
         elif isinstance(flow, Cancelled):
             if flow.acknowledged:
+                run.outcome = "cancelled"
                 log(logging.INFO, "task %s cancelled", tid)
                 return True
             if await self._quiesced(run) and await self._finish_call(run, ACKNOWLEDGE_CANCEL, ()) == "cancelled":
+                run.outcome = "cancelled"
                 log(logging.INFO, "task %s cancelled", tid)
                 return True
         elif isinstance(flow, WorkerStopping):
             if not await self._quiesced(run):
+                run.outcome = "lease_lost"
                 return False
             status = await self._finish_call(run, RELEASE, ())
             if status == "ok":
+                run.outcome = "released"
                 log(logging.INFO, "task %s released for another worker (shutdown)", tid)
             elif status == "cancelled":
+                run.outcome = "cancelled"
                 log(logging.INFO, "task %s cancelled while shutting down (a cancellation was pending)", tid)
         elif isinstance(flow, LeaseLost):
+            run.outcome = "lease_lost"
             log(
                 logging.WARNING,
                 "task %s: attempt %d abandoned after losing its lease: %s",
@@ -779,9 +1131,13 @@ class Worker:
                 run.claimed.epoch,
                 flow,
             )
-            if run.dropped and await self._finish_call(run, RELEASE, ()) == "ok":
-                log(logging.INFO, "task %s: released, its lease still held: another worker can start it at once", tid)
-        elif not isinstance(flow, Quarantined):
+            # A late claim dropped unrun (Run.admit) isn't released either: its lease runs out and
+            # tick recovers the task (core contract, section 6, item 5; PY-4).
+        elif isinstance(flow, Quarantined):
+            # Decided by a durable call; recorded here, once none of the attempt's code runs (PYA-B4).
+            run.outcome = "quarantined"
+            await run.record_quarantine()
+        else:
             log(logging.ERROR, "task %s: unexpected control flow %r", tid, flow)
         return False
 
@@ -810,6 +1166,14 @@ class Worker:
         retryable = not isinstance(exc, (NonRetryable, CodecError, ValueProfileError))
         retryable = retryable and not (isinstance(exc, StepError) and exc.retryable is False)
         report, trace = run.report(exc)  # described in the handler's frame: no user code runs now
+        # An exception the value profile refuses is reported as value_profile: never retried (PY-2).
+        retryable = retryable and report.get("type") != VALUE_PROFILE
+        if run.observer is not None and not await run.observe("before_fail", go_on=False):
+            try:
+                run.check()
+            except ControlFlow as flow:
+                return await self._after(run, flow)
+            return False
         try:
             try:
                 rows = await self.fetch(FAIL, (*run.claimed.fence, Jsonb(report), retryable), lease=run.lease)
@@ -833,6 +1197,11 @@ class Worker:
         status, retry_at = row.get("status", first(row)), row.get("retry_at")
         tid, attempt, log = run.task_id, run.claimed.epoch, run.lease.log
         self._reported(run.lease, status in ("failed", "cancelled"))
+        run.outcome = {"retry_scheduled": "failed", "failed": "failed", "cancelled": "cancelled"}.get(
+            str(status), "lease_lost"
+        )
+        if run.observer is not None:
+            await run.observe("after_fail", outcome=str(status), go_on=False)
         if status == "retry_scheduled":
             log(logging.WARNING, "task %s failed on attempt %d; retry at %s:\n%s", tid, attempt, retry_at, trace)
         elif status == "failed":
@@ -865,6 +1234,10 @@ class Worker:
             return None
         self._reported(run.lease, status == "cancelled")
         if status == "lease_lost":
+            # attempt_ended says lease_lost for a call answered lease_lost (ripresa.testing), an
+            # acknowledge_cancel's or a release's included: the caller sets another outcome only on
+            # another answer (conformance round 9, cancel/forced-one-lease-after-request).
+            run.outcome = "lease_lost"
             run.lease.log(
                 logging.WARNING,
                 "task %s: the lease was lost before the outcome was recorded (epoch %d)", run.task_id, run.claimed.epoch,
@@ -898,7 +1271,7 @@ class Worker:
         if slot.handler is not None:
             if not slot.handler.done():
                 slot.handler.cancel()  # again and again: a handler may catch CancelledError
-        elif lease.running > 0 and not slot.warned and lease.reason in ("lost", "deadline"):
+        elif slot.job is not None and not slot.job.done() and not slot.warned and lease.reason in ("lost", "deadline"):
             slot.warned = True
             lease.log(
                 logging.WARNING,
@@ -1006,7 +1379,7 @@ async def _enter_async(run: Run, task: Task[Any, Any], ctx: Context, raw: Any) -
     work = begin(run.lease, None)
     try:
         try:
-            payload = decode(raw, task.payload_type, "payload")
+            payload = _payload(raw, task.payload_type, run)
         except CodecError as exc:
             await run.undecodable("payload", exc)
         return run.returning(await task.fn(ctx, payload))
@@ -1022,7 +1395,7 @@ def _enter_sync(run: Run, task: Task[Any, Any], ctx: SyncContext, raw: Any) -> R
     work = begin(run.lease, None)
     try:
         try:
-            payload = decode(raw, task.payload_type, "payload")
+            payload = _payload(raw, task.payload_type, run)
         except CodecError as exc:
             ctx.undecodable_payload(exc)
         return run.returning(task.fn(ctx, payload))
@@ -1031,6 +1404,16 @@ def _enter_sync(run: Run, task: Task[Any, Any], ctx: SyncContext, raw: Any) -> R
         raise
     finally:
         run.lease.end(work)
+
+
+def _payload(raw: Any, tp: Any, run: Run) -> Any:
+    """The payload, decrypted and decoded exactly or not at all: a stored value outside the profile
+    (an integer beyond 2^53 - 1, too deep a nesting), or one the app's keys can't decrypt, is
+    undecodable before user code sees it (PYA-B2; ``ripresa._encryption``)."""
+    problem = profile_problem(raw, "payload")
+    if problem is not None:
+        raise CodecError(problem)
+    return decode(run.codec.open(raw, "payload"), tp, "payload")
 
 
 def _create(lease: Lease, coro: Coroutine[Any, Any, T]) -> asyncio.Task[T]:
