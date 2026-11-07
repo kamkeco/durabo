@@ -283,7 +283,33 @@ async def drain() -> dict[str, Any]:
         }
 
 
-MODES = {"running": running, "warm": warm, "jump": jump, "inflight": inflight, "idle": idle, "drain": drain}
+async def frozen() -> dict[str, Any]:
+    """A task due 3 s ahead of a clock that stands still while real time runs past that: tick's
+    ``due_in`` counts from the engine's time, so the idle worker keeps its poll interval."""
+    await lease_job.enqueue({"probe": True}, delay=3)
+    worker = _worker(poll_interval=0.5)
+    ticks: list[float] = []
+    tick = worker._tick  # pyright: ignore[reportPrivateUsage]
+
+    async def counted() -> float | None:
+        ticks.append(time.monotonic())
+        return await tick()
+
+    worker._tick = counted  # type: ignore[method-assign]  # pyright: ignore[reportPrivateUsage]
+    runner = asyncio.ensure_future(worker.run())
+    try:
+        await asyncio.sleep(5.0)  # real time, past the task's run_at on the stopped clock
+        start = time.monotonic()
+        await asyncio.sleep(2.0)
+        window = [t for t in ticks if t >= start]
+    finally:
+        await _stopped(worker, runner)
+    return {"ticks_in_2s": len(window)}
+
+
+MODES = {
+    "running": running, "warm": warm, "jump": jump, "inflight": inflight, "idle": idle, "drain": drain, "frozen": frozen,
+}  # fmt: skip
 
 
 async def main(mode: str) -> None:

@@ -56,6 +56,17 @@ test.describe('python sdk: a virtual clock moves only the engine, and leases run
       expect(state, 'each effect ran while its own lease was live').toEqual(['running', epoch, false]);
     }
   });
+
+  // Item 1's survey of where the SDK reads a time the engine returns: tick's due_in was next_due_at
+  // less statement_timestamp(), real time, while next_due_at is on the engine's clock. With the clock
+  // stopped and real time past a task's run_at, due_in went negative and the idle worker ticked and
+  // claimed as fast as it could (70 ticks in 2 s on 80e35c0c). Now it counts from the engine's now.
+  test('an idle worker under a stopped clock keeps its poll interval once real time passes a task\'s run_at', { timeout: 60_000 }, async ({ python }) => {
+    const run = await python.run('virtual_clock_leases.py', ['frozen'], { timeoutMs: 50_000 });
+    expect(run.code, run.process.output()).toBe(0);
+    const out = JSON.parse(run.stdout.trim().split('\n').at(-1) ?? '{}') as { ticks_in_2s: number };
+    expect(out.ticks_in_2s).toBeLessThan(30); // a 0.5 s poll and the 1 s tick loop: about 6
+  });
 });
 
 test.describe('python sdk: a virtual clock never moves while an attempt runs', () => {
