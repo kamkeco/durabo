@@ -45,7 +45,7 @@ create function ripresa.metric_cause(p_type text) returns text
 language sql immutable parallel safe
 as $$ select case when p_type in ('lease_expired', 'deadline_exceeded', 'cancel_enforced', 'maintenance_error',
   'missing_child', 'corrupt_checkpoint', 'cancelled', 'nondeterminism', 'undecodable_checkpoint', 'value_profile',
-  'step_timeout', 'unknown_task') then p_type else 'error' end $$;
+  'step_timeout', 'unknown_task', 'recovery_budget_exhausted') then p_type else 'error' end $$;
 
 -- The trigger: the delta from OLD and NEW alone, no read of any other row.
 create function ripresa.metric_moved() returns trigger

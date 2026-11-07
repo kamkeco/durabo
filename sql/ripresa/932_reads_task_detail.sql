@@ -42,6 +42,7 @@ as $$
     'run_at', ripresa.iso(t.run_at), 'enqueued_at', ripresa.iso(t.enqueued_at),
     'started_at', ripresa.iso(t.started_at), 'finished_at', ripresa.iso(t.finished_at),
     'epoch', t.epoch, 'failures', t.failures, 'max_attempts', t.max_attempts, 'retry', t.retry,
+    'losses', t.losses, 'max_losses', t.max_losses,
     'worker_id', t.worker_id, 'cancel_requested', t.cancel_requested,
     'cancel_requested_at', ripresa.iso(t.cancel_requested_at),
     'start_deadline_at', ripresa.iso(t.start_deadline_at), 'total_deadline_at', ripresa.iso(t.total_deadline_at),
@@ -155,7 +156,7 @@ begin
            'task_id', r.id, 'queue', r.queue, 'task', r.task, 'state', r.state, 'version', r.handler_version,
            'priority', r.priority, 'run_at', ripresa.iso(r.run_at), 'enqueued_at', ripresa.iso(r.enqueued_at),
            'started_at', ripresa.iso(r.started_at), 'finished_at', ripresa.iso(r.finished_at), 'epoch', r.epoch,
-           'failures', r.failures, 'max_attempts', r.max_attempts, 'cancel_requested', r.cancel_requested,
+           'failures', r.failures, 'max_attempts', r.max_attempts, 'losses', r.losses, 'cancel_requested', r.cancel_requested,
            'parent_id', r.parent_id, 'error_type', r.error_type)
          from ripresa.cli_task_rows as r where r.id = v_task_id));
     end if;

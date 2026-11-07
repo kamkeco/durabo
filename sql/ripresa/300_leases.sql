@@ -62,7 +62,8 @@ end $$;
 -- - p_error, when given, is the attempt's error and the task's;
 -- - p_failures, the task's failures when given; p_result, its result when given;
 -- - p_payload, given by continue_as_new only, starts the next run: that payload, p_version when
---   given, no failures, result, error, start or progress, and run + 1.
+--   given, no failures or losses (reset_epoch = p_epoch, revised OI-14), result, error, start or
+--   progress, and run + 1.
 -- The lease is dropped; p_run_at, when given, is the new run_at. A final state fixes when
 -- retention may delete the task (expire_at, E17), from its queue's retention now. A lease-owned
 -- call also records the token it presented, its operation, its request hash and its response
@@ -96,6 +97,8 @@ as $$
     lease_token = null,
     attempt_deadline_at = null,
     failures = case when p_payload is not null then 0 else coalesce(p_failures, t.failures) end,
+    losses = case when p_payload is not null then 0 else t.losses end,
+    reset_epoch = case when p_payload is not null then p_epoch else t.reset_epoch end,
     error = case when p_payload is not null then null else coalesce(p_error, t.error) end,
     result = case when p_payload is not null then null else coalesce(p_result, t.result) end,
     run = case when p_payload is not null then t.run + 1 else t.run end,

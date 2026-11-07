@@ -88,7 +88,7 @@ declare
 begin
   foreach v_setting in array array['paused', 'retention_ms', 'default_max_attempts', 'default_retry',
     'default_lease_ms', 'max_running', 'max_running_per_key', 'keep_slots', 'keep_slots_per_key',
-    'max_outstanding'] loop
+    'max_outstanding', 'default_max_losses'] loop
     if v_old -> v_setting is distinct from v_new -> v_setting then
       v_changes := v_changes || jsonb_build_object(v_setting,
         jsonb_build_object('from', v_old -> v_setting, 'to', v_new -> v_setting));
@@ -105,24 +105,25 @@ create trigger queues_audit_settings
   after update on ripresa.queues
   for each row when ((old.paused, old.retention_ms, old.default_max_attempts, old.default_retry,
                       old.default_lease_ms, old.max_running, old.max_running_per_key, old.keep_slots,
-                      old.keep_slots_per_key, old.max_outstanding)
+                      old.keep_slots_per_key, old.max_outstanding, old.default_max_losses)
                      is distinct from
                      (new.paused, new.retention_ms, new.default_max_attempts, new.default_retry,
                       new.default_lease_ms, new.max_running, new.max_running_per_key, new.keep_slots,
-                      new.keep_slots_per_key, new.max_outstanding))
+                      new.keep_slots_per_key, new.max_outstanding, new.default_max_losses))
   execute function ripresa.audit_queue_settings();
 
--- A task's status; no row when the task is unknown.
+-- A task's status; no row when the task is unknown. losses and max_losses are the recovery budget
+-- (revised OI-14): lost leases, which failures never counts.
 create function ripresa_v1.task(p_task_id uuid)
 returns table (
   task_id uuid, queue text, task text, state text, result jsonb, error jsonb, epoch bigint,
   failures int, max_attempts int, run_at timestamptz, enqueued_at timestamptz,
-  finished_at timestamptz, cancel_requested boolean)
+  finished_at timestamptz, cancel_requested boolean, losses int, max_losses int)
 language sql stable security definer
 set search_path = pg_catalog, ripresa, pg_temp
 as $$
   select t.id, t.queue, t.task, t.state, t.result, t.error, t.epoch, t.failures, t.max_attempts,
-         t.run_at, t.enqueued_at, t.finished_at, t.cancel_requested
+         t.run_at, t.enqueued_at, t.finished_at, t.cancel_requested, t.losses, t.max_losses
   from ripresa.tasks as t
   where t.id = p_task_id
 $$;
@@ -185,7 +186,9 @@ begin
 end $$;
 
 -- Resumes a quarantined, failed or cancelled task: ready now, keeping its checkpoints, with a
--- fresh attempt budget (failures = 0) and no start or total deadline. Audited.
+-- fresh attempt budget and recovery budget (failures = losses = 0, reset_epoch = epoch; the epoch
+-- itself never goes back, revised OI-14) and no start or total deadline. Audited, with the counts
+-- it cleared and the epoch it reset at.
 -- Options: on_behalf_of (who asked, 1–255 bytes), reason (1–1,000 bytes).
 -- Status: resumed, not_resumable (another state) or not_found, as well for a task whose deletion
 -- retention began (tasks.deleting, 430_tick_retention.sql): part of its history is gone, so it is
@@ -228,7 +231,7 @@ begin
   v_now := ripresa.fence_now();
   update ripresa.tasks as t set
     state = 'ready', entered_by = ripresa.entered_code('resume'), entered_at = v_now,
-    run_at = v_now, failures = 0, cancel_requested = false, result = null,
+    run_at = v_now, failures = 0, losses = 0, reset_epoch = t.epoch, cancel_requested = false, result = null,
     finished_at = null, expire_at = null, start_deadline_at = null, total_deadline_at = null
   where t.id = p_task_id;
   -- A resumed task holds its idempotency key again.
@@ -236,7 +239,8 @@ begin
   where k.task_id = p_task_id and k.expires_at is not null;
   -- Not the task's error: workers write it, and it may quote the payload.
   perform ripresa.audit('resume', p_task_id, v_on_behalf_of, jsonb_build_object(
-    'from', v_task.state, 'reason', v_reason, 'failures', v_task.failures));
+    'from', v_task.state, 'reason', v_reason, 'failures', v_task.failures, 'losses', v_task.losses,
+    'epoch', v_task.epoch));
   return 'resumed';
 end $$;
 
