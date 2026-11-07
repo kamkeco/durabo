@@ -390,8 +390,12 @@ create index tasks_children on ripresa.tasks (parent_id, id) where parent_id is 
 -- A task whose deletion began (tasks.deleting, B4-R3) is never kept: it was asked before the
 -- first deletion and said no, and its deletion is one-way. Nothing it read then could have needed
 -- the history since deleted: a marked task is final and can't be resumed, so it gains no children
--- and no cascade; a parent resumed since reads what it recorded of the child from its own
--- wait_results, and one that never recorded it finds it gone, as it would a child deleted whole.
+-- and no cascade. A parent resumed since reads the child as child_states does: while the marked
+-- row stands, its final state, result, error and finished_at, which the deletion never changes
+-- (only its own history goes first: checkpoints, attempts, messages and the results it recorded
+-- of its own children); once the row is deleted, the parent's own record of it in wait_results,
+-- or, if it never recorded one, missing, as it would a child deleted whole. It never reads the
+-- child's partial history.
 create or replace function ripresa.retention_keeps(p_task_id uuid) returns boolean
 language plpgsql volatile
 as $$
