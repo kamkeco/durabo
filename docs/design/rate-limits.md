@@ -534,6 +534,20 @@ bucket's witness rule is `FlowRates`').
     and commit) is admitted by the next visit;
   - both limits: a task under a slot limit and a rate is parked by the slot without spending a
     token; under both rates, parked by the queue's own first;
+    - rate-only (Astra's S1; each fails on slice 5's dispatch, which calls `flow_claim` only for
+    slots): a queue with `rate_limit` 1 per second, burst 1, and no slot option: two ready tasks
+    and `claim(2)` start one, hold the other, and make one bucket row; a queue with only
+    `rate_limit_per_key` 1: two tasks of key `a` start one, a task of key `b` starts beside it;
+    a keyless task on that queue starts with no bucket made (no limit applies to it), as do two
+    more; a rate-only task's completion runs no slot free (`flow_held` false);
+    - joint admission (section 3a): Astra's B1 trace in SQL (queue 2 a second, key 1 a second,
+    burst 1, five tasks of one key, the fake clock stepped by 250 ms and `tick` and `claim(1)`
+    after each step): the starts number at least one per second of the key's rate after the
+    first second (round 1's rule makes none), every task starts, and each bucket's bound holds;
+    a task the queue's job finds with an empty key moves to the key's list (`held_by`), and the
+    queue's next held task of another key is admitted at once; a jointly admitted task under a
+    slot limit that holds tasks is parked on the slot with `rate_admitted` kept, and starts
+    when the slot admits it without being parked by the buckets;
   - isolation: a claim at REPEATABLE READ whose snapshot predates another's take raises `40001`, at
     READ COMMITTED it decides from the new `tat`; `put_queue` changing a rate at REPEATABLE READ
     succeeds and the next claim uses it;
@@ -553,9 +567,26 @@ One builder, flow control's owner (files `750`–`799`), three rounds, each revi
 
 | Round | Files | What | Tests |
 |---|---|---|---|
-| 1: the bucket and the claim | `sql/ripresa/780_flow_rates.sql` (new: `flow_rates`, its shards, the take, the park, path 2), `755_flow_claim.sql` (`flow_claim` calls the take after the slots), `100_queues.sql` (the six options and columns; outside 750–799, 30 lines, agreed with the queue's owner), `200_claim.sql` (none expected: `flow_claim`'s return already parks or leaves ready) | sections 1, 2, 4, 5 | rates.e2e.ts's burst, spending, isolation, both-limits, hot-key; claims' plan guard |
-| 2: holding and admission | `760_flow_tick.sql` (path 1, path 3 in the visit, the due time, retiring buckets of removed settings), `755_flow_claim.sql` (`flow_enqueue_hold` reads `held_due`), `770_flow_status.sql` | section 3 | held, admission, no overtaking, stranding, removal, idle tick; FlowRates against the SQL |
+| 1: the bucket and the claim | `sql/ripresa/780_flow_rates.sql` (new: `flow_rates`, its shards, `tasks.rate_admitted` and `tasks_rate_admitted`, the take over every bucket, the park, path 2's joint admission), `755_flow_claim.sql` (`flow_claim` calls the take after the slots), `100_queues.sql` (the six options and columns; outside 750–799, 30 lines, agreed with the queue's owner), `200_claim.sql` (outside 750–799, about 15 lines, agreed with the hot path's owner: the dispatch predicate, rate settings plumbed to `flow_claim`, `rate_admitted` at the park and the start; below) | sections 1, 2, 3a, 4, 5 | rates.e2e.ts's burst, spending, isolation, both-limits, rate-only, hot-key; claims' plan guard |
+| 2: holding and admission | `760_flow_tick.sql` (path 1's joint admission and moves, path 3 in the visit, the due time, retiring buckets of removed settings), `755_flow_claim.sql` (`flow_enqueue_hold` reads `held_due`), `770_flow_status.sql` | section 3 | held, admission, no overtaking, stranding, removal, idle tick; FlowRates against the SQL |
 | 3: visibility, SDKs, CLI, the Done-when | `770_flow_status.sql`, E18's `explain` (with its owner), `sdk/python`, `sdk/typescript`, the CLI, doctor, `bench/flow_rates.py`, rates-heavy.e2e.ts | sections 8 to 10 | the heavy run's numbers; both SDKs' option tests |
+
+**`200_claim.sql` in round 1** (Astra's S1: slice 5 calls `flow_claim` only when the task holds
+slots or the queue has a slot limit, so a take inside `flow_claim` alone would never run for a
+rate-only queue):
+- the dispatch becomes `v_slots or v_rates`, with `v_slots` slice 5's predicate (`v_flow_held or
+  max_running is not null or (max_running_per_key is not null and v_flow_key is not null)`) and
+  `v_rates := v_queue.rate_limit is not null or (v_queue.rate_limit_per_key is not null and
+  v_flow_key is not null)`: a keyless task under only a per-key rate is under no bucket and skips
+  `flow_claim`, as today;
+- `flow_claim` takes the queue's six rate settings from the `v_queue` row the claim already read
+  (new arguments; its slot arguments unchanged), so the take reads them when the claim starts
+  (section 1), with no second read of the queue;
+- `flow_held` at the start stays `v_slots` (it means "may hold slots" and triggers `free`): a
+  rate-only task holds no slot, so its end runs no free;
+- the park's update sets `rate_admitted = rate_admitted and the park is a slot limit's` (a rate
+  park clears it, a slot park keeps it: section 3a); `flow_claim` returns which kind parked;
+- the start's update clears `rate_admitted` with `held_by`.
 
 Each round updates the contract's "Flow control (E09)" (the draft paragraph becomes the section
 "Rate limits" inside it), `docs/spec/state-machine.md` (T20's reason `rate`, T21 by a bucket), I7's
