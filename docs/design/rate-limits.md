@@ -104,6 +104,13 @@ attempt spends one, and nothing gives it back.**
 | admission (T21) | none: admission makes room, the claim spends |
 | `claim(n)` taking k tasks of one bucket | k, one `tat` update per task under the lock the first took |
 
+**Which clock.** The brief names `ripresa.now()`; the take uses `fence_now()` sampled after the
+task's lock instead, the claim's `v_at`, because ADR 0003 reserves `ripresa.now()` (the statement's
+start) for selecting work, and a decision recorded with a transition takes the fence time. It is
+also the time the attempt records, so the bound is stated, and tested, on `attempts.started_at`.
+Either is safe: an earlier time than the true one only makes a take stricter (section 7's proof
+holds for any timestamps in lock order).
+
 **What the Done-when counts:** attempts whose start (`attempts.started_at`, the claim's `v_at`)
 falls in the 10 minutes, over every task of the limit. "Holds within 1%": with demand above the
 rate throughout, the count is at most `600·N + burst` (never more: the bound) and at least
