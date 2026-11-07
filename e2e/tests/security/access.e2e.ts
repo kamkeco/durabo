@@ -102,11 +102,18 @@ const MATRIX: Record<string, Role[]> = {
   'drain_version(text,text,integer,jsonb)': ['administrator'],
   'undrain_version(text,text,integer,jsonb)': ['administrator'],
   'drain_status(text,text,integer)': ['administrator'],
-  // E22 (durable AI agents): an append is lease-owned; a log is read like checkpoints.
+  // E22 (durable AI agents): appends are lease-owned; logs and streams are read by a UI's backend,
+  // a dashboard and a parent agent; a decision is an application's approval endpoint's or an
+  // operator's.
   'log_append(uuid,bigint,uuid,integer,text,jsonb)': ['worker'],
-  'log_entries(uuid,text,bigint,integer)': ['worker', 'observer'],
-  'log_tail(uuid,text,integer)': ['worker', 'observer'],
-  'log_head(uuid,text)': ['worker', 'observer'],
+  'log_entries(uuid,text,bigint,integer)': ['producer', 'worker', 'observer'],
+  'log_tail(uuid,text,integer)': ['producer', 'worker', 'observer'],
+  'log_head(uuid,text)': ['producer', 'worker', 'observer'],
+  'stream_append(uuid,bigint,uuid,integer,integer,jsonb)': ['worker'],
+  'stream_read(uuid,bigint,integer)': ['producer', 'worker', 'observer'],
+  'stream_channel(uuid)': ['producer', 'worker', 'observer'],
+  'watch_stream(uuid,integer)': ['producer', 'worker', 'observer'],
+  'decide(uuid,text,text,jsonb)': ['producer', 'administrator'],
 };
 
 interface Fn {

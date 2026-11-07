@@ -1162,16 +1162,22 @@ and `otelSpanID` (with `otelTraceSampled` false for a non-recording one), as [ob
 
 ## Durable AI agents (E22)
 
-> **Built (Engine A): "Positions under the row lock" as it applies to logs, "Message logs", and
-> "Reserved topics".** The rest (streams, budgets, approvals, the SDK rules) is still a **draft**,
-> from E22's design round 3 (2026-11-07), for Engines B and C. Design, alternatives and
-> measurements: [agents](agents.md); decisions: ADR 0013; models: `specs/AgentBudget.tla`,
-> `specs/StreamCursor.tla`. Files `320`–`349` (`320_logs.sql`). Built: `RP003`'s CONSTRAINT field
-> also names `max_log_entries` and `max_task_logs`, and section 5's engine kinds include `log`
-> (`{"from", "count"}`, written by `log_append` only; `put_checkpoint` still writes `step` only).
-> When the rest is built, section 6 item 17 gains the stored types `budget_exhausted`,
-> `budget_unbounded`, `approval_rejected` and `approval_timed_out`, and "Roles, privileges and
-> audit (E20)" the rows and audit actions below.
+> **Built (Engines A and B): "Positions under the row lock", "Message logs", "Reserved topics",
+> "Streams" and "Approvals".** Budgets and the SDK rules are still a **draft**, from E22's design
+> round 3 (2026-11-07), for Engine C and the SDK rounds. **Retention and `purge` don't delete logs
+> or streams yet:** that comes in a later round, once E17's deletion mark is in `main`; until
+> then retention defers a finished task that has a log or a stream (its delete fails on the
+> foreign key, `23503`, recorded in `maintenance_errors`), so such a task stays, loudly. Design,
+> alternatives and measurements: [agents](agents.md); decisions: ADR 0013; models:
+> `specs/AgentBudget.tla`, `specs/StreamCursor.tla`. Files `320`–`349` (`320_logs.sql`,
+> `330_streams.sql`); `decide` is in `510_mailboxes.sql`. Built: `RP003`'s CONSTRAINT field also
+> names `max_log_entries` and `max_task_logs`; section 5's engine kinds include `log` (`{"from",
+> "count"}`, written by `log_append` only; `put_checkpoint` still writes `step` only); section 8's
+> job 100, `stream_watches`; section "Notifications"'s `configure_notifications` takes and returns
+> a third switch, `streams` (default on, audited with the others); "Roles, privileges and audit
+> (E20)" gains the rows below and the audit actions `approve` and `reject`. When budgets are
+> built, section 6 item 17 gains the stored types `budget_exhausted`, `budget_unbounded`,
+> `approval_rejected` and `approval_timed_out`.
 
 **Positions under the row lock.** Message logs and streams number their rows 0, 1, 2, ... per log
 or per task. A writer takes the task row lock (`lock_lease`, section 3), then, in a later statement,
@@ -1219,7 +1225,7 @@ append leaves no row.
 | Function | Returns |
 |---|---|
 | `log_append(p_task_id, p_epoch, p_lease_token, p_seq int, p_log text, p_entries jsonb)` | `(status, first_position bigint, count int)`: `stored`, `exists` (the stored positions), `conflict`, `quarantined` or `lease_lost`; `RP003` past a bound. A durable operation of kind `log`, checkpoint `{"from", "count"}`. `p_entries`: a JSON array of 1 to 100 values of the profile, at most 8 MiB in all. Worker |
-| `log_entries(p_task_id uuid, p_log text, p_after bigint default -1, p_limit int default 100)` | `setof (position bigint, run int, seq int, value jsonb, created_at timestamptz)`, positions after `p_after` (-1 to 2⁵³−1) in order, `p_limit` 1 to 1,000. No lease. Worker, observer (as `checkpoints`) |
+| `log_entries(p_task_id uuid, p_log text, p_after bigint default -1, p_limit int default 100)` | `setof (position bigint, run int, seq int, value jsonb, created_at timestamptz)`, positions after `p_after` (-1 to 2⁵³−1) in order, `p_limit` 1 to 1,000. No lease. Producer, worker, observer (a UI's backend, a parent agent, a dashboard; as `wait_results`) |
 | `log_tail(p_task_id uuid, p_log text, p_limit int default 100)` | the last `p_limit` entries, in position order. As `log_entries` |
 | `log_head(p_task_id uuid, p_log text)` | `bigint`: the next position (0 for an empty or unknown log). As `log_entries` |
 
@@ -1227,21 +1233,50 @@ append leaves no row.
 refuse a topic starting `ripresa:` with `22023` (`topic: must not start with ripresa: ...`),
 before resolving the target or writing anything, and the durable form before locking the lease
 or taking its `seq`, which stays free. `receive` on such a topic is allowed: an approval waits on
-`ripresa:approval:<name>`, which only `decide` (below, a draft) will send to.
+`ripresa:approval:<name>`, which only `decide` (below) sends to.
 
-**Streams.** `ripresa.stream_chunks (task_id, position, epoch, run, seq, try, value, created_at)`, one stream
-per task, a ring of its queue's `stream_keep` newest chunks (default 10,000). An append is
-lease-owned but not a durable operation: it takes no `seq` (`p_seq` names the call the chunks belong
-to), writes no checkpoint and may be made inside a step's function. Notifications on
-`ripresa_stream_<task as 32 hex digits>`, empty, only while a watch's `until` is after the append's
-fence time and the switches allow (`configure_notifications` option `streams`, the queue limit).
+**Streams.** `ripresa.stream_chunks (task_id, position, epoch, run, seq, try, value, created_at)`,
+one stream per task, positions from `ripresa.stream_heads (task_id, next_position)` (one row per
+task that ever streamed, never trimmed), `created_at` the append's fence time. A ring of its
+queue's `stream_keep` newest chunks (a column of `ripresa.queues`, default 10,000, 1 to 1,000,000,
+set as `max_log_entries` is): an append deletes the older ones in its own transaction (after
+`stream_keep` is lowered, the next append deletes the whole excess). An append is lease-owned but
+not a durable operation: it takes no `seq` (`p_seq` names the call the chunks belong to), writes no
+checkpoint, isn't replayed and may be made inside a step's function; a stale attempt's is
+`lease_lost` and writes nothing. Its bounds are argument checks, `22023`. `continue_as_new` and
+`resume` keep a task's stream and its head, so positions continue.
+
+- **Appending.** `lock_lease`; then, in later statements, the head's upsert (`next_position + n`,
+  the first of its positions), the chunks with a plain `INSERT` (a conflict is an internal error),
+  the ring's trim (one range delete by key) and the watch probe, in one transaction. At READ
+  COMMITTED concurrent appends of one task wait for each other's row lock and take dense positions
+  in commit order; at REPEATABLE READ and SERIALIZABLE an append whose snapshot predates another
+  raises `40001` on the head, whether or not the ring has deleted that append's chunks, and the
+  retry gets the next positions.
+- **Reading.** No lease, at any isolation level, by keyset on `(task_id, position)`, the page and
+  `first_position` (the oldest chunk stored) from one statement's snapshot: a reader that asks for
+  the positions after its last neither skips nor repeats one, and one whose cursor fell behind
+  `first_position` reports the gap `cursor + 1 .. first_position − 1` that the ring trimmed. Its cost
+  depends on the page, not the stream's length.
+- **Notifications.** On `ripresa_stream_<task as 32 hex digits>`, payload empty, at most one per
+  notifying transaction, only while a watch's `until` is after the append's fence time, both scopes'
+  `streams` switches are on and PostgreSQL's notification queue is below half full (as for the
+  others). `ripresa.stream_watches (task_id, until)` holds one row per watched task, upserted with
+  the greater `until`; a hint with no foreign key to tasks and not history. `tick`'s job 100,
+  `stream_watches`, deletes watches whose `until` has passed, at most `tick_batch_size()` (500) per
+  batch, through an index on `until`; nothing deletes one at the final transition (a finished task
+  appends nothing). A reader LISTENs on `stream_channel` and commits that, calls `watch_stream`,
+  reads from its cursor, then reads again on every notification and on its poll, renewing the
+  watch every `p_ms / 2`: an append that committed before the watch is in that read, and a later
+  one at READ COMMITTED (the level SDKs append at) notifies; an appender whose REPEATABLE READ
+  snapshot predates the watch doesn't see it, and the poll bounds the delay.
 
 | Function | Returns |
 |---|---|
-| `stream_append(p_task_id, p_epoch, p_lease_token, p_seq int, p_try int, p_chunks jsonb)` | `(status, first_position bigint, last_position bigint)`: `stored` or `lease_lost`. 1 to 1,000 chunks, each a JSON value of at most 64 KiB, at most 1 MiB in all. `p_try` the try of the call at `p_seq` within the attempt, from 1. Worker |
-| `stream_read(p_task_id uuid, p_after bigint default -1, p_limit int default 100)` | `setof (position bigint, run int, seq int, epoch bigint, try int, value jsonb, created_at timestamptz, first_position bigint)`: positions after `p_after` in order, each chunk with its stream identity `(run, seq, epoch, try)`, and the oldest still stored, so a reader whose cursor is behind it knows the gap. No lease. Worker, producer, observer |
-| `stream_channel(p_task_id uuid)` | `(channel text, enabled boolean)`. Worker, producer, observer |
-| `watch_stream(p_task_id uuid, p_ms int)` | `text`: the task's state or `not_found`. Locks the task row `FOR SHARE`, then records a watch until `ripresa.fence_now()` plus `p_ms` (1,000 to 600,000). Subscribe, watch, read, as for results (**Notifications**). Worker, producer, observer |
+| `stream_append(p_task_id, p_epoch, p_lease_token, p_seq int, p_try int, p_chunks jsonb)` | `(status, first_position bigint, last_position bigint)`: `stored` or `lease_lost`. 1 to 1,000 chunks, each a JSON value of at most 64 KiB, at most 1 MiB in all. `p_try` the try of the call at `p_seq` within the attempt, from 1 (1 to 2³¹−1). Worker |
+| `stream_read(p_task_id uuid, p_after bigint default -1, p_limit int default 100)` | `setof (position bigint, run int, seq int, epoch bigint, try int, value jsonb, created_at timestamptz, first_position bigint)`: positions after `p_after` (-1 to 2⁵³−1) in order, `p_limit` 1 to 1,000, each chunk with its stream identity `(run, seq, epoch, try)`, and the oldest still stored (the same on every row), so a reader whose cursor is behind it knows the gap. An empty page for a task that never streamed or an unknown one. No lease. Producer, worker, observer |
+| `stream_channel(p_task_id uuid)` | `(channel text, enabled boolean)`: the channel, and whether stream notifications are on for the task's queue now (for an unknown task, for the installation). Producer, worker, observer |
+| `watch_stream(p_task_id uuid, p_ms int)` | `text`: the task's state or `not_found`. Locks the task row `FOR SHARE`, then records a watch until `ripresa.fence_now()` plus `p_ms` (1,000 to 600,000), or keeps a later one; a finished task's state records nothing. Producer, worker, observer |
 
 **Budgets.** `ripresa.budgets (id, scope, owner, key, unit, budget_limit, spent, reserved, overrun,
 currency, created_at, updated_at)`: `scope` `task`, `tree` (the root's: every descendant) or
@@ -1262,13 +1297,23 @@ deleted with a task.
 | `budget_status(p_key text)` | `(unit, budget_limit, spent, reserved, overrun, currency)`. Observer, administrator |
 
 **Approvals.** `decide(p_task_id uuid, p_name text, p_decision text, p_options jsonb default '{}')`
-→ `status`: `delivered` (the task was waiting on `ripresa:approval:<p_name>`, and the wait is
+→ `text`: `delivered` (the task was waiting on `ripresa:approval:<p_name>`, and the wait is
 resolved with the message `{"decision": "approve" | "reject", "by", "on_behalf_of", "reason",
-"data", "decided_at"}` in this transaction, as `send` delivers to a waiting receiver),
-`not_waiting` (no such wait is open: nothing is queued), `finished` or `not_found`. `p_decision` `approve` or
-`reject`; options `on_behalf_of`, `reason`, `data` (at most 64 KiB). Producer, administrator;
-audited (`approve`, `reject`; never `data`). Both forms of `send` refuse a topic starting `ripresa:`
-with `22023`.
+"data", "decided_at"}` in this transaction, as `send` delivers to a waiting receiver: the receive's
+checkpoint `{"outcome": "value", "value": <the message>}`, the task woken), `not_waiting` (no such
+wait is open: before it began, after its timeout or a first decision resolved it, or another
+name; nothing is queued, so a late decision never answers a later wait of the same name),
+`finished` or `not_found`. It locks the task row, then reads the wait in a later statement, so a
+decision racing `tick`'s timeout or another decision finds the wait open or resolved. Like
+`send`, it delivers to a wait whose deadline has passed until `tick` resolves it. `by` is the
+authenticated role (`session_user`), `on_behalf_of` the option or else the session's
+`ripresa.on_behalf_of`, `decided_at` the fence time (ISO 8601, UTC). `p_name` 1 to 238 bytes (the
+topic at most 255), `p_decision` `approve` or `reject`; options `on_behalf_of` (1 to 255 bytes),
+`reason` (1 to 1,000), `data` (a JSON value of at most 64 KiB); `22023` otherwise, before the task
+is read. Producer, administrator; a delivered decision is audited in the same transaction (action
+`approve` or `reject`, the task, `on_behalf_of`, details `{"name", "reason"}`; never `data`). Both
+forms of `send` refuse a topic starting `ripresa:` with `22023`, so `decide`, which calls the
+delivery itself, is the only writer of an approval.
 
 **SDK rules.**
 

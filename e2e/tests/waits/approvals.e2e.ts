@@ -4,7 +4,8 @@
 // decision, and a decision racing tick's timeout, each deliver nothing to a wait they don't answer.
 
 import { expect, test } from '../../fixtures/index.ts';
-import { type Claimed, Engine, T0, sqlError, waitUntilBlocked } from '../engine/helpers.ts';
+import { type Claimed, Engine, sqlError, waitUntilBlocked } from '../engine/helpers.ts';
+import { quoteIdent, withRoles } from '../security/helpers.ts';
 import { checkpointAt, mailbox, receive, tickWatched, waitRow } from './helpers.ts';
 
 const TOPIC = 'ripresa:approval:refund';
@@ -191,5 +192,33 @@ test.describe('approvals', () => {
     expect(await decide(e, id, 'refund', 'approve')).toBe('delivered');
     expect((await checkpointAt(e, id, 0))?.value).toMatchObject({ value: { on_behalf_of: 'ops-console', reason: null, data: null } });
     expect((await audits(e, id))[0]).toMatchObject({ on_behalf_of: 'ops-console', details: { name: 'refund', reason: null } });
+  });
+
+  test("roles: a producer and an administrator decide, and by names the role that did; a worker or an observer can't", async ({ db }) => {
+    await withRoles(db, ['producer', 'worker', 'observer', 'administrator'], async (roles) => {
+      await db.query('select * from ripresa_v1.configure_grants($1)', [
+        JSON.stringify({ producer: [roles.producer], worker: [roles.worker], observer: [roles.observer], administrator: [roles.administrator] }),
+      ]);
+      const e = await Engine.open(db);
+      const first = await waiting(e);
+      const second = await waiting(e, 60_000, 'q2');
+      const s = await db.session();
+      await s.query("select set_config('ripresa.fake_now', $1, false)", [e.now.toISOString()]);
+      const as = (role: string) => s.query(`set session authorization ${quoteIdent(roles[role] ?? '')}`);
+      const call = (id: string) => s.query<{ s: string }>("select ripresa_v1.decide($1, 'refund', 'approve') as s", [id]);
+      for (const role of ['worker', 'observer']) {
+        await as(role);
+        expect((await sqlError(call(first.id)))?.code, role).toBe('42501');
+      }
+      await as('producer');
+      expect((await call(first.id)).rows).toEqual([{ s: 'delivered' }]);
+      await as('administrator');
+      expect((await call(second.id)).rows).toEqual([{ s: 'delivered' }]);
+      await s.query('reset session authorization');
+      expect((await checkpointAt(e, first.id, 0))?.value).toMatchObject({ value: { by: roles.producer } });
+      expect((await checkpointAt(e, second.id, 0))?.value).toMatchObject({ value: { by: roles.administrator } });
+      expect((await audits(e, first.id)).map((a) => a.actor)).toEqual([roles.producer]);
+      expect((await audits(e, second.id)).map((a) => a.actor)).toEqual([roles.administrator]);
+    });
   });
 });

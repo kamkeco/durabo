@@ -78,11 +78,18 @@ from (values
   -- E11: a patch is lease-owned; a replay's outline is read without a lease, like checkpoints.
   ('worker', 'patched(uuid,bigint,uuid,integer,text)'),                                  -- E11
   ('worker,observer', 'replay_outline(uuid)'),                                           -- E11
-  -- E22: a log append is lease-owned; a log is read without a lease, like checkpoints.
+  -- E22: a log or stream append is lease-owned; logs and streams are read without a lease, by a
+  -- UI's backend (producer), a dashboard (observer) and a parent agent (worker), as wait_results.
   ('worker', 'log_append(uuid,bigint,uuid,integer,text,jsonb)'),                         -- E22
-  ('worker,observer', 'log_entries(uuid,text,bigint,integer)'),                          -- E22
-  ('worker,observer', 'log_tail(uuid,text,integer)'),                                    -- E22
-  ('worker,observer', 'log_head(uuid,text)'),                                            -- E22
+  ('producer,worker,observer', 'log_entries(uuid,text,bigint,integer)'),                 -- E22
+  ('producer,worker,observer', 'log_tail(uuid,text,integer)'),                           -- E22
+  ('producer,worker,observer', 'log_head(uuid,text)'),                                   -- E22
+  ('worker', 'stream_append(uuid,bigint,uuid,integer,integer,jsonb)'),                   -- E22
+  ('producer,worker,observer', 'stream_read(uuid,bigint,integer)'),                      -- E22
+  ('producer,worker,observer', 'stream_channel(uuid)'),                                  -- E22
+  ('producer,worker,observer', 'watch_stream(uuid,integer)'),                            -- E22
+  -- E22: an approval's decision, audited: an application's approval endpoint or an operator.
+  ('producer,administrator', 'decide(uuid,text,text,jsonb)'),                            -- E22
   -- E11: draining a version, undoing it and its report are an operator's, audited.
   ('administrator', 'drain_version(text,text,integer,jsonb)'),                           -- E11
   ('administrator', 'undrain_version(text,text,integer,jsonb)'),                         -- E11
