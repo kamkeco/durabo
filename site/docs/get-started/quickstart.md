@@ -62,10 +62,20 @@ uv add 'psycopg[binary]'
 ## 4. Install the engine
 
 The engine is SQL in the database: tables, and the functions workers and producers call. This
-installs it, or, if the database has it already, checks that it speaks this SDK's protocol:
+installs it in a database that doesn't have it yet, then runs the migrations of the bundle this SDK
+ships; in a database that has the engine already, it runs only the migrations it lacks. Running it
+again is safe: it finds nothing left to do.
 
 ```{.sh data-test="migrate"}
 uv run python -m ripresa migrate
+```
+
+In the database of step 2, which has no Ripresa yet, it says what it did:
+
+```{.text data-test="migrate-output" data-output="migrate"}
+installed the engine
+migration 1 (base: the protocol 1 install): installed
+schema version 1
 ```
 
 ## 5. Write the workflow

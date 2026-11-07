@@ -5,15 +5,20 @@
 // workbench's ledger shows each step's effect happened once.
 //
 // The page's 30-second sleep passes on the virtual clock: the database default moves on, and the
-// second worker's sessions start there. The engine of the test database is installed already (a
-// test install), so the page's `migrate` checks it rather than installing it; tests/sdk-python
-// covers the install of an empty database.
+// second worker's sessions start there.
+//
+// Step 4 runs twice. First as the reader runs it, on a database without Ripresa (a scratch one,
+// dropped at the end): its output is the page's, and a second run there installs nothing. Then on
+// the test database, whose engine is installed already (a test install), where it installs nothing
+// either and the rest of the page runs.
 
 import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { REPO_ROOT } from '../../fixtures/db.ts';
+import pg from 'pg';
+
+import { ADMIN_URL, REPO_ROOT, urlFor } from '../../fixtures/db.ts';
 import { expect, test } from '../../fixtures/index.ts';
 import { waitUntil } from '../../support/wait.ts';
 import { docPage, type Sample, Terminal, withDatabaseUrl } from './support.ts';
@@ -26,6 +31,20 @@ function writeSample(dir: string, sample: Sample): void {
 
 function trimmed(text: string): string {
   return text.replace(/\s+$/, '');
+}
+
+/** Runs `fn` with the URL of a new, empty database, dropped afterwards. */
+async function withEmptyDatabase<T>(fn: (url: string) => Promise<T>): Promise<T> {
+  const name = `t_${Date.now()}_docsqs${Math.random().toString(16).slice(2, 8)}`;
+  const admin = new pg.Client({ connectionString: ADMIN_URL });
+  await admin.connect();
+  try {
+    await admin.query(`create database "${name}"`);
+    return await fn(urlFor(name));
+  } finally {
+    await admin.query(`drop database if exists "${name}" with (force)`).catch(() => {});
+    await admin.end();
+  }
 }
 
 test.describe('docs: the Python quickstart', () => {
@@ -46,7 +65,21 @@ test.describe('docs: the Python quickstart', () => {
       const first = await Terminal.open(procs, 'terminal-1', home, env);
       await first.run(dsn);
       await first.run(page.sample('project').code, { timeoutMs: 240_000 });
-      await first.run(page.sample('migrate').code, { timeoutMs: 60_000 });
+      // Step 4 on a database without Ripresa, as the reader's of step 2: it installs the engine and
+      // says so as the page shows; run again, it finds nothing left to do.
+      const migrateOutput = trimmed(page.sample('migrate-output').code);
+      expect(migrateOutput.split('\n')[0]).toBe('installed the engine');
+      await withEmptyDatabase(async (url) => {
+        await first.run(withDatabaseUrl(page.sample('dsn').code, url));
+        expect(trimmed(await first.run(page.sample('migrate').code, { timeoutMs: 120_000 }))).toBe(migrateOutput);
+        expect(trimmed(await first.run(page.sample('migrate').code, { timeoutMs: 60_000 }))).toBe(migrateOutput.split('\n').slice(1).join('\n'));
+      });
+      // The test database has the engine (a test install): nothing to install, and the rest of the
+      // page runs there.
+      await first.run(dsn);
+      const again = trimmed(await first.run(page.sample('migrate').code, { timeoutMs: 60_000 }));
+      expect(again).not.toContain('installed the engine');
+      expect(again).toMatch(/^schema version \d+$/m);
       const project = join(home, 'quickstart');
       writeSample(project, page.sample('workflow'));
       const worker1 = first.start(page.sample('worker-1').code);
