@@ -4,7 +4,7 @@
 // cancellations end attempts through the same trigger. Each on the queue's own limit and a key's.
 
 import { expect, test } from '../../fixtures/index.ts';
-import { Engine } from '../engine/helpers.ts';
+import { Engine, sqlError } from '../engine/helpers.ts';
 import { receive, send, spawn, waitTasks } from '../waits/helpers.ts';
 import { i7Violations, keyUse, lease, states } from './helpers.ts';
 
@@ -88,21 +88,82 @@ for (const k of KINDS) {
   });
 }
 
-// The contract's warning (review round 2, follow-up 1; epics/STATUS.md, the coordinator's decision on
-// flow control): a parent that keeps its key's slot while it waits for a child of the same key
-// stalls the key, the child held behind it for good. The next slice of E09 checks for it.
-test("a parent that keeps its key's slot while it waits for a child of the same key stalls the key: the child stays held", async ({ db }) => {
+// The contract's warning (review round 2, follow-up 1): a parent that keeps the only slot of a limit
+// while it waits, without a timeout, for a child under that limit stalls the limit for good, the child
+// held behind it. wait_tasks refuses that wait with RP005 before it stores anything
+// (775_flow_waits.sql); every wait that can complete is allowed.
+for (const k of KINDS) {
+  const opts = k.key === null ? {} : { concurrency_key: k.key };
+
+  test(`${k.kind} limit of 1 with keep_slots: a wait for a child under it is refused with RP005 before its seq is stored; mode first beside a child it doesn't block waits`, async ({ db }) => {
+    const e = await Engine.open(db);
+    await e.putQueue('q', { ...k.limit, ...k.keep });
+    const parent = await e.enqueue('q', 'job', 'parent', opts);
+    const p = await e.claimOne('q');
+    const child = (await spawn(e, lease(p), 0, 'c', 'job', 'child', opts)).child_id as string;
+    const other = (await spawn(e, lease(p), 1, 'o', 'job', 'other', { queue: 'elsewhere' })).child_id as string;
+    for (const mode of ['all', 'first'] as const) {
+      const err = await sqlError(waitTasks(e, lease(p), 2, 'w', [child], mode));
+      expect({ code: err?.code, message: err?.message }).toEqual({
+        code: 'RP005',
+        message: `wait would deadlock a concurrency limit: the task keeps the only slot of queue q's ${k.key === null ? 'own limit' : 'key k'}, which child ${child} needs`,
+      });
+    }
+    // Mode all over a blocked child and another is refused; mode first, which the other resolves, waits.
+    expect((await sqlError(waitTasks(e, lease(p), 2, 'w', [child, other])))?.code).toBe('RP005');
+    expect(await e.query('select seq from ripresa.checkpoints where task_id = $1 and seq = 2', [parent])).toEqual([]);
+    expect(await states(e, [parent])).toEqual(['running']);
+    expect((await waitTasks(e, lease(p), 2, 'w', [child, other], 'first')).status).toBe('waiting');
+    expect((await e.claimOne('elsewhere')).task_id).toBe(other);
+  });
+
+  test(`${k.kind} limit of 1 with keep_slots: a wait with a timeout is allowed, and ends at its timeout`, async ({ db }) => {
+    const e = await Engine.open(db);
+    await e.putQueue('q', { ...k.limit, ...k.keep });
+    const parent = await e.enqueue('q', 'job', 'parent', opts);
+    const p = await e.claimOne('q');
+    const child = (await spawn(e, lease(p), 0, 'c', 'job', 'child', opts)).child_id as string;
+    expect((await waitTasks(e, lease(p), 1, 'w', [child], 'all', 60_000, { cancel_on_timeout: false })).status).toBe('waiting');
+    await e.advance(61_000);
+    await e.tick();
+    expect(await states(e, [parent, child])).toEqual(['ready', 'held']);
+  });
+}
+
+test('waits that complete are allowed: a limit with room, a child of another key, a limit that keeps no slot, a child with a deadline', async ({ db }) => {
   const e = await Engine.open(db);
-  await e.putQueue('q', { max_running_per_key: 1, keep_slots_per_key: true });
-  const parent = await e.enqueue('q', 'job', 'parent', { concurrency_key: 'k' });
-  const p = await e.claimOne('q');
-  const child = (await spawn(e, lease(p), 0, 'c', 'job', 'child', { concurrency_key: 'k' })).child_id as string;
-  expect((await waitTasks(e, lease(p), 1, 'w', [child])).status).toBe('waiting');
-  expect(await e.claim('q', { limit: 10 })).toEqual([]);
-  await e.tick();
-  expect(await e.claim('q', { limit: 10 })).toEqual([]);
-  expect(await states(e, [parent, child])).toEqual(['waiting', 'held']);
-  expect(await keyUse(e, 'k')).toEqual({ inUse: 1, held: 1, owed: 0, max: 1 });
+  await e.putQueue('room', { max_running_per_key: 2, keep_slots_per_key: true });
+  await e.putQueue('keep', { max_running_per_key: 1, keep_slots_per_key: true });
+  await e.putQueue('free', { max_running_per_key: 1 });
+  const cases = [
+    { name: 'room', queue: 'room', child: { concurrency_key: 'k' } },
+    { name: 'another key', queue: 'keep', child: { concurrency_key: 'j' } },
+    { name: 'keeps no slot', queue: 'free', child: { concurrency_key: 'k' } },
+    { name: 'deadline', queue: 'keep', child: { concurrency_key: 'k', deadlines: { total_ms: 60_000 } } },
+  ];
+  for (const c of cases) {
+    const parent = await e.enqueue(c.queue, 'job', c.name, { concurrency_key: 'k' });
+    const p = await e.claimOne(c.queue);
+    expect(p.task_id, c.name).toBe(parent);
+    const child = (await spawn(e, lease(p), 0, 'c', 'job', 'child', c.child)).child_id as string;
+    expect((await waitTasks(e, lease(p), 1, 'w', [child])).status, c.name).toBe('waiting');
+    if (c.name === 'deadline') {
+      // The child is held behind its parent until its deadline fails it, which wakes the parent.
+      await e.advance(61_000);
+      await e.tick();
+      expect(await states(e, [child, parent]), c.name).toEqual(['failed', 'ready']);
+      continue;
+    }
+    // The child runs and finishes, which wakes the parent.
+    const run = await e.claimOne(c.queue);
+    expect(run.task_id, c.name).toBe(child);
+    expect(await e.complete(lease(run)), c.name).toBe('ok');
+    expect(await states(e, [parent]), c.name).toEqual(['ready']);
+    const again = await e.claimOne(c.queue);
+    expect(again.task_id, c.name).toBe(parent);
+    expect(await e.complete(lease(again)), c.name).toBe('ok');
+  }
+  expect(await i7Violations(e.client)).toEqual({});
 });
 
 // Review round 2, follow-up 3 (FlowSlots' Sweep now models it): once a limit is removed, the flow

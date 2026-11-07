@@ -265,9 +265,11 @@ Lockable == {s \in free : slotLock[s] = None /\ s \notin adm.tokens}
 Touch(S) == waited' = (waited \/ S \cap adm.holders # {})
 
 \* Slots S were freed: admit one held task in the same transaction (T21), when
-\* the free tokens (fr, after the release) outnumber the admitted tasks.
+\* the limit has room: the free tokens (fr, after the release) minus its owed
+\* rows, locked or not, outnumber the admitted tasks (flow_room: a token beside
+\* a debt pays it at the next claim, which would park the task again).
 AdmitOne(st, fr) ==
-    IF (\E h \in Tasks : st[h] = "held") /\ Cardinality(fr) > Cardinality(admitted)
+    IF (\E h \in Tasks : st[h] = "held") /\ Cardinality(fr) > owed + Cardinality(admitted)
     THEN \E h \in {u \in Tasks : st[u] = "held"} :
            /\ state' = [st EXCEPT ![h] = "ready"]
            /\ admitted' = admitted \union {h}
@@ -513,12 +515,13 @@ PassEnd ==
                    slotLock, admitted, cpc, hpc, todo, eligible, limit, owed, adm, changes,
                    skipped, overGrant, waited, paid, orphaned, seen>>
 
-\* The flow job's admission: a held task becomes ready while the free tokens,
-\* locked or not, outnumber the admitted tasks not yet claimed (T21); once
-\* the limit is removed, it waits for nothing.
+\* The flow job's admission: a held task becomes ready while the limit has
+\* room: the free tokens, locked or not, minus its owed rows outnumber the
+\* admitted tasks not yet claimed (T21, flow_room); once the limit is
+\* removed, it waits for nothing.
 AdmitJob(t) ==
     /\ state[t] = "held"
-    /\ limit = 0 \/ Cardinality(free) > Cardinality(admitted)
+    /\ limit = 0 \/ Cardinality(free) > owed + Cardinality(admitted)
     /\ state' = [state EXCEPT ![t] = "ready"]
     /\ admitted' = IF limit = 0 THEN admitted ELSE admitted \union {t}
     /\ UNCHANGED <<snapx, epoch, lost, sleeps, aborts, expired, rowLocked, free, holder, slotLock,
@@ -777,10 +780,10 @@ NeverSleptHoldingSlot == ~\E t \in Tasks : state[t] = "sleeping" /\ SlotsOf(t) #
 NeverAllDone == ~\A t \in Tasks : state[t] = "done"
 \* A claim was killed before COMMIT.
 NeverAborted == aborts = 0
-\* A task is held while a token is free for it, and nothing in flight will
+\* A task is held while the limit has room for it, and nothing in flight will
 \* admit it: only the admission job can (the park raced a free).
 NeverStranded ==
-    ~(/\ Held # {} /\ Cardinality(free) > Cardinality(admitted)
+    ~(/\ Held # {} /\ Cardinality(free) > owed + Cardinality(admitted)
       /\ \A t \in Tasks : cpc[t].phase = "idle" /\ hpc[t] = "idle"
       /\ pass = "off")
 \* A free overlapped a lowering, and a claim paid the debt with its token.
