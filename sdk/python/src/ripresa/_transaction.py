@@ -62,6 +62,7 @@ from . import _faults
 from ._codec import JSON
 from ._dberrors import TRANSIENT_RETRIES, answerless, backoff, db_message, transient, value_profile_error
 from ._errors import (
+    NotATestInstall,
     ProtocolMismatch,
     Quarantined,
     RipresaError,
@@ -465,7 +466,7 @@ async def _greet(run: Run, conn: Any) -> None:
     database that refuses this SDK's protocol there stops the worker, as on its pool (PY11-B2)."""
     try:
         await greet(conn)
-    except ProtocolMismatch as exc:
+    except (ProtocolMismatch, NotATestInstall) as exc:
         run.rt.refused(exc, "a transaction pool's connection")
         raise
 
@@ -474,7 +475,7 @@ def _greet_sync(run: Run, conn: Any) -> None:
     """``_greet`` for the sync pool, in a sync handler's thread."""
     try:
         greet_sync(conn)
-    except ProtocolMismatch as exc:
+    except (ProtocolMismatch, NotATestInstall) as exc:
         run.rt.refused(exc, "a transaction pool's connection")
         raise
 

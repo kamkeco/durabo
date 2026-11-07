@@ -9,8 +9,11 @@ away. ``ripresa.testing.VirtualClock`` replaces it on one ``App`` (never process
 - the engine follows it: each SDK-owned connection gets ``ripresa.fake_now`` set to the clock's wall
   instant before its next engine call whenever the clock moved since that connection last set it
   (``sync_fake_now``: the pools' checkout, the renewal connection and the listener's session). The
-  engine honours the setting on a test install only (``ripresa.fake_now()``, 000_schemas.sql), so an
-  App on a virtual clock refuses any other database before its first engine call (``_test_install``);
+  engine honours the setting on a test install only (``ripresa.fake_now()``, 000_schemas.sql), so the
+  statement that sets it asks the installation too (PY16-B2): a pooler can't route the two apart, a
+  reinstall is seen at the connection's next sync, and nothing is cached across connections. A
+  database that isn't a test install raises ``NotATestInstall`` (a ``RipresaError``) and sets
+  nothing; ``_test_install`` asks once more before a worker's first claim and before ``migrate``;
 - the SDK's sleeps on it end only when the test moves the clock (``advance``/``set``), in deadline
   order, from any thread.
 
@@ -32,9 +35,45 @@ from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from typing import Any, ClassVar
 
-__all__ = ["REAL", "Clock", "VirtualClock", "sync_fake_now", "sync_fake_now_sync"]
+import psycopg
+from psycopg.types.json import Jsonb
 
-_SET_FAKE_NOW = "select set_config('ripresa.fake_now', %s, false)"
+from ._conn import PROTOCOL
+from ._errors import NotATestInstall, ProtocolMismatch
+from ._hello import CLIENT, accept, greeted, mismatch, refuse
+
+__all__ = ["REAL", "Clock", "VirtualClock", "refusal", "sync_fake_now", "sync_fake_now_sync"]
+
+# One statement: hello (the protocol check, and the installation's test_install flag) and the
+# setting, set to the clock's instant on a test install only (PY16-B2).
+_SYNC_FAKE_NOW = (
+    "select h.test_install is true,"
+    " set_config('ripresa.fake_now', case when h.test_install then %s else '' end, false)"
+    " from ripresa_v1.hello(%s, %s) as h"
+)
+_NO_ENGINE = frozenset({"42883", "3F000"})  # no ripresa_v1.hello: no installation
+
+
+def refusal(installed: bool) -> NotATestInstall:
+    """The error of an App on a virtual clock against a database that isn't a test install."""
+    why = (
+        "the database has no Ripresa installation"
+        if not installed
+        else "the installation isn't a test install (ripresa.installation.test_install is false)"
+    )
+    return NotATestInstall(
+        f"this App runs on a virtual clock (ripresa.testing.VirtualClock), and {why}: the engine ignores"
+        " ripresa.fake_now there while the App's leases would follow the virtual clock, so the engine would"
+        " reclaim leases whose handlers still run. Use a virtual clock against a test install only"
+        " (installed with ripresa.install_test=on, as the pytest plugin's template is)"
+    )
+
+
+def _translated(exc: psycopg.Error) -> BaseException:
+    found = mismatch(exc)
+    if found is not None:
+        return found
+    return refusal(False) if exc.sqlstate in _NO_ENGINE else exc
 
 
 class Clock:
@@ -233,14 +272,27 @@ def _mark(clock: Clock, conn: Any, generation: int) -> None:
 
 
 async def sync_fake_now(clock: Clock, conn: Any) -> None:
-    """Sets ``ripresa.fake_now`` on an async connection if the clock moved since it last did. The
-    setting is session-wide and committed (a rolled-back transaction would undo it)."""
+    """Sets ``ripresa.fake_now`` on an async connection if the clock moved since it last did, in the
+    statement that asks whether the installation is a test install; raises ``NotATestInstall``
+    (nothing set) when it isn't, ``ProtocolMismatch`` on ``RP002``. The setting is session-wide and
+    committed (a rolled-back transaction would undo it)."""
     if not _stale(clock, conn):
         return
     generation = clock.generation
-    await conn.execute(_SET_FAKE_NOW, (clock.fake_now(),))
+    try:
+        row = await (await conn.execute(_SYNC_FAKE_NOW, (clock.fake_now(), PROTOCOL, Jsonb(CLIENT)))).fetchone()
+    except psycopg.Error as exc:
+        found = _translated(exc)
+        if not conn.autocommit and not conn.closed:
+            await conn.rollback()
+        if found is exc:
+            raise
+        raise found from None
     if not conn.autocommit:
         await conn.commit()
+    if row is None or row[0] is not True:
+        raise refusal(True)
+    greeted(conn)  # hello answered on it
     _mark(clock, conn, generation)
 
 
@@ -249,19 +301,37 @@ def sync_fake_now_sync(clock: Clock, conn: Any) -> None:
     if not _stale(clock, conn):
         return
     generation = clock.generation
-    conn.execute(_SET_FAKE_NOW, (clock.fake_now(),))
+    try:
+        row = conn.execute(_SYNC_FAKE_NOW, (clock.fake_now(), PROTOCOL, Jsonb(CLIENT))).fetchone()
+    except psycopg.Error as exc:
+        found = _translated(exc)
+        if not conn.autocommit and not conn.closed:
+            conn.rollback()
+        if found is exc:
+            raise
+        raise found from None
     if not conn.autocommit:
         conn.commit()
+    if row is None or row[0] is not True:
+        raise refusal(True)
+    greeted(conn)
     _mark(clock, conn, generation)
 
 
 def pool_check(clock: Clock) -> Callable[[Any], Any] | None:
-    """An async pool's ``check`` for this clock: None (nothing at checkout) for the real one."""
+    """An async pool's ``check`` for this clock: None (nothing at checkout) for the real one. A
+    refusal is recorded for the checkout's ``greet`` to raise: raised here, the pool would only try
+    other connections until its timeout."""
     if not clock.virtual:
         return None
 
     async def check(conn: Any) -> None:
-        await sync_fake_now(clock, conn)
+        try:
+            await sync_fake_now(clock, conn)
+        except (NotATestInstall, ProtocolMismatch) as exc:
+            refuse(conn, exc)
+            return
+        accept(conn)
 
     return check
 
@@ -272,6 +342,11 @@ def pool_check_sync(clock: Clock) -> Callable[[Any], None] | None:
         return None
 
     def check(conn: Any) -> None:
-        sync_fake_now_sync(clock, conn)
+        try:
+            sync_fake_now_sync(clock, conn)
+        except (NotATestInstall, ProtocolMismatch) as exc:
+            refuse(conn, exc)
+            return
+        accept(conn)
 
     return check

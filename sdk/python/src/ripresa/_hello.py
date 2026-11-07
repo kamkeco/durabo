@@ -18,12 +18,38 @@ import psycopg
 from psycopg.types.json import Jsonb
 
 from ._conn import PROTOCOL, SDK_NAME, SDK_VERSION
-from ._errors import ProtocolMismatch
+from ._errors import NotATestInstall, ProtocolMismatch, RipresaError
 
 HELLO: Final = "select * from ripresa_v1.hello(%s, %s)"
 CLIENT: Final = {"sdk": SDK_NAME, "version": SDK_VERSION}
 
 _greeted: weakref.WeakSet[Any] = weakref.WeakSet()  # connections hello answered on
+# Pooled connections a virtual clock's checkout refused (``_clock.pool_check``): a pool's ``check``
+# can't raise to its caller (the pool would try other connections until its timeout), so it
+# records the refusal here, and ``greet``, the first thing every checkout does, raises it.
+_refused: weakref.WeakKeyDictionary[Any, RipresaError] = weakref.WeakKeyDictionary()
+
+
+def greeted(conn: Any) -> None:
+    """Records that ``hello`` answered on ``conn`` (the clock's sync calls it too)."""
+    _greeted.add(conn)
+
+
+def refuse(conn: Any, exc: NotATestInstall | ProtocolMismatch) -> None:
+    """``conn``'s checkout was refused: its next ``greet`` raises ``exc`` again."""
+    _refused[conn] = exc
+
+
+def accept(conn: Any) -> None:
+    """``conn``'s checkout passed: a refusal recorded before is gone."""
+    if _refused:
+        _refused.pop(conn, None)
+
+
+def _raise_refused(conn: Any) -> None:
+    exc = _refused.get(conn)
+    if exc is not None:
+        raise type(exc)(*exc.args)
 
 
 def mismatch(exc: BaseException) -> ProtocolMismatch | None:
@@ -37,6 +63,8 @@ def mismatch(exc: BaseException) -> ProtocolMismatch | None:
 async def greet(conn: Any) -> None:
     """``hello`` on ``conn`` unless it answered there already. An idle autocommit connection stays
     idle; a lent one runs it in the application's transaction, which this never commits."""
+    if _refused:
+        _raise_refused(conn)
     if conn in _greeted:
         return
     try:
@@ -51,6 +79,8 @@ async def greet(conn: Any) -> None:
 
 def greet_sync(conn: Any) -> None:
     """``greet`` for a synchronous connection."""
+    if _refused:
+        _raise_refused(conn)
     if conn in _greeted:
         return
     try:

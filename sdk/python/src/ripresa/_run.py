@@ -56,6 +56,7 @@ from ._errors import (
     ControlFlow,
     LeaseLost,
     Nondeterminism,
+    NotATestInstall,
     ProtocolMismatch,
     Quarantined,
     RipresaError,
@@ -130,9 +131,9 @@ class Runtime(Protocol):
 
     async def engine_database(self) -> EngineDatabase: ...
 
-    def refused(self, exc: ProtocolMismatch, where: str) -> None:
-        """The database refused this SDK's protocol on a connection of the worker's own: the worker
-        stops, as at shutdown. Thread-safe."""
+    def refused(self, exc: ProtocolMismatch | NotATestInstall, where: str) -> None:
+        """The database refused this SDK's protocol, or isn't the test install a virtual clock needs,
+        on a connection of the worker's own: the worker stops, as at shutdown. Thread-safe."""
 
 
 @dataclass(frozen=True)

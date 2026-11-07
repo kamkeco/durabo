@@ -42,6 +42,11 @@ class ProtocolMismatch(RipresaError):
     """The database speaks a protocol range that doesn't include this SDK's protocol."""
 
 
+class NotATestInstall(RipresaError):
+    """An App on a virtual clock met a database that isn't a test install (PY15-B1, PY16-B2): the
+    engine ignores ``ripresa.fake_now`` there while the App's leases would follow the clock."""
+
+
 class NotInstalled(RipresaError):
     """The database has no Ripresa engine installed; call ``migrate()`` first."""
 

@@ -40,6 +40,7 @@ from . import _faults
 from ._clock import REAL, Clock, sync_fake_now
 from ._conn import PROTOCOL, READ_COMMITTED, log
 from ._dberrors import no_answer_code
+from ._errors import NotATestInstall
 from ._failure import describe
 from ._hello import CLIENT, HELLO, mismatch
 from ._sql import (
@@ -254,10 +255,12 @@ class Listener:
             for channel in [*self.shards, self.ping_channel]:
                 self._halted()
                 await self._call(sql.SQL("LISTEN {}").format(sql.Identifier(channel)), None, rows=False)
-        except Exception as exc:  # noqa: BLE001 - nothing was armed yet: drop it and try again later
+        except Exception as exc:
             await self._drop()
             if isinstance(exc, _Halted):
                 return False
+            if isinstance(exc, NotATestInstall):
+                raise  # a virtual clock on a database that isn't a test install: the worker stops (PY16-B2)
             refused = mismatch(exc)
             if refused is not None:
                 raise refused from None

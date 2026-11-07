@@ -49,6 +49,7 @@ from ._errors import (
     ControlFlow,
     LeaseLost,
     NonRetryable,
+    NotATestInstall,
     ProtocolMismatch,
     Quarantined,
     RipresaError,
@@ -237,7 +238,8 @@ class Worker:
         self._running: dict[uuid.UUID, _Slot] = {}
         self._stopping = False
         self._forced = False
-        self._refusal: ProtocolMismatch | None = None  # the protocol refusal that stopped the worker
+        # The refusal that stopped the worker: a protocol (RP002), or a virtual clock's test install (PY16-B2).
+        self._refusal: ProtocolMismatch | NotATestInstall | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._wake: asyncio.Event | None = None
         self._force: asyncio.Event | None = None
@@ -423,13 +425,14 @@ class Worker:
         database that refuses this SDK's protocol stops the worker, as at shutdown: no more claims."""
         try:
             await greet(conn)
-        except ProtocolMismatch as exc:
+        except (ProtocolMismatch, NotATestInstall) as exc:
             self.refused(exc, "the worker's pool")
             raise
 
-    def refused(self, exc: ProtocolMismatch, where: str) -> None:
-        """The database refused this SDK's protocol (``RP002``) on ``where``, a connection of the
-        worker's own: its pool's, the listener's, the renewal connection or a transaction pool's.
+    def refused(self, exc: ProtocolMismatch | NotATestInstall, where: str) -> None:
+        """The database refused this SDK's protocol (``RP002``), or a virtual clock found it isn't a
+        test install (``NotATestInstall``, PY16-B2), on ``where``, a connection of the worker's own:
+        its pool's, the listener's, the renewal connection or a transaction pool's.
         Whichever it was, the worker stops as at shutdown (PYA-B1; PY11-B2), and ``run()`` raises it.
         Thread-safe: the keeper's thread and sync handlers' steps call it too."""
         loop = self._loop
@@ -445,7 +448,7 @@ class Worker:
         with contextlib.suppress(RuntimeError):  # the loop is closed: the worker has stopped
             loop.call_soon_threadsafe(self._stop_refused, exc, where)
 
-    def _stop_refused(self, exc: ProtocolMismatch, where: str) -> None:
+    def _stop_refused(self, exc: ProtocolMismatch | NotATestInstall, where: str) -> None:
         if self._refusal is None:
             self._refusal = exc
         if self._wake is not None and not self._stopping:
@@ -472,7 +475,7 @@ class Worker:
         session stops the worker, as on any other connection of its own (PY11-B2)."""
         try:
             return await lst.connect()
-        except ProtocolMismatch as exc:
+        except (ProtocolMismatch, NotATestInstall) as exc:
             self.refused(exc, "the listener's connection")
             raise
 

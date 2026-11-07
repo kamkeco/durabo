@@ -6,6 +6,8 @@ time while the engine's clock ran on, so the engine reclaimed the lease and both
 
 virtual_clock_gate.py production   the test turned the installation's test_install off first
 virtual_clock_gate.py test         the test install as the fixture made it
+virtual_clock_gate.py replacement  verified on the test install, then the database reinstalled
+                                   normally under the same App (PY16-B2, Astra's rv_py16_probe.py)
 Prints one JSON line.
 """
 
@@ -14,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import json
 import sys
+import uuid
 from typing import Any
 
 import psycopg
@@ -81,9 +84,58 @@ async def test_install() -> dict[str, Any]:
     return {"result": result, "epochs": epochs, "sync_info": app.sync.info(ref.task_id) is not None}
 
 
+async def replacement() -> dict[str, Any]:
+    """Astra's ``replacement``: the App's calls pass on the test install; its async pool is closed
+    and its sync pool kept; the database is reinstalled normally (no ``ripresa.install_test``). The
+    same App then refuses at its next call on a new connection (enqueue, a worker's start) and, on
+    the sync pool's kept connection, at its next sync (after the clock moved), and claims nothing."""
+    before = {"info": await app.info(uuid.uuid4()), "sync_info": app.sync.info(uuid.uuid4())}
+    await app.close()  # the sync pool stays open, its connection already synced
+    with psycopg.connect(app.dsn, autocommit=True) as c:
+        c.execute("drop schema ripresa_v1 cascade")
+        c.execute("drop schema ripresa cascade")
+    normal = ripresa.App(app.dsn)  # an ordinary reinstall: not a test install
+    await normal.migrate()
+    await normal.close()
+    ref = await real_job.enqueue({"hold": True})  # a real-clock App still enqueues
+    clock.advance(1)  # the kept sync connection syncs at its next call
+    out: dict[str, Any] = {
+        "before": before,
+        "enqueue": await refused(lambda: gate_job.enqueue({})),
+        "sync_enqueue": await refused(lambda: gate_job.sync.enqueue({})),
+        "history": await refused(lambda: testing.history(app, ref)),
+    }
+    worker = app.worker(queues=["gate"], lease=3.0, poll_interval=0.05, handle_signals=False)
+    out["worker"] = await refused(lambda: asyncio.wait_for(worker.run(), 30.0))
+    async with await psycopg.AsyncConnection.connect(app.dsn, autocommit=True) as db:
+        row = await (
+            await db.execute(
+                "select t.state, t.epoch, i.test_install from ripresa.tasks t, ripresa.installation i where t.id = %s",
+                (ref.task_id,),
+            )
+        ).fetchone()
+    out["task"] = list(row) if row else None
+    out["epochs"] = epochs
+    return out
+
+
+async def real_clock() -> dict[str, Any]:
+    """An App on the real clock costs nothing per statement: its pools have no checkout check, and
+    its sessions never set ripresa.fake_now."""
+    ref = await real_job.enqueue({})
+    await real.info(ref.task_id)
+    pool = await real._get_pool()  # pyright: ignore[reportPrivateUsage]
+    async with pool.connection() as conn:
+        row = await (await conn.execute("select current_setting('ripresa.fake_now', true)")).fetchone()
+    return {"check": pool._check is not None, "fake_now": row[0] if row else None}  # pyright: ignore[reportPrivateUsage]
+
+
+MODES = {"production": production, "test": test_install, "replacement": replacement, "real": real_clock}
+
+
 async def main(mode: str) -> None:
     try:
-        out = await (production() if mode == "production" else test_install())
+        out = await MODES[mode]()
     finally:
         await app.close()
         app.sync.close()

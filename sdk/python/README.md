@@ -659,10 +659,13 @@ puts one app on it, never the process (two apps can differ), before the app open
   yourself.
 - A test install only: the engine ignores `ripresa.fake_now` anywhere else, while the app's leases
   would follow the clock, so the engine would reclaim leases whose handlers still run. An app on a
-  virtual clock asks the installation once, before its first producer call, `migrate`, worker
-  start or history read, and raises `RipresaError` naming the reason, before any claim, on a
-  database that isn't a test install (one installed with `ripresa.install_test=on`, as the pytest
-  plugin's template is). An app on the real clock never asks.
+  virtual clock asks on every connection of its own, in the same statement that sets
+  `ripresa.fake_now` (so a pooler can't route the two apart, and a reinstall is seen at that
+  connection's next sync), and once more before each worker start's first claim, before `migrate`
+  and before a call on a connection you pass as `conn=`; the answer is never cached. On a database
+  that isn't a test install (one installed with `ripresa.install_test=on`, as the pytest plugin's
+  template is) it raises `RipresaError` naming the reason, and a worker stops before claiming. An
+  app on the real clock never asks: no check, no setting, no cost per statement.
 - The SDK follows it for the leases (renewal cadence, the local lease deadline and its abort), a
   suspension's grace, step and transaction retry back-offs, and `result()`'s `timeout`. Sleeps on
   the clock end in deadline order when it moves, from any thread.

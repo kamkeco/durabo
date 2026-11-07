@@ -63,7 +63,7 @@ from psycopg.rows import dict_row
 from . import _faults
 from ._clock import REAL, Clock, sync_fake_now_sync
 from ._conn import log
-from ._errors import ProtocolMismatch
+from ._errors import NotATestInstall, ProtocolMismatch
 from ._failure import describe
 from ._hello import greet_sync
 from ._sql import RENEW
@@ -399,7 +399,7 @@ class Keeper:
         lease_ms: int,
         on_abort: Callable[[Lease], None],
         stuck_handler: StuckHandler = "exit",
-        on_refused: Callable[[ProtocolMismatch], None] | None = None,
+        on_refused: Callable[[ProtocolMismatch | NotATestInstall], None] | None = None,
         clock: Clock = REAL,
         on_stuck: Callable[[str], None] | None = None,
     ) -> None:
@@ -506,7 +506,7 @@ class Keeper:
             try:
                 rows, sent = self._renew(leases)
             except Exception as exc:  # noqa: BLE001 - every failure is logged and retried
-                if isinstance(exc, ProtocolMismatch) and self._on_refused is not None:
+                if isinstance(exc, (ProtocolMismatch, NotATestInstall)) and self._on_refused is not None:
                     self._on_refused(exc)  # thread-safe: the worker stops, as at shutdown
                 failures += 1
                 Lease.log_all(

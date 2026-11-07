@@ -227,7 +227,7 @@ class App:
                     await cur.execute(sql, params)
                     return await cur.fetchall()
 
-        await require_test_install(self)
+        # A virtual clock: each pooled connection's checkout asks the installation (PY16-B2).
         return await call_async(on_pool)
 
     async def migrate(
@@ -391,8 +391,7 @@ class SyncApp:
                     cur.execute(sql, params)
                     return cur.fetchall()
 
-        require_test_install_sync(self.app)
-        return call_sync(on_pool)
+        return call_sync(on_pool)  # as in App._rows: the pool's checkout asks (PY16-B2)
 
     def migrate(
         self,

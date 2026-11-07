@@ -26,6 +26,31 @@ test.describe('python sdk: a virtual clock against a production install', () => 
     expect(await db.one("select count(*)::int as n from ripresa.tasks")).toEqual({ n: 1 });
   });
 
+  // PY16-B2 (Python round 17): Astra's rv_py16_probe.py `replacement`. Round 16 cached the App's
+  // verified answer, so after a normal reinstall of the same database the same App set fake_now on a
+  // production install and its worker's timers froze while the engine's ran: the handler acted in
+  // epochs 1 and 2. Now every SDK-owned connection asks in the statement that sets fake_now, and a
+  // worker asks before its first claim: nothing is cached across connections.
+  test('after a normal reinstall of the same database the same App refuses: a new connection at once, a kept one at its next sync, and a worker before any claim', { timeout: 120_000 }, async ({ db, python }) => {
+    const run = await python.run('virtual_clock_gate.py', ['replacement'], { timeoutMs: 100_000 });
+    expect(run.code, run.process.output()).toBe(0);
+    const out = JSON.parse(run.stdout.trim().split('\n').at(-1) ?? '{}') as Record<string, unknown>;
+    expect(out.before).toEqual({ info: null, sync_info: null }); // verified on the test install
+    for (const call of ['enqueue', 'sync_enqueue', 'history', 'worker']) {
+      expect(out[call], `${call} raises RipresaError`).toEqual(expect.stringContaining(REASON));
+    }
+    expect(out.task).toEqual(['ready', 0, false]); // never claimed, on the production reinstall
+    expect(out.epochs).toEqual([]);
+    expect(await db.one("select count(*)::int as n from ripresa.tasks")).toEqual({ n: 1 });
+  });
+
+  test('an App on the real clock costs nothing per statement: no checkout check, no fake_now set', { timeout: 60_000 }, async ({ python }) => {
+    const run = await python.run('virtual_clock_gate.py', ['real'], { timeoutMs: 50_000 });
+    expect(run.code, run.process.output()).toBe(0);
+    const out = JSON.parse(run.stdout.trim().split('\n').at(-1) ?? '{}') as Record<string, unknown>;
+    expect(out).toEqual({ check: false, fake_now: null });
+  });
+
   test('on a test install the same App enqueues, runs its worker and reads results as before', { timeout: 120_000 }, async ({ python }) => {
     const run = await python.run('virtual_clock_gate.py', ['test'], { timeoutMs: 100_000 });
     expect(run.code, run.process.output()).toBe(0);
