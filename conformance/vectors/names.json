@@ -1,0 +1,269 @@
+{
+  "$comment": "Normative (agents.md 2.6; contract, section 4 and \"Durable AI agents (E22)\"). Step, wait, topic, transaction, log and stream-call names: any UTF-8 text without NUL, 1 to 255 bytes, compared byte for byte, never normalized or trimmed. Every SDK accepts each valid name and replays it unchanged, refuses each invalid one with its value-profile error before the call takes a seq, and computes fit_name's outputs exactly. The engine checks those with engine absent or true (e2e/tests/agents/names.e2e.ts).",
+  "version": 1,
+  "profile": {
+    "min_bytes": 1,
+    "max_bytes": 255,
+    "encoding": "UTF-8 without NUL or lone surrogates",
+    "compare": "bytes",
+    "uses": [
+      "step",
+      "wait",
+      "topic",
+      "transaction",
+      "log",
+      "stream call"
+    ]
+  },
+  "names": [
+    {
+      "id": "spaces",
+      "class": "spaces",
+      "name": "charge the card",
+      "bytes": 15,
+      "valid": true
+    },
+    {
+      "id": "slashes",
+      "class": "slashes",
+      "name": "orders/42/charge",
+      "bytes": 16,
+      "valid": true
+    },
+    {
+      "id": "quotes",
+      "class": "quotes",
+      "name": "say \"hi\" and 'bye'",
+      "bytes": 18,
+      "valid": true
+    },
+    {
+      "id": "percent",
+      "class": "percent",
+      "name": "100% done",
+      "bytes": 9,
+      "valid": true
+    },
+    {
+      "id": "colon",
+      "class": "colon",
+      "name": "stage:1",
+      "bytes": 7,
+      "valid": true
+    },
+    {
+      "id": "hash",
+      "class": "hash",
+      "name": "item#2",
+      "bytes": 6,
+      "valid": true
+    },
+    {
+      "id": "backslash",
+      "class": "backslash",
+      "name": "C:\\tmp\\x",
+      "bytes": 8,
+      "valid": true
+    },
+    {
+      "id": "controls",
+      "class": "control characters",
+      "name": "tab\tand\nnewline",
+      "bytes": 15,
+      "valid": true
+    },
+    {
+      "id": "emoji",
+      "class": "emoji",
+      "name": "📦 ship it",
+      "bytes": 12,
+      "valid": true
+    },
+    {
+      "id": "cjk",
+      "class": "CJK",
+      "name": "注文を確認する",
+      "bytes": 21,
+      "valid": true
+    },
+    {
+      "id": "rtl",
+      "class": "right-to-left",
+      "name": "שלום עולם",
+      "bytes": 17,
+      "valid": true
+    },
+    {
+      "id": "combining",
+      "class": "combining marks",
+      "name": "e\u0301te\u0301",
+      "bytes": 7,
+      "valid": true
+    },
+    {
+      "id": "padded",
+      "class": "leading and trailing spaces",
+      "name": "  padded  ",
+      "bytes": 10,
+      "valid": true,
+      "note": "kept as given: never trimmed"
+    },
+    {
+      "id": "unpadded",
+      "class": "leading and trailing spaces",
+      "name": "padded",
+      "bytes": 6,
+      "valid": true,
+      "note": "another name than padded"
+    },
+    {
+      "id": "nfc",
+      "class": "normalization",
+      "name": "caf\u00e9",
+      "bytes": 5,
+      "valid": true,
+      "note": "NFC; another name than nfd"
+    },
+    {
+      "id": "nfd",
+      "class": "normalization",
+      "name": "cafe\u0301",
+      "bytes": 6,
+      "valid": true,
+      "note": "NFD; another name than nfc"
+    },
+    {
+      "id": "reserved-prefix",
+      "class": "reserved prefix",
+      "name": "ripresa:race",
+      "bytes": 12,
+      "valid": true,
+      "note": "valid in the profile; an SDK refuses it as a handler's step name (its own checkpoints use it), and both forms of send refuse a topic starting ripresa:"
+    },
+    {
+      "id": "ascii-255",
+      "class": "length",
+      "name": "nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn",
+      "bytes": 255,
+      "valid": true
+    },
+    {
+      "id": "ends-in-4-byte-255",
+      "class": "length",
+      "name": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa😀",
+      "bytes": 255,
+      "valid": true,
+      "note": "255 bytes, the last character 4 bytes"
+    },
+    {
+      "id": "ends-in-4-byte-256",
+      "class": "length",
+      "name": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa😀",
+      "bytes": 256,
+      "valid": false,
+      "reason": "too_long"
+    },
+    {
+      "id": "ascii-256",
+      "class": "length",
+      "name": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "bytes": 256,
+      "valid": false,
+      "reason": "too_long"
+    },
+    {
+      "id": "empty",
+      "class": "length",
+      "name": "",
+      "bytes": 0,
+      "valid": false,
+      "reason": "empty"
+    },
+    {
+      "id": "nul",
+      "class": "NUL",
+      "name": "a\u0000b",
+      "bytes": 3,
+      "valid": false,
+      "reason": "nul",
+      "note": "PostgreSQL text can't hold NUL"
+    },
+    {
+      "id": "lone-surrogate",
+      "class": "lone surrogate",
+      "name": "a\ud800b",
+      "bytes": null,
+      "valid": false,
+      "reason": "lone_surrogate",
+      "engine": false,
+      "note": "not UTF-8: an SDK refuses it before any call (Python's str, TypeScript's String); a driver can't send it to the engine"
+    }
+  ],
+  "distinct": [
+    [
+      "padded",
+      "unpadded"
+    ],
+    [
+      "nfc",
+      "nfd"
+    ]
+  ],
+  "fit_name": {
+    "algorithm": "The text unchanged when its UTF-8 is at most 255 bytes. Else: its longest prefix of whole code points that is at most 228 bytes, then \"~\", then the first 26 characters of the RFC 4648 base32 (alphabet A-Z2-7, unpadded) of the SHA-256 of the whole text's UTF-8. The result is at most 255 bytes.",
+    "prefix_max_bytes": 228,
+    "hash_chars": 26,
+    "cases": [
+      {
+        "id": "short",
+        "input": "search",
+        "output": "search"
+      },
+      {
+        "id": "exactly-255",
+        "input": "nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn",
+        "output": "nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn"
+      },
+      {
+        "id": "ascii-256",
+        "input": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "output": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa~ALLRMDLX4GGGIR56QDBOGVOH5V"
+      },
+      {
+        "id": "pydantic-mcp",
+        "input": "customer_support_agent_for_the_european_retail_division__mcp_server__billing-and-refunds-toolset-billing-and-refunds-toolset-billing-and-refunds-toolset-billing-and-refunds-toolset-billing-and-refunds-toolset-billing-and-refunds-toolset-.call_tool:issue_partial_refund_for_order",
+        "output": "customer_support_agent_for_the_european_retail_division__mcp_server__billing-and-refunds-toolset-billing-and-refunds-toolset-billing-and-refunds-toolset-billing-and-refunds-toolset-billing-and-refunds-toolset-billing-and-refunds~BD4UG2FNSCI7XORXI27B6EDP2V"
+      },
+      {
+        "id": "pydantic-mcp-other-tool",
+        "input": "customer_support_agent_for_the_european_retail_division__mcp_server__billing-and-refunds-toolset-billing-and-refunds-toolset-billing-and-refunds-toolset-billing-and-refunds-toolset-billing-and-refunds-toolset-billing-and-refunds-toolset-.call_tool:issue_partial_refund_for_line",
+        "output": "customer_support_agent_for_the_european_retail_division__mcp_server__billing-and-refunds-toolset-billing-and-refunds-toolset-billing-and-refunds-toolset-billing-and-refunds-toolset-billing-and-refunds-toolset-billing-and-refunds~PQTZ5B4TTGX64L23QVCW2OPHWS"
+      },
+      {
+        "id": "cjk-300-bytes",
+        "input": "検索検索検索検索検索検索検索検索検索検索検索検索検索検索検索検索検索検索検索検索検索検索検索検索検索検索検索検索検索検索検索検索検索検索検索検索検索検索検索検索検索検索検索検索検索検索検索検索検索検索",
+        "output": "検索検索検索検索検索検索検索検索検索検索検索検索検索検索検索検索検索検索検索検索検索検索検索検索検索検索検索検索検索検索検索検索検索検索検索検索検索検索~P6SBA5DQYOXDPXBS4HYGYABSYH"
+      },
+      {
+        "id": "emoji-unaligned",
+        "input": "a😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀",
+        "output": "a😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀~XIAFPPH3AMDB7YR2PSBGA3YXJN"
+      },
+      {
+        "id": "ends-in-4-byte-256",
+        "input": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa😀",
+        "output": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa~NBJV3DHII4AWO3ML6JGS742Y73"
+      },
+      {
+        "id": "combining-mark-at-the-cut",
+        "input": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaae\u0301xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+        "output": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaae~XXP4ZOWUE4VBIH3MWRSGZYGX7W"
+      },
+      {
+        "id": "rtl",
+        "input": "שלום שלום שלום שלום שלום שלום שלום שלום שלום שלום שלום שלום שלום שלום שלום שלום שלום שלום שלום שלום שלום שלום שלום שלום שלום שלום שלום שלום שלום שלום שלום שלום שלום שלום שלום שלום שלום שלום שלום שלום ",
+        "output": "שלום שלום שלום שלום שלום שלום שלום שלום שלום שלום שלום שלום שלום שלום שלום שלום שלום שלום שלום שלום שלום שלום שלום שלום שלום ש~HJWNWAVZXHFKEBPJQBVWLLFAU2"
+      }
+    ]
+  }
+}
