@@ -286,6 +286,7 @@ class Worker:
         self._loop = asyncio.get_running_loop()
         self._phase = "starting"
         server: asyncio.Server | None = None
+        self._clock.attach(self)  # a VirtualClock asks it before it moves (held_attempts)
         try:
             if self.health_port is not None:
                 server = await serve_health(self.health_host, self.health_port, self.health, str(self.worker_id))
@@ -295,6 +296,7 @@ class Worker:
             await self._run()
         finally:
             self._phase = "stopped"
+            self._clock.detach(self)
             if server is not None:
                 server.close()
                 with contextlib.suppress(Exception):
@@ -885,7 +887,35 @@ class Worker:
         at = start % len(self.queues)
         return self.queues[at:] + self.queues[:at]
 
+    def held_attempts(self) -> list[str]:
+        """The attempts holding one of this worker's leases, and those whose user code still runs
+        after their slot ended, named (``VirtualClock.advance`` refuses to move while there are any)."""
+        slots = list(self._running.values())
+        out = [f"task {s.claimed.task} {s.claimed.task_id} (epoch {s.claimed.epoch}) holds a lease" for s in slots]
+        held = {s.claimed.task_id for s in slots}
+        if self._keeper is not None:
+            out += [
+                f"task {lease.task_id} (epoch {lease.epoch}) still runs code"
+                for lease in self._keeper.lingering()
+                if lease.task_id not in held
+            ]
+        return out
+
     async def _claim(self, free: int, queues: Sequence[str]) -> _Claimed:
+        """``_claim_round``, held back while the app's VirtualClock moves (``Clock.enter_claim``): a
+        claim starts before the move or after it, never across it, and a move waits for the claims
+        in flight, their leases recorded. Free on the real clock."""
+        clock = self._clock
+        while not clock.enter_claim():
+            if self._stopping:
+                return _Claimed()
+            await asyncio.sleep(0.005)
+        try:
+            return await self._claim_round(free, queues)
+        finally:
+            clock.leave_claim()
+
+    async def _claim_round(self, free: int, queues: Sequence[str]) -> _Claimed:
         """Claims up to ``free`` tasks from ``queues``, queue by queue. Each claimed task holds a slot
         and its lease is renewed from now on, but its handler starts only with ``_start``: a
         listener gives up its keys first (section 7, step 3). Stops at a claim that gave up with

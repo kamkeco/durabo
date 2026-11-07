@@ -57,3 +57,71 @@ test.describe('python sdk: a virtual clock moves only the engine, and leases run
     }
   });
 });
+
+test.describe('python sdk: a virtual clock never moves while an attempt runs', () => {
+  type Effects = { effects: [string, number, Row | null][]; aborted: number[] };
+  const last = <T>(stdout: string) => JSON.parse(stdout.trim().split('\n').at(-1) ?? '{}') as T;
+  const live = (out: Effects) => {
+    for (const [, epoch, state] of out.effects) {
+      expect(state, 'each effect ran while its own lease was live').toEqual(['running', epoch, true]);
+    }
+  };
+
+  // PY17-B2, Astra's rv_py17_probe.py `jump`: one advance(20) past a 6 s lease while the handler ran
+  // moved the engine's time at once, the SDK's watchdog acted in real time, and a tick reaped the
+  // lease before the handler was cancelled: on 80e35c0c the effect landed after the reap in 4 of 5
+  // trials. Now advance() raises testing.AttemptRunning naming the task, moves nothing, and the
+  // handler ends in epoch 1 under its live lease, 5 of 5.
+  test('advance() past a lease while the handler runs raises AttemptRunning naming the task, and no effect lands after a reap, 5 of 5', { timeout: 180_000 }, async ({ python }) => {
+    const run = await python.run('virtual_clock_leases.py', ['jump'], { timeoutMs: 160_000 });
+    expect(run.code, run.process.output()).toBe(0);
+    const out = last<Effects & { trials: { task: string; raised: string | null; reap: Row; result: number }[] }>(run.stdout);
+    expect(out.trials).toHaveLength(5);
+    for (const trial of out.trials) {
+      expect(trial.raised).toEqual(expect.stringContaining('AttemptRunning'));
+      expect(trial.raised).toContain(trial.task);
+      expect(trial.reap, 'the tick after the refused move reaps nothing').toEqual(['running', 1, true]);
+      expect(trial.result).toBe(1);
+    }
+    expect(out.aborted).toEqual([]);
+    expect(out.effects).toHaveLength(5);
+    live(out);
+  });
+
+  test('a claim in flight during advance() runs before the move, never across it: the move waits for it, then refuses', { timeout: 120_000 }, async ({ python }) => {
+    const run = await python.run('virtual_clock_leases.py', ['inflight'], { timeoutMs: 100_000 });
+    expect(run.code, run.process.output()).toBe(0);
+    const out = last<Effects & { task: string; waited: boolean; raised: string | null; moved: number; reap: Row; result: number }>(run.stdout);
+    expect(out.waited, 'advance() waits while the claim is in flight').toBe(true);
+    expect(out.raised).toEqual(expect.stringContaining('AttemptRunning'));
+    expect(out.raised).toContain(out.task);
+    expect(out.moved).toBe(0);
+    expect(out.reap).toEqual(['running', 1, true]);
+    expect(out.result).toBe(1);
+    expect(out.aborted).toEqual([]);
+    expect(out.effects).toHaveLength(1);
+    live(out);
+  });
+
+  test('an idle worker polling while the test advances never makes advance() fail, and every claim runs at the clock\'s current time', { timeout: 120_000 }, async ({ python }) => {
+    const run = await python.run('virtual_clock_leases.py', ['idle'], { timeoutMs: 100_000 });
+    expect(run.code, run.process.output()).toBe(0);
+    const out = last<{ refused: string[]; moved: number; probes: boolean[]; probe_values: unknown }>(run.stdout);
+    expect(out.refused).toEqual([]);
+    expect(out.moved).toBe(6_000);
+    expect(out.probes, JSON.stringify(out.probe_values)).toEqual([true, true, true, true, true]);
+  });
+
+  test('drain(auto_advance=True) still drains an hour\'s receive timeout, a day\'s sleep and a total deadline in seconds of wall time', { timeout: 120_000 }, async ({ python }) => {
+    const run = await python.run('virtual_clock_leases.py', ['drain'], { timeoutMs: 100_000 });
+    expect(run.code, run.process.output()).toBe(0);
+    const out = last<{ flow: string; missed: string; moved_s: number; wall: number }>(run.stdout);
+    expect(out.flow).toBe('woke after TimedOut');
+    expect(out.missed).toBe('failed');
+    expect(out.moved_s).toBeGreaterThan(86_400 + 3_600);
+    // Well under a second on an idle machine (the report's numbers); loose here, as the default suite
+    // never asserts tight wall-clock timing, while real time would take a day.
+    expect(out.wall).toBeLessThan(5);
+    console.log(`drain: ${out.wall.toFixed(3)} s of wall time for ${out.moved_s} s of the engine's`);
+  });
+});

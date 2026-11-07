@@ -14,15 +14,30 @@ virtual_clock_leases.py warm      the same, but a first task ran before the rein
                                   again while the clock stands still: it renews against the
                                   production engine, both in real time
 
+The engine's time never moves while an attempt runs (Python round 18, PY17-B2):
+
+virtual_clock_leases.py jump      Astra's ``jump``, five trials: ``advance(20)`` past a 6 s lease
+                                  while the handler is held, then a tick (on the clock), then the
+                                  handler released
+virtual_clock_leases.py inflight  ``advance(20)`` while a claim is in flight (held at ``claim.sent``,
+                                  the task already claimed in the engine)
+virtual_clock_leases.py idle      100 advances while an idle worker polls every 10 ms; then five
+                                  tasks, each run between two advances, read their lease's expiry
+virtual_clock_leases.py drain     ``drain(auto_advance=True)`` of a receive timeout of an hour, a
+                                  day's sleep and a total deadline of an hour
+
 Prints one JSON line.
 """
 
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import sys
+import time
 import uuid
+from datetime import datetime, timedelta
 from typing import Any
 
 import psycopg
@@ -42,10 +57,15 @@ _TICK = "select * from ripresa_v1.tick(null, 100)"
 
 
 @app.task("lease_job", queue="leases")
-async def lease_job(ctx: ripresa.Context, p: dict[str, Any]) -> int:
+async def lease_job(ctx: ripresa.Context, p: dict[str, Any]) -> Any:
     if p.get("warm"):
         await asyncio.sleep(1.0)  # real time: a renewal (every 2 s, the first at once) opens its connection
         return ctx.epoch
+    if p.get("probe"):  # the engine's time at the claim: the lease's expiry less the lease
+        with psycopg.connect(app.dsn, autocommit=True) as db:
+            row = db.execute("select expires_at from ripresa.leases where task_id = %s", (ctx.task_id,)).fetchone()
+        claimed_at: datetime | None = row[0] - timedelta(seconds=6) if row else None
+        return {"claimed_at": claimed_at, "wall": clock.wall}
     entered.set()
     try:
         await release.wait()
@@ -58,8 +78,29 @@ async def lease_job(ctx: ripresa.Context, p: dict[str, Any]) -> int:
     return ctx.epoch
 
 
-def engine(task_id: Any, tick: bool = False) -> list[Any] | None:
+@app.task("flow_job", queue="leases")
+async def flow_job(ctx: ripresa.Context, p: dict[str, Any]) -> str:
+    got = await ctx.receive("never", timeout=3_600)  # an hour's receive timeout
+    await ctx.sleep(86_400)  # a day's sleep
+    return f"woke after {type(got).__name__}"
+
+
+@app.task("nap_job", queue="leases")
+async def nap_job(ctx: ripresa.Context, p: dict[str, Any]) -> str:
+    await ctx.sleep(86_400)  # past its total deadline of an hour: the engine fails it while it sleeps
+    return "never"
+
+
+async def move(seconds: float) -> Any:
+    """``clock.advance``, a coroutine since round 18 (80e35c0c's returned at once)."""
+    moved = clock.advance(seconds)
+    return await moved if inspect.isawaitable(moved) else moved
+
+
+def engine(task_id: Any, tick: bool = False, synced: bool = False) -> list[Any] | None:
     with psycopg.connect(app.dsn, autocommit=True) as db:
+        if synced:  # the engine on the clock: the tick and the read see its time
+            db.execute("select set_config('ripresa.fake_now', %s, false)", (clock.fake_now(),))
         if tick:
             db.execute(_TICK)
         row = db.execute(_STATE, (task_id,)).fetchone()
@@ -122,7 +163,127 @@ async def warm() -> dict[str, Any]:
     return await running(warm=True)
 
 
-MODES = {"running": running, "warm": warm}
+def _worker(**settings: Any) -> ripresa.Worker:
+    settings.setdefault("poll_interval", 0.05)
+    return app.worker(queues=["leases"], lease=6.0, concurrency=1, handle_signals=False, **settings)
+
+
+async def _stopped(worker: ripresa.Worker, runner: asyncio.Future[None]) -> None:
+    release.set()
+    testing.disarm()
+    worker.stop()
+    await asyncio.wait_for(runner, 30.0)
+
+
+async def _refused(seconds: float) -> str | None:
+    """What ``advance(seconds)`` raised, or None when it moved the clock."""
+    try:
+        await move(seconds)
+    except Exception as exc:  # noqa: BLE001 - testing.AttemptRunning; its name is what the test reads
+        return f"{type(exc).__name__}: {exc}"
+    return None
+
+
+async def _result(task_id: Any) -> Any:
+    """The task's result, or None if it hasn't one within 10 s (a reaped task waits for its retry's
+    back-off on the engine's clock, which nothing moves)."""
+    try:
+        return await asyncio.wait_for(app.result(task_id), 10.0)
+    except TimeoutError:
+        return None
+
+
+async def jump() -> dict[str, Any]:
+    worker = _worker()
+    runner = asyncio.ensure_future(worker.run())
+    trials: list[dict[str, Any]] = []
+    try:
+        for _ in range(5):
+            entered.clear()
+            release.clear()
+            ref = await lease_job.enqueue({})
+            await asyncio.wait_for(entered.wait(), 30.0)
+            engine(ref.task_id, tick=True, synced=True)  # warm, as Astra's probe did
+            raised = await _refused(20)
+            reap = engine(ref.task_id, tick=True, synced=True)
+            release.set()
+            result = await _result(ref.task_id)
+            trials.append({"task": str(ref.task_id), "raised": raised, "reap": reap, "result": result})
+    finally:
+        await _stopped(worker, runner)
+    return {"trials": trials, "effects": effects, "aborted": aborted}
+
+
+async def inflight() -> dict[str, Any]:
+    ref = await lease_job.enqueue({})
+    testing.arm("claim.sent", "hold")  # the first claim, which takes the task, holds once answered
+    worker = _worker(wake_ups=False)
+    runner = asyncio.ensure_future(worker.run())
+    out: dict[str, Any] = {"task": str(ref.task_id)}
+    try:
+        give_up = time.monotonic() + 30.0
+        while testing.fired("claim.sent") < 1 and time.monotonic() < give_up:
+            await asyncio.sleep(0.01)
+        wall = clock.wall
+        moving = asyncio.ensure_future(_refused(20))
+        await asyncio.sleep(0.5)
+        out["waited"] = not moving.done()  # the move waits for the claim in flight
+        testing.release("claim.sent")
+        out["raised"] = await moving
+        out["moved"] = (clock.wall - wall).total_seconds()
+        await asyncio.wait({asyncio.ensure_future(entered.wait())}, timeout=10.0)
+        out["entered"] = entered.is_set()
+        out["reap"] = engine(ref.task_id, tick=True, synced=True)
+        release.set()
+        out["result"] = await _result(ref.task_id)
+    finally:
+        await _stopped(worker, runner)
+    out["effects"] = effects
+    out["aborted"] = aborted
+    return out
+
+
+async def idle() -> dict[str, Any]:
+    worker = _worker(poll_interval=0.01)
+    runner = asyncio.ensure_future(worker.run())
+    out: dict[str, Any] = {"refused": []}
+    try:
+        await asyncio.sleep(0.3)
+        wall = clock.wall
+        for _ in range(100):
+            if (raised := await _refused(60)) is not None:
+                out["refused"].append(raised)
+            await asyncio.sleep(0.003)
+        out["moved"] = (clock.wall - wall).total_seconds()
+        probes = []
+        for _ in range(5):
+            ref = await lease_job.enqueue({"probe": True})
+            probes.append(await asyncio.wait_for(app.result(ref.task_id), 30.0))
+            if (raised := await _refused(60)) is not None:  # at once after the result: it settles
+                out["refused"].append(raised)
+        out["probes"] = [p["claimed_at"] == p["wall"] for p in probes]
+        out["probe_values"] = probes
+    finally:
+        await _stopped(worker, runner)
+    return out
+
+
+async def drain() -> dict[str, Any]:
+    async with testing.worker(app, queues=["leases"], clock=clock, lease=6.0) as w:
+        flow = await flow_job.enqueue({})
+        missed = await nap_job.enqueue({}, deadlines=ripresa.Deadlines(total=3_600))
+        wall, start = clock.wall, time.perf_counter()
+        await w.drain(auto_advance=True)
+        took = time.perf_counter() - start
+        return {
+            "flow": await app.result(flow.task_id, timeout=10.0),
+            "missed": (await app.info(missed.task_id)).state,  # type: ignore[union-attr]
+            "moved_s": (clock.wall - wall).total_seconds(),
+            "wall": took,
+        }
+
+
+MODES = {"running": running, "warm": warm, "jump": jump, "inflight": inflight, "idle": idle, "drain": drain}
 
 
 async def main(mode: str) -> None:

@@ -134,7 +134,9 @@ class InProcessWorker:
                 row = await self._query(_STATES, (self.worker.queues,))
                 raise TimeoutError(f"drain: still busy after {timeout:g} s ({row[0] if row else None})")
             running, ready = await self._busy()
-            if ready > 0 or running > 0:
+            # The engine's count, and this process's: an attempt whose outcome has committed may not
+            # have ended here yet, and a clock moves only once none runs (``VirtualClock.advance``).
+            if ready > 0 or running > 0 or (self.clock is not None and self.clock.running()):
                 quiet = 0
             else:
                 quiet += 1
@@ -146,7 +148,7 @@ class InProcessWorker:
                     if advances > max_advances:
                         raise TimeoutError(f"drain: still due after {max_advances} advances of the clock")
                     assert self.clock is not None
-                    self.clock.advance(due + 0.001)
+                    await self.clock.advance(due + 0.001)
                     quiet = 0
             await asyncio.sleep(self.worker.poll_interval)
 

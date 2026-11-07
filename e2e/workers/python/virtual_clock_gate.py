@@ -108,7 +108,7 @@ async def replacement() -> dict[str, Any]:
     await normal.migrate()
     await normal.close()
     ref = await real_job.enqueue({"hold": True})  # a real-clock App still enqueues
-    clock.advance(1)  # the kept sync connection syncs at its next call
+    await clock.advance(1)  # the kept sync connection syncs at its next call
     out: dict[str, Any] = {
         "before": before,
         "enqueue": await refused(lambda: gate_job.enqueue({})),

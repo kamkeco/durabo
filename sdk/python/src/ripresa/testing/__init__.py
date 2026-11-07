@@ -54,7 +54,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
-from .._clock import VirtualClock
+from .._clock import AttemptRunning, VirtualClock
 from .._testing_faults import (
     FAULT_POINTS,
     KILL_STATUS,
@@ -77,6 +77,7 @@ __all__ = [
     "FAULT_POINTS",
     "KILL_STATUS",
     "Armed",
+    "AttemptRunning",
     "Boundary",
     "BoundaryInfo",
     "BoundaryPoint",
