@@ -42,7 +42,10 @@ The build fails, naming the page and the link, on a link
   starts with a dot, `node_modules/`, `__pycache__/`;
 - to a file outside the public trees that isn't Markdown (`research/`, `epics/`, `adr/`, the
   top-level files): these trees aren't published;
-- to a symlink, even one that stays in a public tree: link to the file itself.
+- to a symlink, even one that stays in a public tree: link to the file itself;
+- to an alias of a file: a name its directory doesn't list exactly (`NoDe_MoDuLeS/` on a filesystem
+  that ignores case; private names are compared case-folded too), or a file with more than one hard
+  link, since another of its names may be private.
 
 A link to Markdown outside the public trees (an ADR, an epic, a research report) still shows as its
 text and path, and publishes nothing of the file.
