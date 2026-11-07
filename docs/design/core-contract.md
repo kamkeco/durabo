@@ -1231,7 +1231,10 @@ with `22023`.
    "sha256:<hex>", "request_v": n, "usage": {...}, "tries": n, "result": <value>}}`, `request` the
    SHA-256 of the RFC 8785 canonical JSON of the request, or, for an integration, of its typed
    projection version `request_v` of what the provider receives (no runtime objects, timestamps or
-   credentials). A replay whose request hashes otherwise quarantines the task as
+   credentials; every field of the framework's typed request that can reach the provider, the
+   structured-output schema included, each field classified, an unclassified one set to a
+   non-default value refused before the `seq`). Numbers are written as ECMAScript's
+   `Number::toString` writes them. A replay whose request hashes otherwise quarantines the task as
    `nondeterminism` (equal `replayed` and `recorded`, message `request changed`). The hash appears
    in no name, span, metric, log record or error.
 2. A turn's read of a log is a step named `ripresa:log_read`, value `{"ok": {"log", "from", "to"}}`;

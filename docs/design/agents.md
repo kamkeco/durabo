@@ -228,8 +228,19 @@ rows = await ctx.tool_call("search", {"q": q}, lambda: search(q))
   `0`), `1.0` (`1`), `0.1`, `1e-7`, `5e-324`, nested arrays; and refused before the `seq`, each with
   the value-profile error: a lone surrogate in a key and in a string, `NaN` and the infinities, an
   integer beyond ±(2⁵³−1), and `1e21` (a number beyond the profile's integers, refused, not
-  written `1e+21`). The prototype's JCS (`proto_pydantic.py`) gives
-  `{"a":0,"b":1,"c":0.1,"d":1e-7,"e":5e-324,"😀":1,"ﬁ":2}` and refuses the four.
+  written `1e+21`). **Numbers** (round 3, S2): a double is written as ECMAScript's
+  `Number::toString` writes it (RFC 8785 section 3.2.2.3: the shortest digits that round-trip,
+  plain from 1e-6 to below 1e21, exponent form outside), never by a fixed-precision format: round
+  2's prototype wrote `format(v, 'f')`, six decimals, so `1.234567e-5` and `1.2e-5` both became
+  `0.000012` (Astra). The vectors gain RFC 8785's Appendix B doubles within the profile
+  (`9.999999999999997e-7`, `0.000001`, `333333333.3333332`, `333333333.33333325`,
+  `333333333.3333333`, `333333333.3333334`, `333333333.33333343`, `-0.0000033333333333333333`,
+  `1424953923781206.2`, `5e-324`, `-5e-324`), `0.00001234567` beside `0.000012`, and `0.30000000000000004`;
+  the beyond-profile ones (`1e+23`, `1.7976931348623157e+308`, `9007199254740992`) are refusals.
+  Round 3's prototype (`/tmp/e22r3/proto_pydantic.py`) derives the form from Python's shortest
+  `repr` and matches node's `String(x)` on all 24 Appendix B doubles and 100,000 random finite
+  ones, 0 mismatches (`probe_s2.log`; round 2's formatter: 330 mismatches within the profile), and
+  gives `{"a":0,"b":1,"c":0.1,"d":1e-7,"e":5e-324,"f":0.00001234567,"g":0.000012,...}`.
 - **No value leaks** (E18's rule, `observability.md` 2.6): the hash is derived from values (a short
   prompt's hash can be guessed), so it lives in the checkpoint only, never in a step's name, a
   span, a metric, a log record or an error message. A step's name is a code identifier the caller
@@ -961,22 +972,55 @@ call, in the handler's process: the callable tier, like DBOS's execution model.
   "response", "parts"}` (`text`: `content`; `tool-call`: `tool_name`, `tool_call_id`, `args`;
   `thinking`: `content`, `signature`; other kinds the provider is sent back by their documented
   wire fields); settings, the `ModelSettings` the request carries minus transport (`timeout`,
-  `extra_headers`); tools as `{"name", "description", "parameters", "strict", "kind"}` of
-  `function_tools`; output as the mode, output tools and whether text is allowed; native tools by
-  kind and configuration. Never: a `RunContext` (deps, usage, retries), timestamps, run and
+  `extra_headers`); and **every field of `ModelRequestParameters`, `ToolDefinition` and
+  `OutputObjectDefinition` that can reach the provider** (round 3, S2: round 2 kept the output as
+  its mode, tools and text flag and lost `output_object`, the native schema Google's builder sends
+  as `response_json_schema`, `google.py:1254-1256,1303`, so requests differing only in that schema
+  hashed alike; Astra's `rv_e22B_projection.py`). `"tools"`: the function tools; `"output"`:
+  `{"mode", "object": {"json_schema", "name", "description", "strict"}, "tools", "allow_text",
+  "allow_image", "template"}` (`template` the prompted-output template); `"native_tools"`: each by
+  kind and its whole configuration; `"params"`: the rest that decides what is sent (tool and
+  instruction visibility, revealed and introduced tool names, deferred capabilities, instruction
+  parts, `thinking`, `cache`). A tool definition is hashed with every field but four local ones
+  (`sequential`, `metadata`, `timeout`, `toolset_id`: execution and provenance, sent by no
+  adapter); `ModelRequestParameters`' three `_telemetry_mcp_url_*` fields are local (excluded from
+  its serialization too). **Every field of the three classes is classified, hashed or local**, and
+  a field neither list names (a later Pydantic AI's) is refused before the `seq` (`NonRetryable`,
+  `unclassified request field ModelRequestParameters.x`) when set to anything but its default, and
+  left out when default, so an upgrade that adds an unused field doesn't change a recorded hash;
+  the latest-Pydantic-AI CI job fails on an unclassified field, as on an unnamed
+  `DurableOperationId`. **Checked against the builders** (`/tmp/e22r3/probe_s2.py`): the real
+  request builders of the Gemini API, Vertex AI, OpenAI Responses and Chat Completions, driven up
+  to the client call with five shapes (function and output tools, a native schema, a prompted
+  template, web search, text) and every field read recorded: all 19, 18 and 4 fields classified,
+  every field a builder reads hashed, and the local fields read only by `prepare_request` and
+  telemetry (`models/__init__.py:1582-1601`, `_instrumentation.py:582`). Six hashed fields are read
+  by none of these four builders (`deferred_capability_ids`, `instruction_visibility`,
+  `revealed_tool_names`; a tool's `capability_id`, `kind`, `outer_typed_dict_key`): they decide
+  visibility before the builder or matter to other adapters, and hashing more can only quarantine
+  a changed request, never miss one. Never: a `RunContext` (deps, usage, retries), timestamps, run and
   conversation ids, usage, `provider_details`, `provider_response_id`, metadata, credentials or
   the client. A part kind the projection doesn't know is refused before the `seq` (a
   `NonRetryable` naming the kind), and a value outside the JSON profile is the value-profile
-  error. The version is hashed and recorded (`"request_v": 1` in the call's value, 2.1): a later
+  error. The version is hashed and recorded (`"request_v": 1` in the call's value, 2.1; nothing
+  shipped round 2's, so round 3's projection is still version 1): a later
   projection is version 2, and the SDK keeps every version it shipped, replaying a call with the
   version it recorded. The prototype, against 2.66.0: two identical runs of a prompt and tool loop
   give equal hashes for all three hashed units (two model requests, one tool call), although every
   part's timestamp differs; a changed model name, temperature or tool description changes both
   model requests' hashes; a changed tool argument changes the tool call's and the next model
-  request's. **Tests** (`tests/sdk-python/pydantic-ai.e2e.ts`): an identical prompt and tool loop
-  replayed after a crash with equal hashes (no quarantine), across a worker restart; and each of
-  a changed model, setting, tool definition and tool argument quarantining the replay with
-  `nondeterminism`; plus a conformance vector set for the projection of a fixed message history.
+  request's; round 3's, the same, and Astra's projection probe rerun on it gives the `string` and
+  `integer` schemas different hashes (`sha256:f690dfdc...` and `sha256:f061afdb...`; her script's
+  closing `assert hashes[0] == hashes[1]`, the bug, now fails), and a changed schema, output
+  name, description or `strict` gives five distinct hashes of five. **Tests**
+  (`tests/sdk-python/pydantic-ai.e2e.ts`): an identical prompt and tool loop replayed after a crash
+  with equal hashes (no quarantine), across a worker restart; and each of a changed model,
+  setting, tool definition, tool argument, native output schema (a field's type), output name,
+  description and `strict`, prompted template and native tool configuration quarantining the
+  replay with `nondeterminism`; a `ModelRequestParameters` subclass with an extra field set
+  refused before the `seq` (`unclassified request field`) and with it at its default hashing as
+  without it; the builder-read check as a CI test; plus a conformance vector set for the
+  projection of a fixed message history, native schema included.
 - **Usage** from the `ModelResponse` (`usage`, `model_name`, `provider_name`, and the cost
   `genai-prices` gives), settled with the response in the checkpoint's transaction (2.4).
 - `in_durable_context` is true inside a Ripresa handler and false inside a step's function or
