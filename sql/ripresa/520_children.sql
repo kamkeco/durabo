@@ -274,6 +274,11 @@ begin
       return;
     end if;
   end if;
+  -- A wait without a timeout that would deadlock a concurrency limit the task keeps the only slot
+  -- of raises RP005 before anything is stored (775_flow_waits.sql).
+  if v_deadline is null then
+    perform ripresa.flow_check_wait(v_task, p_children, p_mode);
+  end if;
   perform ripresa.suspend(v_task, p_seq, 'wait', p_name, null, p_children, p_mode, v_cancel,
     v_deadline, v_now, p_lease_token, 'wait_tasks', v_hash);
   status := 'waiting';
