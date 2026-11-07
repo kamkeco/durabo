@@ -161,7 +161,10 @@ def _snapshot(inside: str) -> bytes | str:
 
 
 def _unchanged(before: os.stat_result, after: os.stat_result) -> bool:
-    return (before.st_size, before.st_mtime_ns, before.st_ctime_ns) == (after.st_size, after.st_mtime_ns, after.st_ctime_ns)
+    def key(s: os.stat_result) -> tuple[int, int, int]:
+        return (s.st_size, s.st_mtime_ns, s.st_ctime_ns)
+
+    return key(before) == key(after)
 
 
 def _read_steady(fd: int, inside: str) -> bytes | str:
