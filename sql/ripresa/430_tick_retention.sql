@@ -45,7 +45,9 @@ language sql immutable
 as $$ select 604800000 $$;
 
 -- When the oldest registration falls due for deletion: one probe of workers_seen
--- (935_reads_fleet.sql), whose first entry is the oldest last_seen_at.
+-- (935_reads_fleet.sql), whose first entry is the oldest last_seen_at. Every retention call, and
+-- every skipped one, asks it afresh: nothing caches it, so a registration that committed after a
+-- call, or was made since, or whose clock was set back, is seen by the next call.
 create function ripresa.retention_workers_next() returns timestamptz
 language sql stable
 as $$
@@ -87,23 +89,11 @@ as $$ select 4 $$;
 -- The sweep's cursor, one row: the position in expiry order (expire_at, id) past which it hasn't
 -- looked, every task before it deleted or deferred, and when it restarts from the start. Read
 -- without a WHERE clause, as its one heap page, not through its key.
--- It also says when the worker registrations need looking at again: at workers_checked the oldest
--- registration it could see fell due at workers_next (null: it saw none), and the job looks again
--- at workers_at, the earlier of workers_next and the cursor's next restart (recheck_at, or
--- retention_recheck_ms() after the look when no cursor is in use). Until then an idle tick reads
--- no registration at all. The bound isn't exact: a registration whose transaction began before
--- the look and committed after it shows a last_seen_at the look never saw, and one registered
--- since may fall due before the week a missing workers_next allows. Both are found at the next
--- look, so a registration is deleted at most retention_recheck_ms() after its week. A clock set
--- back before workers_checked looks again.
 create table ripresa.retention_sweep (
   one boolean primary key default true check (one),
   after_at timestamptz not null default '-infinity',
   after_id uuid not null default '00000000-0000-0000-0000-000000000000',
-  recheck_at timestamptz not null default '-infinity',
-  workers_checked timestamptz not null default '-infinity',
-  workers_at timestamptz not null default '-infinity',
-  workers_next timestamptz
+  recheck_at timestamptz not null default '-infinity'
 );
 insert into ripresa.retention_sweep (one) values (true);
 
@@ -312,8 +302,7 @@ end $$;
 
 -- When retention's next item falls due, for a skipped job: the first expiry past the cursor (from
 -- the start once the cursor is due to restart) and the cursor's restart, the deferred rows, the
--- oldest reservation and the oldest worker registration (as last looked at, while that holds, and
--- then no later than the next look).
+-- oldest reservation and the oldest worker registration.
 create function ripresa.retention_next_due(p_now timestamptz) returns timestamptz
 language plpgsql stable
 as $$
@@ -336,9 +325,7 @@ begin
     ripresa.tick_deferred_next(4),
     (select k.expires_at from ripresa.idempotency_keys as k
      where k.expires_at is not null order by k.expires_at, k.queue, k.key limit 1),
-    case when v_c.workers_checked <= p_now and p_now < v_c.workers_at then
-           case when v_c.workers_next is not null then v_c.workers_at end
-         else ripresa.retention_workers_next() end);
+    ripresa.retention_workers_next());
 end $$;
 
 create function ripresa.tick_retention(p_now timestamptz, p_budget_end timestamptz, p_subxacts int)
@@ -503,14 +490,12 @@ begin
   -- oldest first by workers_seen and taken without waiting, then deleted by key (rule g) only while
   -- the row, as its lock returns it, is still that old: a heartbeat that committed since the read
   -- moved last_seen_at, and one that waits on the lock finds the row gone and registers again.
-  -- Looked at only once the sweep row's bound has passed (retention_sweep), so an idle tick reads
-  -- none: then the oldest is probed again and the bound moved. The bound lasts at most until the
-  -- cursor's next restart (v_recheck), which forgets it, and the due time it reports, when the look
-  -- saw a registration, is no later than that restart: a registration the look couldn't see is
-  -- found by the next one.
-  if v_c.workers_checked <= p_now and p_now < v_c.workers_at then
-    v_workers_next := case when v_c.workers_next is not null then v_c.workers_at end;
-  else
+  -- The oldest due time, one probe of workers_seen every call, says whether any is due and, when
+  -- none is, is the report's: an idle call reads one index entry, and a registration committed
+  -- after a call is seen by the next, whatever the clock did in between.
+  v_workers_next := ripresa.retention_workers_next();
+  -- Due strictly after the week, as the delete's own test has it.
+  if v_workers_next < p_now then
     delete from ripresa.workers as w
     where w.id = any (array(
         select w2.id from ripresa.workers as w2
@@ -524,12 +509,6 @@ begin
       v_run.more := true;
     end if;
     v_workers_next := ripresa.retention_workers_next();
-    update ripresa.retention_sweep as c set workers_checked = p_now, workers_next = v_workers_next,
-      workers_at = least(v_workers_next, v_recheck)
-    where c.one;
-    if v_workers_next is not null then
-      v_workers_next := least(v_workers_next, v_recheck);
-    end if;
   end if;
 
   -- The deferred rows are always folded: retention defers rows no counter records (history left,
