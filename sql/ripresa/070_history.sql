@@ -647,7 +647,11 @@ execute function ripresa.tasks_final_move();
 -- The marker can't be spoofed (P1, S2): every public entry, each ripresa_v1 function, carries SET
 -- ripresa.moving TO '', so PostgreSQL empties the marker on entry, whatever the caller set, and
 -- restores the caller's value on exit. Run by 990_finish.sql at the end of every install and
--- upgrade, after every entry is (re)created. Returns how many it set.
+-- upgrade, after every entry is (re)created. Returns how many it set. Storing a custom setting in
+-- a function's definition needs SET privilege on it from 15 on (a superuser's, or one granted with
+-- GRANT SET ON PARAMETER), which an ordinary owner hasn't: there it sets none, and the retention
+-- guard's confirmation (500_waits.sql: the task's copy in a finished table) is what keeps a
+-- caller's marker from passing a delete.
 create function ripresa.history_reset_entries() returns int
 language plpgsql
 as $$
@@ -655,6 +659,9 @@ declare
   v_fn regprocedure;
   v_n int := 0;
 begin
+  if not has_parameter_privilege('ripresa.moving', 'set') then
+    return 0;
+  end if;
   for v_fn in
     select p.oid::regprocedure from pg_catalog.pg_proc as p
     where p.pronamespace = 'ripresa_v1'::regnamespace

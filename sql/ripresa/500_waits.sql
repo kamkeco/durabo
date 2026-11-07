@@ -443,13 +443,17 @@ end $$;
 -- issues it, so a caller that doesn't check first can't orphan a live descendant or drop a result
 -- a parent still needs. Retention should check first, so kept tasks don't fill its batches. A
 -- move's delete (E17, P1) passes: the internal move code names the task it moves in the
--- transaction-local marker ripresa.moving, which every public entry resets on entry, so no caller
--- can name one.
+-- transaction-local marker ripresa.moving, and the guard confirms it: the move has already copied
+-- the task into a finished table, which no caller can write, so a caller that sets the marker to a
+-- kept task's id changes nothing (an ordinary owner can't store SET ripresa.moving on the public
+-- entries on 15 and later: 070_history.sql's history_reset_entries).
 create function ripresa.tasks_retention_guard() returns trigger
 language plpgsql
 as $$
 begin
-  if current_setting('ripresa.moving', true) = old.id::text then
+  if current_setting('ripresa.moving', true) = old.id::text
+     and (exists (select 1 from ripresa.finished as f where f.id = old.id)
+          or exists (select 1 from ripresa.finished_overflow as f where f.id = old.id)) then
     return old;
   end if;
   if ripresa.retention_keeps(old.id) then

@@ -179,7 +179,9 @@ test('each role can call exactly the functions the matrix gives it; PUBLIC and u
     }
     expect(wrong).toEqual([]);
 
-    // Every public function runs as the owner with a fixed search_path; no internal one does.
+    // Every public function runs as the owner with a fixed search_path; no internal one does, but
+    // the history layout's deferred check (E17, 070_history.sql), which fires at the caller's commit
+    // as whoever the session is then, with search_path pg_catalog, pg_temp.
     const definers = await db.query<{ signature: string; schema: string; secdef: boolean; config: string[] | null }>(
       `select p.oid::regprocedure::text as signature, n.nspname as schema, p.prosecdef as secdef, p.proconfig as config
          from pg_proc p join pg_namespace n on n.oid = p.pronamespace where n.nspname in ('ripresa', 'ripresa_v1')`,
@@ -187,7 +189,8 @@ test('each role can call exactly the functions the matrix gives it; PUBLIC and u
     const bad = definers.filter((d) =>
       d.schema === 'ripresa_v1'
         ? !d.secdef || !(d.config ?? []).includes('search_path=pg_catalog, ripresa, pg_temp')
-        : d.secdef,
+        : d.secdef &&
+            !(d.signature === 'ripresa.tasks_final_moved()' && (d.config ?? []).includes('search_path=pg_catalog, pg_temp')),
     );
     expect(bad.map((d) => d.signature)).toEqual([]);
   });
