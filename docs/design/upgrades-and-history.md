@@ -1303,7 +1303,7 @@ changes only the catalog (E's rule), so its budget bounds the hold as well as th
 | beta | 4 | tx | none | replace the bodies: the retention guard (the marker, P1), every function that finishes, resumes or reads a task (the files of "The layout's build" below), and `tick`'s jobs (the bucket job and job 72 join; job numbers never change), with bodies that read both places and write only the new one. A final transition sets its state on the active row first, as today, so E06's, E07's and E18's triggers fire, then moves its task. 0.1's finished tasks stay where they are: reads find them in `ripresa.tasks`, Resume updates them in place, and 0.1's retention branch deletes them through `tasks_expire` |
 | beta | 5 | tx | ShareRowExclusiveLock on `ripresa.tasks` (300 ms) | create `tasks_final_moved`, a constraint trigger `deferrable initially deferred`, after update of `state` when the new state is final, its function `SECURITY DEFINER`: it probes T's row and raises `23514` if `ripresa.tasks` still holds it with a final state, so a Resume in the same transaction passes; every engine path that finishes sets it `DEFERRED` first, so a caller's `SET CONSTRAINTS ALL IMMEDIATE` can't fire it before the move (P1, B2). It replaces the first round's `CHECK (state not in final)`, which every final transition would fail, since it sets the state on the active row before moving it (review F9); it fires only on the update, so 0.1's rows don't trip it |
 | beta | 6 | tx | none | the role map rows of `maintenance_next` and `history_status`; `migration_finish()` |
-| beta | 7 | batch (optional) | row locks only | move 0.1's finished tasks with their history to their buckets, `FOR UPDATE SKIP LOCKED`, at most 50 tasks and 8 MiB a batch (review F6), through the marker; a task E06's keep rule keeps goes to the newest bucket. A task whose history alone exceeds the batch (round 3; Astra's follow-up) moves as a final transition with history pending: its row and the oldest history up to the batch's bound go to its bucket with `history_pending` set, and job 72 moves the rest in 8 MiB batches (P3), so the step makes progress on every run whatever one task's size; a kept one goes to the newest bucket the same way, its keep asked first. Without it, 0.1's retention removes them by `expire_at` within the longest `retention_ms`, keeps respected (a kept 0.1 task stays until its keep ends, and the contract's check waits for it) |
+| beta | 7 | batch (optional) | row locks only | move 0.1's finished tasks with their history to their buckets (each looked up as P1's step 3 looks one up, so only into an open bucket: round 6, P2 step 4's pin writers), `FOR UPDATE SKIP LOCKED`, at most 50 tasks and 8 MiB a batch (review F6), through the marker; a task E06's keep rule keeps goes to the newest bucket. A task whose history alone exceeds the batch (round 3; Astra's follow-up) moves as a final transition with history pending: its row and the oldest history up to the batch's bound go to its bucket with `history_pending` set, and job 72 moves the rest in 8 MiB batches (P3), so the step makes progress on every run whatever one task's size; a kept one goes to the newest bucket the same way, its keep asked first. Without it, 0.1's retention removes them by `expire_at` within the longest `retention_ms`, keeps respected (a kept 0.1 task stays until its keep ends, and the contract's check waits for it) |
 | next | 1 | check | none | no final task left in `ripresa.tasks` (a walk of `tasks_expire`, which then holds only these); else stop: "0.1's finished tasks remain: they leave by retention by <date>, or run the beta's step 7" |
 | next | 2 | tx | none | the same functions without the branches for 0.1's rows, and the row-delete fallback in place of 0.1's retention branch |
 | next | 3 | nontx | ShareUpdateExclusiveLock | `DROP INDEX CONCURRENTLY IF EXISTS ripresa.tasks_expire`; cleanup: none needed |
@@ -1846,7 +1846,10 @@ lock on the partitioned table (review F1).
    looks only in `ripresa.tasks`, where L2 keeps neither finished children nor a finished parent:
    the parent's active row (locked `FOR SHARE SKIP LOCKED` as today; a held row keeps), children in
    `ripresa.tasks` or any `finished(b)` by `parent_id`, the finished row's cascade flag. A kept task
-   moves once, to the newest bucket that exists, under its row lock: its task row, its history in
+   moves once, to the newest bucket, which is open (round 6: looked up as P1's step 3 looks one
+   up, after the finished row's lock gave the move its xid, so that bucket's sealing waits for the
+   move as for a final transition; when none is open, the clock past every bucket `tick` created,
+   the move waits for a later tick), under its row lock: its task row, its history in
    batches of at most 8 MiB (each a short transaction under the finished row's lock, job 72's
    shape), its idempotency reservation's bucket (C), its `budget_owners` row if it owns a budget
    (round 5, B2-R4), the guard passed with the marker (P1).
@@ -1891,13 +1894,61 @@ lock on the partitioned table (review F1).
    move out of `b`, a keep-move or a Resume, records its xid in `b`'s row (`moved_mark =
    greatest(moved_mark, pg_current_xact_id())`) by an update that requires `b` not retiring, so a
    mover holds `b`'s row lock until it commits.
-4. **Retiring.** `tick` marks `b` retiring in one statement that locks `b`'s row `FOR UPDATE SKIP
-   LOCKED` (a mover still holds it: the next tick tries again), finds no unmarked task the keep
-   rule needs, no `history_moves` row naming `b` as a task's bucket or its `history_from`, a
-   marked task's included (round 5, B1-R4), and no `budget_owners` row naming `b` (round 5,
-   B2-R4), each one probe of a key, and advances the bucket signal as the closing does. No new
-   pin can appear in a bucket already sealed: pending history and pins are written only by a final
-   transition into an open bucket or a move into the newest, and job 72 moves only what is pending. That commit freezes
+4. **Retiring: lock, then check** (round 6, Astra's B1-R5). `tick` retires `b` in one READ
+   COMMITTED transaction of two statements, holding `b`'s row lock from the first to its commit:
+   - the first only locks `b`'s row: `select id from ripresa.history_buckets where id = $b and
+     state = 'sealed' for update skip locked`. No row (a mover still holds it, or another tick is
+     retiring `b`): the next tick tries again. It checks nothing.
+   - a later statement, whose snapshot is taken after the lock was granted and so sees every
+     writer that committed before it, finds no unmarked task the keep rule needs, no
+     `history_moves` row naming `b` as a task's bucket or its `history_from`, a marked task's
+     included (round 5, B1-R4), and no `budget_owners` row naming `b` (round 5, B2-R4), each one
+     probe of a key; only then does it mark `b` retiring (`update ... set state = 'retiring' where
+     id = $b and state = 'sealed'`) and advance the bucket signal as the closing does. When a
+     probe finds a pin, it writes nothing, and the transaction's end releases the lock.
+
+   Round 5 did all of it in one statement, whose snapshot is taken before `FOR UPDATE SKIP
+   LOCKED` reaches the row. A writer that locked `b`'s row, added a pin and committed in between
+   left the row unlocked, so the statement locked it and retired `b`, its pin probes still on the
+   older snapshot (READ COMMITTED rechecks the locked row's own version, not the subqueries'):
+   Astra's `late_budget_snapshot_then_pin_commit_then_retire`, `retired: [[1]]` and
+   `orphan_owned_budgets: 1` after the drop. With the two statements the same schedule gives
+   `locked: [[1]], retired: []` (Astra's `rv_e17j_fixed_gate.py`; rerun in round 6). The cost is
+   one more statement per retiring, once per bucket.
+
+   **Every writer that can add a pin for `b`** (round 6), and why none commits after the check:
+   - *The final transition* (P1, step 3) writes T into `finished(b)`, its `history_moves` row
+     when history is left pending and its `budget_owners` row, only into an **open** `b`: the
+     closing turns the lookup away from `b` and sealing's barrier waits for every transition
+     that chose it (step 2), so all of them commit before `b` is sealed, and retiring starts
+     from `sealed`. A resumed task's next final transition is one of them, and so is the beta's
+     step 7 (D), which moves a 0.1 task as a final transition, choosing its bucket by step 3's
+     lookup.
+   - *The keep-move's first transaction* (step 3). In the source `s`, it replaces the task's
+     keep, which `s`'s check counts, by its `history_moves` row naming `s`, and moves the
+     `budget_owners` row out, under `s`'s row lock (its `moved_mark` update requiring `s` not
+     retiring). So it either commits before the retiring's first statement gets the lock, and
+     the second sees it, or waits for the retiring to commit and then, finding `s` retiring,
+     answers `not_found`. In the destination `d` it writes the task row, its `history_moves`
+     row and its pin; `d` is open (step 3), and its sealing waits for the move.
+   - *Late budgets:* none. Creating a task or tree budget for a final task is refused (B, "The
+     owner's pin"; round 6), so no pin is added to a task after its final transition.
+   - *Keeps:* a finished task gets no new child and no new cascade. Its parent's Resume after
+     the check makes it needed only through the parent's own `wait_results` (P1, Resume: "T's
+     children stay where they are"), and the keep rule reads the parent's row `FOR SHARE SKIP
+     LOCKED`, so a Resume still in flight counts as a keep.
+   - *Only removals otherwise:* the keep-move's later batches and job 72 move pending rows into
+     the task's bucket, the cursor deletes them, and Resume takes the task out. Each narrows or
+     deletes a `history_moves` or `budget_owners` row, never adds one. A removal that commits
+     after the check only leaves `b` refused until the next tick; the batches out of `s` and
+     Resume also take the bucket's row lock (step 3).
+
+   So after `b` is sealed, the only writer that can add a pin for `b` is the keep-move out of
+   `b`, and it takes `b`'s row lock. The two statements are defence in depth: with late budgets
+   refused, round 5's single statement would also have held against every remaining writer (a
+   keep-move's `history_moves` row in `s` replaces a keep the stale snapshot already counted),
+   but the order no longer depends on that argument. Modelled in
+   [`specs/RetireCursor.tla`](../../specs/RetireCursor.tla), round 6 (P3). That commit freezes
    `moved_mark`, the detach's mark: from then on nothing moves into or out of `b`.
 5. **Detach.** The owner's maintainer hands out `DETACH PARTITION ... CONCURRENTLY` of `b`'s
    **task** table first, then of each history table, once `xact_barrier(moved_mark, p_xids =>
