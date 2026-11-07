@@ -1120,13 +1120,22 @@ advisory lock and report: a whole idle `tick` reads 41 buffers on `main` today).
     root, a tree budget's usual case, moves with its pin); deleted by Resume (a live task's
     budgets need no pin) and by the cursor's batch that deletes the task with its budgets. A task
     routed to the overflow table writes none: nothing drops it. P2's retiring requires no row for
-    the bucket, one probe of the key. A budget created later for an existing task (none in 1.0:
-    task and tree budgets come only with the enqueue or spawn, E22's 2.4; a 1.x `put_budget` for a
-    task or tree would) locks the owning task's row first, as every budget writer does, and when
-    that row is finished inserts the pin in its transaction, recording itself in the bucket's row
-    by an update requiring it not retiring and answering `not_found` otherwise, as a move does. So
-    a bucket holding an owner retires only once the cursor has deleted the owner, budgets and all,
-    or the owner has moved out with its pin; nothing runs at detach. *Costs:* an index entry
+    the bucket, one probe of the key, in the statement after the one that locks the bucket's row
+    (P2, step 4; round 6). **No budget is created late** (round 6, Astra's S1-R5 and the trigger of
+    B1-R5; decided): a `task` or `tree` budget exists only from its task's enqueue or spawn (E22's
+    `budgets` option, docs/design/agents.md 2.4: "task and tree budgets exist before the task's
+    first claim"), and creating a task or tree budget for a task already final is refused; a
+    `key` budget is shared, owned by no task, and never pinned. So an owner's pin is always
+    written by its own final transition (or carried by its keep-move), never added to a task that
+    finished without one, and never into a sealed bucket (P2, step 4, lists every pin writer).
+    Round 5 allowed a 1.x budget created for a finished task, inserting the pin under the task's
+    row lock: that pin could commit between the retiring statement's snapshot and its lock on the
+    bucket's row, unseen by its check (B1-R5, `late_budget_snapshot_then_pin_commit_then_retire`:
+    one orphaned budget), and its task, `row_delete` false since its final transition, was on no
+    cursor's due list (S1-R5, `late_budget_cursor_enrollment`). E22's Engine C builds the refusal
+    (the handoff, "The handoff to E22's Engine C" below). So a bucket holding an owner retires only
+    once the cursor has deleted the owner, budgets and all, or the owner has moved out with its
+    pin; nothing runs at detach. *Costs:* an index entry
     inserted at each owner's final transition and deleted in the cursor's batch that deletes it
     (beside the budget rows' own delete), an update per keep-move of an owner, a probe per
     retiring; a row per finished owner not yet deleted. Retirement of a bucket holding owners
@@ -1151,6 +1160,15 @@ advisory lock and report: a whole idle `tick` reads 41 buffers on `main` today).
     member, names the bucket's partitions, so E22's five members add a constant to its lock count
     (a live table, its key, a partition and its key each: E22's 2.2 counts ten for the live side),
     independent of P and outside the read cap; the build's cold `pg_locks` test counts it too.
+  - *The handoff to E22's Engine C* (round 6, S1-R5): a `task` or `tree` budget is inserted only
+    for the task row its enqueue or spawn creates, in that transaction. A repeat answered
+    `exists` (an idempotency key naming an earlier task, finished or not) inserts no budget, and
+    any later creation of a task or tree budget (none in 1.0: `put_budget` takes a key only; a
+    1.x scope argument would) locks the task's row and is refused, with an error, never a silent
+    no-op, when that row is final, wherever it is (live, in a bucket or in the overflow table).
+    Its test: an enqueue repeated with the same idempotency key and a `budgets` option after the
+    first task finished leaves no budget and no `budget_owners` row; the final task's bucket
+    retires and drops with no orphaned budget.
   - *The build's tests* (E22's and the layout's): a stream with an empty ring and a log directory
     finishing, keep-moved over two batches and resumed, its next append taking the head's next
     position; a task with heads deleted over two of the cursor's batches, its heads gone only in
