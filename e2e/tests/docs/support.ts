@@ -175,16 +175,79 @@ export const REASONS = ['needs-docker', 'placeholder', 'excerpt', 'fragment', 'd
 /** The repository's own checks and suites: the only commands an "own-checks" sample may hold. */
 export const OWN_CHECKS = ['uv sync', 'uv run mypy', 'uv run pyright', 'uv run ruff check', 'uv run ruff format --check', 'scripts/e2e.sh', 'scripts/lint.sh', 'scripts/build-docs.sh'] as const;
 
-/** The commands of a shell sample that aren't the repository's own checks (comments and blank lines aside). */
+/** A character of a plain shell word: one the shell gives no meaning to. */
+const PLAIN = /^[A-Za-z0-9_./:=,@%+-]$/;
+
+/**
+ * One line of a shell sample as its simple commands, each a list of words, or null when the line
+ * holds any shell syntax but plain words, quotes, `&&`, `||`, `;` and a comment. Conservative: `&`
+ * (a background command), `|`, `<`, `>`, backticks, `$`, parentheses, braces, globs, a backslash
+ * and a quote left open (it would run on into the next line) all make it null, so nothing the shell
+ * would run can hide in a word. A `#` starts a comment only where the shell's does: at the start of
+ * a word, outside quotes.
+ */
+function simpleCommands(line: string): string[][] | null {
+  const commands: string[][] = [[]];
+  let word: string | null = null;
+  const end = (): void => {
+    if (word !== null) (commands[commands.length - 1] as string[]).push(word);
+    word = null;
+  };
+  for (let i = 0; i < line.length; i += 1) {
+    const c = line[i] as string;
+    if (c === ' ' || c === '\t') {
+      end();
+    } else if (c === '#' && word === null) {
+      break;
+    } else if (c === "'" || c === '"') {
+      const close = line.indexOf(c, i + 1);
+      if (close < 0) return null;
+      const quoted = line.slice(i + 1, close);
+      // Double quotes still expand $, backticks, backslashes and (interactively) !.
+      if (c === '"' && /[$`\\!]/.test(quoted)) return null;
+      word = (word ?? '') + quoted;
+      i = close;
+    } else if (c === ';' || line.startsWith('&&', i) || line.startsWith('||', i)) {
+      end();
+      if ((commands[commands.length - 1] as string[]).length === 0) return null;
+      commands.push([]);
+      if (c !== ';') i += 1;
+    } else if (PLAIN.test(c)) {
+      word = (word ?? '') + c;
+    } else {
+      return null;
+    }
+  }
+  end();
+  return commands.filter((words) => words.length > 0);
+}
+
+/**
+ * The commands of a shell sample that aren't the repository's own checks (comments and blank lines
+ * aside): each simple command that isn't one of OWN_CHECKS's, word for word, with its arguments and
+ * the suite's own settings (`RIPRESA_...=` before it); and each line whole that holds shell syntax
+ * `simpleCommands` doesn't read.
+ */
 export function notOwnChecks(code: string): string[] {
-  const commands = code.split('\n').flatMap((line) => line.replace(/(^|\s)#.*$/, '').split(/&&|\|\||;/));
-  return commands
-    .map((c) => c.trim())
-    .filter((c) => c !== '')
-    .filter((c) => {
-      const command = c.replace(/^(?:[A-Z_][A-Z0-9_]*=[\w.:/-]*\s+)+/, '');
-      return !OWN_CHECKS.some((own) => command === own || command.startsWith(`${own} `)) || /[|<>`$()]/.test(command);
-    });
+  const out: string[] = [];
+  for (const line of code.split('\n')) {
+    const commands = simpleCommands(line);
+    if (commands === null) {
+      out.push(line.trim());
+      continue;
+    }
+    for (const words of commands) {
+      let at = 0;
+      while (at < words.length && /^RIPRESA_[A-Z0-9_]*=/.test(words[at] as string)) at += 1;
+      const command = words.slice(at);
+      const own = OWN_CHECKS.some((check) => {
+        const wanted = check.split(' ');
+        return wanted.length <= command.length && wanted.every((w, i) => command[i] === w);
+      });
+      if (!own) out.push(words.join(' '));
+    }
+  }
+  return out;
 }
 
 /** Is this one JSON document? */

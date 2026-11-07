@@ -3,7 +3,7 @@
 // support.ts gives the rules, site/README.md the form.
 
 import { expect, test } from '../../fixtures/index.ts';
-import { claimedSamples, DocPage, mountedFiles, OWN_CHECKS, parseSamples, sampleProblems, scanPages, sitePages } from './support.ts';
+import { claimedSamples, DocPage, mountedFiles, notOwnChecks, OWN_CHECKS, parseSamples, sampleProblems, scanPages, sitePages } from './support.ts';
 
 const fence = '```';
 
@@ -184,6 +184,44 @@ test.describe('docs: samples', () => {
       `checks.md:11: "own-checks", but "scripts/e2e.sh tests/docs | tee log" isn't one of the repository's own checks (${OWN_CHECKS.join(', ')}): a test can run it`,
       `checks.md:14: "own-checks", but "a python sample" isn't one of the repository's own checks (${OWN_CHECKS.join(', ')}): a test can run it`,
     ]);
+  });
+
+  // Review B2, slice 3: a single `&` neither split a line nor was refused, so an own check could
+  // hide a second command the shell runs (`uv sync & printf X`).
+  test('"own-checks" refuses every shell operator it doesn\'t read: a background command, quotes, comments', () => {
+    const page = [`${fence}sh {data-illustrative="own-checks: probe"}`, 'uv sync & printf UNTESTED', fence].join('\n');
+    expect(sampleProblems(parseSamples(page, 'probe.md'), new Set())).toEqual([
+      `probe.md:1: "own-checks", but "uv sync & printf UNTESTED" isn't one of the repository's own checks (${OWN_CHECKS.join(', ')}): a test can run it`,
+    ]);
+    const refused: [string, string[]][] = [
+      // Each runs a command that isn't an own check, or could.
+      ['uv sync & printf X', ['uv sync & printf X']],
+      ['uv sync&printf X', ['uv sync&printf X']],
+      ['uv sync &', ['uv sync &']],
+      ['scripts/e2e.sh tests/docs > log', ['scripts/e2e.sh tests/docs > log']],
+      ['scripts/e2e.sh < input', ['scripts/e2e.sh < input']],
+      ['scripts/lint.sh `printf X`', ['scripts/lint.sh `printf X`']],
+      ['scripts/lint.sh $(printf X)', ['scripts/lint.sh $(printf X)']],
+      ['scripts/e2e.sh --grep "$(printf X)"', ['scripts/e2e.sh --grep "$(printf X)"']],
+      ['(uv sync)', ['(uv sync)']],
+      ['uv sync \\', ['uv sync \\']],
+      ['scripts/e2e.sh tests/*', ['scripts/e2e.sh tests/*']],
+      // A comment starts only where the shell's does: not inside quotes, not inside a word.
+      ["scripts/e2e.sh --grep 'a # b' && printf X", ['printf X']],
+      ['scripts/e2e.sh --grep "a # b" ; printf X', ['printf X']],
+      ['uv sync#; printf X', ['uv sync#; printf X']],
+      // A quote left open runs on into the next line, which the shell then reads as its text.
+      ["scripts/e2e.sh --grep 'a\nb' & printf X", ["scripts/e2e.sh --grep 'a", "b' & printf X"]],
+      // Only the suite's own settings go before a command.
+      ['PATH=/tmp/elsewhere scripts/e2e.sh', ['PATH=/tmp/elsewhere scripts/e2e.sh']],
+      ['RIPRESA_PYTHON=3.14', ['RIPRESA_PYTHON=3.14']],
+      ['uv sync && && uv sync', ['uv sync && && uv sync']],
+    ];
+    for (const [code, problems] of refused) expect(notOwnChecks(code), code).toEqual(problems);
+    // Quotes hold their operators as text, and a comment holds anything.
+    for (const code of ["scripts/e2e.sh --grep 'a; b && c | d & e'", 'scripts/e2e.sh --grep "x || y"', 'uv sync  # & printf X; `x` $(y) | z', 'uv sync &&', 'RIPRESA_PYTHON=3.14 scripts/e2e.sh tests/sdk-python']) {
+      expect(notOwnChecks(code), code).toEqual([]);
+    }
   });
 
   // Review B3: excerpts were compared with trailing whitespace trimmed and blank lines dropped, which
