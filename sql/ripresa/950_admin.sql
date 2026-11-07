@@ -186,7 +186,10 @@ end $$;
 -- Resumes a quarantined, failed or cancelled task: ready now, keeping its checkpoints, with a
 -- fresh attempt budget (failures = 0) and no start or total deadline. Audited.
 -- Options: on_behalf_of (who asked, 1–255 bytes), reason (1–1,000 bytes).
--- Status: resumed, not_resumable (another state) or not_found.
+-- Status: resumed, not_resumable (another state) or not_found, as well for a task whose deletion
+-- retention began (tasks.deleting, 430_tick_retention.sql): part of its history is gone, so it is
+-- gone. The mark is read from the row this call locks: under REPEATABLE READ or SERIALIZABLE a
+-- snapshot that predates it gets 40001.
 create function ripresa_v1.resume(p_task_id uuid, p_options jsonb default '{}')
 returns text
 language plpgsql security definer
@@ -214,7 +217,7 @@ begin
   end if;
 
   select * into v_task from ripresa.tasks as t where t.id = p_task_id for no key update;
-  if not found then
+  if not found or v_task.deleting then
     return 'not_found';
   end if;
   if v_task.state not in ('quarantined', 'failed', 'cancelled') then
@@ -244,7 +247,9 @@ end $$;
 -- it). The original is read under a share lock, so a cancel, resume or purge of it waits, and is
 -- left as it was. Only a finished task reruns (succeeded, failed or cancelled): an unfinished one
 -- is its worker's, or resume's when quarantined; one that retention or purge deleted is gone with
--- its payload. Audited 'rerun' on the new task, with the original's id (rerun_of).
+-- its payload, and so is one whose deletion retention began (tasks.deleting, read from the row
+-- this call locks: a snapshot that predates the mark gets 40001). Audited 'rerun' on the new task,
+-- with the original's id (rerun_of).
 -- Options: on_behalf_of (who asked, 1–255 bytes), reason (1–1,000 bytes).
 -- Returns (status, task_id): rerun and the new task's id, or not_finished or not_found and null.
 create function ripresa_v1.rerun(p_task_id uuid, p_options jsonb default '{}')
@@ -276,7 +281,7 @@ begin
     v_reason := ripresa.json_text('options.reason', v, 1000);
   end if;
   select * into v_task from ripresa.tasks as t where t.id = p_task_id for share;
-  if not found then
+  if not found or v_task.deleting then
     status := 'not_found';
     return next;
     return;
