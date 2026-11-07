@@ -12,8 +12,23 @@
 // operators with their classes and families and their members, a cast's function, context and
 // method, a transform's functions, an event trigger's event, tags, function and state, a
 // publication's options, tables and schemas, the options of foreign-data wrappers, servers and user
-// mappings, an extension's version, a large object's contents (a digest), and this database's
+// mappings, an extension's version, a large object's contents (a digest of its pages, each with its
+// page number and length, and its length: round 8, Astra's S2-R7, since the stored pages' data
+// alone, concatenated, is the same after a write moves bytes to another page), and this database's
 // settings and comment. Columns that VACUUM or ANALYZE change (sizes, frozen xids) are left out.
+// And the dependencies that change what a drop does without changing any definition above (round
+// 8, Astra's S1-R7): a sequence's owning column, in its definition (ALTER SEQUENCE ... OWNED BY, a
+// serial's, deptype a; an identity column's, deptype i), and a row of its own for each extension
+// membership (deptype e: ALTER EXTENSION ... ADD) and ALTER ... DEPENDS ON EXTENSION (deptype x), and
+// for each sequence's ownership, whenever either side is outside the two schemas, so a Ripresa
+// object tied to an outside extension or column is seen too. An extension membership or DEPENDS ON
+// EXTENSION row is listed as well when its extension is outside the two schemas, wherever that
+// extension lives (round 9, Astra's B1-R8): pg_catalog's included, so a Ripresa function tied to
+// the always-present plpgsql, or made a member of an extension installed in pg_catalog, is seen,
+// as is every member of an extension created after initdb. The system's own rows (plpgsql's
+// functions in pg_catalog, members of a built-in extension) stay out. Every other kind of pg_depend row is
+// implied by a definition listed already (an index's, a constraint's, a default's, a view's, a
+// partition's bound, a type's), or made by the server alone (pinned, toast, row and array types).
 // Roles, memberships, tablespaces and parameter privileges are the cluster's, which other tests
 // change at any moment: a step's report refuses a write to them instead (cluster.e2e.ts).
 
@@ -41,6 +56,12 @@ select x.kind, x.name, x.owner, x.acl, x.definition from (
                    case when c.relkind in ('i', 'I') then 'index ' || pg_get_indexdef(c.oid) ||
                      (select ' clustered ' || x.indisclustered || ' replica identity ' || x.indisreplident from pg_index as x where x.indexrelid = c.oid) end,
                    'sequence ' || (select (to_jsonb(s) - 'seqrelid')::text from pg_sequence as s where s.seqrelid = c.oid),
+                   case when c.relkind = 'S' then 'owned by ' ||
+                     (select string_agg(pg_describe_object(d.refclassid, d.refobjid, d.refobjsubid) || ' (' || d.deptype::text || ')', ', '
+                                        order by d.refobjid, d.refobjsubid)
+                        from pg_depend as d
+                        where d.classid = 'pg_class'::regclass and d.objid = c.oid and d.objsubid = 0 and d.deptype in ('a', 'i')
+                          and d.refclassid = 'pg_class'::regclass and d.refobjsubid > 0) end,
                    'foreign ' || (select (select v.srvname from pg_foreign_server as v where v.oid = f.ftserver) || ' ' || coalesce(f.ftoptions::text, '')
                                   from pg_foreign_table as f where f.ftrelid = c.oid),
                    'columns ' || (select string_agg(concat_ws(' ', quote_ident(a.attname), format_type(a.atttypid, a.atttypmod),
@@ -135,6 +156,31 @@ select x.kind, x.name, x.owner, x.acl, x.definition from (
     from pg_extension as e join pg_namespace as n on n.oid = e.extnamespace
     where n.nspname not in ('ripresa', 'ripresa_v1')
   union all
+  select 'dependency', x.dependent || ' on ' || x.referenced, null, null, x.what
+    from (select pg_describe_object(d.classid, d.objid, d.objsubid) as dependent, pg_describe_object(d.refclassid, d.refobjid, d.refobjsubid) as referenced,
+                 d.deptype, d.refobjid,
+                 case d.deptype when 'e' then 'member of the extension' when 'x' then 'depends on the extension'
+                                when 'a' then 'sequence owned by the column' else 'identity sequence of the column' end as what,
+                 array[coalesce(i.schema, case when d.classid = 'pg_namespace'::regclass then i.name end,
+                                (select en.nspname from pg_extension as e join pg_namespace as en on en.oid = e.extnamespace
+                                 where d.classid = 'pg_extension'::regclass and e.oid = d.objid), ''),
+                       coalesce(r.schema, case when d.refclassid = 'pg_namespace'::regclass then r.name end,
+                                (select en.nspname from pg_extension as e join pg_namespace as en on en.oid = e.extnamespace
+                                 where d.refclassid = 'pg_extension'::regclass and e.oid = d.refobjid), '')] as schemas
+            from pg_depend as d
+            cross join lateral pg_identify_object(d.classid, d.objid, d.objsubid) as i
+            cross join lateral pg_identify_object(d.refclassid, d.refobjid, d.refobjsubid) as r
+            where d.deptype in ('e', 'x')
+               or (d.deptype in ('a', 'i') and d.classid = 'pg_class'::regclass and d.objsubid = 0
+                   and d.refclassid = 'pg_class'::regclass and d.refobjsubid > 0
+                   and exists (select 1 from pg_class as s where s.oid = d.objid and s.relkind = 'S'))) as x
+    where exists (select 1 from unnest(x.schemas) as s (name)
+                  where s.name not in ('ripresa', 'ripresa_v1', 'pg_catalog', 'information_schema', 'pg_toast') and s.name !~ '^pg_(toast_)?temp_')
+         -- e and x rows reference the extension (schemas[2] is its schema): an extension outside the
+         -- two schemas, in pg_catalog too, with a Ripresa object or any object of a post-initdb extension.
+         or (x.deptype in ('e', 'x') and x.schemas[2] not in ('ripresa', 'ripresa_v1')
+             and (x.schemas[1] in ('ripresa', 'ripresa_v1') or x.refobjid >= 16384))
+  union all
   select 'database', d.datname, pg_get_userbyid(d.datdba), d.datacl::text,
          concat_ws(' | ', (to_jsonb(d) - array['oid', 'datname', 'datdba', 'datacl', 'datfrozenxid', 'datminmxid'])::text,
                    'comment ' || shobj_description(d.oid, 'pg_database'))
@@ -192,7 +238,10 @@ select x.kind, x.name, x.owner, x.acl, x.definition from (
     where n.nspname is null or n.nspname not in ('ripresa', 'ripresa_v1')
   union all
   select 'large object', l.oid::text, pg_get_userbyid(l.lomowner), l.lomacl::text,
-         'contents ' || coalesce((select md5(string_agg(p.data, ''::bytea order by p.pageno)) from pg_largeobject as p where p.loid = l.oid), md5(''::bytea))
+         -- A page holds LOBLKSIZE (block_size / 4) bytes, so the last page's end is the length.
+           (select format('length %s, pages %s', coalesce(max(p.pageno::bigint * (current_setting('block_size')::int / 4) + octet_length(p.data)), 0),
+                        md5(coalesce(string_agg(int4send(p.pageno) || int4send(octet_length(p.data)) || p.data, ''::bytea order by p.pageno), ''::bytea)))
+            from pg_largeobject as p where p.loid = l.oid)
     from pg_largeobject_metadata as l
   union all
   select 'comment', pg_describe_object(d.classoid, d.objoid, d.objsubid), null, null, d.description
