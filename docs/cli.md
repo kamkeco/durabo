@@ -3,10 +3,60 @@
 `ripresa` installs, upgrades, diagnoses, inspects and administers Ripresa without SQL (epic E19, first slice;
 the web UI comes later). It's written in TypeScript on the TypeScript SDK's client (connection
 limits, protocol negotiation, SQLSTATE mapping, the value profile), and ships as one executable, as
-an npm package and as a container image.
+an npm package, as a container image and as a PyPI wheel per platform (see Installing).
 
 ```{data-illustrative="placeholder: the synopsis, each command below"}
 ripresa <command> [arguments] [flags]
+```
+
+## Installing
+
+Three ways, none of them published yet: the package names below are placeholders until the first
+release names them, and the release dry run (`.github/workflows/release.yml`) builds and
+smoke-tests all three without publishing anything. Until then, build them from a checkout (below).
+
+- **npm** (not yet published): the bundle, which needs Node 22 or later, as the package's `ripresa`
+  bin. It carries everything it runs: no dependencies to fetch.
+
+  ```sh {data-illustrative="placeholder: the package isn't published, so its version is the reader's"}
+  npm install --global ripresa-cli@<version>
+  ```
+
+- **Container image** (not yet published): the single executable alone on a distroless base (no
+  shell, no Node), for linux/amd64, running as an unprivileged user. Pass the database in
+  `RIPRESA_URL`; it must be reachable from the container.
+
+  ```sh {data-illustrative="needs-docker: the image runs with Docker"}
+  docker run --rm -e RIPRESA_URL=<url> <registry>/ripresa-cli:<version> doctor
+  ```
+
+- **PyPI** (not yet published): a wheel per platform wrapping that platform's single executable, as
+  ruff and uv ship theirs, for Linux x86_64 and aarch64 (glibc 2.28 or later, so no musl) and macOS
+  13 or later on arm64 and x86_64. It installs the executable as the environment's `ripresa`
+  script, and `python -m ripresa_cli` runs it too. It's `ripresa-cli`, not `ripresa`, which is the
+  Python SDK: the two install side by side, sharing no file (the SDK installs no script, and its
+  import package is `ripresa`, the CLI's `ripresa_cli`), so `python -m ripresa migrate` stays the
+  SDK's and `ripresa` on PATH is this CLI.
+
+  ```sh {data-illustrative="placeholder: the package isn't published, so its version is the reader's"}
+  pip install ripresa-cli==<version>
+  ```
+
+**From a checkout, today.** `scripts/build-cli.sh` builds the single executable `cli/dist/ripresa`
+(with Node 24, on Linux or macOS), which runs on its own: copy it onto PATH. `cli/packaging/build.sh`
+builds the npm package and this machine's wheel from it, which install as the published ones will:
+
+```sh {data-illustrative="placeholder: <out> is a directory the reader picks"}
+cli/packaging/build.sh <out>
+npm install --global <out>/npm/ripresa-cli-*.tgz
+pip install <out>/wheels/ripresa_cli-*.whl
+```
+
+and the image builds from the repository root:
+
+```sh {data-illustrative="needs-docker: the image builds and runs with Docker"}
+docker build -f cli/Dockerfile -t ripresa-cli .
+docker run --rm -e RIPRESA_URL=<url> ripresa-cli doctor
 ```
 
 ## Connecting
@@ -614,9 +664,20 @@ quarantined, failed and cancelled tasks (claims, renewals and immediate enqueues
   engine's SQL into `cli/dist/ripresa.cjs` (Node 22 or later). That file is the npm package's `bin`.
   The SDK's dependencies must be installed (`npm ci` in sdk/typescript) for the typecheck.
 - `scripts/build-cli.sh [--smoke]`: the single executable `cli/dist/ripresa`, Node 24 with the bundle
-  injected (Linux and macOS), and its smoke test. CI runs the CLI's e2e tests against it.
+  injected (Linux and macOS), and its smoke test. CI runs the CLI's e2e tests against it. It carries
+  no V8 code cache, which differs from one build to the next: two builds of one commit with the same
+  Node are identical byte for byte, and so are the wheels and the image made from them.
 - `docker build -f cli/Dockerfile -t ripresa-cli .` from the repository root: the container image,
-  `docker run --rm -e RIPRESA_URL=... ripresa-cli doctor`.
+  the executable on `gcr.io/distroless/cc-debian12:nonroot`, both bases pinned by digest. The
+  executable is PID 1 and handles SIGINT and SIGTERM itself.
+- `cli/packaging/build.sh [--wheel-only] <out>`: the npm package (`npm pack`, into `<out>/npm`) and
+  this platform's wheel (`cli/packaging/wheel.py`, into `<out>/wheels`). `.github/scripts/build-packages.sh`
+  calls it with the other packages. `cli/packaging/smoke.sh npm|wheel|image <package>` installs one
+  as a user would (a scratch npm prefix, a scratch virtualenv, `docker run`) and runs
+  `version --json`, and with `RIPRESA_URL` set `migrate` and `doctor`. The release dry run builds
+  every package twice from two checkouts and compares the checksums (the image by digest), builds the
+  wheels for linux aarch64 and macOS on runners of those platforms, smoke-tests them all, writes
+  SBOMs, and lists every artifact's checksum; it signs only when asked to, and publishes nothing.
 - Tests: `scripts/e2e.sh tests/cli` builds the bundle when it's older than its sources and runs it;
   `RIPRESA_CLI_BIN=<path>` runs another build, the single executable say. The TLS tests
   (tls.e2e.ts, tls-crl.e2e.ts, channel-binding.e2e.ts) start their own PostgreSQL with `initdb` and

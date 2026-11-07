@@ -46,13 +46,16 @@ npm run build --silent
 
 out=dist/ripresa
 blob=dist/ripresa.blob
+# No code cache: V8's differs from one build to the next, so with it two builds of one commit
+# differ, and the packages that carry the executable (the wheels, the image) aren't reproducible.
+# Without it the executable is the Node binary plus the bundle, byte for byte.
 cat >dist/sea-config.json <<EOF
 {
   "main": "dist/ripresa.cjs",
   "output": "$blob",
   "disableExperimentalSEAWarning": true,
   "useSnapshot": false,
-  "useCodeCache": true
+  "useCodeCache": false
 }
 EOF
 node --experimental-sea-config dist/sea-config.json
