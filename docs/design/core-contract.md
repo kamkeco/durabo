@@ -316,7 +316,7 @@ Everything in this section is an SDK rule. The engine can't see a worker's user 
 
 ### Adding a job
 
-A job is one function in its owner's file range plus one line in `ripresa_v1.tick` (`490_tick_api.sql`) and its name in `ripresa.tick_jobs()`; `ripresa.tick_promote` in `405_tick_promote.sql` is the template, and `400_tick.sql` and `401_tick_run.sql` are the runner every job uses. The job's line passes `ripresa.tick_subxacts_left(v_report)`: the scopes the jobs before it left.
+A job is one function in its owner's file range plus one line in `ripresa_v1.tick` (`490_tick_api.sql`) and its name in `ripresa.tick_jobs()`; `ripresa.tick_promote` in `405_tick_promote.sql` is the template, and `400_tick.sql` and `401_tick_run.sql` are the runner every job uses. The job's line passes `ripresa.tick_subxacts_left(v_report)`: the scopes the jobs before it left. A job that opens no exception scope (E18's `metrics`) has its line in `ripresa_v1.tick` and its key in the report, but no name in `ripresa.tick_jobs()`: listed, it would only take a minimum share (rule a) from every job before it.
 
 ```sql
 create function ripresa.tick_<job>(p_now timestamptz, p_budget_end timestamptz, p_subxacts int)

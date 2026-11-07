@@ -10,11 +10,12 @@ as $$
          else '{}'::jsonb end
 $$;
 
--- The jobs tick runs, in order: a new job adds its name here and its line below, so the jobs
--- before it leave it its share.
+-- The jobs tick runs that open exception scopes, in order: a new job adds its name here and its
+-- line below, so the jobs before it leave it its share. A job that opens no scope (metrics, E18)
+-- has its line only: its name would take a minimum share from every job before it.
 create function ripresa.tick_jobs() returns text[]
 language sql immutable
-as $$ select array['running', 'promote', 'schedules', 'deadlines', 'waits', 'cascade', 'flow', 'retention', 'metrics'] $$;
+as $$ select array['running', 'promote', 'schedules', 'deadlines', 'waits', 'cascade', 'flow', 'retention'] $$;
 
 -- Exception scopes every job is sure of in each tick, whatever the jobs before it used.
 create function ripresa.tick_min_share() returns int
@@ -80,7 +81,9 @@ begin
     ripresa.tick_flow(v_now, v_end, ripresa.tick_subxacts_left(v_report)));
   v_report := ripresa.tick_add(v_report, 'retention',
     ripresa.tick_retention(v_now, v_end, ripresa.tick_subxacts_left(v_report)));
-  v_report := ripresa.tick_add(v_report, 'metrics', ripresa.tick_metrics(v_now, v_end, ripresa.tick_subxacts_left(v_report)));
+  -- E18's metrics job (901_metrics_fold.sql) opens no scope, so it isn't in tick_jobs().
+  v_report := ripresa.tick_add(v_report, 'metrics',
+    ripresa.tick_metrics(v_now, v_end, ripresa.tick_subxacts_left(v_report)));
   -- E11's drain signal (855_drains.sql), after the jobs: two reads, and no scope or wait.
   perform ripresa.catch_up_drain_signal();
 
