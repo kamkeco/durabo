@@ -27,7 +27,17 @@ Two databases: S with 2,000 ready tasks and L with 100,000, so each has an index
   heartbeat_buffers              buffers of one heartbeat_worker among 500 registered workers
   sleep_buffers                  buffers of one durable sleep of a claimed task: a transition into
                                  scheduled, which takes a tasks_versions entry (E11) besides the others
-  tick_idle_buffers              buffers of an idle tick on L
+  metrics_buffers                buffers of the scrape on L, metrics(), all queues, the default read
+                                 (E18): the published cut, every queue's head probes, the tick-lag sample
+  metrics_buffers_growth         that over the same on S: 1.0 is constant cost
+  metrics_queue_buffers          the default read of one queue on L, metrics(queue)
+  metrics_fresh_buffers          metrics(p_fresh => true), all queues, on L: newest cut, pending rows and
+                                 the unfolded deltas (none: the gate folds every delta first)
+  metrics_fresh_queue_buffers    the same for one queue
+  demand_buffers                 buffers of demand(queue) on L, the autoscalers' read (E18)
+  metric_key_now_buffers         buffers of ripresa.metric_key_now on L, E11's per-key read (E18)
+  tick_idle_buffers              buffers of an idle tick on L, the metrics job's idle check included,
+                                 every delta folded and the cut published within 10 s
   tick_idle_buffers_growth       that over an idle tick on S
   tick_promote_buffers_per_task  buffers of the tick that promotes 5,000 due tasks, per task
   recovery_overshoot_ms          recovery past a 1 s lease after a killed worker, worst of 3 trials
@@ -91,6 +101,13 @@ GATES = {
     "enqueue_many_buffers_per_task": (True, None),
     "heartbeat_buffers": (True, None),
     "sleep_buffers": (True, None),
+    "metrics_buffers": (True, None),
+    "metrics_buffers_growth": (True, 1.5),
+    "metrics_queue_buffers": (True, None),
+    "metrics_fresh_buffers": (True, None),
+    "metrics_fresh_queue_buffers": (True, None),
+    "demand_buffers": (True, None),
+    "metric_key_now_buffers": (True, None),
     "tick_idle_buffers": (True, None),
     "tick_idle_buffers_growth": (True, 1.5),
     "tick_promote_buffers_per_task": (True, None),
@@ -116,6 +133,48 @@ def claim_p50_ratio(conn_s, conn_l, reps: int = 300) -> float:
 
 def tick_buffers(conn) -> float:
     return call_buffers(conn, "select * from ripresa_v1.tick(null, 100)", None, rollback=False)
+
+
+METRIC_TABLES = (
+    "ripresa.metric_deltas, ripresa.metric_pending, ripresa.metric_key_dir, ripresa.metric_key_cut, "
+    "ripresa.metric_queue_cut, ripresa.metric_published, ripresa.metric_fold"
+)
+
+
+def fold_all(conn) -> int:
+    """Ticks until the metrics job (E18) has folded every delta the backlog wrote and its round is
+    published, then vacuums its tables, so that the scrape and the idle tick are measured in the
+    steady state: nothing unfolded and no dead entries. Returns the ticks it took."""
+    for ticks in range(1, 5001):
+        report = conn.execute("select report from ripresa_v1.tick(null, 1000)").fetchone()[0]
+        left = conn.execute(
+            """select f.phase <> 's' or exists (select 1 from ripresa.metric_deltas as d where d.id >= coalesce(
+                 (select pb.low from ripresa.metric_published as pb order by pb.gen desc limit 1), 0))
+               from ripresa.metric_fold as f where f.id"""
+        ).fetchone()[0]
+        if not left and not (report.get("metrics") or {}).get("more"):
+            conn.execute(f"vacuum (analyze) {METRIC_TABLES}")
+            return ticks
+    raise RuntimeError("the metrics job didn't fold the backlog's deltas in 5,000 ticks")
+
+
+def scrape_buffers(conn) -> dict:
+    """The counts' reads (E18) on one database, every delta folded."""
+    version = conn.execute(
+        "select k.version from ripresa.metric_key_dir as k where k.queue = %s and k.task = 'job'", (claims.QUEUE,)
+    ).fetchone()[0]
+    return {
+        "metrics_buffers": call_buffers(conn, "select * from ripresa_v1.metrics()", None),
+        "metrics_queue_buffers": call_buffers(conn, "select * from ripresa_v1.metrics(%s)", (claims.QUEUE,)),
+        "metrics_fresh_buffers": call_buffers(conn, "select * from ripresa_v1.metrics(null, true, true)", None),
+        "metrics_fresh_queue_buffers": call_buffers(
+            conn, "select * from ripresa_v1.metrics(%s, true, true)", (claims.QUEUE,)
+        ),
+        "demand_buffers": call_buffers(conn, "select * from ripresa_v1.demand(%s)", (claims.QUEUE,)),
+        "metric_key_now_buffers": call_buffers(
+            conn, "select * from ripresa.metric_key_now(%s, 'job', %s)", (claims.QUEUE, version)
+        ),
+    }
 
 
 def expect_states(conn, queue: str, query: str, params, expected: dict) -> None:
@@ -230,6 +289,11 @@ def measure(url_s: str, url_l: str) -> tuple[dict, dict]:
         enqueue_backlog(url, claims.QUEUE, n)
         conn.execute("vacuum (analyze) ripresa.tasks")
         conn.execute("alter table ripresa.tasks set (autovacuum_enabled = off)")
+    # The counts' reads (E18), before anything else writes: the backlog's deltas folded first.
+    folds = {"s": fold_all(s), "l": fold_all(l_)}
+    scrape_s = scrape_buffers(s)
+    numbers.update(scrape_buffers(l_))
+    numbers["metrics_buffers_growth"] = numbers["metrics_buffers"] / scrape_s["metrics_buffers"]
     claim_s = call_buffers(s, claims.CLAIM, claims.claim_params(1))
     numbers["claim_buffers"] = call_buffers(l_, claims.CLAIM, claims.claim_params(1))
     numbers["claim_buffers_growth"] = numbers["claim_buffers"] / claim_s
@@ -324,7 +388,13 @@ def measure(url_s: str, url_l: str) -> tuple[dict, dict]:
     numbers["claim_park_buffers"] = call_buffers(s, claims.CLAIM, limited)
     s.execute(claims.COMPLETE, taken)
     s.execute(claims.COMPLETE, s.execute(claim_one, limited).fetchone())
-    extra = {"promoted": promoted, "claim_buffers_small": claim_s, "tick_idle_buffers_empty": empty_tick}
+    extra = {
+        "promoted": promoted,
+        "claim_buffers_small": claim_s,
+        "tick_idle_buffers_empty": empty_tick,
+        "fold_ticks": folds,
+        "scrape_small": scrape_s,
+    }
 
     numbers["recovery_overshoot_ms"] = recovery_overshoot(s, url_s)
     # Last, so its 3,000 tasks and 2,000 key limits weigh on no other number.
