@@ -303,13 +303,53 @@ circulated between the two lists with both buckets full and no start, for ever (
   order can deadlock; the order fixes which bucket a refusal names, and keeps two transactions from
   each holding one of a task's buckets and both giving up.
 - **`rate_admitted`** (a new `boolean not null default false` on `tasks`, with a partial index
-  `tasks_rate_admitted (queue, flow_key) where rate_admitted`) marks a task its rate buckets
-  admitted. A bucket's room counts the rate-admitted tasks under it: the queue's bucket the
-  queue's (an index prefix), the key's those of its key (one exact probe), each a bounded count of
-  at most `least(burst, 1000) + 1` rows, a saturated count meaning no room (conservative, as
-  `flow_admit`'s count). One admission so charges every bucket the task is under, whichever list
-  it waited in. `held_by` keeps slice 5's meaning: the limit a held task waits for, or the slot
-  limit that admitted a ready one. The claim that makes the attempt clears `rate_admitted`.
+  `tasks_rate_admitted (queue, flow_key) where rate_admitted and state in ('ready', 'held')`)
+  marks a task its rate buckets admitted. A bucket's room counts the rate-admitted tasks under it
+  in the admission-bearing states, `ready` (claimable) and `held` (by a slot limit, which keeps
+  the marker): the queue's bucket the queue's (an index prefix), the key's those of its key (one
+  exact probe), each a bounded count of at most `least(burst, 1000) + 1` rows **of that index**,
+  with the index's own predicate in the count's `where`, so a finished, running or waiting row is
+  never in the scan and can't use up its limit (not a filter after the bounded scan); a saturated
+  count means no room (conservative, as `flow_admit`'s count). One admission so charges every
+  bucket the task is under, whichever list it waited in. `held_by` keeps slice 5's meaning: the
+  limit a held task waits for, or the slot limit that admitted a ready one.
+- **Only a live task holds room** (Astra's B2: round 2 indexed `where rate_admitted` and cleared
+  it only at a rate park and a start, so a cancelled admitted task charged its buckets for ever: a
+  full burst-1 bucket showed room 0 after `cancel`). The marker is true only in `ready` and `held`,
+  enforced by a constraint, `tasks_rate_admitted_live check (not rate_admitted or state in
+  ('ready', 'held'))` (as `tasks_cancel_request_whole` enforces a request's fields,
+  `410_tick_running.sql`): every writer that moves a task out of those states clears it in the
+  same `UPDATE`, and one that forgets fails with `23514` at its first test instead of leaking room.
+  The state predicate on the index and the clears are each sufficient for the count; both are
+  kept, the clears so that a task coming back to `ready` (resume) never returns admitted, which
+  would let admissions exceed the burst (`AdmittedWithinBurst`). A slot hold keeps it
+  (`ready` → `held` stays in the set). The writers of `main` (`sql/ripresa`) that can move an
+  admitted task out of `ready`/`held`, and what each does:
+  - the start, `claim` (`200_claim.sql:261`): clears it (round 2), with `held_by`;
+  - the park, `claim` (`200_claim.sql:255`): a rate park clears it, a slot park keeps it (round 2);
+  - the claim's deadline failure of a ready head (`200_claim.sql:231`, T18 before a start):
+    clears it;
+  - `cancel` (`950_admin.sql:176`, ready or held → `cancelled`): clears it;
+  - the cascade's `cancel_rows` (`530_wait_jobs.sql:258`, a child not running → `cancelled`):
+    clears it;
+  - the `deadlines` job's `deadline_rows` (`420_tick_deadlines.sql:11`, ready or held →
+    `failed`): clears it;
+  - `quarantine_row` (`400_tick.sql:425`, any state → `quarantined`, T13): clears it;
+  - a waiting parent's quarantine for a missing child (`500_waits.sql:315`): its task is
+    `waiting`, where the marker is already false (cleared at the start), but the update names no
+    state, so it clears it too;
+  - excluded by state, no change: `leave_running` (`300_leases.sql:83`), `running`'s moves
+    (`410_tick_running.sql:125`) and `continue_as_new` (`520_children.sql:379`) leave `running`,
+    whose marker the start cleared; `resume` (`950_admin.sql:225`), promote
+    (`405_tick_promote.sql:20`), a wait's resolution (`500_waits.sql:261`, `530_wait_jobs.sql:81`)
+    and slice 5's admissions (`750_flow.sql:257`, `760_flow_tick.sql:38`) enter or stay in
+    `ready`, from states where it is false or keeping it; retention (`430_tick_retention.sql:149`)
+    and purge (`435_purge.sql`) delete finished rows, whose marker is false; `rerun` and
+    `continue_as_new`'s fresh run start at the default false.
+  A future writer out of `ready`/`held` (an administrative move of queue or key, say) clears it
+  the same way; the constraint makes forgetting a test failure. The constraint is added `not
+  valid` with the column and validated by the upgrade's batch step (E17), so adding it doesn't scan
+  `tasks` under an exclusive lock.
 - **Joint admission.** A held task is admitted only when each of its buckets has room, and the
   admission takes that room in all of them at once: the admitter holds every one of the task's
   buckets (shard 0 of each, in lock order) and sets `rate_admitted` (and `state = 'ready'`) in one
@@ -378,7 +418,15 @@ hold episode, one `held_due` write. `rate_admitted` adds one bounded probe of
 - *All of a queue's held tasks on its own bucket*, admitting those whose key has room: the walk
   reads past every task of a slow key (a million behind one empty key).
 - *A counter of admitted tasks on the bucket row*: a cancelled admitted task would have to lock
-  the bucket to decrement it, or leave it too high for ever; the indexed count needs no repair.
+  the bucket to decrement it, or leave it too high for ever. The indexed count needs no bucket
+  lock at an exit: its index predicate drops the row when the state changes, and the exit's own
+  `UPDATE` clears the marker.
+- *An index `where rate_admitted` filtered by state after the bounded scan* (round 2 plus a
+  filter): finished rows that kept the marker fill the scan's `least(burst, 1000) + 1` rows, and the
+  count saturates with no live admitted task.
+- *Clearing the marker by a trigger on `tasks`* when the state leaves `ready`/`held`: no writer
+  could forget, but every update of `tasks` (the hot path's included) would run it; the
+  constraint costs a comparison and names the writer that forgot.
 
 ## 4. Isolation and the Snapshots rule
 
@@ -544,7 +592,7 @@ enqueue's unlocked hold, and the three admission paths.
   slot refusal touches no bucket), changes of the settings (section 1's transient), and two buckets
   (`FlowRatesJoint`, below).
 
-`specs/FlowRatesJoint.tla` (12 checks) models section 3a: the queue's bucket and a key's, keyed
+`specs/FlowRatesJoint.tla` (16 checks) models section 3a: the queue's bucket and a key's, keyed
 tasks under both and a keyless task under the queue's only; a claim locks its buckets one step at a
 time in lock order (`SKIP LOCKED`: one locked releases the others and leaves the head ready), then
 decides all or nothing; joint admission by the job at a bucket's due time (with the move to the
@@ -556,18 +604,27 @@ bucket's witness rule is `FlowRates`').
   under it), `TokensBounded`, `AdmittedWithinBurst` (rate-admitted tasks under a bucket never more
   than its burst), and in `FlowRatesJointLive` (B1's shape: four keyed tasks, queue `T` 1 and key
   `T` 2, burst 1 each, both spent at the start, the clock never stopping) `HeldEventuallyRuns` and
-  `HeldUnderBothRuns`.
+  `HeldUnderBothRuns`. **Exits** (B2): `Leave` moves a task of `Exits` from ready, held or
+  admitted to a final state before its start (a cancellation, a deadline failure, a quarantine),
+  clearing `rate_admitted`, and a room counts marked tasks in an admission-bearing state only;
+  `FlowRatesJoint` lets t1 leave, and `FlowRatesJointExit` (B2's shape: two keyed tasks, burst 1
+  each, both spent, t1 may leave) checks `HeldEventuallyRuns`, `HeldUnderBothRuns` and
+  `FullBucketAdmits` (a held task whose buckets are all full is admitted) for t2.
 - **Witnesses:** both buckets holding tasks at once, a keyed task admitted, a task held by the
   key's bucket, a keyless task starting while the key's bucket holds tasks, the job due to move a
-  task to the bucket without room (`NeverMoveDue`, also in the Live configuration), and each
-  bucket's bound reached exactly.
+  task to the bucket without room (`NeverMoveDue`, also in the Live configuration), each
+  bucket's bound reached exactly, and an admitted task leaving before its start
+  (`NeverLeftAdmitted`, also in `FlowRatesJointExit`).
 - **Broken variants, each caught:** `FlowRatesJointOneBucket` (round 1's rule: admission by the
   holding bucket alone, room counted by `held_by`, no overtaking per bucket) → `HeldUnderBothRuns`:
   TLC's counterexample is B1's circulation, both buckets full (`tat` 0 at time 2), a task admitted
   by the queue's bucket parked on the key's and admitted there, then parked on the queue's, for
   ever, with no start; `FlowRatesJointTrust` (an admitted task starts without its buckets' check)
   → `StartsWithinRateK`: the job admits a keyed task and clears `held_due`, a ready task takes the
-  key's token, and the admitted one starts too.
+  key's token, and the admitted one starts too; `FlowRatesJointKeepMarker` (round 2's marker: kept
+  on exit and counted `where rate_admitted`) → `FullBucketAdmits`: TLC's counterexample is
+  Astra's, both buckets full (`tat` 0 at time 2), t1 admitted and cancelled with its marker, t2
+  held for ever with room 0.
 
 ## 8. Visibility
 
@@ -642,6 +699,20 @@ bucket's witness rule is `FlowRates`').
     queue's next held task of another key is admitted at once; a jointly admitted task under a
     slot limit that holds tasks is parked on the slot with `rate_admitted` kept, and starts
     when the slot admits it without being parked by the buckets;
+    - only a live task holds room (Astra's B2; each fails on round 2's `where rate_admitted`
+    index with no clear at the exit, the next task staying held): a queue with `rate_limit` 1 a
+    second, burst 1, and two tasks A and B, A admitted (`rate_admitted`, `ready`) and B held,
+    the bucket full; then, each in a test of its own, A **cancelled** (`cancel`), A failed by its
+    **start deadline** before a claim (the `deadlines` job at `fake_now` past it; and once by the
+    claim that finds the ready head past it), A **quarantined** (`quarantine_row` from a forced
+    maintenance error, as the tick tests do), and, under a slot limit that holds A on its slot
+    with the marker kept, A cancelled while `held`: each time A's row has `rate_admitted` false,
+    the bucket's room is 1, and the next `tick` admits B, which `claim` starts; the room count's
+    plan reads `tasks_rate_admitted` with the state predicate (no filter on a wider scan), and
+    with 1,001 finished tasks that once carried the marker (made through those exits) beside a
+    live admitted one, the count is 1; an `UPDATE` that sets a task with the marker `cancelled`
+    without clearing it fails with `23514`; A resumed after its cancellation is `ready` with the
+    marker false and is parked or admitted again like any new task (B keeps its admission);
   - isolation: a claim at REPEATABLE READ whose snapshot predates another's take raises `40001`, at
     READ COMMITTED it decides from the new `tat`; `put_queue` changing a rate at REPEATABLE READ
     succeeds and the next claim uses it;
@@ -692,7 +763,7 @@ One builder, flow control's owner (files `750`–`799`), three rounds, each revi
 
 | Round | Files | What | Tests |
 |---|---|---|---|
-| 1: the bucket and the claim | `sql/ripresa/780_flow_rates.sql` (new: `flow_rates`, its shards, `tasks.rate_admitted` and `tasks_rate_admitted`, the take over every bucket, the park, path 2's joint admission), `755_flow_claim.sql` (`flow_claim` calls the take after the slots), `100_queues.sql` (the six options and columns; outside 750–799, 30 lines, agreed with the queue's owner), `200_claim.sql` (outside 750–799, about 15 lines, agreed with the hot path's owner: the dispatch predicate, rate settings plumbed to `flow_claim`, `rate_admitted` at the park and the start; below) | sections 1, 2, 3a, 4, 5 | rates.e2e.ts's burst, spending, isolation, both-limits, rate-only, hot-key; claims' plan guard |
+| 1: the bucket and the claim | `sql/ripresa/780_flow_rates.sql` (new: `flow_rates`, its shards, `tasks.rate_admitted` and `tasks_rate_admitted`, the take over every bucket, the park, path 2's joint admission), `755_flow_claim.sql` (`flow_claim` calls the take after the slots), `100_queues.sql` (the six options and columns; outside 750–799, 30 lines, agreed with the queue's owner), `200_claim.sql` (outside 750–799, about 15 lines, agreed with the hot path's owner: the dispatch predicate, rate settings plumbed to `flow_claim`, `rate_admitted` at the park and the start; below), and the exits that clear `rate_admitted` (outside 750–799, one assignment in each existing `UPDATE`, agreed with each file's owner: `200_claim.sql`'s deadline failure, `950_admin.sql`'s `cancel`, `530_wait_jobs.sql`'s `cancel_rows`, `420_tick_deadlines.sql`, `400_tick.sql`'s `quarantine_row`, `500_waits.sql`'s missing-child quarantine; section 3a) | sections 1, 2, 3a, 4, 5 | rates.e2e.ts's burst, spending, isolation, both-limits, rate-only, live room, hot-key; claims' plan guard |
 | 2: holding and admission | `760_flow_tick.sql` (path 1's joint admission and moves, path 3 in the visit, the due time, retiring buckets of removed settings), `755_flow_claim.sql` (`flow_enqueue_hold` reads `held_due`), `770_flow_status.sql` | section 3 | held, admission, no overtaking, stranding, removal, idle tick; FlowRates against the SQL |
 | 3: visibility, SDKs, CLI, the Done-when | `770_flow_status.sql`, E18's `explain` (with its owner), `sdk/python`, `sdk/typescript`, the CLI, doctor, `bench/flow_rates.py`, rates-heavy.e2e.ts | sections 8 to 10 | the heavy run's numbers; both SDKs' option tests |
 
@@ -711,7 +782,8 @@ rate-only queue):
   rate-only task holds no slot, so its end runs no free;
 - the park's update sets `rate_admitted = rate_admitted and the park is a slot limit's` (a rate
   park clears it, a slot park keeps it: section 3a); `flow_claim` returns which kind parked;
-- the start's update clears `rate_admitted` with `held_by`.
+- the start's update clears `rate_admitted` with `held_by`;
+- the claim's deadline failure of a ready head (T18) clears `rate_admitted` (section 3a's exits).
 
 Each round updates the contract's "Flow control (E09)" (the draft paragraph becomes the section
 "Rate limits" inside it), `docs/spec/state-machine.md` (T20's reason `rate`, T21 by a bucket), I7's

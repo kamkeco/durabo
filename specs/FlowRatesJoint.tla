@@ -19,21 +19,31 @@
 (* tasks without one (path 3). The take checks every bucket and writes all  *)
 (* or none, so each bucket keeps FlowRates' bound on its own starts.        *)
 (*                                                                         *)
+(* "admitted" is a ready task with rate_admitted set; a slot hold, which    *)
+(* keeps the marker, isn't modelled (no slots here). Leave: a task of Exits *)
+(* leaves ready, held or admitted before its start for a final state (a     *)
+(* cancellation, a deadline failure, a quarantine), which clears the marker; *)
+(* a room counts only the marked tasks in an admission-bearing state (B2).  *)
+(*                                                                         *)
 (* Broken variants: OneBucketAdmits (round 1: admission by the holding      *)
 (* bucket alone, room counted by held_by, and no overtaking per bucket: a  *)
 (* task one bucket admitted is parked on the other; Astra's B1 trace, held  *)
 (* tasks circulating with both buckets full and no start; liveness),        *)
 (* TrustAdmission (an admitted task starts without its buckets' check, as   *)
 (* if admission had reserved the token; a token taken meanwhile breaks the *)
-(* bound).                                                                 *)
+(* bound), KeepMarkerOnExit (round 2: a task that leaves keeps the marker, *)
+(* and room counts every marked task, "where rate_admitted": its room is   *)
+(* charged for ever, and a held task beside a full bucket is never         *)
+(* admitted; Astra's B2; liveness).                                        *)
 (***************************************************************************)
 EXTENDS Naturals, FiniteSets
 
 \* Watched: the tasks the liveness properties name (all of them, or one of tasks that are
 \* symmetric in the configuration, which TLC's liveness checker can afford). MaxAborts: claims
 \* that die mid-transaction, at most (crashes are finite).
+\* Exits: the tasks that may leave before their start (Leave).
 CONSTANTS Tasks, Keyed, Claimers, TQ, TK, BQ, BK, Spent, MaxTime, MaxAttempts, MaxAborts,
-          Live, Enqueues, Watched, OneBucketAdmits, TrustAdmission
+          Live, Enqueues, Watched, Exits, OneBucketAdmits, TrustAdmission, KeepMarkerOnExit
 
 NONE == 999
 Bkts == {"q", "k"}
@@ -56,9 +66,16 @@ NextDue(b, x, t) == Max(t + 1, IF x > (B(b) - 1) * T(b) THEN x - (B(b) - 1) * T(
 
 Held == {j \in Tasks : st[j] = "held"}
 HeldBy(b) == {j \in Held : hb[j] = b}
+\* Gone: final before a start: "left" not admitted, "leftcleared" admitted with the marker cleared,
+\* "leftmarked" admitted with it kept (KeepMarkerOnExit).
+Gone == {"left", "leftcleared", "leftmarked"}
+\* rate_admitted: an admitted task's, and (KeepMarkerOnExit) one that left admitted kept it.
+Marked(j) == st[j] \in {"admitted", "leftmarked"}
+\* The tasks a room counts: marked and admission-bearing; KeepMarkerOnExit, every marked one.
+Counted(j) == Marked(j) /\ (KeepMarkerOnExit \/ st[j] = "admitted")
 \* The admitted tasks a bucket's room counts: those under it (joint); round 1, those it admitted.
 AdmittedUnder(b) ==
-  {j \in Tasks : st[j] = "admitted" /\ IF OneBucketAdmits THEN hb[j] = b ELSE b \in Under(j)}
+  {j \in Tasks : Counted(j) /\ IF OneBucketAdmits THEN hb[j] = b ELSE b \in Under(j)}
 \* The tasks of a set an admission charges to bucket b.
 Share(S, b) == {j \in S : IF OneBucketAdmits THEN hb[j] = b ELSE b \in Under(j)}
 Busy == {ctask[c] : c \in {d \in Claimers : pc[d] # "idle"}}
@@ -72,7 +89,8 @@ Forget(c) ==
 
 TypeOK ==
   /\ now \in 0..MaxTime
-  /\ st \in [Tasks -> {"new", "enqueuing", "ready", "held", "admitted", "running", "done"}]
+  /\ st \in [Tasks -> {"new", "enqueuing", "ready", "held", "admitted", "running", "done",
+                      "left", "leftcleared", "leftmarked"}]
   /\ hb \in [Tasks -> Bkts]
   /\ att \in [Tasks -> 0..MaxAttempts]
   /\ lk \in [Bkts -> Claimers \cup {"none"}]
@@ -189,6 +207,18 @@ End(j) ==
         /\ st' = [st EXCEPT ![j] = "ready"]
   /\ UNCHANGED <<now, tat, due, hb, att, sq, sk, lk, pc, ctask, cread, cdue, eread, aborts>>
 
+\* A task leaves ready, held or admitted before its start, for a final state: a cancellation, a
+\* deadline failure before the start, a quarantine. The writer locks the task row, so not while a
+\* claim holds it (it waits). It clears rate_admitted; KeepMarkerOnExit keeps it. A held task's
+\* bucket keeps its due time, which the job clears when the bucket holds nothing.
+Leave(j) ==
+  /\ j \in Exits
+  /\ st[j] \in {"ready", "held", "admitted"}
+  /\ j \notin Busy
+  /\ st' = [st EXCEPT ![j] = IF st[j] # "admitted" THEN "left"
+                             ELSE IF KeepMarkerOnExit THEN "leftmarked" ELSE "leftcleared"]
+  /\ UNCHANGED <<now, tat, due, hb, att, sq, sk, lk, pc, ctask, cread, cdue, eread, aborts>>
+
 \* Enqueue (T01): reads its buckets' due times without a lock, then commits the task held by the
 \* first of them (lock order) that showed one, or ready.
 Enqueue1(j) ==
@@ -261,7 +291,7 @@ Tick ==
   /\ UNCHANGED <<st, hb, att, sq, sk, lk, pc, ctask, cread, cdue, eread, aborts>>
 
 Finished ==
-  /\ \A j \in Tasks : st[j] = "done"
+  /\ \A j \in Tasks : st[j] \in {"done"} \cup Gone
   /\ \A c \in Claimers : pc[c] = "idle"
   /\ UNCHANGED vars
 
@@ -272,7 +302,7 @@ OutOfTime ==
 Next ==
   \/ \E c \in Claimers : Abort(c) \/ LockNext(c) \/ Decide(c)
   \/ \E c \in Claimers, j \in Tasks : Begin(c, j)
-  \/ \E j \in Tasks : End(j) \/ Enqueue1(j) \/ Enqueue2(j)
+  \/ \E j \in Tasks : End(j) \/ Enqueue1(j) \/ Enqueue2(j) \/ Leave(j)
   \/ \E b \in Bkts : JobDue(b) \/ JobVisit(b)
   \/ Tick \/ Finished \/ OutOfTime
 
@@ -305,7 +335,11 @@ TokensBounded == \A b \in Bkts : Tokens(b, tat[b], now) \in 0..B(b)
 AdmittedWithinBurst == \A b \in Bkts : Cardinality(AdmittedUnder(b)) <= B(b)
 
 \* Liveness (Live configurations, where the clock never stops).
-HeldEventuallyRuns == \A j \in Watched : (st[j] = "held") ~> (st[j] \in {"running", "done"})
+HeldEventuallyRuns == \A j \in Watched : (st[j] = "held") ~> (st[j] \in {"running", "done"} \cup Gone)
+\* B2's property: a held task whose every bucket is full is admitted (or runs, or leaves).
+FullBucketAdmits ==
+  \A j \in Watched :
+    (st[j] = "held" /\ \A b \in Under(j) : Tokens(b, tat[b], now) = B(b)) ~> (st[j] # "held")
 \* B1's property: a task held under both buckets runs once both have tokens.
 HeldUnderBothRuns ==
   \A j \in Keyed \cap Watched :
@@ -327,6 +361,8 @@ NeverMoveDue ==
       IN /\ HeldBy(b) = {i} /\ due[b] # NONE /\ due[b] <= now
          /\ \A x \in Bkts : lk[x] = "none"
          /\ Room(b) > 0 /\ \E x \in Under(i) : Room(x) <= 0)
+\* An admitted task leaves before its start (B2's exit).
+NeverLeftAdmitted == \A j \in Tasks : st[j] # "leftcleared"
 NeverRateBoundQ == ~(\E a \in 0..now : \E b \in a..now : b > a /\ StartsIn(sq, a, b) * TQ = (b - a) + BQ * TQ)
 NeverRateBoundK == ~(\E a \in 0..now : \E b \in a..now : b > a /\ StartsIn(sk, a, b) * TK = (b - a) + BK * TK)
 =============================================================================
