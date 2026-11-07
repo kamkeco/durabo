@@ -50,6 +50,48 @@ export async function stored(r: Runner, taskId: string, log: string): Promise<Ar
   return rows.map((row) => [Number(row.position), row.value]);
 }
 
+export interface StreamAppended {
+  status: string;
+  first_position: string | null;
+  last_position: string | null;
+}
+
+export interface Chunk {
+  position: string;
+  run: number;
+  seq: number;
+  epoch: string;
+  try: number;
+  value: unknown;
+  created_at: Date;
+  first_position: string;
+}
+
+export const STREAM_APPEND_SQL = 'select * from ripresa_v1.stream_append($1, $2, $3, $4, $5, $6::jsonb)';
+
+export function streamArgs(l: Lease, seq: number, tryNo: number, chunks: unknown[]): unknown[] {
+  return [l.task_id, l.epoch, l.lease_token, seq, tryNo, JSON.stringify(chunks)];
+}
+
+/** stream_append; bigint positions arrive as strings. */
+export function streamAppend(r: Runner, l: Lease, seq: number, tryNo: number, chunks: unknown[]): Promise<StreamAppended> {
+  return r.one<StreamAppended>(STREAM_APPEND_SQL, streamArgs(l, seq, tryNo, chunks));
+}
+
+export function streamRead(r: Runner, taskId: string, after = -1, limit = 100): Promise<Chunk[]> {
+  return r.query<Chunk>('select * from ripresa_v1.stream_read($1, $2, $3)', [taskId, after, limit]);
+}
+
+/** The stream's stored chunks as [position, value], and its head (null when it never streamed). */
+export async function streamStored(r: Runner, taskId: string): Promise<{ chunks: Array<[number, unknown]>; head: number | null }> {
+  const rows = await r.query<{ position: string; value: unknown }>(
+    'select position, value from ripresa.stream_chunks where task_id = $1 order by position',
+    [taskId],
+  );
+  const h = await r.query<{ n: string }>('select next_position as n from ripresa.stream_heads where task_id = $1', [taskId]);
+  return { chunks: rows.map((row) => [Number(row.position), row.value]), head: h[0] ? Number(h[0].n) : null };
+}
+
 /** Rows of a task in each of the log tables. */
 export async function logRows(r: Runner, taskId: string): Promise<{ entries: number; logs: number; counts: number | null }> {
   return r.one(
