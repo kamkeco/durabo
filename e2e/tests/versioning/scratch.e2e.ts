@@ -82,6 +82,38 @@ async function dropPair(pair: Pair): Promise<void> {
   rmSync(pair.dir, { recursive: true, force: true });
 }
 
+// Round 1h (round 1g's B4): the owner holds the guardian from the moment spawn returns, so a start
+// that fails after it (guardian.pid's write, or the first server's start) stops it before rejecting.
+for (const failure of ['pidfile', 'start'] as const) {
+  const what = failure === 'pidfile' ? "guardian.pid's write fails (ENOSPC) after its guardian listens" : "the answer to the first server's start is lost (the connection reset once the server runs)";
+  test(`E11 engine round 1h (round 1g's B4): when ${what}, startScratchPrimary rejects with its guardian and servers exited and its directory removed, while the owner lives on`, { timeout: 240_000, skip: skipWithoutPg(BIN) }, async ({ procs }) => {
+    const owner = await procs.node('scratch-owner', OWNER, [`${failure}-fails`], { env: { RIPRESA_E2E_PG_BIN: BIN }, ready: /^rejected /, readyTimeoutMs: 200_000 });
+    const out = owner.output('out');
+    const made = [...out.matchAll(/^made (\S+)$/gm)].map((m) => m[1] as string);
+    const pids = (name: string): number[] => [...out.matchAll(new RegExp(`^${name} (\\d+)$`, 'gm'))].map((m) => Number(m[1]));
+    const guardians = pids('guardian');
+    try {
+      expect(out).toMatch(failure === 'pidfile' ? /^rejected injected ENOSPC writing guardian\.pid$/m : /^rejected injected ECONNRESET answering the first start$/m);
+      expect(made).toHaveLength(1);
+      expect(guardians).toHaveLength(1);
+      if (failure === 'start') expect(pids('postmaster')).toHaveLength(1);
+      // Right after the rejection, its owner still running.
+      expect({
+        owner: owner.exitStatus,
+        guardian: guardians.map(alive),
+        postmaster: pids('postmaster').map(alive),
+        directory: made.filter((dir) => existsSync(dir)),
+      }).toEqual({ owner: undefined, guardian: [false], postmaster: pids('postmaster').map(() => false), directory: [] });
+    } finally {
+      // At 18f11414 the guardian lives on until its owner exits: its stdin's EOF tears it down.
+      await owner.kill().catch(() => {});
+      await waitUntil(() => (guardians.some(alive) ? undefined : true), 'the guardian gone', { timeoutMs: 30_000 }).catch(() => {});
+      for (const dir of made) rmSync(dir, { recursive: true, force: true });
+    }
+  });
+}
+
+
 const gone = (pair: Pair): boolean => !existsSync(pair.dir) && pair.pids.every((pid) => !alive(pid));
 
 interface Swept {

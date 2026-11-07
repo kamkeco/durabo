@@ -43,12 +43,18 @@ interface Guardian {
   readonly exited: Promise<void>;
 }
 
+/** How long the guardian has to print `ready`, and to exit once its stdin ends, before it's killed. */
+const GUARDIAN_READY_MS = 60_000;
+const GUARDIAN_STOP_MS = 90_000;
+
 /**
- * Starts the guardian of `dir` and returns it once it listens on its socket: detached, so in a
- * session of its own, which a signal to the owner's process group misses, and unref'd (its stdin
- * pipe too), so the owner can exit.
+ * Spawns the guardian of `dir` and returns its handle at once (round 1h, round 1g's B4): from the
+ * moment spawn returns, the caller owns it, and every later step that can throw or time out (its
+ * readiness, guardian.pid, the port, initdb, the configuration files, the servers' starts) is in
+ * the caller's `try`, whose failure path is stopGuardian. Detached, so in a session of its own,
+ * which a signal to the owner's process group misses. A spawn that throws starts nothing.
  */
-async function startGuardian(dir: string, bin: string): Promise<Guardian> {
+function spawnGuardian(dir: string, bin: string): Guardian {
   socketPath(dir); // A path too long for a socket fails here, before anything starts.
   const child = spawn(process.execPath, [GUARDIAN, dir, bin], { detached: true, stdio: ['pipe', 'pipe', 'ignore'] });
   const exited = new Promise<void>((settle) => {
@@ -56,36 +62,58 @@ async function startGuardian(dir: string, bin: string): Promise<Guardian> {
     child.once('error', () => settle());
   });
   child.stdin?.on('error', () => {});
+  return { child, exited };
+}
+
+/**
+ * Waits until the guardian of `dir` listens on its socket (its `ready` line), up to
+ * GUARDIAN_READY_MS; then unrefs it (its stdin pipe too), so the owner can exit, and writes the
+ * test-only guardian.pid. Throws when it exits or fails first, or doesn't get ready in time: the
+ * caller then stops it, as for any failure after the spawn.
+ */
+async function guardianListening(guardian: Guardian, dir: string): Promise<void> {
+  const { child } = guardian;
   await new Promise<void>((listening, failed) => {
     let out = '';
+    const timer = setTimeout(() => failed(new Error(`the scratch guardian of ${dir} didn't listen within ${GUARDIAN_READY_MS / 1000} s: ${out.trim()}`)), GUARDIAN_READY_MS);
+    const settle = (outcome: () => void): void => {
+      clearTimeout(timer);
+      outcome();
+    };
     child.stdout?.setEncoding('utf8');
     child.stdout?.on('data', (chunk: string) => {
       out += chunk;
-      if (/^ready$/m.test(out)) listening();
+      if (/^ready$/m.test(out)) settle(listening);
     });
-    child.once('error', failed);
-    child.once('exit', (code, signal) => failed(new Error(`the scratch guardian of ${dir} exited (${String(code ?? signal)}) before it listened: ${out.trim()}`)));
+    child.once('error', (error) => settle(() => failed(error)));
+    child.once('exit', (code, signal) => settle(() => failed(new Error(`the scratch guardian of ${dir} exited (${String(code ?? signal)}) before it listened: ${out.trim()}`))));
   });
   child.stdout?.destroy();
   child.unref();
   (child.stdin as Socket | null)?.unref();
   writeFileSync(join(dir, GUARDIAN_FILE), `${String(child.pid)}\n`);
-  return { child, exited };
 }
 
 /**
  * Ends the guardian's stdin, which tears down (its servers stopped, the directory removed), and
- * waits for it to exit: up to 90 s.
+ * waits for it to exit: up to GUARDIAN_STOP_MS, after which it's killed through its handle (its
+ * servers, if any still run, then stop by themselves once the caller removes the directory). For a
+ * guardian in any state: before or after its readiness, or already gone.
  */
 async function stopGuardian(guardian: Guardian): Promise<void> {
-      const { child } = guardian;
-      child.ref();
-      (child.stdin as Socket | null)?.ref();
-      child.stdin?.end();
-      await Promise.race([guardian.exited, delay(90_000, undefined, { ref: false })]);
-      // Nothing of it may keep this process alive now.
-      child.stdin?.destroy();
-      child.unref();
+  const { child } = guardian;
+  child.ref();
+  (child.stdin as Socket | null)?.ref();
+  child.stdout?.destroy();
+  child.stdin?.end();
+  const exited = await Promise.race([guardian.exited.then(() => true), delay(GUARDIAN_STOP_MS, false, { ref: false })]);
+  if (!exited) {
+    child.kill('SIGKILL');
+    await Promise.race([guardian.exited, delay(10_000, undefined, { ref: false })]);
+  }
+  // Nothing of it may keep this process alive now.
+  child.stdin?.destroy();
+  child.unref();
 }
 
 /** One request to the guardian of `dir` over its socket, and its answer. */
@@ -212,8 +240,11 @@ export async function startScratchPrimary(bin: string | undefined): Promise<Scra
   // Every step after mkdtemp is in here, freePort's too (round 1f's B2: a port it couldn't have
   // left the directory behind).
   try {
-    // The guardian before anything else goes into the directory (round 1g).
-    guardian = await startGuardian(dir, bin);
+    // The guardian before anything else goes into the directory (round 1g), and held from the
+    // moment spawn returns (round 1h): a failure from here on, its readiness and guardian.pid
+    // included, goes through `stop`.
+    guardian = spawnGuardian(dir, bin);
+    await guardianListening(guardian, dir);
     const port = await freePort();
     writeFileSync(join(dir, 'password'), 'ripresa\n');
     await run(bin, 'initdb', ['-D', data, '-U', 'ripresa', `--pwfile=${join(dir, 'password')}`, '--auth-local=trust', '--auth-host=scram-sha-256', '-E', 'UTF8', '--no-sync', '--no-instructions']);
