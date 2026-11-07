@@ -5,19 +5,21 @@
 -- one (T21), but a claim that parked a task while a slot was freeing commits after the freer looked
 -- (FlowSlots!NeverStranded), and so does a claim that found no token because another claim had it
 -- locked and then rolled back. So the job visits the limits that hold tasks, at most 100 a call,
--- from where it stopped, and admits as many as each has free tokens beyond the tasks it admitted
--- that no claim has taken yet; the tasks of a limit that no longer exists are all admitted. A visit
--- costs two index probes for a limit without room, and limits without room cost a call no more
--- however many there are: a round of the visit takes a call per 100 of them. Before the visit it
+-- from where it stopped, and admits as many as each has room for (flow_room: free tokens minus
+-- owed rows minus the tasks it admitted that no claim has taken yet); the tasks of a limit that no
+-- longer exists are all admitted. A visit costs three index probes for a limit without room, and
+-- limits without room cost a call no more however many there are: a round of the visit takes a call per 100 of them. Before the visit it
 -- pays the debts claims left (flow_pay_debts); after it, it sweeps the rows of removed limits
 -- (flow_sweep_removed), takes a step of each establishing pass of an admission count
 -- (765_flow_count.sql), and folds each queue's outstanding-count rows into one.
 
 -- Where the visit of the limits stopped: the last limit id done, -1 to start over; where the
 -- payment of debts and the sweep of removed limits stopped, likewise; and where the fold of the
--- count rows stopped: the last queue done, '' to start over.
+-- count rows stopped: the last queue done, '' to start over. active: whether put_queue ever set a
+-- flow setting (flow_configure sets it once and nothing clears it); until then the job exits at once.
 create table ripresa.flow_sweep (
   one boolean primary key default true check (one),
+  active boolean not null default false,
   after_key bigint not null default -1,
   paid_after bigint not null default -1,
   swept_after bigint not null default -1,
@@ -163,17 +165,26 @@ begin
 end $$;
 
 -- Folds the outstanding-count rows of queues with several into one, taking only rows it can lock
--- at once: up to 100 queues a call, from where the last call stopped. Returns the rows removed.
-create function ripresa.flow_fold_counts() returns int
+-- at once: up to 100 queues a call, from where the last call stopped, and up to 1,000 rows a queue
+-- (a producer under REPEATABLE READ or SERIALIZABLE adds a row a call: flow_count_add). A queue
+-- whose batch was full may have more (review S1 of slice 4: producers can add rows faster than one
+-- batch a tick): the next call starts at the first such queue, and o_more makes tick due again now
+-- (rule e), so the fold keeps up with the producers and the rows admission sums stay about one
+-- batch a queue. Returns the rows removed.
+create function ripresa.flow_fold_counts(out o_folded int, out o_more boolean)
 language plpgsql
 as $$
 declare
   v_queue text := (select s.fold_after from ripresa.flow_sweep as s where s.one);
+  v_prev text;
+  v_resume text;
   v_rows tid[];
   v_sum bigint;
-  v_folded int := 0;
 begin
+  o_folded := 0;
+  o_more := false;
   for i in 1 .. 100 loop
+    v_prev := v_queue;
     select c.queue into v_queue from ripresa.flow_counts as c where c.queue > v_queue
     order by c.queue limit 1;
     if not found then
@@ -183,17 +194,21 @@ begin
     if (select count(*) from (select 1 from ripresa.flow_counts as c where c.queue = v_queue limit 2) as x) > 1 then
       select array_agg(x.ctid), sum(x.n) into v_rows, v_sum from (
         select c.ctid, c.n from ripresa.flow_counts as c where c.queue = v_queue
-        order by c.queue, c.id limit 100 for update skip locked) as x;
+        order by c.queue, c.id limit 1000 for update skip locked) as x;
       if cardinality(v_rows) > 1 then
         update ripresa.flow_counts as c set n = v_sum where c.ctid = v_rows[1];
         delete from ripresa.flow_counts as c where c.ctid = any (v_rows[2:]);
-        v_folded := v_folded + cardinality(v_rows) - 1;
+        o_folded := o_folded + cardinality(v_rows) - 1;
+      end if;
+      if cardinality(v_rows) >= 1000 and not o_more then
+        o_more := true;
+        v_resume := v_prev;
       end if;
     end if;
   end loop;
+  v_queue := coalesce(v_resume, v_queue);
   -- Written only when it moved, so an idle tick writes nothing here.
   update ripresa.flow_sweep as s set fold_after = v_queue where s.one and s.fold_after <> v_queue;
-  return v_folded;
 end $$;
 
 -- Every statement probes by id or an index head, on generic plans (contract section 8, rule g).
@@ -209,14 +224,15 @@ declare
   v_after bigint;
   v_key bigint;
   v_room int;
-  v_admitted int;
   v_clear boolean := ripresa.tick_deferred_next(40) is null;
   v_pass int := 0;
   v_done boolean := false;
   v_swept int;
   v_count record;
+  v_fold record;
   v_visits int := 0;
   v_paid int;
+  v_active boolean;
 begin
   if not ripresa.tick_lock(40) then
     return ripresa.tick_skipped(ripresa.tick_deferred_next(40));
@@ -224,7 +240,21 @@ begin
   -- Read without a lock: tick_lock(40) serialises the job, and a row lock would take a transaction
   -- id and write WAL on every call, idle or not (review N4). The cursors are written only when
   -- they move.
-  select s.after_key into v_after from ripresa.flow_sweep as s where s.one;
+  select s.after_key, s.active into v_after, v_active from ripresa.flow_sweep as s where s.one;
+  -- An installation without flow control: nothing to pay, admit, sweep, count or fold. One that
+  -- never had a flow setting is told by the row just read; one whose settings were all removed by
+  -- no limit, no removed limit's rows, no admission count or pass and no held task, five probes of
+  -- an index head each (limit ids are positive, every held task has held_by): held tasks of a
+  -- limit forgotten since keep the job running. Either way with no deferred row.
+  if v_clear and (not v_active or (
+         not exists (select 1 from ripresa.flow_keys as k where k.id > -1)
+     and not exists (select 1 from ripresa.flow_removed as r where r.key_id > -1)
+     and not exists (select 1 from ripresa.flow_counts as c where c.queue >= '')
+     and not exists (select 1 from ripresa.flow_establish as f where f.queue >= '')
+     and not exists (select 1 from ripresa.tasks as t where t.state = 'held' and t.held_by > -1))) then
+    return ripresa.tick_report(v_run, null, jsonb_build_object('paid', 0, 'swept', 0, 'counted', 0,
+      'established', 0, 'counts_folded', 0));
+  end if;
   -- Debts first, so the visit doesn't take a token beside one for room.
   v_paid := ripresa.flow_pay_debts(500);
   loop
@@ -250,11 +280,10 @@ begin
           exit;
         end if;
         if exists (select 1 from ripresa.flow_keys as k where k.id = v_key) then
-          select count(*) into v_admitted from (
-            select 1 from ripresa.tasks as t where t.state = 'ready' and t.held_by = v_key limit 1000) as a;
-          select count(*) - v_admitted into v_room from (
-            select 1 from ripresa.flow_free as f where f.key_id = v_key limit v_admitted + 500) as f;
-        else
+          -- Tokens minus owed rows minus admitted tasks: a limit past the payment's bound keeps
+            -- its tokens beside its debts, which its next claims pay (review 3's V1).
+          v_room := ripresa.flow_room(v_key, 500);
+          else
           v_room := 500;
         end if;
         v_room := least(v_room, 500 - cardinality(v_items));
@@ -302,9 +331,11 @@ begin
   update ripresa.flow_sweep as s set after_key = v_after where s.one and s.after_key <> v_after;
   v_swept := ripresa.flow_sweep_removed(500);
   select * into v_count from ripresa.flow_establish_run();
-  -- A pass left makes tick due again now, so the count reaches the backlog over the next ticks.
-  v_run.more := v_run.more or v_count.o_more;
+  select * into v_fold from ripresa.flow_fold_counts();
+  -- A pass left makes tick due again now, so the count reaches the backlog over the next ticks; a
+  -- queue with count rows beyond a batch too, so the fold catches up with its producers.
+  v_run.more := v_run.more or v_count.o_more or v_fold.o_more;
   return ripresa.tick_report(v_run, ripresa.tick_deferred_next(40),
     jsonb_build_object('paid', v_paid, 'swept', v_swept, 'counted', v_count.o_counted,
-                       'established', v_count.o_established, 'counts_folded', ripresa.flow_fold_counts()));
+                       'established', v_count.o_established, 'counts_folded', v_fold.o_folded));
 end $$;
