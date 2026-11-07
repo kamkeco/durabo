@@ -156,7 +156,7 @@ An attempt with outcome `running` exists exactly when the task is `running`, and
 
 ## 9. Diagram
 
-```mermaid
+```mermaid {data-illustrative="diagram: the transitions of section 4 as a picture"}
 stateDiagram-v2
     [*] --> scheduled: T01 enqueue (future run_at)
     [*] --> ready: T01 enqueue (due)
