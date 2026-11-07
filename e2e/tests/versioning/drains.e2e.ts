@@ -5,8 +5,10 @@
 // missed the drain is left and no live task of the version remains, and every result it records or
 // reports belongs to the generation (the drain's mark) it read.
 
+import type { TestDb } from '../../fixtures/db.ts';
 import { expect, test } from '../../fixtures/index.ts';
 import { pgBin, skipWithoutPg, withScratch } from '../../support/scratch-postgres.ts';
+import { Sessions } from '../../support/sessions.ts';
 import { waitUntil } from '../../support/wait.ts';
 import { Engine, type Lease, sqlError } from '../engine/helpers.ts';
 import { Scheduler } from '../schedules/helpers.ts';
@@ -341,10 +343,17 @@ test.describe("drain_status's refusals", () => {
 });
 
 test.describe("every result belongs to the drain's generation it read (round 3's B4)", () => {
-  test("Astra's interleaving through drain_status's steps: D1's barrier passes after a re-drain, its compare-and-set raises 40001 and records nothing, and D2 waits for the enqueue that missed it", async ({
-    db,
-    sessions,
-  }) => {
+  // On a scratch primary of its own (round 1e): the barrier waits for every older transaction of the
+  // cluster, and on the shared server another run's long transaction can hold that back for minutes.
+  test("Astra's interleaving through drain_status's steps: D1's barrier passes after a re-drain, its compare-and-set raises 40001 and records nothing, and D2 waits for the enqueue that missed it", { timeout: 180_000, skip: skipWithoutPg(BIN) }, async () => {
+    await withScratch(BIN, {}, async (scratch) => {
+      await interleaving(scratch.db, new Sessions(scratch.db));
+    });
+  });
+});
+
+async function interleaving(db: TestDb, sessions: Sessions): Promise<void> {
+  {
     const e = await Engine.open(db);
     expect(await drain(e, 'q', 'job', 1)).toBe('draining');
     const d1 = ((await drainRow(e, 'q', 'job', 1)) as { mark: string }).mark;
@@ -353,12 +362,12 @@ test.describe("every result belongs to the drain's generation it read (round 3's
     await call.begin('isolation level read committed');
     expect(await call.one("select (ripresa.drain_read('q', 'job', 1)).mark::text as mark")).toEqual({ mark: d1 });
     expect(await undrain(e, 'q', 'job', 1)).toBe('undrained');
-    // Once no transaction of the cluster older than D1's mark runs, every snapshot's xmin is after it
-    // (other databases' transactions can hold every snapshot's xmin back for a while).
+    // Once no transaction of the cluster older than D1's mark runs, every snapshot's xmin is after it:
+    // on the scratch primary only autovacuum's can hold it back, briefly.
     await waitUntil(
       async () => (await e.one<{ ok: boolean }>('select pg_snapshot_xmin(pg_current_snapshot()) > $1::xid8 as ok', [d1])).ok || undefined,
       `every transaction of the cluster older than ${d1} to end`,
-      { timeoutMs: 60_000, intervalMs: 100 },
+      { timeoutMs: 30_000, intervalMs: 50 },
     );
     // A READ COMMITTED enqueue in flight in the gap: its snapshot and its read of the queue's drains
     // come before the re-drain, and a share lock on tasks, which assigns no xid, holds its insert.
@@ -416,5 +425,5 @@ test.describe("every result belongs to the drain's generation it read (round 3's
     // The task the enqueue made of the drained version is counted.
     expect(await e.one('select handler_version from ripresa.tasks where id = $1', [row.task_id])).toEqual({ handler_version: 1 });
     expect(await drainStatus(e, 'q', 'job', 1)).toMatchObject({ state: 'draining', generation: d2, live: { ...NOTHING, ready: true } });
-  });
-});
+  }
+}
