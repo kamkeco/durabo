@@ -327,7 +327,7 @@ function scratchDb(host: string, port: number, name: string): TestDb & { end(): 
       return client;
     },
     // Each bounded (round 1i): pool.end() waits for every checked-out client to be released.
-      end: async () => {
+    end: async () => {
       await Promise.all([...clients.splice(0).map((c) => bounded(() => c.end(), END_MS)), bounded(() => pool.end(), END_MS)]);
     },
   };
@@ -413,7 +413,7 @@ export async function withScratch<T>(bin: string | undefined, options: { standby
   } finally {
     // The servers first, and nothing before them (round 1i, round 1h's B5): primary.stop() is
     // bounded (stopGuardian), and a client the callback still holds can't keep them up. Then each
-      // pool and client, bounded: their server is gone, their sockets fail fast.
+    // pool and client, bounded: their server is gone, their sockets fail fast.
     const pending = ends.splice(0);
     try {
       await primary.stop();
