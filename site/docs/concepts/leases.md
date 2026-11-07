@@ -29,7 +29,12 @@ took the task, which is never earlier, so the worker's count errs on the safe si
 Every write a worker makes for a task (a checkpoint, a renewal, the outcome) is checked against its
 lease in the same transaction, under the task's row lock: the task must be running, at the
 worker's epoch, with its lease token, and the lease must not have expired by the database's clock,
-sampled once the lock is held. A call that fails the check writes nothing and gets `lease_lost`.
+sampled once the lock is held. A call that fails the check writes nothing and gets `lease_lost`
+(`renew` answers `lost`), with one exception that writes nothing either: an exact repeat of the call
+that ended the attempt (the same task, epoch, token and operation, its arguments equal as JSON),
+which is a retry after a lost reply, gets that call's original answer, an acknowledgement that
+grants no authority
+([each call that ends an attempt answers a repeat with its original response, and changes nothing](../../../e2e/tests/engine/replies.e2e.ts)).
 So a worker whose lease ran out, or was taken over, writes nothing: not after a pause, not after a
 partition, not when its call waited behind a lock while the takeover happened
 ([an expired lease that tick has not reaped can neither renew nor complete](../../../e2e/tests/engine/fencing.e2e.ts),
@@ -87,9 +92,12 @@ if __name__ == "__main__":
         asyncio.run(main())
 ```
 
-- `ctx.idempotency_key(step)` is `{task_id}:{seq}:{step}`, the same in every attempt of the task's
-  run, so a provider that keeps one result per key charges once however many attempts call it
-  ([ctx.idempotency_key is the same in every attempt, outside the step and in its function, and differs for a later step of the same name](../../../e2e/tests/sdk-python/transactions.e2e.ts)).
+- `ctx.idempotency_key(step)` is `{task_id}:{seq}:{step}` in the task's first run, and
+  `{task_id}:r{run}:{seq}:{step}` in each run after a `continue_as_new` (`ctx.run`). It is the same
+  in every attempt of the run, so a provider that keeps one result per key charges once however many
+  attempts call it
+  ([ctx.idempotency_key is the same in every attempt, outside the step and in its function, and differs for a later step of the same name](../../../e2e/tests/sdk-python/transactions.e2e.ts),
+  [review 7's rv_again: three runs of continue_as_new give three distinct keys, each the run's own](../../../e2e/tests/sdk-python/keys.e2e.ts)).
 - `ctx.fencing_token` is the task id and this attempt's epoch. An external system that keeps the
   highest epoch it has seen per task and refuses older ones fences out an attempt that outlived its
   lease, which nothing on the worker's side can do.

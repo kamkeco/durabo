@@ -30,4 +30,18 @@ test.describe('docs: concepts, leases and fencing', () => {
     const links = [...paragraph.matchAll(/\]\((\.\.\/[^)]+\.e2e\.ts)\)/g)].map((m) => m[1]);
     expect(links, paragraph).toEqual(['../../../e2e/tests/sdk-python/late-claim.e2e.ts', '../../../e2e/tests/claims/late.e2e.ts']);
   });
+
+  // Review S3 (slice 4): the fence's answer had no exceptions, and the key had only its first run's
+  // format. The page now gives renew's `lost`, the exact repeat's original answer (OI-15; still no
+  // write), and the key after continue_as_new, each linked to the test that shows it.
+  test("the fence's answers and the idempotency key's formats are the reference's, each linked to its test", () => {
+    const md = docPage('concepts/leases.md').markdown;
+    const fence = md.split('\n\n').find((p) => p.startsWith('Every write a worker makes for a task')) ?? '';
+    expect(fence).toContain('writes nothing and gets `lease_lost`\n(`renew` answers `lost`)');
+    expect(fence).toMatch(/an exact repeat of the call\s+that ended the attempt/);
+    expect(fence).toMatch(/grants no authority\s+\(\[each call that ends an attempt answers a repeat with its original response, and changes nothing\]\(\.\.\/\.\.\/\.\.\/e2e\/tests\/engine\/replies\.e2e\.ts\)\)/);
+    const key = md.split('\n- ').find((p) => p.startsWith('`ctx.idempotency_key(step)`')) ?? '';
+    expect(key).toMatch(/`\{task_id\}:\{seq\}:\{step\}` in the task's first run, and\s+`\{task_id\}:r\{run\}:\{seq\}:\{step\}` in each run after a `continue_as_new`/);
+    expect(key).toContain('(../../../e2e/tests/sdk-python/keys.e2e.ts)');
+  });
 });

@@ -8,10 +8,13 @@ the database server's.
 ## One clock
 
 Every time Ripresa uses is the database's: when a task may run, when a sleep wakes, when a lease
-expires, a wait's deadline. Workers' clocks don't matter. The engine checks each expiry and computes
-each due time from the database's time sampled after it locked the task's row, so a call that
+expires, a wait's deadline. Workers' clocks don't matter. A call that changes a task under its row
+lock (a claim, a renewal, a checkpoint, a sleep or a wait, the outcome) checks each expiry and
+computes each due time from the database's time sampled after it took the lock, so a call that
 waited for the lock is judged by when it got it
 ([a call that waited for the row computes and records its times from when it got the lock](../../../e2e/tests/engine/fence-clock.e2e.ts)).
+An enqueue's `run_at` (now, or now plus its delay) counts from when the enqueue's statement started,
+the database's time too (the core contract's [section 1](../reference/core-contract.md#1-layout-and-conventions)).
 
 What Ripresa assumes is that the database server's clock moves forward at roughly real rate. A
 forward jump expires leases early, so a live worker can lose its task to another; a backward jump

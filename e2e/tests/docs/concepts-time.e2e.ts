@@ -8,6 +8,7 @@ import { expect, test } from '../../fixtures/index.ts';
 import { waitUntil } from '../../support/wait.ts';
 import { lines, python, script } from './concepts.ts';
 import { docPage } from './support.ts';
+import { Engine } from "../engine/helpers.ts";
 
 test.describe('docs: concepts, time', () => {
   test("the reminder runs an hour after the enqueue and wakes a day later, by the database's clock across worker restarts", { timeout: 240_000 }, async ({ clock, db, procs }) => {
@@ -48,5 +49,21 @@ test.describe('docs: concepts, time', () => {
     } finally {
       rmSync(at.dir, { recursive: true, force: true });
     }
+  });
+
+  // Review S3 (slice 4): the page put every due time on the clock sampled after a row lock, but an
+  // enqueue's run_at counts from its statement's start (contract section 1). On the real clock, a
+  // statement that sleeps before it enqueues gets a run_at from before the sleep.
+  test("an enqueue's run_at counts from its statement's start, as the page says, not from the row-lock clock", async ({ db }) => {
+    const md = docPage('concepts/time.md').markdown;
+    expect(md).toContain("An enqueue's `run_at` (now, or now plus its delay) counts from when the enqueue's statement started");
+    const e = await Engine.openRealClock(db);
+    const row = await e.one<{ started: Date; id: string; after: Date }>(
+      "select statement_timestamp() as started, (ripresa_v1.enqueue('q', 'job', '{}', '{\"delay_ms\": 1000}')).task_id as id, clock_timestamp() as after from pg_sleep(0.3)",
+    );
+    const task = await e.one<{ run_at: Date; enqueued_at: Date }>('select run_at, enqueued_at from ripresa.tasks where id = $1', [row.id]);
+    expect(task.enqueued_at.getTime()).toBe(row.started.getTime());
+    expect(task.run_at.getTime()).toBe(row.started.getTime() + 1000);
+    expect(row.after.getTime() - row.started.getTime()).toBeGreaterThanOrEqual(300);
   });
 });
