@@ -16,10 +16,13 @@ and in the site's own pages (``site/docs``), whose links into the repository cli
   since that file's own links would lead further out of the site. Nothing of the file is published.
 
 Every linked path is resolved first, symlinks included. A link that leads outside the repository,
-through a private part of it (``PRIVATE``: ``.empryo/``, ``.worktrees/``, ``.git/``, any other
-directory or file whose name starts with a dot, ``node_modules/``), or to a file that would be
-published from outside ``PUBLIC`` (``research/``, say) fails the build with a warning that names it:
-the site publishes nothing it wasn't meant to.
+through a private part of it (``.empryo/``, ``.worktrees/``, ``.git/``, any other directory or file
+whose name starts with a dot, ``PRIVATE_NAMES``), or to a file that would be published from outside
+``PUBLIC`` (``research/``, say) fails the build with a warning that names it: the site publishes
+nothing it wasn't meant to. No alias gets past that either: private names are compared case-folded
+(macOS's filesystem ignores case, so ``NoDe_MoDuLeS`` opens ``node_modules``), a file is published
+only under the exact name each of its directories lists for it, and never when it has more than one
+hard link (another name for it may be private).
 
 A link to a file that doesn't exist is left alone, and MkDocs' strict build fails on it.
 """
@@ -91,7 +94,30 @@ def _site_pages(files: Files) -> dict[str, str]:
 
 
 def _private(parts: tuple[str, ...]) -> bool:
-    return any(part.startswith(".") or part in PRIVATE_NAMES for part in parts)
+    return any(part.startswith(".") or part.casefold() in PRIVATE_NAMES for part in parts)
+
+
+def _alias(inside: str) -> str | None:
+    """Why this existing repository path isn't the file's own name, or None.
+
+    A filesystem that ignores case (or Unicode normalization) opens a file under names its
+    directories don't list; only the listed name, compared exactly, is the file's.
+    """
+    here = REPO
+    for part in inside.split("/"):
+        try:
+            names = os.listdir(here)
+        except OSError:
+            return f"{here.relative_to(REPO).as_posix() or '.'} can't be listed"
+        if part not in names:
+            listed = [n for n in names if n.casefold() == part.casefold()]
+            real = (here / listed[0]).relative_to(REPO).as_posix() if listed else "a name its directory doesn't list"
+            return f"{inside} isn't the file's own name (the filesystem has it as {real}); link to it as it's named"
+        here = here / part
+    links = os.stat(here).st_nlink
+    if links > 1:
+        return f"{inside} has {links} hard links, and another name for it may be private"
+    return None
 
 
 def _refusal(resolved: str, canonical: Path) -> str | None:
@@ -141,6 +167,9 @@ def _rewrite_link(match: re.Match[str], page: Page, pages: dict[str, str]) -> st
         return _refuse(page, target, text, f"{inside} is outside the public source trees ({', '.join(PUBLIC)})")
     if inside != resolved:
         return _refuse(page, target, text, f"it is a symlink (to {inside}); link to the file itself")
+    why = _alias(inside)
+    if why is not None:
+        return _refuse(page, target, text, why)
     _linked.add(resolved)
     return f"[{text}]({posixpath.relpath(f'{SOURCE}/{resolved}', site_here or '.')}{fragment})"
 
