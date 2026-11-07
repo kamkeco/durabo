@@ -1,97 +1,156 @@
-// The lifetime of a scratch directory (scratch-postgres.ts, E11 engine round 1f's B1): pg_ctl
-// daemonizes the servers, so a test worker killed by SIGTERM or SIGKILL, whose `finally` never
-// runs, would leave them running and their directory in place.
+// The lifetime of a scratch directory /tmp/ripresa-scratch-* (scratch-postgres.ts), E11 engine
+// round 1g. Nothing here asks whether a pid, or a directory, still belongs to its owner (round 1f's
+// owner record and `ps` start times could be wrong, and `pg_ctl stop` signals whatever pid a stale
+// postmaster.pid names): liveness is a socket, and only a parent signals, only its own children.
 //
-// Each directory /tmp/ripresa-scratch-* records its owner in owner.json: the pid of the process that
-// made it, that process's start time as `ps -o lstart=` prints it (a pid reused by another process
-// has another start time, so it's never taken for the owner), and the binaries' directory.
+//   node scratch-guardian.ts <dir> <bin>
 //
-//   node scratch-guardian.ts <dir>
+// is the guardian the owner (the process that made <dir>) starts, detached, before anything else
+// goes into <dir>:
+// - It listens on the Unix socket <dir>/guardian.sock for its whole life (it refuses to start when
+//   that path isn't under MAX_SOCKET_PATH bytes) and prints `ready` once it does.
+// - It starts the long-running servers itself, `<bin>/postgres -D <dir>/<name>` as its own children,
+//   when the owner asks over the socket ({"op":"start","name":...}, one JSON line each way), and
+//   answers once the server's postmaster.pid says it's ready (or standby), as `pg_ctl -w` waits.
+//   initdb and pg_basebackup stay the owner's: they're short-lived.
+// - Its stdin is a pipe from the owner. EOF on it (the owner ended it, or died, however it died),
+//   or a SIGTERM, SIGINT or SIGHUP, starts the teardown: each server it started, the last one first,
+//   SIGQUIT (an immediate shutdown) through its child-process handle, then waiting for its exit (a
+//   child's pid can't be reused before its parent reaps it, so the signal can't reach another
+//   process); then <dir> removed; then it exits.
 //
-// is the guardian the helper starts, detached, for each directory before its first server: it
-// polls the owner every second, and once the owner is gone it stops every server whose data
-// directory is in <dir> (`pg_ctl stop -m immediate -D`, standbys first: never another server),
-// removes <dir> and exits. It exits as well once <dir> is gone or has no owner record. A normal
-// teardown stops it first (SIGTERM). sweepScratch does the same at the start of every e2e run
-// (support/preflight.ts), for a directory whose guardian was killed too.
+// sweepScratch, at the start of every e2e run (support/preflight.ts), removes a directory whose
+// guardian is gone, killed with SIGKILL say, and never signals anything: see sweepScratch.
 
-import { execFileSync } from 'node:child_process';
-import { existsSync, lstatSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { type ChildProcess, spawn } from 'node:child_process';
+import { closeSync, lstatSync, openSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { connect, createServer, type Socket } from 'node:net';
 import { join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
 
 export const SCRATCH_ROOT = '/tmp';
 export const SCRATCH_PREFIX = 'ripresa-scratch-';
-export const OWNER_FILE = 'owner.json';
-/** The guardian's pid, for tests. */
+/** The guardian's socket, in its directory. */
+export const SOCKET_FILE = 'guardian.sock';
+/** The guardian's pid, written by the owner for tests: nothing reads it to signal. */
 export const GUARDIAN_FILE = 'guardian.pid';
+/** A socket path must be shorter than this, in bytes (sun_path is 104 bytes on macOS, 108 on Linux). */
+export const MAX_SOCKET_PATH = 100;
 
-export interface ScratchOwner {
-  readonly pid: number;
-  readonly start: string;
-  readonly bin: string;
+/** The guardian's socket path in `dir`; throws when it isn't under MAX_SOCKET_PATH bytes. */
+export function socketPath(dir: string): string {
+  const path = join(dir, SOCKET_FILE);
+  const bytes = Buffer.byteLength(path);
+  if (bytes >= MAX_SOCKET_PATH) throw new Error(`the scratch guardian's socket path ${path} is ${bytes} bytes, and must be under ${MAX_SOCKET_PATH}`);
+  return path;
 }
 
-/** When process `pid` started, as `ps -o lstart=` prints it; undefined when it's gone (or a zombie). */
-export function startOf(pid: number): string | undefined {
-  let out: string;
+const codeOf = (error: unknown): string => (error as NodeJS.ErrnoException).code ?? String(error);
+
+/** Whether `path` exists, without following a symlink: false only on ENOENT. */
+function present(path: string): boolean {
   try {
-    out = execFileSync('ps', ['-o', 'stat=,lstart=', '-p', String(pid)], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
-  } catch {
-    return undefined; // ps exits 1 when no process has the pid.
+    lstatSync(path);
+    return true;
+  } catch (error) {
+    return codeOf(error) !== 'ENOENT';
   }
-  const m = /^(\S+)\s+(\S.*)$/.exec(out);
-  if (m === null || (m[1] as string).startsWith('Z')) return undefined;
-  return (m[2] as string).replace(/\s+/g, ' ');
-}
-
-/** The owner record in `dir`, or undefined when there is none, or it isn't one. */
-export function readOwner(dir: string): ScratchOwner | undefined {
-  try {
-    const o = JSON.parse(readFileSync(join(dir, OWNER_FILE), 'utf8')) as Partial<ScratchOwner>;
-    if (Number.isInteger(o.pid) && (o.pid as number) > 1 && typeof o.start === 'string' && o.start !== '' && typeof o.bin === 'string' && o.bin !== '') return o as ScratchOwner;
-  } catch {
-    // No record.
-  }
-  return undefined;
-}
-
-export const ownerAlive = (owner: ScratchOwner): boolean => startOf(owner.pid) === owner.start;
-
-/** pg_ctl stop -m immediate for the server of data directory `data`, if one runs. */
-export function stopServer(bin: string, data: string): void {
-  try {
-    execFileSync(join(bin, 'pg_ctl'), ['-D', data, '-m', 'immediate', '-w', '-t', '60', 'stop'], { stdio: 'pipe' });
-  } catch {
-    // None runs.
-  }
-}
-
-/** The data directories in `dir`: standbys first, the primary's (`data`) last. */
-function dataDirs(dir: string): string[] {
-  let names: string[];
-  try {
-    names = readdirSync(dir);
-  } catch {
-    return [];
-  }
-  const found = names.filter((n) => existsSync(join(dir, n, 'PG_VERSION')));
-  return [...found.filter((n) => n !== 'data'), ...found.filter((n) => n === 'data')].map((n) => join(dir, n));
-}
-
-/** Stops every server in `dir` and removes it. */
-export function removeScratch(dir: string, bin: string): void {
-  for (const data of dataDirs(dir)) stopServer(bin, data);
-  rmSync(dir, { recursive: true, force: true });
 }
 
 /**
- * Removes every scratch directory under `root` whose recorded owner is gone, its servers stopped
- * first, and returns them. It never touches a directory whose owner is alive, nor anything that
- * isn't a directory of this user's named ripresa-scratch-* with an owner record. `only` narrows it.
+ * Removes `dir` and everything in it without following a symlink in it: `rmSync` with `recursive`
+ * unlinks a symlink, it doesn't descend into its target (confirmed under Node 24, for a link inside
+ * `dir` and for `dir` itself). Retried a few times on ENOTEMPTY, which a server still running there
+ * can cause, and on ENOENT or EBUSY; false when `dir` is still there.
  */
-export function sweepScratch(options: { root?: string; only?: (dir: string) => boolean } = {}): string[] {
+export async function removeDir(dir: string): Promise<boolean> {
+  for (let attempt = 0; attempt < 5; attempt++) {
+    try {
+      rmSync(dir, { recursive: true, force: true });
+      return true;
+    } catch (error) {
+      if (!present(dir)) return true; // A sweep racing this one removed it.
+      if (!['ENOTEMPTY', 'ENOENT', 'EBUSY'].includes(codeOf(error))) return false;
+    }
+    await delay(100);
+  }
+  return !present(dir);
+}
+
+/** One connection attempt: 'accepted', or the error's code ('ETIMEDOUT' after `timeoutMs`). */
+function connectOnce(path: string, timeoutMs: number): Promise<string> {
+  return new Promise((done) => {
+    let socket: Socket;
+    try {
+      socket = connect(path);
+    } catch (error) {
+      done(codeOf(error));
+      return;
+    }
+    const finish = (outcome: string): void => {
+      clearTimeout(timer);
+      socket.destroy();
+      done(outcome);
+    };
+    const timer = setTimeout(() => finish('ETIMEDOUT'), timeoutMs);
+    socket.once('connect', () => finish('accepted'));
+    socket.once('error', (error) => finish(codeOf(error)));
+  });
+}
+
+export type Liveness = { readonly state: 'alive' } | { readonly state: 'gone' } | { readonly state: 'unknown'; readonly why: string };
+
+/**
+ * Whether the guardian of `dir` is alive: a connection to its socket accepted means alive; only
+ * ECONNREFUSED on an existing socket file, three times 200 ms apart, means it's gone. Everything
+ * else (no socket yet, EACCES, EMFILE, a timeout, anything unexpected) is unknown.
+ */
+export async function guardianLiveness(dir: string): Promise<Liveness> {
+  const path = join(dir, SOCKET_FILE);
+  for (let attempt = 0; attempt < 3; attempt++) {
+    if (attempt > 0) await delay(200);
+    try {
+      if (!lstatSync(path).isSocket()) return { state: 'unknown', why: `${SOCKET_FILE} isn't a socket` };
+    } catch (error) {
+      const code = codeOf(error);
+      return { state: 'unknown', why: code === 'ENOENT' ? "no guardian socket (a directory being made, or not a guardian's)" : `lstat of its socket: ${code}` };
+    }
+    const outcome = await connectOnce(path, 2_000);
+    if (outcome === 'accepted') return { state: 'alive' };
+    if (outcome !== 'ECONNREFUSED') return { state: 'unknown', why: `connecting to its guardian's socket: ${outcome}` };
+  }
+  return { state: 'gone' };
+}
+
+/** Whether `dir` is a real directory (not a symlink) of this user's. */
+function ownDirectory(dir: string): boolean {
+  try {
+    const st = lstatSync(dir);
+    return st.isDirectory() && !st.isSymbolicLink() && st.uid === process.getuid?.();
+  } catch {
+    return false;
+  }
+}
+
+export interface SweepOptions {
+  /** Where the scratch directories are: SCRATCH_ROOT by default. */
+  readonly root?: string;
+  /** Narrows the sweep to the directories it accepts. */
+  readonly only?: (dir: string) => boolean;
+  /** Told about each directory left because its guardian's state is unknown, or that wouldn't go. */
+  readonly unknown?: (dir: string, why: string) => void;
+}
+
+/**
+ * Removes every scratch directory directly under `root` whose guardian is gone (guardianLiveness),
+ * and returns them. It signals nothing: a server still running in a removed directory stops by
+ * itself within about a minute, when its postmaster finds its postmaster.pid gone (the postmaster's
+ * once-a-minute RecheckDataDirLockFile, PostgreSQL 15 to 18), and a symlink in it is unlinked, its
+ * target untouched. It leaves alone, and reports, a directory whose guardian it can't confirm gone.
+ * Two sweeps racing tolerate each other.
+ */
+export async function sweepScratch(options: SweepOptions = {}): Promise<string[]> {
   const root = options.root ?? SCRATCH_ROOT;
   let names: string[];
   try {
@@ -104,43 +163,162 @@ export function sweepScratch(options: { root?: string; only?: (dir: string) => b
     if (!name.startsWith(SCRATCH_PREFIX)) continue;
     const dir = join(root, name);
     if (options.only !== undefined && !options.only(dir)) continue;
-    try {
-      const st = lstatSync(dir);
-      if (!st.isDirectory() || st.uid !== process.getuid?.()) continue;
-    } catch {
+    if (!ownDirectory(dir)) continue;
+    const liveness = await guardianLiveness(dir);
+    if (liveness.state === 'alive') continue;
+    if (liveness.state === 'unknown') {
+      options.unknown?.(dir, liveness.why);
       continue;
     }
-    const owner = readOwner(dir);
-    if (owner === undefined || ownerAlive(owner)) continue;
-    removeScratch(dir, owner.bin);
-    swept.push(dir);
+    if (!ownDirectory(dir)) continue; // Gone meanwhile (a racing sweep), or replaced.
+    if (await removeDir(dir)) swept.push(dir);
+    else options.unknown?.(dir, 'it would not go: left for the next sweep');
   }
   return swept;
 }
 
-/** The guardian's loop. */
-async function guard(dir: string): Promise<void> {
-  const owner = readOwner(dir);
-  if (owner === undefined) return;
-  while (existsSync(dir)) {
-    if (!ownerAlive(owner)) {
-      // A server pg_ctl was still starting when the owner died may write its postmaster.pid only
-      // now: a second pass stops it. (One whose directory is gone stops itself within a minute,
-      // when the postmaster finds its lock file missing.)
-      for (const data of dataDirs(dir)) stopServer(owner.bin, data);
-      await delay(500);
-      removeScratch(dir, owner.bin);
-      return;
-    }
-    await delay(1000);
+/** A start request's answer. */
+export type Reply = { readonly ok: true; readonly pid: number } | { readonly ok: false; readonly error: string };
+
+interface Running {
+  readonly name: string;
+  readonly child: ChildProcess;
+  /** Resolves once the child has exited (and been reaped), or failed to spawn. */
+  readonly exited: Promise<void>;
+  done: boolean;
+}
+
+/** Whether the postmaster.pid in `data` is `pid`'s and says it's ready or a standby (its 8th line). */
+function ready(data: string, pid: number): boolean {
+  try {
+    const lines = readFileSync(join(data, 'postmaster.pid'), 'utf8').split('\n');
+    return lines[0] === String(pid) && ['ready', 'standby'].includes((lines[7] ?? '').trim());
+  } catch {
+    return false;
   }
 }
 
+const tail = (file: string): string => {
+  try {
+    return readFileSync(file, 'utf8').split('\n').slice(-15).join('\n');
+  } catch {
+    return '';
+  }
+};
+
+/** The guardian of `dir`: runs until its teardown exits the process. */
+async function guard(dir: string, bin: string): Promise<void> {
+  const path = socketPath(dir);
+  const running: Running[] = [];
+  let ending: Promise<void> | undefined;
+
+  /** SIGQUIT through the child's handle, then waiting for its exit; SIGKILL after 30 s. */
+  const stop = async (r: Running): Promise<void> => {
+    if (r.done) return;
+    r.child.kill('SIGQUIT');
+    const stopped = await Promise.race([r.exited.then(() => true), delay(30_000, false)]);
+    if (!stopped && !r.done) r.child.kill('SIGKILL');
+    await r.exited;
+  };
+
+  const start = async (name: string): Promise<Reply> => {
+    if (ending !== undefined) return { ok: false, error: 'the guardian is tearing down' };
+    if (!/^[a-z][a-z0-9_]*$/.test(name)) return { ok: false, error: `not a data directory's name: ${name}` };
+    const data = join(dir, name);
+    try {
+      const st = lstatSync(data);
+      if (!st.isDirectory() || st.isSymbolicLink()) return { ok: false, error: `${data} isn't a directory` };
+    } catch (error) {
+      return { ok: false, error: `${data}: ${codeOf(error)}` };
+    }
+    if (running.some((r) => r.name === name && !r.done)) return { ok: false, error: `a server already runs in ${data}` };
+    const logFile = join(dir, `${name}.log`);
+    const log = openSync(logFile, 'a');
+    let child: ChildProcess;
+    try {
+      child = spawn(join(bin, 'postgres'), ['-D', data], { stdio: ['ignore', log, log] });
+    } finally {
+      closeSync(log);
+    }
+    const r: Running = {
+      name,
+      child,
+      done: false,
+      exited: new Promise<void>((settle) => {
+        child.once('exit', () => settle());
+        child.once('error', () => settle());
+      }),
+    };
+    void r.exited.then(() => {
+      r.done = true;
+    });
+    running.push(r);
+    const deadline = Date.now() + 60_000;
+    for (;;) {
+      if (r.done) return { ok: false, error: `postgres -D ${data} exited (${String(child.exitCode ?? child.signalCode ?? 'failed to start')}) before it was ready:\n${tail(logFile)}` };
+      if (child.pid !== undefined && ready(data, child.pid)) return { ok: true, pid: child.pid };
+      if (Date.now() > deadline) {
+        await stop(r);
+        return { ok: false, error: `postgres -D ${data} wasn't ready within 60 s:\n${tail(logFile)}` };
+      }
+      await delay(100);
+    }
+  };
+
+  const server = createServer((socket) => {
+    socket.setEncoding('utf8');
+    socket.on('error', () => {});
+    let buffer = '';
+    let handled = false;
+    socket.on('data', (chunk: string) => {
+      buffer += chunk;
+      const nl = buffer.indexOf('\n');
+      if (handled || nl < 0) return;
+      handled = true;
+      void (async () => {
+        let reply: Reply;
+        try {
+          const request = JSON.parse(buffer.slice(0, nl)) as { op?: unknown; name?: unknown };
+          reply = request.op === 'start' ? await start(String(request.name)) : { ok: false, error: `unknown op ${String(request.op)}` };
+        } catch (error) {
+          reply = { ok: false, error: (error as Error).message };
+        }
+        socket.end(`${JSON.stringify(reply)}\n`);
+      })();
+    });
+  });
+  await new Promise<void>((listening, failed) => {
+    server.once('error', failed);
+    server.listen(path, () => listening());
+  });
+  server.on('error', () => {});
+
+  const teardown = (): Promise<void> =>
+    (ending ??= (async () => {
+      for (const r of running.slice().reverse()) await stop(r);
+      // Still listening while it removes the directory: a sweep meanwhile sees it alive, or no socket.
+      await removeDir(dir);
+      server.close();
+      process.exit(0);
+    })());
+  process.stdin.on('end', () => void teardown());
+  process.stdin.on('close', () => void teardown());
+  process.stdin.on('error', () => void teardown());
+  process.stdin.resume();
+  for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP'] as const) process.on(signal, () => void teardown());
+  process.stdout.write('ready\n');
+}
+
 if (process.argv[1] !== undefined && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const dir = process.argv[2];
-  if (dir === undefined) {
-    console.error('usage: node scratch-guardian.ts <scratch directory>');
+  const [dir, bin] = process.argv.slice(2);
+  if (dir === undefined || bin === undefined) {
+    console.error('usage: node scratch-guardian.ts <scratch directory> <postgres binaries directory>');
     process.exit(2);
   }
-  await guard(dir);
+  try {
+    await guard(dir, bin);
+  } catch (error) {
+    process.stdout.write(`refused ${(error as Error).message}\n`);
+    process.exit(2);
+  }
 }

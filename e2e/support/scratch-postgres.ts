@@ -5,30 +5,32 @@
 // startScratchPrimary: initdb into a mkdtemp directory under /tmp (the socket's path must stay
 // short), user ripresa with password ripresa, wal_level = replica, a pg_hba.conf that trusts the
 // socket (ordinary and replication connections) and takes 127.0.0.1 by SCRAM, started on a free
-// port with pg_ctl. withScratch builds on it: a database with the engine installed exactly as
+// port. withScratch builds on it: a database with the engine installed exactly as
 // e2e/fixtures/db.ts installs it into a test database (installEngine), optionally a standby made
 // with `pg_basebackup -R` beside it (its slot lives on the scratch primary and dies with it), and
-// teardown in a `finally`: `pg_ctl stop -m immediate` for both, and the directory removed.
+// teardown in a `finally`: both servers stopped, and the directory removed.
 //
-// A `finally` doesn't run in a worker killed by SIGTERM or SIGKILL, and pg_ctl daemonizes the
-// servers (round 1f's B1): so the directory records its owner (this process's pid and start time)
-// and a detached guardian (scratch-guardian.ts), started before the first server, stops both and
-// removes the directory once the owner is gone. sweepScratch, at the start of every e2e run, does
-// the same for a directory whose guardian was killed too.
+// The servers are the children of the directory's guardian (scratch-guardian.ts, round 1g), which
+// this process starts, detached, right after mkdtemp, with a pipe to its stdin: this process asks it
+// to start each server, and ends the pipe to tear everything down. A `finally` doesn't run in a
+// worker killed by SIGTERM or SIGKILL, but the pipe closes all the same, and the guardian tears
+// down. sweepScratch, at the start of every e2e run, removes a directory whose guardian was killed
+// too. Nothing here or there signals a process that isn't its own child.
 //
 // The binaries, as e2e/tests/cli/tls-server.ts finds them: RIPRESA_E2E_PG_BIN, else Homebrew's and
 // Debian's places. Without them a test skips (skipWithoutPg), but not with CI set: there it runs
 // and fails, saying why, as the TLS tests do. tls-server.ts can adopt this helper in its next slice.
 
 import { type ChildProcess, execFile, spawn } from 'node:child_process';
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { createServer } from 'node:net';
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { connect, createServer, type Socket } from 'node:net';
 import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 
 import pg from 'pg';
 
 import { engineSql, installEngine, type QueryOptions, type TestDb } from '../fixtures/db.ts';
-import { GUARDIAN_FILE, OWNER_FILE, SCRATCH_PREFIX, SCRATCH_ROOT, type ScratchOwner, startOf, stopServer } from './scratch-guardian.ts';
+import { GUARDIAN_FILE, removeDir, type Reply, SCRATCH_PREFIX, SCRATCH_ROOT, socketPath } from './scratch-guardian.ts';
 import { waitUntil } from './wait.ts';
 
 export { sweepScratch } from './scratch-guardian.ts';
@@ -36,38 +38,95 @@ export { sweepScratch } from './scratch-guardian.ts';
 /** The guardian script: run with this process's Node, detached, one per scratch directory. */
 const GUARDIAN = join(import.meta.dirname, 'scratch-guardian.ts');
 
-let ownStart: string | undefined;
-
-/** This process's owner record for a scratch directory of its own. */
-function ownerRecord(bin: string): ScratchOwner {
-  ownStart ??= startOf(process.pid);
-  if (ownStart === undefined) throw new Error("can't read this process's start time with `ps -o lstart=`, which a scratch directory's owner record needs");
-  return { pid: process.pid, start: ownStart, bin };
+interface Guardian {
+  readonly child: ChildProcess;
+  readonly exited: Promise<void>;
 }
 
 /**
- * Starts the guardian of `dir` and returns it once it runs: detached, so in a session of its own,
- * which a signal to the owner's process group misses, and unref'd, so the owner can exit.
+ * Starts the guardian of `dir` and returns it once it listens on its socket: detached, so in a
+ * session of its own, which a signal to the owner's process group misses, and unref'd (its stdin
+ * pipe too), so the owner can exit.
  */
-async function startGuardian(dir: string): Promise<ChildProcess> {
-  const child = spawn(process.execPath, [GUARDIAN, dir], { detached: true, stdio: 'ignore' });
-  await new Promise<void>((resolve, reject) => {
-    child.once('spawn', resolve);
-    child.once('error', reject);
+async function startGuardian(dir: string, bin: string): Promise<Guardian> {
+  socketPath(dir); // A path too long for a socket fails here, before anything starts.
+  const child = spawn(process.execPath, [GUARDIAN, dir, bin], { detached: true, stdio: ['pipe', 'pipe', 'ignore'] });
+  const exited = new Promise<void>((settle) => {
+    child.once('exit', () => settle());
+    child.once('error', () => settle());
   });
-  child.on('error', () => {});
+  child.stdin?.on('error', () => {});
+  await new Promise<void>((listening, failed) => {
+    let out = '';
+    child.stdout?.setEncoding('utf8');
+    child.stdout?.on('data', (chunk: string) => {
+      out += chunk;
+      if (/^ready$/m.test(out)) listening();
+    });
+    child.once('error', failed);
+    child.once('exit', (code, signal) => failed(new Error(`the scratch guardian of ${dir} exited (${String(code ?? signal)}) before it listened: ${out.trim()}`)));
+  });
+  child.stdout?.destroy();
   child.unref();
+  (child.stdin as Socket | null)?.unref();
   writeFileSync(join(dir, GUARDIAN_FILE), `${String(child.pid)}\n`);
-  return child;
+  return { child, exited };
+}
+
+/**
+ * Ends the guardian's stdin, which tears down (its servers stopped, the directory removed), and
+ * waits for it to exit: up to 90 s.
+ */
+async function stopGuardian(guardian: Guardian): Promise<void> {
+      const { child } = guardian;
+      child.ref();
+      (child.stdin as Socket | null)?.ref();
+      child.stdin?.end();
+      await Promise.race([guardian.exited, delay(90_000, undefined, { ref: false })]);
+      // Nothing of it may keep this process alive now.
+      child.stdin?.destroy();
+      child.unref();
+}
+
+/** One request to the guardian of `dir` over its socket, and its answer. */
+function ask(dir: string, request: { op: 'start'; name: string }): Promise<Reply> {
+  return new Promise((answered, failed) => {
+    const socket = connect(socketPath(dir));
+    let buffer = '';
+    socket.setEncoding('utf8');
+    socket.setTimeout(120_000, () => socket.destroy(new Error(`the scratch guardian of ${dir} didn't answer ${JSON.stringify(request)} within 120 s`)));
+    socket.on('connect', () => socket.write(`${JSON.stringify(request)}\n`));
+    socket.on('data', (chunk: string) => {
+      buffer += chunk;
+    });
+    socket.on('error', failed);
+    socket.on('close', () => {
+      const line = buffer.split('\n')[0] as string;
+      if (line === '') failed(new Error(`the scratch guardian of ${dir} closed without answering ${JSON.stringify(request)}`));
+      else {
+        try {
+          answered(JSON.parse(line) as Reply);
+        } catch (error) {
+          failed(error as Error);
+        }
+      }
+    });
+  });
+}
+
+/** Has the guardian of `dir` start the server of data directory `dir`/`name`; resolves once it's ready. */
+async function startServer(dir: string, name: string): Promise<void> {
+  const reply = await ask(dir, { op: 'start', name });
+  if (!reply.ok) throw new Error(reply.error);
 }
 
 /** The binaries a scratch primary and its standby need. */
-const NEEDED = ['initdb', 'pg_ctl', 'pg_basebackup'];
+const NEEDED = ['initdb', 'postgres', 'pg_basebackup'];
 
 const hasPg = (d: string | undefined): d is string => d !== undefined && d !== '' && NEEDED.every((b) => existsSync(join(d, b)));
 
 /**
- * A directory with initdb, pg_ctl and pg_basebackup, or undefined: RIPRESA_E2E_PG_BIN when it is
+ * A directory with initdb, postgres and pg_basebackup, or undefined: RIPRESA_E2E_PG_BIN when it is
  * set (alone: a directory without them isn't replaced by another), else Homebrew's and Debian's
  * places, 17 first.
  */
@@ -85,7 +144,7 @@ export function pgBin(): string | undefined {
  * didn't run.
  */
 export function skipWithoutPg(bin: string | undefined): string | false {
-  return bin === undefined && !process.env.CI ? 'no initdb, pg_ctl and pg_basebackup found: set RIPRESA_E2E_PG_BIN' : false;
+  return bin === undefined && !process.env.CI ? 'no initdb, postgres and pg_basebackup found: set RIPRESA_E2E_PG_BIN' : false;
 }
 
 export async function freePort(): Promise<number> {
@@ -127,14 +186,14 @@ export interface ScratchPrimary {
   url(database?: string): string;
   /** Runs SQL as ripresa, over the socket, in database `postgres`. */
   sql<R extends pg.QueryResultRow = Record<string, unknown>>(text: string, values?: unknown[]): Promise<R[]>;
-  /** pg_ctl stop -m immediate (standbys made in `dir` first), then removes `dir`. */
-  stop(): void;
+  /** Has the guardian stop every server in `dir` (standbys first) and remove `dir`, and waits. */
+  stop(): Promise<void>;
 }
 
 function missingBin(): Error {
   const given = process.env.RIPRESA_E2E_PG_BIN;
   return new Error(
-    `no initdb, pg_ctl and pg_basebackup ${given ? `in RIPRESA_E2E_PG_BIN (${given})` : 'found'}, and CI is set, so this test must run, not skip: point RIPRESA_E2E_PG_BIN at the directory of a PostgreSQL server's binaries`,
+    `no initdb, postgres and pg_basebackup ${given ? `in RIPRESA_E2E_PG_BIN (${given})` : 'found'}, and CI is set, so this test must run, not skip: point RIPRESA_E2E_PG_BIN at the directory of a PostgreSQL server's binaries`,
   );
 }
 
@@ -142,24 +201,19 @@ export async function startScratchPrimary(bin: string | undefined): Promise<Scra
   if (bin === undefined) throw missingBin();
   const dir = mkdtempSync(join(SCRATCH_ROOT, SCRATCH_PREFIX));
   const data = join(dir, 'data');
-  const standbys: string[] = [];
-  let started = false;
-  let guardian: ChildProcess | undefined;
-  const stop = (): void => {
-    // The guardian first: it would otherwise race this teardown.
-    guardian?.kill('SIGTERM');
+  let guardian: Guardian | undefined;
+  const stop = async (): Promise<void> => {
+    const g = guardian;
     guardian = undefined;
-    for (const s of standbys.splice(0)) stopServer(bin, s);
-    if (started) stopServer(bin, data);
-    started = false;
-    rmSync(dir, { recursive: true, force: true });
+    if (g !== undefined) await stopGuardian(g);
+    // The guardian removes it; this is for a guardian that never started, or that failed to.
+    await removeDir(dir);
   };
   // Every step after mkdtemp is in here, freePort's too (round 1f's B2: a port it couldn't have
   // left the directory behind).
   try {
-    // The owner record and the guardian before the first server (round 1f's B1).
-    writeFileSync(join(dir, OWNER_FILE), `${JSON.stringify(ownerRecord(bin))}\n`);
-    guardian = await startGuardian(dir);
+    // The guardian before anything else goes into the directory (round 1g).
+    guardian = await startGuardian(dir, bin);
     const port = await freePort();
     writeFileSync(join(dir, 'password'), 'ripresa\n');
     await run(bin, 'initdb', ['-D', data, '-U', 'ripresa', `--pwfile=${join(dir, 'password')}`, '--auth-local=trust', '--auth-host=scram-sha-256', '-E', 'UTF8', '--no-sync', '--no-instructions']);
@@ -176,19 +230,17 @@ export async function startScratchPrimary(bin: string | undefined): Promise<Scra
       'host all ripresa 127.0.0.1/32 scram-sha-256',
       'host replication ripresa 127.0.0.1/32 scram-sha-256', '',
     ].join('\n'));
-    started = true;
-    await run(bin, 'pg_ctl', ['-D', data, '-l', join(dir, 'primary.log'), '-w', '-t', '60', 'start']);
-    const primary: ScratchPrimary & { standbys: string[] } = {
+    await startServer(dir, 'data');
+    const primary: ScratchPrimary = {
       port,
       dir,
-      standbys,
       url: (database = 'postgres') => `postgresql://ripresa:ripresa@127.0.0.1:${port}/${database}`,
       sql: (text, values) => sqlOn(dir, port, 'postgres', text, values),
       stop,
     };
     return primary;
   } catch (err) {
-    stop();
+    await stop();
     throw err;
   }
 }
@@ -268,8 +320,7 @@ export async function withScratch<T>(bin: string | undefined, options: { standby
       await run(pgbin, 'pg_basebackup', ['-h', primary.dir, '-p', String(primary.port), '-U', 'ripresa', '-D', sdata, '-R', '-X', 'stream', '-c', 'fast', '-C', '-S', 'scratch_standby', '--no-sync']);
       // The copy carries the primary's settings: later lines win.
       appendFileSync(join(sdata, 'postgresql.auto.conf'), `port = ${standbyPort}\nhot_standby = on\n`);
-      (primary as ScratchPrimary & { standbys: string[] }).standbys.push(sdata);
-      await run(pgbin, 'pg_ctl', ['-D', sdata, '-l', join(primary.dir, 'standby.log'), '-w', '-t', '60', 'start']);
+      await startServer(primary.dir, 'standby');
       const port = standbyPort;
       await waitUntil(
         async () => ((await sqlOn<{ r: boolean }>(primary.dir, port, 'postgres', 'select pg_is_in_recovery() as r'))[0]?.r === true ? true : undefined),
@@ -308,6 +359,6 @@ export async function withScratch<T>(bin: string | undefined, options: { standby
     return await fn(scratch);
   } finally {
     for (const end of ends.splice(0).reverse()) await end();
-    primary.stop();
+    await primary.stop();
   }
 }

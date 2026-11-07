@@ -1,24 +1,33 @@
-// The scratch servers' lifecycle (e2e/support/scratch-postgres.ts, E11 engine round 1f): nothing
-// a scratch primary or its standby made is left behind, when its start fails partway (B2), or when
-// the process that owns them is killed (B1): its guardian, or else the sweep at the start of an e2e
-// run, stops both servers and removes the directory; the sweep never touches a live owner's.
+// The scratch servers' lifecycle (e2e/support/scratch-postgres.ts and scratch-guardian.ts, E11
+// engine round 1g): nothing a scratch primary or its standby made is left behind, whether its start
+// fails partway (round 1f's B2), its test passes or fails, or the process that owns it is killed
+// (its guardian tears down on its stdin's EOF); a directory whose guardian was killed too goes at
+// the next sweep, and its orphaned servers stop by themselves (the postmaster's lock-file recheck).
+// And the cleanup destroys nothing it doesn't own (round 1f's review, B1 to B3): the sweep's notion
+// of liveness is a socket, not `ps`, so neither another TZ nor an empty PATH makes a live guardian
+// look gone; it never signals anything, so neither a data directory symlinked to another server
+// nor a stale postmaster.pid naming another process gets that process stopped; and a directory
+// without a socket (being made) is never removed.
+//
+// The sweeps run in a process of their own (scratch-owner.ts sweep), with the environment a test
+// gives it. The made-up orphans carry an owner.json, round 1f's record of a gone owner, as well as
+// a socket nothing listens on, so that each test also runs as is against 3ff0e923's sweep.
 
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 import { expect, test } from '../../fixtures/index.ts';
 import type { ManagedProcess, Processes } from '../../fixtures/index.ts';
 import { E2E_DIR } from '../../support/paths.ts';
-import * as scratch from '../../support/scratch-postgres.ts';
+import { pgBin, skipWithoutPg, withScratch } from '../../support/scratch-postgres.ts';
 import { waitUntil } from '../../support/wait.ts';
-
-const { pgBin, skipWithoutPg, withScratch } = scratch;
 
 /** The binaries for scratch servers of the tests' own. */
 const BIN = pgBin();
-/** The process that owns the scratch servers in these tests. */
+/** The process that owns the scratch servers in these tests, and runs their sweeps. */
 const OWNER = join(E2E_DIR, 'tests', 'versioning', 'scratch-owner.ts');
+const SCRATCH = '/tmp/ripresa-scratch-';
 
 test("E11 engine round 1f, B2: a port startScratchPrimary can't have (listen fails with EMFILE) rejects the start and leaves no directory behind", { timeout: 60_000, skip: skipWithoutPg(BIN) }, async ({ procs }) => {
   const run = await procs.node('scratch-owner', OWNER, ['freeport-fails'], { env: { RIPRESA_E2E_PG_BIN: BIN } });
@@ -34,6 +43,7 @@ test("E11 engine round 1f, B2: a port startScratchPrimary can't have (listen fai
   }
 });
 
+/** Whether a process has `pid`: signal 0, which sends nothing. */
 const alive = (pid: number): boolean => {
   try {
     process.kill(pid, 0);
@@ -54,79 +64,136 @@ interface Pair {
 }
 
 /** A scratch primary and standby held by a scratch-owner.ts process. */
-async function holdPair(procs: Processes): Promise<Pair> {
-  const owner = await procs.node('scratch-owner', OWNER, ['hold'], { env: { RIPRESA_E2E_PG_BIN: BIN }, ready: /^ready /, readyTimeoutMs: 120_000 });
+async function holdPair(procs: Processes, env: Record<string, string> = {}): Promise<Pair> {
+  const owner = await procs.node('scratch-owner', OWNER, ['hold'], { env: { RIPRESA_E2E_PG_BIN: BIN, ...env }, ready: /^ready /, readyTimeoutMs: 120_000 });
   const line = await owner.waitForLine(/^ready (.*)$/);
   const { dir } = JSON.parse(line.match[1] as string) as { dir: string };
   return { owner, dir, pids: ['data', 'standby'].map((d) => postmaster(join(dir, d))) };
 }
 
-/** What a failed test leaves: both servers stopped, the directory removed. */
-function dropPair(pair: Pair): void {
-  for (const d of ['standby', 'data']) {
-    try {
-      execFileSync(join(BIN as string, 'pg_ctl'), ['-D', join(pair.dir, d), '-m', 'immediate', '-w', 'stop'], { stdio: 'pipe' });
-    } catch {
-      // Not running.
-    }
-  }
+/**
+ * What a test leaves: its owner killed (its guardian then tears down), and the directory removed
+ * if it's still there (a server still running in it then stops by itself within about a minute).
+ */
+async function dropPair(pair: Pair): Promise<void> {
+  await pair.owner.kill().catch(() => {});
+  await waitUntil(() => (existsSync(pair.dir) ? undefined : true), `${pair.dir} removed`, { timeoutMs: 10_000 }).catch(() => {});
   rmSync(pair.dir, { recursive: true, force: true });
 }
 
 const gone = (pair: Pair): boolean => !existsSync(pair.dir) && pair.pids.every((pid) => !alive(pid));
 
+interface Swept {
+  readonly removed: string[];
+  readonly unknown: string[];
+}
+
+/** A sweep narrowed to `dirs`, in a process of its own with `env` over the worker's environment. */
+async function sweep(procs: Processes, dirs: readonly string[], env: Record<string, string> = {}): Promise<Swept> {
+  const run = await procs.node('sweep', OWNER, ['sweep', ...dirs], { env: { RIPRESA_E2E_PG_BIN: BIN, ...env } });
+  expect(await run.waitForExit({ timeoutMs: 120_000 })).toEqual({ code: 0, signal: null });
+  const line = /^swept (.*)$/m.exec(run.output('out'));
+  expect(line, run.output('out')).not.toBeNull();
+  return JSON.parse((line as RegExpExecArray)[1] as string) as Swept;
+}
+
+/**
+ * A made-up scratch directory whose guardian is gone: a socket nothing listens on (its process
+ * exited without closing it), and round 1f's owner record of a gone owner (this process's pid with
+ * another start time).
+ */
+function orphan(): string {
+  const dir = mkdtempSync(SCRATCH);
+  writeFileSync(join(dir, 'owner.json'), JSON.stringify({ pid: process.pid, start: 'Thu Jan 1 00:00:00 1970', bin: BIN }));
+  const socket = join(dir, 'guardian.sock');
+  execFileSync(process.execPath, ['-e', `require('node:net').createServer().listen(${JSON.stringify(socket)}, () => process.exit(0))`]);
+  return dir;
+}
+
+test("E11 engine round 1g (round 1f's B1): the sweep, under another TZ and with an empty PATH, leaves a live guardian's scratch pair alone", { timeout: 180_000, skip: skipWithoutPg(BIN) }, async ({ procs }) => {
+  const pair = await holdPair(procs, { TZ: 'UTC' });
+  try {
+    expect(await sweep(procs, [pair.dir], { TZ: 'Pacific/Honolulu' })).toEqual({ removed: [], unknown: [] });
+    expect(await sweep(procs, [pair.dir], { PATH: '/nonexistent' })).toEqual({ removed: [], unknown: [] });
+    expect(existsSync(join(pair.dir, 'data', 'PG_VERSION'))).toBe(true);
+    expect(pair.pids.map(alive)).toEqual([true, true]);
+  } finally {
+    await dropPair(pair);
+  }
+});
+
+test("E11 engine round 1g (round 1f's B2): the sweep removes a gone guardian's directory whose data directory is a symlink to another live server's, and that server keeps running", { timeout: 180_000, skip: skipWithoutPg(BIN) }, async ({ procs }) => {
+  const fake = orphan();
+  try {
+    // The other server: this test's own scratch primary, with a live guardian of its own.
+    await withScratch(BIN, {}, async (s) => {
+      const data = join(s.primary.dir, 'data');
+      const pid = postmaster(data);
+      symlinkSync(data, join(fake, 'data'));
+      expect(await sweep(procs, [fake])).toEqual({ removed: [fake], unknown: [] });
+      expect(existsSync(fake)).toBe(false);
+      expect(alive(pid)).toBe(true);
+      expect(postmaster(data)).toBe(pid);
+      expect(await s.db.query('select 1 as one')).toEqual([{ one: 1 }]);
+    });
+  } finally {
+    rmSync(fake, { recursive: true, force: true });
+  }
+});
+
+test("E11 engine round 1g (round 1f's B3): the sweep sends nothing to the process a gone guardian's stale postmaster.pid names", { timeout: 180_000 }, async ({ procs }) => {
+  const harmless = await procs.node('harmless', OWNER, ['harmless'], { ready: /^ready / });
+  const fake = orphan();
+  try {
+    const data = join(fake, 'data');
+    mkdirSync(data, { mode: 0o700 });
+    writeFileSync(join(data, 'PG_VERSION'), '17\n');
+    writeFileSync(join(data, 'postmaster.pid'), `${harmless.pid}\n${data}\n1700000000\n5432\n/tmp\n127.0.0.1\n0 0\nready   \n`);
+    expect(await sweep(procs, [fake])).toEqual({ removed: [fake], unknown: [] });
+    // A signal the sweep had sent would be handled by now: the sweep has exited, and five ticks pass.
+    const ticks = (): number => (harmless.output('out').match(/^tick$/gm) ?? []).length;
+    const after = ticks() + 5;
+    await waitUntil(() => (ticks() >= after ? true : undefined), 'five more ticks', { timeoutMs: 10_000, intervalMs: 50 });
+    expect(harmless.output('out').split('\n').filter((l) => l.startsWith('received '))).toEqual([]);
+    expect(alive(harmless.pid)).toBe(true);
+  } finally {
+    rmSync(fake, { recursive: true, force: true });
+  }
+});
+
 for (const signal of ['SIGTERM', 'SIGKILL'] as const) {
-  test(`E11 engine round 1f, B1: when the process that owns a scratch primary and standby is killed by ${signal}, its guardian stops both servers and removes their directory`, { timeout: 180_000, skip: skipWithoutPg(BIN) }, async ({ procs }) => {
+  test(`E11 engine round 1g: when the process that owns a scratch primary and standby is killed by ${signal}, its guardian stops both servers and removes their directory within 5 s`, { timeout: 180_000, skip: skipWithoutPg(BIN) }, async ({ procs }) => {
     const pair = await holdPair(procs);
     try {
       expect(pair.pids.map(alive)).toEqual([true, true]);
       pair.owner.signal(signal);
       expect((await pair.owner.waitForExit({ timeoutMs: 10_000 })).signal).toBe(signal);
-      // The guardian polls every second: about 2 s, more on a loaded machine.
-      await waitUntil(() => (gone(pair) ? true : undefined), `both scratch servers in ${pair.dir} stopped and the directory removed`, { timeoutMs: 15_000, intervalMs: 100 });
+      await waitUntil(() => (gone(pair) ? true : undefined), `both scratch servers in ${pair.dir} stopped and the directory removed`, { timeoutMs: 5_000, intervalMs: 50 });
     } finally {
-      dropPair(pair);
+      await dropPair(pair);
     }
   });
 }
 
-test('E11 engine round 1f, B1: a scratch pair whose owner and guardian were both killed is removed by the sweep at the start of an e2e run', { timeout: 180_000, skip: skipWithoutPg(BIN) }, async ({ procs }) => {
+/** A pair whose owner and guardian are both killed: its servers still run, its directory is there. */
+async function orphanPair(procs: Processes): Promise<Pair> {
   const pair = await holdPair(procs);
-  try {
-    const guardian = Number(readFileSync(join(pair.dir, 'guardian.pid'), 'utf8'));
-    process.kill(guardian, 'SIGKILL');
-    await pair.owner.kill();
-    await waitUntil(() => (alive(guardian) ? undefined : true), `the guardian (pid ${guardian}) to be gone`, { timeoutMs: 10_000 });
-    // Nothing else stops them now.
-    expect(pair.pids.map(alive)).toEqual([true, true]);
-    expect(existsSync(pair.dir)).toBe(true);
-    expect(scratch.sweepScratch({ only: (dir) => dir === pair.dir })).toEqual([pair.dir]);
-    expect(gone(pair)).toBe(true);
-  } finally {
-    dropPair(pair);
-  }
-});
+  const guardian = Number(readFileSync(join(pair.dir, 'guardian.pid'), 'utf8'));
+  process.kill(guardian, 'SIGKILL');
+  await waitUntil(() => (alive(guardian) ? undefined : true), `the guardian (pid ${guardian}) to be gone`, { timeoutMs: 10_000 });
+  await pair.owner.kill();
+  expect(pair.pids.map(alive)).toEqual([true, true]);
+  expect(existsSync(pair.dir)).toBe(true);
+  return pair;
+}
 
-test("E11 engine round 1f, B1: the sweep leaves a live owner's scratch pair alone, and a directory without an owner record; an owner record whose pid now has another start time is a gone owner's", { timeout: 180_000, skip: skipWithoutPg(BIN) }, async () => {
-  const bare = mkdtempSync('/tmp/ripresa-scratch-');
-  const reused = mkdtempSync('/tmp/ripresa-scratch-');
+test('E11 engine round 1g: a scratch pair whose owner and guardian were both killed is removed by the next sweep', { timeout: 180_000, skip: skipWithoutPg(BIN) }, async ({ procs }) => {
+  const pair = await orphanPair(procs);
   try {
-    // This process's pid, but not its start time: the pid of a process that is gone, reused.
-    writeFileSync(join(reused, 'owner.json'), JSON.stringify({ pid: process.pid, start: 'Thu Jan 1 00:00:00 1970', bin: BIN }));
-    await withScratch(BIN, { standby: true }, async (s) => {
-      const pids = ['data', 'standby'].map((d) => postmaster(join(s.primary.dir, d)));
-      const mine = [s.primary.dir, bare, reused];
-      expect(scratch.sweepScratch({ only: (dir) => mine.includes(dir) })).toEqual([reused]);
-      expect([existsSync(s.primary.dir), existsSync(bare), existsSync(reused)]).toEqual([true, true, false]);
-      expect(pids.map(alive)).toEqual([true, true]);
-      await s.db.query('create table swept (n int)');
-      await s.db.query('insert into swept values (1)');
-      await s.replayed();
-      const standby = await s.standby();
-      expect((await standby.query('select n from swept')).rows).toEqual([{ n: 1 }]);
-    });
+    expect(await sweep(procs, [pair.dir])).toEqual({ removed: [pair.dir], unknown: [] });
+    expect(existsSync(pair.dir)).toBe(false);
+    // Its servers stop by themselves within about a minute.
   } finally {
-    rmSync(bare, { recursive: true, force: true });
-    rmSync(reused, { recursive: true, force: true });
+    await dropPair(pair);
   }
 });

@@ -1,6 +1,6 @@
 // Run by scripts/e2e.sh before the suite: fail in one clear line when the test PostgreSQL can't be
 // reached, instead of every test failing on its own, and drop stale test databases; and remove the
-// scratch servers' directories whose owner is gone (sweepScratch, support/scratch-guardian.ts).
+// scratch servers' directories whose guardian is gone (sweepScratch, support/scratch-guardian.ts).
 //
 //   node support/preflight.ts [--no-cleanup]
 //
@@ -34,11 +34,13 @@ try {
   const cleanup = !process.argv.includes('--no-cleanup');
   if (cleanup) pruneLogs();
   const dropped = cleanup ? await cleanupStaleDatabases() : [];
-  // Only directories whose recorded owner is gone: never a live run's.
-  const swept = cleanup ? sweepScratch() : [];
-  const cleaned =
+  // Only directories whose guardian is gone: never a live run's, nor one it can't tell.
+  const unknown: string[] = [];
+  const swept = cleanup ? await sweepScratch({ unknown: (dir, why) => unknown.push(`${dir} (${why})`) }) : [];
+    const cleaned =
     (dropped.length === 0 ? '' : `; dropped ${dropped.length} stale test database(s)`) +
-    (swept.length === 0 ? '' : `; removed ${swept.length} orphaned scratch server directory(ies)`);
+    (swept.length === 0 ? '' : `; removed ${swept.length} orphaned scratch server directory(ies)`) +
+    (unknown.length === 0 ? '' : `; left ${unknown.length} scratch directory(ies) whose guardian isn't known to be gone: ${unknown.slice(0, 3).join(', ')}${unknown.length > 3 ? ', ...' : ''}`);
   const through = pooler === undefined ? '' : `; processes under test connect through ${pooler}`;
   console.log(`e2e: PostgreSQL ${version} at ${url}${through}${cleaned}`);
 } catch (error) {
