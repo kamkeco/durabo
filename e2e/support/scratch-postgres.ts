@@ -113,7 +113,6 @@ export async function startScratchPrimary(bin: string | undefined): Promise<Scra
   if (bin === undefined) throw missingBin();
   const dir = mkdtempSync('/tmp/ripresa-scratch-');
   const data = join(dir, 'data');
-  const port = await freePort();
   const standbys: string[] = [];
   let started = false;
   const stop = (): void => {
@@ -122,7 +121,10 @@ export async function startScratchPrimary(bin: string | undefined): Promise<Scra
     started = false;
     rmSync(dir, { recursive: true, force: true });
   };
+  // Every step after mkdtemp is in here, freePort's too (round 1f's B2: a port it couldn't have
+  // left the directory behind).
   try {
+    const port = await freePort();
     writeFileSync(join(dir, 'password'), 'ripresa\n');
     await run(bin, 'initdb', ['-D', data, '-U', 'ripresa', `--pwfile=${join(dir, 'password')}`, '--auth-local=trust', '--auth-host=scram-sha-256', '-E', 'UTF8', '--no-sync', '--no-instructions']);
     writeFileSync(join(data, 'postgresql.auto.conf'), [
