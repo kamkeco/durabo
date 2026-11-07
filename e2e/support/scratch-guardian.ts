@@ -17,13 +17,14 @@
 //   or a SIGTERM, SIGINT or SIGHUP, starts the teardown: each server it started, the last one first,
 //   SIGQUIT (an immediate shutdown) through its child-process handle, then waiting for its exit (a
 //   child's pid can't be reused before its parent reaps it, so the signal can't reach another
-//   process); then <dir> removed; then it exits.
+//   process); then <dir> removed; then it exits, 0 once <dir> is gone, else 1 after printing
+//   `left <dir>` (round 1j, round 1i's B6).
 //
 // sweepScratch, at the start of every e2e run (support/preflight.ts), removes a directory whose
 // guardian is gone, killed with SIGKILL say, and never signals anything: see sweepScratch.
 
 import { type ChildProcess, spawn } from 'node:child_process';
-import { closeSync, lstatSync, openSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { chmodSync, closeSync, lstatSync, openSync, readdirSync, readFileSync, rmSync, writeSync } from 'node:fs';
 import { connect, createServer, type Socket } from 'node:net';
 import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -59,21 +60,57 @@ function present(path: string): boolean {
 }
 
 /**
+ * Gives this user back rwx on `path` and on every real directory under it that this user owns (round
+ * 1j, round 1i's B6: a directory made 0500 in it, by a test say, fails `rmSync` with EACCES). Walks
+ * with lstat and never follows a symlink: a symlink, and whatever it points at, is left as it is
+ * (rmSync unlinks it). Each directory is opened up before it's read. Best effort: what it can't
+ * change, or that vanishes meanwhile, is skipped.
+ */
+function openUp(path: string): void {
+  let st;
+  try {
+    st = lstatSync(path);
+  } catch {
+    return;
+  }
+  if (!st.isDirectory() || st.isSymbolicLink() || st.uid !== process.getuid?.()) return;
+  if ((st.mode & 0o700) !== 0o700) {
+    try {
+      chmodSync(path, 0o700);
+    } catch {
+      return;
+    }
+  }
+  let names: string[];
+  try {
+    names = readdirSync(path);
+  } catch {
+    return;
+  }
+  for (const name of names) openUp(join(path, name));
+}
+
+/** How many times removeDir tries, 100 ms apart. */
+const REMOVE_ATTEMPTS = 5;
+
+/**
  * Removes `dir` and everything in it without following a symlink in it: `rmSync` with `recursive`
  * unlinks a symlink, it doesn't descend into its target (confirmed under Node 24, for a link inside
- * `dir` and for `dir` itself). Retried a few times on ENOTEMPTY, which a server still running there
- * can cause, and on ENOENT or EBUSY; false when `dir` is still there.
+ * `dir` and for `dir` itself). After a failed attempt (ENOTEMPTY from a server still running there,
+ * EBUSY, EACCES or EPERM from a directory without write permission), its permissions restored
+ * (openUp), up to REMOVE_ATTEMPTS times; false when `dir` is still there then, which every caller
+ * reports (round 1j, round 1i's B6).
  */
 export async function removeDir(dir: string): Promise<boolean> {
-  for (let attempt = 0; attempt < 5; attempt++) {
+  for (let attempt = 0; attempt < REMOVE_ATTEMPTS; attempt++) {
+    if (attempt > 0) await delay(100);
     try {
       rmSync(dir, { recursive: true, force: true });
       return true;
-    } catch (error) {
+    } catch {
       if (!present(dir)) return true; // A sweep racing this one removed it.
-      if (!['ENOTEMPTY', 'ENOENT', 'EBUSY'].includes(codeOf(error))) return false;
+      openUp(dir);
     }
-    await delay(100);
   }
   return !present(dir);
 }
@@ -301,9 +338,16 @@ async function guard(dir: string, bin: string): Promise<void> {
     (ending ??= (async () => {
       for (const r of running.slice().reverse()) await stop(r);
       // Still listening while it removes the directory: a sweep meanwhile sees it alive, or no socket.
-      await removeDir(dir);
+      const removed = await removeDir(dir);
       server.close();
-      process.exit(0);
+      if (removed) process.exit(0);
+      // Its owner reads the exit status (the pipe of its stdout may be closed by now).
+      try {
+        writeSync(1, `left ${dir}\n`);
+      } catch {
+        // Nobody reads it.
+      }
+      process.exit(1);
     })());
   process.stdin.on('end', () => void teardown());
   process.stdin.on('close', () => void teardown());

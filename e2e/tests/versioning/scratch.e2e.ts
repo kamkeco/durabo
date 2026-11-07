@@ -14,7 +14,7 @@
 // a socket nothing listens on, so that each test also runs as is against 3ff0e923's sweep.
 
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 import { expect, test } from '../../fixtures/index.ts';
@@ -22,6 +22,7 @@ import type { ManagedProcess, Processes } from '../../fixtures/index.ts';
 import { E2E_DIR } from '../../support/paths.ts';
 import { pgBin, skipWithoutPg, withScratch } from '../../support/scratch-postgres.ts';
 import { waitUntil } from '../../support/wait.ts';
+import { lock, unlock } from './scratch-lock.ts';
 
 /** The binaries for scratch servers of the tests' own. */
 const BIN = pgBin();
@@ -344,3 +345,64 @@ for (const outcome of ['passes', 'fails'] as const) {
     }
   });
 }
+
+// Round 1j (round 1i's B6): a directory the callback made without write permission doesn't stop
+// the removal (its permissions are restored, a symlink in it is unlinked, not followed), and a
+// directory that still can't be removed fails withScratch, named.
+for (const outcome of ['passes', 'fails'] as const) {
+  test(`E11 engine round 1j (round 1i's B6): when the callback of withScratch ${outcome} after making a nested directory in its scratch directory 0500, the directory is removed by the time it returns, and a symlink's target outside is left as it is`, { timeout: 180_000, skip: skipWithoutPg(BIN) }, async () => {
+    let dir = '';
+    const outside = mkdtempSync('/tmp/ripresa-outside-');
+    writeFileSync(join(outside, 'kept'), 'kept\n');
+    chmodSync(outside, 0o500);
+    try {
+      const settled = await withScratch(BIN, {}, async (s) => {
+        dir = s.primary.dir;
+        lock(dir, outside);
+        if (outcome === 'fails') throw new Error('the callback failed');
+        return 'done';
+      }).then(
+        (value) => value,
+        (error: unknown) => `rejected: ${(error as Error).message}`,
+      );
+      // At 291bc84f it settles as the callback did, with the directory left.
+      expect({ settled, directory: existsSync(dir) }).toEqual({ settled: outcome === 'fails' ? 'rejected: the callback failed' : 'done', directory: false });
+      expect({ mode: statSync(outside).mode & 0o777, kept: readFileSync(join(outside, 'kept'), 'utf8') }).toEqual({ mode: 0o500, kept: 'kept\n' });
+    } finally {
+      if (dir !== '') unlock(dir);
+      chmodSync(outside, 0o700);
+      rmSync(outside, { recursive: true, force: true });
+    }
+  });
+}
+
+test("E11 engine round 1j (round 1i's B6): when the owner of a scratch pair whose callback made a nested directory 0500 is killed, its guardian removes the directory all the same", { timeout: 180_000, skip: skipWithoutPg(BIN) }, async ({ procs }) => {
+  const pair = await holdPair(procs, { SCRATCH_LOCKED: '1' });
+  try {
+    expect(existsSync(join(pair.dir, 'locked', 'inner', 'file'))).toBe(true);
+    pair.owner.signal('SIGKILL');
+    expect((await pair.owner.waitForExit({ timeoutMs: 10_000 })).signal).toBe('SIGKILL');
+    // At 291bc84f the guardian's removal fails with EACCES and the directory stays.
+    await waitUntil(() => (gone(pair) ? true : undefined), `both scratch servers in ${pair.dir} stopped and the directory removed`, { timeoutMs: 10_000, intervalMs: 50 });
+  } finally {
+    await pair.owner.kill().catch(() => {});
+    if (existsSync(pair.dir)) unlock(pair.dir);
+  }
+});
+
+test("E11 engine round 1j (round 1i's B6): when the scratch directory can't be removed (rmSync fails with EPERM, in the owner and in its guardian), withScratch rejects naming it, its server stopped", { timeout: 240_000, skip: skipWithoutPg(BIN) }, async ({ procs }) => {
+  const owner = await procs.node('scratch-owner', OWNER, ['rm-fails'], { env: { RIPRESA_E2E_PG_BIN: BIN }, ready: /^(rejected|resolved)\b/, readyTimeoutMs: 200_000 });
+  const ready = /^ready (.*)$/m.exec(owner.output('out'));
+  const h = ready === null ? undefined : (JSON.parse(ready[1] as string) as { dir: string; postmaster: number });
+  try {
+    expect(h).toBeDefined();
+    const { dir, postmaster: pid } = h as { dir: string; postmaster: number };
+    // At 291bc84f: `resolved passed`, the directory left all the same.
+    expect(owner.output('out')).toMatch(new RegExp(`^rejected the scratch directory ${dir} is still there after its teardown \\(its guardian exited 1\\): remove it by hand$`, 'm'));
+    expect({ directory: existsSync(dir), postmaster: alive(pid) }).toEqual({ directory: true, postmaster: false });
+    expect(await owner.waitForExit({ timeoutMs: 30_000 })).toEqual({ code: 0, signal: null });
+  } finally {
+    await owner.kill().catch(() => {});
+    if (h !== undefined) rmSync(h.dir, { recursive: true, force: true });
+  }
+});

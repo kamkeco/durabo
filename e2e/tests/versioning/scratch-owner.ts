@@ -12,7 +12,14 @@
 //                                          lost (the connection reset once the server runs); prints
 //                                          `postmaster <pid>` too
 //   node scratch-owner.ts hold             a primary and its standby in withScratch: prints
-//                                          `ready <json>` (dir, ports) and waits to be killed
+//                                          `ready <json>` (dir, ports) and waits to be killed; with
+//                                          SCRATCH_LOCKED=1, after making a nested directory 0500
+//                                          in the scratch directory (lock, below)
+//   node scratch-owner.ts rm-fails         withScratch with rmSync failing (EPERM) on the scratch
+//                                          directory, in this process and in its guardian
+//                                          (scratch-rm-fails.ts), whose callback returns: prints
+//                                          `ready <json>` (dir), then `rejected <message>` or
+//                                          `resolved <value>` (round 1i's B6)
 //   node scratch-owner.ts checkout-throws  withScratch with a standby, whose callback opens a standby
 //                                          client, checks out a pool client and throws (round 1h's
 //                                          B5): prints `ready <json>` (dir, postmasters' pids,
@@ -32,7 +39,15 @@ import { syncBuiltinESMExports } from 'node:module';
 import net from 'node:net';
 import { dirname, join } from 'node:path';
 
+import { lock } from './scratch-lock.ts';
+
 const mode = process.argv[2];
+if (mode === 'rm-fails') {
+  const preload = join(import.meta.dirname, 'scratch-rm-fails.ts');
+  await import(preload);
+  process.env.NODE_OPTIONS = `${process.env.NODE_OPTIONS ?? ''} --import ${preload}`.trim();
+}
+
 const injects = ['freeport-fails', 'pidfile-fails', 'start-fails'].includes(String(mode));
 if (injects) {
   const mkdtemp = fs.mkdtempSync;
@@ -103,6 +118,7 @@ if (mode === 'harmless') {
     if (mode !== 'freeport-fails') setInterval(() => {}, 60_000);
   } else if (mode === 'hold') {
     await withScratch(pgBin(), { standby: true }, async (s) => {
+      if (process.env.SCRATCH_LOCKED === '1') lock(s.primary.dir);
       console.log(`ready ${JSON.stringify({ dir: s.primary.dir, port: s.primary.port, standbyPort: s.standbyPort })}`);
       await new Promise(() => {
         setInterval(() => {}, 60_000);
@@ -146,6 +162,15 @@ if (mode === 'harmless') {
       await new Promise((elapsed) => setTimeout(elapsed, 500));
       process.exit(0);
     }
+  } else if (mode === 'rm-fails') {
+    await withScratch(pgBin(), {}, async (s) => {
+      const postmaster = Number(fs.readFileSync(join(s.primary.dir, 'data', 'postmaster.pid'), 'utf8').split('\n')[0]);
+      console.log(`ready ${JSON.stringify({ dir: s.primary.dir, postmaster })}`);
+      return 'passed';
+    }).then(
+      (value) => console.log(`resolved ${value}`),
+      (error: unknown) => console.log(`rejected ${(error as Error).message}`),
+    );
   } else if (mode === 'sweep') {
     const dirs = process.argv.slice(3);
     const unknown: string[] = [];

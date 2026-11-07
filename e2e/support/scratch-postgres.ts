@@ -42,7 +42,8 @@ const GUARDIAN = join(import.meta.dirname, 'scratch-guardian.ts');
 
 interface Guardian {
   readonly child: ChildProcess;
-  readonly exited: Promise<void>;
+  /** Resolves once it has exited, with how: `0`, another code, a signal's name, or `failed: <why>`. */
+  readonly exited: Promise<string>;
 }
 
 /** How long the guardian has to print `ready`, and to exit once its stdin ends, before it's killed. */
@@ -75,9 +76,9 @@ async function bounded(work: () => Promise<unknown>, ms: number): Promise<void> 
 function spawnGuardian(dir: string, bin: string): Guardian {
   socketPath(dir); // A path too long for a socket fails here, before anything starts.
   const child = spawn(process.execPath, [GUARDIAN, dir, bin], { detached: true, stdio: ['pipe', 'pipe', 'ignore'] });
-  const exited = new Promise<void>((settle) => {
-    child.once('exit', () => settle());
-    child.once('error', () => settle());
+  const exited = new Promise<string>((settle) => {
+    child.once('exit', (code, signal) => settle(String(code ?? signal)));
+    child.once('error', (error) => settle(`failed: ${error.message}`));
   });
   child.stdin?.on('error', () => {});
   return { child, exited };
@@ -116,22 +117,24 @@ async function guardianListening(guardian: Guardian, dir: string): Promise<void>
  * Ends the guardian's stdin, which tears down (its servers stopped, the directory removed), and
  * waits for it to exit: up to GUARDIAN_STOP_MS, after which it's killed through its handle (its
  * servers, if any still run, then stop by themselves once the caller removes the directory). For a
- * guardian in any state: before or after its readiness, or already gone.
+ * guardian in any state: before or after its readiness, or already gone. Returns how it exited
+ * (Guardian.exited), or `still running` when even SIGKILL didn't end it in time.
  */
-async function stopGuardian(guardian: Guardian): Promise<void> {
+async function stopGuardian(guardian: Guardian): Promise<string> {
   const { child } = guardian;
   child.ref();
   (child.stdin as Socket | null)?.ref();
   child.stdout?.destroy();
   child.stdin?.end();
-  const exited = await Promise.race([guardian.exited.then(() => true), delay(GUARDIAN_STOP_MS, false, { ref: false })]);
-  if (!exited) {
+  let how = await Promise.race([guardian.exited, delay(GUARDIAN_STOP_MS, undefined, { ref: false })]);
+  if (how === undefined) {
     child.kill('SIGKILL');
-    await Promise.race([guardian.exited, delay(10_000, undefined, { ref: false })]);
+    how = await Promise.race([guardian.exited, delay(10_000, 'still running', { ref: false })]);
   }
   // Nothing of it may keep this process alive now.
   child.stdin?.destroy();
   child.unref();
+  return how;
 }
 
 /** One request to the guardian of `dir` over its socket, and its answer. */
@@ -232,7 +235,10 @@ export interface ScratchPrimary {
   url(database?: string): string;
   /** Runs SQL as ripresa, over the socket, in database `postgres`. */
   sql<R extends pg.QueryResultRow = Record<string, unknown>>(text: string, values?: unknown[]): Promise<R[]>;
-  /** Has the guardian stop every server in `dir` (standbys first) and remove `dir`, and waits. */
+  /**
+   * Has the guardian stop every server in `dir` (standbys first) and remove `dir`, and waits; rejects,
+   * naming `dir`, when `dir` is still there after it (round 1j, round 1i's B6).
+   */
   stop(): Promise<void>;
 }
 
@@ -251,9 +257,10 @@ export async function startScratchPrimary(bin: string | undefined): Promise<Scra
   const stop = async (): Promise<void> => {
     const g = guardian;
     guardian = undefined;
-    if (g !== undefined) await stopGuardian(g);
-    // The guardian removes it; this is for a guardian that never started, or that failed to.
-    await removeDir(dir);
+    const how = g === undefined ? 'never started' : `exited ${await stopGuardian(g)}`;
+    // The guardian removes it; this is for a guardian that never started, or that failed to. What
+    // neither could remove is said, never passed over (round 1j, round 1i's B6).
+    if (!(await removeDir(dir))) throw new Error(`the scratch directory ${dir} is still there after its teardown (its guardian ${how}): remove it by hand`);
   };
   // Every step after mkdtemp is in here, freePort's too (round 1f's B2: a port it couldn't have
   // left the directory behind).
@@ -289,7 +296,9 @@ export async function startScratchPrimary(bin: string | undefined): Promise<Scra
     };
     return primary;
   } catch (err) {
-    await stop();
+    await stop().catch((left: unknown) => {
+      throw new Error(`${(err as Error).message}; and then ${(left as Error).message}`, { cause: err });
+    });
     throw err;
   }
 }
@@ -359,6 +368,7 @@ export async function withScratch<T>(bin: string | undefined, options: { standby
   const began = Date.now();
   const primary = await startScratchPrimary(bin);
   const ends: (() => Promise<void>)[] = [];
+  let failure: { readonly error: unknown } | undefined;
   try {
     const pgbin = bin as string;
     await primary.sql(`create database ${SCRATCH_DB}`);
@@ -410,13 +420,20 @@ export async function withScratch<T>(bin: string | undefined, options: { standby
       },
     };
     return await fn(scratch);
+  } catch (error) {
+    failure = { error };
+    throw error;
   } finally {
     // The servers first, and nothing before them (round 1i, round 1h's B5): primary.stop() is
     // bounded (stopGuardian), and a client the callback still holds can't keep them up. Then each
-    // pool and client, bounded: their server is gone, their sockets fail fast.
+    // pool and client, bounded: their server is gone, their sockets fail fast. A directory left
+    // fails it, the callback's own failure kept in the message (round 1j, round 1i's B6).
     const pending = ends.splice(0);
     try {
       await primary.stop();
+    } catch (left) {
+      if (failure === undefined) throw left;
+      throw new Error(`${(failure.error as Error).message}; and then ${(left as Error).message}`, { cause: failure.error });
     } finally {
       await Promise.all(pending.map((end) => bounded(end, END_MS)));
     }
