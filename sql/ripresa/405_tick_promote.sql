@@ -17,7 +17,7 @@ as $$
 declare
   v_n int;
 begin
-  update ripresa.tasks as t set state = 'ready'
+  update ripresa.tasks as t set state = 'ready', entered_by = ripresa.entered_code('promote'), entered_at = p_now
   where t.id = any (p_ids) and (select t.state = 'scheduled' and t.run_at <= p_now);
   get diagnostics v_n = row_count;
   return v_n;

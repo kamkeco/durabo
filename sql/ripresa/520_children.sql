@@ -357,29 +357,25 @@ begin
     return;
   end if;
   if v_task.cancel_requested then
-    perform ripresa.end_attempt(p_task_id, p_epoch, 'cancelled', null, v_now,
+    perform ripresa.end_running(p_task_id, p_epoch, 'cancelled', 'cancelled', null, v_now, null, null, null,
       p_lease_token, 'continue_as_new', v_hash, 'cancelled', null);
-    perform ripresa.leave_running(p_task_id, 'cancelled', null, v_now);
     status := 'cancelled';
     return next;
     return;
   end if;
   perform ripresa.drain_check(v_task.queue, v_task.task, coalesce(v_version, v_task.handler_version)); -- RP004 (E11)
   v_run_at := ripresa.add_ms(v_now, v_delay);
-  perform ripresa.end_attempt(p_task_id, p_epoch, 'succeeded', null, v_now,
-    p_lease_token, 'continue_as_new', v_hash, 'continued', v_run_at);
   delete from ripresa.checkpoints as c where c.task_id = p_task_id;
   delete from ripresa.wait_results as r where r.task_id = p_task_id;
   insert into ripresa.cancel_queue (task_id, reason, owner_id, queued_at)
   select t.id, 'abandoned', p_task_id, v_now from ripresa.tasks as t
   where t.parent_id = p_task_id and t.state not in ('succeeded', 'failed', 'cancelled')
   on conflict (task_id) do nothing;
-  perform ripresa.leave_running(p_task_id,
-    case when v_run_at <= v_now then 'ready' else 'scheduled' end, v_run_at, v_now);
-  update ripresa.tasks as t set
-    payload = v_payload, handler_version = coalesce(v_version, t.handler_version), failures = 0,
-    run = t.run + 1, result = null, error = null, started_at = null, progress_at = null
-  where t.id = p_task_id;
+  -- The next run (payload, version, no failures, result or error, run + 1) in the transition's one
+  -- update (E18): one delta, or out of the old routing key and into the new one.
+  perform ripresa.end_running(p_task_id, p_epoch, 'succeeded',
+    case when v_run_at <= v_now then 'ready' else 'scheduled' end, v_run_at, v_now, null, null, null,
+    p_lease_token, 'continue_as_new', v_hash, 'continued', v_run_at, v_payload, v_version);
   status := 'continued';
   run_at := v_run_at;
   return next;

@@ -27,6 +27,30 @@ returns timestamptz
 language sql immutable parallel safe
 as $$ select greatest(p_run_at, p_enqueued_at) - p_priority * interval '1 second' $$;
 
+-- Provenance (E18, contract "Observability (E18)"): the one-byte code of what made a task's last
+-- transition, a closed vocabulary. Out of running, the outcome of the attempt it ended, the value
+-- written to attempts.outcome; otherwise the operation. Writers name it (entered_code('claim')),
+-- which folds to a constant; NULL for a name outside the vocabulary, which the NOT NULL refuses.
+create function ripresa.entered_code(p_name text) returns "char"
+language sql immutable parallel safe
+as $$ select case p_name
+  when 'succeeded' then 's' when 'failed' then 'f' when 'lost' then 'l' when 'released' then 'r'
+  when 'suspended' then 'u' when 'waiting' then 'w' when 'cancelled' then 'x' when 'quarantined' then 'q'
+  when 'create' then 'c' when 'promote' then 'P' when 'claim' then 'C' when 'park' then 'p'
+  when 'admit' then 'a' when 'wake' then 'k' when 'deadline' then 'd' when 'cancel' then 'X'
+  when 'resume' then 'R' end::"char" $$;
+
+-- The name of a code of entered_code, and of a delta's op (900_metrics_counts.sql): also 'delete'
+-- (D) and 'unknown' (?).
+create function ripresa.entered_name(p_code "char") returns text
+language sql immutable parallel safe
+as $$ select case p_code
+  when 's' then 'succeeded' when 'f' then 'failed' when 'l' then 'lost' when 'r' then 'released'
+  when 'u' then 'suspended' when 'w' then 'waiting' when 'x' then 'cancelled' when 'q' then 'quarantined'
+  when 'c' then 'create' when 'P' then 'promote' when 'C' then 'claim' when 'p' then 'park'
+  when 'a' then 'admit' when 'k' then 'wake' when 'd' then 'deadline' when 'X' then 'cancel'
+  when 'R' then 'resume' when 'D' then 'delete' else 'unknown' end $$;
+
 create table ripresa.tasks (
   id uuid primary key,
   queue text not null references ripresa.queues (name),
@@ -54,6 +78,13 @@ create table ripresa.tasks (
   -- Nothing else changes it (retries, lost leases and resume keep it). The claim returns it, so an
   -- SDK's idempotency keys tell the runs apart (contract section 6).
   run int not null default 1 check (run >= 1),
+  -- Provenance (E18): what made the last transition (ripresa.entered_code) and its fence time.
+  -- Every writer sets both in the one update that changes state, so the metric trigger reads the
+  -- whole transition from OLD and NEW; out of running, OLD.entered_at is the claim's time. The
+  -- defaults are a creation now, for rows written outside enqueue (tests).
+  entered_by "char" not null default 'c' check (entered_by in (
+    's', 'f', 'l', 'r', 'u', 'w', 'x', 'q', 'c', 'P', 'C', 'p', 'a', 'k', 'd', 'X', 'R')),
+  entered_at timestamptz not null default ripresa.fence_now(),
   -- The lease holder and token, set by the claim. The expiry lives in ripresa.leases.
   worker_id uuid,
   lease_token uuid,
