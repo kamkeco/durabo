@@ -190,7 +190,10 @@ begin
   return next;
 end $$;
 
--- Releases keys 70 and 71 if this session holds them. Ending the session releases them too.
+-- Releases keys 70 and 71 if this session holds them. Ending the session releases them too. It
+-- answers at every isolation level (round 8): it reads only pg_locks, this session's own rows, which
+-- no snapshot hides, and releases only this session's advisory keys, so a finalizer can release the
+-- lock whatever level it has set back (contract, "Upgrades and history (E17)", "Every exit cleans up").
 create function ripresa.migrate_unlock() returns text
 language plpgsql volatile
 set search_path = pg_catalog, pg_temp
@@ -199,7 +202,6 @@ declare
   v_key oid;
   v_held boolean := false;
 begin
-  perform ripresa.migration_level_check('migrate_unlock');
   perform ripresa.migration_owner_check();
   -- migrate_lock never takes a key this session holds, so each is held once.
   for v_key in select l.objid from pg_locks as l

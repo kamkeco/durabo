@@ -5,7 +5,9 @@
 // step's converging report missed a GRANT CREATE on ripresa_v1 committed after it (Astra's trace),
 // and adopt, load and next would read the records as they were before another session's run or a
 // change of the installation (round 5's traces, from autocommit.e2e.ts, which expected 40001 and
-// now expect 25000). machinery_version() and schema_version() answer at every level. Contract:
+// now expect 25000). machinery_version() and schema_version() answer at every level, and so does
+// migrate_unlock (round 8), which reads only the session's own rows of pg_locks and releases its own
+// advisory keys, so a finalizer can release the lock whatever level it has set back. Contract:
 // section 3, "Snapshots" (the isolation restrictions), and "Upgrades and history (E17)", "The loop".
 
 import { engineSql } from '../../fixtures/db.ts';
@@ -27,10 +29,9 @@ const at =
     if (point === 'lock') await client.query(`set default_transaction_isolation = '${level}'`);
   };
 
-/** Every migrate_* call, with the arguments migration 2's first step would take. */
+/** Every migrate_* call but migrate_unlock, with the arguments migration 2's first step would take. */
 const CALLS: readonly (readonly [string, string])[] = [
   ['migrate_lock', 'select * from ripresa.migrate_lock()'],
-  ['migrate_unlock', 'select ripresa.migrate_unlock()'],
   ['migrate_adopt', 'select ripresa.migrate_adopt($1::jsonb)'],
   ['migrate_load', 'select * from ripresa.migrate_load($1::jsonb)'],
   ['migrate_next', 'select * from ripresa.migrate_next()'],
@@ -45,7 +46,7 @@ const CALLS: readonly (readonly [string, string])[] = [
 /** Astra's step: a tx step that changes a row. */
 const MARK: Step = { kind: 'tx', statement: 'update ripresa.e17_mark set x = x + 1', locks: 'RowExclusiveLock', lock_budget_ms: 0, timeout_ms: 5_000 };
 
-test('every migrate_* call refuses REPEATABLE READ and SERIALIZABLE with 25000 before it reads anything, in a session that holds the lock, and so does the client\'s run and dry run; machinery_version and schema_version answer at every level; the READ COMMITTED loop runs as before', async ({ db }) => {
+test('every migrate_* call but migrate_unlock refuses REPEATABLE READ and SERIALIZABLE with 25000 before it reads anything, in a session that holds the lock, and so does the client\'s run and dry run; machinery_version and schema_version answer at every level; the READ COMMITTED loop runs as before', async ({ db }) => {
   await db.query('create table ripresa.e17_mark (x int); insert into ripresa.e17_mark values (0)');
   const bundle = JSON.stringify(await bundleWith(db, [{ name: 'a mark', steps: [MARK, FINISH] }]));
   // A session that holds the lock, migration 2 registered, at READ COMMITTED.
@@ -87,6 +88,50 @@ test('every migrate_* call refuses REPEATABLE READ and SERIALIZABLE with 25000 b
   const run = await migrate({ url: db.directUrl, bundle });
   expect(run.events.map((e) => `${e.step} ${e.kind} ${e.status}`)).toEqual(['1 tx done', '2 tx applied']);
   expect(await db.query('select x from ripresa.e17_mark')).toEqual([{ x: 1 }]);
+});
+
+test('migrate_unlock releases keys 70 and 71 at REPEATABLE READ and at SERIALIZABLE, in a transaction of that level and in autocommit with that default level set back, as a finalizer may (round 8; 25000 before)', async ({ db }) => {
+  const s = await db.session();
+  const pid = (await s.query<{ p: number }>('select pg_backend_pid() as p')).rows[0]!.p;
+  const held = async (): Promise<number[]> =>
+    (
+      await db.query<{ key: number }>(
+        `select objid::int as key from pg_locks
+         where locktype = 'advisory' and pid = $1 and granted and objsubid = 2 and classid = ripresa.lock_space()::oid order by objid`,
+        [pid],
+      )
+    ).map((r) => r.key);
+  const seen: unknown[] = [];
+  for (const level of LEVELS) {
+    for (const how of ['transaction', 'default'] as const) {
+      await s.query("set default_transaction_isolation = 'read committed'");
+      expect((await s.query('select status from ripresa.migrate_lock()')).rows).toEqual([{ status: 'acquired' }]);
+      const before = await held();
+      if (how === 'transaction') await s.query(`begin isolation level ${level}`);
+      else await s.query(`set default_transaction_isolation = '${level}'`);
+      const answers: unknown[] = [];
+      for (let i = 0; i < 2; i += 1) {
+        const error = await sqlError(s.query('select ripresa.migrate_unlock() as u, current_setting(\'transaction_isolation\') as level').then((r) => answers.push(r.rows[0])));
+        if (error !== null) answers.push({ code: error.code, message: error.message });
+      }
+      if (how === 'transaction') await s.query('commit');
+      seen.push({ level, how, before, answers, after: await held() });
+    }
+  }
+  expect(seen).toEqual(
+    LEVELS.flatMap((level) =>
+      (['transaction', 'default'] as const).map((how) => ({
+        level,
+        how,
+        before: [70, 71],
+        answers: [
+          { u: 'released', level },
+          { u: 'not held', level },
+        ],
+        after: [],
+      })),
+    ),
+  );
 });
 
 for (const level of LEVELS) {
