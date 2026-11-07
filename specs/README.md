@@ -8,7 +8,7 @@ scripts/check-tla.sh                # every check (296), one at a time: about 9 
                                     # 30 for FlowSlots' 25, 2 for MigrationLoop's 20, 7 for VersionDrain's 26, 2 for PatchGuard's 8,
                                     # 10 for MetricRounds' 27, 4 for AgentBudget's 16, 2 for StreamCursor's 9,
                                     # 7 for BucketRetire's 19, 2 for TaskMove's 12, 1 for KeepMove's 15,
-                                    # 1 for RetireCursor's 13 and 3 for RetentionFence's 10,
+                                    # 2 for RetireCursor's 13 and 2 for RetentionFence's 10,
                                     # on a machine shared with other runs
 scripts/check-tla.sh FlowSlots      # one config, with its witnesses; an unknown name is an error
 scripts/check-tla.sh --module FlowSlots  # every check of one model
