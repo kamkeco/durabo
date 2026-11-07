@@ -310,3 +310,120 @@ test('the comparison sees what an object outside the two schemas is, not only wh
     expect(changedObjects(before, await outsideObjects(admin))).toEqual(['database setting every role']);
   });
 });
+
+test('the comparison sees the dependencies that change what a drop does: a sequence\'s owning column (OWNED BY, set and removed, and an identity column\'s sequence), an extension\'s members (ALTER EXTENSION ... ADD and DROP) and ALTER FUNCTION ... DEPENDS ON EXTENSION each change the listing (round 8, Astra\'s S1-R7)', async ({ db }) => {
+  await withScratch(async (scratch) => {
+    await scratch.install();
+    const admin = await scratch.session();
+    const owner = await scratch.session(true);
+    await owner.query(`
+      create table public.rv_owned (x int, y int not null);
+      create sequence public.rv_seq;
+      create function public.rv_existing() returns int language sql as 'select 1';
+      create function public.rv_member() returns int language sql as 'select 1'`);
+    // A trusted extension the owner creates, and so owns: contrib may be missing from a server.
+    const extension = (await admin.query("select 1 from pg_available_extensions where name = 'fuzzystrmatch'")).rowCount === 1;
+    if (extension) await owner.query('create extension fuzzystrmatch schema public');
+    const owned = ['dependency sequence public.rv_seq on column x of table public.rv_owned', 'relation S public.rv_seq'];
+    const controls: readonly (readonly [string, string, readonly string[]])[] = [
+      ["a sequence owned by a column (Astra's probe)", 'alter sequence public.rv_seq owned by public.rv_owned.x', owned],
+      ['the same sequence owned by none again', 'alter sequence public.rv_seq owned by none', owned],
+      [
+        'an identity column, whose sequence it owns',
+        'alter table public.rv_owned alter column y add generated always as identity',
+        ['dependency sequence public.rv_owned_y_seq on column y of table public.rv_owned', 'relation S public.rv_owned_y_seq', 'relation r public.rv_owned'],
+      ],
+      ...(extension
+        ? ([
+            ['a function made a member of an extension', 'alter extension fuzzystrmatch add function public.rv_member()', ['dependency function public.rv_member() on extension fuzzystrmatch']],
+            ['the member dropped from it again', 'alter extension fuzzystrmatch drop function public.rv_member()', ['dependency function public.rv_member() on extension fuzzystrmatch']],
+            ['a function that depends on an extension', 'alter function public.rv_existing() depends on extension fuzzystrmatch', ['dependency function public.rv_existing() on extension fuzzystrmatch']],
+            // Ripresa's side of a dependency on an outside object: dropping the extension would drop it.
+            ['a Ripresa function that depends on an outside extension', 'alter function ripresa.migration_owner() depends on extension fuzzystrmatch', ['dependency function ripresa.migration_owner() on extension fuzzystrmatch']],
+          ] as const)
+        : []),
+    ];
+    const migrations: { name: string; steps: Step[] }[] = [];
+    let before = await outsideObjects(admin);
+    const seen: unknown[] = [];
+    for (const [name, statement] of controls) {
+      migrations.push({ name, steps: [outsideStep(statement), FINISH] });
+      const run = await migrate({ url: scratch.directUrl, role: scratch.owner, bundle: JSON.stringify(await bundleWith(db, migrations)) });
+      const after = await outsideObjects(admin);
+      seen.push([name, run.schemaVersion, changedObjects(before, after)]);
+      before = after;
+    }
+    expect(seen).toEqual(controls.map(([name, , changed], i) => [name, 2 + i, [...changed]]));
+  });
+});
+
+test('the comparison sees an outside extension\'s dependencies wherever the extension lives: a Ripresa function that DEPENDS ON EXTENSION plpgsql, in pg_catalog, and NO DEPENDS again, and one made a member of, then dropped from, an extension the owner installed in pg_catalog, each as a step of a checksummed migration, change the listing; plpgsql\'s own members stay out (round 9, Astra\'s B1-R8)', async ({ db }) => {
+  await withScratch(async (scratch) => {
+    await scratch.install();
+    const admin = await scratch.session();
+    const owner = await scratch.session(true);
+    // The owner isn't a superuser: ALTER ... DEPENDS ON EXTENSION checks only the function's
+    // ownership, never a privilege on the extension (alter.c, ExecAlterObjectDependsStmt, 15 to 18).
+    expect((await owner.query('select rolsuper from pg_roles where rolname = current_user')).rows).toEqual([{ rolsuper: false }]);
+    // A trusted extension the owner installs in pg_catalog, and so owns: contrib may be missing.
+    const extension = (await admin.query("select 1 from pg_available_extensions where name = 'fuzzystrmatch'")).rowCount === 1;
+    if (extension) await owner.query('create extension fuzzystrmatch schema pg_catalog');
+    let before = await outsideObjects(admin);
+    // The system's own rows stay out: plpgsql's functions in pg_catalog aren't listed as its members.
+    expect(before.filter((o) => o.kind === 'dependency' && o.name.endsWith(' on extension plpgsql')).map((o) => o.name)).toEqual([
+      'language plpgsql on extension plpgsql',
+    ]);
+    const plpgsql = ['dependency function ripresa.migration_owner() on extension plpgsql'];
+    const member = ['dependency function ripresa.migration_owner() on extension fuzzystrmatch'];
+    const controls: readonly (readonly [string, string, readonly string[]])[] = [
+      ["a Ripresa function that depends on plpgsql (Astra's step probe)", 'alter function ripresa.migration_owner() depends on extension plpgsql', plpgsql],
+      ['the same dependency removed', 'alter function ripresa.migration_owner() no depends on extension plpgsql', plpgsql],
+      ...(extension
+        ? ([
+            ['a Ripresa function made a member of an extension in pg_catalog', 'alter extension fuzzystrmatch add function ripresa.migration_owner()', member],
+            ['the member dropped from it again', 'alter extension fuzzystrmatch drop function ripresa.migration_owner()', member],
+          ] as const)
+        : []),
+    ];
+    const migrations: { name: string; steps: Step[] }[] = [];
+    const seen: unknown[] = [];
+    for (const [name, statement] of controls) {
+      migrations.push({ name, steps: [outsideStep(statement), FINISH] });
+      const run = await migrate({ url: scratch.directUrl, role: scratch.owner, bundle: JSON.stringify(await bundleWith(db, migrations)) });
+      const after = await outsideObjects(admin);
+      seen.push([name, run.schemaVersion, changedObjects(before, after)]);
+      before = after;
+    }
+    expect(seen).toEqual(controls.map(([name, , changed], i) => [name, 2 + i, [...changed]]));
+  });
+});
+
+test('the comparison sees a large object\'s logical contents, not only its stored bytes: a truncate and rewrite that moves the data to another page, and a sparse write at an offset that keeps the stored bytes\' concatenation, each change the listing, and the contents read back differ (round 8, Astra\'s S2-R7)', async ({ db }) => {
+  await withScratch(async (scratch) => {
+    await scratch.install();
+    const admin = await scratch.session();
+    const owner = await scratch.session(true);
+    const object = async (bytes: string): Promise<number> => (await owner.query<{ o: number }>('select lo_from_bytea(0, convert_to($1, \'UTF8\'))::int as o', [bytes])).rows[0]!.o;
+    const [moved, sparse] = [await object('x'), await object('ab')];
+    const contents = async (oid: number): Promise<{ length: number; md5: string }> =>
+      (await admin.query<{ length: number; md5: string }>('select octet_length(lo_get($1)) as length, md5(lo_get($1)) as md5', [oid])).rows[0]!;
+    const controls: readonly (readonly [string, number, string])[] = [
+      // Astra's probe: 'x' moves from page 0 to page 1, 2,049 bytes read back.
+      ['a truncate and rewrite that moves the data to another page', moved, `select lo_truncate(lo_open(${moved}, 131072), 0); select lo_put(${moved}, 2048, 'x'::bytea)`],
+      // 'a' on page 0 and 'b' on page 2, with holes between: 'ab' concatenated, as before.
+      ['a sparse write at an offset', sparse, `select lo_truncate(lo_open(${sparse}, 131072), 0); select lo_put(${sparse}, 0, 'a'::bytea); select lo_put(${sparse}, 4096, 'b'::bytea)`],
+    ];
+    const migrations: { name: string; steps: Step[] }[] = [];
+    let before = await outsideObjects(admin);
+    const seen: unknown[] = [];
+    for (const [name, oid, statement] of controls) {
+      const read = await contents(oid);
+      migrations.push({ name, steps: [outsideStep(statement), FINISH] });
+      const run = await migrate({ url: scratch.directUrl, role: scratch.owner, bundle: JSON.stringify(await bundleWith(db, migrations)) });
+      const after = await outsideObjects(admin);
+      seen.push([name, run.schemaVersion, changedObjects(before, after), (await contents(oid)).length !== read.length]);
+      before = after;
+    }
+    expect(seen).toEqual(controls.map(([name, oid], i) => [name, 2 + i, [`large object ${oid}`], true]));
+  });
+});
