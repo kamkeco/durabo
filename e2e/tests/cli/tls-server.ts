@@ -20,6 +20,10 @@
 // and a connection to localhost met the other run's certificate. Now the port is picked just
 // before the start, free on both addresses, and once started every address localhost resolves to
 // must answer as this server (its cluster_name), or it is stopped and started on another port.
+// Nobody answering on an address the machine has isn't enough (CLI Astra review 6, B2): a run that
+// held 127.0.0.1 while PostgreSQL started, and then let it go, left the server on ::1 alone, and
+// the next run to bind 127.0.0.1 at that port met this server's clients. Only an address family
+// the machine lacks may go unanswered.
 
 import { execFile, execFileSync } from 'node:child_process';
 import { lookup } from 'node:dns/promises';
@@ -122,15 +126,18 @@ async function portFree(port: number): Promise<boolean> {
 
 /**
  * Who answers at host:port: the server whose cluster_name is `name`, another (anything else that
- * accepts the connection), or nobody.
+ * accepts the connection or fails it otherwise), nobody (ECONNREFUSED: the address exists and
+ * anyone may bind it), or no address at all (an address family the machine lacks, or can't reach).
  */
-async function answers(host: string, port: number, name: string): Promise<'ours' | 'other' | 'none'> {
+async function answers(host: string, port: number, name: string): Promise<'ours' | 'other' | 'none' | 'unsupported'> {
   const client = new pg.Client({ host, port, user: 'ripresa', database: 'postgres', ssl: false, connectionTimeoutMillis: 10_000 });
   client.on('error', () => undefined);
   try {
     await client.connect();
   } catch (err) {
-    return ['ECONNREFUSED', 'EADDRNOTAVAIL', 'EAFNOSUPPORT', 'ENETUNREACH'].includes((err as NodeJS.ErrnoException).code ?? '') ? 'none' : 'other';
+    const code = (err as NodeJS.ErrnoException).code ?? '';
+    if (code === 'ECONNREFUSED') return 'none';
+    return ['EADDRNOTAVAIL', 'EAFNOSUPPORT', 'ENETUNREACH'].includes(code) ? 'unsupported' : 'other';
   }
   try {
     const { rows } = await client.query<{ name: string }>("select current_setting('cluster_name') as name");
@@ -142,10 +149,13 @@ async function answers(host: string, port: number, name: string): Promise<'ours'
   }
 }
 
-/** Whether every address localhost resolves to that answers at `port` is the server named `name`, and one does. */
+/**
+ * Whether the server named `name` answers at `port` on every address localhost resolves to that the
+ * machine has (CLI Astra review 6, B2), and on one at least.
+ */
 export async function ownsLocalhost(port: number, name: string): Promise<boolean> {
   const seen = await Promise.all((await lookup('localhost', { all: true })).map((a) => answers(a.address, port, name)));
-  return seen.includes('ours') && !seen.includes('other');
+  return seen.includes('ours') && seen.every((s) => s === 'ours' || s === 'unsupported');
 }
 
 const openssl = (dir: string, args: string[]): void => {
