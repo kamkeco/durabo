@@ -53,10 +53,17 @@ create table ripresa.stream_watches (
 create index stream_watches_until on ripresa.stream_watches (until, task_id);
 
 -- The ring: chunks kept per stream, a queue setting like max_log_entries (320_logs.sql), set the
--- same way. An append deletes the chunks older than the newest stream_keep in its own transaction.
+-- same way. An append deletes the chunks older than the newest stream_keep in its own transaction,
+-- at most stream_trim_extra() of them beyond its own count, so that after the setting is lowered the
+-- excess drains over the next appends instead of in one statement.
 alter table ripresa.queues
   add column stream_keep int not null default 10000
     check (stream_keep between 1 and 1000000);
+
+-- The chunks an append deletes at most beyond the ones it adds: 1,000.
+create function ripresa.stream_trim_extra() returns int
+language sql immutable parallel safe
+as $$ select 1000 $$;
 
 -- A task's stream channel: ripresa_stream_<the task's id as 32 hex digits>.
 create function ripresa.stream_channel_name(p_task_id uuid) returns text
@@ -145,12 +152,19 @@ begin
   from jsonb_array_elements(p_chunks) with ordinality as c (value, n);
   get diagnostics v_written = row_count;
   perform ripresa.assert_written('stream_chunks', v_written, v_n);
-  -- The ring: one range delete by key of the chunks older than the newest stream_keep. Each append
-  -- deletes what its own chunks push out (all of the excess, once, after the setting is lowered).
+  -- The ring: one range delete by key of the chunks older than the newest stream_keep, and older than
+  -- the oldest stored (one probe of the key's head) plus this append's count plus
+  -- stream_trim_extra(). Stored positions are dense (appends add them in order, the ring deletes the
+  -- oldest), so the delete takes at most v_n + 1,000 rows: what its own chunks push out of a full
+  -- ring, and, after the setting is lowered, 1,000 more of the excess, which the next appends drain.
+  -- stream_read's first_position is the oldest stored meanwhile, so readers stay right.
   v_keep := (select q.stream_keep from ripresa.queues as q where q.name = v_task.queue);
   if v_first + v_n > v_keep then
     delete from ripresa.stream_chunks as c
-    where c.task_id = p_task_id and c.position < v_first + v_n - v_keep;
+    where c.task_id = p_task_id and c.position < v_first + v_n - v_keep
+      and c.position < (select o.position from ripresa.stream_chunks as o
+                        where o.task_id = p_task_id order by o.position limit 1)
+                       + v_n + ripresa.stream_trim_extra();
   end if;
   -- The watch probe, in a statement after the lock's: at READ COMMITTED it sees every watch that
   -- committed before the lock was granted (watch_stream locks the task row FOR SHARE first).

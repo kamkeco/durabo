@@ -1256,8 +1256,9 @@ or taking its `seq`, which stays free. `receive` on such a topic is allowed: an 
 one stream per task, positions from `ripresa.stream_heads (task_id, next_position)` (one row per
 task that ever streamed, never trimmed), `created_at` the append's fence time. A ring of its
 queue's `stream_keep` newest chunks (a column of `ripresa.queues`, default 10,000, 1 to 1,000,000,
-set as `max_log_entries` is): an append deletes the older ones in its own transaction (after
-`stream_keep` is lowered, the next append deletes the whole excess). An append is lease-owned but
+set as `max_log_entries` is): an append deletes the older ones in its own transaction, at most
+1,000 beyond its own count, so after `stream_keep` is lowered the excess drains over the next
+appends instead of in one statement, `first_position` (below) the oldest chunk kept meanwhile. An append is lease-owned but
 not a durable operation: it takes no `seq` (`p_seq` names the call the chunks belong to), writes no
 checkpoint, isn't replayed and may be made inside a step's function; a stale attempt's is
 `lease_lost` and writes nothing. Its bounds are argument checks, `22023`. `continue_as_new` and
@@ -1265,7 +1266,7 @@ checkpoint, isn't replayed and may be made inside a step's function; a stale att
 
 - **Appending.** `lock_lease`; then, in later statements, the head's upsert (`next_position + n`,
   the first of its positions), the chunks with a plain `INSERT` (a conflict is an internal error),
-  the ring's trim (one range delete by key) and the watch probe, in one transaction. At READ
+  the ring's trim (one range delete by key, bounded by a probe of the oldest chunk) and the watch probe, in one transaction. At READ
   COMMITTED concurrent appends of one task wait for each other's row lock and take dense positions
   in commit order; at REPEATABLE READ and SERIALIZABLE an append whose snapshot predates another
   raises `40001` on the head, whether or not the ring has deleted that append's chunks, and the

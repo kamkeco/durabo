@@ -156,6 +156,46 @@ test.describe('streams', () => {
     expect(await streamStored(e, id)).toEqual({ chunks: [[10, 'x10']], head: 11 });
   });
 
+  test('stream_keep lowered from 10,000 to 10 over a full ring: each append deletes at most its chunks plus 1,000, first_position the oldest kept after each, the ring at 10 in the end', { timeout: 120_000 }, async ({ db }) => {
+    const e = await Engine.open(db);
+    const { id, c } = await started(e);
+    for (let s = 0; s < 10; s++) {
+      expect(await streamAppend(e, c, s, 1, Array.from({ length: 1000 }, (_, i) => s * 1000 + i))).toEqual(at(s * 1000, s * 1000 + 999));
+    }
+    // One more: the ring is full at 10,000 and the append pushes out its own one chunk.
+    expect(await streamAppend(e, c, 10, 1, [10_000])).toEqual(at(10_000, 10_000));
+    const count = async () => (await e.one<{ n: number }>('select count(*)::int as n from ripresa.stream_chunks where task_id = $1', [id])).n;
+    expect(await count()).toBe(10_000);
+    expect(Number((await streamRead(e, id, -1, 1))[0]!.first_position)).toBe(1);
+
+    await e.query("update ripresa.queues set stream_keep = 10 where name = 'q'");
+    let first = 1;
+    let head = 10_001;
+    let stored = 10_000;
+    const sizes = [1, 500, 1, 1, 1000, 1, 1, 1, 1, 1, 3, 2];
+    for (const [k, n] of sizes.entries()) {
+      expect(await streamAppend(e, c, 11 + k, 1, Array.from({ length: n }, (_, i) => head + i))).toEqual(at(head, head + n - 1));
+      head += n;
+      const want = Math.max(first, Math.min(head - 10, first + n + 1000));
+      const after = await count();
+      // Deleted: what was stored plus the append's chunks, less what is left.
+      expect(stored + n - after, `append ${k} of ${n}`).toBeLessThanOrEqual(n + 1000);
+      expect(stored + n - after, `append ${k} of ${n}`).toBe(want - first);
+      first = want;
+      stored = after;
+      expect(stored).toBe(head - first);
+      const page = await streamRead(e, id, -1, 2);
+      expect(Number(page[0]!.first_position), `append ${k}`).toBe(first);
+      expect(Number(page[0]!.position)).toBe(first);
+      // A reader behind the ring sees the gap from first_position; one inside it reads on in order.
+      const inside = await streamRead(e, id, head - 3, 10);
+      expect(inside.map((r) => Number(r.position))).toEqual([head - 2, head - 1]);
+    }
+    // Drained: the ring holds the newest 10, and stays at 10.
+    expect(stored).toBe(10);
+    expect(await streamStored(e, id)).toEqual({ chunks: Array.from({ length: 10 }, (_, i) => [head - 10 + i, head - 10 + i]), head });
+  });
+
   test("a reader whose cursor fell behind the ring reports the gap from first_position, and a cursor at the end reads nothing", async ({ db }) => {
     const e = await Engine.open(db);
     const { id, c } = await started(e, 5);
