@@ -141,3 +141,87 @@ test.describe('rate limits: holding and the due time (path 1)', () => {
     expect(await tickFlow(e)).toMatchObject({ admitted: 1, due: 60_000 });
   });
 });
+
+async function task(e: Engine, id: string): Promise<{ state: string; held_by: string | null; rate_admitted: boolean }> {
+  return e.one('select state, held_by::text, rate_admitted from ripresa.tasks where id = $1', [id]);
+}
+
+test.describe('rate limits: no overtaking (path 4), enqueue\'s hold and the visit (path 3)', () => {
+  test('no overtaking: a task enqueued while the bucket holds tasks is held at once; a ready one a claim finds then is parked, not started, though a token is there; an admitted one starts', async ({ db }) => {
+    const e = await Engine.open(db);
+    // 10 a second, burst 1: T 100 ms.
+    await e.putQueue('q', { rate_limit: 10, rate_burst: 1 });
+    const ids = await enqueueKeyed(e, 2, null);
+    // A task due at T0 + 50 ms, ready from then (promote doesn't hold).
+    const s = await e.enqueue('q', 'job', 'scheduled', { delay_ms: 50 });
+    expect((await e.claim('q', { limit: 2 })).map((c) => c.task_id)).toEqual([ids[0]]);
+    const b = await bucket(e);
+    expect(b?.due).toBe(100);
+    expect(await task(e, ids[1] as string)).toEqual({ state: 'held', held_by: b?.id, rate_admitted: false });
+    await e.advance(50);
+    expect(await tickFlow(e)).toMatchObject({ admitted: 0, due: 100 });
+    expect((await task(e, s)).state).toBe('ready');
+    // At the token's time, s, ready, would overtake the held task: the claim parks it.
+    await e.advance(50);
+    expect(await e.claim('q', { limit: 1 })).toEqual([]);
+    expect(await task(e, s)).toEqual({ state: 'held', held_by: b?.id, rate_admitted: false });
+    // Enqueue holds at once, by a plain read of held_due.
+    const late = await e.enqueue('q', 'job', 'late');
+    expect(await task(e, late)).toEqual({ state: 'held', held_by: b?.id, rate_admitted: false });
+    // The token goes to the oldest held task, which no rule of no-overtaking parks again.
+    expect(await tickFlow(e)).toMatchObject({ admitted: 1 });
+    expect(await task(e, ids[1] as string)).toEqual({ state: 'ready', held_by: null, rate_admitted: true });
+    expect((await e.claim('q', { limit: 5 })).map((c) => c.task_id)).toEqual([ids[1]]);
+    expect(await counts(e)).toEqual({ held: 2, running: 2 });
+    // Held in claim order, they start in it, one each 100 ms.
+    const starts: string[] = [];
+    for (let k = 0; k < 2; k++) {
+      await e.advance(100);
+      await e.tick();
+      starts.push(...(await e.claim('q', { limit: 5 })).map((c) => c.task_id));
+    }
+    expect(starts).toEqual([s, late]);
+  });
+
+  test('no overtaking under both rates: while a key\'s bucket holds tasks a new task of that key is held by it; other keys and keyless tasks start', async ({ db }) => {
+    const e = await Engine.open(db);
+    await e.putQueue('q', { rate_limit: 100, rate_burst: 100, rate_limit_per_key: 1, rate_interval_ms_per_key: 1000, rate_burst_per_key: 1 });
+    const a = await enqueueKeyed(e, 2, 'a');
+    expect((await e.claim('q', { limit: 2 })).map((c) => c.task_id)).toEqual([a[0]]);
+    const key = await bucket(e, 'a');
+    expect(await task(e, a[1] as string)).toMatchObject({ state: 'held', held_by: key?.id });
+    // Key a's bucket holds a task: a new one of key a is held by it at enqueue; one of key b and a
+    // keyless one start, the queue's bucket holding nothing.
+    const a2 = await e.enqueue('q', 'job', 'a2', { concurrency_key: 'a' });
+    expect(await task(e, a2)).toMatchObject({ state: 'held', held_by: key?.id });
+    const others = [await e.enqueue('q', 'job', 'b', { concurrency_key: 'b' }), await e.enqueue('q', 'job', 'none')];
+    expect((await e.claim('q', { limit: 5 })).map((c) => c.task_id).sort()).toEqual([...others].sort());
+  });
+
+  test('stranding: a task enqueue holds while the job clears held_due is held with no due time; the next visit gives the bucket one, and it is admitted', async ({ db }) => {
+    const e = await Engine.open(db);
+    await e.putQueue('q', { rate_limit: 10, rate_burst: 1 });
+    const ids = await enqueueKeyed(e, 2, null);
+    expect(await e.claim('q', { limit: 2 })).toHaveLength(1);
+    const b = await bucket(e);
+    expect(b?.due).toBe(100);
+    await e.advance(100);
+    // The producer reads held_due set and holds its task, uncommitted.
+    const p = await Engine.open(db, new Date(Date.parse(T0) + 100).toISOString());
+    await p.query('begin');
+    const x = await p.enqueue('q', 'job', 'x');
+    // Meanwhile the job admits ids[1], sees no other task held, and clears held_due.
+    expect(await tickFlow(e)).toMatchObject({ admitted: 1, due: null });
+    await p.query('commit');
+    expect(await task(e, x)).toEqual({ state: 'held', held_by: b?.id, rate_admitted: false });
+    expect((await bucket(e))?.due).toBeNull();
+    // The next visit finds the bucket holding a task without a due time and gives it one: ids[1],
+    // admitted and unclaimed, has the room until T0 + 200 ms.
+    expect(await tickFlow(e)).toMatchObject({ admitted: 0, due: 200 });
+    expect((await e.claim('q', { limit: 2 })).map((c) => c.task_id)).toEqual([ids[1]]);
+    await e.advance(100);
+    expect(await tickFlow(e)).toMatchObject({ admitted: 1 });
+    expect(await task(e, x)).toEqual({ state: 'ready', held_by: null, rate_admitted: true });
+    expect((await e.claim('q', { limit: 2 })).map((c) => c.task_id)).toEqual([x]);
+  });
+});

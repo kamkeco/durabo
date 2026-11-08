@@ -174,7 +174,7 @@ begin
   -- Every slot found: the rate buckets' tokens, spent only if every bucket has one.
   if p_rate_limit is not null or (p_rate_limit_key is not null and p_key is not null) then
     o_park := ripresa.flow_rate_claim(p_queue, p_key, p_rate_limit, p_rate_interval_ms, p_rate_burst,
-      p_rate_limit_key, p_rate_interval_ms_key, p_rate_burst_key, p_now);
+      p_rate_limit_key, p_rate_interval_ms_key, p_rate_burst_key, p_now, p_task_id);
     if o_park <> 0 then
       o_rate := o_park > 0;
       return;
@@ -203,7 +203,12 @@ end $$;
 
 -- Enqueue's hold (T01): the limit a new ready task waits for, or NULL. A limit holds it while the
 -- limit has held tasks (it doesn't overtake them) or no free token. A key without a limit row yet
--- (its first claim makes it) holds nothing.
+-- (its first claim makes it) holds nothing. Then its rate buckets, the queue's before its key's: one
+-- whose shard 0 shows held_due set holds tasks, and holds this one too (rate limits, design section
+-- 3). A plain read with no lock: a producer's transaction never holds a bucket, which every claim
+-- of it would skip while the application's transaction lasts. A producer that holds a task while
+-- the flow job clears held_due leaves it held with no due time, which the job's visit finds
+-- (760_flow_tick.sql).
 create function ripresa.flow_enqueue_hold(p_queue ripresa.queues, p_key text) returns bigint
 language plpgsql
 as $$
@@ -221,6 +226,20 @@ begin
     select k.id into v_id from ripresa.flow_keys as k where k.queue = p_queue.name and k.key = p_key;
     if found and (exists (select 1 from ripresa.tasks as t where t.state = 'held' and t.held_by = v_id)
                   or not exists (select 1 from ripresa.flow_free as f where f.key_id = v_id)) then
+      return v_id;
+    end if;
+  end if;
+  if p_queue.rate_limit is not null then
+    select r.id into v_id from ripresa.flow_rates as r
+    where r.queue = p_queue.name and r.key = '' and r.shard = 0 and r.held_due is not null;
+    if found then
+      return v_id;
+    end if;
+  end if;
+  if p_queue.rate_limit_per_key is not null and p_key is not null then
+    select r.id into v_id from ripresa.flow_rates as r
+    where r.queue = p_queue.name and r.key = p_key and r.shard = 0 and r.held_due is not null;
+    if found then
       return v_id;
     end if;
   end if;

@@ -277,6 +277,7 @@ declare
   v_paid int;
   v_active boolean;
   v_rates record;
+  v_bucket record;
 begin
   if not ripresa.tick_lock(40) then
     return ripresa.tick_skipped(least(ripresa.tick_deferred_next(40), ripresa.flow_rate_next_due()));
@@ -331,8 +332,17 @@ begin
             -- its tokens beside its debts, which its next claims pay (review 3's V1).
           v_room := ripresa.flow_room(v_key, 500);
           elsif exists (select 1 from ripresa.flow_rates as r where r.id = v_key and r.shard = 0) then
-          -- A rate bucket: its tasks wait for its admission, not this one.
-            v_room := 0;
+          -- A rate bucket (path 3, design section 3): its tasks are admitted by its own joint
+            -- admission, here when it is due or has no due time (a task held while the job cleared
+            -- held_due: enqueue's unlocked hold), which also gives it one; one due later waits for
+          -- path 1. One probe of flow_rates otherwise.
+          select r.queue, r.key, r.held_due into v_bucket from ripresa.flow_rates as r
+          where r.id = v_key and r.shard = 0;
+          if v_bucket.held_due is null or v_bucket.held_due <= p_now then
+            v_run.counts := ripresa.tick_add_counts(v_run.counts, jsonb_build_object('admitted',
+              ripresa.flow_rate_admit(v_bucket.queue, v_bucket.key, ripresa.fence_now(), 500)));
+          end if;
+          v_room := 0;
         else
           v_room := 500;
         end if;
