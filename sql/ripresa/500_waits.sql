@@ -190,8 +190,16 @@ as $$
   from unnest(p_children) with ordinality as c(id, ord)
   -- A probe by id for each child, whatever the planner thinks of a join with the array: a lateral
   -- subquery it can't flatten into a join (offset 0), as 530_wait_jobs.sql's rule g says.
+  -- Over both places (E17, P1, Read): the live table first, then the finished table and the overflow
+  -- table, the first hit; a final child has moved there, one finishing in this transaction not yet.
   left join lateral (
-    select t.id, t.state, t.result, t.error, t.finished_at from ripresa.tasks as t where t.id = c.id offset 0) as t on true
+    select x.* from (
+      select t.id, t.state, t.result, t.error, t.finished_at from ripresa.tasks as t where t.id = c.id
+      union all
+      select t.id, t.state, t.result, t.error, t.finished_at from ripresa.finished as t where t.id = c.id
+      union all
+      select t.id, t.state, t.result, t.error, t.finished_at from ripresa.finished_overflow as t where t.id = c.id
+    ) as x limit 1) as t on true
   left join lateral (
     select r.state, r.result, r.error, r.finished_at from ripresa.wait_results as r
     where r.child_id = c.id and r.task_id = p_task_id

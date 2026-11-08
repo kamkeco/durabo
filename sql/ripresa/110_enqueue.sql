@@ -124,6 +124,7 @@ declare
   v_id uuid;
   v_existing uuid;
   v_expires timestamptz;
+  v_bucket bigint;
   v_locked_at timestamptz;
   v_held_by bigint;
 begin
@@ -142,14 +143,17 @@ begin
       values (r.queue, r.idempotency_key, v_id, p_now)
       on conflict (queue, key) do nothing;
       exit when found;
-      select k.task_id, k.expires_at into v_existing, v_expires
+      select k.task_id, k.expires_at, k.bucket into v_existing, v_expires, v_bucket
       from ripresa.idempotency_keys as k
       where k.queue = r.queue and k.key = r.idempotency_key
       for update;
       if found then
-        -- The reservation lives while its task exists, then until expires_at.
+        -- The reservation lives while its task exists, then until expires_at. Its bucket (E17, C)
+        -- says where: NULL live, else finished (0: the overflow table), found by one statement
+        -- over both places, so a task its move or a resume carried across is found either way.
         v_locked_at := ripresa.fence_now();
-        if exists (select 1 from ripresa.tasks as t where t.id = v_existing)
+        if (case when v_bucket is null then exists (select 1 from ripresa.tasks as t where t.id = v_existing)
+                 else ripresa.history_place(v_existing) is not null end)
            or v_expires > v_locked_at then
           o_task_id := v_existing;
           o_created := false;

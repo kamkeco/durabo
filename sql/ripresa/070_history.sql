@@ -776,9 +776,13 @@ as $$
     where x.task_id = p_task_id and x.epoch = p_epoch and x.lease_token = p_lease_token
       and x.operation = p_operation and x.request_hash = p_request_hash
       and (p_error is null or x.error = p_error)
+      -- A result is only ever compared for the call that finished the task (complete), whose row
+      -- has moved by the time a repeat can read it (P1): the finished row, never ripresa.tasks,
+      -- which would add its sixteen relations to the path's locks. An overflow task's history stays
+      -- live (B, round 4), and so does what a bounded move left pending: the attempt may be live
+      -- with its task finished (Astra's S1 on B1).
       and (p_result is null
-           or exists (select 1 from ripresa.tasks as t where t.id = p_task_id and t.result = p_result)
-           -- An overflow task's history stays live (B, round 4).
+           or exists (select 1 from ripresa.finished as f where f.id = p_task_id and f.result = p_result)
            or exists (select 1 from ripresa.finished_overflow as f where f.id = p_task_id and f.result = p_result))
     union all
     select x.response_status, x.response_at from ripresa.finished_attempts as x
