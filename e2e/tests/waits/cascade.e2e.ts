@@ -81,87 +81,110 @@ async function states(e: Engine): Promise<Record<string, number>> {
   return Object.fromEntries(rows.map((r) => [r.state, r.n]));
 }
 
-/** The chain tests at one depth: 10,000 levels by default, 100,000 with RIPRESA_E2E_HEAVY=1. */
-function chainTests(depth: number): void {
-  const levels = depth.toLocaleString('en');
-  const heavy = depth === LONG;
-  const options = heavy ? { timeout: 3_600_000, skip: HEAVY ? false : 'heavy: set RIPRESA_E2E_HEAVY=1' } : { timeout: 300_000 };
-  const suffix = heavy ? ' (heavy)' : '';
+// The chain tests, each run at 10,000 levels and, heavy, at 100,000. Their titles stay literal: the
+// docs link to them.
+const OPT_OUT = 'builds its chain with direct inserts, without the attempts behind its waits';
+const SHORT_RUN = { timeout: 300_000 };
+const HEAVY_RUN = { timeout: 3_600_000, skip: HEAVY ? false : 'heavy: set RIPRESA_E2E_HEAVY=1' };
 
-  test(`cancelling the root of a ${levels}-level chain cancels every level, iteratively${suffix}`, options, async ({ db, invariants }) => {
-    invariants.optOut('builds its chain with direct inserts, without the attempts behind its waits', ['I2r', 'I5']);
-    const e = await Engine.open(db);
-    const ids = await chain(e, false, depth);
-    const root = ids[0] as string;
-    expect(await e.cancel(root)).toBe('cancelled');
-    const run = await cascadeToTheEnd(e, depth);
-    expect(await states(e)).toEqual({ cancelled: depth });
-    // Each level's wait resolved as cancelled; no wait is left behind.
-    const cps = await e.one<{ n: number }>(
-      "select count(*)::int as n from ripresa.checkpoints where value = '{\"outcome\": \"cancelled\"}'",
-    );
-    expect(cps.n).toBe(depth);
-    expect(await e.query('select task_id from ripresa.waits')).toEqual([]);
-    const reasons = await e.query<{ reason: string; n: number }>(
-      "select error ->> 'reason' as reason, count(*)::int as n from ripresa.tasks where id <> $1 group by 1",
-      [root],
-    );
-    expect(reasons).toEqual([{ reason: 'parent_finished', n: depth - 1 }]);
-    console.log(summary('cancelling the root', depth, run));
-  });
+/** Cancelling the root cancels every level, iteratively. */
+async function cancelRoot(e: Engine, depth: number): Promise<void> {
+  const ids = await chain(e, false, depth);
+  const root = ids[0] as string;
+  expect(await e.cancel(root)).toBe('cancelled');
+  const run = await cascadeToTheEnd(e, depth);
+  expect(await states(e)).toEqual({ cancelled: depth });
+  // Each level's wait resolved as cancelled; no wait is left behind.
+  const cps = await e.one<{ n: number }>(
+    "select count(*)::int as n from ripresa.checkpoints where value = '{\"outcome\": \"cancelled\"}'",
+  );
+  expect(cps.n).toBe(depth);
+  expect(await e.query('select task_id from ripresa.waits')).toEqual([]);
+  const reasons = await e.query<{ reason: string; n: number }>(
+    "select error ->> 'reason' as reason, count(*)::int as n from ripresa.tasks where id <> $1 group by 1",
+    [root],
+  );
+  expect(reasons).toEqual([{ reason: 'parent_finished', n: depth - 1 }]);
+  console.log(summary('cancelling the root', depth, run));
+}
 
-  test(`a root that completes has its unfinished descendants cancelled${heavy ? ` (${levels} levels, heavy)` : ''}`, options, async ({ db, invariants }) => {
-    invariants.optOut('builds its chain with direct inserts, without the attempts behind its waits', ['I2r', 'I5']);
-    const e = await Engine.open(db);
-    const ids = await chain(e, true, depth);
-    const root = await e.claimOne('q', { caps: NODE_CAPS });
-    expect(root.task_id).toBe(ids[0] as string);
-    expect(await e.complete(root, 'done')).toBe('ok');
-    const run = await cascadeToTheEnd(e, depth);
-    // The contract's fate for the children of a finished parent: cancelled, reason parent_finished.
-    expect(await states(e)).toEqual({ succeeded: 1, cancelled: depth - 1 });
-    const reasons = await e.query<{ reason: string; n: number }>(
-      "select error ->> 'reason' as reason, count(*)::int as n from ripresa.tasks where id <> $1 group by 1",
-      [root.task_id],
-    );
-    expect(reasons).toEqual([{ reason: 'parent_finished', n: depth - 1 }]);
-    expect(await e.query('select task_id from ripresa.waits')).toEqual([]);
-    console.log(summary('completing the root', depth, run));
-  });
+/** A root that completes has its unfinished descendants cancelled. */
+async function completeRoot(e: Engine, depth: number): Promise<void> {
+  const ids = await chain(e, true, depth);
+  const root = await e.claimOne('q', { caps: NODE_CAPS });
+  expect(root.task_id).toBe(ids[0] as string);
+  expect(await e.complete(root, 'done')).toBe('ok');
+  const run = await cascadeToTheEnd(e, depth);
+  // The contract's fate for the children of a finished parent: cancelled, reason parent_finished.
+  expect(await states(e)).toEqual({ succeeded: 1, cancelled: depth - 1 });
+  const reasons = await e.query<{ reason: string; n: number }>(
+    "select error ->> 'reason' as reason, count(*)::int as n from ripresa.tasks where id <> $1 group by 1",
+    [root.task_id],
+  );
+  expect(reasons).toEqual([{ reason: 'parent_finished', n: depth - 1 }]);
+  expect(await e.query('select task_id from ripresa.waits')).toEqual([]);
+  console.log(summary('completing the root', depth, run));
+}
 
-  test(`an expired lease on the root of a ${levels}-level chain is still recovered, then cascades${suffix}`, options, async ({ db, invariants }) => {
-    invariants.optOut('builds its chain with direct inserts, without the attempts behind its waits', ['I2r', 'I5']);
-    const e = await Engine.open(db);
-    const ids = await chain(e, true, depth);
-    const root = ids[0] as string;
-    // The lease runs out with attempts left: the reaper retries the root; nothing is cancelled.
-    await e.claimOne('q', { caps: NODE_CAPS, leaseMs: 10_000 });
-    await e.advance(10_000);
-    let at = Date.now();
-    let t = await e.tick(60_000);
-    const firstReap = Date.now() - at;
-    expect(t.report.running).toMatchObject({ reaped: 1 });
-    expect(t.report.cascade).toMatchObject({ processed: 0 });
-    expect(await states(e)).toEqual({ ready: 1, waiting: depth - 1 });
+/** An expired lease on the root is recovered, then, expired again with a cancel pending, cascades. */
+async function reapRoot(e: Engine, depth: number): Promise<void> {
+  const ids = await chain(e, true, depth);
+  const root = ids[0] as string;
+  // The lease runs out with attempts left: the reaper retries the root; nothing is cancelled.
+  await e.claimOne('q', { caps: NODE_CAPS, leaseMs: 10_000 });
+  await e.advance(10_000);
+  let at = Date.now();
+  let t = await e.tick(60_000);
+  const firstReap = Date.now() - at;
+  expect(t.report.running).toMatchObject({ reaped: 1 });
+  expect(t.report.cascade).toMatchObject({ processed: 0 });
+  expect(await states(e)).toEqual({ ready: 1, waiting: depth - 1 });
 
-    // Again with a cancel pending: the reaper ends the root cancelled, and the cascade follows.
-    const again = await e.claimOne('q', { caps: NODE_CAPS, leaseMs: 10_000 });
-    expect(again.task_id).toBe(root);
-    expect(await e.cancel(root)).toBe('cancel_requested');
-    await e.advance(10_000);
-    at = Date.now();
-    t = await e.tick(500);
-    const secondReap = Date.now() - at;
-    expect(t.report.running).toMatchObject({ reaped: 1 });
-    expect((await e.task(root)).state).toBe('cancelled');
-    const run = await cascadeToTheEnd(e, depth);
-    expect(await states(e)).toEqual({ cancelled: depth });
-    console.log(`${summary("reaping the root's lease, then the cascade", depth, run)}; the reaping passes took ${firstReap} and ${secondReap} ms`);
-  });
+  // Again with a cancel pending: the reaper ends the root cancelled, and the cascade follows.
+  const again = await e.claimOne('q', { caps: NODE_CAPS, leaseMs: 10_000 });
+  expect(again.task_id).toBe(root);
+  expect(await e.cancel(root)).toBe('cancel_requested');
+  await e.advance(10_000);
+  at = Date.now();
+  t = await e.tick(500);
+  const secondReap = Date.now() - at;
+  expect(t.report.running).toMatchObject({ reaped: 1 });
+  expect((await e.task(root)).state).toBe('cancelled');
+  const run = await cascadeToTheEnd(e, depth);
+  expect(await states(e)).toEqual({ cancelled: depth });
+  console.log(`${summary("reaping the root's lease, then the cascade", depth, run)}; the reaping passes took ${firstReap} and ${secondReap} ms`);
 }
 
 test.describe('the cancellation cascade', () => {
-  for (const depth of [DEPTH, LONG]) chainTests(depth);
+  test('cancelling the root of a 10,000-level chain cancels every level, iteratively', SHORT_RUN, async ({ db, invariants }) => {
+    invariants.optOut(OPT_OUT, ['I2r', 'I5']);
+    await cancelRoot(await Engine.open(db), DEPTH);
+  });
+
+  test('a root that completes has its unfinished descendants cancelled', SHORT_RUN, async ({ db, invariants }) => {
+    invariants.optOut(OPT_OUT, ['I2r', 'I5']);
+    await completeRoot(await Engine.open(db), DEPTH);
+  });
+
+  test('an expired lease on the root of a 10,000-level chain is still recovered, then cascades', SHORT_RUN, async ({ db, invariants }) => {
+    invariants.optOut(OPT_OUT, ['I2r', 'I5']);
+    await reapRoot(await Engine.open(db), DEPTH);
+  });
+
+  test('cancelling the root of a 100,000-level chain cancels every level, iteratively (heavy)', HEAVY_RUN, async ({ db, invariants }) => {
+    invariants.optOut(OPT_OUT, ['I2r', 'I5']);
+    await cancelRoot(await Engine.open(db), LONG);
+  });
+
+  test('completing the root of a 100,000-level chain cancels its unfinished descendants (heavy)', HEAVY_RUN, async ({ db, invariants }) => {
+    invariants.optOut(OPT_OUT, ['I2r', 'I5']);
+    await completeRoot(await Engine.open(db), LONG);
+  });
+
+  test('an expired lease on the root of a 100,000-level chain is still recovered, then cascades (heavy)', HEAVY_RUN, async ({ db, invariants }) => {
+    invariants.optOut(OPT_OUT, ['I2r', 'I5']);
+    await reapRoot(await Engine.open(db), LONG);
+  });
 
   test('a running child is asked to cancel, and its own children follow once it stops', async ({ db }) => {
     const e = await Engine.open(db);
