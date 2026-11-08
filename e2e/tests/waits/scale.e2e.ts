@@ -63,6 +63,8 @@ async function steadyClaimBuffers(e: Engine): Promise<number> {
 
 test(`${WAITING.toLocaleString('en')} waiting tasks hold no leases and add nothing to a claim or an idle tick`, { timeout: HEAVY ? 3_600_000 : 300_000 }, async ({ db, invariants }) => {
   invariants.optOut('grows its tables with direct inserts, without the attempts, waits and leases the engine would write behind them', ['I2r', 'I3', 'I5']);
+  // I9's catalog query reads every task: over a million it outruns the teardown's 10 s statement timeout.
+  if (HEAVY) invariants.optOut("a million tasks: I9's query outruns the teardown's statement timeout", ['I9']);
   const e = await Engine.open(db);
   const began = Date.now();
   for (let i = 0; i < 5; i++) await e.enqueue('q', 'job', { i });
