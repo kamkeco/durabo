@@ -5,7 +5,7 @@
 
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
 
@@ -109,33 +109,66 @@ test('CLI slice 7, item 4: the release dry run builds every CLI package (a wheel
   expect(code).not.toMatch(/npm publish|twine upload|gh-action-pypi-publish|push: true/);
 
   // CLI slice 8, item 2 (CLI Astra review 5, S1): the SBOMs are written after the packages' list,
-  // so both jobs add them to their artifact's list, and the inventory holds every file there is.
+  // so both jobs add them to their artifact's list.
   expect(packages.indexOf("Add the SBOMs to the artifact's checksums")).toBeGreaterThan(packages.lastIndexOf('output-file: dist/sbom/'));
   expect(wheels.indexOf("Add the SBOM to the artifact's checksums")).toBeGreaterThan(wheels.lastIndexOf('output-file: dist/sbom/'));
-  const sha = (text: string): string => createHash('sha256').update(text).digest('hex');
-  await withTemp(async (dir) => {
-    // As the packages job leaves its artifact before the SBOMs' step: the packages listed, an SBOM
-    // beside them unlisted; and an image artifact whose list marks its file binary.
-    const files: Record<string, string> = {
-      'release-dry-run/wheels/x.whl': 'wheel', 'release-dry-run/npm/y.tgz': 'tarball', 'release-dry-run/sbom/ripresa-cli.spdx.json': '{"spdxVersion": "SPDX-2.3"}',
-      'release-dry-run-cli-image/ripresa-cli.oci.tar': 'image',
-    };
-    for (const [name, text] of Object.entries(files)) {
+});
+
+const COLLECT = join(GITHUB, 'scripts', 'collect-checksums.sh');
+const sha = (text: string): string => createHash('sha256').update(text).digest('hex');
+
+/** As the packages job leaves its artifact after the SBOMs' step, and an image artifact whose list marks its file binary. */
+const ARTIFACTS: Record<string, string> = {
+  'release-dry-run/wheels/x.whl': 'wheel', 'release-dry-run/npm/y.tgz': 'tarball', 'release-dry-run/sbom/ripresa-cli.spdx.json': '{"spdxVersion": "SPDX-2.3"}',
+  'release-dry-run-cli-image/ripresa-cli.oci.tar': 'image',
+};
+const LISTS: Record<string, string> = {
+  'release-dry-run/SHA256SUMS': `${sha('wheel')}  wheels/x.whl\n${sha('tarball')}  npm/y.tgz\n${sha(ARTIFACTS['release-dry-run/sbom/ripresa-cli.spdx.json'] ?? '')}  sbom/ripresa-cli.spdx.json\n`,
+  'release-dry-run-cli-image/SHA256SUMS': `${sha('image')} *ripresa-cli.oci.tar\n`,
+};
+
+/** Runs collect-checksums.sh on the artifacts above, changed by `change` in their directory first. */
+async function collect(change: (dir: string) => void = () => {}): Promise<Ran> {
+  return withTemp(async (dir) => {
+    for (const [name, text] of Object.entries({ ...ARTIFACTS, ...LISTS })) {
       mkdirSync(dirname(join(dir, name)), { recursive: true });
       writeFileSync(join(dir, name), text);
     }
-    writeFileSync(join(dir, 'release-dry-run', 'SHA256SUMS'), `${sha('wheel')}  wheels/x.whl\n${sha('tarball')}  npm/y.tgz\n`);
-    writeFileSync(join(dir, 'release-dry-run-cli-image', 'SHA256SUMS'), `${sha('image')} *ripresa-cli.oci.tar\n`);
-    const collected = await run(join(GITHUB, 'scripts', 'collect-checksums.sh'), [dir]);
-    expect(collected.code, collected.stderr).toBe(0);
-    expect(collected.stdout).toBe([
-      'release-dry-run/npm/y.tgz', 'release-dry-run/sbom/ripresa-cli.spdx.json', 'release-dry-run/wheels/x.whl', 'release-dry-run-cli-image/ripresa-cli.oci.tar',
-    ].map((name) => `${sha(files[name] ?? '')}  ${name}\n`).join(''));
-    // A file that isn't what its job listed fails the inventory rather than being signed.
-    writeFileSync(join(dir, 'release-dry-run', 'npm', 'y.tgz'), 'changed');
-    const changed = await run(join(GITHUB, 'scripts', 'collect-checksums.sh'), [dir]);
-    expect({ code: changed.code, stderr: changed.stderr }).toEqual({ code: 1, stderr: "collect-checksums.sh: release-dry-run/npm/y.tgz doesn't match its job's SHA256SUMS\n" });
+    change(dir);
+    return run(COLLECT, [dir]);
   });
+}
+
+test('CLI slice 8b, item 1 (CLI Astra review 6, B1): the inventory holds exactly the files each artifact\'s SHA256SUMS lists, and anything else fails it before it prints a line', async () => {
+  const collected = await collect();
+  expect(collected.code, collected.stderr).toBe(0);
+  expect(collected.stdout).toBe([
+    'release-dry-run/npm/y.tgz', 'release-dry-run/sbom/ripresa-cli.spdx.json', 'release-dry-run/wheels/x.whl', 'release-dry-run-cli-image/ripresa-cli.oci.tar',
+  ].map((name) => `${sha(ARTIFACTS[name] ?? '')}  ${name}\n`).join(''));
+  // A leading "./" in the list names the same file.
+  const dotted = await collect((dir) => writeFileSync(join(dir, 'release-dry-run-cli-image', 'SHA256SUMS'), `${sha('image')}  ./ripresa-cli.oci.tar\n`));
+  expect(dotted.stdout, dotted.stderr).toBe(collected.stdout);
+
+  const list = 'release-dry-run/SHA256SUMS';
+  const append = (dir: string, line: string): void => writeFileSync(join(dir, list), `${LISTS[list]}${line}\n`);
+  const cases: Record<string, (dir: string) => void> = {
+    // Astra's reproduction: a file the job didn't list, which used to be hashed and signed.
+    "release-dry-run/extra.bin isn't listed in its job's SHA256SUMS": (dir) => writeFileSync(join(dir, 'release-dry-run', 'extra.bin'), 'unlisted\n'),
+    "release-dry-run/npm/y.tgz doesn't match its job's SHA256SUMS": (dir) => writeFileSync(join(dir, 'release-dry-run', 'npm', 'y.tgz'), 'changed'),
+    "release-dry-run/wheels/x.whl is listed in its job's SHA256SUMS but isn't there": (dir) => rmSync(join(dir, 'release-dry-run', 'wheels', 'x.whl')),
+    "release-dry-run/npm/y.tgz is listed twice in its job's SHA256SUMS": (dir) => append(dir, `${sha('tarball')} *npm/y.tgz`),
+    'release-dry-run/SHA256SUMS lists an unsafe name, /etc/passwd': (dir) => append(dir, `${sha('x')}  /etc/passwd`),
+    'release-dry-run/SHA256SUMS lists an unsafe name, ../release-dry-run-cli-image/ripresa-cli.oci.tar': (dir) => append(dir, `${sha('image')}  ../release-dry-run-cli-image/ripresa-cli.oci.tar`),
+    'release-dry-run/SHA256SUMS lists an unsafe name, npm/../npm/y.tgz': (dir) => append(dir, `${sha('tarball')}  npm/../npm/y.tgz`),
+    "release-dry-run/link.tgz isn't a regular file (a symlink, say)": (dir) => symlinkSync('npm/y.tgz', join(dir, 'release-dry-run', 'link.tgz')),
+    "release-dry-run-elsewhere isn't an artifact's directory": (dir) => symlinkSync('release-dry-run', join(dir, 'release-dry-run-elsewhere')),
+    'release-dry-run-cli-image has no SHA256SUMS to say what its job built': (dir) => rmSync(join(dir, 'release-dry-run-cli-image', 'SHA256SUMS')),
+    'release-dry-run/SHA256SUMS lists itself': (dir) => append(dir, `${sha('x')}  SHA256SUMS`),
+  };
+  for (const [message, change] of Object.entries(cases)) {
+    const failed = await collect(change);
+    expect({ code: failed.code, stdout: failed.stdout, stderr: failed.stderr }, message).toEqual({ code: 1, stdout: '', stderr: `collect-checksums.sh: ${message}\n` });
+  }
 });
 
 test('CLI slice 7, item 5: docs/cli.md\'s Installing section gives the three ways, each not yet published, and building from a checkout, every sample marked', async () => {
