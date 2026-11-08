@@ -166,11 +166,9 @@ begin
   -- quarantines the task, at the time read after the lock, rather than reaching a replay.
   v_corrupt := ripresa.corrupt_checkpoint(v_stored);
   if v_corrupt is not null then
-    perform ripresa.end_attempt(p_task_id, p_epoch, 'quarantined', v_corrupt, v_now,
-      p_lease_token, 'put_checkpoint',
+    perform ripresa.end_running(p_task_id, p_epoch, 'quarantined', 'quarantined', null, v_now, v_corrupt,
+      null, null, p_lease_token, 'put_checkpoint',
       ripresa.request_hash(jsonb_build_array(p_seq, p_kind, p_name, v_value)), 'quarantined', null);
-    update ripresa.tasks as t set error = v_corrupt where t.id = p_task_id;
-    perform ripresa.leave_running(p_task_id, 'quarantined', null, v_now);
     status := 'quarantined';
     return next;
     return;
@@ -256,18 +254,15 @@ begin
   end if;
 
   if v_corrupt is not null and not v_task.cancel_requested then
-    perform ripresa.end_attempt(p_task_id, p_epoch, 'quarantined', v_corrupt, v_now,
-      p_lease_token, 'sleep', v_hash, 'quarantined', null);
-    update ripresa.tasks as t set error = v_corrupt where t.id = p_task_id;
-    perform ripresa.leave_running(p_task_id, 'quarantined', null, v_now);
+    perform ripresa.end_running(p_task_id, p_epoch, 'quarantined', 'quarantined', null, v_now, v_corrupt,
+      null, null, p_lease_token, 'sleep', v_hash, 'quarantined', null);
     status := 'quarantined';
     return next;
     return;
   end if;
   if v_task.cancel_requested then
-    perform ripresa.end_attempt(p_task_id, p_epoch, 'suspended', null, v_now,
+    perform ripresa.end_running(p_task_id, p_epoch, 'suspended', 'cancelled', null, v_now, null, null, null,
       p_lease_token, 'sleep', v_hash, 'cancelled', null);
-    perform ripresa.leave_running(p_task_id, 'cancelled', null, v_now);
     status := 'cancelled';
     return next;
     return;
@@ -280,10 +275,9 @@ begin
     return next;
     return;
   end if;
-  perform ripresa.end_attempt(p_task_id, p_epoch, 'suspended', null, v_now,
+  perform ripresa.end_running(p_task_id, p_epoch, 'suspended',
+    case when v_wake <= v_now then 'ready' else 'scheduled' end, v_wake, v_now, null, null, null,
     p_lease_token, 'sleep', v_hash, 'suspended', v_wake);
-  perform ripresa.leave_running(p_task_id,
-    case when v_wake <= v_now then 'ready' else 'scheduled' end, v_wake, v_now);
   status := 'suspended';
   wake_at := v_wake;
   return next;

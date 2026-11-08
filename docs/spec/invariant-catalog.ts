@@ -486,6 +486,53 @@ export const INVARIANTS: readonly Invariant[] = [
     source: `${spec}#i9--retention-is-fixed-when-a-task-finishes-e17`,
   },
   {
+    // E18 round 1b: the counts as the fold keeps them, in one statement: per routing key its newest
+    // cut row of any generation, its live pending row of the open round (the newest published
+    // generation's next) and every delta from the low-water mark, uncapped; and no live delta below
+    // that mark (MetricRounds' LowSound). Skipped on an engine without the fold's tables.
+    id: 'M1',
+    title: 'every live gauge as the metric counts keep it (cut, pending row, unfolded deltas) equals the count of its tasks, per queue, routing key and state; no delta is left below the low-water mark',
+    violations: [`
+      WITH pub AS (SELECT gen, low FROM ripresa.metric_published ORDER BY gen DESC LIMIT 1),
+      d AS (
+        SELECT queue, task, version, to_state AS state, n FROM ripresa.metric_deltas
+         WHERE kind IN ('m', 'i', 'r') AND to_state <> '-' AND id >= (SELECT low FROM pub)
+        UNION ALL
+        SELECT queue, task, version, from_state, -n FROM ripresa.metric_deltas
+         WHERE kind IN ('m', 'o') AND from_state <> '-' AND id >= (SELECT low FROM pub)
+        UNION ALL
+        SELECT c.queue, c.task, c.version, x.state, x.n FROM ripresa.metric_key_cut c
+         CROSS JOIN LATERAL (VALUES ('scheduled', c.scheduled), ('ready', c.ready), ('held', c.held),
+                                    ('running', c.running), ('waiting', c.waiting), ('quarantined', c.quarantined)) AS x(state, n)
+         WHERE c.gen = (SELECT max(c2.gen) FROM ripresa.metric_key_cut c2
+                         WHERE (c2.queue, c2.task, c2.version) = (c.queue, c.task, c.version))
+        UNION ALL
+        SELECT p.queue, p.task, p.version, x.state, x.n FROM ripresa.metric_pending p
+         CROSS JOIN LATERAL (VALUES ('scheduled', p.scheduled), ('ready', p.ready), ('held', p.held),
+                                    ('running', p.running), ('waiting', p.waiting), ('quarantined', p.quarantined)) AS x(state, n)
+         WHERE p.version > 0 AND p.round = (SELECT gen + 1 FROM pub)
+           AND p.batch = (SELECT max(p2.batch) FROM ripresa.metric_pending p2
+                           WHERE (p2.round, p2.queue, p2.task, p2.version) = (p.round, p.queue, p.task, p.version))),
+      g AS (
+        SELECT queue, task, version, state, sum(n) AS n FROM d
+         WHERE state IN ('scheduled', 'ready', 'held', 'running', 'waiting', 'quarantined')
+         GROUP BY 1, 2, 3, 4),
+      t AS (
+        SELECT queue, task, handler_version AS version, state, count(*) AS n FROM ripresa.tasks
+         WHERE state IN ('scheduled', 'ready', 'held', 'running', 'waiting', 'quarantined')
+         GROUP BY 1, 2, 3, 4)
+      SELECT coalesce(g.queue, t.queue) AS queue, coalesce(g.task, t.task) AS task,
+             coalesce(g.version, t.version) AS version, coalesce(g.state, t.state) AS state,
+             coalesce(g.n, 0) AS gauge, coalesce(t.n, 0) AS tasks
+        FROM g FULL JOIN t ON (g.queue, g.task, g.version, g.state) = (t.queue, t.task, t.version, t.state)
+       WHERE coalesce(g.n, 0) <> coalesce(t.n, 0)`,
+      `SELECT d.id, d.queue, d.task, d.version, d.from_state, d.to_state FROM ripresa.metric_deltas d
+        WHERE d.id < (SELECT low FROM ripresa.metric_published ORDER BY gen DESC LIMIT 1)`,
+    ],
+    requires: ['ripresa.metric_deltas', 'ripresa.metric_published', 'ripresa.metric_key_cut', 'ripresa.metric_pending', 'ripresa.tasks'],
+    source: `${spec}#m1--the-live-gauges-equal-the-table-e18`,
+  },
+  {
     // E11: a run's patches, its only rows at negative seqs. The checkpoints CHECK holds the first
     // query's rule (850_patches.sql); it's read anyway, so a dropped constraint shows. On an engine
     // before E11 no row is a patch or below seq 0, and all three find nothing.

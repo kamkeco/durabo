@@ -114,6 +114,11 @@ const MATRIX: Record<string, Role[]> = {
   'stream_channel(uuid)': ['producer', 'worker', 'observer'],
   'watch_stream(uuid,integer)': ['producer', 'worker', 'observer'],
   'decide(uuid,text,text,jsonb)': ['producer', 'administrator'],
+  // E18 (observability): the scrape and the demand read (decided: observer and administrator).
+  'metrics(text,boolean,boolean)': ['observer', 'administrator'],
+  'demand(text,integer)': ['observer', 'administrator'],
+  // The repair of the counts is an administrator's (decided).
+  'recount_metrics(text,jsonb)': ['administrator'],
 };
 
 interface Fn {

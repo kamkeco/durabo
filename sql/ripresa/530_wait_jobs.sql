@@ -78,7 +78,8 @@ begin
     from resolved as r
     where r.kind = 'wait' and r.cancel_on_timeout
   )
-  update ripresa.tasks as t set state = 'ready', run_at = p_now
+  update ripresa.tasks as t set state = 'ready', run_at = p_now,
+    entered_by = ripresa.entered_code('wake'), entered_at = p_now
   from resolved as r
   where t.id = r.task_id;
   get diagnostics v_count = row_count;
@@ -256,7 +257,7 @@ begin
   get diagnostics v_requested = row_count;
   -- Probes by id, whatever the planner thinks of a join with the arrays.
   update ripresa.tasks as t set
-    state = 'cancelled', finished_at = p_now,
+    state = 'cancelled', finished_at = p_now, entered_by = ripresa.entered_code('cancel'), entered_at = p_now,
     expire_at = ripresa.add_ms(p_now, (select q.retention_ms from ripresa.queues as q where q.name = t.queue)),
     error = jsonb_build_object('type', 'cancelled', 'reason', p_reasons[array_position(p_ids, t.id)], 'message',
       case p_reasons[array_position(p_ids, t.id)] when 'parent_finished' then 'the task''s parent finished first'
@@ -711,7 +712,17 @@ begin
   if not ripresa.tick_lock(11) then
     return ripresa.tick_skipped(ripresa.cascade_next_due(p_now));
   end if;
-  -- No work and nothing set aside: the probe is the report (an idle tick stays cheap).
+  -- No work and nothing set aside: the probe is the report (an idle tick stays cheap). With no
+  -- deferred row (v_clear's probe), three empty index heads say so at once: no queue entry, no
+  -- abandoned row and no final parent with cascade_pending, of which cascade_next_due's two probes
+  -- of tasks_cascade and its deferral probe each find a subset. Otherwise the full probe decides.
+  if v_clear
+     and (select 1 from ripresa.cancel_queue as q order by q.queued_at limit 1) is null
+     and (select 1 from ripresa.abandoned as a order by a.queued_at, a.id limit 1) is null
+     and (select 1 from ripresa.tasks as p where p.cascade_pending and p.state in ('succeeded', 'failed', 'cancelled')
+          order by p.finished_at, p.id limit 1) is null then
+    return ripresa.tick_report(v_run, null, '{"parents_done": 0, "queued": 0, "dequeued": 0}');
+  end if;
   if ripresa.cascade_next_due(p_now) is null then
     return ripresa.tick_report(v_run, null, '{"parents_done": 0, "queued": 0, "dequeued": 0}');
   end if;

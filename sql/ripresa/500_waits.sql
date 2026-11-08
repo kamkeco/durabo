@@ -258,7 +258,9 @@ begin
   insert into ripresa.checkpoints (task_id, seq, kind, name, value, epoch, created_at, written_by)
   values (p_wait.task_id, p_wait.seq, p_wait.kind, p_wait.name, p_outcome, p_wait.epoch, p_now,
           'resolver');
-  update ripresa.tasks as t set state = 'ready', run_at = p_now where t.id = p_wait.task_id;
+  update ripresa.tasks as t set state = 'ready', run_at = p_now,
+    entered_by = ripresa.entered_code('wake'), entered_at = p_now
+  where t.id = p_wait.task_id;
   if p_wait.kind = 'wait' and p_wait.cancel_on_timeout and p_outcome ->> 'outcome' = 'timeout' then
     perform ripresa.abandon_children(p_wait.task_id, p_wait.children, p_now);
   end if;
@@ -312,7 +314,8 @@ begin
     -- A sibling is gone without a record (only a delete that bypassed the retention guard does
     -- that): the wait can't resolve truthfully, so the parent waits for an operator. Its wait is
     -- dropped; a resumed parent registers it again on replay.
-    update ripresa.tasks as t set state = 'quarantined', error = jsonb_build_object(
+    update ripresa.tasks as t set state = 'quarantined',
+      entered_by = ripresa.entered_code('quarantined'), entered_at = p_now, error = jsonb_build_object(
       'type', 'missing_child', 'task_id', v_value ->> 'missing',
       'message', format('child %s of a wait was deleted before the wait recorded it', v_value ->> 'missing'))
     where t.id = p_parent_id;
@@ -387,6 +390,15 @@ create index tasks_children on ripresa.tasks (parent_id, id) where parent_id is 
 -- a parent written after the snapshot raises 40001 instead, which tick never catches (the caller
 -- reruns it). Nothing else raises: the other reads take no lock. It replaces the hot path's stub
 -- (430_tick_retention.sql), same signature, VOLATILE.
+-- A task whose deletion began (tasks.deleting, B4-R3) is never kept: it was asked before the
+-- first deletion and said no, and its deletion is one-way. Nothing it read then could have needed
+-- the history since deleted: a marked task is final and can't be resumed, so it gains no children
+-- and no cascade. A parent resumed since reads the child as child_states does: while the marked
+-- row stands, its final state, result, error and finished_at, which the deletion never changes
+-- (only its own history goes first: checkpoints, attempts, messages and the results it recorded
+-- of its own children); once the row is deleted, the parent's own record of it in wait_results,
+-- or, if it never recorded one, missing, as it would a child deleted whole. It never reads the
+-- child's partial history.
 create or replace function ripresa.retention_keeps(p_task_id uuid) returns boolean
 language plpgsql volatile
 as $$
@@ -395,7 +407,7 @@ declare
   v_parent_state text;
 begin
   select * into v_task from ripresa.tasks as t where t.id = p_task_id;
-  if not found then
+  if not found or v_task.deleting then
     return false;
   end if;
   if v_task.cascade_pending
@@ -646,10 +658,8 @@ returns void
 language plpgsql
 as $$
 begin
-  perform ripresa.end_attempt(p_task.id, p_task.epoch, 'quarantined', p_error, p_now,
-    p_lease_token, p_operation, p_hash, 'quarantined', null);
-  update ripresa.tasks as t set error = p_error where t.id = p_task.id;
-  perform ripresa.leave_running(p_task.id, 'quarantined', null, p_now);
+  perform ripresa.end_running(p_task.id, p_task.epoch, 'quarantined', 'quarantined', null, p_now, p_error,
+    null, null, p_lease_token, p_operation, p_hash, 'quarantined', null);
 end $$;
 
 -- An optional timeout in milliseconds: NULL means none.
@@ -710,9 +720,8 @@ begin
     cancel_on_timeout = excluded.cancel_on_timeout, deadline_at = excluded.deadline_at,
     created_at = excluded.created_at;
   -- The response is recorded, so a repeat after a lost reply gets it again (OI-15).
-  perform ripresa.end_attempt(p_task.id, p_task.epoch, 'waiting', null, p_now,
+  perform ripresa.end_running(p_task.id, p_task.epoch, 'waiting', 'waiting', null, p_now, null, null, null,
     p_lease_token, p_operation, p_hash, 'waiting', p_deadline);
-  perform ripresa.leave_running(p_task.id, 'waiting', null, p_now);
 end $$;
 
 -- A wait function called while cancellation is requested: the wait resolves as cancelled, its
@@ -726,7 +735,6 @@ as $$
 begin
   insert into ripresa.checkpoints (task_id, seq, kind, name, value, epoch, created_at)
   values (p_task.id, p_seq, p_kind, p_name, '{"outcome": "cancelled"}', p_task.epoch, p_now);
-  perform ripresa.end_attempt(p_task.id, p_task.epoch, 'cancelled', null, p_now,
+  perform ripresa.end_running(p_task.id, p_task.epoch, 'cancelled', 'cancelled', null, p_now, null, null, null,
     p_lease_token, p_operation, p_hash, 'cancelled', null);
-  perform ripresa.leave_running(p_task.id, 'cancelled', null, p_now);
 end $$;

@@ -110,6 +110,8 @@ inject() { # label check sql [implied]: check returns rows, and so does the chec
 enq() { local o=${2:-}; [[ -n $o ]] || o='{}'; sql "select task_id from ripresa_v1.enqueue('$1', 'test', '{}', '$o')"; }
 # Whether the engine has E17's expire_at (I9 finds nothing on one without it: nothing to corrupt).
 has_expire_at() { [[ $(sql "select count(*) from pg_attribute where attrelid = 'ripresa.tasks'::regclass and attname = 'expire_at' and not attisdropped") == 1 ]]; }
+# Whether the engine has E18's metric deltas (M1 is skipped on one without them).
+has_metric_deltas() { [[ $(sql "select count(*) from pg_class where oid = to_regclass('ripresa.metric_deltas')") == 1 ]]; }
 # Whether the engine has E11's patched (I10 finds nothing on one without it: no patch to corrupt).
 has_patched() { [[ $(sql "select count(*) from pg_proc where proname = 'patched' and pronamespace = 'ripresa_v1'::regnamespace") == 1 ]]; }
 claim() { sql "select task_id || ' ' || epoch || ' ' || lease_token from ripresa_v1.claim('$worker', '$1', '$caps', 1, 30000)"; }
@@ -130,6 +132,10 @@ core_workload() {
   if has_expire_at; then
     inject 'final task without expire_at' I9.1 "update ripresa.tasks set expire_at = null where id = '$t'"
     inject 'expire_at before finished_at' I9.1 "update ripresa.tasks set expire_at = finished_at - interval '1 millisecond' where id = '$t'"
+  fi
+  if has_metric_deltas; then
+    inject 'a delta lost' M1.1 "delete from ripresa.metric_deltas where id = (select max(id) from ripresa.metric_deltas where op = 'c')"
+    inject 'a state changed without the trigger' M1.1 "set session_replication_role = replica; update ripresa.tasks set state = 'quarantined', error = '{}' where id = '$t'"
   fi
   # F11: a corrupt stored wake time is a violation row, and no query raises.
   inject 'sleep wake_at not a timestamp' I4.4 "update ripresa.checkpoints set value = '{\"wake_at\": \"not-a-timestamp\"}' where task_id = '$t' and kind = 'sleep'"

@@ -122,9 +122,17 @@ size, and measures:
 | `enqueue_many_buffers_per_task` | `enqueue_many` of 100 tasks, per task | baseline + 10% |
 | `heartbeat_buffers` | one `heartbeat_worker` among 500 registered workers; the CLI's `workers_seen` (E19) indexes `last_seen_at`, so heartbeats aren't HOT | baseline + 10% |
 | `sleep_buffers` | one durable `sleep` of a claimed task: a transition into `scheduled`, which suspends the attempt and takes entries in `tasks_scheduled`, `tasks_listed` and E11's `tasks_versions` | baseline + 10% |
-| `tick_idle_buffers` | an idle tick on L | baseline + 10% |
+| `metrics_buffers` | the scrape on L, `metrics()` of all queues, the default read (E18): the published cut, each queue's head probes and the tick-lag sample. Measured, like every number below it, once the metrics job has folded every delta the backlog wrote | baseline + 10% |
+| `metrics_buffers_growth` | that over the same on S | baseline + 10%, ceiling 1.5 |
+| `metrics_queue_buffers` | `metrics(queue)` on L, one queue's default read | baseline + 10% |
+| `metrics_fresh_buffers`, `metrics_fresh_queue_buffers` | `metrics` with `p_fresh` on L, all queues and one: the newest cut, the pending rows and the unfolded deltas (none here) | baseline + 10% |
+| `demand_buffers` | `demand(queue)` on L, the autoscalers' read (E18) | baseline + 10% |
+| `metric_key_now_buffers` | `ripresa.metric_key_now` on L, the per-key read of E11's drain count (E18) | baseline + 10% |
+| `tick_idle_buffers` | an idle tick on L, the metrics job's idle check included: nothing unfolded, the cut published within 10 s | baseline + 10% |
 | `tick_idle_buffers_growth` | that over an idle tick on S | baseline + 10%, ceiling 1.5 |
-| `tick_promote_buffers_per_task` | the tick that promotes 5,000 due tasks, per task | baseline + 10% |
+| `fold_buffers_per_delta` | on S, the tick whose metrics job folds exactly 1,000 committed deltas (one per task enqueued, every older delta folded first), its flush, apply and publication included, per delta; the gate checks the report says 1,000 folded and the round published. The rest of the tick is an idle tick's, about 0.1 a delta (E18, design 2.9) | baseline + 10% |
+| `tick_promote_buffers_per_task` | on S, the tick that promotes 5,000 due tasks, per task, and nothing else: their enqueues' deltas are folded while they're still 20 s in the future, and the promoting tick is measured while another session holds the metrics job's lock (`tick_lock(80)`), so the report must say 5,000 promoted and the metrics job skipped (review B1 of E18's round 1c). It includes the promotions' own deltas (one per task), which the metrics job folds later | baseline + 10% |
+| `tick_promote_fold_buffers_per_task` | on S, both at once, as a busy install's tick meets them: 5,000 due tasks with their enqueues' 5,000 deltas unfolded, promoted and folded in one tick, per task; the report must say 5,000 promoted and 5,000 folded. Each part above is gated on its own, so a regression in one can't hide behind the other's allowance | baseline + 10% |
 | `recovery_overshoot_ms` | recovery past a 1 s lease after a killed worker, worst of 3 trials | ceiling 1,000 ms (HANDOFF: within the lease plus 1 s) |
 | `burst_fresh_keys_ratio` | on S, last: 32 threads claim 1,000 tasks of fresh concurrency keys one at a time, at READ COMMITTED and again at once whatever they get; claim calls per task, over the same for 1,000 tasks of keys whose limits exist (review B7). Only calls made while more than 128 tasks were left count | baseline + 10%, ceiling 1.5 |
 

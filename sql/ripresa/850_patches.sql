@@ -141,10 +141,9 @@ begin
   if found then
     v_corrupt := ripresa.corrupt_checkpoint(v_stored);
     if v_corrupt is not null then
-      perform ripresa.end_attempt(p_task_id, p_epoch, 'quarantined', v_corrupt, v_now,
-        p_lease_token, 'patched', v_hash, 'quarantined', null);
-      update ripresa.tasks as t set error = v_corrupt where t.id = p_task_id;
-      perform ripresa.leave_running(p_task_id, 'quarantined', null, v_now);
+      -- One update of the task with its error and provenance (E18's handoff checklist).
+      perform ripresa.end_running(p_task_id, p_epoch, 'quarantined', 'quarantined', null, v_now, v_corrupt,
+        null, null, p_lease_token, 'patched', v_hash, 'quarantined', null);
       status := 'quarantined';
       return next;
       return;
