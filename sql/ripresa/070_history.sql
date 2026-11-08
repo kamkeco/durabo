@@ -761,36 +761,51 @@ $$;
 
 -- LeaseCall (P1): a lease-owned call that finds no active row because a final transition moved the
 -- task answers an exact repeat of the call that finished it from the finished row and its
--- attempts, in the same statement; a live task's repeat reads the live tables as before
--- (055_attempt_responses.sql, whose contract this keeps).
+-- attempts; a live task's repeat reads the live tables as before (055_attempt_responses.sql, whose
+-- contract this keeps). Two statements under the STABLE function's one snapshot: the finished row
+-- (its bucket, history_from, and whether its result is p_result), then the attempt from the live
+-- table and, for a task in a bucket, from the partitions of finished_attempts its bucket and
+-- history_from name, composed from the bucket ids (B, "Partitions and reads", round 4: a read locks
+-- those partitions and their index, never the twin's parent or its other partitions).
 create or replace function ripresa.recorded_response(
   p_task_id uuid, p_epoch bigint, p_lease_token uuid, p_operation text, p_request_hash bytea,
   p_error jsonb default null, p_result jsonb default null,
   out o_status text, out o_at timestamptz)
-language sql stable
+language plpgsql stable
 as $$
-  select a.response_status, a.response_at
-  from (select) as one
-  left join (
-    select x.response_status, x.response_at from ripresa.attempts as x
+declare
+  v_bucket bigint;
+  v_from bigint;
+  v_match boolean;
+  v_part text;
+  v_from_part text;
+begin
+  -- A result is only ever compared for the call that finished the task (complete), whose row has
+  -- moved by the time a repeat can read it (P1): the finished row, never ripresa.tasks, which would
+  -- add its sixteen relations to the path's locks.
+  select f.bucket, f.history_from, f.result = p_result into v_bucket, v_from, v_match
+  from (select f.bucket, f.history_from, f.result from ripresa.finished as f where f.id = p_task_id
+        union all
+        select f.bucket, f.history_from, f.result from ripresa.finished_overflow as f where f.id = p_task_id) as f
+  limit 1;
+  v_match := p_result is null or coalesce(v_match, false);
+  -- A live task, or one in the overflow table, whose history stays live (B, round 4). What a
+  -- bounded move left pending is live too: the attempt may be live with its task finished (Astra's
+  -- S1 on B1).
+  if coalesce(v_bucket, 0) = 0 then
+    select x.response_status, x.response_at into o_status, o_at
+    from ripresa.attempts as x
     where x.task_id = p_task_id and x.epoch = p_epoch and x.lease_token = p_lease_token
       and x.operation = p_operation and x.request_hash = p_request_hash
-      and (p_error is null or x.error = p_error)
-      -- A result is only ever compared for the call that finished the task (complete), whose row
-      -- has moved by the time a repeat can read it (P1): the finished row, never ripresa.tasks,
-      -- which would add its sixteen relations to the path's locks. An overflow task's history stays
-      -- live (B, round 4), and so does what a bounded move left pending: the attempt may be live
-      -- with its task finished (Astra's S1 on B1).
-      and (p_result is null
-           or exists (select 1 from ripresa.finished as f where f.id = p_task_id and f.result = p_result)
-           or exists (select 1 from ripresa.finished_overflow as f where f.id = p_task_id and f.result = p_result))
-    union all
-    select x.response_status, x.response_at from ripresa.finished_attempts as x
-    where x.task_id = p_task_id and x.epoch = p_epoch and x.lease_token = p_lease_token
-      and x.operation = p_operation and x.request_hash = p_request_hash
-      and (p_error is null or x.error = p_error)
-      and (p_result is null or exists (
-        select 1 from ripresa.finished as f where f.id = p_task_id and f.result = p_result))
-  ) as a on true
-  limit 1
-$$;
+      and (p_error is null or x.error = p_error) and v_match;
+    return;
+  end if;
+  -- The partitions' names, as history_create_partition writes them; history_from's only while a
+  -- keep-move's batches are under way, else the bucket's own again, read under a false filter, so
+  -- it adds no lock.
+  v_part := 'finished_attempts_' || v_bucket;
+  v_from_part := 'finished_attempts_' || coalesce(v_from, v_bucket);
+  execute format('select x.response_status, x.response_at from (select a.response_status, a.response_at from ripresa.attempts as a where a.task_id = $1 and a.epoch = $2 and a.lease_token = $3 and a.operation = $4 and a.request_hash = $5 and ($6::jsonb is null or a.error = $6) and $7 union all select a.response_status, a.response_at from ripresa.%I as a where a.task_id = $1 and a.epoch = $2 and a.lease_token = $3 and a.operation = $4 and a.request_hash = $5 and ($6::jsonb is null or a.error = $6) and $7 union all select a.response_status, a.response_at from ripresa.%I as a where $8 and a.task_id = $1 and a.epoch = $2 and a.lease_token = $3 and a.operation = $4 and a.request_hash = $5 and ($6::jsonb is null or a.error = $6) and $7) as x limit 1', v_part, v_from_part)
+  into o_status, o_at
+  using p_task_id, p_epoch, p_lease_token, p_operation, p_request_hash, p_error, v_match, v_from is not null;
+end $$;
