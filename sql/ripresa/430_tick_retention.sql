@@ -5,7 +5,8 @@
 -- the profile saturates, never passes: such a task stays. Their idempotency key stays reserved for
 -- one more retention period, the one fixed into the task (expire_at - finished_at), from its
 -- deletion, stored when the task goes, so a later change of the queue's retention doesn't move it
--- either. Then reservations that have run out are dropped. 405_tick_promote.sql is the template;
+-- either. Then reservations that have run out are dropped, and so are worker registrations not
+-- seen for retention_worker_ms() (a week). 405_tick_promote.sql is the template;
 -- retention differs in three ways:
 -- - The sweep reads tasks_expire (400_tick.sql) in expiry order, every queue at once, from a cursor
 --   past what it deleted or set aside, and resumes where the previous tick's budget stopped it. One
@@ -14,7 +15,11 @@
 -- - History first: a task's checkpoints, attempts, messages and recorded child results (E06) are
 --   deleted in bounded chunks, without waiting, before the task row, every row counted against the
 --   batch's bound, so a long history or a full mailbox spans several batches or ticks, and the task
---   row goes only once nothing names it: its delete finds nothing else to lock.
+--   row goes only once nothing names it: its delete finds nothing else to lock. A deletion that
+--   spans batches is one-way once it starts (B4-R3): the transaction that deletes a task's first
+--   row of history without its row marks the row (tasks.deleting), and from that commit the task
+--   is gone for every action (resume and rerun answer not_found, the keep rule never keeps it).
+--   A task deleted whole in one batch is never marked.
 -- - The keep rule, ripresa.retention_keeps, asked for each candidate after its row is taken. A
 --   kept task is deferred and asked again later; the cursor passes over what the job set aside, so
 --   kept tasks don't cost a rescan every tick. It restarts from the start every
@@ -31,6 +36,35 @@ as $$ select false $$;
 create function ripresa.retention_recheck_ms() returns int
 language sql immutable
 as $$ select 60000 $$;
+
+-- How long a worker registration (ripresa.workers) stays after its worker was last seen: a week.
+-- Workers heartbeat every 5 s, so only an exited process's registration gets that old; a worker
+-- that comes back registers again (heartbeat_worker registers an unknown worker).
+create function ripresa.retention_worker_ms() returns int
+language sql immutable
+as $$ select 604800000 $$;
+
+-- When the oldest registration falls due for deletion: one probe of workers_seen
+-- (935_reads_fleet.sql), whose first entry is the oldest last_seen_at. Every retention call, and
+-- every skipped one, asks it afresh: nothing caches it, so a registration that committed after a
+-- call, or was made since, or whose clock was set back, is seen by the next call.
+create function ripresa.retention_workers_next() returns timestamptz
+language sql stable
+as $$
+  select ripresa.add_ms_saturating(w.last_seen_at, ripresa.retention_worker_ms())
+  from ripresa.workers as w order by w.last_seen_at, w.id limit 1
+$$;
+
+-- Whether retention has begun deleting the task's history and left the task row for a later batch
+-- (contract section 8, "Retention"): written once, by retention_rows in the transaction that
+-- deletes the task's first row of history, never cleared, so the task is gone from that commit on.
+-- A column of the task row, so every call that locks the row reads it at every isolation level:
+-- under READ COMMITTED the lock waits for the deleting transaction and returns the marked row;
+-- under REPEATABLE READ or SERIALIZABLE a snapshot that predates the mark gets 40001 on the lock.
+-- E18's state-entry trigger doesn't fire on it: its WHEN clause watches state, queue, task and
+-- handler_version only, and the mark changes none of them (nor any other trigger on tasks, all
+-- of which are UPDATE OF state or epoch). No index names it, so its write is a HOT update.
+alter table ripresa.tasks add column deleting boolean not null default false;
 
 -- Nothing deletes a task's history by cascading from the task row: retention_rows drains every
 -- table that names a task first, in bounded chunks taken without waiting, so a table it forgot
@@ -81,7 +115,9 @@ create table ripresa.purge_expiry (
 -- into the task (expire_at - finished_at) past now, or past expire_at for a task gone before it,
 -- so a later change of the queue's retention doesn't move it either (nor a purge: purge_expiry). A
 -- row another transaction holds keeps its task for a later pass. Counts what a guard trigger lets
--- it delete, never more. Whether a task has history left is a probe by its id (rule g).
+-- it delete, never more. Whether a task has history left is a probe by its id (rule g). A task
+-- whose history it deleted some of and whose row stays is marked (tasks.deleting), in the same
+-- transaction, each by a probe of its id, once: only tasks whose history spans batches pay for it.
 create function ripresa.retention_rows(p_ids uuid[], p_now timestamptz, p_room int) returns jsonb
 language plpgsql
 as $$
@@ -89,33 +125,47 @@ declare
   v_n int;
   v_history int;
   v_deleted int;
+  -- The tasks whose history the drains deleted rows of, repeats allowed.
+  v_hit uuid[];
+  v_more uuid[];
   -- Whether any purge moved an expire_at: one look at a table that is usually empty, so that the
   -- slices of a call without one probe nothing more.
   v_moved boolean := (select true from ripresa.purge_expiry limit 1) is not null;
 begin
-  delete from ripresa.checkpoints as c where c.ctid = any (array(
-    select c2.ctid from ripresa.checkpoints as c2 where c2.task_id = any (p_ids)
-    limit greatest(p_room, 0) for update skip locked));
-  get diagnostics v_history = row_count;
-  delete from ripresa.attempts as a where a.ctid = any (array(
-    select a2.ctid from ripresa.attempts as a2 where a2.task_id = any (p_ids)
-    limit greatest(p_room - v_history, 0) for update skip locked));
-  get diagnostics v_n = row_count;
+  with d as (
+    delete from ripresa.checkpoints as c where c.ctid = any (array(
+      select c2.ctid from ripresa.checkpoints as c2 where c2.task_id = any (p_ids)
+      limit greatest(p_room, 0) for update skip locked))
+    returning c.task_id)
+  select count(*), array(select distinct d2.task_id from d as d2) into v_history, v_hit from d;
+  with d as (
+    delete from ripresa.attempts as a where a.ctid = any (array(
+      select a2.ctid from ripresa.attempts as a2 where a2.task_id = any (p_ids)
+      limit greatest(p_room - v_history, 0) for update skip locked))
+    returning a.task_id)
+  select count(*), array(select distinct d2.task_id from d as d2) into v_n, v_more from d;
   v_history := v_history + v_n;
-  delete from ripresa.messages as m where m.ctid = any (array(
-    select m2.ctid from ripresa.messages as m2 where m2.task_id = any (p_ids)
-    limit greatest(p_room - v_history, 0) for update skip locked));
-  get diagnostics v_n = row_count;
+  v_hit := v_hit || v_more;
+  with d as (
+    delete from ripresa.messages as m where m.ctid = any (array(
+      select m2.ctid from ripresa.messages as m2 where m2.task_id = any (p_ids)
+      limit greatest(p_room - v_history, 0) for update skip locked))
+    returning m.task_id)
+  select count(*), array(select distinct d2.task_id from d as d2) into v_n, v_more from d;
   v_history := v_history + v_n;
+  v_hit := v_hit || v_more;
   -- In the primary key's order, which wait_results_child (child_id, task_id, recorded) doesn't
   -- give: with statistics taken before a parent recorded a child, a scan of that index for task_id
   -- costs as little as a probe, and reads every recorded result (rule g). So does the probe below.
-  delete from ripresa.wait_results as r where r.ctid = any (array(
-    select r2.ctid from ripresa.wait_results as r2 where r2.task_id = any (p_ids)
-    order by r2.task_id, r2.seq, r2.idx
-    limit greatest(p_room - v_history, 0) for update skip locked));
-  get diagnostics v_n = row_count;
+  with d as (
+    delete from ripresa.wait_results as r where r.ctid = any (array(
+      select r2.ctid from ripresa.wait_results as r2 where r2.task_id = any (p_ids)
+      order by r2.task_id, r2.seq, r2.idx
+      limit greatest(p_room - v_history, 0) for update skip locked))
+    returning r.task_id)
+  select count(*), array(select distinct d2.task_id from d as d2) into v_n, v_more from d;
   v_history := v_history + v_n;
+  v_hit := v_hit || v_more;
   -- Each task probed by its id, its filters outside the probe (rule g): beside t.id = any (p_ids),
   -- the state filter makes tasks_finished and tasks_expire candidates, which statistics taken
   -- before any task finished cost as empty, and a scan of either reads every finished task.
@@ -148,6 +198,13 @@ begin
   )
   delete from ripresa.tasks as t where t.id = any (array(select g.id from gone as g));
   get diagnostics v_deleted = row_count;
+  -- The mark, after the delete, so a task gone whole in this batch (or before: a deleted row isn't
+  -- found) is never marked; one the guard trigger kept with history deleted is. Its row is the
+  -- caller's already (retention and purge hold every task they pass here).
+  if cardinality(v_hit) > 0 then
+    update ripresa.tasks as t set deleting = true
+    where t.id = any (v_hit) and not t.deleting;
+  end if;
   return jsonb_build_object('deleted', v_deleted, 'history', v_history);
 end $$;
 
@@ -244,8 +301,8 @@ begin
 end $$;
 
 -- When retention's next item falls due, for a skipped job: the first expiry past the cursor (from
--- the start once the cursor is due to restart) and the cursor's restart, the deferred rows, and the
--- oldest reservation.
+-- the start once the cursor is due to restart) and the cursor's restart, the deferred rows, the
+-- oldest reservation and the oldest worker registration.
 create function ripresa.retention_next_due(p_now timestamptz) returns timestamptz
 language plpgsql stable
 as $$
@@ -267,7 +324,8 @@ begin
     v_first,
     ripresa.tick_deferred_next(4),
     (select k.expires_at from ripresa.idempotency_keys as k
-     where k.expires_at is not null order by k.expires_at, k.queue, k.key limit 1));
+     where k.expires_at is not null order by k.expires_at, k.queue, k.key limit 1),
+    ripresa.retention_workers_next());
 end $$;
 
 create function ripresa.tick_retention(p_now timestamptz, p_budget_end timestamptz, p_subxacts int)
@@ -277,7 +335,10 @@ set plan_cache_mode = force_generic_plan
 as $$
 declare
   v_run ripresa.tick_run := ripresa.tick_start(4, 'retention', p_subxacts, false, p_now, '{"deleted": 0, "history": 0}');
-  v_clear boolean := ripresa.tick_deferred_next(4) is null;
+  -- The job's deferred rows at its start: when it had none and its sweep took no candidate, it
+  -- wrote none, so this probe is also the report's.
+  v_deferred timestamptz := ripresa.tick_deferred_next(4);
+  v_clear boolean := v_deferred is null;
   -- Rows touched this call (rule f): each candidate counts retention_unit_rows(), each row of
   -- history one, and each sweep batch one for the cursor.
   v_units int := 0;
@@ -293,6 +354,9 @@ declare
   v_moved boolean := false;
   v_next timestamptz;
   v_keys int := 0;
+  v_keys_next timestamptz;
+  v_workers int := 0;
+  v_workers_next timestamptz;
 begin
   if not ripresa.tick_lock(4) then
     return ripresa.tick_skipped(ripresa.retention_next_due(p_now));
@@ -401,26 +465,58 @@ begin
 
   -- Reservations whose task is gone and whose time ran out, at most one batch a call, in expiry
   -- order and taken without waiting: a producer holding one keeps it until a later pass. One that
-  -- saturated to max_ts() runs out at the bound, as a lease does (contract section 4).
-  delete from ripresa.idempotency_keys as k
-  where k.ctid = any (array(
-    select k2.ctid from ripresa.idempotency_keys as k2
-    where k2.expires_at <= p_now
-      and (select t.id from ripresa.tasks as t where t.id = k2.task_id) is null
-    order by k2.expires_at, k2.queue, k2.key
-    limit 500
-    for update skip locked));
-  get diagnostics v_keys = row_count;
-  if v_keys = 500 then
-    v_run.more := true;
+  -- saturated to max_ts() runs out at the bound, as a lease does (contract section 4). The oldest
+  -- expiry, one probe, says whether any is due and, when none is, is the report's.
+  v_keys_next := (select k.expires_at from ripresa.idempotency_keys as k
+                  where k.expires_at is not null order by k.expires_at, k.queue, k.key limit 1);
+  if v_keys_next <= p_now then
+    delete from ripresa.idempotency_keys as k
+    where k.ctid = any (array(
+      select k2.ctid from ripresa.idempotency_keys as k2
+      where k2.expires_at <= p_now
+        and (select t.id from ripresa.tasks as t where t.id = k2.task_id) is null
+      order by k2.expires_at, k2.queue, k2.key
+      limit 500
+      for update skip locked));
+    get diagnostics v_keys = row_count;
+    if v_keys = 500 then
+      v_run.more := true;
+    end if;
+    v_keys_next := (select k.expires_at from ripresa.idempotency_keys as k
+                    where k.expires_at is not null order by k.expires_at, k.queue, k.key limit 1);
+  end if;
+
+  -- Worker registrations not seen for retention_worker_ms(), at most one batch a call (rule f), the
+  -- oldest first by workers_seen and taken without waiting, then deleted by key (rule g) only while
+  -- the row, as its lock returns it, is still that old: a heartbeat that committed since the read
+  -- moved last_seen_at, and one that waits on the lock finds the row gone and registers again.
+  -- The oldest due time, one probe of workers_seen every call, says whether any is due and, when
+  -- none is, is the report's: an idle call reads one index entry, and a registration committed
+  -- after a call is seen by the next, whatever the clock did in between.
+  v_workers_next := ripresa.retention_workers_next();
+  -- Due strictly after the week, as the delete's own test has it.
+  if v_workers_next < p_now then
+    delete from ripresa.workers as w
+    where w.id = any (array(
+        select w2.id from ripresa.workers as w2
+        where w2.last_seen_at < ripresa.add_ms_saturating(p_now, -ripresa.retention_worker_ms())
+        order by w2.last_seen_at, w2.id
+        limit 500
+        for update skip locked))
+      and w.last_seen_at < ripresa.add_ms_saturating(p_now, -ripresa.retention_worker_ms());
+    get diagnostics v_workers = row_count;
+    if v_workers = 500 then
+      v_run.more := true;
+    end if;
+    v_workers_next := ripresa.retention_workers_next();
   end if;
 
   -- The deferred rows are always folded: retention defers rows no counter records (history left,
-  -- kept tasks), so the counters can't tell whether there are any (R1).
+  -- kept tasks), so the counters can't tell whether there are any (R1). Only a call that had none
+  -- and took no candidate reuses its first probe: it deferred nothing.
   return ripresa.tick_report(v_run,
-    least(v_next, ripresa.tick_deferred_next(4),
-      (select k.expires_at from ripresa.idempotency_keys as k
-       where k.expires_at is not null order by k.expires_at, k.queue, k.key limit 1)),
-    jsonb_build_object('keys_expired', v_keys,
+    least(v_next, case when v_clear and not v_moved then v_deferred else ripresa.tick_deferred_next(4) end,
+      v_keys_next, v_workers_next),
+    jsonb_build_object('keys_expired', v_keys, 'workers_deleted', v_workers,
       'reservation_locked', coalesce((v_run.extra ->> 'reservation_locked')::int, 0)));
 end $$;

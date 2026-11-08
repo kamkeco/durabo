@@ -8,7 +8,7 @@ from 3.15.0. The engine contract is
 [`docs/design/core-contract.md`](../../docs/design/core-contract.md); the plan is
 [E12](../../epics/E12-python-sdk.md).
 
-```python
+```python {data-test="overview"}
 import asyncio
 from dataclasses import dataclass
 
@@ -321,7 +321,7 @@ Recurring tasks, declared in code beside the tasks they run (core contract, "Sch
 engine computes every fire time, with PostgreSQL's time-zone database, and `tick` creates each
 occurrence once, as an ordinary task.
 
-```python
+```python {data-test="schedules"}
 app = ripresa.App(dsn, owner="billing")  # the application's name for its schedules
 
 
@@ -568,7 +568,7 @@ What the logs say, by default:
 has encoded it, and decrypts it before decoding it, so the database, its backups and its operators
 hold ciphertext only.
 
-```python
+```python {data-test="encryption"}
 from ripresa.encryption import AesGcmSiv  # pip install 'ripresa[encryption]'
 
 keys = {"2026-11": key}  # 32 bytes each (os.urandom(32)), from your secret store
@@ -798,7 +798,7 @@ lists the points in order: `worker_ready`, `after_claim`, `after_checkpoint`, `b
 
 ## Development
 
-```sh
+```sh {data-illustrative="own-checks: the SDK's checkers and test suite, which scripts/lint.sh and CI run"}
 uv sync                      # Python 3.13
 uv run mypy && uv run pyright   # strict, on src/ and examples/
 uv run ruff check && uv run ruff format --check
