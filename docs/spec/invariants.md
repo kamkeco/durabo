@@ -334,7 +334,9 @@ WHERE coalesce(a.n, 0) <> t.epoch OR coalesce(a.hi, 0) <> t.epoch
 -- row that records the task's epoch is placed by it; without one, the count must lie in the
 -- range every placement allows (exact without a continue_as_new or without resumes). A lease
 -- reaped after a cancellation request isn't charged (contract section 2, expire): a cancelled
--- task's last attempt, lost with the request still set, isn't counted.
+-- task's last attempt, lost with the request still set, isn't counted, unless cancel itself ended
+-- the task (entered_by 'X'): a lease reaped and charged, then a cancel of the ready task, leaves
+-- the request set too.
 SELECT t.id FROM
   (SELECT x.*, (SELECT max(s.epoch) FROM ripresa.attempts s
                 WHERE s.task_id = x.id AND s.outcome = 'succeeded'
@@ -344,7 +346,7 @@ CROSS JOIN LATERAL (
   SELECT (SELECT count(*) FROM ripresa.attempts a WHERE a.task_id = t.id
             AND a.outcome IN ('failed', 'lost') AND a.epoch > coalesce(t.cut, 0)
             AND NOT (a.outcome = 'lost' AND a.epoch = t.epoch AND t.state = 'cancelled'
-                     AND t.cancel_requested)) AS counted,
+                     AND t.cancel_requested AND t.entered_by <> 'X')) AS counted,
          coalesce(sum(z.cleared) FILTER (WHERE t.cut IS NULL OR z.epoch >= t.cut), 0) AS sure,
          coalesce(sum(z.cleared) FILTER (WHERE t.cut IS NOT NULL AND z.epoch IS NULL), 0) AS maybe,
          coalesce(bool_or(z.cleared IS NULL), false) AS malformed
