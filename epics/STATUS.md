@@ -506,6 +506,8 @@ Kept by the coordinator on `main`; workstream agents don't edit it. Last update:
 
 - **2026-11-08, about 01:45 to 12:15, the account's limits again:** all five Claude builders ended between 01:44 and 01:52, and the coordinator's session with them. The CLI's slice 8 and the rate build's R1 had every item committed and only their last full suite unfinished, so they went straight to review; E17's layout B2 (item 1 committed), OI-14 (item 1 committed, items 2 and 3 uncommitted) and E11's 1j (item 1 committed) resumed from their worktrees. The trial merges, shell jobs, ran on: `int/round32` passed, `int/round33` failed one docs test. Resumed at 12:16.
 
+- **2026-11-08, 14:05, an accidental merge into `main`:** B2r's builder ran `git merge 196e548d` (ws/cli, still in review) in the main checkout instead of its worktree, its shell's default directory, against rules_builder.md's cwd rule, and said so at once. Nothing else contained the merge, so the coordinator moved `main` back to 60c4ef17 and re-applied its STATUS commit (cae95e6b); ws/cli's commits are only on ws/cli and ws/e17-reads, as intended.
+
 ## Next
 
 - **The 1.0 readiness audit** (.empryo/audit_1_0.md, of `main` at f7d89aed, 2026-11-08): of the 93 Done-when lines in 1.0's scope, 51 are done, 14 in flight and 28 had no round; it classified every follow-up this log carried and proposed rounds S1 to S12, which the queue below now carries. The 30 follow-ups it found done or obsolete are struck here; its section 2 lists them with their evidence.
