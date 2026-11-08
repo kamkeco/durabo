@@ -255,6 +255,8 @@ interface TaskDetail extends TaskItem {
   /** On the database clock; null without a lease. */
   readonly lease_expired: boolean | null;
   readonly queue_paused: boolean | null;
+  /** Retention has begun deleting the task (ws/tick-jobs round 4, B4-R3): resume and rerun treat it as gone. */
+  readonly deleting: boolean;
   /** A scheduled task's sleep: its last checkpoint. */
   readonly sleep: { name: string; seq: number; wake_at: string } | null;
   readonly cancel_requested_at: string | null;
@@ -292,6 +294,7 @@ export const tasksShow: CommandSpec<Ctx> = {
     const lines: Array<[string, string]> = [
       ['task', `${task.task_id}  ${task.task}@${task.version} in queue ${task.queue}`],
       ['state', `${task.state}${task.cancel_requested ? ` (cancellation requested ${time(task.cancel_requested_at)})` : ''}`],
+      ...(task.deleting ? [['deleting', 'being deleted by retention; resume and rerun treat it as gone, and its attempts and checkpoints may be partial'] as [string, string]] : []),
       ['attempts', `${task.failures} failed of ${task.max_attempts}, epoch ${task.epoch}`],
       ['enqueued', time(task.enqueued_at)],
       ['run at', time(task.run_at)],

@@ -7,6 +7,10 @@
 // every state. RIPRESA_E2E_HEAVY=1 runs it over a 1M-row history, where a plan that grew with the
 // data would read more than the bound.
 
+import { readdirSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
+
+import { SQL_DIR } from '../../fixtures/db.ts';
 import { expect, test } from '../../fixtures/index.ts';
 import { growBacklog, HEAVY, lit, planProblems, statementPlans, T0 } from '../claims/helpers.ts';
 import { claim, enqueue, WORKER_ID } from './helpers.ts';
@@ -101,14 +105,51 @@ test('every read function reaches growing tables by index and reads a bounded nu
   expect(problems).toEqual([]);
 });
 
-test('the one rule\'s settings: every read function sets them but role_map, which reads only the role map and the catalogs (CLI review 2, N5)', async ({ db }) => {
-  const reads = ['task_counts', 'list_tasks', 'task_detail', 'list_queues', 'queue', 'list_workers', 'list_schedules', 'ready_versions', 'maintenance_lag', 'schema_migrations', 'worker_health', 'find_tasks_by_key', 'role_map'];
-  const rows = await db.query<{ name: string; definer: boolean; config: string[] }>(
-    `select p.proname as name, p.prosecdef as definer, coalesce(p.proconfig, '{}') as config from pg_proc as p
-      where p.pronamespace = 'ripresa_v1'::regnamespace and p.proname = any ($1) order by p.proname`, [reads]);
+/**
+ * Every function sql/ripresa's files 930 to 949 (the operator reads) define, as "schema.name",
+ * read from the files themselves, so a function added there is checked without naming it here.
+ */
+function readFunctions(): string[] {
+  const names = new Set<string>();
+  for (const file of readdirSync(SQL_DIR).filter((f) => /^9[34]\d_.*\.sql$/.test(f)).sort()) {
+    for (const m of readFileSync(join(SQL_DIR, file), 'utf8').matchAll(/^\s*create\s+(?:or\s+replace\s+)?function\s+(\w+)\.(\w+)\s*\(/gim)) names.add(`${m[1]}.${m[2]}`.toLowerCase());
+  }
+  return [...names].sort();
+}
+
+/** The relations a function's body reads, of `relations` (schema-qualified, or after from or join). */
+function relationsRead(src: string, relations: ReadonlySet<string>): string[] {
+  const named = [...src.matchAll(/\b(?:ripresa|pg_catalog)\.(\w+)|\b(?:from|join)\s+(?:\w+\.)?(\w+)/gi)].map((m) => (m[1] ?? m[2] ?? '').toLowerCase());
+  return [...new Set(named.filter((n) => relations.has(n)))].sort();
+}
+
+test('the one rule\'s settings: every read function sets them but role_map, which reads only the role map and the catalogs (CLI review 2, N5), and every internal function of the reads that reads a table sets the planner\'s (CLI Astra review 6, S1)', async ({ db }) => {
+  // Derived, not listed (S1): the hand-made list missed ripresa.cli_counts and would miss any read added later.
+  const defined = readFunctions();
+  expect(defined).toEqual(expect.arrayContaining(['ripresa.cli_counts', 'ripresa_v1.list_tasks', 'ripresa_v1.role_map']));
+  const rows = await db.query<{ name: string; definer: boolean; config: string[]; src: string }>(
+    `select n.nspname || '.' || p.proname as name, p.prosecdef as definer, coalesce(p.proconfig, '{}') as config, p.prosrc as src
+       from pg_proc as p join pg_namespace as n on n.oid = p.pronamespace
+      where n.nspname || '.' || p.proname = any ($1) order by 1`, [defined]);
+  expect([...new Set(rows.map((r) => r.name))], 'every function the files define is installed').toEqual(defined);
+  const relations = new Set((await db.query<{ name: string }>(
+    `select c.relname as name from pg_class as c where c.relnamespace in ('ripresa'::regnamespace, 'pg_catalog'::regnamespace) and c.relkind in ('r', 'p', 'v', 'm', 'f')`)).map((r) => r.name));
   const searchPath = 'search_path=pg_catalog, ripresa, pg_temp';
-  const rule = [searchPath, 'jit=off', 'enable_seqscan=off', 'enable_bitmapscan=off', 'enable_sort=off', 'enable_incremental_sort=off'].sort();
-  expect(rows.map((r) => ({ name: r.name, definer: r.definer, config: [...r.config].sort() }))).toEqual([...reads].sort().map((name) => ({
-    name, definer: true, config: name === 'role_map' ? [searchPath] : rule,
-  })));
+  // One generic plan a statement too (CLI slice 8, item 1): no plan reads an index's end for the values in hand.
+  const planner = ['jit=off', 'enable_seqscan=off', 'enable_bitmapscan=off', 'enable_sort=off', 'enable_incremental_sort=off', 'plan_cache_mode=force_generic_plan'];
+  const rule = [searchPath, ...planner].sort();
+  // A public read runs as its definer under the whole rule; an internal function that reads a table
+  // repeats the planner's settings, since a cached plan doesn't see who calls (930_reads_tasks.sql,
+  // cli_counts); one that reads none (a cursor's check, a JSON item from a row in hand) needs none.
+  const expected = (r: { name: string; src: string }): { definer: boolean; config: string[] } | { reads: string[]; config: string[] } => {
+    if (r.name === 'ripresa_v1.role_map') return { definer: true, config: [searchPath] };
+    if (r.name.startsWith('ripresa_v1.')) return { definer: true, config: rule };
+    const reads = relationsRead(r.src, relations);
+    return { reads, config: reads.length > 0 ? [...planner].sort() : [] };
+  };
+  const actual = (r: { name: string; definer: boolean; config: string[]; src: string }): object => ({
+    ...(r.name.startsWith('ripresa_v1.') ? { definer: r.definer } : { reads: relationsRead(r.src, relations) }), config: [...r.config].sort(),
+  });
+  const wrong = rows.filter((r) => JSON.stringify(actual(r)) !== JSON.stringify(expected(r))).map((r) => ({ name: r.name, has: actual(r), wants: expected(r) }));
+  expect(wrong).toEqual([]);
 });
