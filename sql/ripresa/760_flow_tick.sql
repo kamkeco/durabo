@@ -254,6 +254,75 @@ begin
   return (select r.held_due from ripresa.flow_rates as r where r.held_due is not null order by r.held_due limit 1);
 end $$;
 
+-- Rate limits' removal (design section 3, "Removing a rate"; 780_flow_rates.sql): the buckets of
+-- the queues put_queue removed a rate of (flow_rates_retire), retired by flow_rate_retire, up to 100
+-- queues a call and 100 key buckets a queue from where the last call stopped, and up to p_max held
+-- tasks released a call. A queue is forgotten once no bucket of a removed rate is left (a rate set
+-- again keeps its buckets). o_more when the budget ran out.
+create function ripresa.flow_rate_retire_run(p_max int, out o_released int, out o_retired int, out o_more boolean)
+language plpgsql
+as $$
+declare
+  v_at timestamptz;
+  v_queue ripresa.queues;
+  v_after text;
+  v_key text;
+  v_n int;
+  v_res record;
+  m record;
+begin
+  o_released := 0;
+  o_retired := 0;
+  o_more := false;
+  if not exists (select 1 from ripresa.flow_rates_retire as x where x.queue >= '') then
+    return;
+  end if;
+  v_at := ripresa.fence_now();
+  for m in select x.queue, x.after_key from ripresa.flow_rates_retire as x order by x.queue limit 100 loop
+    if o_released >= p_max then
+      o_more := true;
+      exit;
+    end if;
+    select * into v_queue from ripresa.queues as q where q.name = m.queue;
+    if v_queue.rate_limit is null then
+      select * into v_res from ripresa.flow_rate_retire(m.queue, '', v_at, p_max - o_released);
+      o_released := o_released + v_res.o_released;
+      o_retired := o_retired + (v_res.o_state = 'deleted')::int;
+    end if;
+    v_after := m.after_key;
+    if v_queue.rate_limit_per_key is null then
+      v_n := 0;
+      loop
+        if o_released >= p_max then
+          o_more := true;
+          exit;
+        end if;
+        exit when v_n >= 100;
+        select r.key into v_key from ripresa.flow_rates as r
+        where r.queue = m.queue and r.key > v_after and r.shard = 0 order by r.key limit 1;
+        if not found then
+          v_after := '';
+          exit;
+        end if;
+        select * into v_res from ripresa.flow_rate_retire(m.queue, v_key, v_at, p_max - o_released);
+        o_released := o_released + v_res.o_released;
+        o_retired := o_retired + (v_res.o_state = 'deleted')::int;
+        v_after := v_key;
+        v_n := v_n + 1;
+      end loop;
+    end if;
+    if (v_queue.rate_limit is null and exists (select 1 from ripresa.flow_rates as r
+                                                where r.queue = m.queue and r.key = '' and r.shard = 0))
+       or (v_queue.rate_limit_per_key is null and exists (select 1 from ripresa.flow_rates as r
+                                                          where r.queue = m.queue and r.key > '' and r.shard = 0)) then
+      update ripresa.flow_rates_retire as x set after_key = v_after where x.queue = m.queue and x.after_key <> v_after;
+    else
+      delete from ripresa.flow_rates_retire as x where x.queue = m.queue;
+    end if;
+  end loop;
+  o_more := o_more or o_released >= p_max;
+end $$;
+
 -- Every statement probes by id or an index head, on generic plans (contract section 8, rule g).
 create function ripresa.tick_flow(p_now timestamptz, p_budget_end timestamptz, p_subxacts int)
 returns jsonb
@@ -278,6 +347,8 @@ declare
   v_active boolean;
   v_rates record;
   v_bucket record;
+  v_rated boolean;
+  v_retire record;
 begin
   if not ripresa.tick_lock(40) then
     return ripresa.tick_skipped(least(ripresa.tick_deferred_next(40), ripresa.flow_rate_next_due()));
@@ -288,17 +359,19 @@ begin
   select s.after_key, s.active into v_after, v_active from ripresa.flow_sweep as s where s.one;
   -- An installation without flow control: nothing to pay, admit, sweep, count or fold. One that
   -- never had a flow setting is told by the row just read; one whose settings were all removed by
-  -- no limit, no removed limit's rows, no admission count or pass and no held task, five probes of
-  -- an index head each (limit ids are positive, every held task has held_by): held tasks of a
-  -- limit forgotten since keep the job running. Either way with no deferred row.
+  -- no limit, no removed limit's rows, no admission count or pass, no removed rate's buckets to
+  -- retire and no held task, six probes of an index head each (limit ids are positive, every held
+  -- task has held_by): held tasks of a limit forgotten since keep the job running. Either way with
+  -- no deferred row. Rate buckets holding nothing don't keep it running: nothing is due.
   if v_clear and (not v_active or (
          not exists (select 1 from ripresa.flow_keys as k where k.id > -1)
      and not exists (select 1 from ripresa.flow_removed as r where r.key_id > -1)
+     and not exists (select 1 from ripresa.flow_rates_retire as x where x.queue >= '')
      and not exists (select 1 from ripresa.flow_counts as c where c.queue >= '')
      and not exists (select 1 from ripresa.flow_establish as f where f.queue >= '')
      and not exists (select 1 from ripresa.tasks as t where t.state = 'held' and t.held_by > -1))) then
     return ripresa.tick_report(v_run, null, jsonb_build_object('paid', 0, 'swept', 0, 'counted', 0,
-      'established', 0, 'counts_folded', 0));
+      'established', 0, 'counts_folded', 0, 'rates_released', 0, 'rates_retired', 0));
   end if;
   -- Debts first, so the visit doesn't take a token beside one for room.
   v_paid := ripresa.flow_pay_debts(500);
@@ -329,12 +402,12 @@ begin
         end if;
         if exists (select 1 from ripresa.flow_keys as k where k.id = v_key) then
           -- Tokens minus owed rows minus admitted tasks: a limit past the payment's bound keeps
-            -- its tokens beside its debts, which its next claims pay (review 3's V1).
+          -- its tokens beside its debts, which its next claims pay (review 3's V1).
           v_room := ripresa.flow_room(v_key, 500);
-          elsif exists (select 1 from ripresa.flow_rates as r where r.id = v_key and r.shard = 0) then
+        elsif exists (select 1 from ripresa.flow_rates as r where r.id = v_key and r.shard = 0) then
           -- A rate bucket (path 3, design section 3): its tasks are admitted by its own joint
-            -- admission, here when it is due or has no due time (a task held while the job cleared
-            -- held_due: enqueue's unlocked hold), which also gives it one; one due later waits for
+          -- admission, here when it is due or has no due time (a task held while the job cleared
+          -- held_due: enqueue's unlocked hold), which also gives it one; one due later waits for
           -- path 1. One probe of flow_rates otherwise.
           select r.queue, r.key, r.held_due into v_bucket from ripresa.flow_rates as r
           where r.id = v_key and r.shard = 0;
@@ -344,7 +417,20 @@ begin
           end if;
           v_room := 0;
         else
-          v_room := 500;
+          -- An id that names neither a limit nor a bucket: a removed limit, or a bucket a removal
+          -- retired that a late hold names (enqueue read the old settings: design section 3,
+          -- "Late holds"). Its tasks are released: under a queue with a rate by a removal's step 2
+          -- (flow_rate_release: moved to a bucket still set, else ready), else all ready here.
+          select q.rate_limit is not null or q.rate_limit_per_key is not null into v_rated
+          from ripresa.tasks as t join ripresa.queues as q on q.name = t.queue
+          where t.state = 'held' and t.held_by = v_key limit 1;
+          if v_rated then
+            v_run.counts := ripresa.tick_add_counts(v_run.counts, jsonb_build_object('admitted',
+              ripresa.flow_rate_release(v_key, ripresa.fence_now(), 500)));
+            v_room := 0;
+          else
+            v_room := 500;
+          end if;
         end if;
         v_room := least(v_room, 500 - cardinality(v_items));
         if v_room > 0 then
@@ -390,12 +476,15 @@ begin
   end loop;
   update ripresa.flow_sweep as s set after_key = v_after where s.one and s.after_key <> v_after;
   v_swept := ripresa.flow_sweep_removed(500);
+  select * into v_retire from ripresa.flow_rate_retire_run(500);
   select * into v_count from ripresa.flow_establish_run();
   select * into v_fold from ripresa.flow_fold_counts();
   -- A pass left makes tick due again now, so the count reaches the backlog over the next ticks; a
   -- queue with count rows beyond a batch too, so the fold catches up with its producers.
-  v_run.more := v_run.more or v_rates.o_more or v_count.o_more or v_fold.o_more;
+  -- Rate buckets past their batch too.
+  v_run.more := v_run.more or v_rates.o_more or v_retire.o_more or v_count.o_more or v_fold.o_more;
   return ripresa.tick_report(v_run, least(ripresa.tick_deferred_next(40), ripresa.flow_rate_next_due()),
     jsonb_build_object('paid', v_paid, 'swept', v_swept, 'counted', v_count.o_counted,
-                       'established', v_count.o_established, 'counts_folded', v_fold.o_folded));
+                       'established', v_count.o_established, 'counts_folded', v_fold.o_folded,
+                       'rates_released', v_retire.o_released, 'rates_retired', v_retire.o_retired));
 end $$;

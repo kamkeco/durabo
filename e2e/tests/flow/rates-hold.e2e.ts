@@ -225,3 +225,116 @@ test.describe('rate limits: no overtaking (path 4), enqueue\'s hold and the visi
     expect((await e.claim('q', { limit: 2 })).map((c) => c.task_id)).toEqual([x]);
   });
 });
+
+const DAY = 86_400_000;
+
+/** A queue under its own rate and a per-key rate, each 1 a day, burst 1, both spent by a running task of key k. */
+async function spent(e: Engine): Promise<void> {
+  await e.putQueue('q', { rate_limit: 1, rate_interval_ms: DAY, rate_burst: 1, rate_limit_per_key: 1, rate_interval_ms_per_key: DAY, rate_burst_per_key: 1 });
+  await e.enqueue('q', 'job', 'first', { concurrency_key: 'k' });
+  await e.claimOne('q');
+}
+
+/** Held tasks whose held_by names neither a bucket nor a slot limit. */
+async function heldByNothing(e: Engine): Promise<number> {
+  return (await e.one<{ n: number }>(`select count(*)::int as n from ripresa.tasks as t
+    where t.state = 'held' and not exists (select 1 from ripresa.flow_rates as r where r.id = t.held_by)
+      and not exists (select 1 from ripresa.flow_keys as k where k.id = t.held_by)`)).n;
+}
+
+test.describe('rate limits: removing a rate', () => {
+  test('removal with 1,200 held: the job releases 500 a call, oldest first, moving those under the key\'s bucket to it; the rows survive the first two calls and go when nothing is held', { timeout: 120_000 }, async ({ db }) => {
+    const e = await Engine.open(db);
+    await spent(e);
+    // A keyless task parked on the queue's bucket, then 1,200 held by enqueue behind it, every other
+    // one of key k.
+    await e.enqueue('q', 'job', 'parked');
+    expect(await e.claim('q', { limit: 1 })).toEqual([]);
+    await e.query(`select ripresa_v1.enqueue('q', 'job', to_jsonb(g),
+                     case when g % 2 = 0 then '{"concurrency_key": "k"}' else '{}' end::jsonb)
+                   from generate_series(1, 1200) as g`);
+    const own = (await bucket(e))?.id;
+    const key = (await bucket(e, 'k'))?.id;
+    expect(await e.one('select count(*)::int as n from ripresa.tasks where state = \'held\' and held_by = $1', [own])).toEqual({ n: 1201 });
+    const order = (await e.query<{ id: string }>('select id from ripresa.tasks where held_by = $1 order by claim_rank, run_at, id', [own])).map((r) => r.id);
+    await e.putQueue('q', { rate_limit: null });
+    expect(await e.query('select queue from ripresa.flow_rates_retire')).toEqual([{ queue: 'q' }]);
+    const left = async (): Promise<number> => (await e.one<{ n: number }>("select count(*)::int as n from ripresa.tasks where state = 'held' and held_by = $1", [own])).n;
+    const rows = async (): Promise<number> => (await e.one<{ n: number }>("select count(*)::int as n from ripresa.flow_rates where queue = 'q' and key = ''")).n;
+    for (const [released, stays] of [[500, 701], [500, 201]] as const) {
+      const { report } = await e.tick();
+      expect(report.flow).toMatchObject({ rates_released: released, rates_retired: 0, more: true });
+      expect(await left()).toBe(stays);
+      expect(await rows()).toBe(1);
+      // Oldest first: what is left is the newest.
+      expect((await e.query<{ id: string }>('select id from ripresa.tasks where held_by = $1 order by claim_rank, run_at, id', [own])).map((r) => r.id))
+        .toEqual(order.slice(1201 - stays));
+    }
+    const { report } = await e.tick();
+    expect(report.flow).toMatchObject({ rates_released: 201, rates_retired: 1 });
+    expect(await rows()).toBe(0);
+    expect(await e.query('select queue from ripresa.flow_rates_retire')).toEqual([]);
+    // Every keyed task moved to key k's bucket (no token: held, with its due time); every keyless one ready.
+    expect(await e.one(`select count(*) filter (where state = 'held' and held_by = $1 and flow_key = 'k')::int as moved,
+                               count(*) filter (where state = 'ready' and held_by is null and flow_key is null)::int as ready,
+                               count(*) filter (where state = 'held' and held_by is distinct from $1)::int as other
+                        from ripresa.tasks where id = any ($2)`, [key, order]))
+      .toEqual({ moved: 600, ready: 601, other: 0 });
+    expect((await bucket(e, 'k'))?.due).toBe(DAY);
+    expect(await heldByNothing(e)).toBe(0);
+  });
+
+  test('removal racing a re-enable: before the job\'s statement the bucket stays, tat and all; between its lock and its commit it goes, and the re-enabled rate makes a fresh bucket, full', async ({ db }) => {
+    const e = await Engine.open(db);
+    await e.putQueue('q', { rate_limit: 3, rate_interval_ms: DAY, rate_burst: 3 });
+    const ids = await enqueueKeyed(e, 5, null);
+    expect(await e.claim('q', { limit: 5 })).toHaveLength(3);
+    const b = await bucket(e);
+    const tat = await e.one("select tat::text from ripresa.flow_rates where queue = 'q'");
+    // Removed and set again before the job runs: kept.
+    await e.putQueue('q', { rate_limit: null });
+    await e.putQueue('q', { rate_limit: 3, rate_interval_ms: DAY, rate_burst: 3 });
+    await e.tick();
+    expect(await e.one("select tat::text from ripresa.flow_rates where queue = 'q'")).toEqual(tat);
+    expect(await e.query('select queue from ripresa.flow_rates_retire')).toEqual([]);
+    expect(await e.one('select count(*)::int as n from ripresa.tasks where state = \'held\' and held_by = $1', [b?.id])).toEqual({ n: 2 });
+    // Removed; the job locks and retires the bucket; the rate is set again before it commits.
+    await e.putQueue('q', { rate_limit: null });
+    const j = await Engine.open(db);
+    await j.query('begin');
+    expect((await j.tick()).report.flow).toMatchObject({ rates_released: 2, rates_retired: 1 });
+    const p = await Engine.open(db);
+    await p.putQueue('q', { rate_limit: 3, rate_interval_ms: DAY, rate_burst: 3 });
+    await j.query('commit');
+    expect(await heldByNothing(e)).toBe(0);
+    expect(await e.query("select 1 from ripresa.flow_rates where queue = 'q'")).toEqual([]);
+    expect(await e.one('select count(*)::int as n from ripresa.tasks where id = any ($1) and state = \'ready\'', [ids.slice(3)])).toEqual({ n: 2 });
+    // The first claim under the re-enabled rate makes a fresh bucket, full: both start.
+    expect((await e.claim('q', { limit: 5 })).map((c) => c.task_id).sort()).toEqual(ids.slice(3).sort());
+    expect((await bucket(e))?.id).not.toBe(b?.id);
+  });
+
+  test('removal racing a late hold: enqueue with the old settings in its snapshot holds a task by the retired bucket; the next visit releases it, moving it to its key\'s bucket', async ({ db }) => {
+    const e = await Engine.open(db);
+    await spent(e);
+    await e.enqueue('q', 'job', 'parked', { concurrency_key: 'k' });
+    expect(await e.claim('q', { limit: 1 })).toEqual([]);
+    const own = (await bucket(e))?.id;
+    const key = (await bucket(e, 'k'))?.id;
+    // The producer's snapshot: the queue's rate set, its bucket holding a task.
+    const p = await Engine.open(db);
+    await p.query('begin isolation level repeatable read');
+    await p.query('select 1 from ripresa.queues limit 1');
+    await e.putQueue('q', { rate_limit: null });
+    expect((await e.tick()).report.flow).toMatchObject({ rates_released: 1, rates_retired: 1 });
+    expect(await e.query("select 1 from ripresa.flow_rates where queue = 'q' and key = ''")).toEqual([]);
+    const late = await p.enqueue('q', 'job', 'late', { concurrency_key: 'k' });
+    await p.query('commit');
+    expect(await task(e, late)).toEqual({ state: 'held', held_by: own, rate_admitted: false });
+    expect(await heldByNothing(e)).toBe(1);
+    await e.tick();
+    expect(await task(e, late)).toEqual({ state: 'held', held_by: key, rate_admitted: false });
+    expect(await heldByNothing(e)).toBe(0);
+    expect((await bucket(e, 'k'))?.due).toBe(DAY);
+  });
+});

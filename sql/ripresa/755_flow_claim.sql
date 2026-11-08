@@ -303,6 +303,14 @@ begin
      and not (select s.active from ripresa.flow_sweep as s where s.one) then
     update ripresa.flow_sweep as s set active = true where s.one and not s.active;
   end if;
+  -- A removed rate: its buckets are retired by the flow job, which releases their held tasks first
+  -- (flow_rate_retire_run, 760_flow_tick.sql). No bucket is touched here, so put_queue never waits
+  -- for a claim taking a token.
+  if (p_old.rate_limit is not null and p_new.rate_limit is null)
+     or (p_old.rate_limit_per_key is not null and p_new.rate_limit_per_key is null) then
+    insert into ripresa.flow_rates_retire as x (queue) values (p_new.name)
+    on conflict (queue) do update set after_key = '' where x.after_key <> '';
+  end if;
   if (p_old.max_running, p_old.keep_slots) is distinct from (p_new.max_running, p_new.keep_slots) then
     perform ripresa.flow_set_limit(p_new.name, null, p_new.max_running, p_new.keep_slots, p_now);
   end if;
