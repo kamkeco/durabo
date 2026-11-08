@@ -4,9 +4,10 @@ Design for E09's last scope line, "**Rate limits** per key: token buckets on the
 refilled lazily. A task without a token waits for the refill time, rather than being retried", and
 its Done-when "A limit of N per second holds within 1% over 10 minutes across 8 workers". Being
 built in section 11's three rounds: round 1 (`sql/ripresa/780_flow_rates.sql`: the bucket, the take
-in the claim, the park, `rate_admitted`, joint admission as a function the tests drive) is on
-`ws/flow-rates`; holding, `held_due` and the flow job's paths (round 2) and visibility (round 3)
-are not built yet. Model-checked by `specs/FlowRates.tla` and, for two buckets,
+in the claim, the park, `rate_admitted`, joint admission) and round 2 (holding and admission:
+`held_due`, the four paths, enqueue's hold, removing a rate; `760_flow_tick.sql`, `755_flow_claim.sql`;
+section 3's "Round 2's build" says where it differs) are on `ws/flow-rates`; visibility (round 3)
+is not built yet. Model-checked by `specs/FlowRates.tla` and, for two buckets,
 `specs/FlowRatesJoint.tla`; decided in
 [ADR 0014](../../adr/0014-rate-limits.md); the contract's draft is the paragraph marked *Draft* in
 "Flow control (E09)". It builds on flow control as slice 5 leaves it (`ws/flow-r4`:
@@ -275,6 +276,39 @@ batches, and **releases every task a bucket holds before the bucket goes**:
   finds the old bucket's rows locked by the job leaves its head ready, and finds them gone, or
   live, after the job commits.
 - Not modelled (`FlowRates` keeps the settings fixed); round 2's tests below execute it.
+
+**Round 2's build** (`e2e/tests/flow/rates-hold.e2e.ts`, `rates-model.e2e.ts`), where it differs
+from the text above or fills what it left open, with the reason:
+- *How the job finds a removed rate's buckets.* `put_queue` also records the queue in
+  `flow_rates_retire` (a row per queue, like `flow_removed` for slot limits), and the job walks those
+  queues, 100 a call and 100 key buckets a queue by a cursor, deleting the row when no bucket of a
+  removed rate is left. Without it the job would scan every bucket to find the unnamed ones, a cost
+  that grows with the buckets on every call; the row is written by `put_queue` alone, never a
+  bucket, so it still never waits for a claim. The early exit probes it (six probes, not five).
+- *The due time with shards and admitted tasks.* `held_due = base + (need − 1)·T`, `need =
+  least(burst, admitted + q) − tokens`, `base` the earliest time a shard the admitter holds gains a
+  token: exact with one shard, the bucket's mean rate with several. With room now (`need ≤ 0`) it is
+  now, so a bucket a task moved to admits at the next call; with the burst all admitted (only claims
+  make room) or no shard able to gain a token, `at + max(q·T, 100 ms)`. A park's due time counts no
+  admitted task (the park reads none): at worst early, one visit more. After its own walk the job
+  puts a due time that came out as now 100 ms on: room it kept means a task it couldn't take (locked,
+  or another bucket it couldn't lock), and a tick's 10 ms floor would spin on it.
+- *Path 2 had not been wired by round 1* (`flow_rate_admit` existed; no claim called it); round 2
+  wires it (`flow_rate_claim_admit`). The room it computes adds back the claimed task's own
+  admission, which the claim's start clears only after it: otherwise each such claim would admit
+  one fewer than the room.
+- *No overtaking's park holds shard 0* (`SKIP LOCKED`; one another transaction holds leaves the head
+  ready), re-reads `held_due` under that lock and writes it unchanged: the same write witness as any
+  park, so the stranding argument holds for it; `held_due` cleared by then means the take goes on.
+  The admission flag is read from the task's row only when `held_due` is seen, so a claim on a bucket
+  holding nothing pays nothing for it.
+- *The visit admits a bucket only when it is due or has no due time*; one due later costs a probe of
+  `flow_rates` (section 6), and path 1 admits it at its time.
+- *A released task is `ready` with `run_at = now`*, as every admission (T21) sets it: its place in
+  claim order is the time of its release. Moves keep it.
+- *An id that names neither a bucket nor a slot limit* is released by the visit through step 2 when
+  its queue has a rate (a late hold), and as slice 5 releases a removed slot limit's tasks (ready, by
+  the batch with its per-row error handling) when it has none.
 
 **Alternatives.**
 - *Reservations as `scheduled` tasks*: section 2, rejected (the catch-up burst).
