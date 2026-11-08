@@ -12,8 +12,8 @@
 --   past what it deleted or set aside, and resumes where the previous tick's budget stopped it. One
 --   probe of the first expiry past the cursor says whether anything is due, so an idle pass reads
 --   that alone; it is also the next due time.
--- - History first: a task's checkpoints, attempts, messages and recorded child results (E06) are
---   deleted in bounded chunks, without waiting, before the task row, every row counted against the
+-- - History first: a task's checkpoints, attempts, messages, recorded child results (E06), message
+--   logs and stream (E22) are deleted in bounded chunks, without waiting, before the task row, every row counted against the
 --   batch's bound, so a long history or a full mailbox spans several batches or ticks, and the task
 --   row goes only once nothing names it: its delete finds nothing else to lock. A deletion that
 --   spans batches is one-way once it starts (B4-R3): the transaction that deletes a task's first
@@ -70,7 +70,8 @@ alter table ripresa.tasks add column deleting boolean not null default false;
 -- table that names a task first, in bounded chunks taken without waiting, so a table it forgot
 -- fails the task's delete loudly (23503) instead of deleting its rows outside the batch's bound,
 -- and the report counts what was really deleted. E06's tables (waits, messages, wait_results)
--- declare theirs the same way in 500_waits.sql.
+-- declare theirs the same way in 500_waits.sql, and E22's (log_entries, logs, log_counts,
+-- stream_chunks, stream_heads) in 320_logs.sql and 330_streams.sql.
 alter table ripresa.leases drop constraint leases_task_id_fkey,
   add constraint leases_task_id_fkey foreign key (task_id) references ripresa.tasks (id);
 alter table ripresa.attempts drop constraint attempts_task_id_fkey,
@@ -109,8 +110,9 @@ create table ripresa.purge_expiry (
 );
 
 -- retention's set-based statement for one slice of finished tasks the caller holds, reservations
--- included: deletes at most p_room rows of their history (checkpoints, attempts, messages, then
--- recorded child results), without waiting, then the tasks of which nothing is left in any table
+-- included: deletes at most p_room rows of their history (checkpoints, attempts, messages,
+-- recorded child results, then E22's log entries, log directory rows and log counts, stream chunks
+-- and stream heads), without waiting, then the tasks of which nothing is left in any table
 -- that names them (a wait or a lease too), keeping their key reserved for the retention fixed
 -- into the task (expire_at - finished_at) past now, or past expire_at for a task gone before it,
 -- so a later change of the queue's retention doesn't move it either (nor a purge: purge_expiry). A
@@ -166,6 +168,50 @@ begin
   select count(*), array(select distinct d2.task_id from d as d2) into v_n, v_more from d;
   v_history := v_history + v_n;
   v_hit := v_hit || v_more;
+  -- E22's message logs: the entries, then the directory and the count's witness, which nothing
+  -- writes again for a finished task (it appends nothing). Each through its primary key, led by
+  -- task_id, without an ORDER BY, which on 15 and 16 would sort every entry of the batch's tasks.
+  with d as (
+    delete from ripresa.log_entries as e where e.ctid = any (array(
+      select e2.ctid from ripresa.log_entries as e2 where e2.task_id = any (p_ids)
+      limit greatest(p_room - v_history, 0) for update skip locked))
+    returning e.task_id)
+  select count(*), array(select distinct d2.task_id from d as d2) into v_n, v_more from d;
+  v_history := v_history + v_n;
+  v_hit := v_hit || v_more;
+  with d as (
+    delete from ripresa.logs as g where g.ctid = any (array(
+      select g2.ctid from ripresa.logs as g2 where g2.task_id = any (p_ids)
+      limit greatest(p_room - v_history, 0) for update skip locked))
+    returning g.task_id)
+  select count(*), array(select distinct d2.task_id from d as d2) into v_n, v_more from d;
+  v_history := v_history + v_n;
+  v_hit := v_hit || v_more;
+  with d as (
+    delete from ripresa.log_counts as n where n.ctid = any (array(
+      select n2.ctid from ripresa.log_counts as n2 where n2.task_id = any (p_ids)
+      limit greatest(p_room - v_history, 0) for update skip locked))
+    returning n.task_id)
+  select count(*), array(select distinct d2.task_id from d as d2) into v_n, v_more from d;
+  v_history := v_history + v_n;
+  v_hit := v_hit || v_more;
+  -- E22's stream: the chunks the ring kept, then the head.
+  with d as (
+    delete from ripresa.stream_chunks as s where s.ctid = any (array(
+      select s2.ctid from ripresa.stream_chunks as s2 where s2.task_id = any (p_ids)
+      limit greatest(p_room - v_history, 0) for update skip locked))
+    returning s.task_id)
+  select count(*), array(select distinct d2.task_id from d as d2) into v_n, v_more from d;
+  v_history := v_history + v_n;
+  v_hit := v_hit || v_more;
+  with d as (
+    delete from ripresa.stream_heads as h where h.ctid = any (array(
+      select h2.ctid from ripresa.stream_heads as h2 where h2.task_id = any (p_ids)
+      limit greatest(p_room - v_history, 0) for update skip locked))
+    returning h.task_id)
+  select count(*), array(select distinct d2.task_id from d as d2) into v_n, v_more from d;
+  v_history := v_history + v_n;
+  v_hit := v_hit || v_more;
   -- Each task probed by its id, its filters outside the probe (rule g): beside t.id = any (p_ids),
   -- the state filter makes tasks_finished and tasks_expire candidates, which statistics taken
   -- before any task finished cost as empty, and a scan of either reads every finished task.
@@ -183,6 +229,11 @@ begin
       and (select 1 from ripresa.attempts as a where a.task_id = t.id limit 1) is null
       and (select 1 from ripresa.messages as m where m.task_id = t.id limit 1) is null
       and (select 1 from ripresa.wait_results as r where r.task_id = t.id order by r.seq, r.idx limit 1) is null
+      and (select 1 from ripresa.log_entries as e where e.task_id = t.id limit 1) is null
+      and (select 1 from ripresa.logs as g where g.task_id = t.id limit 1) is null
+      and (select 1 from ripresa.log_counts as n where n.task_id = t.id) is null
+      and (select 1 from ripresa.stream_chunks as s where s.task_id = t.id limit 1) is null
+      and (select 1 from ripresa.stream_heads as h where h.task_id = t.id) is null
       and (select 1 from ripresa.waits as w where w.task_id = t.id) is null
       and (select 1 from ripresa.leases as l where l.task_id = t.id) is null
   ), reserved as (

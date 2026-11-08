@@ -4,7 +4,8 @@
 -- expire_at) plus the task's retention. Contract: "Upgrades and history (E17)", "Purging finished
 -- tasks".
 
--- The rows of history (checkpoints, attempts, messages and recorded child results) that one purge
+-- The rows of history (checkpoints, attempts, messages, recorded child results, and E22's log
+-- entries, log directory rows, log counts, stream chunks and stream heads) that one purge
 -- call reads and deletes at most, each row counting once. A task whose history doesn't fit what is
 -- left of it, or whose fit only a read past it would tell, isn't deleted by the call: its expire_at
 -- becomes now, and the retention job deletes it in batches.
@@ -30,6 +31,26 @@ begin
   end if;
   if v_n < p_limit then
     v_n := v_n + (select count(*) from (select 1 from ripresa.wait_results as r where r.task_id = p_task_id
+                                        limit p_limit - v_n) as x);
+  end if;
+  if v_n < p_limit then
+    v_n := v_n + (select count(*) from (select 1 from ripresa.log_entries as e where e.task_id = p_task_id
+                                        limit p_limit - v_n) as x);
+  end if;
+  if v_n < p_limit then
+    v_n := v_n + (select count(*) from (select 1 from ripresa.logs as g where g.task_id = p_task_id
+                                        limit p_limit - v_n) as x);
+  end if;
+  if v_n < p_limit then
+    v_n := v_n + (select count(*) from (select 1 from ripresa.log_counts as n where n.task_id = p_task_id
+                                        limit p_limit - v_n) as x);
+  end if;
+  if v_n < p_limit then
+    v_n := v_n + (select count(*) from (select 1 from ripresa.stream_chunks as s where s.task_id = p_task_id
+                                        limit p_limit - v_n) as x);
+  end if;
+  if v_n < p_limit then
+    v_n := v_n + (select count(*) from (select 1 from ripresa.stream_heads as h where h.task_id = p_task_id
                                         limit p_limit - v_n) as x);
   end if;
   return v_n;

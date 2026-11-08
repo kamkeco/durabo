@@ -3,8 +3,8 @@
 -- appended by the lease holder (from inside a step's function: an append is lease-owned and fenced,
 -- but takes no seq of its own, writes no checkpoint and isn't replayed), read from a cursor without
 -- a lease, and kept as a ring of the queue's stream_keep newest chunks. continue_as_new and resume
--- keep a task's stream. Nothing cascades from the task row: retention drains these tables first
--- (until E22's retention round, a finished task with a stream is deferred, loudly, as for logs).
+-- keep a task's stream. Nothing cascades from the task row: retention and purge drain these tables
+-- first (retention_rows, 430_tick_retention.sql), the chunks then the head.
 --
 -- Positions from the head: stream_append takes the task row lock (lock_lease), then, in a later
 -- statement, its positions from the task's stream_heads row (an upsert adding the chunk count), and
