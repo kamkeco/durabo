@@ -167,13 +167,17 @@ create function ripresa.flow_rate_us(p_at timestamptz) returns numeric
 language sql stable strict parallel safe
 as $$ select extract(epoch from p_at) * 1000000 $$;
 
--- The time p_us microseconds after the epoch, rounded up to the microsecond: whole hours by
--- make_interval's integer arithmetic and the rest as microseconds, so no double rounds it.
+-- The time p_us microseconds after the epoch, rounded up to the microsecond: whole hours and the
+-- rest as whole microseconds, written as decimal text and read by interval's input, whose integer
+-- fields are integer arithmetic. Not a product with an interval (the only * with an interval on
+-- the right is double precision's, mul_d_interval) nor make_interval (its secs is double
+-- precision): nothing on the take's path is double precision (Astra's B1 of the build's round 1).
 create function ripresa.flow_rate_time(p_us numeric) returns timestamptz
 language sql stable strict parallel safe
 as $$
-  select timestamptz 'epoch' + make_interval(hours => div(ceil(p_us), 3600000000)::int)
-         + (ceil(p_us) - div(ceil(p_us), 3600000000) * 3600000000)::bigint * interval '1 microsecond'
+  select timestamptz 'epoch'
+         + (div(ceil(p_us), 3600000000)::text || ' hours '
+            || (ceil(p_us) - div(ceil(p_us), 3600000000) * 3600000000)::text || ' microseconds')::interval
 $$;
 
 -- When a shard without a token at p_at gets one: t + (d - (burst - 1)·T), rounded up to the
@@ -399,7 +403,9 @@ end $$;
 -- counted in a bounded scan of tasks_rate_admitted with the index's own predicate (at most 1,001
 -- rows: a saturated count is no room, as flow_admit's). o_id NULL when shard 0 is locked by another
 -- transaction or the bucket is being made: the admitter skips its tasks this round. A bucket not
--- yet made is made, full.
+-- yet made is made, full, and so are the usable shards a raised rate added beside a shard 0 that
+-- exists (without waiting, as flow_rate_make does; Astra's S1): a bucket whose only tasks are held
+-- counts them at once, with no claim to make them.
 create function ripresa.flow_rate_room(
   p_queue text, p_key text, p_limit int, p_interval_ms int, p_burst int, p_at timestamptz,
   out o_id bigint, out o_room int)
@@ -414,6 +420,7 @@ declare
   v_tat numeric;
   v_tokens int;
   v_admitted int;
+  v_made boolean := false;
 begin
   select r.id, r.tat into o_id, v_tat from ripresa.flow_rates as r
   where r.queue = p_queue and r.key = p_key and r.shard = 0
@@ -435,6 +442,16 @@ begin
     select r.tat into v_tat from ripresa.flow_rates as r
     where r.queue = p_queue and r.key = p_key and r.shard = s
     for no key update skip locked;
+    if not found and not v_made
+       and not exists (select 1 from ripresa.flow_rates as r where r.queue = p_queue and r.key = p_key and r.shard = s) then
+      -- Missing: a shard a raised rate added. Made once, full; another maker leaves it at 0.
+      v_made := true;
+      if ripresa.flow_rate_make(p_queue, p_key, v_s, p_at) then
+        select r.tat into v_tat from ripresa.flow_rates as r
+        where r.queue = p_queue and r.key = p_key and r.shard = s
+        for no key update skip locked;
+      end if;
+    end if;
     if found then
       v_tokens := v_tokens + ripresa.flow_rate_tokens(v_tat, v_at, v_t, ripresa.flow_rate_share(v_burst, v_s, s));
     end if;
@@ -529,7 +546,9 @@ begin
     for no key update skip locked;
     continue when not found;
     if v_to is null then
-      update ripresa.tasks as h set state = 'ready', run_at = p_at, held_by = null, rate_admitted = true where h.id = t.id;
+      update ripresa.tasks as h set state = 'ready', run_at = p_at, held_by = null, rate_admitted = true,
+        entered_by = ripresa.entered_code('admit'), entered_at = p_at
+      where h.id = t.id;
       foreach b in array v_buckets loop
         v_room := jsonb_set(v_room, array[b], to_jsonb((v_room ->> b)::int - 1));
       end loop;

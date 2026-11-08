@@ -8,6 +8,122 @@ import { expect, test } from '../../fixtures/index.ts';
 import { Engine, sqlError } from '../engine/helpers.ts';
 
 const BASE = '2030-01-01T00:00:00Z';
+
+/** The places a resolved expression names type double precision (701) or real (700) in a parse-tree dump. */
+function floatNodes(dump: string): string[] {
+  return dump.match(/:(?:op|func)?(?:result|const|param|var)?type 70[01]\b/g) ?? [];
+}
+
+test.describe("rate limits: round 2's item 0 (Astra's review of round 1)", () => {
+  test("B1: no expression on the take's path resolves to double precision: every SQL function's inlined body, and every statement the plpgsql ones run", { timeout: 120_000 }, async ({ db }) => {
+    const e = await Engine.open(db);
+    await e.putQueue('q', { rate_limit: 2, rate_interval_ms: 1000, rate_burst: 2, rate_limit_per_key: 1, rate_burst_per_key: 1 });
+    // Held tasks for the admission to walk: the claims park the third and the key's second.
+    for (let i = 0; i < 3; i++) await e.enqueue('q', 'job', i, { concurrency_key: 'k' });
+    await e.claim('q', { limit: 3 });
+
+    // The SQL functions, each over a table's columns so the planner inlines what it can and shows it.
+    const sqlFns = await e.query<{ f: string; name: string; types: string[] }>(
+      `select p.oid::regprocedure::text as f, p.proname as name,
+              array(select format_type(t, null) from unnest(p.proargtypes) as t) as types
+       from pg_proc as p join pg_language as l on l.oid = p.prolang
+       where p.pronamespace = 'ripresa'::regnamespace and p.proname like 'flow\\_rate\\_%' and l.lanname = 'sql'
+       order by 1`);
+    expect(sqlFns.map((f) => f.name)).toEqual(expect.arrayContaining(['flow_rate_t', 'flow_rate_time', 'flow_rate_next', 'flow_rate_tokens', 'flow_rate_allows', 'flow_rate_us']));
+    for (const f of sqlFns) {
+      const cols = f.types.map((t, i) => `c${i} ${t}`).join(', ');
+      await e.query(`create temp table args_${f.name} (${cols})`);
+      const rows = await e.query<{ 'QUERY PLAN': string }>(
+        `explain (verbose, costs off) select ripresa.${f.name}(${f.types.map((_, i) => `c${i}`).join(', ')}) from args_${f.name}`);
+      const plan = rows.map((r) => r['QUERY PLAN']).join('\n');
+      expect(plan, f.f).not.toMatch(/double precision|float8|\breal\b|mul_d_interval/);
+    }
+    // The detector sees round 1's conversion.
+    const old = await e.query<{ 'QUERY PLAN': string }>(
+      "explain (verbose, costs off) select c0::bigint * interval '1 microsecond' from args_flow_rate_time");
+    expect(old.map((r) => r['QUERY PLAN']).join('\n')).toMatch(/double precision/);
+
+    // The plpgsql functions, driven through every statement of the take, the state, the room and the
+    // admission in a fresh session, with each statement's parse tree (implicit casts included) sent
+    // to the client: plpgsql parses a statement on its first run in a session.
+    const p = await Engine.open(db);
+    const dumps: string[] = [];
+    // The dump is the message's detail; its context's first line names the function whose statement
+    // it is. Statements of triggers the admission's task update fires (E07's wake, say) aren't the
+    // take's path and are left out.
+    p.client.on('notice', (msg: { message?: string | undefined; detail?: string | undefined; where?: string | undefined }) => {
+      if (!msg.message?.includes('parse tree')) return;
+      const inner = (msg.where ?? '').split('\n')[0] ?? '';
+      if (inner === '' || /flow_rate_/.test(inner)) dumps.push(`${inner}\n${msg.detail ?? ''}`);
+    });
+    await p.query('set debug_pretty_print = off');
+    await p.query('set debug_print_parse = on');
+    await p.query('set client_min_messages = log');
+    const at = (s: number): string => `timestamptz '2030-01-01T00:00:00Z' + interval '${s} seconds'`;
+    await p.query(`select ripresa.flow_rate_take('q', null, ${at(10)}), ripresa.flow_rate_take('q', null, ${at(10)}),
+                          ripresa.flow_rate_take('q', null, ${at(10)}), ripresa.flow_rate_take('q', 'fresh', ${at(10)})`);
+    await p.query(`select * from ripresa.flow_rate_state('q', '', 2, 1000, 2, ${at(10)})`);
+    await p.query(`select * from ripresa.flow_rate_state('q', 'none', 2, 1000, 2, ${at(10)})`);
+    await p.query(`select * from ripresa.flow_rate_room('q', '', 2, 1000, 2, ${at(20)})`);
+    await p.query(`select ripresa.flow_rate_admit('q', '', ${at(30)}, 100), ripresa.flow_rate_admit('q', 'k', ${at(30)}, 100)`);
+    await p.query(`select ripresa.flow_rate_claim('q', 'k', 2, 1000, 2, 1, null, 1, ${at(40)})`);
+    await p.query('set client_min_messages = notice');
+    const all = dumps.join('\n');
+    // The trace covers the plpgsql bodies: their bucket statements and their numeric arithmetic.
+    expect(dumps.length).toBeGreaterThan(20);
+    expect(all).toMatch(/:opresulttype 1700\b/);
+    expect(dumps.filter((d) => floatNodes(d).length > 0).map((d) => d.slice(0, 200))).toEqual([]);
+    // The detector sees a double: round 1's conversion, traced the same way.
+    dumps.length = 0;
+    await p.query('set client_min_messages = log');
+    await p.query("select 5::bigint * interval '1 microsecond'");
+    await p.query('set client_min_messages = notice');
+    expect(floatNodes(dumps.join('\n')).length).toBeGreaterThan(0);
+    // And the values: the conversion is exact to the microsecond, rounded up.
+    expect(await e.one(`select to_char(ripresa.flow_rate_time(1893456000000000.000001) at time zone 'UTC', 'YYYY-MM-DD HH24:MI:SS.US') as a,
+                               to_char(ripresa.flow_rate_time(1893459599999999) at time zone 'UTC', 'YYYY-MM-DD HH24:MI:SS.US') as b,
+                               to_char(ripresa.flow_rate_time(-1.5) at time zone 'UTC', 'YYYY-MM-DD HH24:MI:SS.US') as c`))
+      .toEqual({ a: '2030-01-01 00:00:00.000001', b: '2030-01-01 00:59:59.999999', c: '1969-12-31 23:59:59.999999' });
+  });
+
+  test("S2: each of the six rate settings is audited when set, changed and removed; a call that changes nothing writes no row", async ({ db }) => {
+    const e = await Engine.open(db);
+    const audits = async (): Promise<unknown[]> => (await e.query<{ c: unknown }>(
+      "select details -> 'changes' as c from ripresa.audit where action = 'put_queue' and details ->> 'queue' = 'q' order by at, id")).map((r) => r.c);
+    await e.putQueue('q', {});
+    const ch = (name: string, from: unknown, to: unknown): Record<string, unknown> => ({ [name]: { from, to } });
+    for (const sfx of ['', '_per_key']) {
+      const [limit, interval, burst] = [`rate_limit${sfx}`, `rate_interval_ms${sfx}`, `rate_burst${sfx}`];
+      const start = (await audits()).length;
+      const steps: [Record<string, unknown>, Record<string, unknown> | null][] = [
+        [{ [limit]: 5 }, ch(limit, null, 5)],
+        [{ [interval]: 500 }, ch(interval, null, 500)],
+        [{ [burst]: 3 }, ch(burst, null, 3)],
+        [{ [limit]: 6 }, ch(limit, 5, 6)],
+        [{ [interval]: 600 }, ch(interval, 500, 600)],
+        [{ [burst]: 4 }, ch(burst, 3, 4)],
+        // Nothing changes: no row.
+        [{ [limit]: 6, [interval]: 600, [burst]: 4 }, null],
+        [{}, null],
+        [{ [interval]: null }, ch(interval, 600, null)],
+        [{ [burst]: null }, ch(burst, 4, null)],
+        [{ [interval]: 700, [burst]: 2 }, { ...ch(interval, null, 700), ...ch(burst, null, 2) }],
+        // Removing the rate removes its interval and burst with it.
+        [{ [limit]: null }, { ...ch(limit, 6, null), ...ch(interval, 700, null), ...ch(burst, 2, null) }],
+        [{ [limit]: null }, null],
+      ];
+      for (const [options, change] of steps) {
+        const before = (await audits()).length;
+        await e.putQueue('q', options);
+        const after = await audits();
+        expect(after.length - before, JSON.stringify(options)).toBe(change === null ? 0 : 1);
+        if (change !== null) expect(after[after.length - 1], JSON.stringify(options)).toEqual(change);
+      }
+      expect((await audits()).length - start).toBe(steps.filter(([, c]) => c !== null).length);
+    }
+  });
+});
+
 const DAY_MS = 86_400_000;
 
 /** One take of queue `queue`'s own bucket (key null) or key `key`'s, at BASE + `us` µs. */

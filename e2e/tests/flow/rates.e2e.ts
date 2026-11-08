@@ -417,3 +417,23 @@ test.describe('rate limits in the claim', () => {
     expect(plans.some((p) => p.query.includes('flow_rates'))).toBe(false);
   });
 });
+
+test.describe("rate limits: round 2's item 0 (Astra's S1)", () => {
+  test('a raised rate: the room counts the usable shards it added at once, so a queue whose only work is held is admitted with no claim to make them', async ({ db }) => {
+    const e = await Engine.open(db);
+    await e.putQueue('q', { rate_limit: 1, rate_interval_ms: 86_400_000, rate_burst: 1 });
+    const ids = await enqueueKeyed(e, 2, null);
+    // One start spends the burst; the other task is held. Nothing is ready.
+    expect((await e.claim('q', { limit: 2 })).map((c) => c.task_id)).toEqual([ids[0]]);
+    expect((await row(e, ids[1] as string)).state).toBe('held');
+    await e.putQueue('q', { rate_limit: 1_000_000, rate_interval_ms: 1, rate_burst: 1_000_000 });
+    expect(await e.one("select count(*)::int as n from ripresa.tasks where queue = 'q' and state = 'ready'")).toEqual({ n: 0 });
+    // Shard 0's debt of a day leaves it no token; the seven new shards are full.
+    expect(await tokens(e)).toBe(875_000);
+    expect(await room(e)).toBe(875_000);
+    expect(await e.one("select count(*)::int as n from ripresa.flow_rates where queue = 'q'")).toEqual({ n: 8 });
+    expect(await admit(e)).toBe(1);
+    expect(await row(e, ids[1] as string)).toMatchObject({ state: 'ready', held_by: null, rate_admitted: true });
+    expect((await e.claim('q', { limit: 2 })).map((c) => c.task_id)).toEqual([ids[1]]);
+  });
+});
