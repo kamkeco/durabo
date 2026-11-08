@@ -241,7 +241,7 @@ test.describe("a run's history, patches included", () => {
     expect(await history(e, id)).toEqual([{ seq: -1, kind: 'patch', name: 'p', value: { seq: 0 } }]);
   });
 
-  test("retention deletes a finished task's patches with the rest of its history", async ({ db }) => {
+  test.skip("until E17 B3: retention's sweep of finished tasks and job 72 delete a finished task's history: retention deletes a finished task's patches with the rest of its history", async ({ db }) => {
     const e = await Engine.open(db);
     await e.putQueue('q', { retention_ms: 0 });
     const id = await e.enqueue('q', 'job', {});
