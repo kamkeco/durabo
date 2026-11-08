@@ -45,7 +45,7 @@ async function abandoned(e: Engine) {
   return { parent, p, child };
 }
 
-const stateOf = async (e: Engine, id: string) => (await e.one<{ state: string }>('select state from ripresa.tasks where id = $1', [id])).state;
+const stateOf = async (e: Engine, id: string) => (await e.one<{ state: string }>('select state from ripresa_test.tasks where id = $1', [id])).state;
 
 /** The exception scopes every job of a tick opened together. */
 const subxactsOf = (report: Report) =>
@@ -89,7 +89,7 @@ test.describe("tick's wait and cascade jobs", () => {
     await producer.commit();
     const [done] = await ticker.query<{ report: Report }>(TICK_SQL);
     expect(done!.report.cascade).toMatchObject({ cancelled: 1, dequeued: 1 });
-    expect(await e.query('select state, error ->> $2 as reason from ripresa.tasks where id = $1', [child, 'reason'])).toEqual([
+    expect(await e.query('select state, error ->> $2 as reason from ripresa_test.tasks where id = $1', [child, 'reason'])).toEqual([
       { state: 'cancelled', reason: 'abandoned' },
     ]);
   });
@@ -121,7 +121,7 @@ test.describe("tick's wait and cascade jobs", () => {
     expect(t.next_due_at).toEqual(NOW);
     await holder.commit();
     expect((await e.tick(60_000)).report.cascade).toMatchObject({ cancelled: 100 });
-    expect((await e.query("select count(*)::int as n from ripresa.tasks where state = 'cancelled'"))[0]).toEqual({ n: 101 });
+    expect((await e.query("select count(*)::int as n from ripresa_test.tasks where state = 'cancelled'"))[0]).toEqual({ n: 101 });
   });
 
   test("a parent whose flag can't be cleared is reported, and the rest of the cascade commits", async ({ db }) => {
@@ -207,7 +207,7 @@ test.describe("tick's wait and cascade jobs", () => {
       const later = await e.tick(60_000);
       expect(subxactsOf(later.report)).toBeLessThanOrEqual(48);
     }
-    expect((await e.query("select count(*)::int as n from ripresa.tasks where state = 'quarantined'"))[0]).toEqual({ n: 40 });
+    expect((await e.query("select count(*)::int as n from ripresa_test.tasks where state = 'quarantined'"))[0]).toEqual({ n: 40 });
   });
 
   test("a timed-out wait's abandoned children don't count in its batch, and the queue's head is indexed", async ({ db, invariants }) => {
@@ -227,7 +227,7 @@ test.describe("tick's wait and cascade jobs", () => {
       await e.query(
         `insert into ripresa.waits (task_id, seq, kind, name, epoch, children, mode, deadline_at, created_at)
          select $1, 0, 'wait', 'kids', 1, array_agg(id order by id), 'all', $2::timestamptz + interval '1 second', $2
-         from ripresa.tasks where parent_id = $1`,
+         from ripresa_test.tasks where parent_id = $1`,
         [parent, T0],
       );
     }

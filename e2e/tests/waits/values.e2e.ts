@@ -63,7 +63,7 @@ test.describe('stored values of waits and child workflows', () => {
     // A later wait on a child deleted after the parent recorded it uses the record.
     const p2 = ready.find((c) => c.task_id === root)!;
     await deleteTask(e, b);
-    expect(await e.query('select 1 from ripresa.tasks where id = $1', [b])).toEqual([]);
+    expect(await e.query('select 1 from ripresa_test.tasks where id = $1', [b])).toEqual([]);
     expect(await waitTasks(e, p2, 3, 'first', [b], 'first')).toMatchObject({ status: 'resolved' });
     expect(await childWaitAt(e, root, 3)).toEqual({ outcome: 'value', value: { index: 0, task_id: b, state: 'succeeded', result: big, error: null } });
   });
@@ -132,7 +132,7 @@ test.describe('stored values of waits and child workflows', () => {
       ]);
       const [row] = await e.query<{ status: string }>(sql, [id, c.epoch, c.lease_token, name]);
       expect({ kind, status: row?.status }).toEqual({ kind, status: 'quarantined' });
-      expect(await e.one('select state, error ->> $2 as type from ripresa.tasks where id = $1', [id, 'type'])).toEqual({
+      expect(await e.one('select state, error ->> $2 as type from ripresa_test.tasks where id = $1', [id, 'type'])).toEqual({
         state: 'quarantined',
         type: 'corrupt_checkpoint',
       });
@@ -171,7 +171,7 @@ test.describe('stored values of waits and child workflows', () => {
       }
       const [row] = await e.query<{ status: string }>(sql, [id, c.epoch, c.lease_token, 'n']);
       expect({ what, status: row?.status }).toEqual({ what, status: 'quarantined' });
-      expect({ what, ...(await e.one('select state, error ->> $2 as type from ripresa.tasks where id = $1', [id, 'type'])) }).toEqual({
+      expect({ what, ...(await e.one('select state, error ->> $2 as type from ripresa_test.tasks where id = $1', [id, 'type'])) }).toEqual({
         what,
         state: 'quarantined',
         type: 'corrupt_checkpoint',
@@ -224,7 +224,7 @@ test.describe('stored values of waits and child workflows', () => {
       expect({ kind, sql, ...(await e.one(sql, [id, c.epoch, c.lease_token])) }).toEqual({ kind, sql, status: answer });
       if (answer === 'quarantined') {
         // The error names the checkpoint, never its value.
-        const { error } = await e.one<{ error: Record<string, unknown> }>('select error from ripresa.tasks where id = $1', [id]);
+        const { error } = await e.one<{ error: Record<string, unknown> }>('select error from ripresa_test.tasks where id = $1', [id]);
         expect(error).toEqual({ type: 'corrupt_checkpoint', message: expect.any(String), seq: 0, kind, name: 'n' });
       }
     }
