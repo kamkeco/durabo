@@ -299,7 +299,9 @@ WHERE c.created_at < s.wake_at
 -- Success before the wake time (check 3).
 SELECT s.task_id, s.seq AS sleep_seq FROM sleeps s
 JOIN ripresa.tasks t ON t.id = s.task_id
-WHERE t.state = 'succeeded' AND t.finished_at < s.wake_at;
+WHERE t.state = 'succeeded' AND t.finished_at < s.wake_at
+  -- A resumed task's next attempt may finish without replaying the sleep (T8), as in check 2.
+  AND NOT EXISTS (SELECT 1 FROM ripresa.audit r WHERE r.task_id = s.task_id AND r.action = 'resume');
 
 -- A sleep value that isn't exactly {"wake_at": <time with a zone>} within the profile (check 4).
 SELECT task_id, seq, value FROM sleeps

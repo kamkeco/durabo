@@ -115,7 +115,10 @@ export const INVARIANTS: readonly Invariant[] = [
     // the hot path merged; the engine core's earlier claim used the statement's start (invariants.md I4).
     // Check 2 looks only at checkpoints of later attempts: durable calls made beside a sleep may
     // commit before it in its own attempt, and in an attempt that a resume let start before the
-    // wake time (T8, a replayed sleep suspends again), so a task ever resumed is left out.
+    // wake time (T8, a replayed sleep suspends again), so a task ever resumed is left out. Check 3
+    // leaves it out too: a resumed task's next attempt may finish without replaying the sleep (the
+    // generative run found one, a sleeping task cancelled, resumed and completed, once the check read
+    // finished tasks: E17 B2c).
     id: 'I4',
     title: 'no attempt starts before run_at, nothing after a durable sleep commits before its wake time, and every stored sleep is well formed',
     violations: [
@@ -151,7 +154,8 @@ export const INVARIANTS: readonly Invariant[] = [
                                '^([0-9]{4})-([0-9]{2})-([0-9]{2})[Tt ]([0-9]{2}):([0-9]{2})(?::([0-9]{2})(?:[.][0-9]{1,9})?)?(?:[Zz]|[+-]([0-9]{2})(?::?([0-9]{2}))?)$') AS r(m)) AS wake_at
                  FROM ripresa.checkpoints WHERE kind = 'sleep') s
          JOIN ripresa.tasks t ON t.id = s.task_id
-        WHERE t.state = 'succeeded' AND t.finished_at < s.wake_at`,
+        WHERE t.state = 'succeeded' AND t.finished_at < s.wake_at
+          AND NOT EXISTS (SELECT 1 FROM ripresa.audit r WHERE r.task_id = s.task_id AND r.action = 'resume')`,
       `SELECT s.task_id, s.seq, s.value
          FROM (SELECT task_id, seq, value, (SELECT CASE
                              WHEN r.m IS NULL THEN NULL
