@@ -5,6 +5,7 @@
       "state": "succeeded",
       "epoch": 1,
       "failures": 0,
+      "losses": 0,
       "cancel_requested": true,
       "payload": {"order":42},
       "result": "done anyway",
