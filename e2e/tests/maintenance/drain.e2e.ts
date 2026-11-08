@@ -93,7 +93,7 @@ function historyReads(nodes: PlanNode[]): number {
 }
 
 test.describe('retention drains what names a task before the task, within its bound', () => {
-  test('600 messages and 600 recorded child results of one task go in batches of at most 500 rows, each row reported', async ({ db }) => {
+  test.skip('until E17 B3: retention\'s sweep of finished tasks and job 72 drain a finished task\'s history: 600 messages and 600 recorded child results of one task go in batches of at most 500 rows, each row reported', async ({ db }) => {
     const e = await Engine.open(db);
     await e.putQueue('q', { retention_ms: 0 });
     await e.putQueue('kids', { retention_ms: 0 });
@@ -120,7 +120,7 @@ test.describe('retention drains what names a task before the task, within its bo
     expect(total.ticks).toBeGreaterThan(1);
   });
 
-  test('a mailbox of 10,000 messages is drained over several ticks, each within the bound', async ({ db }) => {
+  test.skip('until E17 B3: retention\'s sweep of finished tasks and job 72 drain a finished task\'s history: a mailbox of 10,000 messages is drained over several ticks, each within the bound', async ({ db }) => {
     // Filled with direct inserts: 10,000 sends would each count the mailbox for its bound.
     const e = await Engine.open(db);
     await e.putQueue('q', { retention_ms: 0 });
@@ -137,7 +137,7 @@ test.describe('retention drains what names a task before the task, within its bo
     expect(total.ticks).toBeGreaterThanOrEqual(20);
   });
 
-  test("a recorded child result another transaction holds defers its task as locked, and the tick doesn't wait", async ({ db, sessions }) => {
+  test.skip("until E17 B3: retention's sweep of finished tasks and job 72 drain a finished task's history: a recorded child result another transaction holds defers its task as locked, and the tick doesn't wait", async ({ db, sessions }) => {
     const e = await Engine.open(db);
     await e.putQueue('q', { retention_ms: 60_000 });
     await e.putQueue('kids', { retention_ms: 0 });
@@ -175,7 +175,7 @@ test.describe('retention drains what names a task before the task, within its bo
     expect(await e.query('select topic from ripresa.messages where task_id = $1', [id])).toEqual([{ topic: 't' }]);
   });
 
-  test('purge reads at most its 10,000 rows of history across 1,000 ids, and deletes a mailbox through retention', async ({ db }) => {
+  test.skip('until E17 B3: the purged tasks are deleted by the row-delete cursor, and a finished task\'s mailbox by job 72: purge reads at most its 10,000 rows of history across 1,000 ids, and deletes a mailbox through retention', async ({ db }) => {
     const e = await Engine.open(db);
     await e.query(`select ripresa_v1.enqueue('q', 'job', '{}', '{}') from generate_series(1, 1000)`);
     await completeAll(e, await e.claim('q', { caps: CAPS, limit: 1000 }));

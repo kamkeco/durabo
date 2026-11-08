@@ -906,11 +906,11 @@ begin
     end if;
 
     -- Follow the level just cancelled; back to the index when it has no children. Each child probed
-    -- by its id (rule g): tasks_cascade holds every final parent with its flag.
+    -- by its id (rule g). A child just cancelled has moved (E17, P1): ripresa.final_parents holds
+    -- every final parent whose flag is set, so it is the one probed, by its key.
     v_frontier := nullif(array(select k.id from unnest(v_kids) as k(id)
-                               cross join lateral (select t.cascade_pending, t.state from ripresa.tasks as t
-                                                   where t.id = k.id offset 0) as t
-                               where t.cascade_pending and t.state in ('succeeded', 'failed', 'cancelled')), '{}');
+                               cross join lateral (select p.task_id from ripresa.final_parents as p
+                                                   where p.task_id = k.id offset 0) as p), '{}');
     if v_deferred and not v_alone then
       -- Deferred rows due again that no part took (gone from its work, or held) are done with: the
       -- selectors find them again while they still have work. (A) kept a row for each. Each is

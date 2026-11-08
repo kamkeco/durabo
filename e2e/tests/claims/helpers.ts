@@ -61,10 +61,11 @@ function scansOf(node: PlanNode): string[] {
 
 /**
  * Tables whose size doesn't grow with the workload: one row each (the installation record of the
- * notifications-and-security stream, retention's sweep position, E11's drain_ack), or one a tick job
- * at most (the halving a job's budget cut short). Node-type checks skip them; the row bound still applies.
+ * notifications-and-security stream, retention's sweep position, E11's drain_ack, E17's bucket_ack and
+ * retention_cursor, each keyed by `one boolean check (one)`), or one a tick job at most (the halving a
+ * job's budget cut short). Node-type checks skip them; the row bound still applies.
  */
-const FIXED_SIZE = new Set(['installation', 'retention_sweep', 'tick_bisections', 'drain_ack']);
+const FIXED_SIZE = new Set(['installation', 'retention_sweep', 'tick_bisections', 'drain_ack', 'bucket_ack', 'retention_cursor']);
 
 /**
  * Indexes whose size worker concurrency bounds, not the backlog: the running set (contract section

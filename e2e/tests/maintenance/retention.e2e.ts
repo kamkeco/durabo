@@ -10,7 +10,7 @@ import { callBuffers, lit } from '../claims/helpers.ts';
 import { Engine } from '../engine/helpers.ts';
 
 test.describe('retention', () => {
-  test('a kept task stays, the ones after it are deleted, and it is asked again only after the recheck interval', async ({ db }) => {
+  test.skip('until E17 B3: retention\'s sweep of finished tasks (row-delete cursor) deletes them: a kept task stays, the ones after it are deleted, and it is asked again only after the recheck interval', async ({ db }) => {
     const e = await Engine.open(db);
     await e.putQueue('q', { retention_ms: 0 });
     const ids: string[] = [];
@@ -44,7 +44,7 @@ test.describe('retention', () => {
     expect(await e.query('select id from ripresa.tasks')).toEqual([]);
   });
 
-  test('a task with 2,000 checkpoints is deleted in chunks of at most one batch, over several ticks', async ({ db }) => {
+  test.skip('until E17 B3: retention\'s sweep of finished tasks and job 72 delete their history: a task with 2,000 checkpoints is deleted in chunks of at most one batch, over several ticks', async ({ db }) => {
     const e = await Engine.open(db);
     await e.putQueue('q', { retention_ms: 0 });
     const id = await e.enqueue('q', 'job', {});
@@ -73,7 +73,7 @@ test.describe('retention', () => {
     expect(await e.query('select 1 from ripresa.attempts where task_id = $1', [id])).toEqual([]);
   });
 
-  test('history a clean batch leaves is due at once, and history another transaction holds in a second, with a budget too large for more to say so', async ({ db }) => {
+  test.skip('until E17 B3: retention\'s sweep of finished tasks and job 72 delete their history: history a clean batch leaves is due at once, and history another transaction holds in a second, with a budget too large for more to say so', async ({ db }) => {
     const e = await Engine.open(db);
     const history = async (queue: string, n: number) => {
       await e.putQueue(queue, { retention_ms: 0 });

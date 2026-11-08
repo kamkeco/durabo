@@ -547,8 +547,13 @@ const TEST_DB = /^t_(\d{13})_[0-9a-f]+$/;
 const TEMPLATE_DB = /^ripresa_tpl_[0-9a-f]+$/;
 const CLEANUP_LOCK = 'ripresa-e2e-cleanup';
 
-export function templateName(sql: EngineSql = engineSql()): string {
-  return `ripresa_tpl_${sql.hash}`;
+/**
+ * The template's name: the engine's source hash (sql/ripresa) together with the test views' SQL
+ * (TEST_VIEWS, installed into every template), so a change to the views alone builds new templates.
+ */
+export function templateName(sql: EngineSql = engineSql(), views: string = TEST_VIEWS): string {
+  const digest = createHash('sha256').update(`${sql.hash}\0${views}\0`).digest('hex').slice(0, 16);
+  return `ripresa_tpl_${digest}`;
 }
 
 function lastUsed(note: string | null): number | undefined {

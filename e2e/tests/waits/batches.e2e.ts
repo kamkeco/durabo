@@ -20,7 +20,7 @@ const WRITTEN_SQL = `select coalesce(sum(n_tup_ins + n_tup_upd + n_tup_del), 0):
 
 type Report = Record<string, Record<string, unknown>>;
 
-const stateOf = async (e: Engine, id: string) => (await e.one<{ state: string }>('select state from ripresa.tasks where id = $1', [id])).state;
+const stateOf = async (e: Engine, id: string) => (await e.one<{ state: string }>('select state from ripresa_test.tasks where id = $1', [id])).state;
 
 /** Spawns n children of the claimed parent from seq 0 in one statement; their ids, sorted. */
 async function spawnMany(e: Engine, p: Claimed, n: number): Promise<string[]> {
@@ -295,6 +295,10 @@ test.describe("a batch of tick's E06 jobs writes at most 300 rows", () => {
        select ${id(5, '2')}, ${id(4, '2')}, array[${id(7, '1')}], $1::timestamptz + interval '1 millisecond'`,
       [T0],
     );
+    // E17's history layout: the cascade finds a final parent by its ripresa.final_parents row, which
+    // the move writes; these parents were written in place, so their rows are added here.
+    await e.query(`insert into ripresa.final_parents (task_id, finished_at)
+                   select id, finished_at from ripresa.tasks where cascade_pending and state in ('succeeded', 'failed', 'cancelled')`);
     // One batch, its budget spent: 200 + 50 + 48 entries and the older row's update.
     const call = await measured<Job>(e, SPENT_SQL);
     expect(call.rows[0]!.r).toMatchObject({ cancelled: 50, parents_done: 50, queued: 48, errors: 0, quarantined: 0, more: true });
@@ -335,6 +339,9 @@ test.describe("a batch of tick's E06 jobs writes at most 300 rows", () => {
        from generate_series(1, 50) as g`,
       [T0],
     );
+    // E17's history layout: the parent written in place gets the ripresa.final_parents row the move writes.
+    await e.query(`insert into ripresa.final_parents (task_id, finished_at)
+                   select id, finished_at from ripresa.tasks where cascade_pending and state in ('succeeded', 'failed', 'cancelled')`);
     const bad = (await e.one<{ id: string }>(`select ${id(2, '1')} as id`)).id;
     await db.query(`create function public.no_cancel() returns trigger language plpgsql as $$
       begin raise exception 'injected cancel fault'; end $$`);
@@ -383,9 +390,9 @@ test.describe("a batch of tick's E06 jobs writes at most 300 rows", () => {
     expect(big).toHaveLength(1);
     expect(big[0]!.job).toMatchObject({ cancelled: 1, dequeued: 1, queued: 0, parents_done: 0 });
     expect(big[0]!.written).toBeLessThanOrEqual(1006);
-    expect((await e.one<{ n: number }>("select count(*)::int as n from ripresa.tasks where parent_id = $1 and state = 'cancelled'", [parent])).n).toBe(1000);
+    expect((await e.one<{ n: number }>("select count(*)::int as n from ripresa_test.tasks where parent_id = $1 and state = 'cancelled'", [parent])).n).toBe(1000);
     expect(await stateOf(e, parent)).toBe('ready');
-    expect((await e.one<{ n: number }>('select count(*)::int as n from ripresa.wait_results where task_id = $1 and seq = 1001', [parent])).n).toBe(1000);
+    expect((await e.one<{ n: number }>('select count(*)::int as n from ripresa_test.wait_results where task_id = $1 and seq = 1001', [parent])).n).toBe(1000);
   });
 
   test('a cancellation that resolves a wait for 1,000 children runs alone, within 1,008 rows, and the job stops after it once its budget is spent', async ({ db }) => {
@@ -406,7 +413,7 @@ test.describe("a batch of tick's E06 jobs writes at most 300 rows", () => {
     expect(unit.written).toBeLessThanOrEqual(1000 + 8);
     expect(await stateOf(e, x)).toBe('cancelled');
     expect(await stateOf(e, parent)).toBe('ready');
-    expect((await e.one<{ n: number }>('select count(*)::int as n from ripresa.wait_results where task_id = $1 and seq = 1002', [parent])).n).toBe(1000);
+    expect((await e.one<{ n: number }>('select count(*)::int as n from ripresa_test.wait_results where task_id = $1 and seq = 1002', [parent])).n).toBe(1000);
     // Its budget spent, the job stopped there: y is still queued, and the job is due at once.
     expect(await stateOf(e, y)).toBe('waiting');
     expect(Date.parse(unit.rows[0]!.r.next_due_at as string)).toBe(e.now.getTime());
@@ -439,7 +446,7 @@ test.describe("the cascade's batches", () => {
     expect(t.report.cascade).toMatchObject({ cancelled: 2, queued: 1, dequeued: 1, errors: 0, quarantined: 0 });
     // What the statements after the slow one wrote is stamped after it: each read its own time.
     expect(
-      await real.one("select finished_at >= $2::timestamptz + interval '200 milliseconds' as late from ripresa.tasks where id = $1", [dropped, t.report.now]),
+      await real.one("select finished_at >= $2::timestamptz + interval '200 milliseconds' as late from ripresa_test.tasks where id = $1", [dropped, t.report.now]),
     ).toEqual({ late: true });
   });
 

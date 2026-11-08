@@ -26,17 +26,18 @@ const at = (ms: number) => new Date(Date.parse(T0) + ms).toISOString();
 /**
  * Makes the test database's cascade_victims wait at `gate` in its branch for deferred ids, in the
  * lateral that locks a child's parent: after the statement's snapshot, before the lock. That lateral
- * is the one whose probe has no parentheses and ends in a lock, before and after the fix.
+ * is the one whose probe has no parentheses and ends in a lock, before and after the fix. A final
+ * parent is locked by its ripresa.final_parents row (E17's history layout: the parent has moved).
  */
 async function gateParentLock(db: TestDb, gate: Gate): Promise<void> {
   await db.query(`create function public.at_gate(uuid) returns boolean language plpgsql volatile as $$
                   begin perform pg_advisory_xact_lock_shared(${gate.key[0]}, ${gate.key[1]}); return true; end $$`);
   const { def } = await db.one<{ def: string }>("select pg_get_functiondef('ripresa.cascade_victims(uuid[], uuid[], boolean)'::regprocedure) as def");
   const deferred = def.slice(def.indexOf('if p_ids is not null then'), def.indexOf('elsif p_parents is not null then'));
-  const locks = [...deferred.matchAll(/from ripresa\.tasks as (\w+)(\s+where [^()]*?)(\s+offset 0 for no key update skip locked)/g)];
+  const locks = [...deferred.matchAll(/from ripresa\.final_parents as (\w+)(\s+where [^()]*?)(\s+offset 0 for no key update skip locked)/g)];
   expect(locks.map((m) => m[0].replace(/\s+/g, ' '))).toHaveLength(1);
   const [lock, alias, where, rest] = locks[0]!;
-  const gated = deferred.replace(lock, () => `from ripresa.tasks as ${alias}${where} and public.at_gate(${alias}.id)${rest}`);
+  const gated = deferred.replace(lock, () => `from ripresa.final_parents as ${alias}${where} and public.at_gate(${alias}.task_id)${rest}`);
   await db.query(def.replace(deferred, () => gated));
 }
 
@@ -115,7 +116,7 @@ test.describe("the deferred cascade decides on the parent's version it locked", 
 
       expect(tick!.report.cascade).toMatchObject({ cancelled: 0, errors: 0, quarantined: 0 });
       const rows = await e.query<{ id: string; state: string; error: unknown }>(
-        'select id, state, error from ripresa.tasks where id = any ($1::uuid[])',
+        'select id, state, error from ripresa_test.tasks where id = any ($1::uuid[])',
         [[parent, child]],
       );
       expect(Object.fromEntries(rows.map((r) => [r.id, r.state]))).toEqual({ [parent]: 'ready', [child]: 'waiting' });

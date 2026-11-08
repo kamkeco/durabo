@@ -20,6 +20,13 @@
 // scenario on the same clock; a backward jump can make them report rows that were written correctly.
 // Nothing compares an audit row's time (the statement's start) with them: resets and drops are
 // placed by epochs and counts. docs/spec/catalog-evidence.sh runs every query against real installs.
+// E17's history layout moves a finished task and its history out of ripresa.tasks and the members
+// (checkpoints, attempts, messages, wait_results) into ripresa.finished, its overflow table and the
+// twins. The queries name the live relations; the e2e harness (overBothPlaces in
+// e2e/support/invariants.ts) reads each one that has a test view through it (ripresa_test.tasks,
+// ripresa_test.checkpoints, ...: both places, e2e/fixtures/db.ts), so every teardown check covers
+// moved tasks too. Each query is written to hold over both places: a finished task has no open wait,
+// lease or running attempt, and its history moves with it in one transaction.
 //
 // Keep this file and the SQL in docs/spec/invariants.md in step: the ids and queries are the same.
 
@@ -108,7 +115,10 @@ export const INVARIANTS: readonly Invariant[] = [
     // the hot path merged; the engine core's earlier claim used the statement's start (invariants.md I4).
     // Check 2 looks only at checkpoints of later attempts: durable calls made beside a sleep may
     // commit before it in its own attempt, and in an attempt that a resume let start before the
-    // wake time (T8, a replayed sleep suspends again), so a task ever resumed is left out.
+    // wake time (T8, a replayed sleep suspends again), so a task ever resumed is left out. Check 3
+    // leaves it out too: a resumed task's next attempt may finish without replaying the sleep (the
+    // generative run found one, a sleeping task cancelled, resumed and completed, once the check read
+    // finished tasks: E17 B2c).
     id: 'I4',
     title: 'no attempt starts before run_at, nothing after a durable sleep commits before its wake time, and every stored sleep is well formed',
     violations: [
@@ -144,7 +154,8 @@ export const INVARIANTS: readonly Invariant[] = [
                                '^([0-9]{4})-([0-9]{2})-([0-9]{2})[Tt ]([0-9]{2}):([0-9]{2})(?::([0-9]{2})(?:[.][0-9]{1,9})?)?(?:[Zz]|[+-]([0-9]{2})(?::?([0-9]{2}))?)$') AS r(m)) AS wake_at
                  FROM ripresa.checkpoints WHERE kind = 'sleep') s
          JOIN ripresa.tasks t ON t.id = s.task_id
-        WHERE t.state = 'succeeded' AND t.finished_at < s.wake_at`,
+        WHERE t.state = 'succeeded' AND t.finished_at < s.wake_at
+          AND NOT EXISTS (SELECT 1 FROM ripresa.audit r WHERE r.task_id = s.task_id AND r.action = 'resume')`,
       `SELECT s.task_id, s.seq, s.value
          FROM (SELECT task_id, seq, value, (SELECT CASE
                              WHEN r.m IS NULL THEN NULL
@@ -178,7 +189,10 @@ export const INVARIANTS: readonly Invariant[] = [
       // the counts that the resumes since then cleared (each resume's audit row records its count).
       // A lease reaped after a cancellation request isn't charged (contract section 2, expire: the
       // reaper ends the task cancelled), so a cancelled task's last attempt, lost with its request
-      // still set, isn't counted.
+      // still set, isn't counted, unless cancel ended the task (E18's entered_by 'X'): a lease reaped
+      // and charged, the task ready again, then cancelled, also leaves the request set (request_cancel).
+      // The generative run found it once the check read finished tasks (E17 B2c); on an engine
+      // without entered_by the old reading stands.
       // Audit rows carry the statement's time, not a post-lock sample, so which resumes came after
       // the continue_as_new isn't derived from time: a resume row that records the task's epoch is
       // placed by it; without one, the count is checked against the range every placement allows
@@ -195,6 +209,10 @@ export const INVARIANTS: readonly Invariant[] = [
                                          WHERE attrelid = 'ripresa.tasks'::regclass AND attname IN ('losses', 'reset_epoch')
                                            AND attnum > 0 AND NOT attisdropped)
                            THEN to_jsonb(x) END AS r,
+                      CASE WHEN EXISTS (SELECT 1 FROM pg_catalog.pg_attribute
+                                          WHERE attrelid = 'ripresa.tasks'::regclass AND attname = 'entered_by'
+                                            AND attnum > 0 AND NOT attisdropped)
+                            THEN to_jsonb(x) ->> 'entered_by' END AS entered_code,
                       (SELECT max(s.epoch) FROM ripresa.attempts s
                         WHERE s.task_id = x.id AND s.outcome = 'succeeded'
                           AND to_jsonb(s) ->> 'operation' = 'continue_as_new') AS cut
@@ -203,7 +221,7 @@ export const INVARIANTS: readonly Invariant[] = [
           SELECT (SELECT count(*) FROM ripresa.attempts a WHERE a.task_id = t.id
                     AND a.outcome IN ('failed', 'lost') AND a.epoch > coalesce(t.cut, 0)
                     AND NOT (a.outcome = 'lost' AND a.epoch = t.epoch AND t.state = 'cancelled'
-                             AND t.cancel_requested)) AS counted,
+                             AND t.cancel_requested AND t.entered_code IS DISTINCT FROM 'X')) AS counted,
                  coalesce(sum(z.cleared) FILTER (WHERE t.cut IS NULL OR z.epoch >= t.cut), 0) AS sure,
                  coalesce(sum(z.cleared) FILTER (WHERE t.cut IS NOT NULL AND z.epoch IS NULL), 0) AS maybe,
                  coalesce(bool_or(z.cleared IS NULL), false) AS malformed
@@ -218,7 +236,8 @@ export const INVARIANTS: readonly Invariant[] = [
                                 AND a.outcome = 'failed' AND a.epoch > (t.r ->> 'reset_epoch')::bigint)
                 OR (t.r ->> 'losses')::bigint <> (SELECT count(*) FROM ripresa.attempts a WHERE a.task_id = t.id
                                 AND a.outcome = 'lost' AND a.epoch > (t.r ->> 'reset_epoch')::bigint
-                                AND NOT (a.epoch = t.epoch AND t.state = 'cancelled' AND t.cancel_requested))
+                                AND NOT (a.epoch = t.epoch AND t.state = 'cancelled' AND t.cancel_requested
+                                         AND t.entered_code IS DISTINCT FROM 'X'))
               ELSE t.failures > k.counted - k.sure OR t.failures < k.counted - k.sure - k.maybe
               END`,
       `SELECT id AS task_id, state, failures, max_attempts

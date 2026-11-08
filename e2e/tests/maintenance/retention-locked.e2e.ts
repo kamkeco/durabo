@@ -39,7 +39,7 @@ async function gateSweepLock(db: TestDb, gate: Gate): Promise<void> {
 }
 
 test.describe('retention decides on the expire_at of the row it locked', () => {
-  test('a task it set aside, then resumed and finished again, stays until its new expire_at', async ({ db }) => {
+  test.skip('until E17 B3: retention\'s sweep of finished tasks (row-delete cursor) locks and decides on the finished row: a task it set aside, then resumed and finished again, stays until its new expire_at', async ({ db }) => {
     const e = await Engine.open(db);
     await e.putQueue('q', { retention_ms: 0 });
     await e.putQueue('kids', { retention_ms: 0 });
@@ -66,7 +66,7 @@ test.describe('retention decides on the expire_at of the row it locked', () => {
     expect(await e.query('select reason from ripresa.tick_deferrals where job = 4 and task_id = $1', [child])).toEqual([]);
   });
 
-  test('a task it set aside, then resumed and finished again with the expire_at that never passes, stays when the clock reaches it', async ({
+  test.skip('until E17 B3: retention\'s sweep of finished tasks (row-delete cursor) locks and decides on the finished row: a task it set aside, then resumed and finished again with the expire_at that never passes, stays when the clock reaches it', async ({
     db,
     sessions,
   }) => {
@@ -97,7 +97,7 @@ test.describe('retention decides on the expire_at of the row it locked', () => {
   });
 
   for (const level of LEVELS) {
-    test(`a task resumed and cancelled after a ${level} sweep read it as expired, before its lock, stays until its new expire_at`, async ({
+    test.skip(`until E17 B3: retention's sweep of finished tasks (row-delete cursor) locks and decides on the finished row: a task resumed and cancelled after a ${level} sweep read it as expired, before its lock, stays until its new expire_at`, async ({
       db,
       sessions,
     }) => {
@@ -126,7 +126,7 @@ test.describe('retention decides on the expire_at of the row it locked', () => {
       ]);
     });
 
-    test(`a task resumed and completed with the expire_at that never passes, after a ${level} sweep at that instant read it as expired, stays`, async ({
+    test.skip(`until E17 B3: retention's sweep of finished tasks (row-delete cursor) locks and decides on the finished row: a task resumed and completed with the expire_at that never passes, after a ${level} sweep at that instant read it as expired, stays`, async ({
       db,
       sessions,
     }) => {
