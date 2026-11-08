@@ -46,7 +46,7 @@ Synchronous handlers take a `ripresa.SyncContext` and run in the worker's thread
 producer API has a synchronous facade: `charge.sync.enqueue(...)`, `app.sync.result(...)`, on a
 pool of its own, which `with app.sync:` closes on the way out:
 
-```python
+```python {data-test="sync"}
 with app.sync:
     ref = charge.sync.enqueue(Order("o-2", 990))
     print(ref.result(timeout=120))
@@ -629,7 +629,7 @@ app = ripresa.App(dsn, encryption=AesGcmSiv(keys, current="2026-11"))
 pytest plugin and history helpers. Everything in it is for tests; none of it costs a production
 process more than a `None` check.
 
-```python
+```python {data-test="testing"}
 import pytest
 from ripresa import testing
 from myproject.tasks import app, place_order

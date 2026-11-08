@@ -8,6 +8,10 @@
 // The overview's 60-second durable sleep passes on the virtual clock: the first worker charges and
 // lets go of the task, it is killed, the database default moves on, and a second worker, started
 // with the command the sample's comment gives, sends the receipt. Its main() prints the result.
+// The synchronous facade's block runs the same way, after the overview's definitions it uses.
+//
+// The testing kit's example runs under pytest with the SDK's plugin, against myproject.tasks, the
+// reader's module, which the driver supplies; a version of it that charges twice must fail it.
 
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -75,6 +79,67 @@ test.describe("docs: the Python SDK's README", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  test('the synchronous facade runs as written after the overview: enqueued, run by a worker, result printed, and the process exits on its own', { timeout: 240_000 }, async ({ clock, db, procs }) => {
+    const page = docPage('reference/python-sdk.md');
+    const overview = withDatabaseUrl(page.sample('overview').code, db.url);
+    const facade = page.sample('sync').code;
+    expect(facade, "the block uses the overview's app, charge and Order").toMatch(/with app\.sync:[\s\S]*charge\.sync\.enqueue\(Order\(/);
+    const workerCommand = /# In a worker process:\s+(.+)$/m.exec(overview)?.[1]?.trim() as string;
+    const dir = mkdtempSync(join(tmpdir(), 'ripresa-readme-'));
+    try {
+      await clock.set('2030-01-01T00:00:00.000Z');
+      await clock.followDatabase();
+      const first = await runSample(procs, dir, 'readme-sync-worker', overview, ['overview-worker', workerCommand]);
+      await first.waitForLine(/ripresa\.worker: worker \S+ started/, { timeoutMs: 120_000 });
+      // The overview's definitions, then the facade's block, in one module, run as a script.
+      const script = await runSample(procs, dir, 'readme-sync', `${overview}\n\n${facade}`, ['sync']);
+
+      const task = await waitUntil(async () => (await db.query<{ id: string }>("select id from ripresa.tasks where task = 'charge'"))[0], 'the charge task', { timeoutMs: 60_000 });
+      await first.waitForLine(/^call_payment_api /, { timeoutMs: 60_000 });
+      await expect.poll(async () => (await db.one<{ state: string }>('select state from ripresa_v1.task($1)', [task.id])).state, { timeout: 30_000 }).toBe('scheduled');
+      // A running process keeps the instant its connections started with: a new worker sees the minute pass.
+      await first.kill();
+      await clock.advance(61_000);
+      const second = await runSample(procs, dir, 'readme-sync-worker', overview, ['overview-worker', workerCommand]);
+      await second.waitForLine(/^send_receipt /, { timeoutMs: 60_000 });
+
+      // The script exits by itself once the block has printed the result: nothing kills it.
+      const exit = await script.waitForExit({ timeoutMs: 120_000 });
+      expect(exit.code, script.output()).toBe(0);
+      expect(script.output('out').trim().split('\n').at(-1), "the block prints the handler's result").toBe('990');
+      expect((await db.one<{ state: string }>('select state from ripresa_v1.task($1)', [task.id])).state).toBe('succeeded');
+      const charges = [...lines(first.output('out'), 'call_payment_api '), ...lines(second.output('out'), 'call_payment_api ')];
+      expect(charges).toHaveLength(1);
+      expect(charges[0]).toMatch(new RegExp(`^call_payment_api o-2 990 ${task.id}:\\d+:charge$`));
+      expect(lines(second.output('out'), 'send_receipt ')).toEqual(['send_receipt o-2']);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("the testing kit's example passes under pytest with the plugin, and fails when the reader's handler charges twice", { timeout: 240_000 }, async ({ db, procs }) => {
+    const sample = docPage('reference/python-sdk.md').sample('testing');
+    const run = async (name: string, args: string[]) => {
+      const dir = mkdtempSync(join(tmpdir(), 'ripresa-readme-'));
+      try {
+        const proc = await runSample(procs, dir, name, sample.code, ['testing', ...args], { RIPRESA_TEST_DSN: db.directUrl });
+        const exit = await proc.waitForExit({ timeoutMs: 180_000 });
+        const seen = lines(proc.output('out'), '{').map((l) => JSON.parse(l) as Record<string, unknown>);
+        return { exit, out: proc.output('out'), all: proc.output(), seen };
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    };
+    const name = 'test_an_order_ships_a_day_later';
+    const [good, twice] = await Promise.all([run('test_readme_testing', []), run('test_readme_testing_twice', ['charges-twice'])]);
+    // As written, against myproject.tasks: enqueued, a day slept on the plugin's virtual clock, charged once.
+    expect(good.seen, good.all).toEqual([{ test: name, when: 'call', outcome: 'passed' }, { exit: 0 }]);
+    expect(good.exit.code).toBe(0);
+    // The same sample fails on a handler that charges twice: its assertions run.
+    expect(twice.seen, twice.all).toEqual([{ test: name, when: 'call', outcome: 'failed' }, { exit: 1 }]);
+    expect(twice.out).toContain("2 records named 'charge', not 1");
   });
 
   test('the schedules sample declares both schedules, as the reconcile every worker runs creates them', { timeout: 120_000 }, async ({ db, procs }) => {
