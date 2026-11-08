@@ -741,6 +741,24 @@ select ripresa.history_add_member('ripresa.attempts', 'finished_attempts', '{epo
 -- The install's buckets, from today to the horizon.
 select ripresa.history_ensure_buckets(clock_timestamp());
 
+-- Where task p_id is, in one statement, so one snapshot (P1, LeaseCall, review F13): 'live',
+-- 'finished' (ripresa.finished or the overflow table) or NULL (unknown). A LeaseCall whose lock of
+-- the active row found none asks this: 'finished' answers from the finished row, NULL is unknown,
+-- and 'live' means the task moved back (Resume) between the two, so the caller locks it again.
+-- Finish, Resume and Finish again can each move it between the caller's statements, but this one
+-- statement sees it in exactly one place, so the caller's loop ends at the first answer that isn't
+-- 'live' (at REPEATABLE READ or SERIALIZABLE, the snapshot the lock saw: never 'live').
+create function ripresa.history_place(p_id uuid) returns text
+language sql stable
+as $$
+  select p.place from (
+    select 'live' as place from ripresa.tasks as t where t.id = p_id
+    union all select 'finished' from ripresa.finished as f where f.id = p_id
+    union all select 'finished' from ripresa.finished_overflow as f where f.id = p_id
+  ) as p
+  limit 1
+$$;
+
 -- LeaseCall (P1): a lease-owned call that finds no active row because a final transition moved the
 -- task answers an exact repeat of the call that finished it from the finished row and its
 -- attempts, in the same statement; a live task's repeat reads the live tables as before

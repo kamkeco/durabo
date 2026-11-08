@@ -409,19 +409,30 @@ create index tasks_children on ripresa.tasks (parent_id, id) where parent_id is 
 -- of its own children); once the row is deleted, the parent's own record of it in wait_results,
 -- or, if it never recorded one, missing, as it would a child deleted whole. It never reads the
 -- child's partial history.
+-- Over both places (E17, L2; P2's keep rule): the task, its children and its parent are each in
+-- ripresa.tasks or, finished, in ripresa.finished or the overflow table. A finished parent's row
+-- is read FOR SHARE SKIP LOCKED there as a live one is here: resume takes it FOR UPDATE first.
 create or replace function ripresa.retention_keeps(p_task_id uuid) returns boolean
 language plpgsql volatile
 as $$
 declare
-  v_task ripresa.tasks;
+  v_task record;
   v_parent_state text;
 begin
-  select * into v_task from ripresa.tasks as t where t.id = p_task_id;
+  select t.deleting, t.cascade_pending, t.parent_id into v_task from ripresa.tasks as t where t.id = p_task_id;
+  if not found then
+    select f.deleting, f.cascade_pending, f.parent_id into v_task from ripresa.finished as f where f.id = p_task_id;
+    if not found then
+      select f.deleting, f.cascade_pending, f.parent_id into v_task from ripresa.finished_overflow as f where f.id = p_task_id;
+    end if;
+  end if;
   if not found or v_task.deleting then
     return false;
   end if;
   if v_task.cascade_pending
-     or exists (select 1 from ripresa.tasks as c where c.parent_id = p_task_id) then
+     or exists (select 1 from ripresa.tasks as c where c.parent_id = p_task_id)
+     or exists (select 1 from ripresa.finished as c where c.parent_id = p_task_id)
+     or exists (select 1 from ripresa.finished_overflow as c where c.parent_id = p_task_id) then
     return true;
   end if;
   if v_task.parent_id is null then
@@ -430,9 +441,24 @@ begin
   select p.state into v_parent_state from ripresa.tasks as p
   where p.id = v_task.parent_id
   for share skip locked;
-  if not found then
-    -- Held by another transaction (keep), or gone (nothing waits for this task any more).
-    return exists (select 1 from ripresa.tasks as p where p.id = v_task.parent_id);
+  if not found and not exists (select 1 from ripresa.tasks as p where p.id = v_task.parent_id) then
+    -- Finished: its row there, which a resume takes first.
+    select p.state into v_parent_state from ripresa.finished as p
+    where p.id = v_task.parent_id
+    for share skip locked;
+    if not found and not exists (select 1 from ripresa.finished as p where p.id = v_task.parent_id) then
+      select p.state into v_parent_state from ripresa.finished_overflow as p
+      where p.id = v_task.parent_id
+      for share skip locked;
+      if not found then
+        return exists (select 1 from ripresa.finished_overflow as p where p.id = v_task.parent_id);
+      end if;
+    elsif not found then
+      return true;
+    end if;
+  elsif not found then
+    -- Held by another transaction: keep.
+    return true;
   end if;
   return v_parent_state not in ('succeeded', 'failed', 'cancelled')
     and not exists (select 1 from ripresa.wait_results as r
@@ -481,6 +507,29 @@ for each row
 when (old.cascade_pending or old.parent_id is not null
       or old.state in ('succeeded', 'failed', 'cancelled'))
 execute function ripresa.tasks_retention_guard();
+
+-- The same guard where removals of finished tasks happen (E17, P1: purge, the row-delete cursor):
+-- a delete of a finished row retention_keeps says to keep is skipped. Resume's move back passes by
+-- the marker, confirmed by the task's row already back in ripresa.tasks, which no caller can write
+-- without the engine.
+create function ripresa.finished_retention_guard() returns trigger
+language plpgsql
+as $$
+begin
+  if split_part(coalesce(current_setting('ripresa.moving', true), ''), '@', 1) = old.id::text
+     and exists (select 1 from ripresa.tasks as t where t.id = old.id) then
+    return old;
+  end if;
+  if ripresa.retention_keeps(old.id) then
+    return null;
+  end if;
+  return old;
+end $$;
+
+create trigger finished_retention_guard before delete on ripresa.finished
+for each row execute function ripresa.finished_retention_guard();
+create trigger finished_retention_guard before delete on ripresa.finished_overflow
+for each row execute function ripresa.finished_retention_guard();
 
 -- The wait outcomes, as checkpoints store them.
 create function ripresa.outcome_value(p_value jsonb) returns jsonb

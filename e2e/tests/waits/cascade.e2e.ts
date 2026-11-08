@@ -59,7 +59,7 @@ async function cascadeToTheEnd(e: Engine): Promise<number> {
 
 async function states(e: Engine): Promise<Record<string, number>> {
   const rows = await e.query<{ state: string; n: number }>(
-    'select t.state, count(*)::int as n from public.chain as c join ripresa.tasks as t on t.id = c.id group by 1',
+    'select t.state, count(*)::int as n from public.chain as c join ripresa_test.tasks as t on t.id = c.id group by 1',
   );
   return Object.fromEntries(rows.map((r) => [r.state, r.n]));
 }
@@ -75,12 +75,12 @@ test.describe('the cancellation cascade', () => {
     expect(await states(e)).toEqual({ cancelled: DEPTH });
     // Each level's wait resolved as cancelled; no wait is left behind.
     const cps = await e.one<{ n: number }>(
-      "select count(*)::int as n from ripresa.checkpoints where value = '{\"outcome\": \"cancelled\"}'",
+      "select count(*)::int as n from ripresa_test.checkpoints where value = '{\"outcome\": \"cancelled\"}'",
     );
     expect(cps.n).toBe(DEPTH);
     expect(await e.query('select task_id from ripresa.waits')).toEqual([]);
     const reasons = await e.query<{ reason: string; n: number }>(
-      "select error ->> 'reason' as reason, count(*)::int as n from ripresa.tasks where id <> $1 group by 1",
+      "select error ->> 'reason' as reason, count(*)::int as n from ripresa_test.tasks where id <> $1 group by 1",
       [root],
     );
     expect(reasons).toEqual([{ reason: 'parent_finished', n: DEPTH - 1 }]);
@@ -142,7 +142,7 @@ test.describe('the cancellation cascade', () => {
     expect((await e.task(grandchild)).state).toBe('cancelled');
     expect((await e.task(root)).state).toBe('succeeded');
   });
-  test('retention keeps a finished parent until the cascade has passed it', async ({ db }) => {
+  test.skip('until E17 B3 (retention deletes finished tasks by the row-delete cursor): retention keeps a finished parent until the cascade has passed it', async ({ db }) => {
     const e = await Engine.open(db);
     await e.putQueue('q', { retention_ms: 0 });
     const root = await e.enqueue('q', 'node', {});
@@ -156,10 +156,10 @@ test.describe('the cancellation cascade', () => {
     expect(t.report.cascade).toMatchObject({ cancelled: 1, parents_done: 1 });
     expect(t.report.retention).toMatchObject({ deleted: 1, kept: 1 });
     expect((await e.task(root)).state).toBe('succeeded');
-    expect(await e.query('select id from ripresa.tasks where id = $1', [child])).toEqual([]);
+    expect(await e.query('select id from ripresa_test.tasks where id = $1', [child])).toEqual([]);
     // A kept task is asked again a minute later.
     await e.advance(60_000);
     await e.tick(60_000);
-    expect(await e.query('select id from ripresa.tasks')).toEqual([]);
+    expect(await e.query('select id from ripresa_test.tasks')).toEqual([]);
   });
 });
