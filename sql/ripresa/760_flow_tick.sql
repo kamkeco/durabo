@@ -211,6 +211,49 @@ begin
   update ripresa.flow_sweep as s set fold_after = v_queue where s.one and s.fold_after <> v_queue;
 end $$;
 
+-- Rate limits' path 1 (design section 3; 780_flow_rates.sql): the buckets whose held_due has come,
+-- up to 100 a call in due order, each shard 0 locked FOR NO KEY UPDATE SKIP LOCKED (a bucket a
+-- claim is taking from waits for the next call), each admitting jointly up to its room, oldest
+-- held first, and setting its next held_due (flow_rate_admit). At most p_max admissions a call, the
+-- batch the slots' admission has too: o_more when it ran out with due buckets left, which stay due.
+-- The fence time is read after the locks.
+create function ripresa.flow_rate_due_run(p_now timestamptz, p_max int, out o_admitted int, out o_more boolean)
+language plpgsql
+as $$
+declare
+  v_ids bigint[];
+  v_at timestamptz;
+  b record;
+begin
+  o_admitted := 0;
+  o_more := false;
+  v_ids := array(select r.id from ripresa.flow_rates as r where r.held_due <= p_now
+                 order by r.held_due limit 100 for no key update skip locked);
+  if cardinality(v_ids) = 0 then
+    return;
+  end if;
+  v_at := ripresa.fence_now();
+  for i in 1 .. cardinality(v_ids) loop
+    if o_admitted >= p_max then
+      o_more := true;
+      exit;
+    end if;
+    select r.queue, r.key into b from ripresa.flow_rates as r where r.id = v_ids[i] and r.shard = 0;
+    o_admitted := o_admitted + ripresa.flow_rate_admit(b.queue, b.key, v_at, p_max - o_admitted);
+  end loop;
+  o_more := o_more or o_admitted >= p_max;
+end $$;
+
+-- The earliest held_due of the rate buckets, one probe of flow_rates_due's head: a rate hold has a
+-- due time, which tick's next_due_at folds (design section 3, path 1). PL/pgSQL: flow_rates is
+-- created after this file (780_flow_rates.sql).
+create function ripresa.flow_rate_next_due() returns timestamptz
+language plpgsql stable
+as $$
+begin
+  return (select r.held_due from ripresa.flow_rates as r where r.held_due is not null order by r.held_due limit 1);
+end $$;
+
 -- Every statement probes by id or an index head, on generic plans (contract section 8, rule g).
 create function ripresa.tick_flow(p_now timestamptz, p_budget_end timestamptz, p_subxacts int)
 returns jsonb
@@ -233,9 +276,10 @@ declare
   v_visits int := 0;
   v_paid int;
   v_active boolean;
+  v_rates record;
 begin
   if not ripresa.tick_lock(40) then
-    return ripresa.tick_skipped(ripresa.tick_deferred_next(40));
+    return ripresa.tick_skipped(least(ripresa.tick_deferred_next(40), ripresa.flow_rate_next_due()));
   end if;
   -- Read without a lock: tick_lock(40) serialises the job, and a row lock would take a transaction
   -- id and write WAL on every call, idle or not (review N4). The cursors are written only when
@@ -257,6 +301,9 @@ begin
   end if;
   -- Debts first, so the visit doesn't take a token beside one for room.
   v_paid := ripresa.flow_pay_debts(500);
+  -- The rate buckets due (path 1), before the visit.
+  select * into v_rates from ripresa.flow_rate_due_run(p_now, 500);
+  v_run.counts := ripresa.tick_add_counts(v_run.counts, jsonb_build_object('admitted', v_rates.o_admitted));
   loop
     if v_pass = 0 then
       v_ids := case when v_clear then '{}' else ripresa.tick_deferred_due(40, p_now, 500) end;
@@ -283,7 +330,10 @@ begin
           -- Tokens minus owed rows minus admitted tasks: a limit past the payment's bound keeps
             -- its tokens beside its debts, which its next claims pay (review 3's V1).
           v_room := ripresa.flow_room(v_key, 500);
-          else
+          elsif exists (select 1 from ripresa.flow_rates as r where r.id = v_key and r.shard = 0) then
+          -- A rate bucket: its tasks wait for its admission, not this one.
+            v_room := 0;
+        else
           v_room := 500;
         end if;
         v_room := least(v_room, 500 - cardinality(v_items));
@@ -334,8 +384,8 @@ begin
   select * into v_fold from ripresa.flow_fold_counts();
   -- A pass left makes tick due again now, so the count reaches the backlog over the next ticks; a
   -- queue with count rows beyond a batch too, so the fold catches up with its producers.
-  v_run.more := v_run.more or v_count.o_more or v_fold.o_more;
-  return ripresa.tick_report(v_run, ripresa.tick_deferred_next(40),
+  v_run.more := v_run.more or v_rates.o_more or v_count.o_more or v_fold.o_more;
+  return ripresa.tick_report(v_run, least(ripresa.tick_deferred_next(40), ripresa.flow_rate_next_due()),
     jsonb_build_object('paid', v_paid, 'swept', v_swept, 'counted', v_count.o_counted,
                        'established', v_count.o_established, 'counts_folded', v_fold.o_folded));
 end $$;

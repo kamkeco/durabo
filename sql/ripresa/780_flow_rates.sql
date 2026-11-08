@@ -180,6 +180,40 @@ as $$
             || (ceil(p_us) - div(ceil(p_us), 3600000000) * 3600000000)::text || ' microseconds')::interval
 $$;
 
+-- The tokens a bucket of emission interval p_t and burst p_burst admits at a time, q =
+-- least(burst, greatest(1, ceil(100 ms / T))): its next token for a slow rate, a tenth of a
+-- second's for a fast one, so the flow job visits a bucket at most about 10 times a second (design
+-- section 3, "The next admission time"). The ceiling from numeric's exact quotient and remainder.
+create function ripresa.flow_rate_q(p_t numeric, p_burst int) returns int
+language sql immutable strict parallel safe
+as $$ select least(p_burst::numeric, greatest(1, div(100000, p_t) + (mod(100000, p_t) > 0)::int))::int $$;
+
+-- A bucket's next admission time (design section 3), with its settings (NULL interval: 1,000;
+-- NULL burst: the limit), p_tokens its available tokens at p_at, p_admitted its rate-admitted
+-- tasks no claim has taken, and p_base the earliest time one of its shards gains a token (µs; NULL
+-- when none of those counted can): when it will hold q tokens beyond those admitted. With S shards
+-- refilling together the bucket gains a token each T after the first; with one, that is exact. A
+-- bucket that needs no new token for it (it has the room, or its burst is all admitted and only
+-- claims can make room) is due again after q tokens' time, and never sooner than 100 ms: a task it
+-- couldn't admit (locked, or another bucket without room) waits a batch, not a tick. Rounded up to
+-- the microsecond, never before the token.
+create function ripresa.flow_rate_due(
+  p_limit int, p_interval_ms int, p_burst int, p_tokens int, p_admitted int, p_base numeric, p_at timestamptz)
+returns timestamptz
+language plpgsql stable
+as $$
+declare
+  v_t numeric := ripresa.flow_rate_t(p_limit, coalesce(p_interval_ms, 1000));
+  v_burst int := coalesce(p_burst, p_limit);
+  v_q int := ripresa.flow_rate_q(v_t, v_burst);
+  v_need int := least(v_burst, p_admitted + v_q) - p_tokens;
+begin
+  if v_need <= 0 or p_base is null then
+    return ripresa.flow_rate_time(ripresa.flow_rate_us(p_at) + greatest(v_q * v_t, 100000));
+  end if;
+  return ripresa.flow_rate_time(p_base + (v_need - 1) * v_t);
+end $$;
+
 -- When a shard without a token at p_at gets one: t + (d - (burst - 1)·T), rounded up to the
 -- microsecond (never before the token); NULL when it has a token now.
 create function ripresa.flow_rate_next(p_tat numeric, p_at numeric, p_t numeric, p_burst int) returns timestamptz
@@ -223,7 +257,7 @@ end $$;
 -- (the locks it took stay until the caller's transaction ends). Returns:
 -- - o_shard and o_tat, the shard with a token and its tat after the take: yes;
 -- - o_id alone: every shard locked and without a token, and the caller parks the task as held by
---   the bucket;
+--   the bucket; o_base is then the earliest time a shard gets a token (µs), the due time's base;
 -- - all NULL: a shard locked by another transaction (it may have tokens) or the bucket being made,
 --   and the caller leaves the task ready.
 -- The locked row is the decision's witness (contract section 3): under READ COMMITTED the lock
@@ -231,7 +265,7 @@ end $$;
 -- the snapshot raises 40001 (design section 4).
 create function ripresa.flow_rate_try(
   p_queue text, p_key text, p_limit int, p_interval_ms int, p_burst int, p_at timestamptz,
-  out o_id bigint, out o_shard int, out o_tat numeric)
+  out o_id bigint, out o_shard int, out o_tat numeric, out o_base numeric)
 language plpgsql
 as $$
 declare
@@ -279,11 +313,14 @@ begin
     if ripresa.flow_rate_allows(v_tat, v_at, v_t, v_share) then
       o_shard := v_shard;
       o_tat := greatest(v_tat, v_at) + v_t;
+      o_base := null;
       return;
     end if;
+    o_base := least(o_base, v_tat - (v_share - 1) * v_t);
   end loop;
   if v_busy then
     o_id := null;
+    o_base := null;
   end if;
 end $$;
 
@@ -367,7 +404,11 @@ end $$;
 -- spends, whatever attempt it is). Returns 0 when it spent; a bucket's id when that bucket had no
 -- token (every shard locked here and empty), and the caller parks the task as held by it; -1 when a
 -- bucket is locked by another transaction or being made, and the caller leaves the task ready.
--- Holding off the ready structure's no-overtaking (a bucket with held_due set) is round 2's.
+-- A park writes the bucket's held_due under its shard 0's lock every time, coalesce(held_due, its
+-- next admission time), a HOT update when it doesn't change (design section 3, "held_due and
+-- stranding"): a park either committed before the flow job locked the bucket, and the job sees
+-- its task, or locks after the job committed and sees held_due NULL, so no park is stranded. The
+-- due time counts no admitted task (a park reads none): an early due costs the job one visit.
 create function ripresa.flow_rate_claim(
   p_queue text, p_key text, p_limit int, p_interval_ms int, p_burst int,
   p_limit_key int, p_interval_ms_key int, p_burst_key int, p_at timestamptz)
@@ -381,12 +422,23 @@ begin
   if p_limit is not null then
     select * into v_own from ripresa.flow_rate_try(p_queue, '', p_limit, p_interval_ms, p_burst, p_at);
     if v_own.o_shard is null then
+      if v_own.o_id is not null then
+        update ripresa.flow_rates as r
+        set held_due = coalesce(r.held_due, ripresa.flow_rate_due(p_limit, p_interval_ms, p_burst, 0, 0, v_own.o_base, p_at))
+        where r.id = v_own.o_id and r.shard = 0;
+      end if;
       return coalesce(v_own.o_id, -1);
     end if;
   end if;
   if p_limit_key is not null and p_key is not null then
     select * into v_key from ripresa.flow_rate_try(p_queue, p_key, p_limit_key, p_interval_ms_key, p_burst_key, p_at);
     if v_key.o_shard is null then
+      if v_key.o_id is not null then
+        update ripresa.flow_rates as r
+        set held_due = coalesce(r.held_due,
+          ripresa.flow_rate_due(p_limit_key, p_interval_ms_key, p_burst_key, 0, 0, v_key.o_base, p_at))
+        where r.id = v_key.o_id and r.shard = 0;
+      end if;
       return coalesce(v_key.o_id, -1);
     end if;
     perform ripresa.flow_rate_spend(v_key.o_id, v_key.o_shard, v_key.o_tat);
@@ -405,10 +457,12 @@ end $$;
 -- transaction or the bucket is being made: the admitter skips its tasks this round. A bucket not
 -- yet made is made, full, and so are the usable shards a raised rate added beside a shard 0 that
 -- exists (without waiting, as flow_rate_make does; Astra's S1): a bucket whose only tasks are held
--- counts them at once, with no claim to make them.
+-- counts them at once, with no claim to make them. Also returned for the due time
+-- (flow_rate_due): o_tokens, those shards' tokens; o_admitted, the count; o_base, the earliest time
+-- one of those shards not full gains a token (µs), NULL when all are full.
 create function ripresa.flow_rate_room(
   p_queue text, p_key text, p_limit int, p_interval_ms int, p_burst int, p_at timestamptz,
-  out o_id bigint, out o_room int)
+  out o_id bigint, out o_room int, out o_tokens int, out o_admitted int, out o_base numeric)
 language plpgsql
 as $$
 declare
@@ -418,6 +472,8 @@ declare
   v_t numeric := ripresa.flow_rate_t(p_limit, v_interval) * v_s;
   v_at numeric := ripresa.flow_rate_us(p_at);
   v_tat numeric;
+  v_share int;
+  v_n int;
   v_tokens int;
   v_admitted int;
   v_made boolean := false;
@@ -437,7 +493,12 @@ begin
       return;
     end if;
   end if;
-  v_tokens := ripresa.flow_rate_tokens(v_tat, v_at, v_t, ripresa.flow_rate_share(v_burst, v_s, 0));
+  v_share := ripresa.flow_rate_share(v_burst, v_s, 0);
+  v_tokens := ripresa.flow_rate_tokens(v_tat, v_at, v_t, v_share);
+  if v_tokens < v_share then
+    -- The shard's next token: tokens(t) >= n + 1 from t = tat - (share - n - 1)·T·S, after p_at.
+    o_base := v_tat - (v_share - v_tokens - 1) * v_t;
+  end if;
   for s in 1 .. v_s - 1 loop
     select r.tat into v_tat from ripresa.flow_rates as r
     where r.queue = p_queue and r.key = p_key and r.shard = s
@@ -453,7 +514,12 @@ begin
       end if;
     end if;
     if found then
-      v_tokens := v_tokens + ripresa.flow_rate_tokens(v_tat, v_at, v_t, ripresa.flow_rate_share(v_burst, v_s, s));
+      v_share := ripresa.flow_rate_share(v_burst, v_s, s);
+      v_n := ripresa.flow_rate_tokens(v_tat, v_at, v_t, v_share);
+      v_tokens := v_tokens + v_n;
+      if v_n < v_share then
+        o_base := least(o_base, v_tat - (v_share - v_n - 1) * v_t);
+      end if;
     end if;
   end loop;
   if p_key = '' then
@@ -468,7 +534,43 @@ begin
       limit 1001) as a;
   end if;
   o_room := case when v_admitted > least(v_burst, 1000) then 0 else greatest(0, v_tokens - v_admitted) end;
+  o_tokens := v_tokens;
+  o_admitted := v_admitted;
 end $$;
+
+-- flow_rate_room for bucket p_key of queue row p_queue ('' its own), with that bucket's settings.
+create function ripresa.flow_rate_room_of(p_queue ripresa.queues, p_key text, p_at timestamptz,
+  out o_id bigint, out o_room int, out o_tokens int, out o_admitted int, out o_base numeric)
+language plpgsql
+as $$
+begin
+  if p_key = '' then
+    select * into o_id, o_room, o_tokens, o_admitted, o_base from ripresa.flow_rate_room(p_queue.name, '',
+      p_queue.rate_limit, p_queue.rate_interval_ms, p_queue.rate_burst, p_at);
+  else
+    select * into o_id, o_room, o_tokens, o_admitted, o_base from ripresa.flow_rate_room(p_queue.name, p_key,
+      p_queue.rate_limit_per_key, p_queue.rate_interval_ms_per_key, p_queue.rate_burst_per_key, p_at);
+  end if;
+end $$;
+
+-- flow_rate_due for bucket p_key of queue row p_queue ('' its own), with that bucket's settings.
+create function ripresa.flow_rate_due_of(
+  p_queue ripresa.queues, p_key text, p_tokens int, p_admitted int, p_base numeric, p_at timestamptz)
+returns timestamptz
+language sql stable
+as $$
+  select case when p_key = ''
+    then ripresa.flow_rate_due(p_queue.rate_limit, p_queue.rate_interval_ms, p_queue.rate_burst, p_tokens, p_admitted, p_base, p_at)
+    else ripresa.flow_rate_due(p_queue.rate_limit_per_key, p_queue.rate_interval_ms_per_key, p_queue.rate_burst_per_key,
+      p_tokens, p_admitted, p_base, p_at) end
+$$;
+
+-- Whether queue row p_queue's settings name bucket p_key ('' its own): a rate is set for it.
+create function ripresa.flow_rate_named(p_queue ripresa.queues, p_key text) returns boolean
+language sql stable
+as $$
+  select case when p_key = '' then p_queue.rate_limit is not null else p_queue.rate_limit_per_key is not null end
+$$;
 
 -- Joint admission (T21 by a bucket, design section 3a) of up to p_max tasks held by bucket
 -- (p_queue, p_key) (key '' for the queue's own), oldest first, at p_at: a task whose every bucket
@@ -476,17 +578,27 @@ end $$;
 -- holding bucket has room but another of its buckets hasn't moves to the first such bucket in lock
 -- order (held_by := it), keeping its place in claim order; the walk stops at the first task its
 -- holding bucket has no room for. A bucket it can't lock skips the task (all or nothing). Every
--- bucket is held, shard 0 first, until the caller's transaction ends. Returns the tasks admitted.
--- Round 2's flow job (paths 1 and 3) and the claim's path 2 call it; round 1's tests drive it.
+-- bucket is held, shard 0 first, until the caller's transaction ends (a key's bucket after the
+-- queue's when the queue has a rate: lock order). Then the due times, under the shard 0 locks it
+-- holds (design section 3, "held_due and stranding"): the holding bucket's held_due is its next
+-- admission time while it holds a task, p_at while p_max stopped the walk with tasks left, NULL once
+-- it holds none; a bucket a task moved to gets one if it has none (the same write as a park).
+-- Returns the tasks admitted: 0, writing nothing, when the holding bucket doesn't exist or its shard
+-- 0 is another transaction's. A bucket the queue's settings no longer name admits nothing and its
+-- held_due is cleared: the flow job retires it and releases its tasks (760_flow_tick.sql).
+-- The flow job's paths 1 and 3 call it (760_flow_tick.sql).
 create function ripresa.flow_rate_admit(p_queue text, p_key text, p_at timestamptz, p_max int) returns int
 language plpgsql
 as $$
 declare
   v_queue ripresa.queues;
   v_id bigint;
-  v_room jsonb := '{}';
-  v_ids jsonb := '{}';
+  -- By bucket: flow_rate_room's row (o_id NULL: not locked), its room and count kept current.
+  v_info jsonb := '{}';
+  v_moved text[] := '{}';
   v_admitted int := 0;
+  v_capped boolean := false;
+  v_due timestamptz;
   v_buckets text[];
   v_to text;
   v_ok boolean;
@@ -495,17 +607,38 @@ declare
   t record;
 begin
   select * into v_queue from ripresa.queues as q where q.name = p_queue;
-  select r.id into v_id from ripresa.flow_rates as r where r.queue = p_queue and r.key = p_key and r.shard = 0;
-  if not found then
+  if not exists (select 1 from ripresa.flow_rates as r where r.queue = p_queue and r.key = p_key and r.shard = 0) then
     return 0;
   end if;
+  if not coalesce(ripresa.flow_rate_named(v_queue, p_key), false) then
+    update ripresa.flow_rates as r set held_due = null
+    where r.id = (select r0.id from ripresa.flow_rates as r0
+                  where r0.queue = p_queue and r0.key = p_key and r0.shard = 0 for no key update skip locked)
+      and r.shard = 0 and r.held_due is not null;
+    return 0;
+  end if;
+  if p_key <> '' and v_queue.rate_limit is not null then
+    select * into rr from ripresa.flow_rate_room_of(v_queue, '', p_at);
+    v_info := jsonb_build_object('', to_jsonb(rr));
+  end if;
+  select * into rr from ripresa.flow_rate_room_of(v_queue, p_key, p_at);
+  if rr.o_id is null then
+    return 0;
+  end if;
+  v_id := rr.o_id;
+  v_info := v_info || jsonb_build_object(p_key, to_jsonb(rr));
   for t in
     select h.id, h.flow_key from ripresa.tasks as h
     where h.state = 'held' and h.held_by = v_id
     order by h.claim_rank, h.run_at, h.id
     limit 500
   loop
-    exit when v_admitted >= p_max;
+    -- The holding bucket without room stops the walk.
+    exit when (v_info -> p_key ->> 'o_room')::int <= 0;
+    if v_admitted >= p_max then
+      v_capped := true;
+      exit;
+    end if;
     -- Its buckets, in lock order: the queue's own, then its key's.
     v_buckets := '{}';
     if v_queue.rate_limit is not null then
@@ -517,29 +650,16 @@ begin
     v_ok := true;
     v_to := null;
     foreach b in array v_buckets loop
-      if not v_room ? b then
-        if b = '' then
-          select * into rr from ripresa.flow_rate_room(p_queue, '', v_queue.rate_limit, v_queue.rate_interval_ms,
-            v_queue.rate_burst, p_at);
-        else
-          select * into rr from ripresa.flow_rate_room(p_queue, b, v_queue.rate_limit_per_key,
-            v_queue.rate_interval_ms_per_key, v_queue.rate_burst_per_key, p_at);
-        end if;
-        v_room := v_room || jsonb_build_object(b, rr.o_room);
-        v_ids := v_ids || jsonb_build_object(b, rr.o_id);
+      if not v_info ? b then
+        select * into rr from ripresa.flow_rate_room_of(v_queue, b, p_at);
+        v_info := v_info || jsonb_build_object(b, to_jsonb(rr));
       end if;
-      if v_room ->> b is null then
+      if v_info -> b ->> 'o_id' is null then
         v_ok := false;
-      elsif (v_room ->> b)::int <= 0 and v_to is null then
+      elsif (v_info -> b ->> 'o_room')::int <= 0 and v_to is null then
         v_to := b;
       end if;
     end loop;
-    -- The holding bucket itself, locked: no room stops the walk; a bucket the task is no longer under
-    -- (its settings changed) is left to round 2's release.
-    if not v_room ? p_key or v_room ->> p_key is null then
-      exit;
-    end if;
-    exit when (v_room ->> p_key)::int <= 0;
     continue when not v_ok;
     -- The task's own row, without waiting; a task another transaction holds is left for later.
     perform 1 from ripresa.tasks as h where h.id = t.id and h.state = 'held' and h.held_by = v_id
@@ -550,12 +670,30 @@ begin
         entered_by = ripresa.entered_code('admit'), entered_at = p_at
       where h.id = t.id;
       foreach b in array v_buckets loop
-        v_room := jsonb_set(v_room, array[b], to_jsonb((v_room ->> b)::int - 1));
+        v_info := jsonb_set(jsonb_set(v_info, array[b, 'o_room'], to_jsonb((v_info -> b ->> 'o_room')::int - 1)),
+          array[b, 'o_admitted'], to_jsonb((v_info -> b ->> 'o_admitted')::int + 1));
       end loop;
       v_admitted := v_admitted + 1;
     else
-      update ripresa.tasks as h set held_by = (v_ids ->> v_to)::bigint where h.id = t.id;
+      update ripresa.tasks as h set held_by = (v_info -> v_to ->> 'o_id')::bigint where h.id = t.id;
+      if not v_to = any (v_moved) then
+        v_moved := v_moved || v_to;
+      end if;
     end if;
+  end loop;
+  if v_capped then
+    v_due := p_at;
+  elsif exists (select 1 from ripresa.tasks as h where h.state = 'held' and h.held_by = v_id) then
+    v_due := ripresa.flow_rate_due_of(v_queue, p_key, (v_info -> p_key ->> 'o_tokens')::int,
+      (v_info -> p_key ->> 'o_admitted')::int, (v_info -> p_key ->> 'o_base')::numeric, p_at);
+  end if;
+  update ripresa.flow_rates as r set held_due = v_due
+  where r.id = v_id and r.shard = 0 and r.held_due is distinct from v_due;
+  foreach b in array v_moved loop
+    update ripresa.flow_rates as r
+    set held_due = ripresa.flow_rate_due_of(v_queue, b, (v_info -> b ->> 'o_tokens')::int,
+      (v_info -> b ->> 'o_admitted')::int, (v_info -> b ->> 'o_base')::numeric, p_at)
+    where r.id = (v_info -> b ->> 'o_id')::bigint and r.shard = 0 and r.held_due is null;
   end loop;
   return v_admitted;
 end $$;
