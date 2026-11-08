@@ -477,3 +477,60 @@ test('check-sql allows only listed functions and operators, in every clause, and
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+// E18's provenance rule: an UPDATE of ripresa.tasks that sets state also sets entered_by and
+// entered_at, a CTE's included; only end_running (and tick's running job) ends an attempt. The
+// negative control reverts one writer, promote, to its body before E18 in the test's install.
+test('check-sql catches a writer of a task state without its provenance, and an attempt ended outside end_running', { timeout: 120_000 }, async ({ db }) => {
+  const plant = [
+    `create or replace function ripresa.promote_rows(p_ids uuid[], p_now timestamptz) returns int language plpgsql as $$
+     declare v_n int;
+     begin
+       update ripresa.tasks as t set state = 'ready'
+       where t.id = any (p_ids) and (select t.state = 'scheduled' and t.run_at <= p_now);
+       get diagnostics v_n = row_count;
+       return v_n;
+     end $$`,
+    `create function ripresa.rv_cte_writer(p uuid) returns void language sql as $$
+       with x as (update ripresa.tasks set state = 'ready', entered_by = 'k' where id = p returning 1) select from x $$`,
+    `create function ripresa.rv_ender(p uuid) returns void language sql as $$
+       update ripresa.attempts set outcome = 'failed', ended_at = now() where task_id = p $$`,
+    // The update arms of a MERGE and of an upsert (GPT-6 Astra's S1 on 1a, her two planted
+    // functions), and an attempt ended by a MERGE.
+    `create function ripresa.rv_merge(p uuid) returns void language sql as $$
+       merge into ripresa.tasks t using (select p as id) s on t.id = s.id
+       when matched then update set state = 'quarantined' $$`,
+    `create function ripresa.rv_upsert(p uuid) returns void language sql as $$
+       insert into ripresa.tasks (id, queue, task, state, run_at, payload, max_attempts, retry, enqueued_at)
+       select id, queue, task, state, run_at, payload, max_attempts, retry, enqueued_at from ripresa.tasks where id = p
+       on conflict (id) do update set state = 'quarantined' $$`,
+    `create function ripresa.rv_merge_ender(p uuid) returns void language sql as $$
+       merge into ripresa.attempts a using (select p as id) s on a.task_id = s.id
+       when matched then update set outcome = 'failed' $$`,
+    // A TRUNCATE outside the reset of the counts (the truncate rule).
+    `create function ripresa.rv_truncate() returns void language plpgsql as $$
+       begin truncate ripresa.metric_deltas; end $$`,
+    // Safe: no state, no outcome; an upsert and a MERGE whose update arms write provenance too.
+    `create function ripresa.rv_safe(p uuid) returns void language sql as $$
+       update ripresa.tasks set progress_at = now() where id = p;
+       update ripresa.attempts set error = null where task_id = p;
+       merge into ripresa.tasks t using (select p as id) s on t.id = s.id
+       when matched then update set state = 'quarantined', entered_by = 'q', entered_at = now();
+       insert into ripresa.tasks (id, queue, task, state, run_at, payload, max_attempts, retry, enqueued_at)
+       select id, queue, task, state, run_at, payload, max_attempts, retry, enqueued_at from ripresa.tasks where id = p
+       on conflict (id) do update set progress_at = now() $$`,
+  ];
+  for (const sql of plant) await db.query(sql);
+  const result = await checkSql(['--url', db.directUrl]);
+  const found = result.out
+    .split('\n')
+    .map((line) => /^check-sql: provenance (\S+?)\(/.exec(line)?.[1])
+    .filter((m): m is string => m !== undefined)
+    .sort();
+  expect(found).toEqual(['ripresa.promote_rows', 'ripresa.rv_cte_writer', 'ripresa.rv_ender', 'ripresa.rv_merge', 'ripresa.rv_merge_ender', 'ripresa.rv_upsert']);
+  expect(result.out).toMatch(/^check-sql: truncate ripresa\.rv_truncate\(/m);
+  expect(result.out).not.toMatch(/^check-sql: (provenance|truncate) ripresa\.(rv_safe|metric_truncated)\(/m);
+  expect(result.out).toContain('sets state without entered_by and entered_at');
+  expect(result.out).toContain('sets state without entered_at:');
+  expect(result.code).toBe(1);
+});

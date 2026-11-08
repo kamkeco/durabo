@@ -36,12 +36,21 @@
 //   public       PUBLIC holds no privilege on the schemas or anything in them, types included.
 //                (The owner's default privileges are the deployment's: the install doesn't
 //                change them unless asked to, so they aren't checked.)
+//   provenance   An UPDATE of ripresa.tasks that sets state, at any depth (a CTE's included, and the
+//                update arm of a MERGE or of an INSERT ... ON CONFLICT DO UPDATE), also
+//                sets entered_by and entered_at, so the metric trigger reads the whole transition
+//                from OLD and NEW (E18, contract "Observability (E18)"); and only ENDERS end an
+//                attempt (an UPDATE of ripresa.attempts that sets outcome): end_running, and tick's
+//                running job, which takes the outcome and entered_by from one column of its CTE.
 //   writer       Only the functions on the checkpoint writers' list in scripts/check-sql.allow
 //                ("writer <schema.function> <why>") insert into ripresa.checkpoints, by INSERT or
 //                MERGE at any depth; no install statement does. patched's guard (E11, versioning.md
 //                section 2.1) rests on every writer of a checkpoint at a seq of 0 or more taking the
 //                task row lock before it inserts and keeping it to its transaction's end, so a new
 //                writer is reviewed against that rule before it's listed.
+//   truncate     Only ripresa.metric_truncated, the reset of the counts after TRUNCATE
+//                ripresa.tasks in a test install, truncates, and only the metric tables (E18):
+//                TRUNCATE isn't MVCC-safe, so the reset truncates them all, never deletes.
 //
 // Usage: node scripts/check-sql.mjs [--url <database url>] [--sql-dir <dir>]
 //   --url      check that database's engine; without it, install the --sql-dir files into a
@@ -65,6 +74,18 @@ const SCHEMAS = ['ripresa', 'ripresa_v1'];
 const SEARCH_PATH = 'search_path=pg_catalog, ripresa, pg_temp';
 /** Schemas whose types and relations engine code may name. */
 const TRUSTED = new Set(['pg_catalog', 'ripresa', 'ripresa_v1']);
+/**
+ * The only functions that end an attempt (the provenance rule): end_running, and tick's running job
+ * (running_rows), which ends attempts set-based with the outcome and entered_by from one CTE column.
+ */
+const ENDERS = new Set(['ripresa.end_running', 'ripresa.running_rows']);
+
+/**
+ * The truncate rule (E18): the one function that truncates, the reset after TRUNCATE ripresa.tasks
+ * in a test install (900_metrics_counts.sql), and the tables it may truncate.
+ */
+const TRUNCATE_RESET = 'ripresa.metric_truncated';
+const TRUNCATED = new Set(['metric_deltas', 'metric_pending', 'metric_queue_cut', 'metric_key_cut', 'metric_key_dir', 'metric_published']);
 
 /**
  * The pg_catalog functions and operators engine code may use, each with its reason, read from
@@ -133,7 +154,7 @@ const DYNAMIC = { PLpgSQL_stmt_dynexecute: 'query', PLpgSQL_stmt_dynfors: 'query
  */
 const EXECUTABLE = new Set([
   'SelectStmt', 'InsertStmt', 'UpdateStmt', 'DeleteStmt', 'MergeStmt', 'CallStmt', 'DoStmt', 'LockStmt', 'GrantStmt',
-  'AlterDefaultPrivilegesStmt',
+  'AlterDefaultPrivilegesStmt', 'TruncateStmt',
 ]);
 
 /**
@@ -303,6 +324,17 @@ class Inspector {
       this.report('uninspected', `${context}: ${what}`);
       return;
     }
+    if (kind === 'UpdateStmt') this.transition(body?.relation, body?.targetList, context, 'an UPDATE');
+    // The update arms of an upsert and of a MERGE write a transition as an UPDATE does.
+    if (kind === 'InsertStmt' && body?.onConflictClause?.action === 'ONCONFLICT_UPDATE') {
+      this.transition(body.relation, body.onConflictClause.targetList, context, 'an INSERT ... ON CONFLICT DO UPDATE');
+    }
+    if (kind === 'MergeStmt') {
+      for (const w of body?.mergeWhenClauses ?? []) {
+        if (w?.MergeWhenClause?.commandType === 'CMD_UPDATE') this.transition(body.relation, w.MergeWhenClause.targetList, context, 'a MERGE ... UPDATE');
+      }
+    }
+    if (kind === 'TruncateStmt') this.truncate(body, context);
     if (kind === 'InsertStmt' || kind === 'MergeStmt') this.write(body, context);
     if (kind === 'FuncCall') this.call(body, context);
     else if (kind === 'A_Expr') this.operation(body, context);
@@ -391,6 +423,36 @@ class Inspector {
       this.report('dynamic-sql', `${context}: relation ${name}, outside pg_catalog and Ripresa's schemas`);
     }
   }
+
+  /**
+       * The provenance rule (E18): an UPDATE of ripresa.tasks (named with its schema or not) that sets
+       * state sets entered_by and entered_at too; an UPDATE of ripresa.attempts that sets outcome is in
+       * one of ENDERS.
+       */
+          transition(r, targetList, context, form) {
+        if (r === undefined || (r.schemaname !== undefined && r.schemaname !== 'ripresa')) return;
+        const set = new Set((targetList ?? []).map((t) => t?.ResTarget?.name));
+        if (r.relname === 'tasks' && set.has('state')) {
+          const missing = ['entered_by', 'entered_at'].filter((c) => !set.has(c));
+          if (missing.length > 0) {
+            this.report('provenance', `${context}: ${form} of ripresa.tasks sets state without ${missing.join(' and ')}: every writer records what made the transition and when, in the same statement (contract, "Observability (E18)")`);
+          }
+        } else if (r.relname === 'attempts' && set.has('outcome') && !ENDERS.has(this.fn)) {
+          this.report('provenance', `${context}: ends an attempt outside ${[...ENDERS].join(' and ')} (${form}): an attempt ends only through ripresa.end_running, so its outcome and the task's entered_by can't disagree`);
+        }
+      }
+
+      /**
+       * The truncate rule (E18): only TRUNCATE_RESET, the trigger that resets the counts with
+       * TRUNCATE ripresa.tasks (test installs), truncates, and only the metric tables (TRUNCATED).
+       * A TRUNCATE is not MVCC-safe: the reset truncates them so an old snapshot sees them all empty.
+       */
+      truncate(stmt, context) {
+        const names = (stmt?.relations ?? []).map((n) => n?.RangeVar);
+        const metric = names.every((r) => r !== undefined && r.catalogname === undefined && (r.schemaname === undefined || r.schemaname === 'ripresa') && TRUNCATED.has(r.relname));
+        if (this.fn === TRUNCATE_RESET && metric && names.length > 0) return;
+        this.report('truncate', `${context}: a TRUNCATE outside ${TRUNCATE_RESET}'s reset of the metric tables (${[...TRUNCATED].join(', ')})`);
+      }
 
   /** An INSERT or MERGE into ripresa.checkpoints (named with its schema or not): only by a listed writer. */
   write(stmt, context) {

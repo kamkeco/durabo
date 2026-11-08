@@ -173,7 +173,7 @@ function age                  how many xids an xid is older than the current one
 function xid                  the 32-bit xid of an xid8, compared through age() with the activity views' xids
 function pg_current_xact_id_if_assigned the id of the session's top-level transaction, or null when it has none; it takes no argument and assigns nothing
 
-function row_number           a row's position in its window (860_inventory.sql: which entry of a counted range is the one more that says it goes on); it computes from no value
+function row_number           a row's position in its window (860_inventory.sql: which entry of a counted range is the one more that says it goes on; E18's demand: the ordinal of a row in its due walks); it computes from no other row's values
 function pg_is_in_recovery    whether the server is a hot standby, where drain_status refuses (25006): a standby assigns no xid for a horizon and sees its own sessions, not the primary's; it takes no argument
 
 # The drain signal (855_drains.sql, E11): the owner's own sequence, named by a constant, never by input.
@@ -206,3 +206,9 @@ function pg_stat_get_xact_tuples_deleted  this transaction's count of rows delet
 function lpad                 pads text on the left to a length (cli_uuid_at: twelve hex digits of milliseconds)
 function to_hex               an integer's hexadecimal text (cli_uuid_at: the milliseconds of a UUIDv7 prefix)
 function jsonb_strip_nulls    a JSON object without its null members (list_tasks: only the filters given go in the cursor)
+
+# The fold in rounds and the reads of the counts (E18, 901_metrics_fold.sql, 905_metrics_read.sql).
+function pg_current_snapshot  the statement's snapshot (the round's seal, S_r); it takes no argument
+function pg_visible_in_snapshot whether a transaction id is visible in a stored snapshot: computes from its two arguments alone
+function width_bucket         a latency's histogram bucket among the 16 fixed boundaries: computes from its arguments alone
+function split_part           a field of a totals key (e:<from>:<to>:<op>:<cause>), from its text alone

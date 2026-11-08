@@ -7,15 +7,17 @@
 import { expect, test } from '../../fixtures/index.ts';
 import { type Claimed, Engine } from '../engine/helpers.ts';
 import { waitTasks } from './helpers.ts';
+import { deltaWitness } from "../metrics/helpers.ts";
 
 const CAPS = [
   { task: 'parent', version: 1 },
   { task: 'child', version: 1 },
   { task: 'job', version: 1 },
 ];
-// What the current transaction has written so far, triggers included.
+// What the current transaction has written so far, triggers included, less the metric deltas,
+// which rule (f) doesn't count (contract section 8; one append a transition, E18).
 const WRITTEN_SQL = `select coalesce(sum(n_tup_ins + n_tup_upd + n_tup_del), 0)::int as n
-  from pg_stat_xact_user_tables where schemaname = 'ripresa'`;
+  from pg_stat_xact_user_tables where schemaname = 'ripresa' and relname <> 'metric_deltas'`;
 // One call of a job whose budget is spent from the start: it runs one batch, then stops.
 const ONE_BATCH = (job: string) => `select ripresa.tick_${job}(ripresa.now(), clock_timestamp(), 40) as r`;
 type Job = { r: Record<string, number> };
@@ -26,8 +28,12 @@ async function measured(e: Engine, sql: string): Promise<{ r: Record<string, num
   // The view also counts what earlier transactions of the session wrote and the server hasn't
   // flushed yet, which nothing flushes inside a transaction: take the difference.
   const before = (await e.one<{ n: number }>(WRITTEN_SQL)).n;
+  const witness = await deltaWitness(e);
   const { r } = await e.one<Job>(sql);
   const written = (await e.one<{ n: number }>(WRITTEN_SQL)).n - before;
+  // The deltas rule (f) leaves out: one a transition the batch made.
+  const d = await witness.check();
+  expect(d.deltas, 'the metric deltas of the batch').toBe(d.transitions);
   await e.query('commit');
   return { r, written };
 }
