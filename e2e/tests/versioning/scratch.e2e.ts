@@ -152,6 +152,23 @@ test("E11 engine round 1i (round 1h's B5): when the callback of withScratch chec
   }
 });
 
+// Round 1j (round 1i's S1): the pool's clients get their no-op error listener only at teardown.
+test("E11 engine round 1j (round 1i's S1): when a pool client the callback of withScratch holds idle in a transaction loses its connection, the error reaches the owner, and nothing is left", { timeout: 240_000, skip: skipWithoutPg(BIN) }, async ({ procs }) => {
+  const owner = await procs.node('scratch-owner', OWNER, ['idle-dies'], { env: { RIPRESA_E2E_PG_BIN: BIN }, ready: /^(rejected|resolved)\b/, readyTimeoutMs: 200_000 });
+  const ready = /^ready (.*)$/m.exec(owner.output('out'));
+  const h = ready === null ? undefined : (JSON.parse(ready[1] as string) as { dir: string; postmaster: number });
+  try {
+    expect(h).toBeDefined();
+    const { dir, postmaster: pid } = h as { dir: string; postmaster: number };
+    // At 291bc84f the error is swallowed: `resolved passed`, and no `uncaught` line.
+    expect(owner.output('out')).toMatch(/^uncaught .*terminat/m);
+    expect({ directory: existsSync(dir), postmaster: alive(pid) }).toEqual({ directory: false, postmaster: false });
+  } finally {
+    await owner.kill().catch(() => {});
+    if (h !== undefined) rmSync(h.dir, { recursive: true, force: true });
+  }
+});
+
 test("E11 engine round 1i: when the callback of withScratch hangs on a query to the scratch server and the test's own timeout fires, its guardian, servers and directory are gone within the guardian's bound once the owner exits", { timeout: 240_000, skip: skipWithoutPg(BIN) }, async ({ procs }) => {
   const owner = await procs.node('scratch-owner', OWNER, ['query-hangs'], { env: { RIPRESA_E2E_PG_BIN: BIN }, ready: /^ready /, readyTimeoutMs: 200_000 });
   const h = held(owner);

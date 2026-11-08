@@ -304,13 +304,24 @@ export async function startScratchPrimary(bin: string | undefined): Promise<Scra
 }
 
 /** A TestDb on a scratch server's database: Engine.open and `new Sessions(db)` take it as they take the fixture's. */
-function scratchDb(host: string, port: number, name: string): TestDb & { end(): Promise<void> } {
+function scratchDb(host: string, port: number, name: string): TestDb & { quiet(): void; end(): Promise<void> } {
   const config = { host, port, user: 'ripresa', database: name, connectionTimeoutMillis: 10_000 };
   const pool = new pg.Pool({ ...config, max: 4 });
   pool.on('error', () => {});
   // The pool listens for errors on an idle client only: one checked out when its server stops would
-  // otherwise throw its 'error' at this process (round 1i).
-  pool.on('connect', (client) => client.on('error', () => {}));
+  // otherwise throw its 'error' at this process (round 1i). So `quiet`, at the teardown, just before
+  // the servers stop, gives each of the pool's clients a listener; not before (round 1j, round 1i's
+  // S1): a checked-out client that dies during the callback throws its error at the test, as ever.
+  const pooled = new Set<pg.PoolClient>();
+  let quieted = false;
+  const silence = (client: pg.PoolClient): void => {
+    client.on('error', () => {});
+  };
+  pool.on('connect', (client) => {
+    pooled.add(client);
+    if (quieted) silence(client);
+  });
+  pool.on('remove', (client) => pooled.delete(client));
   const clients: pg.Client[] = [];
   const query = async <R extends pg.QueryResultRow>(text: string, params: unknown[] = [], options: QueryOptions = {}): Promise<R[]> => {
     options.signal?.throwIfAborted();
@@ -334,6 +345,11 @@ function scratchDb(host: string, port: number, name: string): TestDb & { end(): 
       await client.connect();
       clients.push(client);
       return client;
+    },
+    quiet: () => {
+      if (quieted) return;
+      quieted = true;
+      for (const client of pooled) silence(client);
     },
     // Each bounded (round 1i): pool.end() waits for every checked-out client to be released.
     end: async () => {
@@ -368,6 +384,7 @@ export async function withScratch<T>(bin: string | undefined, options: { standby
   const began = Date.now();
   const primary = await startScratchPrimary(bin);
   const ends: (() => Promise<void>)[] = [];
+  const quiets: (() => void)[] = [];
   let failure: { readonly error: unknown } | undefined;
   try {
     const pgbin = bin as string;
@@ -375,6 +392,7 @@ export async function withScratch<T>(bin: string | undefined, options: { standby
     await installEngine(primary.url(SCRATCH_DB), engineSql());
     const db = scratchDb(primary.dir, primary.port, SCRATCH_DB);
     ends.push(db.end);
+    quiets.push(db.quiet);
     let standbyPort: number | undefined;
     if (options.standby) {
       const sdata = join(primary.dir, 'standby');
@@ -427,8 +445,10 @@ export async function withScratch<T>(bin: string | undefined, options: { standby
     // The servers first, and nothing before them (round 1i, round 1h's B5): primary.stop() is
     // bounded (stopGuardian), and a client the callback still holds can't keep them up. Then each
     // pool and client, bounded: their server is gone, their sockets fail fast. A directory left
-    // fails it, the callback's own failure kept in the message (round 1j, round 1i's B6).
+    // fails it, the callback's own failure kept in the message (round 1j, round 1i's B6). Just before
+    // they stop, the pool's clients stop throwing their errors (round 1j, round 1i's S1).
     const pending = ends.splice(0);
+    for (const quiet of quiets.splice(0)) quiet();
     try {
       await primary.stop();
     } catch (left) {

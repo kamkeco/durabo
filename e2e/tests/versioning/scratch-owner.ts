@@ -20,6 +20,12 @@
 //                                          (scratch-rm-fails.ts), whose callback returns: prints
 //                                          `ready <json>` (dir), then `rejected <message>` or
 //                                          `resolved <value>` (round 1i's B6)
+//   node scratch-owner.ts idle-dies        withScratch whose callback checks out a pool client,
+//                                          BEGINs, has its backend terminated, waits 250 ms,
+//                                          releases it and returns (round 1i's S1): prints `ready
+//                                          <json>` (dir, postmaster), `uncaught <message>` for each
+//                                          uncaught exception, then `rejected <message>` or
+//                                          `resolved <value>`
 //   node scratch-owner.ts checkout-throws  withScratch with a standby, whose callback opens a standby
 //                                          client, checks out a pool client and throws (round 1h's
 //                                          B5): prints `ready <json>` (dir, postmasters' pids,
@@ -162,6 +168,22 @@ if (mode === 'harmless') {
       await new Promise((elapsed) => setTimeout(elapsed, 500));
       process.exit(0);
     }
+  } else if (mode === 'idle-dies') {
+    process.on('uncaughtException', (error) => console.log(`uncaught ${error.message}`));
+    await withScratch(pgBin(), {}, async (s) => {
+      const postmaster = Number(fs.readFileSync(join(s.primary.dir, 'data', 'postmaster.pid'), 'utf8').split('\n')[0]);
+      console.log(`ready ${JSON.stringify({ dir: s.primary.dir, postmaster })}`);
+      const client = await s.db.pool.connect();
+      const [row] = (await client.query<{ pid: number }>('select pg_backend_pid() as pid')).rows;
+      await client.query('begin');
+      await s.db.query('select pg_terminate_backend($1)', [(row as { pid: number }).pid]);
+      await new Promise((elapsed) => setTimeout(elapsed, 250));
+      client.release();
+      return 'passed';
+    }).then(
+      (value) => console.log(`resolved ${value}`),
+      (error: unknown) => console.log(`rejected ${(error as Error).message}`),
+    );
   } else if (mode === 'rm-fails') {
     await withScratch(pgBin(), {}, async (s) => {
       const postmaster = Number(fs.readFileSync(join(s.primary.dir, 'data', 'postmaster.pid'), 'utf8').split('\n')[0]);
