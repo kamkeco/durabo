@@ -55,7 +55,10 @@ test.describe('stored values of waits and child workflows', () => {
       [1, b, 'succeeded', 600_000],
     ]);
     // A child resumed and finished again later doesn't change what the parent recorded.
-    await e.query("update ripresa.tasks set state = 'failed', error = '{\"type\": \"x\", \"message\": \"later\"}' where id = $1", [a]);
+    // The child has moved to its bucket (E17's history layout): its finished row is the one changed.
+    for (const place of ['ripresa.finished', 'ripresa.finished_overflow']) {
+      await e.query(`update ${place} set state = 'failed', error = '{"type": "x", "message": "later"}' where id = $1`, [a]);
+    }
     expect((await e.one<{ s: string }>('select ripresa_v1.resume($1) as s', [a])).s).toBe('resumed');
     const ready = await e.claim('q', { caps: CAPS, limit: 5 });
     expect(await e.complete(ready.find((c) => c.task_id === a)!, 'second run')).toBe('ok');

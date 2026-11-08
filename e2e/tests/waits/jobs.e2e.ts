@@ -55,10 +55,13 @@ test.describe("tick's wait and cascade jobs", () => {
   test('the cascade passes over a family whose parent a producer holds instead of waiting for it', async ({ db, sessions }) => {
     const e = await Engine.open(db);
     const [[parent, child]] = (await finishedFamilies(e, 1)) as [[string, string]];
-    // A producer's send to the finished parent, left uncommitted, holds the parent's row.
+    // Another transaction, left uncommitted, holds the finished parent's row the cascade locks: its
+    // ripresa.final_parents row (E17's history layout; a send to a finished task answers from the
+    // finished row and locks nothing now).
     const producer = await sessionAt(sessions, 'producer', 'read committed');
     await producer.begin();
     expect(await producer.query(SEND_SQL, [JSON.stringify({ task_id: parent }), 't', '1'])).toEqual([{ status: 'finished', task_id: parent }]);
+    expect(await producer.query('select task_id from ripresa.final_parents where task_id = $1 for no key update', [parent])).toEqual([{ task_id: parent }]);
     // A blocked tick would hold every job's advisory lock; a lock timeout turns a wait into an error.
     const ticker = await sessionAt(sessions, 'ticker', 'read committed');
     await ticker.query("select set_config('lock_timeout', '30s', false)");
@@ -130,8 +133,11 @@ test.describe("tick's wait and cascade jobs", () => {
     // An injected fault: the first parent's cascade_pending can't be cleared.
     await db.query(`create function public.stuck_flag() returns trigger language plpgsql as $$
       begin raise exception 'injected flag fault'; end $$`);
-    await db.query(`create trigger stuck_flag before update of cascade_pending on ripresa.tasks for each row
-      when (old.id = '${bad}' and old.cascade_pending and not new.cascade_pending) execute function public.stuck_flag()`);
+    // The parent has moved (E17's history layout): its flag is cleared on its finished row.
+    for (const place of ['ripresa.tasks', 'ripresa.finished', 'ripresa.finished_overflow']) {
+      await db.query(`create trigger stuck_flag before update of cascade_pending on ${place} for each row
+        when (old.id = '${bad}' and old.cascade_pending and not new.cascade_pending) execute function public.stuck_flag()`);
+    }
     const t = await e.tick(60_000);
     // Reported and set aside with a backoff (rule d), never quarantined: it's a finished task.
     expect(t.report.cascade).toMatchObject({ cancelled: 2, parents_done: 1, errors: 1, deferred: 1, quarantined: 0, more: false });

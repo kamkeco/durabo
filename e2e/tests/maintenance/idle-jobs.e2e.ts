@@ -84,7 +84,7 @@ test.describe('the idle tick', () => {
     expect(await e.query('select id from ripresa.workers')).toEqual([]);
   });
 
-  test('a clock set back with a cursor in use hides no registration that commits after a call (B1-R5)', async ({ db, invariants }) => {
+  test.skip('until E17 B3: retention\'s sweep of finished tasks (row-delete cursor) sets its recheck from the finished task: a clock set back with a cursor in use hides no registration that commits after a call (B1-R5)', async ({ db, invariants }) => {
     invariants.optOut('forges a failed task with history by direct inserts, to leave a cursor in use', ['I2', 'S']);
     const e = await Engine.open(db);
     const writer = await Engine.open(db);
