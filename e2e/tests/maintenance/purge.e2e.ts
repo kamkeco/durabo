@@ -127,7 +127,7 @@ test.describe('purge', () => {
     expect((await e.one<{ n: number }>('select count(*)::int as n from ripresa.purge_expiry where task_id = $1', [big])).n).toBe(1);
   });
 
-  test.skip("until E17 B3 (the row-delete cursor deletes finished tasks): a task whose history doesn't fit the call's row budget is scheduled: its expire_at is now, the retention job deletes it in batches, and its key stays reserved as long as it would have", async ({ db }) => {
+  test.skip("until E17 B3: the row-delete cursor deletes finished tasks: a task whose history doesn't fit the call's row budget is scheduled: its expire_at is now, the retention job deletes it in batches, and its key stays reserved as long as it would have", async ({ db }) => {
     const e = await Engine.open(db);
     await e.putQueue('q', { retention_ms: DAY });
     // In id order: one attempt; one attempt and 10,001 checkpoints, past the budget of 10,000; one
@@ -177,7 +177,7 @@ test.describe('purge', () => {
     });
   });
 
-  test.skip("until E17 B3 (the row-delete cursor deletes finished tasks): at max_ts(), a task purge schedules gets its finished_at as its expire_at, since one at the bound never passes, and the retention job deletes it; its key's reservation runs out at the bound", async ({
+  test.skip("until E17 B3: the row-delete cursor deletes finished tasks: at max_ts(), a task purge schedules gets its finished_at as its expire_at, since one at the bound never passes, and the retention job deletes it; its key's reservation runs out at the bound", async ({
     db,
     sessions,
   }) => {

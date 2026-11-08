@@ -142,7 +142,7 @@ test.describe('the cancellation cascade', () => {
     expect((await e.task(grandchild)).state).toBe('cancelled');
     expect((await e.task(root)).state).toBe('succeeded');
   });
-  test.skip('until E17 B3 (retention deletes finished tasks by the row-delete cursor): retention keeps a finished parent until the cascade has passed it', async ({ db }) => {
+  test.skip('until E17 B3: retention deletes finished tasks by the row-delete cursor: retention keeps a finished parent until the cascade has passed it', async ({ db }) => {
     const e = await Engine.open(db);
     await e.putQueue('q', { retention_ms: 0 });
     const root = await e.enqueue('q', 'node', {});
