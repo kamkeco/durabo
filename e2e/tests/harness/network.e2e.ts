@@ -146,6 +146,87 @@ test('reset kills open connections with an error and refuses new ones until pass
   });
 });
 
+/** The notifications `client` hears on `channel`, as they arrive. */
+async function listen(client: pg.Client, channel: string): Promise<string[]> {
+  const heard: string[] = [];
+  client.on('notification', (n) => {
+    if (n.channel === channel) heard.push(n.payload ?? '');
+  });
+  await client.query(`listen ${channel}`);
+  return heard;
+}
+
+test('a one-way blackhole to the target holds what the client sends while what PostgreSQL sends still arrives', async ({ db, network }) => {
+  const proxy = await network.proxy();
+  await withClients(async (connect) => {
+    const client = await connect(proxy.url);
+    const pid = await backendPid(client);
+    const heard = await listen(client, 'oneway');
+
+    proxy.blackhole('to-target');
+    expect(proxy.mode).toBe('blackhole-to-target');
+    const query = client.query<{ answer: number }>('select 42 as answer');
+    const settled = settledFlag(query);
+    // The other way is open: a notification reaches the client.
+    await db.query("notify oneway, 'down'");
+    await waitUntil(() => (heard.includes('down') ? true : undefined), 'the notification through the open direction', { timeoutMs: 5_000 });
+    expect(settled()).toBe(false);
+    expect(await backend(db, pid)).toEqual({ state: 'idle' }); // the query never reached PostgreSQL
+
+    proxy.pass();
+    expect((await within(query, 5_000, 'the held query')).rows).toEqual([{ answer: 42 }]);
+
+    // A client that gives up behind it: its close is held too, and the backend lives on until it heals.
+    proxy.blackhole('to-target');
+    (client as unknown as { connection: { stream: net.Socket } }).connection.stream.destroy();
+    await sleep(500);
+    expect(await backend(db, pid)).toEqual({ state: 'idle' });
+    proxy.pass();
+    await waitUntil(async () => ((await backend(db, pid)) === undefined ? true : undefined), `backend ${pid} should end`, { timeoutMs: 5_000 });
+  });
+});
+
+test('a one-way blackhole from the target lets PostgreSQL run what the client sends, and holds every answer and notification', async ({ db, network }) => {
+  await db.query('create table public.t (id int primary key)');
+  const proxy = await network.proxy();
+  await withClients(async (connect) => {
+    const client = await connect(proxy.url);
+    const heard = await listen(client, 'oneway');
+
+    proxy.blackhole('from-target');
+    const insert = client.query('insert into public.t values (1)');
+    const settled = settledFlag(insert);
+    // The insert reached the server and committed; its answer didn't come back.
+    await waitUntil(async () => ((await db.query('select 1 from public.t where id = 1')).length === 1 ? true : undefined), 'the insert, run by PostgreSQL', {
+      timeoutMs: 5_000,
+    });
+    await db.query("notify oneway, 'held'");
+    await sleep(700);
+    expect(settled()).toBe(false);
+    expect(heard).toEqual([]);
+
+    proxy.pass();
+    await within(insert, 5_000, 'the held answer');
+    await waitUntil(() => (heard.includes('held') ? true : undefined), 'the held notification', { timeoutMs: 5_000 });
+  });
+});
+
+test('a mode set on open connections only leaves new ones to the proxy\'s mode', async ({ network }) => {
+  const proxy = await network.proxy();
+  await withClients(async (connect) => {
+    const old = await connect(proxy.url);
+    proxy.blackhole('from-target', { openOnly: true });
+    expect(proxy.mode).toBe('pass');
+    const held = old.query('select 1');
+    const settled = settledFlag(held);
+    const fresh = await connect(proxy.url, { connectionTimeoutMillis: 5_000 });
+    expect((await within(fresh.query<{ two: number }>('select 2 as two'), 5_000, 'the new connection')).rows).toEqual([{ two: 2 }]);
+    expect(settled()).toBe(false);
+    proxy.pass();
+    await within(held, 5_000, 'the query held on the old connection');
+  });
+});
+
 test('each proxy has its own mode', async ({ network }) => {
   const a = await network.proxy({ name: 'a' });
   const b = await network.proxy({ name: 'b' });
