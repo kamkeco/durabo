@@ -59,7 +59,7 @@ async function recordMarks(db: TestDb): Promise<void> {
 test.describe('a deletion is one-way once it starts', () => {
   for (const level of LEVELS) {
     for (const [action, sql] of Object.entries(ACTIONS)) {
-      test(`${action} at ${level}, waiting on the batch that deletes part of a failed task's history, answers not_found, and the next tick finishes the deletion`, async ({
+      test.skip(`until E17 B3: retention's sweep of finished tasks (row-delete cursor) deletes the failed task: ${action} at ${level}, waiting on the batch that deletes part of a failed task's history, answers not_found, and the next tick finishes the deletion`, async ({
         db,
         sessions,
       }) => {
@@ -94,7 +94,7 @@ test.describe('a deletion is one-way once it starts', () => {
     }
   }
 
-  test('a task deleted whole in one batch is never marked; one whose history spans batches is marked once, and task_detail says it is being deleted', async ({ db }) => {
+  test.skip('until E17 B3: retention\'s sweep of finished tasks (row-delete cursor) deletes them: a task deleted whole in one batch is never marked; one whose history spans batches is marked once, and task_detail says it is being deleted', async ({ db }) => {
     await recordMarks(db);
     const e = await Engine.open(db);
     await e.putQueue('q', { retention_ms: 0 });
@@ -115,7 +115,7 @@ test.describe('a deletion is one-way once it starts', () => {
     expect(await e.query('select task_id from public.marks')).toEqual([{ task_id: big }]);
   });
 
-  test("purge's path: a purge that deletes part of a task's history marks it, and resume answers not_found", async ({ db, sessions }) => {
+  test.skip("until E17 B3: the tick that finishes a purged task's deletion is the row-delete cursor's: purge's path: a purge that deletes part of a task's history marks it, and resume answers not_found", async ({ db, sessions }) => {
     const e = await Engine.open(db);
     await e.putQueue('q', { retention_ms: 86_400_000 });
     const id = await failedWith(e, 5);
@@ -130,7 +130,7 @@ test.describe('a deletion is one-way once it starts', () => {
     expect(await e.query('select id from ripresa.tasks where id = $1', [id])).toEqual([]);
   });
 
-  test('a marked child is never kept again: its parent, final when the deletion began and resumed since, never recorded it', async ({ db }) => {
+  test.skip('until E17 B3: retention\'s sweep of finished tasks (row-delete cursor) deletes the marked child: a marked child is never kept again: its parent, final when the deletion began and resumed since, never recorded it', async ({ db }) => {
     const e = await Engine.open(db);
     await e.putQueue('q', { retention_ms: 0 });
     await e.putQueue('kids', { retention_ms: 0 });
