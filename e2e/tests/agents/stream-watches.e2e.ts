@@ -189,4 +189,19 @@ test.describe("tick's stream_watches job", () => {
     }
     expect((await e.one<{ n: number }>('select count(*)::int as n from ripresa.stream_watches')).n).toBe(5000);
   });
+
+  test("job 100 is declared after the runner, holding its run as ripresa.tick_run; its line in tick comes after retention's and metrics', and its name isn't in tick_jobs()", async ({ db }) => {
+    const e = await Engine.open(db);
+    const src = (await e.one<{ s: string }>("select prosrc as s from pg_proc where oid = 'ripresa.tick_stream_watches(timestamptz, timestamptz, int)'::regprocedure")).s;
+    expect(src).toMatch(/\bv_run ripresa\.tick_run;/);
+    expect(src).not.toMatch(/\bv_run record\b/);
+    const tick = (await e.one<{ s: string }>("select prosrc as s from pg_proc where oid = 'ripresa_v1.tick(uuid, int)'::regprocedure")).s;
+    const at = (job: string) => tick.indexOf(`'${job}'`);
+    expect(at('stream_watches')).toBeGreaterThan(at('metrics'));
+    expect(at('metrics')).toBeGreaterThan(at('retention'));
+    expect(await e.one('select not (\'stream_watches\' = any (ripresa.tick_jobs())) as outside')).toEqual({ outside: true });
+    // Idle, the job reports its due time from its one probe, with no scope opened.
+    const { report } = await e.tick(60_000);
+    expect((report as TickReport).stream_watches).toMatchObject({ subxacts: 0, batches: 0, errors: 0, next_due_at: null });
+  });
 });

@@ -408,7 +408,7 @@ Every lock the engine takes is the two-key form `(1380536402, n)` (`ripresa.lock
 | 70 | the migration lock, session level, held by a migration client for its whole run (section "Upgrades and history (E17)") | E17 |
 | 71 | the maintenance lock, session level, held by the owner's maintenance loop for each pass and by a migration client for its whole run | E17 |
 | 60–99 | | E11, E17 (70–79), E18, E20, in that order of blocks |
-| 100–109 | 100 `stream_watches` (expired stream watches; runs after `retention`, opens no exception scope, and isn't in `tick_jobs()`'s shares) | E22 |
+| 100–109 | 100 `stream_watches` (expired stream watches, `450_tick_agents.sql`; runs after `retention` and `metrics`, opens no exception scope, and isn't in `tick_jobs()`'s shares) | E22 |
 
 Collision risk: advisory locks are database-wide, so an application that takes a two-key lock with first key 1380536402 makes the job with that number skip while it holds it. Nothing breaks (the job runs on a later call) and nothing is silent (`skipped`), but the application should pick another first key. One-key (`bigint`) locks never collide with these: PostgreSQL keeps the two forms apart.
 
@@ -1187,7 +1187,8 @@ and `otelSpanID` (with `otelTraceSampled` false for a non-recording one), as [ob
 > task's logs and stream with the rest of its history (section 8, **Retention**). Design,
 > alternatives and measurements: [agents](agents.md); decisions: ADR 0013; models:
 > `specs/AgentBudget.tla`, `specs/StreamCursor.tla`. Files `320`–`349` (`320_logs.sql`,
-> `330_streams.sql`); `decide` is in `510_mailboxes.sql`. Built: `RP003`'s CONSTRAINT field also
+> `330_streams.sql`) and `450_tick_agents.sql` (E22's tick jobs, after the runner's types);
+> `decide` is in `510_mailboxes.sql`. Built: `RP003`'s CONSTRAINT field also
 > names `max_log_entries` and `max_task_logs`; section 5's engine kinds include `log` (`{"from",
 > "count"}`, written by `log_append` only; `put_checkpoint` still writes `step` only); section 8's
 > job 100, `stream_watches`; section "Notifications"'s `configure_notifications` takes and returns
