@@ -295,6 +295,10 @@ test.describe("a batch of tick's E06 jobs writes at most 300 rows", () => {
        select ${id(5, '2')}, ${id(4, '2')}, array[${id(7, '1')}], $1::timestamptz + interval '1 millisecond'`,
       [T0],
     );
+    // E17's history layout: the cascade finds a final parent by its ripresa.final_parents row, which
+    // the move writes; these parents were written in place, so their rows are added here.
+    await e.query(`insert into ripresa.final_parents (task_id, finished_at)
+                   select id, finished_at from ripresa.tasks where cascade_pending and state in ('succeeded', 'failed', 'cancelled')`);
     // One batch, its budget spent: 200 + 50 + 48 entries and the older row's update.
     const call = await measured<Job>(e, SPENT_SQL);
     expect(call.rows[0]!.r).toMatchObject({ cancelled: 50, parents_done: 50, queued: 48, errors: 0, quarantined: 0, more: true });
@@ -335,6 +339,9 @@ test.describe("a batch of tick's E06 jobs writes at most 300 rows", () => {
        from generate_series(1, 50) as g`,
       [T0],
     );
+    // E17's history layout: the parent written in place gets the ripresa.final_parents row the move writes.
+    await e.query(`insert into ripresa.final_parents (task_id, finished_at)
+                   select id, finished_at from ripresa.tasks where cascade_pending and state in ('succeeded', 'failed', 'cancelled')`);
     const bad = (await e.one<{ id: string }>(`select ${id(2, '1')} as id`)).id;
     await db.query(`create function public.no_cancel() returns trigger language plpgsql as $$
       begin raise exception 'injected cancel fault'; end $$`);
