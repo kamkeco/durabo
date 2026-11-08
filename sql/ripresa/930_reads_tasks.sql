@@ -69,11 +69,52 @@ declare
   v_scan int;
   i int;
   j int;
+  v_final boolean := false;
+  v_failed int;
+  v_cancelled int;
 begin
   for i in 1 .. 9 loop
     j := v_order[i];
     v_state := v_states[j];
     continue when v_state = 'running' and not p_running;
+    -- Final tasks over both places (E17, P1; L2-B2r, item 2), all three counts in one pass, when
+    -- failed's turn comes, on their three shares: the live ones by tasks_finished first (a final
+    -- task leaves ripresa.tasks in its final transaction, so they are few), then the finished
+    -- tables by id, newest first, whose only indexes are id and parent_id (B, "Partitions and
+    -- reads"), so each row's state and queue are checked as it is read and every entry read counts
+    -- against the shares, once for all three, as the running set's do against its share.
+    continue when v_state in ('cancelled', 'finished') and v_final;
+    if v_state = 'failed' then
+      v_share := v_left / v_todo * 3;
+      v_todo := v_todo - 3;
+      v_final := true;
+      if p_queue is null then
+        select count(*), count(*), count(*) filter (where x.state = 'failed'), count(*) filter (where x.state = 'cancelled')
+        into v_scan, v_n, v_failed, v_cancelled from (
+          (select t.state from ripresa.tasks as t where t.state in ('succeeded', 'failed', 'cancelled'))
+          union all (select t.state from ripresa.cli_finished_rows as t order by t.id desc)
+          limit least(v_share, 2147483646) + 1) as x;
+      else
+        select count(*), count(*) filter (where x.queue = p_queue),
+               count(*) filter (where x.queue = p_queue and x.state = 'failed'),
+               count(*) filter (where x.queue = p_queue and x.state = 'cancelled')
+        into v_scan, v_n, v_failed, v_cancelled from (
+          (select t.state, t.queue from ripresa.tasks as t
+           where t.state in ('succeeded', 'failed', 'cancelled') and t.queue = p_queue)
+          union all (select t.state, t.queue from ripresa.cli_finished_rows as t order by t.id desc)
+          limit least(v_share, 2147483646) + 1) as x;
+      end if;
+      v_counts[7] := least(v_failed, p_cap);
+      v_capped[7] := v_failed > p_cap or v_scan > v_share;
+      v_counts[8] := least(v_cancelled, p_cap);
+      v_capped[8] := v_cancelled > p_cap or v_scan > v_share;
+      -- The pass's entries are finished's read (failed and cancelled read none of their own).
+      v_counts[9] := least(v_n, p_cap, v_share);
+      v_capped[9] := v_n > p_cap or v_scan > v_share;
+      v_read[9] := v_scan;
+      v_left := greatest(v_left - least(v_scan, v_share), 0);
+      continue;
+    end if;
     v_share := v_left / v_todo;
     v_limit := least(p_cap, v_share) + 1;
     v_todo := v_todo - 1;
@@ -92,14 +133,6 @@ begin
     elsif v_state = 'running' then
       select count(*) filter (where x.queue = p_queue), count(*) into v_n, v_scan from (
         select t.queue from ripresa.tasks as t where t.state = 'running' limit least(v_share, 2147483646) + 1) as x;
-    elsif v_state = 'finished' and p_queue is null then
-      select count(*) into v_n from (
-        select 1 from ripresa.tasks as t
-        where t.state in ('succeeded', 'failed', 'cancelled') limit v_limit) as x;
-    elsif v_state = 'finished' then
-      select count(*) into v_n from (
-        select 1 from ripresa.tasks as t
-        where t.state in ('succeeded', 'failed', 'cancelled') and t.queue = p_queue limit v_limit) as x;
     elsif p_queue is null then
       -- The literal list proves tasks_listed's predicate whatever v_state is, so a generic plan
       -- uses the index too.

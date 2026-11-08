@@ -113,11 +113,25 @@ test('task_counts counts each state to at least 1,111 when all nine are over the
     await enqueueMany(s, queue, n);
     await s.query(`update ripresa.tasks set ${set} where queue = $1`, [queue]);
   }
-  await s.query('vacuum analyze ripresa.tasks');
+  // Succeeded ones too, so the final tasks, which have moved to the finished tables (E17), are more
+  // than their three shares.
+  await enqueueMany(s, 'n6s', n);
+  await s.query("update ripresa.tasks set state = 'succeeded', result = '{}', finished_at = now(), expire_at = now() + interval '7 days' where queue = 'n6s'");
+  expect((await s.query<{ n: number }>("select count(*)::int as n from ripresa.cli_finished_rows")).rows[0]?.n).toBe(3 * n);
+  await s.query('vacuum analyze ripresa.tasks, ripresa.finished');
   const counts = (await s.query<{ state: string; count: number; capped: boolean }>('select * from ripresa_v1.task_counts(null, 10000)')).rows;
-  // The review's numbers: running and quarantined to 1,111, the other seven to 1,110.
-  expect(counts.filter((c) => !c.capped || c.count < 1_111), JSON.stringify(counts)).toEqual([]);
-  expect(counts.reduce((sum, c) => sum + c.count, 0)).toBeLessThanOrEqual(BUDGET);
+  // The review's numbers for the live states: running and quarantined to 1,111, the others to
+  // 1,110 or more. The final states are counted in one pass over both places on their three shares
+  // (L2-B2r): finished counts what the pass read, at least 3,330, failed and cancelled what of it
+  // was theirs, so each is capped, but only their sum is bounded below.
+  const live = counts.filter((c) => !['failed', 'cancelled', 'finished'].includes(c.state));
+  expect(live.filter((c) => !c.capped || c.count < 1_110), JSON.stringify(counts)).toEqual([]);
+  const of = (state: string) => counts.find((c) => c.state === state)!;
+  expect({ finished: of('finished').capped, failed: of('failed').capped, cancelled: of('cancelled').capped }, JSON.stringify(counts)).toEqual({ finished: true, failed: true, cancelled: true });
+  expect(of('finished').count, JSON.stringify(counts)).toBeGreaterThanOrEqual(3_330);
+  expect(of('failed').count + of('cancelled').count).toBeLessThanOrEqual(of('finished').count);
+  // failed and cancelled are counted within finished's entries.
+  expect(counts.filter((c) => c.state !== 'failed' && c.state !== 'cancelled').reduce((sum, c) => sum + c.count, 0)).toBeLessThanOrEqual(BUDGET);
   expect(await entriesRead(s, 'select * from ripresa_v1.task_counts(null, 10000)')).toBeLessThanOrEqual(BUDGET + 9);
 });
 

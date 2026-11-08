@@ -157,6 +157,8 @@ const ALLOW = {
       ['create or replace function ripresa.history_task_out(p_task ripresa.tasks, p_bucket_at timestamptz, p_bucket bigint, p_row_delete boolean) returns void language plpgsql as %L', 'v_body text'],
       ['create or replace function ripresa.history_task_back(p_id uuid, p_overflow boolean) returns void language plpgsql as %L', 'v_body text'],
       ['create or replace function ripresa.history_locate(p_id uuid, p_share boolean, out o_task ripresa.tasks, out o_bucket bigint, out o_bucket_at timestamptz) language plpgsql as %L', 'v_body text'],
+      // The operator reads' lookup of a finished task (L2-B2r, item 2): a read, no lock.
+      ['create or replace function ripresa.history_read(p_id uuid, out o_task ripresa.tasks, out o_bucket bigint, out o_from bigint) language plpgsql stable as %L', 'v_body text'],
     ],
   },
   'ripresa.history_reset_entries()': {
@@ -180,6 +182,25 @@ const ALLOW = {
           ') as x limit 1',
         'v_part text',
         'v_from_part text',
+      ],
+    ],
+  },
+  'ripresa_v1.task_detail(uuid)': {
+    why: "a finished task's last 20 attempts and its checkpoints' count, from the partitions of finished_attempts and finished_checkpoints its bucket and history_from name (sql/ripresa/932_reads_task_detail.sql)",
+    templates: [
+      [
+        "select to_jsonb(array(select jsonb_build_object('epoch', a.epoch, 'worker_id', a.worker_id, 'started_at', ripresa.iso(a.started_at), 'ended_at', ripresa.iso(a.ended_at), 'outcome', a.outcome, 'error_type', a.error ->> 'type', 'error_message', left(a.error ->> 'message', 500))" +
+          ' from (select a.task_id, a.epoch, a.worker_id, a.started_at, a.ended_at, a.outcome, a.error from ripresa.attempts as a' +
+          ' union all select a.task_id, a.epoch, a.worker_id, a.started_at, a.ended_at, a.outcome, a.error from ripresa.%I as a' +
+          ' union all select a.task_id, a.epoch, a.worker_id, a.started_at, a.ended_at, a.outcome, a.error from ripresa.%I as a where $2)' +
+          ' as a where a.task_id = $1 order by a.task_id desc, a.epoch desc limit 20)),' +
+          ' (select count(*) from (select 1 from (select c.task_id from ripresa.checkpoints as c' +
+          ' union all select c.task_id from ripresa.%I as c' +
+          ' union all select c.task_id from ripresa.%I as c where $2) as c where c.task_id = $1 limit 1001) as x)',
+        'v_attempts_part text',
+        'v_attempts_from text',
+        'v_checkpoints_part text',
+        'v_checkpoints_from text',
       ],
     ],
   },

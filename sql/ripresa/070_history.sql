@@ -438,6 +438,12 @@ create function ripresa.history_locate(p_id uuid, p_share boolean, out o_task ri
 language plpgsql
 as $$ begin end $$;
 
+-- A finished task as a ripresa.tasks row, read without a lock (the operator reads': B2r, item 2),
+-- with its bucket (0: the overflow table) and history_from; NULLs when it is in neither table.
+create function ripresa.history_read(p_id uuid, out o_task ripresa.tasks, out o_bucket bigint, out o_from bigint)
+language plpgsql stable
+as $$ begin end $$;
+
 -- A relation's name with its schema, whatever the search_path: the bodies history_compile writes
 -- run under the caller's.
 create function ripresa.history_name(p_rel regclass) returns text
@@ -448,7 +454,7 @@ as $$
   where c.oid = p_rel
 $$;
 
--- Writes the five functions above for the members and columns there are now.
+-- Writes the six functions above for the members and columns there are now.
 create function ripresa.history_compile() returns void
 language plpgsql
 as $$
@@ -550,6 +556,23 @@ begin
   end if;
 end$b$, v_from);
   execute format('create or replace function ripresa.history_locate(p_id uuid, p_share boolean, out o_task ripresa.tasks, out o_bucket bigint, out o_bucket_at timestamptz) language plpgsql as %L', v_body);
+
+  -- One statement over both finished tables, so one snapshot sees the task in at most one.
+  v_body := format($b$declare
+  v_r record;
+begin
+  select x.task, x.bucket, x.history_from into v_r from (
+    select row(%1$s)::ripresa.tasks as task, f.bucket, f.history_from from ripresa.finished as f where f.id = p_id
+    union all
+    select row(%1$s)::ripresa.tasks, f.bucket, f.history_from from ripresa.finished_overflow as f where f.id = p_id
+  ) as x limit 1;
+  if found then
+    o_task := v_r.task;
+    o_bucket := v_r.bucket;
+    o_from := v_r.history_from;
+  end if;
+end$b$, v_from);
+  execute format('create or replace function ripresa.history_read(p_id uuid, out o_task ripresa.tasks, out o_bucket bigint, out o_from bigint) language plpgsql stable as %L', v_body);
 end $$;
 
 -- Where a final task goes (P1, step 3): the open bucket holding p_expire_at, else the first open one
@@ -728,9 +751,11 @@ end $$;
 -- ripresa.finished's and the overflow table's columns, and their indexes.
 select ripresa.history_mirror();
 create index finished_id on ripresa.finished (id);
-create index finished_parent on ripresa.finished (parent_id);
+-- A parent's children by id, as the operator reads list them (931_reads_task_pages.sql, B2r): the
+-- id rides in the parent_id index, so the finished tables keep two indexes (the read cap's).
+create index finished_parent on ripresa.finished (parent_id, id);
 alter table ripresa.finished_overflow add primary key (id);
-create index finished_overflow_parent on ripresa.finished_overflow (parent_id);
+create index finished_overflow_parent on ripresa.finished_overflow (parent_id, id);
 
 -- The first two members; E06's messages and wait results join in 500_waits.sql, E22's five with
 -- E22's engine. Checkpoints by seq; attempts by epoch, last: the move stops at the first member it

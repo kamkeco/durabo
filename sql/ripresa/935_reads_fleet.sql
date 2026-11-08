@@ -28,6 +28,9 @@ as $$
                                'max_outstanding', p_queue.max_outstanding),
     'created_at', ripresa.iso(p_queue.created_at),
     'updated_at', ripresa.iso(p_queue.updated_at), 'counts', p_counts,
+    -- The live final tasks only (E17, L2-B2r): the finished tables have no queue index (B,
+    -- "Partitions and reads"), so a queue's oldest moved task can't be found by an index probe;
+    -- NULL once its final tasks have moved, until E18's per-queue metrics carry it.
     'oldest_finished_at', (select ripresa.iso(t.finished_at) from ripresa.tasks as t
                            where t.state in ('succeeded', 'failed', 'cancelled') and t.queue = p_queue.name
                            order by t.queue, t.finished_at, t.id limit 1))

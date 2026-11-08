@@ -101,6 +101,7 @@ test.describe('reads over both places', () => {
       checkpoints: { sql: 'select * from ripresa_v1.checkpoints($1)', f0: 28 },
       recorded_response: { sql: "select * from ripresa.recorded_response($1, 1, gen_random_uuid(), 'complete', '\\x00'::bytea, null, '{}'::jsonb)", f0: 28 },
       wait_results: { sql: 'select * from ripresa_v1.wait_results($1, 0)', f0: 29 },
+      task_detail: { sql: 'select ripresa_v1.task_detail($1)', f0: 52 },
     };
     const measure = async () => {
       const p = await partitions(e);
@@ -129,6 +130,7 @@ test.describe('reads over both places', () => {
     }
     // OI-15's read names its partitions (round 4's third change): never finished_attempts' parent.
     expect(a.parents.recorded_response).toEqual([]);
+    expect(a.parents.task_detail).toEqual([]);
   });
 
   test('a recorded response is found in the partition history_from names while a keep-move is under way', async ({ db }) => {
