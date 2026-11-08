@@ -24,14 +24,14 @@ line_re='^([0-9a-f]{64}) [ *](.+)$'
 odd=$(find . -name "*$nl*")
 [ -z "$odd" ] || fail "a name in $dir holds a newline"
 odd=$(find . -mindepth 1 -maxdepth 1 ! -type d | sed 's|^\./||')
-[ -z "$odd" ] || fail "${odd%%$nl*} isn't an artifact's directory"
+[ -z "$odd" ] || fail "${odd%%"$nl"*} isn't an artifact's directory"
 
 out=
 artifacts=$(find . -mindepth 1 -maxdepth 1 -type d | sed 's|^\./||' | sort)
 while IFS= read -r artifact; do
   [ -n "$artifact" ] || continue
   odd=$(find "$artifact" -mindepth 1 ! -type f ! -type d)
-  [ -z "$odd" ] || fail "${odd%%$nl*} isn't a regular file (a symlink, say)"
+  [ -z "$odd" ] || fail "${odd%%"$nl"*} isn't a regular file (a symlink, say)"
   [ -f "$artifact/SHA256SUMS" ] || fail "$artifact has no SHA256SUMS to say what its job built"
 
   # The list's names, normalized ("./" and a binary-mode "*" dropped) and checked for safety.
@@ -52,11 +52,11 @@ while IFS= read -r artifact; do
   present=$(cd "$artifact" && find . -type f ! -path ./SHA256SUMS | sed 's|^\./||' | sort)
 
   twice=$(printf '%s\n' "$listed" | uniq -d)
-  [ -z "$twice" ] || fail "$artifact/${twice%%$nl*} is listed twice in its job's SHA256SUMS"
+  [ -z "$twice" ] || fail "$artifact/${twice%%"$nl"*} is listed twice in its job's SHA256SUMS"
   extra=$(comm -13 <(printf '%s\n' "$listed") <(printf '%s\n' "$present") | sed '/^$/d')
-  [ -z "$extra" ] || fail "$artifact/${extra%%$nl*} isn't listed in its job's SHA256SUMS"
+  [ -z "$extra" ] || fail "$artifact/${extra%%"$nl"*} isn't listed in its job's SHA256SUMS"
   missing=$(comm -23 <(printf '%s\n' "$listed") <(printf '%s\n' "$present") | sed '/^$/d')
-  [ -z "$missing" ] || fail "$artifact/${missing%%$nl*} is listed in its job's SHA256SUMS but isn't there"
+  [ -z "$missing" ] || fail "$artifact/${missing%%"$nl"*} is listed in its job's SHA256SUMS but isn't there"
 
   while IFS= read -r line; do
     [ -n "$line" ] || continue
