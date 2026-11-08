@@ -61,6 +61,15 @@ that goes with its task.
   the shared lock table on a cold, custom-planned read (24 to 31 of 40 to 47 on 17 at six
   partitions; a long-lived session's generic plan of the lookup takes 17), which the benchmark
   measures.
+- The move runs as triggers on the final `UPDATE` of `ripresa.tasks` (as built: the deferral of
+  `tasks_final_moved` before it, the move as the last `AFTER ROW UPDATE` trigger by name), not as a
+  call in each writer: every final transition, set-based or added later, moves its task after the
+  other triggers on the update have seen it; the move's statements are generated static functions
+  rebuilt at each install and upgrade, so it plans once a session and reads no catalog. Measured at
+  the bench gate: a completion reads 81 buffers against 44 on 0.1's layout (a final `fail` 82
+  against 46). Like any trigger it doesn't run for a superuser session with
+  `session_replication_role = replica`, which leaves the final row in `ripresa.tasks` for E18's
+  invariant M1 to report.
 - Retention policies are fixed when a task finishes: a change applies to tasks finishing afterwards.
   The bucket width is global, set by the longest retention and the cap, so a task goes with its
   bucket only when that is within its own queue's width of its expiry; a task whose bucket ends

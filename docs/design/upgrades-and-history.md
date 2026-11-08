@@ -1343,8 +1343,15 @@ each, every one with its e2e tests:
    `tasks_final_moved` with its `SECURITY DEFINER` function (D; round 3, B2). `050_tables.sql` and
    `060_constraints.sql`: `history_pending`, the stored sizes, the reservation's bucket, the
    constraints the finished tables mirror. The six foreign keys go (`050`, `430`, `500`).
-2. **The move (P1).** Every final transition and every resume (the statements that set
-   `expire_at` today): `200_claim.sql` (a claim fails a task past its deadline, `200:221-232`),
+2. **The move (P1).** Built as triggers on the final `UPDATE` of `ripresa.tasks` (round B1,
+   `070_history.sql`): a `BEFORE` trigger sets `tasks_final_moved` deferred (step 0), and the move
+   (steps 2 to 6) is the `AFTER ROW UPDATE` trigger whose name sorts last (`tasks_zz_final_move`;
+   a catalog test keeps it last), not a call in each writer: it covers every final transition,
+   set-based ones and other branches' included, every other trigger on the update fires before the
+   row leaves, and the nine writers below needn't change for it. Its statements are static
+   functions `history_compile` writes at every install and upgrade (round B2), so a final
+   transition runs no `EXECUTE` and reads no catalog. The writers, read and confirmed by the
+   build's tests: `200_claim.sql` (a claim fails a task past its deadline, `200:221-232`),
    `300_leases.sql` (the lease-owned transitions; LeaseCall answers from the finished row),
    `410_tick_running.sql` and `420_tick_deadlines.sql` (`tick`'s), `500_waits.sql` (the guard's
    marker, the keep rule over both places), `530_wait_jobs.sql` (E06's cascades),
@@ -1593,7 +1600,10 @@ TaskMove`, `--module BucketRetire`; what each models and leaves out is in
 Variables: per task, its row's place (`active`, `finished(b)`, gone) and its history rows' places.
 
 - **Finish(T)**, one transaction under T's row lock (`FOR UPDATE` of its active row, taken first, so
-  the transaction holds an xid before anything below):
+  the transaction holds an xid before anything below). As built, step 0 is a `BEFORE` trigger and
+  steps 2 to 6 the last `AFTER ROW UPDATE` trigger on the final `UPDATE` of step 1 (the build's
+  item 2): every final transition moves its task, set-based and future ones included, and E06's,
+  E07's, flow control's and E18's triggers see the update on the active row before it leaves:
   0. `SET CONSTRAINTS ripresa.tasks_final_moved DEFERRED` (B2, round 3: below), so a caller's
      `SET CONSTRAINTS ALL IMMEDIATE` can't make the check fire between step 1 and step 6;
   1. set the final state, `expire_at` and E18's provenance (`entered_by`, `entered_at`) on the
