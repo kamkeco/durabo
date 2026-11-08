@@ -14,6 +14,9 @@ export interface TaskRow {
   readonly failures: number;
   readonly max_attempts: number;
   readonly cancel_requested: boolean;
+  /** Lost leases, the recovery budget (revised OI-14): never counted in failures. */
+  readonly losses: number;
+  readonly max_losses: number;
 }
 
 /** Every effect a task recorded, in recording order, in every phase. */

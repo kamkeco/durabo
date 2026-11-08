@@ -71,7 +71,7 @@ test.describe('python sdk: handlers that outlive their lease', () => {
       expect(a.output()).toContain(`CRITICAL ripresa.worker: task ${id} (epoch 1): user code of this attempt is still running at its local lease deadline`);
 
       await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('succeeded');
-      expect(await taskRow(db, id)).toMatchObject({ result: 2, failures: 1 });
+      expect(await taskRow(db, id)).toMatchObject({ result: 2, failures: 0, losses: 1 });
       const old = await expectFenced(fx, id, b.pid);
       if (task === 'stuck_swallow') expect(old.map((e) => e.phase)).toContain('cancelled');
     });
@@ -142,10 +142,11 @@ test.describe('python sdk: handlers that outlive their lease', () => {
     expect(Number(lease.epoch)).toBe(1);
     expect(exitedBy + (await dbClockAheadAtMost(db))).toBeLessThan(lease.expires_at.getTime());
 
-    // Never released: B gets the task once the lease has expired, which counts as a failure.
+    // Never released: B gets the task once the lease has expired, which counts as a loss (the
+    // recovery budget, revised OI-14), not a failure.
     const b = await python.worker(ARGS, { name: 'worker-b' });
     await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('succeeded');
-    expect(await taskRow(db, id)).toMatchObject({ failures: 1, result: 2 });
+    expect(await taskRow(db, id)).toMatchObject({ failures: 0, losses: 1, result: 2 });
     await expectFenced(fx, id, b.pid);
   });
 
@@ -175,7 +176,7 @@ test.describe('python sdk: handlers that outlive their lease', () => {
     const b = await python.worker(ARGS, { name: 'worker-b' });
 
     await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('succeeded');
-    expect(await taskRow(db, id)).toMatchObject({ result: 2, failures: 1 });
+    expect(await taskRow(db, id)).toMatchObject({ result: 2, failures: 0, losses: 1 });
     const old = await expectFenced(fx, id, b.pid);
     expect(old.map((e) => e.phase)).toEqual(['start', 'cancelled']);
     // The handler ended, so nothing had to end the process.

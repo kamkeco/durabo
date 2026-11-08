@@ -178,6 +178,10 @@ class TaskInfo:
     enqueued_at: datetime | None
     finished_at: datetime | None
     cancel_requested: bool
+    # The recovery budget (revised OI-14): lost leases since the last reset, never counted in
+    # failures, and the bound snapshotted at enqueue. None from an engine without it.
+    losses: int | None = None
+    max_losses: int | None = None
 
     @classmethod
     def from_row(cls, row: Mapping[str, Any]) -> TaskInfo:
