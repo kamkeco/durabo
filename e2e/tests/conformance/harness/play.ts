@@ -6,6 +6,7 @@
 import type pg from 'pg';
 
 import type { FaultProxy, Network, Processes, TestDb, VirtualClock } from '../../../fixtures/index.ts';
+import { overBothPlaces, testViews } from '../../../support/invariants.ts';
 import { timestampText } from '../runners/protocol.ts';
 import { loadSignatures } from './calls.ts';
 import { type HoldPolicy, RunnerProcess, type RunnerEvent } from './driver.ts';
@@ -182,6 +183,10 @@ export async function play(scenario: Scenario, fx: PlayFixtures, options: PlayOp
   const events = new Map<string, RunnerEvent[]>();
 
   const session: pg.Client = await clock.session();
+  // E17's history layout: a finished task and its history have left ripresa.tasks and the members,
+  // so the suite's reads of them go through the test views over both places.
+  const views = await testViews(session);
+  const both = (sql: string): string => overBothPlaces(sql, views);
   await installTransitionLog(session);
   let now = await clock.set(scenario.clock);
   const target = new URL(db.url);
@@ -239,7 +244,7 @@ export async function play(scenario: Scenario, fx: PlayFixtures, options: PlayOp
     for (let more = true; more;) {
       more = false;
       const { rows } = await session.query<{ parent: string; name: string; child: string | null }>(
-        "select c.task_id::text as parent, c.name, c.value ->> 'task_id' as child from ripresa.checkpoints as c where c.kind = 'spawn' and c.task_id = any($1::uuid[]) order by c.task_id, c.seq",
+        both("select c.task_id::text as parent, c.name, c.value ->> 'task_id' as child from ripresa.checkpoints as c where c.kind = 'spawn' and c.task_id = any($1::uuid[]) order by c.task_id, c.seq"),
         [[...aliases.keys()]]);
       for (const r of rows) {
         if (r.child === null || aliases.has(r.child) || !aliases.has(r.parent)) continue;
@@ -261,7 +266,7 @@ export async function play(scenario: Scenario, fx: PlayFixtures, options: PlayOp
     }
   };
   const stateOf = async (id: string): Promise<string> => {
-    const { rows } = await session.query<{ state: string }>('select state from ripresa.tasks where id = $1', [id]);
+    const { rows } = await session.query<{ state: string }>(both('select state from ripresa.tasks where id = $1'), [id]);
     return rows[0]?.state ?? 'deleted';
   };
   /** A graceful stop: `stopped`, then exit code 0 (runner-protocol.md, "Commands"). */
@@ -697,14 +702,14 @@ export async function play(scenario: Scenario, fx: PlayFixtures, options: PlayOp
   // Long strings summarized (normalization.md, "Values", rule 5): a megabyte value is a length and a hash.
   const actual = summarizeLong(obj([['scenario', scenario.id], ['tasks', obj(tasks)]])) as JsonObject;
   const expectations = checkExpectations(scenario, actual);
-  const { rows: violations } = await session.query<{ rule: string; id: string }>(STATE_PREDICATES);
+  const { rows: violations } = await session.query<{ rule: string; id: string }>(both(STATE_PREDICATES));
   for (const v of violations) problems.push(`state predicate broken (T22): ${v.rule}, task ${aliases.get(v.id) ?? v.id}`);
   problems.push(...(await attemptRewrites(session, aliases)));
   for (const [alias, trace] of traces) {
     if (alias.startsWith('<')) problems.push(`calls the suite could not attribute to a task (${alias}): ${[...trace.producer, ...trace.worker].map(canonical).join('; ')}`);
   }
   // Every row is a task the script enqueued: a refused enqueue must leave none.
-  const { rows: stray } = await session.query<{ id: string }>('select id from ripresa.tasks');
+  const { rows: stray } = await session.query<{ id: string }>(both('select id from ripresa.tasks'));
   for (const { id } of stray) if (!aliases.has(id)) problems.push(`task ${id} exists, but no enqueue the script made returned it, and no spawn checkpoint names it`);
   for (const [label, list] of events) problems.push(...auditEvents(scenario, label, list, aliases));
   // When each attempt's handler_done reached the suite, by task@epoch as the audit names it (review 3 N2).
