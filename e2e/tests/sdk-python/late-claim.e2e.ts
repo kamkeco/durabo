@@ -54,7 +54,7 @@ test.describe('python sdk: late claims', () => {
       const effects = await taskEffects(fx, id);
       expect(effects.filter((e) => e.pid === a.pid)).toEqual([]);
       expect(effects.map((e) => `${e.phase}@${e.attempt}/${e.pid}`)).toEqual([`start@2/${b.pid}`]);
-      expect(await taskRow(db, id)).toMatchObject({ state: 'succeeded', result: 2, failures: 1 });
+      expect(await taskRow(db, id)).toMatchObject({ state: 'succeeded', result: 2, failures: 0, losses: 1 });
       expect(a.running).toBe(true);
     });
   }

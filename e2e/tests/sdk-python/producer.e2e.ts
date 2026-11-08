@@ -210,6 +210,8 @@ test.describe('python sdk: producers', () => {
       timeout: true,
       cancel: 'cancelled',
       cancelled_state: 'cancelled',
+      // TaskInfo reports the recovery budget beside the attempts (revised OI-14).
+      counters: { failures: 0, max_attempts: 5, losses: 0, max_losses: 10 },
       result_after_cancel: 'TaskCancelled',
     });
   });

@@ -82,9 +82,9 @@ engine's value profile ([the Python SDK's durable API](../reference/python-sdk.m
   checkpointed too, and a replay raises it again without running `fn`, so `except` takes the same
   branch every time. A failure that ends the handler fails the attempt, and the task's retry runs
   the step again.
-- **Attempts.** A task's `max_attempts` counts failed attempts and lost leases; sleeping, waiting and
-  a graceful release cost nothing
-  ([a lost lease counts as a failure, up to max_attempts](../../../e2e/tests/engine/retries.e2e.ts),
+- **Attempts.** A task's `max_attempts` counts failed attempts only; a lost lease is charged to the
+  recovery budget (`max_losses`) instead, and sleeping, waiting and a graceful release cost nothing
+  ([a lost lease charges losses, never failures: max_attempts 1 with retry none runs again](../../../e2e/tests/engine/recovery.e2e.ts),
   [release and sleep use up no attempts](../../../e2e/tests/engine/retries.e2e.ts)). Raise
   `ripresa.NonRetryable` to fail a task at once.
 - **Names.** A step is identified by its place in the workflow, not only its name: a name may repeat

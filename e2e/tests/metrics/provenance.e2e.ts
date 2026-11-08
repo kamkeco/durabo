@@ -105,7 +105,21 @@ test.describe('provenance', () => {
     const l = await e.claimOne();
     await e.advance(10_001);
     await e.tick();
-    expect(await provenance(e, id)).toMatchObject({ entered: 'lost', entered_at: e.now, failures: 1, error_type: 'lease_expired' });
+    // Charged to the recovery budget, never to failures (revised OI-14).
+    expect(await provenance(e, id)).toMatchObject({ entered: 'lost', entered_at: e.now, failures: 0, error_type: 'lease_expired' });
+    expect(await attempt(e, l)).toMatchObject({ outcome: 'lost', ended_at: e.now });
+  });
+
+  test('a lost lease that exhausts the recovery budget is lost too, into quarantine', async ({ db }) => {
+    const e = await Engine.open(db);
+    await e.putQueue('q', { default_max_losses: 1 });
+    const id = await e.enqueue('q', 'job', {});
+    const l = await e.claimOne();
+    await e.advance(10_001);
+    await e.tick();
+    expect(await provenance(e, id)).toMatchObject({
+      state: 'quarantined', entered: 'lost', entered_at: e.now, failures: 0, error_type: 'recovery_budget_exhausted',
+    });
     expect(await attempt(e, l)).toMatchObject({ outcome: 'lost', ended_at: e.now });
   });
 

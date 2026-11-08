@@ -19,7 +19,7 @@ const ERROR = { type: 'Boom', message: 'em-5a1e' };
 const MARKERS = ['pk-5a1e', 'pv-5a1e', 'hk-5a1e', 'hv-5a1e', 'rk-5a1e', 'rv-5a1e', 'em-5a1e', 'ik-5a1e'];
 
 /** A list item's published fields (docs/cli.md, "tasks list"; the contract's list_tasks). */
-const ITEM = ['cancel_requested', 'enqueued_at', 'epoch', 'error_type', 'failures', 'finished_at', 'max_attempts', 'parent_id',
+const ITEM = ['cancel_requested', 'enqueued_at', 'epoch', 'error_type', 'failures', 'finished_at', 'losses', 'max_attempts', 'parent_id',
   'priority', 'queue', 'run_at', 'started_at', 'state', 'task', 'task_id', 'version'];
 const STATES = ['scheduled', 'ready', 'held', 'running', 'waiting', 'quarantined', 'succeeded', 'failed', 'cancelled'];
 

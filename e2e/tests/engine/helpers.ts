@@ -51,6 +51,9 @@ export interface TaskRow {
   enqueued_at: Date;
   finished_at: Date | null;
   cancel_requested: boolean;
+  /** The recovery budget (revised OI-14): lost leases since the last reset, and its bound. */
+  losses: number;
+  max_losses: number;
 }
 
 export interface PgError {

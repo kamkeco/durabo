@@ -102,12 +102,16 @@ finish, or its task is cancelled. A wait with no deadline that nothing satisfies
 - [a parent waiting for all of its children suspends, and gets their results in spawn order](../../e2e/tests/waits/children.e2e.ts)
 - [cancelling the root of a 10,000-level chain cancels every level, iteratively](../../e2e/tests/waits/cascade.e2e.ts)
 
-### G6 · Budget: only failures and lost leases use up attempts
+### G6 · Budget: only failures use up attempts
 
-A task's `max_attempts` counts failed attempts and lost leases. Sleeping, waiting and being
-released (a graceful shutdown) cost nothing.
+A task's `max_attempts` counts failed attempts only. A lost lease (a dead worker, a database
+restart or failover) is charged to a separate recovery budget, `max_losses` (10 by default), and
+retried after its own short backoff whatever the retry policy, so `max_attempts=1` with no retries
+still survives one; a task that loses its lease `max_losses` times is quarantined. Sleeping, waiting
+and being released (a graceful shutdown) cost nothing.
 
-- [a lost lease counts as a failure, up to max_attempts](../../e2e/tests/engine/retries.e2e.ts)
+- [a lost lease charges losses, never failures: max_attempts 1 with retry none runs again](../../e2e/tests/engine/recovery.e2e.ts)
+- [the recovery backoff is its own fixed schedule (at once, 1 s, 10 s, then 60 s), and its exhaustion quarantines](../../e2e/tests/engine/recovery.e2e.ts)
 - [release and sleep use up no attempts](../../e2e/tests/engine/retries.e2e.ts)
 
 ### G7 · Limits: concurrency slots are never over-allocated or leaked
@@ -124,8 +128,8 @@ the lost lease (G3).
 
 A committed task is handed to handlers, and retried, until it finishes or its budget runs out.
 Recorded results are written once; side effects are at least once. That isn't a promise that each
-attempt runs your handler: a claim whose reply is lost uses an attempt without running anything, so
-a budget can run out before any handler ran.
+attempt runs your handler: a claim whose reply is lost uses one loss of the recovery budget (never
+an attempt) without running anything, so that budget can run out before any handler ran.
 
 - [seeded: whatever the engine accepts, claims, transitions and tick process](../../e2e/tests/engine/generative.e2e.ts)
 - [each call that ends an attempt answers a repeat with its original response, and changes nothing](../../e2e/tests/engine/replies.e2e.ts)
@@ -147,11 +151,12 @@ a budget can run out before any handler ran.
   Ripresa's overlap is zero, provided the handler can be interrupted
   ([a hanging renew: the local deadline aborts the handler before the lease expires](../../e2e/tests/sdk-python/fencing.e2e.ts)).
   Code that blocks where the SDK can't interrupt it runs on, and the SDK then ends the process.
-- **A lost reply still costs an attempt.** A worker that dies after its claim commits and before it
+- **A lost reply still costs a loss.** A worker that dies after its claim commits and before it
   reads the rows leaves tasks running under leases nobody holds: they're reaped when the leases
-  expire, as failures. A long database outage does the same to every running task, which can fail
-  tasks on their last attempt that did nothing wrong (the planned recovery budget, OI-14, will count
-  such losses separately).
+  expire, and each loss is charged to the task's recovery budget. A long database outage does the
+  same to every running task: no attempt is used, and each task runs again at once
+  ([a database restart: every lease expires while every worker is gone, and no task uses an attempt](../../e2e/tests/engine/recovery.e2e.ts)),
+  but a task whose lease is lost `max_losses` times is quarantined.
 - **Failover to an asynchronous standby loses what wasn't replicated.** An acknowledged enqueue can
   vanish and never run, a completed task can run again, a checkpoint can be lost and its step run
   again. None of the guarantees holds for that window. Use synchronous replication wherever an

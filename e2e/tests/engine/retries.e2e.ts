@@ -98,13 +98,14 @@ test.describe('retries', () => {
       if (delay === 0) readyAtOnce++;
     }
 
-    // The second failure is a lost lease, which tick reaps through the same policy. Tick promotes
-    // every retry that wasn't ready at once.
+    // Then a run deadline, which tick fails through the same policy (a lost lease uses the recovery
+    // backoff instead, revised OI-14). Tick promotes every retry that wasn't ready at once.
     await e.advance(1000);
     expect((await e.tick()).report.promote).toMatchObject({ promoted: tasks - readyAtOnce, quarantined: 0, errors: 0 });
-    expect(await e.claim('q', { limit: 1000, leaseMs: 1000 })).toHaveLength(tasks);
+    await e.query(`update ripresa.tasks set run_ms = 1000`);
+    expect(await e.claim('q', { limit: 1000, leaseMs: 60_000 })).toHaveLength(tasks);
     await e.advance(1000);
-    expect((await e.tick()).report.running).toMatchObject({ reaped: tasks, quarantined: 0, errors: 0 });
+    expect((await e.tick()).report.running).toMatchObject({ deadline_run: tasks, quarantined: 0, errors: 0 });
     const states = await e.query<{ state: string; failures: number; n: string }>(
       'select state, failures, count(*) as n from ripresa.tasks group by state, failures',
     );
@@ -124,25 +125,6 @@ test.describe('retries', () => {
     expect(await e.fail(byId.get(none)!)).toEqual({ status: 'failed', retry_at: null });
     expect(await e.task(fatal)).toMatchObject({ state: 'failed', failures: 1, error: { type: 'Fatal', detail: [1] } });
     expect(await e.task(none)).toMatchObject({ state: 'failed', failures: 1 });
-  });
-
-  test('a lost lease counts as a failure, up to max_attempts', async ({ db }) => {
-    const e = await Engine.open(db);
-    const id = await e.enqueue('q', 'job', {}, { max_attempts: 2, retry: { kind: 'fixed', delay_ms: 0 } });
-
-    await e.claimOne('q', { leaseMs: 1000 });
-    await e.advance(1000);
-    expect((await e.tick()).report.running).toMatchObject({ reaped: 1 });
-    expect(await e.task(id)).toMatchObject({ state: 'ready', failures: 1, error: { type: 'lease_expired' } });
-
-    await e.claimOne('q', { leaseMs: 1000 });
-    await e.advance(1000);
-    await e.tick();
-    expect(await e.task(id)).toMatchObject({ state: 'failed', failures: 2, epoch: '2' });
-    expect(await e.attempts(id)).toEqual([
-      { epoch: '1', outcome: 'lost', worker_id: WORKER_A },
-      { epoch: '2', outcome: 'lost', worker_id: WORKER_A },
-    ]);
   });
 
   test('release and sleep use up no attempts', async ({ db }) => {

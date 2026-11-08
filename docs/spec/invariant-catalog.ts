@@ -13,8 +13,10 @@
 //   - I7's checks that hold only while no limit was set after the running tasks' claims, or only
 //     between a free and the next claim (invariants.md, I7);
 // I2r, I3 and I8w are E06's, checked against main's E06 (merged in 7e510b7), and skipped (requires)
-// on an engine without its tables. Columns that only a later engine has (written_by, reset_epoch,
-// E17's expire_at) are read through to_jsonb, so every query also runs on the core engine.
+// on an engine without its tables. Columns that only a later engine has (written_by, E17's
+// expire_at) are read through to_jsonb, so every query also runs on the core engine; I5 reads the
+// recovery budget's columns (losses, max_losses, reset_epoch, revised OI-14) and E18's entered_by
+// directly, and I3 and I5 rely on resume recording the task's epoch in its audit row.
 // Timestamp comparisons (I2, I4) compare ripresa.fence_now() samples taken under each task's row
 // lock, so they hold on a database clock that doesn't run backwards, with every session of a
 // scenario on the same clock; a backward jump can make them report rows that were written correctly.
@@ -166,71 +168,34 @@ export const INVARIANTS: readonly Invariant[] = [
   },
   {
     id: 'I5',
-    title: 'attempts are numbered 1..epoch, and only failed or lost attempts use up the budget',
+    title: 'attempts are numbered 1..epoch; only failed attempts use up max_attempts, and only lost ones the recovery budget',
     violations: [
       `SELECT t.id AS task_id, t.epoch, a.n, a.lo, a.hi
          FROM ripresa.tasks t
          LEFT JOIN (SELECT task_id, count(*) AS n, min(epoch) AS lo, max(epoch) AS hi
                       FROM ripresa.attempts GROUP BY task_id) a ON a.task_id = t.id
         WHERE coalesce(a.n, 0) <> t.epoch OR coalesce(a.hi, 0) <> t.epoch OR (a.n > 0 AND a.lo <> 1)`,
-      // Today: failures = the failed and lost attempts since the last continue_as_new (E06: its
-      // attempt ends succeeded, records the operation continue_as_new, and resets failures), less
-      // the counts that the resumes since then cleared (each resume's audit row records its count).
-      // A lease reaped after a cancellation request isn't charged (contract section 2, expire: the
-      // reaper ends the task cancelled), so a cancelled task's last attempt, lost with its request
-      // still set, isn't counted.
-      // Audit rows carry the statement's time, not a post-lock sample, so which resumes came after
-      // the continue_as_new isn't derived from time: a resume row that records the task's epoch is
-      // placed by it; without one, the count is checked against the range every placement allows
-      // (exact when the task has no continue_as_new or no resume). Planned (revised OI-14, when
-      // tasks has reset_epoch, which continue_as_new must set too): failures and losses each count
-      // their own outcome above reset_epoch.
-      // The planned columns are read through to_jsonb(x), which runs on an engine without them,
-      // only when tasks has one: the uncorrelated EXISTS on pg_attribute is an InitPlan, evaluated
-      // once, so today's engine pays nothing per row for them (round 6's report, decided).
-      `SELECT t.id AS task_id, t.failures, k.counted, k.sure, k.maybe, k.malformed,
-              t.r ->> 'losses' AS losses, t.r ->> 'reset_epoch' AS reset_epoch
-         FROM (SELECT x.*,
-                      CASE WHEN EXISTS (SELECT 1 FROM pg_catalog.pg_attribute
-                                         WHERE attrelid = 'ripresa.tasks'::regclass AND attname IN ('losses', 'reset_epoch')
-                                           AND attnum > 0 AND NOT attisdropped)
-                           THEN to_jsonb(x) END AS r,
-                      (SELECT max(s.epoch) FROM ripresa.attempts s
-                        WHERE s.task_id = x.id AND s.outcome = 'succeeded'
-                          AND to_jsonb(s) ->> 'operation' = 'continue_as_new') AS cut
-                 FROM ripresa.tasks x) t
+      // The recovery budget (revised OI-14): failures counts the attempts that ended failed, and
+      // losses those that ended lost, both above reset_epoch, the epoch of the last reset (a resume
+      // or E06's continue_as_new; 0 before any). Each attempt is counted once, whatever resumes and
+      // cancellations followed it: a reset moves reset_epoch past every attempt it cleared. The one
+      // lost attempt that isn't charged is the one the reaper found with a cancellation requested,
+      // which it ended cancelled (contract section 2, expire): the task's last attempt, while the
+      // task is still cancelled with the reaper's provenance (entered_by 'l'). Not cancel_requested,
+      // which a later cancel of the retried task sets as a record too.
+      `SELECT t.id AS task_id, t.state, t.epoch, t.reset_epoch, t.failures, t.losses, c.failed, c.lost
+         FROM ripresa.tasks t
         CROSS JOIN LATERAL (
-          SELECT (SELECT count(*) FROM ripresa.attempts a WHERE a.task_id = t.id
-                    AND a.outcome IN ('failed', 'lost') AND a.epoch > coalesce(t.cut, 0)
-                    AND NOT (a.outcome = 'lost' AND a.epoch = t.epoch AND t.state = 'cancelled'
-                             AND t.cancel_requested)) AS counted,
-                 coalesce(sum(z.cleared) FILTER (WHERE t.cut IS NULL OR z.epoch >= t.cut), 0) AS sure,
-                 coalesce(sum(z.cleared) FILTER (WHERE t.cut IS NOT NULL AND z.epoch IS NULL), 0) AS maybe,
-                 coalesce(bool_or(z.cleared IS NULL), false) AS malformed
-            FROM (SELECT CASE WHEN jsonb_typeof(r.details -> 'failures') = 'number'
-                              THEN (r.details ->> 'failures')::numeric END AS cleared,
-                         CASE WHEN jsonb_typeof(r.details -> 'epoch') = 'number'
-                              THEN (r.details ->> 'epoch')::numeric END AS epoch
-                    FROM ripresa.audit r WHERE r.task_id = t.id AND r.action = 'resume') z) k
-        WHERE k.malformed
-           OR CASE WHEN t.r ? 'reset_epoch' THEN
-                t.failures <> (SELECT count(*) FROM ripresa.attempts a WHERE a.task_id = t.id
-                                AND a.outcome = 'failed' AND a.epoch > (t.r ->> 'reset_epoch')::bigint)
-                OR (t.r ->> 'losses')::bigint <> (SELECT count(*) FROM ripresa.attempts a WHERE a.task_id = t.id
-                                AND a.outcome = 'lost' AND a.epoch > (t.r ->> 'reset_epoch')::bigint
-                                AND NOT (a.epoch = t.epoch AND t.state = 'cancelled' AND t.cancel_requested))
-              ELSE t.failures > k.counted - k.sure OR t.failures < k.counted - k.sure - k.maybe
-              END`,
-      `SELECT id AS task_id, state, failures, max_attempts
-         FROM (SELECT x.*,
-                      CASE WHEN EXISTS (SELECT 1 FROM pg_catalog.pg_attribute
-                                         WHERE attrelid = 'ripresa.tasks'::regclass AND attname IN ('losses', 'max_losses')
-                                           AND attnum > 0 AND NOT attisdropped)
-                           THEN to_jsonb(x) END AS r
-                 FROM ripresa.tasks x) t
+          SELECT count(*) FILTER (WHERE a.outcome = 'failed') AS failed,
+                 count(*) FILTER (WHERE a.outcome = 'lost'
+                                    AND NOT (a.epoch = t.epoch AND t.state = 'cancelled' AND t.entered_by = 'l')) AS lost
+            FROM ripresa.attempts a WHERE a.task_id = t.id AND a.epoch > t.reset_epoch) c
+        WHERE t.failures <> c.failed OR t.losses <> c.lost OR t.reset_epoch > t.epoch`,
+      // A task that can still run, past either budget.
+      `SELECT id AS task_id, state, failures, max_attempts, losses, max_losses
+         FROM ripresa.tasks
         WHERE state IN ('scheduled', 'ready', 'held', 'running', 'waiting')
-          AND (failures >= max_attempts
-               OR coalesce((r ->> 'losses')::bigint >= (r ->> 'max_losses')::bigint, false))`,
+          AND (failures >= max_attempts OR losses >= max_losses)`,
     ],
     requires: ['ripresa.tasks', 'ripresa.attempts', 'ripresa.audit'],
     source: `${spec}#i5--epochs-only-increase-suspensions-are-free`,
@@ -273,11 +238,10 @@ export const INVARIANTS: readonly Invariant[] = [
       // Registrations that ended with no outcome (the attempt ended waiting, no wait is open at its
       // epoch, no resolver row carries it, and no later continue_as_new deleted its checkpoints)
       // must each be a drop (T11d): one the task still shows (quarantined, failed or cancelled at
-      // that epoch), or one a resume followed. Placed by epochs and counts, never by time: audit
-      // rows carry the statement's time, and equal clock samples are legal. A resume row that
-      // records the task's epoch pairs with its drop exactly; without one, a task may have no more
-      // unresolved registrations than resumes, plus one while it shows its drop.
-      `SELECT u.task_id, u.state, u.unresolved, u.unpaired, r.resumes
+      // that epoch), or one a resume followed. Placed by epochs, never by time: audit rows carry
+      // the statement's time, and equal clock samples are legal. Every resume row records the
+      // task's epoch (950_admin.sql), which pairs it with its drop exactly.
+      `SELECT u.task_id, u.state, u.unresolved, u.unpaired
          FROM (SELECT a.task_id, t.state, count(*) AS unresolved,
                       count(*) FILTER (WHERE NOT (
                         (t.state IN ('quarantined', 'failed', 'cancelled') AND t.epoch = a.epoch)
@@ -295,12 +259,7 @@ export const INVARIANTS: readonly Invariant[] = [
                                    WHERE s.task_id = a.task_id AND s.epoch > a.epoch AND s.outcome = 'succeeded'
                                      AND to_jsonb(s) ->> 'operation' = 'continue_as_new')
                 GROUP BY a.task_id, t.state) u
-         CROSS JOIN LATERAL (SELECT count(*) AS resumes, bool_and(x.details ? 'epoch') AS paired
-                               FROM ripresa.audit x WHERE x.task_id = u.task_id AND x.action = 'resume') r
-        WHERE CASE WHEN r.resumes = 0 OR r.paired THEN u.unpaired > 0
-                   ELSE u.unresolved > r.resumes
-                        + CASE WHEN u.state IN ('quarantined', 'failed', 'cancelled') THEN 1 ELSE 0 END
-              END`,
+         WHERE u.unpaired > 0`,
       // A child wait's records that don't match its outcome: a value outcome whose rows aren't
       // exactly idx 0..count-1 (mode all) or the one winner at its index (mode first); rows of no
       // such outcome; a recorded child that is still a task but not the waiter's child; a recorded
@@ -381,16 +340,18 @@ export const INVARIANTS: readonly Invariant[] = [
                   && @.max_ms == @.max_ms.floor() && @.max_ms >= 0 && @.max_ms <= 604800000
                   && @.jitter >= 0 && @.jitter <= 1)', '{}', true)
           ELSE false END IS NOT TRUE`,
-      `SELECT name, retention_ms, default_max_attempts, default_lease_ms FROM ripresa.queues
+      `SELECT name, retention_ms, default_max_attempts, default_max_losses, default_lease_ms FROM ripresa.queues
         WHERE name !~ '^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$'
            OR NOT retention_ms BETWEEN 0 AND 3153600000000
            OR NOT default_max_attempts BETWEEN 1 AND 1000
+           OR NOT default_max_losses BETWEEN 1 AND 1000
            OR NOT default_lease_ms BETWEEN 1000 AND 3600000`,
-      `SELECT id AS task_id, queue, task, max_attempts, handler_version, run_at
+      `SELECT id AS task_id, queue, task, max_attempts, max_losses, handler_version, run_at
          FROM ripresa.tasks
         WHERE queue !~ '^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$'
            OR task !~ '^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$'
            OR NOT max_attempts BETWEEN 1 AND 1000
+           OR NOT max_losses BETWEEN 1 AND 1000
            OR NOT handler_version BETWEEN 1 AND 2147483647
            OR NOT isfinite(run_at) OR run_at < '1970-01-01T00:00:00Z' OR run_at > '9999-12-31T00:00:00Z'
            OR (idempotency_key IS NOT NULL AND octet_length(idempotency_key) NOT BETWEEN 1 AND 512)
