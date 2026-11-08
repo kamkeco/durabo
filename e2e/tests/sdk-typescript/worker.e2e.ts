@@ -151,7 +151,10 @@ test.describe('typescript sdk: workers', () => {
     // Another worker claims a task with a 1 s lease and vanishes.
     const orphan = await enqueue(db, 'other', 'job', {}, { max_attempts: 3, retry: { kind: 'fixed', delay_ms: 60_000 } });
     await db.query(`select * from ripresa_v1.claim(gen_random_uuid(), 'other', '[{"task": "job", "version": 1}]', 1, 1000)`);
-    await expect.poll(() => taskState(db, orphan), { timeout: 10_000 }).toBe('scheduled');
+    // Reaped as a loss of the recovery budget (revised OI-14), retried at once whatever the policy's
+    // 60 s delay, and nobody serves 'other', so it stays ready.
+    await expect.poll(async () => (await taskRow(db, orphan)).losses, { timeout: 10_000 }).toBe(1);
+    expect(await taskRow(db, orphan)).toMatchObject({ state: 'ready', failures: 0 });
     expect(await attempts(db, orphan)).toEqual([{ epoch: 1, outcome: 'lost' }]);
     expect(await taskState(db, busy)).toBe('running');
   });
