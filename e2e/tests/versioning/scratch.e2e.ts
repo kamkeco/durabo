@@ -45,6 +45,22 @@ test("E11 engine round 1f, B2: a port startScratchPrimary can't have (listen fai
   }
 });
 
+// Round 1j (Astra's follow-up to round 1i): freePort is bounded. At 291bc84f it waits forever, and
+// the owner exits on the unsettled await without a `rejected` line.
+test("E11 engine round 1j: a port startScratchPrimary waits for in vain (listen never answers) rejects the start within freePort's 10 s and leaves no directory behind", { timeout: 60_000, skip: skipWithoutPg(BIN) }, async ({ procs }) => {
+  const run = await procs.node('scratch-owner', OWNER, ['freeport-hangs'], { env: { RIPRESA_E2E_PG_BIN: BIN } });
+  expect(await run.waitForExit({ timeoutMs: 40_000 })).toEqual({ code: 0, signal: null });
+  const out = run.output('out');
+  const made = [...out.matchAll(/^made (\S+)$/gm)].map((m) => m[1] as string);
+  try {
+    expect(out).toMatch(/^rejected no free port: listening on 127\.0\.0\.1 and closing took over 10000 ms$/m);
+    expect(made).toHaveLength(1);
+    expect(made.filter((dir) => existsSync(dir))).toEqual([]);
+  } finally {
+    for (const dir of made) rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 /** Whether a process has `pid`: signal 0, which sends nothing. */
 const alive = (pid: number): boolean => {
   try {
@@ -166,6 +182,28 @@ test("E11 engine round 1j (round 1i's S1): when a pool client the callback of wi
   } finally {
     await owner.kill().catch(() => {});
     if (h !== undefined) rmSync(h.dir, { recursive: true, force: true });
+  }
+});
+
+// Round 1j (Astra's follow-up to round 1i): each of sqlOn's statements is bounded, on the server
+// (statement_timeout) and in the client (query_timeout, 5 s later). At 291bc84f each sleep runs its
+// 60 s, and the owner isn't done within 100 s.
+test("E11 engine round 1j: a statement of primary.sql that runs past its bound is cancelled by the server, and one the server doesn't answer is given up by the client 5 s later", { timeout: 180_000, skip: skipWithoutPg(BIN) }, async ({ procs }) => {
+  const owner = await procs.node('scratch-owner', OWNER, ['sql-hangs'], { env: { RIPRESA_E2E_PG_BIN: BIN, RIPRESA_E2E_SCRATCH_SQL_MS: '1500' }, ready: /^stopped$/, readyTimeoutMs: 100_000 });
+  const out = owner.output('out');
+  const ready = /^ready (.*)$/m.exec(out);
+  const dir = ready === null ? undefined : (JSON.parse(ready[1] as string) as { dir: string }).dir;
+  try {
+    const server = /^server (\d+) (.*)$/m.exec(out);
+    const client = /^client (\d+) (.*)$/m.exec(out);
+    expect(server?.[2]).toMatch(/statement timeout/);
+    expect(Number(server?.[1])).toBeLessThan(30_000);
+    expect(client?.[2]).toMatch(/^the scratch server on port \d+ didn't answer within 6500 ms: set statement_timeout = 0; select pg_sleep\(60\)$/);
+    expect(Number(client?.[1])).toBeLessThan(30_000);
+    expect(dir !== undefined && existsSync(dir)).toBe(false);
+  } finally {
+    await owner.kill().catch(() => {});
+    if (dir !== undefined) rmSync(dir, { recursive: true, force: true });
   }
 });
 

@@ -51,6 +51,16 @@ const GUARDIAN_READY_MS = 60_000;
 const GUARDIAN_STOP_MS = 90_000;
 /** How long teardown waits for one pool or client on a scratch server to end before abandoning it. */
 const END_MS = 5_000;
+/** How long freePort's listen and close may take together (round 1j, Astra's follow-up). */
+const FREE_PORT_MS = 10_000;
+/**
+ * How long one of sqlOn's statements (CREATE DATABASE among them) may run on the server, its
+ * connection's statement_timeout; the client gives up SQL_ANSWER_MS later, for a server that doesn't
+ * answer at all (round 1j, Astra's follow-up). RIPRESA_E2E_SCRATCH_SQL_MS shortens it for
+ * scratch.e2e.ts's regression.
+ */
+const SQL_MS = Number(process.env.RIPRESA_E2E_SCRATCH_SQL_MS) || 60_000;
+const SQL_ANSWER_MS = SQL_MS + 5_000;
 
 /**
  * Waits for `work` to settle, for at most `ms`, and never rejects (round 1i). For ending a pool or
@@ -196,15 +206,25 @@ export function skipWithoutPg(bin: string | undefined): string | false {
   return bin === undefined && !process.env.CI ? 'no initdb, postgres and pg_basebackup found: set RIPRESA_E2E_PG_BIN' : false;
 }
 
+/** A port nothing listens on, on 127.0.0.1; rejects if its listen and close take over FREE_PORT_MS. */
 export async function freePort(): Promise<number> {
-  return new Promise((resolve, reject) => {
-    const server = createServer();
-    server.once('error', reject);
-    server.listen(0, '127.0.0.1', () => {
-      const port = (server.address() as { port: number }).port;
-      server.close(() => resolve(port));
+  const server = createServer();
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await new Promise<number>((resolve, reject) => {
+      timer = setTimeout(() => {
+        server.close(() => {});
+        reject(new Error(`no free port: listening on 127.0.0.1 and closing took over ${FREE_PORT_MS} ms`));
+      }, FREE_PORT_MS);
+      server.once('error', reject);
+      server.listen(0, '127.0.0.1', () => {
+        const port = (server.address() as { port: number }).port;
+        server.close(() => resolve(port));
+      });
     });
-  });
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 const run = (bin: string, cmd: string, args: string[]): Promise<void> =>
@@ -215,13 +235,19 @@ const run = (bin: string, cmd: string, args: string[]): Promise<void> =>
     });
   });
 
-/** Runs one statement on a new connection over the socket in `host`, as ripresa. */
+/**
+ * Runs one statement on a new connection over the socket in `host`, as ripresa: for at most SQL_MS on
+ * the server (statement_timeout), and SQL_ANSWER_MS in all (round 1j, Astra's follow-up).
+ */
 async function sqlOn<R extends pg.QueryResultRow>(host: string, port: number, database: string, text: string, values: unknown[] = []): Promise<R[]> {
-  const client = new pg.Client({ host, port, user: 'ripresa', database, connectionTimeoutMillis: 10_000 });
+  const client = new pg.Client({ host, port, user: 'ripresa', database, connectionTimeoutMillis: 10_000, statement_timeout: SQL_MS, query_timeout: SQL_ANSWER_MS });
   client.on('error', () => {});
   await client.connect();
   try {
     return (await client.query<R>(text, values)).rows;
+  } catch (error) {
+    if ((error as Error).message !== 'Query read timeout') throw error;
+    throw new Error(`the scratch server on port ${port} didn't answer within ${SQL_ANSWER_MS} ms: ${text}`, { cause: error });
   } finally {
     await bounded(() => client.end(), END_MS);
   }

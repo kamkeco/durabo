@@ -4,6 +4,14 @@
 //   node scratch-owner.ts freeport-fails   startScratchPrimary with net's listen failing (EMFILE):
 //                                          prints `made <dir>` for each directory mkdtemp makes,
 //                                          then `rejected <message>`
+//   node scratch-owner.ts freeport-hangs   the same, with net's listen never answering: freePort
+//                                          rejects after its bound (round 1j, Astra's follow-up)
+//   node scratch-owner.ts sql-hangs        startScratchPrimary, run with RIPRESA_E2E_SCRATCH_SQL_MS:
+//                                          prints `ready <json>` (dir), then, for primary.sql on a
+//                                          60 s pg_sleep, `server <ms> <message>`, and for one
+//                                          with statement_timeout off, `client <ms> <message>`
+//                                          (round 1j, Astra's follow-up); then stops it, prints
+//                                          `stopped` and exits
 //   node scratch-owner.ts pidfile-fails    startScratchPrimary with guardian.pid's write failing
 //                                          (ENOSPC), after its guardian listens; prints `made
 //                                          <dir>`, `guardian <pid>`, then `rejected <message>`, and
@@ -54,7 +62,7 @@ if (mode === 'rm-fails') {
   process.env.NODE_OPTIONS = `${process.env.NODE_OPTIONS ?? ''} --import ${preload}`.trim();
 }
 
-const injects = ['freeport-fails', 'pidfile-fails', 'start-fails'].includes(String(mode));
+const injects = ['freeport-fails', 'freeport-hangs', 'pidfile-fails', 'start-fails'].includes(String(mode));
 if (injects) {
   const mkdtemp = fs.mkdtempSync;
   Object.assign(fs, {
@@ -104,6 +112,11 @@ if (injects) {
       throw Object.assign(new Error('injected listen EMFILE'), { code: 'EMFILE' });
     };
   }
+  if (mode === 'freeport-hangs') {
+    net.Server.prototype.listen = function listen(this: net.Server): net.Server {
+      return this;
+    };
+  }
 }
 
 if (mode === 'harmless') {
@@ -121,7 +134,23 @@ if (mode === 'harmless') {
       console.log(`rejected ${(error as Error).message}`);
     }
     // The owner lives on after the failed start, as a test's worker does, until it's killed.
-    if (mode !== 'freeport-fails') setInterval(() => {}, 60_000);
+    if (mode !== 'freeport-fails' && mode !== 'freeport-hangs') setInterval(() => {}, 60_000);
+  } else if (mode === 'sql-hangs') {
+    const primary = await startScratchPrimary(pgBin());
+    console.log(`ready ${JSON.stringify({ dir: primary.dir })}`);
+    for (const [side, text] of [
+      ['server', 'select pg_sleep(60)'],
+      ['client', 'set statement_timeout = 0; select pg_sleep(60)'],
+    ] as const) {
+      const began = Date.now();
+      const outcome = await primary.sql(text).then(
+        () => 'answered',
+        (error: unknown) => (error as Error).message,
+      );
+      console.log(`${side} ${Date.now() - began} ${outcome}`);
+    }
+    await primary.stop();
+    console.log('stopped');
   } else if (mode === 'hold') {
     await withScratch(pgBin(), { standby: true }, async (s) => {
       if (process.env.SCRATCH_LOCKED === '1') lock(s.primary.dir);
