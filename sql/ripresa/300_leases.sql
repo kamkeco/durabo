@@ -54,40 +54,55 @@ begin
   o_task := v_task;
 end $$;
 
--- Closes the attempt of a task's current epoch. A lease-owned call also records the token it
--- presented, its operation, its request hash and its response (055_attempt_responses.sql); tick
--- records none of them.
-create function ripresa.end_attempt(
-  p_task_id uuid, p_epoch bigint, p_outcome text, p_error jsonb, p_now timestamptz,
+-- Ends the attempt of a running task (locked by the caller) and moves the task to p_state, the one
+-- way an attempt ends outside tick's running job (E18, "Provenance at the transition point"). The
+-- task changes in one update that also writes its provenance (entered_by = the attempt's outcome,
+-- entered_at = p_now) and every column the transition changes, so the metric trigger reads the
+-- whole transition from OLD and NEW and the attempt row and the delta can't disagree:
+-- - p_error, when given, is the attempt's error and the task's;
+-- - p_failures, the task's failures when given; p_result, its result when given;
+-- - p_payload, given by continue_as_new only, starts the next run: that payload, p_version when
+--   given, no failures, result, error, start or progress, and run + 1.
+-- The lease is dropped; p_run_at, when given, is the new run_at. A final state fixes when
+-- retention may delete the task (expire_at, E17), from its queue's retention now. A lease-owned
+-- call also records the token it presented, its operation, its request hash and its response
+-- (055_attempt_responses.sql); tick records none of them.
+create function ripresa.end_running(
+  p_task_id uuid, p_epoch bigint, p_outcome text, p_state text, p_run_at timestamptz, p_now timestamptz,
+  p_error jsonb default null, p_failures int default null, p_result jsonb default null,
   p_lease_token uuid default null, p_operation text default null, p_request_hash bytea default null,
-  p_response_status text default null, p_response_at timestamptz default null)
+  p_response_status text default null, p_response_at timestamptz default null,
+  p_payload jsonb default null, p_version int default null)
 returns void
 language sql
 as $$
+  -- The attempt first: flow control's trigger on the task's update reads its outcome (a suspended
+  -- attempt keeps its slots, 750_flow.sql).
   update ripresa.attempts as a
   set ended_at = p_now, outcome = p_outcome, error = p_error, lease_token = p_lease_token,
       operation = p_operation, request_hash = p_request_hash, response_status = p_response_status,
       response_at = p_response_at
-  where a.task_id = p_task_id and a.epoch = p_epoch
-$$;
-
--- Ends a running task (locked by the caller) in a final or waiting state, dropping its lease. A
--- final state fixes when retention may delete it (expire_at, E17), from its queue's retention now.
-create function ripresa.leave_running(
-  p_task_id uuid, p_state text, p_run_at timestamptz, p_now timestamptz)
-returns void
-language sql
-as $$
+  where a.task_id = p_task_id and a.epoch = p_epoch;
   delete from ripresa.leases as l where l.task_id = p_task_id;
   update ripresa.tasks as t set
     state = p_state,
+    entered_by = ripresa.entered_code(p_outcome),
+    entered_at = p_now,
     run_at = coalesce(p_run_at, t.run_at),
     finished_at = case when p_state in ('succeeded', 'failed', 'cancelled') then p_now end,
     expire_at = case when p_state in ('succeeded', 'failed', 'cancelled')
                      then ripresa.add_ms(p_now, (select q.retention_ms from ripresa.queues as q where q.name = t.queue)) end,
     worker_id = null,
     lease_token = null,
-    attempt_deadline_at = null
+    attempt_deadline_at = null,
+    failures = case when p_payload is not null then 0 else coalesce(p_failures, t.failures) end,
+    error = case when p_payload is not null then null else coalesce(p_error, t.error) end,
+    result = case when p_payload is not null then null else coalesce(p_result, t.result) end,
+    run = case when p_payload is not null then t.run + 1 else t.run end,
+    payload = coalesce(p_payload, t.payload),
+    handler_version = coalesce(p_version, t.handler_version),
+    started_at = case when p_payload is not null then null else t.started_at end,
+    progress_at = case when p_payload is not null then null else t.progress_at end
   where t.id = p_task_id;
 $$;
 
@@ -103,10 +118,10 @@ as $$
 declare
   v_failures int := p_task.failures + 1;
   v_delay bigint;
+  v_state text;
 begin
-  update ripresa.tasks as t set failures = v_failures, error = p_error where t.id = p_task.id;
   if p_task.cancel_requested then
-    perform ripresa.leave_running(p_task.id, 'cancelled', null, p_now);
+    v_state := 'cancelled';
     o_status := 'cancelled';
   else
     if p_retryable and v_failures < p_task.max_attempts then
@@ -121,19 +136,20 @@ begin
       end if;
     end if;
     if v_delay is null then
-      perform ripresa.leave_running(p_task.id, 'failed', null, p_now);
+      v_state := 'failed';
       o_status := 'failed';
     else
-      perform ripresa.leave_running(p_task.id,
-        case when o_retry_at <= p_now then 'ready' else 'scheduled' end, o_retry_at, p_now);
+      v_state := case when o_retry_at <= p_now then 'ready' else 'scheduled' end;
       o_status := 'retry_scheduled';
     end if;
   end if;
+  -- The failure and its error change with the state, in one update (E18).
   if p_request_hash is null then
-    perform ripresa.end_attempt(p_task.id, p_task.epoch, p_outcome, p_error, p_now);
+    perform ripresa.end_running(p_task.id, p_task.epoch, p_outcome, v_state, o_retry_at, p_now,
+      p_error, v_failures);
   else
-    perform ripresa.end_attempt(p_task.id, p_task.epoch, p_outcome, p_error, p_now,
-      p_task.lease_token, 'fail', p_request_hash, o_status, o_retry_at);
+    perform ripresa.end_running(p_task.id, p_task.epoch, p_outcome, v_state, o_retry_at, p_now,
+      p_error, v_failures, null, p_task.lease_token, 'fail', p_request_hash, o_status, o_retry_at);
   end if;
 end $$;
 
@@ -234,9 +250,7 @@ begin
         p_result => v_result)).o_status,
       'lease_lost');
   end if;
-  update ripresa.tasks as t set result = v_result where t.id = p_task_id;
-  perform ripresa.leave_running(p_task_id, 'succeeded', null, v_now);
-  perform ripresa.end_attempt(p_task_id, p_epoch, 'succeeded', null, v_now,
+  perform ripresa.end_running(p_task_id, p_epoch, 'succeeded', 'succeeded', null, v_now, null, null, v_result,
     p_lease_token, 'complete', v_hash, 'ok', null);
   return 'ok';
 end $$;
@@ -306,10 +320,9 @@ begin
       'lease_lost');
   end if;
   v_status := case when v_task.cancel_requested then 'cancelled' else 'ok' end;
-  perform ripresa.end_attempt(p_task_id, p_epoch, 'released', null, v_now,
+  perform ripresa.end_running(p_task_id, p_epoch, 'released',
+    case when v_task.cancel_requested then 'cancelled' else 'ready' end, null, v_now, null, null, null,
     p_lease_token, 'release', v_hash, v_status, null);
-  perform ripresa.leave_running(p_task_id,
-    case when v_task.cancel_requested then 'cancelled' else 'ready' end, null, v_now);
   return v_status;
 end $$;
 
@@ -333,9 +346,8 @@ begin
       (ripresa.recorded_response(p_task_id, p_epoch, p_lease_token, 'acknowledge_cancel', v_hash)).o_status,
       'lease_lost');
   end if;
-  perform ripresa.end_attempt(p_task_id, p_epoch, 'cancelled', null, v_now,
+  perform ripresa.end_running(p_task_id, p_epoch, 'cancelled', 'cancelled', null, v_now, null, null, null,
     p_lease_token, 'acknowledge_cancel', v_hash, 'cancelled', null);
-  perform ripresa.leave_running(p_task_id, 'cancelled', null, v_now);
   return 'cancelled';
 end $$;
 
@@ -366,9 +378,7 @@ begin
         p_error => v_reason)).o_status,
       'lease_lost');
   end if;
-  perform ripresa.end_attempt(p_task_id, p_epoch, 'quarantined', v_reason, v_now,
+  perform ripresa.end_running(p_task_id, p_epoch, 'quarantined', 'quarantined', null, v_now, v_reason, null, null,
     p_lease_token, 'quarantine', v_hash, 'quarantined', null);
-  update ripresa.tasks as t set error = v_reason where t.id = p_task_id;
-  perform ripresa.leave_running(p_task_id, 'quarantined', null, v_now);
   return 'quarantined';
 end $$;

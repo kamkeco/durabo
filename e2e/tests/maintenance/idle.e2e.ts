@@ -19,6 +19,11 @@ test(`an idle tick and next_due_at touch a small constant number of buffers with
   await s.query("select ripresa_v1.put_queue('q', '{}')");
 
   const measure = async (rows: number) => {
+    // The metrics job (E18) folds the grown tasks' deltas first, until it has nothing to do.
+    for (let i = 0; i < 100_000; i++) {
+      const { rows: r } = await s.query<{ report: { metrics: { batches?: number } } }>('select report from ripresa_v1.tick(null, 1000)');
+      if (r[0]?.report.metrics.batches === 0) break;
+    }
     await s.query(TICK);
     await s.query(TICK);
     const problems = planProblems(await statementPlans(s, TICK));

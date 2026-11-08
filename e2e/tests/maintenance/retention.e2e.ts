@@ -138,6 +138,11 @@ test.describe('retention', () => {
     await e.query('alter table ripresa.tasks set (autovacuum_enabled = off)');
     const warm = async (): Promise<number> => {
       await s.query('vacuum analyze ripresa.queues, ripresa.tasks');
+      // The metrics job (E18) folds the inserted tasks' deltas first, until it has nothing to do.
+      for (let i = 0; i < 1000; i++) {
+        const { rows } = await s.query<{ report: { metrics: { batches?: number } } }>('select report from ripresa_v1.tick(null, 100)');
+        if (rows[0]?.report.metrics.batches === 0) break;
+      }
       for (let i = 0; i < 6; i++) await s.query('select * from ripresa_v1.tick(null, 1)');
       return callBuffers(s, 'select * from ripresa_v1.tick(null, 1)');
     };

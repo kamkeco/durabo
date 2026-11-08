@@ -50,7 +50,7 @@ test.describe('retention fixed when a task finishes (E17)', () => {
     };
     await e.putQueue('q', {});
 
-    // complete, fail and the worker's acknowledgement of a cancellation (leave_running).
+    // complete, fail and the worker's acknowledgement of a cancellation (end_running).
     let id = await e.enqueue('q', 'job', 'complete');
     let l = await claim();
     let ms = await retention();

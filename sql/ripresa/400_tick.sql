@@ -419,13 +419,14 @@ begin
   begin
     select * into v_task from ripresa.tasks as t where t.id = p_task_id;
     if v_task.state = 'running' then
-      perform ripresa.end_attempt(p_task_id, v_task.epoch, 'quarantined', v_error, p_now);
+      perform ripresa.end_running(p_task_id, v_task.epoch, 'quarantined', 'quarantined', null, p_now, v_error);
+    else
+      delete from ripresa.leases as l where l.task_id = p_task_id;
+      update ripresa.tasks as t set
+        state = 'quarantined', entered_by = ripresa.entered_code('quarantined'), entered_at = p_now,
+        error = v_error, worker_id = null, lease_token = null, attempt_deadline_at = null
+      where t.id = p_task_id;
     end if;
-    delete from ripresa.leases as l where l.task_id = p_task_id;
-    update ripresa.tasks as t set
-      state = 'quarantined', error = v_error, worker_id = null, lease_token = null,
-      attempt_deadline_at = null
-    where t.id = p_task_id;
   exception
     when serialization_failure or deadlock_detected then raise;
     when others then

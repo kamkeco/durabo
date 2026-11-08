@@ -173,7 +173,8 @@ begin
     v_status := 'cancel_requested';
   else
     perform ripresa.request_cancel(p_task_id, v_now);
-    update ripresa.tasks as t set state = 'cancelled', finished_at = v_now,
+    update ripresa.tasks as t set state = 'cancelled', entered_by = ripresa.entered_code('cancel'),
+      entered_at = v_now, finished_at = v_now,
       expire_at = ripresa.add_ms(v_now, (select q.retention_ms from ripresa.queues as q where q.name = t.queue))
     where t.id = p_task_id;
     v_status := 'cancelled';
@@ -226,7 +227,8 @@ begin
   -- Ready from the fence clock, read once the row is locked (section 1).
   v_now := ripresa.fence_now();
   update ripresa.tasks as t set
-    state = 'ready', run_at = v_now, failures = 0, cancel_requested = false, result = null,
+    state = 'ready', entered_by = ripresa.entered_code('resume'), entered_at = v_now,
+    run_at = v_now, failures = 0, cancel_requested = false, result = null,
     finished_at = null, expire_at = null, start_deadline_at = null, total_deadline_at = null
   where t.id = p_task_id;
   -- A resumed task holds its idempotency key again.
