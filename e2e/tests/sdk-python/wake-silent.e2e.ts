@@ -8,7 +8,7 @@
 // monotonic clocks in the worker process, which the database's test clock doesn't drive.
 
 import { expect, test } from '../../fixtures/index.ts';
-import { enqueue } from './support.ts';
+import { enqueue, sleep, taskRow } from './support.ts';
 import { holds, IDLE, listenerPid, onShards, wokenIn } from './wake-support.ts';
 
 /** The listener's health-check interval and ping timeout (sdk/python/src/ripresa/_listener.py:59-60). */
@@ -25,6 +25,12 @@ test.describe('python sdk: a silent listener', () => {
     await holds(db, old, `arm ${q!.shard}`, 'the worker');
     const before = await enqueue(db, q!.queue, 'wake_job', {});
     expect(await wokenIn(db, fx, before)).toBeLessThan(2_000);
+    // The listener idle again before the silence: the task finished and its arm taken back. A call
+    // of its own in flight (wake_arm) would time out first (5 s) and lose the session before the
+    // health ping has a chance to.
+    await expect.poll(async () => (await taskRow(db, before)).state, { timeout: 20_000 }).toBe('succeeded');
+    await holds(db, old, `arm ${q!.shard}`, 'the worker, after its task');
+    await sleep(1_000);
 
     const mark = worker.cursor;
     const silenced = Date.now();
