@@ -20,6 +20,13 @@
 // scenario on the same clock; a backward jump can make them report rows that were written correctly.
 // Nothing compares an audit row's time (the statement's start) with them: resets and drops are
 // placed by epochs and counts. docs/spec/catalog-evidence.sh runs every query against real installs.
+// E17's history layout moves a finished task and its history out of ripresa.tasks and the members
+// (checkpoints, attempts, messages, wait_results) into ripresa.finished, its overflow table and the
+// twins. The queries name the live relations; the e2e harness (overBothPlaces in
+// e2e/support/invariants.ts) reads each one that has a test view through it (ripresa_test.tasks,
+// ripresa_test.checkpoints, ...: both places, e2e/fixtures/db.ts), so every teardown check covers
+// moved tasks too. Each query is written to hold over both places: a finished task has no open wait,
+// lease or running attempt, and its history moves with it in one transaction.
 //
 // Keep this file and the SQL in docs/spec/invariants.md in step: the ids and queries are the same.
 
