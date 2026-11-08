@@ -708,6 +708,17 @@ twice L1's CPU a read (review F7). So:
   - **E22's reads name one member each:** `stream_read` reads the chunks (its `first_position` is
     their minimum), the log's read its entries; the head, the directory and the count are written
     and moved, not read by observers.
+  - **As built (round L2-B2r).** Naming partitions needs the bucket's id, so the finished row's
+    lookup (6 + 3P of the 22 + 3P), and pays only where a path reads that row anyway: OI-15's
+    repeat (10 + 3P, from 10 + 5P by the parent) and `task_detail` (48 + 3P) name theirs.
+    `checkpoints` and `wait_results` read no finished row, and reading the twin through its parent
+    costs them 2 + 2P (`checkpoints` 19 + 2P, `wait_results` 5 + 2P, measured) against 27 + 3P and
+    about 33 + 3P with the lookup and named partitions, so they keep the parent; every path stays
+    within the table above, and F0 = 29 stands. The `parent_id` index of the finished tables is
+    `(parent_id, id)`, still two indexes, so the operator reads list a parent's children by id over
+    both places. The finished tables have no state or queue index, so the operator reads check
+    those row by row within their budget, `task_counts` counts the three final states in one pass,
+    and `oldest_finished_at` reads only the live tables (contract, "Upgrades and history (E17)").
 
   So `F0 + 3P ≤ max_locks_per_transaction − 16` with F0 = 29 (`wait_results`, the widest hot
   path): the cap is **6** at the default 64 (29 + 18 = 47), **27** at 128 and **49** at 192, the
