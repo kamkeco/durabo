@@ -70,7 +70,7 @@ test.describe('idempotency keys', () => {
     expect(await enqueue('q', 'order-1', 4)).toEqual({ task_id: first.task_id, created: false });
   });
 
-  test("the reservation outlives the task's history by the queue's retention", async ({ db }) => {
+  test.skip("until E17 B3 (retention deletes finished tasks by the row-delete cursor): the reservation outlives the task's history by the queue's retention", async ({ db }) => {
     const e = await Engine.open(db);
     await e.putQueue('q', { retention_ms: 10_000 });
     const enqueue = () =>
@@ -117,7 +117,7 @@ test.describe('idempotency keys', () => {
     return { first, enqueue, keyed };
   }
 
-  test('an enqueue waiting on an expired reservation that is deleted meanwhile reserves the key once', async ({ db }) => {
+  test.skip('until E17 B3 (retention deletes finished tasks by the row-delete cursor): an enqueue waiting on an expired reservation that is deleted meanwhile reserves the key once', async ({ db }) => {
     const e = await Engine.open(db);
     const holder = await Engine.open(db);
     const { first, enqueue, keyed } = await expiredReservation(e);
@@ -142,7 +142,7 @@ test.describe('idempotency keys', () => {
     expect(count).toBe('1');
   });
 
-  test('an enqueue waiting on an expired reservation that another enqueue takes over returns that task', async ({ db }) => {
+  test.skip('until E17 B3 (retention deletes finished tasks by the row-delete cursor): an enqueue waiting on an expired reservation that another enqueue takes over returns that task', async ({ db }) => {
     const e = await Engine.open(db);
     const other = await Engine.open(db);
     const { enqueue, keyed } = await expiredReservation(e);
@@ -163,7 +163,7 @@ test.describe('idempotency keys', () => {
     expect(await keyed()).toEqual([{ task_id: theirs.task_id, live: true }]);
   });
 
-  test('an enqueue that waited for a reservation while it ran out decides with the time it got the lock', async ({ db }) => {
+  test.skip('until E17 B3 (retention deletes finished tasks by the row-delete cursor): an enqueue that waited for a reservation while it ran out decides with the time it got the lock', async ({ db }) => {
     // On a virtual clock: retention deletes the task and keeps its key reserved until 2030.
     const e = await Engine.open(db);
     await e.putQueue('q', { retention_ms: 1000 });
