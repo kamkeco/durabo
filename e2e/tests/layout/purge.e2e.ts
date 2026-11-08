@@ -23,8 +23,8 @@ test.describe('purge over both places', () => {
     expect(await e.complete(lease, { ok: 1 })).toBe('ok');
     expect(await place(e, id)).toEqual({ place: 'bucket', state: 'succeeded', pending: true });
     const before = await history(e, id);
-    expect(before.checkpoints.live).toBeGreaterThan(0);
-    expect(before.checkpoints.finished).toBeGreaterThan(0);
+    expect(before.checkpoints?.live).toBeGreaterThan(0);
+    expect(before.checkpoints?.finished).toBeGreaterThan(0);
     expect(await e.query('select 1 from ripresa.history_moves where task_id = $1', [id])).toHaveLength(1);
     // And one in the overflow table: no bucket holds its expiry.
     await e.query("update ripresa.history_buckets set state = 'closing' where state = 'open'");
