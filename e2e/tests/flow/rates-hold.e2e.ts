@@ -142,6 +142,28 @@ test.describe('rate limits: holding and the due time (path 1)', () => {
   });
 });
 
+test.describe('rate limits: admission by the claim (path 2)', () => {
+  test('a claim spending a token of a bucket that holds tasks admits the room left after its take, without tick', async ({ db }) => {
+    const e = await Engine.open(db);
+    // 100 a second, burst 50: T 10 ms.
+    await e.putQueue('q', { rate_limit: 100, rate_burst: 50 });
+    await enqueueKeyed(e, 100, null);
+    expect(await e.claim('q', { limit: 100 })).toHaveLength(50);
+    await e.advance(100);
+    expect(await tickFlow(e)).toMatchObject({ admitted: 10 });
+    // At T0 + 150 ms: 15 tokens, 10 admitted. A claim takes one admitted task, spending a token, and
+    // admits the 5 the bucket has room for beside the 9 still admitted.
+    await e.advance(50);
+    expect(await e.claim('q', { limit: 1 })).toHaveLength(1);
+    expect(await counts(e)).toEqual({ held: 35, ready: 14, running: 51 });
+    expect(await e.one("select count(*)::int as n from ripresa.tasks where state = 'ready' and rate_admitted")).toEqual({ n: 14 });
+    // Nothing over-admitted: the room is 0, and the next claims start the 14, no more, until a token.
+    expect(await e.one(`select (ripresa.flow_rate_room('q', '', 100, null, 50, ripresa.fence_now())).o_room as n`)).toEqual({ n: 0 });
+    expect(await e.claim('q', { limit: 100 })).toHaveLength(14);
+    expect(await counts(e)).toEqual({ held: 35, running: 65 });
+  });
+});
+
 async function task(e: Engine, id: string): Promise<{ state: string; held_by: string | null; rate_admitted: boolean }> {
   return e.one('select state, held_by::text, rate_admitted from ripresa.tasks where id = $1', [id]);
 }
