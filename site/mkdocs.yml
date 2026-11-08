@@ -1,0 +1,98 @@
+# The Ripresa documentation site. Build it with scripts/build-docs.sh (offline, --strict); site/README.md
+# says how pages, mounted files and samples work.
+site_name: Ripresa
+site_description: Durable execution on plain PostgreSQL
+docs_dir: docs
+site_dir: build
+strict: true
+# Nothing is published yet: no site_url, no repo_url, no analytics.
+use_directory_urls: true
+
+theme:
+  name: material
+  # No web fonts: the theme uses the system's fonts, and the build fetches nothing.
+  font: false
+  features:
+    - navigation.sections
+    - navigation.indexes
+    - content.code.copy
+  palette:
+    - scheme: default
+      primary: indigo
+
+# Files from elsewhere in the repository, shown unchanged, and links to the repository's files
+# (hooks/repository.py).
+hooks:
+  - hooks/repository.py
+
+plugins:
+  - search
+  - mkdocstrings:
+      default_handler: python
+      handlers:
+        python:
+          paths: [../sdk/python/src]
+          options:
+            docstring_style: google
+            show_source: false
+            show_root_heading: true
+            show_root_toc_entry: false
+            show_if_no_docstring: false
+            members_order: source
+            filters: ['!^_']
+            separate_signature: true
+            show_signature_annotations: true
+            merge_init_into_class: true
+
+markdown_extensions:
+  - admonition
+  - attr_list
+  - md_in_html
+  - tables
+  # GitHub's heading anchors, which the repository's documents link to.
+  - toc:
+      permalink: true
+      slugify: !!python/object/apply:pymdownx.slugs.slugify
+        kwds:
+          case: lower
+  - pymdownx.details
+  - pymdownx.highlight
+  - pymdownx.inlinehilite
+  - pymdownx.superfences
+  # Content tabs (=== "Tab"); samples in a tab are samples like any other (samples.py).
+  - pymdownx.tabbed:
+      alternate_style: true
+
+validation:
+  omitted_files: warn
+  absolute_links: warn
+  unrecognized_links: warn
+  anchors: warn
+
+# The 1.0 nav. Sections a later slice of E21 writes (Guides, Operations) join it with their first
+# page: neither has a page yet, so neither is listed.
+nav:
+  - Home: index.md
+  - Get started:
+      - Python quickstart: get-started/quickstart.md
+  - Concepts:
+      - Workflows and steps: concepts/workflows.md
+      - Replay and determinism: concepts/replay.md
+      - Leases and fencing: concepts/leases.md
+      - Queues and flow control: concepts/queues.md
+      - Waits and child workflows: concepts/waits.md
+      - Time: concepts/time.md
+  - The failure model: failure-model.md
+  - Reference:
+      - Python SDK: reference/python-sdk.md
+      - Python API: reference/python.md
+      - CLI: reference/cli.md
+      - SQL protocol: reference/spec/sql-protocol.md
+      - Specification:
+          - State machine: reference/spec/state-machine.md
+          - Failure model (specification): reference/spec/failure-model.md
+          - Invariants: reference/spec/invariants.md
+          - Traceability: reference/spec/traceability.md
+          - Open issues: reference/spec/open-issues.md
+          - Core contract: reference/core-contract.md
+  - Versioning: versioning.md

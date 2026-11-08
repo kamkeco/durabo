@@ -383,8 +383,9 @@ stayed at `main`'s (Part 3.1).
 **The `metrics` job,** number 80 (the contract's block for E18), last in `tick`'s order, by section
 8's rules. Each batch does one step of the open round (2.2): seal, fold, apply, publish.
 
-- (a) It opens no exception scope: summing integers can't raise a row's own error. The jobs before
-  it reserve `tick_min_share()` for it, as for any job.
+- (a) It opens no exception scope: summing integers can't raise a row's own error. So it has its
+  line in `tick` but no name in `tick_jobs()`, and the jobs before it reserve no
+  `tick_min_share()` for it (round 1e: listed, it cost every earlier job 4 scopes a tick).
 - (b) It catches nothing, so `40001` and `40P01` abort the tick.
 - (c) It never waits: deltas `FOR UPDATE SKIP LOCKED`; its own tables are written only by this job,
   under its lock; the lock table and `pg_stat_activity`, read once per seal, take no lock.

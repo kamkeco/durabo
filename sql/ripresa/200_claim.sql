@@ -233,7 +233,8 @@ begin
       if v_got then
         v_which := case when v_total_deadline <= v_at then 'total' else 'start' end;
         update ripresa.tasks as t set
-          state = 'failed', finished_at = v_at, expire_at = ripresa.add_ms(v_at, v_queue.retention_ms), rate_admitted = false,
+          state = 'failed', entered_by = ripresa.entered_code('deadline'), entered_at = v_at,
+          finished_at = v_at, expire_at = ripresa.add_ms(v_at, v_queue.retention_ms), rate_admitted = false,
           error = jsonb_build_object('type', 'deadline_exceeded', 'deadline', v_which,
             'message', format('the task passed its %s deadline', v_which))
         where t.ctid = v_ctid;
@@ -262,7 +263,8 @@ begin
         if v_park > 0 then
           -- A rate park clears the task's rate admission, a slot park keeps it (design 3a).
           update ripresa.tasks as t set state = 'held', held_by = v_park,
-            rate_admitted = t.rate_admitted and not v_rate_park
+            rate_admitted = t.rate_admitted and not v_rate_park,
+            entered_by = ripresa.entered_code('park'), entered_at = v_at
           where t.ctid = v_ctid;
         end if;
         v_got := v_park = 0;
@@ -271,6 +273,8 @@ begin
         -- We hold the row lock, so the row version at v_ctid is the current one.
         update ripresa.tasks as t set
           state = 'running',
+          entered_by = ripresa.entered_code('claim'),
+          entered_at = v_at,
           epoch = t.epoch + 1,
           worker_id = p_worker_id,
           lease_token = gen_random_uuid(),
