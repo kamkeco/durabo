@@ -35,6 +35,7 @@ Some details:
 
 - Adding metrics, spans, attributes or labels is a minor change. Renaming or removing them, or changing a type, a unit or a meaning, is a major one.
   - Closed vocabularies: a label's or attribute's values from a fixed list (`state`, `outcome`, `cause`, `job`, `explain`'s reasons and actions) are covered. A minor release may add a value, never rename or remove one.
+  - `explain`'s reason codes (`<state>.<cause>`, listed in the contract's "Observability (E18)" and [observability](design/observability.md) 2.5) are covered like metric names, and so are its `next.what` values, its actions and its facts' names: a minor release may add a reason (the rate limits' and E22's waits' are planned) or a fact, never rename or remove one or change what it means. A client that meets a reason it doesn't know reads its state from the prefix.
   - Histogram buckets are fixed for 1.x: a minor release may add a boundary (existing series keep their meaning), never remove or move one.
   - Span kinds are part of a span's meaning.
   - Followed conventions: `messaging.*` and `error.type` follow the pinned OpenTelemetry semantic-conventions release. Moving to a newer release that renames one is minor, with both names emitted until the next major.
