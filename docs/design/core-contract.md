@@ -1254,7 +1254,7 @@ or taking its `seq`, which stays free. `receive` on such a topic is allowed: an 
 `ripresa:approval:<name>`, which only `decide` (below) sends to.
 
 **Streams.** `ripresa.stream_chunks (task_id, position, epoch, run, seq, try, value, created_at)`,
-one stream per task, positions from `ripresa.stream_heads (task_id, next_position)` (one row per
+one stream per task, positions from `ripresa.stream_heads (task_id, next_position, kept_from)` (one row per
 task that ever streamed, never trimmed), `created_at` the append's fence time. A ring of its
 queue's `stream_keep` newest chunks (a column of `ripresa.queues`, default 10,000, 1 to 1,000,000,
 set as `max_log_entries` is): an append deletes the older ones in its own transaction, at most
@@ -1267,7 +1267,7 @@ checkpoint, isn't replayed and may be made inside a step's function; a stale att
 
 - **Appending.** `lock_lease`; then, in later statements, the head's upsert (`next_position + n`,
   the first of its positions), the chunks with a plain `INSERT` (a conflict is an internal error),
-  the ring's trim (one range delete by key, bounded by a probe of the oldest chunk) and the watch probe, in one transaction. At READ
+  the ring's trim (one range delete by key of the chunks before the head's `kept_from`, which the head's upsert moves by at most the append's count plus 1,000) and the watch probe, in one transaction. At READ
   COMMITTED concurrent appends of one task wait for each other's row lock and take dense positions
   in commit order; at REPEATABLE READ and SERIALIZABLE an append whose snapshot predates another
   raises `40001` on the head, whether or not the ring has deleted that append's chunks, and the
