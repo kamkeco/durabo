@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import pg from 'pg';
 
 import { expect, test, type TestDb } from '../../fixtures/index.ts';
+import type { NotificationFaults } from '../../fixtures/network.ts';
 import { SCRIPTS_DIR } from '../../support/paths.ts';
 import { rejection, sleep, waitUntil, within } from '../../support/wait.ts';
 
@@ -224,6 +225,53 @@ test('a mode set on open connections only leaves new ones to the proxy\'s mode',
     expect(settled()).toBe(false);
     proxy.pass();
     await within(held, 5_000, 'the query held on the old connection');
+  });
+});
+
+test('a proxy started with notification faults drops, duplicates and reorders notifications, and nothing else', async ({ db, network }) => {
+  // Only the channel `shaped`: a marker on another one shows when everything before it has arrived.
+  const channels = /^shaped$/;
+  const proxy = await network.proxy({ notifications: { drop: 1, seed: 7, channels } });
+  const faults = (f: NotificationFaults) => proxy.setNotificationFaults({ ...f, channels });
+  await withClients(async (connect) => {
+    const client = await connect(proxy.url);
+    const heard = await listen(client, 'shaped');
+    const marks = await listen(client, 'marker');
+    const notify = (payload: string) => db.query(`select pg_notify('shaped', $1)`, [payload]);
+    let mark = 0;
+    const settle = async () => {
+      mark += 1;
+      await db.query(`select pg_notify('marker', $1)`, [String(mark)]);
+      await waitUntil(() => (marks.includes(String(mark)) ? true : undefined), `marker ${mark}`, { timeoutMs: 5_000 });
+    };
+
+    await notify('dropped');
+    await settle();
+    expect(heard).toEqual([]);
+
+    faults({ duplicate: 1 });
+    await notify('twice');
+    await settle();
+    expect(heard).toEqual(['twice', 'twice']);
+
+    // Held back, then overtaken by the next one, which passes.
+    faults({ reorder: 1, holdMs: 10_000 });
+    await notify('first');
+    // The proxy reads it a moment after the commit: the odds change only once it has.
+    await waitUntil(() => (proxy.notificationStats.reordered === 1 ? true : undefined), 'the first notification, held', { timeoutMs: 5_000 });
+    faults({});
+    await notify('second');
+    await settle();
+    expect(heard.slice(2)).toEqual(['second', 'first']);
+
+    // Held with nothing after it: it arrives once its hold runs out.
+    faults({ reorder: 1, holdMs: 200 });
+    await notify('late');
+    await waitUntil(() => (heard.includes('late') ? true : undefined), 'the held notification, after its hold', { timeoutMs: 5_000 });
+
+    // Queries and their answers are untouched throughout.
+    expect((await client.query<{ n: number }>('select 7 as n')).rows).toEqual([{ n: 7 }]);
+    expect(proxy.notificationStats).toEqual({ seen: 5, dropped: 1, duplicated: 1, reordered: 2, unshaped: 0 });
   });
 });
 

@@ -25,7 +25,11 @@
 import net from 'node:net';
 
 import { EVIDENCE, type EvidenceSource } from './evidence.ts';
+import { emptyNotificationStats, type NotificationFaults, NotificationShaper, type NotificationStats } from './notify-faults.ts';
+import { Rng } from './random.ts';
 import { waitUntil } from './wait.ts';
+
+export type { NotificationFaults, NotificationStats } from './notify-faults.ts';
 
 export type ProxyMode = 'pass' | 'blackhole' | 'blackhole-to-target' | 'blackhole-from-target' | 'reset';
 
@@ -51,6 +55,12 @@ export interface ProxyOptions {
   /** Where to forward to, when there is no `url`. */
   readonly target?: { readonly host: string; readonly port: number };
   readonly mode?: ProxyMode;
+  /**
+   * Reads what PostgreSQL sends each client as protocol messages and drops, duplicates or reorders
+   * its notifications (notify-faults.ts); `setNotificationFaults` changes the odds later. The
+   * client must connect without encryption (sslmode=disable) for its notifications to be shaped.
+   */
+  readonly notifications?: NotificationFaults;
 }
 
 type Side = 'client' | 'upstream';
@@ -64,6 +74,8 @@ interface Pair {
   mode: ProxyMode;
   /** Sides that closed or reset while the proxy was in blackhole, which the other side mustn't learn yet. */
   readonly gone: { client?: 'closed' | 'reset'; upstream?: 'closed' | 'reset' };
+  /** The notification shaper, on a proxy started with `notifications`. */
+  readonly shaper?: NotificationShaper;
 }
 
 function clock(at: number): string {
@@ -90,6 +102,8 @@ export class FaultProxy implements EvidenceSource {
   readonly #pairs = new Set<Pair>();
   readonly #history: { at: number; mode: ProxyMode; openOnly: boolean }[] = [];
   readonly #stats = { accepted: 0, refused: 0, reset: 0, bytesToTarget: 0, bytesFromTarget: 0 };
+  #notifications: NotificationFaults | undefined;
+  readonly #notificationStats = emptyNotificationStats();
   #closed = false;
 
   private constructor(options: ProxyOptions, server: net.Server) {
@@ -104,6 +118,7 @@ export class FaultProxy implements EvidenceSource {
       throw new Error('a proxy needs a url or a target');
     }
     this.#mode = options.mode ?? 'pass';
+    this.#notifications = options.notifications;
     this.#history.push({ at: Date.now(), mode: this.#mode, openOnly: false });
     this.#server = server;
     server.on('connection', (socket) => this.#accept(socket));
@@ -198,13 +213,29 @@ export class FaultProxy implements EvidenceSource {
     await new Promise<void>((resolve) => this.#server.close(() => resolve()));
   }
 
+  /** Changes the odds of the notification faults; the proxy must have been started with `notifications`. */
+  setNotificationFaults(faults: NotificationFaults): void {
+    if (this.#notifications === undefined) throw new Error(`${this.name} was started without notifications: it doesn't read the protocol`);
+    this.#notifications = faults;
+  }
+
+  /** What the notification faults did so far, on a proxy started with `notifications`. */
+  get notificationStats(): NotificationStats {
+    return { ...this.#notificationStats };
+  }
+
   [EVIDENCE](): string {
     const history = this.#history.map((h) => `${clock(h.at)} ${h.mode}${h.openOnly ? ' (open connections)' : ''}`).join(', ');
     const s = this.#stats;
+    const n = this.#notificationStats;
+    const shaped =
+      this.#notifications === undefined
+        ? ''
+        : `; notifications seen ${n.seen}, dropped ${n.dropped}, duplicated ${n.duplicated}, reordered ${n.reordered}, unshaped connections ${n.unshaped}`;
     return (
       `proxy ${this.name} ${this.host}:${this.port} → ${this.target.host}:${this.target.port}: ${this.#closed ? 'closed' : this.#mode}, ` +
       `${this.#pairs.size} open; accepted ${s.accepted}, refused ${s.refused}, reset ${s.reset}; ` +
-      `${s.bytesToTarget} B to target, ${s.bytesFromTarget} B back; modes: ${history}`
+      `${s.bytesToTarget} B to target, ${s.bytesFromTarget} B back${shaped}; modes: ${history}`
     );
   }
 
@@ -217,7 +248,7 @@ export class FaultProxy implements EvidenceSource {
     }
     this.#stats.accepted += 1;
     const upstream = net.connect({ host: this.target.host, port: this.target.port, noDelay: true });
-    const pair: Pair = { client, upstream, mode: this.#mode, gone: {} };
+    const pair: Pair = { client, upstream, mode: this.#mode, gone: {}, ...this.#shaper(() => pair, client) };
     this.#pairs.add(pair);
     if (holds(pair.mode, 'client')) client.pause();
     if (holds(pair.mode, 'upstream')) upstream.pause();
@@ -228,12 +259,31 @@ export class FaultProxy implements EvidenceSource {
     upstream.on('close', (hadError) => this.#sideClosed(pair, 'upstream', hadError));
   }
 
+  /** A new connection's notification shaper, on a proxy started with `notifications`. */
+  #shaper(pair: () => Pair, client: net.Socket): { shaper?: NotificationShaper } {
+    if (this.#notifications === undefined) return {};
+    const rng = new Rng(this.#notifications.seed ?? 0).fork(`${this.name} connection ${this.#stats.accepted}`);
+    const emit = (bytes: Buffer): boolean => {
+      if (!this.#pairs.has(pair())) return true; // gone: nobody to deliver to
+      if (holds(pair().mode, 'upstream')) return false;
+      client.write(bytes);
+      return true;
+    };
+    return { shaper: new NotificationShaper(() => this.#notifications ?? {}, this.#notificationStats, rng, emit) };
+  }
+
   #forward(pair: Pair, side: Side): void {
     const from = side === 'client' ? pair.client : pair.upstream;
     const to = side === 'client' ? pair.upstream : pair.client;
     const counter = side === 'client' ? 'bytesToTarget' : 'bytesFromTarget';
-    from.on('data', (chunk: Buffer) => {
-      this.#stats[counter] += chunk.length;
+    from.on('data', (received: Buffer) => {
+      this.#stats[counter] += received.length;
+      let chunk = received;
+      if (pair.shaper !== undefined) {
+        if (side === 'client') pair.shaper.fromClient(received);
+        else chunk = pair.shaper.fromServer(received);
+        if (chunk.length === 0) return;
+      }
       if (!to.write(chunk)) {
         from.pause();
         to.once('drain', () => {
@@ -289,6 +339,7 @@ export class FaultProxy implements EvidenceSource {
 
   #drop(pair: Pair, reset: boolean): void {
     this.#pairs.delete(pair);
+    pair.shaper?.close();
     if (reset) {
       rst(pair.client);
       rst(pair.upstream);
