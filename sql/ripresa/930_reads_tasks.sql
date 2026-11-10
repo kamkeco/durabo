@@ -9,7 +9,11 @@
 -- share of the budget and says so (capped), until E18's incremental metrics exist. Like tick's
 -- (contract section 8), the planner settings keep every statement on its index whatever the
 -- statistics say; incremental sorts are off too, or a partial index on fewer columns would be read
--- and sorted. Observers and administrators call these (960_roles.sql).
+-- and sorted. Observers and administrators call these (960_roles.sql). Every budgeted read keeps
+-- one generic plan a statement (plan_cache_mode, CLI slice 8, item 1): a plan made for the values
+-- in hand has the planner read an index's actual end wherever a value lies past the statistics'
+-- histogram (get_actual_variable_range), entries the call reads but its charge doesn't count; with
+-- statistics taken at 1,000 of 5,001 queues, find_tasks_by_key's first page read 10,006.
 
 -- The states operators list by queue that have no queue-led index of their own (tasks_ready,
 -- tasks_finished and the running set serve the others). No ready or running task is in it, so
@@ -45,6 +49,7 @@ set enable_seqscan = off
 set enable_bitmapscan = off
 set enable_sort = off
 set enable_incremental_sort = off
+set plan_cache_mode = force_generic_plan
 as $$
 #variable_conflict use_column
 declare
@@ -64,11 +69,52 @@ declare
   v_scan int;
   i int;
   j int;
+  v_final boolean := false;
+  v_failed int;
+  v_cancelled int;
 begin
   for i in 1 .. 9 loop
     j := v_order[i];
     v_state := v_states[j];
     continue when v_state = 'running' and not p_running;
+    -- Final tasks over both places (E17, P1; L2-B2r, item 2), all three counts in one pass, when
+    -- failed's turn comes, on their three shares: the live ones by tasks_finished first (a final
+    -- task leaves ripresa.tasks in its final transaction, so they are few), then the finished
+    -- tables by id, newest first, whose only indexes are id and parent_id (B, "Partitions and
+    -- reads"), so each row's state and queue are checked as it is read and every entry read counts
+    -- against the shares, once for all three, as the running set's do against its share.
+    continue when v_state in ('cancelled', 'finished') and v_final;
+    if v_state = 'failed' then
+      v_share := v_left / v_todo * 3;
+      v_todo := v_todo - 3;
+      v_final := true;
+      if p_queue is null then
+        select count(*), count(*), count(*) filter (where x.state = 'failed'), count(*) filter (where x.state = 'cancelled')
+        into v_scan, v_n, v_failed, v_cancelled from (
+          (select t.state from ripresa.tasks as t where t.state in ('succeeded', 'failed', 'cancelled'))
+          union all (select t.state from ripresa.cli_finished_rows as t order by t.id desc)
+          limit least(v_share, 2147483646) + 1) as x;
+      else
+        select count(*), count(*) filter (where x.queue = p_queue),
+               count(*) filter (where x.queue = p_queue and x.state = 'failed'),
+               count(*) filter (where x.queue = p_queue and x.state = 'cancelled')
+        into v_scan, v_n, v_failed, v_cancelled from (
+          (select t.state, t.queue from ripresa.tasks as t
+           where t.state in ('succeeded', 'failed', 'cancelled') and t.queue = p_queue)
+          union all (select t.state, t.queue from ripresa.cli_finished_rows as t order by t.id desc)
+          limit least(v_share, 2147483646) + 1) as x;
+      end if;
+      v_counts[7] := least(v_failed, p_cap);
+      v_capped[7] := v_failed > p_cap or v_scan > v_share;
+      v_counts[8] := least(v_cancelled, p_cap);
+      v_capped[8] := v_cancelled > p_cap or v_scan > v_share;
+      -- The pass's entries are finished's read (failed and cancelled read none of their own).
+      v_counts[9] := least(v_n, p_cap, v_share);
+      v_capped[9] := v_n > p_cap or v_scan > v_share;
+      v_read[9] := v_scan;
+      v_left := greatest(v_left - least(v_scan, v_share), 0);
+      continue;
+    end if;
     v_share := v_left / v_todo;
     v_limit := least(p_cap, v_share) + 1;
     v_todo := v_todo - 1;
@@ -87,14 +133,6 @@ begin
     elsif v_state = 'running' then
       select count(*) filter (where x.queue = p_queue), count(*) into v_n, v_scan from (
         select t.queue from ripresa.tasks as t where t.state = 'running' limit least(v_share, 2147483646) + 1) as x;
-    elsif v_state = 'finished' and p_queue is null then
-      select count(*) into v_n from (
-        select 1 from ripresa.tasks as t
-        where t.state in ('succeeded', 'failed', 'cancelled') limit v_limit) as x;
-    elsif v_state = 'finished' then
-      select count(*) into v_n from (
-        select 1 from ripresa.tasks as t
-        where t.state in ('succeeded', 'failed', 'cancelled') and t.queue = p_queue limit v_limit) as x;
     elsif p_queue is null then
       -- The literal list proves tasks_listed's predicate whatever v_state is, so a generic plan
       -- uses the index too.
@@ -147,6 +185,7 @@ set enable_seqscan = off
 set enable_bitmapscan = off
 set enable_sort = off
 set enable_incremental_sort = off
+set plan_cache_mode = force_generic_plan
 as $$
 #variable_conflict use_column
 begin

@@ -32,7 +32,9 @@ smoke-tests all three without publishing anything. Until then, build them from a
 
 - **PyPI** (not yet published): a wheel per platform wrapping that platform's single executable, as
   ruff and uv ship theirs, for Linux x86_64 and aarch64 (glibc 2.28 or later, so no musl) and macOS
-  13 or later on arm64 and x86_64. It installs the executable as the environment's `ripresa`
+  13.5 or later on arm64 and x86_64 (Node 24's floor; the wheel's tag, `macosx_13_0`, names the
+  major version only, so pip also installs it on 13.0 to 13.4, where the executable won't start).
+  It installs the executable as the environment's `ripresa`
   script, and `python -m ripresa_cli` runs it too. It's `ripresa-cli`, not `ripresa`, which is the
   Python SDK: the two install side by side, sharing no file (the SDK installs no script, and its
   import package is `ripresa`, the CLI's `ripresa_cli`), so `python -m ripresa migrate` stays the
@@ -270,7 +272,7 @@ fix. Exit 1 when a check found a problem.
 | `tick` | tick's jobs behind by more than 30 s: the oldest overdue scheduled task, expired lease, due schedule, passed deadline, timed-out wait or queued cancellation. The contract says to call `tick` at least once a second (section 6, item 4), so an install that calls it from a once-a-minute cron is unhealthy, and doctor says so whenever it runs more than 30 s after something fell due. A probe the call's budget stopped before it found anything due (a running set larger than the 2,500 tasks one call reads) is a warning: whether tick keeps up is unknown, never "nothing is overdue" | yes: a scheduled task 9 min overdue on the virtual clock, and 45 s, as a minute cron leaves it; 3,001 running tasks with only the last lease expired |
 | `quarantine` | quarantined tasks (up to 5 listed) and schedules, read by name in pages of 1,000 up to 10,000: with more schedules than that and none quarantined among them, a warning that it is unknown beyond 10,000, never "none" | yes: a quarantined schedule at position 1,001; 10,001 schedules |
 | `versions` | ready tasks whose (queue, task, version) no live worker (seen within 30 s, not draining) has registered | yes: version 2 ready, worker of version 1; the worker going quiet |
-| `workers` | on the database clock, through `ripresa_v1.worker_health` (warnings, up to 10 of each listed, each count to 1,000): silent workers, registered but not seen within 30 s (six missed heartbeats) though within an hour (check the process: it hangs, was stopped without draining, or can't reach the database; tick takes its tasks back when its leases run out); draining live workers (nothing to do unless one stays draining), counted among the 1,001 most recently seen: with more live and none of those draining, a warning that whether any is draining is unknown beyond them, never "none" (`ripresa workers --all` shows each one's state); stale registrations, not seen for an hour, which exited processes left (harmless; the owner may delete them, and a live worker registers again at its next heartbeat) | yes: a live, a draining, a silent and a stale worker; then the silent one back and the others silent; none; a draining worker behind 1,001 live ones, then seen again, then 1,002 draining |
+| `workers` | on the database clock, through `ripresa_v1.worker_health` (warnings, up to 10 of each listed, each count to 1,000): silent workers, registered but not seen within 30 s (six missed heartbeats) though within an hour (check the process: it hangs, was stopped without draining, or can't reach the database; tick takes its tasks back when its leases run out); draining live workers (nothing to do unless one stays draining), counted among the 1,001 most recently seen: with more live and none of those draining, a warning that whether any is draining is unknown beyond them, never "none" (`ripresa workers --all` shows each one's state); stale registrations, not seen for an hour, which exited processes left (harmless, and nothing to do: tick's retention deletes each a week after it was last seen, at its first call after, and doctor says from when; a live worker registers again at its next heartbeat) | yes: a live, a draining, a silent and a stale worker; then the silent one back and the others silent; none; a draining worker behind 1,001 live ones, then seen again, then 1,002 draining |
 | `retention` | finished tasks outliving their queue's retention by more than an hour (a problem); `retention_ms` 0 or over 90 days (warnings); a probe that couldn't see, the 20 finished tasks that expire first all set aside by retention (a warning: whether retention keeps up is unknown, never "keeps up") | yes: 8 days after a finish with 7 days' retention; `retention_ms` 0; twenty heads set aside with an overdue task behind them |
 
 Checks that need the engine or the observer role say `skip` when they can't run. JSON:
@@ -367,7 +369,10 @@ JSON: `{"tasks": [{"task_id", "queue", "task", "state",
 One task: state, attempts used, times, idempotency key, its worker and lease, deadlines, its wait,
 parent, payload size (never the payload), result or error, its last 20 attempts, its checkpoints
 (counted to 1,000) and its audit entries. Exit 6 when it doesn't exist or retention deleted it.
-JSON: `{"task": {...}}`, as `ripresa_v1.task_detail` returns it.
+JSON: `{"task": {...}}`, as `ripresa_v1.task_detail` returns it. A task whose deletion retention
+has begun (a batch deleted part of its history and left its row for the next) shows `deleting:
+being deleted by retention; resume and rerun treat it as gone, and its attempts and checkpoints may
+be partial` (JSON: `"deleting": true`).
 
 For a task that looks stuck, it says why (E19's walkthrough, each case a test in
 e2e/tests/cli/walkthrough.e2e.ts): a lease that expired on the database clock (its worker stopped

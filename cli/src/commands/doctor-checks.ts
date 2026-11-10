@@ -261,6 +261,8 @@ interface HealthWorker {
   readonly sdk: string | null;
   readonly last_seen_at: string;
   readonly seen_ms_ago: number;
+  /** A stale registration's: when retention deletes it (a week after last_seen_at, at its first call after). */
+  readonly deleted_at?: string;
 }
 interface HealthSet {
   readonly count: number;
@@ -277,7 +279,7 @@ export async function checkWorkers(db: Db, f: Facts): Promise<CheckResult> {
     'select ripresa_v1.worker_health($1, $2, 10) as h', [LIVE_MS, STALE_MS])).h;
   const n = (c: { count: number; capped: boolean }) => `${int(c.count)}${c.capped ? '+' : ''}`;
   const who = (w: HealthWorker) => `worker ${w.worker_id}${w.host ? ` on ${w.host}` : ''}${w.pid !== null ? ` (pid ${w.pid})` : ''}${w.sdk ? `, ${w.sdk}` : ''}, last seen ${duration(w.seen_ms_ago)} ago`;
-  const list = (s: HealthSet, kind: string) => [...s.workers.map((w) => `${kind}: ${who(w)}`), ...(s.count > s.workers.length ? [`${kind}: ${n({ count: s.count - s.workers.length, capped: s.capped })} more`] : [])];
+  const list = (s: HealthSet, kind: string) => [...s.workers.map((w) => `${kind}: ${who(w)}${w.deleted_at ? `; retention deletes it from ${time(w.deleted_at)}` : ''}`), ...(s.count > s.workers.length ? [`${kind}: ${n({ count: s.count - s.workers.length, capped: s.capped })} more`] : [])];
   // Draining is counted among the live workers read: with more live than that and none of them
   // draining, whether one beyond is draining is unknown, never "none" (CLI Astra review 3, S11).
   const unknown = h.draining.capped && h.draining.count === 0;
@@ -295,7 +297,9 @@ export async function checkWorkers(db: Db, f: Facts): Promise<CheckResult> {
     h.silent.count > 0 ? `a silent worker stopped heartbeating: it hangs, was stopped without draining, or can't reach the database; check its process on its host and restart it if it hangs. Its leases run out and tick takes its tasks back (see tick); after ${duration(STALE_MS)} it counts as stale` : '',
     h.draining.count > 0 ? 'a draining worker claims nothing more and exits once its running tasks finish: nothing to do unless it stays draining, when one of its tasks may not be ending (`ripresa tasks list --state running`)' : '',
     unknown ? 'more workers are live than one call reads: `ripresa workers --all` pages through every registration by worker id, and its STATE column shows the draining ones' : '',
-    h.stale.count > 0 ? `a stale registration is what an exited process left: claims never read it, so it costs only its row; to remove them, as the engine's owner: delete from ripresa.workers where last_seen_at < now() - interval '1 hour' (a worker still alive registers again at its next heartbeat)` : '',
+    // Retention deletes registrations a week after they were last seen (ws/tick-jobs rounds 4 to 6,
+    // 430_tick_retention.sql), so there's nothing for the owner to delete (CLI slice 8, item 4).
+    h.stale.count > 0 ? `a stale registration is what an exited process left: claims never read it, so it costs only its row, and tick's retention deletes it a week after it was last seen, at its first call after${h.stale.workers[0]?.deleted_at ? ` (the oldest from ${time(h.stale.workers[0].deleted_at)})` : ''}, while tick runs (see tick); nothing to do, and a worker still alive registers again at its next heartbeat` : '',
   ].filter(Boolean).join('; ');
   return result('workers', 'warn', `${n(h.live)} live; ${what.join(', ')}`, details, fixes);
 }

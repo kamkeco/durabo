@@ -178,6 +178,23 @@ end $$;
 -- child retention deleted after its parent recorded it, from the parent's most recent record of
 -- it (a child resumed and finished again can have several), finished_at included. state is NULL
 -- for a child that is neither: missing.
+--
+-- The parent's record of a child, read only for a child found in neither place: PL/pgSQL, so the
+-- planner can't inline it into child_states and the read of ripresa.wait_results, with its two
+-- indexes, is planned (and locked) only when a child is missing, keeping the children's path at
+-- round 4's 22 + 3P relations (E17, B "Partitions and reads").
+create function ripresa.child_recorded(p_task_id uuid, p_child_id uuid)
+returns table (state text, result jsonb, error jsonb, finished_at timestamptz)
+language plpgsql stable
+as $$
+begin
+  return query
+    select r.state, r.result, r.error, r.finished_at from ripresa.wait_results as r
+    where r.child_id = p_child_id and r.task_id = p_task_id
+    order by r.recorded desc
+    limit 1;
+end $$;
+
 create function ripresa.child_states(p_task_id uuid, p_children uuid[])
 returns table (idx int, child_id uuid, state text, result jsonb, error jsonb, finished_at timestamptz)
 language sql stable
@@ -200,11 +217,11 @@ as $$
       union all
       select t.id, t.state, t.result, t.error, t.finished_at from ripresa.finished_overflow as t where t.id = c.id
     ) as x limit 1) as t on true
+  -- Only for a child in neither place: a one-time filter on the outer row gates the call (offset 0
+  -- keeps the subquery from being pulled up into the join, where the filter would follow the call).
   left join lateral (
-    select r.state, r.result, r.error, r.finished_at from ripresa.wait_results as r
-    where r.child_id = c.id and r.task_id = p_task_id
-    order by r.recorded desc
-    limit 1) as r on t.id is null
+    select r.state, r.result, r.error, r.finished_at from ripresa.child_recorded(p_task_id, c.id) as r
+    where t.id is null offset 0) as r on true
   order by c.ord
 $$;
 

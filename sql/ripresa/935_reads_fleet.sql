@@ -8,9 +8,16 @@ create index workers_seen on ripresa.workers (last_seen_at, id);
 
 -- A queue as a page shows it: its settings, flow control's included (E09: null for no limit), its
 -- task counts per state (p_counts, as ripresa.cli_counts counted them for the page) and when its
--- oldest finished task finished.
+-- oldest finished task finished. That read repeats list_queues's planner settings, as
+-- ripresa.cli_counts does, since a cached plan doesn't see who calls (CLI Astra review 6, S1).
 create function ripresa.cli_queue_item(p_queue ripresa.queues, p_counts jsonb) returns jsonb
 language sql stable
+set jit = off
+set enable_seqscan = off
+set enable_bitmapscan = off
+set enable_sort = off
+set enable_incremental_sort = off
+set plan_cache_mode = force_generic_plan
 as $$
   select jsonb_build_object(
     'queue', p_queue.name, 'paused', p_queue.paused, 'retention_ms', p_queue.retention_ms,
@@ -21,6 +28,9 @@ as $$
                                'max_outstanding', p_queue.max_outstanding),
     'created_at', ripresa.iso(p_queue.created_at),
     'updated_at', ripresa.iso(p_queue.updated_at), 'counts', p_counts,
+    -- The live final tasks only (E17, L2-B2r): the finished tables have no queue index (B,
+    -- "Partitions and reads"), so a queue's oldest moved task can't be found by an index probe;
+    -- NULL once its final tasks have moved, until E18's per-queue metrics carry it.
     'oldest_finished_at', (select ripresa.iso(t.finished_at) from ripresa.tasks as t
                            where t.state in ('succeeded', 'failed', 'cancelled') and t.queue = p_queue.name
                            order by t.queue, t.finished_at, t.id limit 1))
@@ -45,6 +55,7 @@ set enable_seqscan = off
 set enable_bitmapscan = off
 set enable_sort = off
 set enable_incremental_sort = off
+set plan_cache_mode = force_generic_plan
 as $$
 declare
   q ripresa.queues;
@@ -131,6 +142,7 @@ set enable_seqscan = off
 set enable_bitmapscan = off
 set enable_sort = off
 set enable_incremental_sort = off
+set plan_cache_mode = force_generic_plan
 as $$
 #variable_conflict use_column
 begin
@@ -163,6 +175,7 @@ set enable_seqscan = off
 set enable_bitmapscan = off
 set enable_sort = off
 set enable_incremental_sort = off
+set plan_cache_mode = force_generic_plan
 as $$
 declare
   v_now timestamptz := ripresa.now();
@@ -258,6 +271,7 @@ set enable_seqscan = off
 set enable_bitmapscan = off
 set enable_sort = off
 set enable_incremental_sort = off
+set plan_cache_mode = force_generic_plan
 as $$
 declare
   v_items jsonb[];
@@ -304,6 +318,7 @@ set enable_seqscan = off
 set enable_bitmapscan = off
 set enable_sort = off
 set enable_incremental_sort = off
+set plan_cache_mode = force_generic_plan
 as $$
 declare
   v_since timestamptz;

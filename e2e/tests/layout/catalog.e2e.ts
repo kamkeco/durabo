@@ -95,11 +95,12 @@ test.describe('the history layout: tables', () => {
         `select regexp_replace(pg_get_indexdef(indexrelid), '^.* USING ', '') as d from pg_index
          where indrelid = $1::regclass order by 1`, [rel],
       )).map((r) => r.d);
-    expect(await indexes('ripresa.finished')).toEqual(['btree (id)', 'btree (parent_id)']);
+    // parent_id carries the id, for a parent's children by id (L2-B2r): still two indexes.
+    expect(await indexes('ripresa.finished')).toEqual(['btree (id)', 'btree (parent_id, id)']);
     const part = (await e.one<{ p: string }>(
       `select inhrelid::regclass::text as p from pg_inherits where inhparent = 'ripresa.finished'::regclass limit 1`)).p;
-    expect(await indexes(part)).toEqual(['btree (id)', 'btree (parent_id)']);
-    expect(await indexes('ripresa.finished_overflow')).toEqual(['btree (id)', 'btree (parent_id)']);
+    expect(await indexes(part)).toEqual(['btree (id)', 'btree (parent_id, id)']);
+    expect(await indexes('ripresa.finished_overflow')).toEqual(['btree (id)', 'btree (parent_id, id)']);
     expect(await indexes('ripresa.finished_checkpoints')).toEqual(['btree (task_id, seq)']);
     // Every column of each live table is on its twin (history_mirror, at the end of the install),
     // with the layout's own beside the task's.

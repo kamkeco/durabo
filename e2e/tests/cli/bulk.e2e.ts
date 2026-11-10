@@ -20,7 +20,7 @@ async function enqueueMany(db: TestDb, queue: string, n: number): Promise<string
 }
 
 const counts = async (db: TestDb, queue: string) => Object.fromEntries((await db.query<{ state: string; n: number }>(
-  'select state, count(*)::int as n from ripresa.tasks where queue = $1 group by state', [queue])).map((r) => [r.state, r.n]));
+  'select state, count(*)::int as n from ripresa_test.tasks where queue = $1 group by state', [queue])).map((r) => [r.state, r.n]));
 
 test('tasks cancel by filter: a dry run lists and changes nothing, more than one task needs --yes, and a run cancels at most 1,000, each call audited, printing the cursor the next run goes on from (CLI slice 6, item 12)', { timeout: 180_000 }, async ({ db, procs }) => {
   await enqueueMany(db, 'bulk', 1_005);
