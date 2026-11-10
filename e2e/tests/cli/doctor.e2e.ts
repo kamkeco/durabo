@@ -269,16 +269,24 @@ test('CLI slice 5, item 9: doctor reports silent workers, draining ones and stal
     details: [
       `silent: worker ${id('51')} on host-silent (pid 13), last seen 5 min ago`,
       `draining: worker ${id('d1')} on host-drain (pid 12), ripresa-python 1.0, last seen 10 s ago`,
-      `stale: worker ${id('5e')} on host-gone (pid 14), last seen 4 h 10 min ago`,
+      `stale: worker ${id('5e')} on host-gone (pid 14), last seen 4 h 10 min ago; retention deletes it from 2030-01-07 20:00:00Z`,
     ],
   });
   expect(r.by.workers?.fix).toContain('a silent worker stopped heartbeating');
   expect(r.by.workers?.fix).toContain('a draining worker claims nothing more and exits once its running tasks finish');
-  expect(r.by.workers?.fix).toContain("as the engine's owner: delete from ripresa.workers where last_seen_at < now() - interval '1 hour'");
+  // CLI slice 8, item 4: retention deletes registrations a week after they were last seen (ws/tick-jobs
+  // rounds 4 to 6), so doctor says when, not how to delete them. At 80bb66e2 it gave the owner a DELETE.
+  expect(r.by.workers?.fix).toContain("tick's retention deletes it a week after it was last seen, at its first call after (the oldest from 2030-01-07 20:00:00Z), while tick runs (see tick); nothing to do");
+  expect(r.by.workers?.fix).not.toMatch(/delete from|owner/);
   // The silent one heartbeats again, the draining one exits and is silent, the stale one is still there.
   await seenAt(now, id('51'), { host: 'host-silent', pid: 13 });
   const later = await doctor(procs, db.directUrl, { PGOPTIONS: '-c ripresa.fake_now=2030-01-01T00:10:40Z' });
   expect(later.by.workers?.summary).toBe('0 live; 3 silent (registered, no heartbeat within 30 s), 1 stale registration(s) (not seen for 1 h)');
+  // Retention deletes it when doctor said, and only it: the others were seen a week ago less 4 h.
+  const ticker = await db.session();
+  await ticker.query("select set_config('ripresa.fake_now', '2030-01-07T20:00:00.001Z', false)");
+  for (let i = 0; i < 5; i++) await ticker.query('select * from ripresa_v1.tick(null, 60000)');
+  expect((await db.query<{ id: string }>('select id from ripresa.workers order by id')).map((w) => w.id)).toEqual([id('51'), id('d1'), id('e1')]);
   // Gone, the stale registration leaves only the others; with none at all, ok.
   await db.query('delete from ripresa.workers');
   expect((await doctor(procs, db.directUrl, at)).by.workers).toMatchObject({ status: 'ok', summary: 'no worker registered' });

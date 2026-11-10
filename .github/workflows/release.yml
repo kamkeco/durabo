@@ -123,6 +123,10 @@ jobs:
           format: spdx-json
           output-file: dist/sbom/ripresa-cli.spdx.json
           upload-artifact: false
+      # The packages' list was compared with the rebuild's before the SBOMs existed; the artifact's
+      # list names them too (CLI Astra review 5, S1), and collect-checksums.sh hashes every file.
+      - name: Add the SBOMs to the artifact's checksums
+        run: (cd dist && if [ -d sbom ]; then find sbom -type f | LC_ALL=C sort | while read -r f; do shasum -a 256 "$f"; done >>SHA256SUMS; fi)
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-dry-run
@@ -369,6 +373,8 @@ jobs:
           format: spdx-json
           output-file: dist/sbom/ripresa-cli-${{ matrix.platform }}.spdx.json
           upload-artifact: false
+      - name: Add the SBOM to the artifact's checksums
+        run: (cd dist && find sbom -type f | LC_ALL=C sort | while read -r f; do shasum -a 256 "$f"; done >>SHA256SUMS)
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-dry-run-cli-wheel-${{ matrix.platform }}

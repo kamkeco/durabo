@@ -35,6 +35,7 @@ set enable_seqscan = off
 set enable_bitmapscan = off
 set enable_sort = off
 set enable_incremental_sort = off
+set plan_cache_mode = force_generic_plan
 as $$
   select jsonb_build_object(
     'task_id', t.id, 'queue', t.queue, 'task', t.task, 'state', t.state, 'deleting', t.deleting, 'version', t.handler_version,
@@ -103,6 +104,7 @@ set enable_seqscan = off
 set enable_bitmapscan = off
 set enable_sort = off
 set enable_incremental_sort = off
+set plan_cache_mode = force_generic_plan
 as $$
 declare
   v_budget int := ripresa.cli_scan_rows();
