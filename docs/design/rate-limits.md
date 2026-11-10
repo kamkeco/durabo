@@ -189,13 +189,16 @@ rate throughout, the count is at most `600·N + burst` (never more: the bound) a
 as flow control holds tasks for slots, and **admitted** (T21) when every bucket it is under has
 room: a bucket's room is its available tokens (section 1, clamped: section 1's S2 note) minus the
 rate-admitted tasks under it that no claim has taken yet, so the rate is spent at the claim and
-admission never over-commits it. Admission under two buckets is joint (section 3a). Three paths
-admit, and a fourth keeps a task from overtaking the held ones:
+admission never over-commits it. Admission under two buckets is joint (section 3a). Four paths
+admit (1, 2, 3 and 5), and path 4 keeps a task from overtaking the held ones:
 
 1. **The `flow` job at the bucket's due time.** A bucket that holds tasks has `held_due`, the time
-   its next admission is worth making, in a partial index (`flow_rates_due (held_due) where
-   held_due is not null`). The job takes up to 100 due buckets a call in due order, each `FOR NO KEY
-   UPDATE SKIP LOCKED`, admits up to its room (oldest held first, the 500-row batch shared with the
+   its next admission is worth making, in a partial index (`flow_rates_due (held_due, id) where
+   held_due is not null`). The job takes up to 100 due buckets a call in due order, round robin from
+   the position the previous call reached (`flow_sweep.rates_due_after_*`, wrapping once to the
+   first; round 3, Astra R3), each read as one unlocked index entry and then locked by id `FOR NO KEY
+   UPDATE SKIP LOCKED` (one another transaction holds costs its probe, 1, and is passed over until
+   the next round), admits up to its room (oldest held first, the 500-row batch shared with the
    slots' admission), and sets `held_due` to the next admission time, or NULL when no task of it is
    held any longer. Its `next_due_at` folds `min(held_due)`, one index-head probe, so unlike a slot
    hold, a rate hold has a due time, and the SDK's idle loop (`min(poll, max(10 ms, due_in_ms))`)
@@ -206,20 +209,33 @@ admit, and a fourth keeps a task from overtaking the held ones:
    the last one.
 3. **The `flow` job's existing visit** of the limits that hold tasks (100 a call, round-robin over
    `tasks_held`), which now also visits buckets: the backstop for a task held while `held_due` was
-   being cleared (below). A visited bucket with room admits; one with held tasks and no `held_due`
-   gets one.
+   being cleared (below). A visited bucket with held tasks and no `held_due` admits up to its room
+   and gets one; a bucket with a `held_due` is path 1's (round 2b, Astra6: see "Progress" below).
 4. **No overtaking.** A claim that finds `held_due` set on one of the task's buckets parks a task
    its rate buckets didn't admit (`rate_admitted` false, section 3a) instead of spending a token on
    it, so new or retried work queues behind the held tasks in claim order. It applies to that case
    only: a task the rate buckets admitted is never parked by a bucket's no-overtaking, only by a
    bucket without a token (section 3a says where this matters).
+5. **The claim's own admission** (round 2b, Astra6's cadence finding; `flow_rate_claim_due`). A
+   claim that has slots left after its walk admits, jointly, up to that many held tasks of its
+   queue's buckets whose `held_due` has come (the queue's first 10 due buckets, read in due order
+   from the partial index `flow_rates_queue_due (queue, held_due)` without a lock, then each shard 0
+   locked by id `FOR NO KEY UPDATE SKIP LOCKED` as path 1 locks it, each admission path 1's: at most
+   10 index entries and 10 lock probes, however many of the queue's buckets are due or busy; a busy
+   one is left to the job), then walks once more and takes them, each spending its token
+   at its start like every start. After the walk, not before: a ready task the walk reaches first is
+   parked by path 4, never left to take the token of an older held task admitted beside it. A queue
+   with a rate and no due bucket costs its claims one index probe.
 
 **The next admission time** is when the bucket will hold `q` tokens beyond those it admitted,
 `q = least(burst, greatest(1, ceil(100 ms / T)))`: the time of the next token for slow rates, and
 for fast ones the time of a 100 ms batch, so a bucket costs the `flow` job at most about 10 visits a
 second, whatever its rate. Tokens keep accruing meanwhile (up to the burst), so nothing is lost as
 long as `burst ≥ q`; a burst smaller than a tenth of a second's rate is refilled through path 2
-under load, and through `tick`'s 10 ms floor when idle.
+under load, and through `tick`'s 10 ms floor when idle. (Round 2b: path 2 alone can't refill a
+burst whose every token is reserved, so a claim that consumes a reservation brings `held_due`
+forward to the bucket's next token, and path 5 lets the claim at that time admit and start the
+next held task itself; the build note "A claim refreshes the due time" below says how.)
 
 **`held_due` and stranding.** Writes of `held_due` happen under the bucket's lock: a parking claim
 writes the row every time (`held_due = coalesce(held_due, v_due)`, a HOT update when it doesn't
@@ -252,7 +268,8 @@ batches, and **releases every task a bucket holds before the bucket goes**:
    locked (a claim taking), it leaves the bucket for its next call, so it never waits. In the same
    statement it reads the queue's settings as committed then (READ COMMITTED; the job runs at it):
    a rate set again (re-enabled) leaves the bucket live, `tat` kept, as any change of settings.
-2. Otherwise it releases up to 500 held tasks of the bucket, oldest first: a task under another
+2. Otherwise it releases up to 500 held tasks of the bucket, oldest first from where its last
+   release stopped (round 5, below): a task under another
    bucket still set **moves** to it (section 3a's move: `held_by` := it, its `held_due` set under its
    shard 0's lock); one under no bucket becomes `ready` with `held_by` NULL, and its claim applies
    whatever limits then exist. `rate_admitted` stays as it is: it is still counted by the remaining
@@ -268,7 +285,9 @@ batches, and **releases every task a bucket holds before the bucket goes**:
   which walks `held_by` values round-robin, treats a `held_by` that names neither a bucket nor a
   slot limit as released and applies step 2 to its tasks (slice 5's visit already re-points tasks
   of a removed slot limit, `760_flow_tick.sql`), within one round of the visit: the slots'
-  `NeverStranded` bound.
+  `NeverStranded` bound. Under a queue with no rate left, step 2 has no bucket to move a task to,
+  and the visit makes the tasks ready through the slots' admission batch, which it fills from a
+  bounded window of them (`flow_held_window`, round 6, below) that shares step 2's position.
 - **Concurrent re-enable.** A `put_queue` that sets the rate again commits before step 1's
   statement (the bucket stays) or after it: then the bucket the new setting would have reused is
   retired, and the first claim under the new setting makes a fresh one, full: re-enabling is a
@@ -281,10 +300,27 @@ batches, and **releases every task a bucket holds before the bucket goes**:
 from the text above or fills what it left open, with the reason:
 - *How the job finds a removed rate's buckets.* `put_queue` also records the queue in
   `flow_rates_retire` (a row per queue, like `flow_removed` for slot limits), and the job walks those
-  queues, 100 a call and 100 key buckets a queue by a cursor, deleting the row when no bucket of a
-  removed rate is left. Without it the job would scan every bucket to find the unnamed ones, a cost
+  queues, 100 examined a call, round robin from the queue after the last one the previous call
+  examined (`flow_sweep.rates_retire_after`, round 2b: see "Progress" below; round 5: examined,
+  not begun, and once round to where the call started), and 100 key buckets a queue
+  by that queue's cursor, deleting the row when no bucket of a removed rate is left. Without it the job would scan every bucket to find the unnamed ones, a cost
   that grows with the buckets on every call; the row is written by `put_queue` alone, never a
   bucket, so it still never waits for a claim. The early exit probes it (six probes, not five).
+- *The marker's protocol* (Astra's R2-B2: a removal of the other rate, committed while the job
+  retired the first from settings it had read, left the marker unchanged, and the job then deleted
+  it: no marker, the now-unnamed key buckets kept, their held tasks held for ever; and the job's
+  update or delete of the row waited for an uncommitted removal). The job locks each queue's row
+  `FOR UPDATE SKIP LOCKED`, one probe at a time (round 5: the next queue read without a lock, then
+  locked by its key, so the probe reads one row however many before it are locked), and reads the
+  queue's settings only after the lock
+  (READ COMMITTED: a later statement). `put_queue` writes the row on every removal, one it already
+  has too (`on conflict do update set after_key = ''`, unconditionally). So a removal committed
+  before the lock is in the settings the job reads; one not yet committed holds the row, and the
+  job passes it over this call without waiting; one that starts while the job holds the row waits
+  for the job's commit and writes it again (re-inserts it if the job deleted it), so the next call
+  retires what it removed. Under REPEATABLE READ a row written since the job's snapshot raises
+  `40001` at the lock. Cost: a `put_queue` that removes a rate may wait for a running `flow` job's
+  transaction, as it waits for claims making key limits; no claim or job waits for it.
 - *The due time with shards and admitted tasks.* `held_due = base + (need − 1)·T`, `need =
   least(burst, admitted + q) − tokens`, `base` the earliest time a shard the admitter holds gains a
   token: exact with one shard, the bucket's mean rate with several. With room now (`need ≤ 0`) it is
@@ -293,6 +329,186 @@ from the text above or fills what it left open, with the reason:
   admitted task (the park reads none): at worst early, one visit more. After its own walk the job
   puts a due time that came out as now 100 ms on: room it kept means a task it couldn't take (locked,
   or another bucket it couldn't lock), and a tick's 10 ms floor would spin on it.
+- *A claim refreshes the due time* (Astra's R2-B3). With the burst all admitted the job's due time
+  is `at + max(q·T, 100 ms)`, and before round 2b nothing moved it when a claim spent the
+  reservation: at 100 a second with burst 1, ticks and claims every 10 ms started 10 a second.
+  Path 2 now runs its due computation after its admissions, under the shard 0 lock it holds, with
+  the tokens after its take and the admitted count less its own task's (whose start clears it) plus
+  what it admitted, and writes `held_due` when that is earlier (a bucket holding tasks only): the
+  reservation consumed makes the bucket due at its next token; room it couldn't use is 100 ms on, as
+  after the job's walk. So the 100 ms floor stays for unusable room and a burst that no claim
+  consumes, and the bucket's next admission follows its tokens while claims take what was admitted.
+  A claim writes `held_due` only when this brings it forward (with a burst above `q` a take moves
+  the token time and the reservations together, and the due time stays). With a burst under `q`
+  the job may so visit a bucket up to once per tick (the 10 ms floor), not about 10 times a second.
+  That alone did not reach the rate at the SDKs' cadence (Astra6): a worker ticks, waits the
+  `due_in_ms` it returns (`min(poll, max(10 ms, due))`) and then claims, so the job's admission at
+  the token's time waited for the claim after the next wait, the burst stayed full meanwhile, and
+  at 100 a second with burst 1 it started 10 a second. Path 5 closes the gap: the claim at the
+  token's time (the `due_in_ms` the last tick returned, which this refresh set) admits the oldest
+  held task and starts it, and the next tick returns the next token's time. `rates-bounds.e2e.ts`
+  runs that loop with sql.ts's `TICK`: 95 to 101 starts in a second, every wait 10 ms, the bound
+  of every window kept; with ticks and claims every 10 ms too.
+- *The work allowance* (Astra's R2-B1: the visit gave each bucket it admitted or released its own
+  500, outside the batch, and path 1 charged admissions only, so moves were free; a call whose
+  budget had ended changed 1,000 tasks). The job's rate work shares rule (f)'s 500 with the slots'
+  admission, counted in units, all charged before they happen: a held task the walk reads, 1 (its
+  lock and its write, changed or not); a bucket used, `2·S + 1` (its shards locked, the shards a
+  missing bucket's making inserts, and its shard 0's one write: `held_due` or the witness below); a
+  bucket path 1 locks and can't use, 1; for retirement, a queue's marker 2 (its probe and its update
+  or delete; one another transaction holds, its probe 1), a bucket's shards locked and deleted, its
+  release's position written and deleted, 1 each (held back), and the round robin's cursor, 1 when it
+  moves (held back before each queue is examined; a call that examined none, or came round to where
+  it started, writes nothing). The first
+  batch is path 1's buckets (a
+  bucket probed and locked one at a time, so none is locked uncharged) and then the visit's first
+  pass with what is left, whose slot admissions take held tasks up to it; every later pass is a
+  batch of 500 after the check of the time budget; retirement is a batch of its own while the
+  budget lasts and otherwise has what the last batch left and held back for it (below). A bucket the allowance cuts with tasks
+  left is due now (path 1 goes on with it at the next call, `more`); a release it cuts is visited
+  again from the same `held_by`. A bucket's walk that its row limit or the allowance cuts records
+  the last task it read (shard 0's `held_after_*`, claim order) and the next walk starts after it;
+  one that reaches the last task, or stops for room or `p_max`, starts the next from the first. So
+  tasks another transaction holds (passed over `SKIP LOCKED`) never keep the walk from the tasks
+  behind them however many they are (Astra R3: 400 of 601 held tasks locked kept the other 201
+  held call after call, path 1's walk reading only locked ones), and a walk that reached the last
+  task with room it couldn't use is 100 ms on: a bucket whose tasks are all locked is walked round
+  once, then backs off, not a spin. The slots' deferred rows due again (rule d) don't have a batch
+  of their own: they share the first batch with path 1 and the visit (pass 0, below).
+- *Pass 0: the deferred rows due again* (rounds 8 and 9; contract section 8, rules c, d, f and g).
+  Before round 8 they took a batch beside the first, 500 tasks and 500 deferrals' deletes on top of
+  it. Now, while one is due (`tick_deferrals_due`'s head, at most 251 entries counted), `dhold` is
+  held back from path 1 for them, and pass 0 has what path 1 left less the visit's 99. It charges
+  before it chooses, up to `2·n + 2` for `n` deferrals read (`dhold` at most 50): a task gone, its
+  deferral's delete (`tick_deferred_due`'s); one taken, its transition or quarantine and its
+  deferral's delete, or a failure's report and its deferral's update, 2; one whose task isn't held
+  any more, its deferral's delete, 1; one another transaction holds, skipped, counted as `locked`
+  (rule c) and tried again in a second (its deferral's update, 1, reason `locked`), as `tick_failed`
+  does, so locked rows never hold the ones behind them; and 2 for the halving's bookkeeping
+  (`tick_bisections`' delete and write). The rest wait for the next calls (`more`). Its tasks are
+  locked by id with their state tested in a scalar subquery, on the version locked: beside
+  `id = any`, a plain `state = 'held'` made `tasks_listed` a candidate, which statistics taken
+  before any hold cost as empty, and its scan walked every held entry and sorted them (rule g).
+  *A halving the budget cut short* goes on where it stopped (rule d), however large (a visit's
+  batch, up to 499 rows). `tick_batch` goes on with one only when its batch holds every row of it,
+  so while the job's halving has every row due and held, pass 0's batch is that halving alone,
+  all its rows, which it selects without writing; `tick_batch` halves it at once and runs its left
+  half first. What the batch will commit is what it runs, so `dhold` is that first part: 2 a row and
+  the 2 of the bookkeeping, up to 250 (path 1 keeping at least 46, more than its largest step), not
+  2 for every row of the halving. Each slice is paid as it is about to run (its halves, should it
+  raise, are paid with it); one the allowance can't pay is cut to the rows it can, the rest a slice
+  of its own. When the allowance is spent, or the scopes are (as `tick_next` stops), the batch
+  stops as the time budget does: what is left of the slice that raised last is the job's halving
+  again, its rows keeping their deferrals, all due (not written again as `tick_next`'s `suspect`
+  deferral would, one more write a row); the next call goes on with it. So each call runs at least
+  one part of the halving, every batch stays within 500, and a halving of 498 behind 4 hot buckets
+  shrinks 498, 374, 250, 126, 63, …, 1 at one scope a call (`rates-bounds.e2e.ts`, R9: 13 scopes in
+  all; round 8 cut it to 124 rows that ran whole and dropped the halving, 26; round 7 ran the 249
+  of its first part and re-deferred the other 249 beside path 1, 1,133 writes in the batch). A
+  halving one of whose rows is gone, not held or another transaction's can't go on (`tick_batch`
+  drops it), and its rows are taken as other deferred rows; so is a halving the visit's own batch
+  replaces in the same call (`tick_next` writes the job's one halving). Rule (d) holds whole: every
+  deferred row is due again and taken, a bad one costs about one halving's scopes. The charge counts
+  every row the batch writes and commits; rule (f)'s only exemption is the trigger's metric deltas.
+  A slice that raises writes nothing that commits: its attempts roll back with its subtransaction
+  (`pg_stat_xact` still counts them, so a ledger from it is at least what commits).
+- *Progress* (Astra6, contract section 8(d): with path 1 using the whole first batch call after
+  call and every budget spent, a bucket with no due time, a late hold and a removed rate's tasks
+  were never reached; and the retirement restarted at its first queue every call, so 59 queues
+  each with one shard held by another transaction, at 9 units each, used every call's allowance
+  ahead of the 60th). No path's share depends on spare time any more. In every batch, path 1 gets
+  at most `500 − 100 − hold − shold − dhold`, the visit at least 100 (its cursor's unit among
+  them), and while a removal waits (`flow_rates_retire` not empty) `hold = 100` is held back for
+  the retirement, which with the time budget spent gets what the batch left plus it; while a release
+  position is left, `shold = 4` for their sweep (round 7), which gets what the retirement's batch
+  left plus it, the time read again between the two (round 8); and while deferred rows are due,
+  `dhold` for pass 0 (above: at most 50, or a halving's first part up to 250): still at most 500 a
+  batch, and path 1 keeps at least 46. The largest single
+  step is 35 (a task under two 8-shard buckets: `2·(2·8+1) + 1`) and a removal's first at most 38
+  (marker 2, 8 shards locked, a task moved for `1 + 17`, its position written and deleted, 8 shards
+  deleted), so each path moves at
+  least one task, bucket or marker every call. And within each path the order is fair: path 1
+  takes due buckets oldest due first, and one it cuts is due at the call's time, behind those
+  already due, so a due bucket is reached within as many calls as there are due buckets ahead of
+  it, and goes on from the position it reached, so due buckets other transactions hold cost one
+  probe each a round and never keep the ones after them waiting (Astra R3: a `LIMIT 1 … SKIP
+  LOCKED` scan read past every locked one, uncharged, every call); the visit leaves buckets with a
+  `held_due` to path 1 (a hot one would otherwise hold its
+  cursor), passes over a released `held_by` whose every task it read is locked when it had a whole
+  allowance for it, and goes on from a limit it cut only after moving something or for lack of
+  allowance (then as the next call's first limit); the retirement goes round its queues, so a
+  queue is begun within `⌈queues · 10 / 100⌉` calls when each costs its marker and 8 shard probes,
+  and within `⌈queues / 100⌉` when their markers are held.
+  A bucket with no due time, a late hold and a removed rate's held task are each reached within one
+  round of the visit or the retirement, measured in calls by the work ahead of them, not by spare
+  time (`rates-bounds.e2e.ts`: the first call with 12 hot buckets due; the 60th queue within 3).
+- *Round 5: a removal's release and the retirement's markers* (Astra's review of round 4, contract
+  section 8(d)). Step 2 read the oldest 500 held tasks every call, so with the oldest 500 of 601
+  locked by another transaction the other 101 stayed held after the rate's removal, call after call
+  (each read 500, released none, and was reported not cut); and the retirement found its next queue
+  with `LIMIT 1 … FOR UPDATE SKIP LOCKED`, reading past every marker another transaction held,
+  uncharged (100 → 2,000 held: 297 → 4,114 buffers a tick, `o_work` 0). Now step 2 keeps a position
+  per `held_by` (`flow_rates_release`: the last task a walk its row limit or allowance cut read; a
+  task another transaction holds is read, charged 1 and passed; a walk that reaches the last task
+  deletes it, so the next starts from the first), for a bucket being retired and a late hold's id
+  alike (no bucket row to keep it on), deleted with the bucket. And the retirement reads its next
+  queue without a lock and then locks that row by key, charging the probe either way, at most 100 a
+  call, its cursor the last queue examined: markers other transactions hold cost a call one probe
+  each, and never keep the ones after them waiting (`rates-bounds.e2e.ts`: the 101 within 3 calls,
+  the late hold's within 4, the free marker after 2,000 held at the 21st call). A call that started
+  at the markers' end used to stop at the first queue after its wrap; it now goes round to where it
+  started. The existence tests on `flow_rates_retire`, and path 1's test for a due bucket, read the
+  index's head in its order (an existence test every row matches could be planned as a sequential
+  scan). The cost guards on paths 1 and 5 are structural (from the actual plans: path 5 one
+  candidate statement reading 10 `flow_rates_queue_due` entries and 10 exact-id probes; path 1 100
+  candidates and 100 probes; nothing filtered) plus 1.2× on buffers less one page per B-tree level
+  for each descent: measured 47 → 58 (normalized 47 → 47) and 609 → 810 (609 → 610) between 100 and
+  2,000 locked buckets, where both indexes gain their first level above the leaves. Round 5 left
+  open a late hold's position whose remaining tasks all leave held another way: round 7, below.
+- *Round 6: a late hold under a queue with no rate* (bg-25's review of round 5, contract section
+  8(d)). The visit selected such an id's tasks for its admission batch with
+  `LIMIT room … FOR NO KEY UPDATE SKIP LOCKED`, which read past every task another transaction held,
+  uncharged, every call (2,000 locked: 2,000 rows read a tick). Now it takes a window
+  (`flow_held_window`): at most the allowance left less one, and 500, tasks after the id's release
+  position (the same `flow_rates_release` row and claim order as step 2), read without a lock, each
+  then locked by id `FOR NO KEY UPDATE SKIP LOCKED` with `state` and `held_by` checked on the
+  version locked, and each examined charged 1 whether locked, deferred (the job's backoff, unless
+  its deferrals are cleared) or taken; the position's write or delete is 1, held back. The tasks it
+  takes go through the slots' admission batch unchanged (its subtransactions, errors and
+  deferrals). A window with a task after its last (one index entry more read) records the last it
+  examined, and the visit goes on from the id as step 2's cut does; one that reaches the last task
+  deletes the position. So a tick reads at most one window of them (2,000 locked: at most 500
+  rows), and the tasks behind a locked prefix are reached within a few calls
+  (`rates-bounds.e2e.ts`: 601 with the oldest 500 locked, the 101 within 3).
+- *Round 7: a release position's whole life* (round 6's follow-up). A position outlived its tasks
+  two ways: step 2's walk had no look-ahead, so one whose row limit was exactly the tasks left
+  recorded a position after the last (an exact cut), and a cut walk or window's id whose remaining
+  tasks all then left held another way (a cancellation, a deadline, an admission by id) was never
+  visited again, the visit walking only the `held_by` of held tasks; and the job's idle exit didn't
+  look at positions, so with the last held task gone nothing ran. Now step 2 reads one task past
+  its row limit as the window does, and the job sweeps the positions (`flow_rates_release_sweep`),
+  after the retirement, every call: at most 100 positions a call, round robin
+  from the last it examined (`flow_sweep.rates_release_after`, wrapping once to where it started),
+  each read without a lock and locked by its key `FOR UPDATE SKIP LOCKED` (1, whoever holds it),
+  then one `tasks_held` probe for a held task of its id (1): a position whose id still holds a task
+  is a walk's progress and stays; one whose id holds none is deleted (1). The cursor's write, once
+  a call when it moved, is 1, held back, and none is examined without room for all four, so a call
+  costs at most 301 units. Like the retirement it is a batch of its own while the time budget
+  lasts, else what the last batch and the retirement left, with 4 held back from every batch
+  (path 1's and the visit's allowances) while a position is left, so it examines one every call
+  however spent the budget and the batch that ends the call stays within 500. The idle exit also tests the positions' index head, so a position keeps the job
+  running until the sweep deletes it, and then the job is idle again. It makes tick due again now
+  only when it deleted positions and left some unexamined; positions another transaction holds,
+  or whose ids still hold tasks, cost one or two probes each a round and never keep the ones
+  after them, nor make the job spin. A position deleted while its id's late hold is still
+  committing only sends that id's next walk from its first task. And every pass of the visit now
+  holds back 1 for its cursor's write (`flow_sweep.after_key`, written once a call when it moved)
+  before it selects anything: bg32 measured one batch over two late holds' ids (1 and 600) writing
+  499 tasks, the second id's position and the cursor moved past the first, 501 rows; now 498, 1 and
+  1 (`rates-bounds.e2e.ts`, "R7 (bg32's ledger)", every isolation level; "R7":
+  public cancellations at 499 and 600, rated and not, a deadline, three ids at once, beside a
+  locked prefix of late holds; the sweep's charges, cursor and locked prefix; 2,000 held
+  positions, each call reading 100).
 - *Path 2 had not been wired by round 1* (`flow_rate_admit` existed; no claim called it); round 2
   wires it (`flow_rate_claim_admit`). The room it computes adds back the claimed task's own
   admission, which the claim's start clears only after it: otherwise each such claim would admit
@@ -302,8 +518,9 @@ from the text above or fills what it left open, with the reason:
   park, so the stranding argument holds for it; `held_due` cleared by then means the take goes on.
   The admission flag is read from the task's row only when `held_due` is seen, so a claim on a bucket
   holding nothing pays nothing for it.
-- *The visit admits a bucket only when it is due or has no due time*; one due later costs a probe of
-  `flow_rates` (section 6), and path 1 admits it at its time.
+- *The visit admits a bucket only when it has no due time*; one with a due time costs a probe of
+  `flow_rates` (section 6), and path 1 admits it at its time (round 2b: before it, the visit also
+  admitted due buckets, and one that filled every batch held the visit's cursor).
 - *A released task is `ready` with `run_at = now`*, as every admission (T21) sets it: its place in
   claim order is the time of its release. Moves keep it.
 - *An id that names neither a bucket nor a slot limit* is released by the visit through step 2 when
@@ -489,6 +706,16 @@ lock returns, and every one of them writes it.
   reads the held tasks in a later statement; under REPEATABLE READ a park committed after its
   snapshot wrote the bucket row (a park always writes it), so the job's lock raises `40001` and
   `tick` reruns with a fresh snapshot instead of clearing `held_due` beside a held task.
+- **An admission writes every bucket it charges** (round 2b, Astra's R2-B4). A joint admission
+  counts the rate-admitted tasks of each of its buckets, so the count is a decision on each bucket,
+  and its witness must be each bucket's row: the job's admission and path 2 write shard 0 of every
+  bucket an admission of theirs charged (`held_due` as it is when nothing else changes it), the
+  holding bucket's too when its due time didn't change. A transaction whose snapshot predates an
+  admission under the queue's bucket (from key a's list, say) and that then admits from key b's
+  list, or takes and admits in path 2 on another shard, locks the queue's shard 0, written since,
+  and gets `40001`, instead of counting from before the admission and admitting beside it (two
+  marked tasks under a burst of 1). Every row written is one the admitter already holds locked, so
+  nothing waits; the write is HOT when `held_due` doesn't change.
 - **Enqueue** reads `held_due` without a lock (section 3): a hint for ordering, never a decision a
   guarantee rests on; its race is path 3's.
 - **`put_queue`** writes only the queue's row (settings), which claims read when they start, as
@@ -757,6 +984,19 @@ bucket's witness rule is `FlowRates`').
   - isolation: a claim at REPEATABLE READ whose snapshot predates another's take raises `40001`, at
     READ COMMITTED it decides from the new `tat`; `put_queue` changing a rate at REPEATABLE READ
     succeeds and the next claim uses it;
+  - round 2b (Astra's review of round 2, `e2e/tests/flow/rates-bounds.e2e.ts`; each fails on
+    51417673): R2-B1, a flow job call whose budget has ended and with no exception scopes changes at
+    most 500 tasks, over three key buckets' visits (300 held each) and over three due queue buckets'
+    move-only walks, and the next calls finish; R2-B2, the key's rate removed while the job, gated
+    after reading the settings, retires the queue's (the removal waits for the job or commits first,
+    and the held tasks are all released by the next calls), and a removal left uncommitted holding
+    the marker while the job runs under `lock_timeout` (the job doesn't wait); R2-B4, an admission
+    from key b's list at REPEATABLE READ and SERIALIZABLE whose snapshot predates key a's admission
+    under the queue's burst of 1 raises `40001` (with the queue's own bucket holding a task, and
+    not), and the review's public claim schedule (one shard; two shards with the claim's take on
+    shard 1) at all three levels never leaves more marked tasks than a burst; R2-B3, 100 a second
+    with burst 1 and a `tick` and a claim every 10 ms of the test clock: 95 to 101 starts in a
+    second, within the bound;
   - settings: validation (`22023` for interval or burst without a rate, out of range), removal (the
     job releases every task the bucket holds, moving those under the queue's bucket to it, before
     it deletes the rows; with 1,200 held, the rows survive the first two calls), removal racing a
