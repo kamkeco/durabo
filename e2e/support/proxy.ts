@@ -231,7 +231,7 @@ export class FaultProxy implements EvidenceSource {
     const shaped =
       this.#notifications === undefined
         ? ''
-        : `; notifications seen ${n.seen}, dropped ${n.dropped}, duplicated ${n.duplicated}, reordered ${n.reordered}, unshaped connections ${n.unshaped}`;
+        : `; notifications seen ${n.seen} (and ${n.passed} on channels left alone), dropped ${n.dropped}, duplicated ${n.duplicated}, reordered ${n.reordered}, unshaped connections ${n.unshaped}`;
     return (
       `proxy ${this.name} ${this.host}:${this.port} → ${this.target.host}:${this.target.port}: ${this.#closed ? 'closed' : this.#mode}, ` +
       `${this.#pairs.size} open; accepted ${s.accepted}, refused ${s.refused}, reset ${s.reset}; ` +

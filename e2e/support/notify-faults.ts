@@ -25,6 +25,8 @@ export interface NotificationFaults {
 export interface NotificationStats {
   /** Notifications read from PostgreSQL on shaped connections, before any fault. */
   seen: number;
+  /** Notifications on channels `channels` leaves alone (a listener's health pings, say), forwarded untouched. */
+  passed: number;
   dropped: number;
   duplicated: number;
   reordered: number;
@@ -33,7 +35,7 @@ export interface NotificationStats {
 }
 
 export function emptyNotificationStats(): NotificationStats {
-  return { seen: 0, dropped: 0, duplicated: 0, reordered: 0, unshaped: 0 };
+    return { seen: 0, passed: 0, dropped: 0, duplicated: 0, reordered: 0, unshaped: 0 };
 }
 
 const SSL_REQUEST = 80877103;
@@ -142,6 +144,7 @@ export class NotificationShaper {
   #shape(message: Buffer, out: Buffer[]): void {
     const faults = this.#faults();
     if (faults.channels !== undefined && !faults.channels.test(channelOf(message))) {
+      this.#stats.passed += 1;
       out.push(message);
       return;
     }

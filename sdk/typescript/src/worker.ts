@@ -163,6 +163,9 @@ export class Worker implements Runtime {
         logger: this.logger,
         stuckHandler: this.stuckHandler,
         onAbort: (slot, gen, reason) => this.#abort(slot, gen, reason),
+        // With every slot waiting for the lease thread's confirmation and no handler left to
+        // finish, nothing else wakes a claim loop that saw no free slot (#claimLoop: free <= 0).
+        onFreed: () => this.#wake.wake(),
       });
       this.#leases.start();
       if (this.#handleSignals) {

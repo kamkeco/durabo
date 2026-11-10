@@ -122,6 +122,8 @@ export interface LeasesOptions {
   readonly logger: Logger;
   readonly stuckHandler: StuckHandler;
   readonly onAbort: (slot: number, gen: number, reason: Reason) => void;
+  /** A slot came back (the lease thread dropped its last holder): the claim loop may wait on it. */
+  readonly onFreed: () => void;
 }
 
 /** The lease table and the lease thread. */
@@ -247,6 +249,7 @@ export class Leases {
         const w = Atomics.load(this.words, message.slot);
         if (genOf(w) === message.gen && Atomics.compareExchange(this.words, message.slot, w, word(message.gen, FREE)) === w) {
           this.#free.push(message.slot);
+          this.#options.onFreed();
         }
         break;
       }

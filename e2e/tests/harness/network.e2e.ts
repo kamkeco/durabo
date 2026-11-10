@@ -271,7 +271,8 @@ test('a proxy started with notification faults drops, duplicates and reorders no
 
     // Queries and their answers are untouched throughout.
     expect((await client.query<{ n: number }>('select 7 as n')).rows).toEqual([{ n: 7 }]);
-    expect(proxy.notificationStats).toEqual({ seen: 5, dropped: 1, duplicated: 1, reordered: 2, unshaped: 0 });
+    // The three markers passed, counted apart from the shaped channel's five.
+    expect(proxy.notificationStats).toEqual({ seen: 5, passed: 3, dropped: 1, duplicated: 1, reordered: 2, unshaped: 0 });
   });
 });
 

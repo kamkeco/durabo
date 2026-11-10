@@ -126,6 +126,23 @@ export const repeat = app.task<{ ms?: number }, number[]>('repeat', { queue: 'fl
   return values;
 });
 
+/**
+ * Absurd's occurrence-suffix collision (research/astra-report.md:39, A16): steps named literally x,
+ * x and x#2, returning 1, 2 and 3, with a sleep (so a replay) before x#2. A scheme that names the
+ * second x "x#2" hands the third step the second one's 2.
+ */
+export const suffix = app.task<{ ms?: number }, number[]>('suffix', { queue: 'flow' }, async (ctx, p) => {
+  const step = (name: string, value: number): Promise<number> =>
+    ctx.step(name, async () => {
+      await fx(ctx, name, 'done', { detail: ctx.idempotencyKey(name) });
+      return value;
+    });
+  const values = [await step('x', 1), await step('x', 2)];
+  await ctx.sleep(p.ms ?? 300);
+  values.push(await step('x#2', 3));
+  return values;
+});
+
 /** A step that fails twice before it works, and one that always outlives its timeout. */
 export const retrying = app.task<Record<string, never>, { flaky: number; timedOut: boolean }>('retrying', { queue: 'flow' }, async (ctx) => {
   const flaky = await ctx.step('flaky', async () => {
