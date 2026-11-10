@@ -5,9 +5,10 @@
 // missed the drain is left and no live task of the version remains, and every result it records or
 // reports belongs to the generation (the drain's mark) it read.
 
-import pg from 'pg';
-
+import type { TestDb } from '../../fixtures/db.ts';
 import { expect, test } from '../../fixtures/index.ts';
+import { pgBin, skipWithoutPg, withScratch } from '../../support/scratch-postgres.ts';
+import { Sessions } from '../../support/sessions.ts';
 import { waitUntil } from '../../support/wait.ts';
 import { Engine, type Lease, sqlError } from '../engine/helpers.ts';
 import { Scheduler } from '../schedules/helpers.ts';
@@ -15,6 +16,8 @@ import { continueAsNew, receive, sessionAt, spawn } from '../waits/helpers.ts';
 import { DRAIN_STATUS_SQL, drain, drainRow, drainStatus, drainsOf, undrain, xid32, xidOf } from './helpers.ts';
 
 const ENQUEUE_SQL = 'select * from ripresa_v1.enqueue($1, $2, $3, $4)';
+/** The binaries for a scratch primary and standby of the test's own (e2e/support/scratch-postgres.ts). */
+const BIN = pgBin();
 const DRAINED = 'version drained: queue q task job version 1 takes no new tasks';
 const AT_T0 = '2030-01-01T00:00:00.000000Z';
 const NOTHING = { ready: false, scheduled: false, held: false, waiting: false, quarantined: false, running: false };
@@ -324,39 +327,33 @@ test.describe("drain_status's refusals", () => {
     expect(await drainStatus(s, 'q', 'job', 1)).toMatchObject({ state: 'empty' });
   });
 
-  test('a hot standby: 25006 (RIPRESA_E2E_STANDBY_URL)', async ({ db }) => {
-    const url = process.env.RIPRESA_E2E_STANDBY_URL;
-    test.skip(url === undefined || url === '', 'RIPRESA_E2E_STANDBY_URL is unset: there is no hot standby to call drain_status on');
-    const standby = new URL(url as string);
-    standby.pathname = `/${db.name}`;
-    // The test's database reaches the standby once its creation has been replayed.
-    const client = await waitUntil(
-      async () => {
-        const c = new pg.Client({ connectionString: standby.toString() });
-        try {
-          await c.connect();
-          return c;
-        } catch {
-          await c.end().catch(() => undefined);
-          return undefined;
-        }
-      },
-      `database ${db.name} to reach the standby`,
-      { timeoutMs: 30_000, intervalMs: 200 },
-    );
-    try {
-      expect((await sqlError(client.query(DRAIN_STATUS_SQL, ['q', 'job', 1])))?.code).toBe('25006');
-    } finally {
-      await client.end();
-    }
+  // On a scratch primary and its streaming standby, made and destroyed by the test (round 1e): the
+  // drain is written on the primary, and drain_status is called on the standby once it has replayed it.
+  test('a hot standby: 25006', { timeout: 180_000, skip: skipWithoutPg(BIN) }, async () => {
+    await withScratch(BIN, { standby: true }, async (scratch) => {
+      const e = await Engine.open(scratch.db);
+      expect(await drain(e, 'q', 'job', 1)).toBe('draining');
+      await scratch.replayed();
+      const standby = await scratch.standby();
+      expect((await standby.query('select pg_is_in_recovery() as r')).rows[0]).toEqual({ r: true });
+      expect((await standby.query("select count(*)::int as n from ripresa.version_drains where queue = 'q' and task = 'job' and version = 1")).rows[0]).toEqual({ n: 1 });
+      expect((await sqlError(standby.query(DRAIN_STATUS_SQL, ['q', 'job', 1])))?.code).toBe('25006');
+    });
   });
 });
 
 test.describe("every result belongs to the drain's generation it read (round 3's B4)", () => {
-  test("Astra's interleaving through drain_status's steps: D1's barrier passes after a re-drain, its compare-and-set raises 40001 and records nothing, and D2 waits for the enqueue that missed it", async ({
-    db,
-    sessions,
-  }) => {
+  // On a scratch primary of its own (round 1e): the barrier waits for every older transaction of the
+  // cluster, and on the shared server another run's long transaction can hold that back for minutes.
+  test("Astra's interleaving through drain_status's steps: D1's barrier passes after a re-drain, its compare-and-set raises 40001 and records nothing, and D2 waits for the enqueue that missed it", { timeout: 180_000, skip: skipWithoutPg(BIN) }, async () => {
+    await withScratch(BIN, {}, async (scratch) => {
+      await interleaving(scratch.db, new Sessions(scratch.db));
+    });
+  });
+});
+
+async function interleaving(db: TestDb, sessions: Sessions): Promise<void> {
+  {
     const e = await Engine.open(db);
     expect(await drain(e, 'q', 'job', 1)).toBe('draining');
     const d1 = ((await drainRow(e, 'q', 'job', 1)) as { mark: string }).mark;
@@ -365,12 +362,12 @@ test.describe("every result belongs to the drain's generation it read (round 3's
     await call.begin('isolation level read committed');
     expect(await call.one("select (ripresa.drain_read('q', 'job', 1)).mark::text as mark")).toEqual({ mark: d1 });
     expect(await undrain(e, 'q', 'job', 1)).toBe('undrained');
-    // Once no transaction of the cluster older than D1's mark runs, every snapshot's xmin is after it
-    // (other databases' transactions can hold every snapshot's xmin back for a while).
+    // Once no transaction of the cluster older than D1's mark runs, every snapshot's xmin is after it:
+    // on the scratch primary only autovacuum's can hold it back, briefly.
     await waitUntil(
       async () => (await e.one<{ ok: boolean }>('select pg_snapshot_xmin(pg_current_snapshot()) > $1::xid8 as ok', [d1])).ok || undefined,
       `every transaction of the cluster older than ${d1} to end`,
-      { timeoutMs: 60_000, intervalMs: 100 },
+      { timeoutMs: 30_000, intervalMs: 50 },
     );
     // A READ COMMITTED enqueue in flight in the gap: its snapshot and its read of the queue's drains
     // come before the re-drain, and a share lock on tasks, which assigns no xid, holds its insert.
@@ -428,5 +425,5 @@ test.describe("every result belongs to the drain's generation it read (round 3's
     // The task the enqueue made of the drained version is counted.
     expect(await e.one('select handler_version from ripresa.tasks where id = $1', [row.task_id])).toEqual({ handler_version: 1 });
     expect(await drainStatus(e, 'q', 'job', 1)).toMatchObject({ state: 'draining', generation: d2, live: { ...NOTHING, ready: true } });
-  });
-});
+  }
+}
