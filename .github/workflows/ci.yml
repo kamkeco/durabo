@@ -131,7 +131,9 @@ jobs:
           python-version: ${{ matrix.python }}
       # tests/cli's TLS tests start their own PostgreSQL with TLS, and with CI set fail without
       # initdb and pg_ctl (e2e/tests/cli/tls-server.ts): the cli job's step (CLI slice 6, item 14).
+      # The other-CPython rows run tests/sdk-python alone and don't need them.
       - name: Provide initdb and pg_ctl for the TLS tests
+        if: matrix.suite == ''
         run: |
           if [ ! -x /usr/lib/postgresql/16/bin/initdb ] || [ ! -x /usr/lib/postgresql/16/bin/pg_ctl ]; then
             sudo mkdir -p /etc/postgresql-common/createcluster.d

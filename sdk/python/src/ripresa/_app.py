@@ -12,10 +12,13 @@ found so before a call is sent on it, without a round trip, and the call goes to
 from __future__ import annotations
 
 import asyncio
+import atexit
+import contextlib
 import os
 import select
 import time
 import uuid
+import weakref
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar, cast
@@ -25,6 +28,7 @@ from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 from psycopg_pool import AsyncConnectionPool, ConnectionPool
 
+from ._clock import REAL, Clock, pool_check, pool_check_sync
 from ._conn import Limits, connect_kwargs, log
 from ._dberrors import call_async, call_sync
 from ._encryption import Codec, Encryption
@@ -35,6 +39,7 @@ from ._profile import MAX_BATCH, RetryPolicy, check_int, check_seconds, check_te
 from ._schedules import Reconciled, Schedule, items, owner_name, reconciled
 from ._sql import CANCEL, ENQUEUE_MANY, RECONCILE_SCHEDULES, SEND, TASK, CancelOutcome, TaskInfo, first
 from ._task import EnqueueItem, SyncTaskRef, Task, TaskDecorator, TaskRef, outcome
+from ._test_install import require_test_install, require_test_install_sync
 from ._waits import Child, SendResult, message_json, target_json, task_uuid
 from ._work import untracked
 
@@ -85,6 +90,21 @@ class App:
         self._schedules: dict[str, Schedule] = {}
         self._pool: AsyncConnectionPool[psycopg.AsyncConnection[Any]] | None = None
         self._sync: SyncApp | None = None
+        # The app's clock (``_clock.py``): real unless ``ripresa.testing.install_clock`` put a
+        # virtual one here, for this app and its workers only.
+        self._clock: Clock = REAL
+
+    @property
+    def clock(self) -> Clock:
+        """The app's clock: ``ripresa._clock.REAL`` unless a test installed a virtual one
+        (``ripresa.testing.install_clock``), which this app and its workers then follow."""
+        return self._clock
+
+    @clock.setter
+    def clock(self, clock: Clock) -> None:
+        if self._pool is not None or (self._sync is not None and self._sync.opened):
+            raise RuntimeError("the app's clock is set before it opens a connection")
+        self._clock = clock
 
     # -- registry ------------------------------------------------------------------------------
 
@@ -165,7 +185,13 @@ class App:
             kwargs = {"autocommit": True, **connect_kwargs(self.dsn, Limits.for_producer(), "ripresa-client")}
             with untracked():
                 pool: AsyncConnectionPool[psycopg.AsyncConnection[Any]] = AsyncConnectionPool(
-                    self.dsn, kwargs=kwargs, min_size=1, max_size=self.pool_size, open=False, name="ripresa-client"
+                    self.dsn,
+                    kwargs=kwargs,
+                    min_size=1,
+                    max_size=self.pool_size,
+                    open=False,
+                    name="ripresa-client",
+                    check=pool_check(self._clock),
                 )
                 self._pool = pool
                 await pool.open(wait=True, timeout=30)
@@ -184,6 +210,7 @@ class App:
                 await cur.execute(sql, params)
                 return await cur.fetchall()
 
+            await require_test_install(self)  # a virtual clock: a test install only (PY15-B1)
             return await call_async(on_caller, retry=False)
 
         async def on_pool() -> list[dict[str, Any]]:
@@ -200,6 +227,7 @@ class App:
                     await cur.execute(sql, params)
                     return await cur.fetchall()
 
+        # A virtual clock: each pooled connection's checkout asks the installation (PY16-B2).
         return await call_async(on_pool)
 
     async def migrate(
@@ -220,7 +248,9 @@ class App:
         ``MigrationLockHeld``, with the engine's advice; ``takeover`` ends a stuck session of the
         owner, or of this login role, instead. ``bundle``: another bundle file than the package's.
         Raises ``MigrationError`` naming the call or step that failed, ``ProtocolMismatch`` when the
-        result doesn't speak this SDK's protocol."""
+        result doesn't speak this SDK's protocol. On a virtual clock, a database that isn't (or isn't
+        being installed as) a test install raises ``RipresaError`` before anything is sent."""
+        await require_test_install(self, migrating=True)
         return await migrate_dsn_async(
             self.dsn, install_dir=self._sql_dir, bundle=bundle, takeover=takeover, lock_wait=lock_wait,
             role=role, dry_run=dry_run,
@@ -304,6 +334,11 @@ class App:
 class SyncApp:
     """The synchronous producer API of an ``App``, on its own pool."""
 
+    @property
+    def opened(self) -> bool:
+        """Whether its pool is open."""
+        return self._pool is not None
+
     def __init__(self, app: App) -> None:
         self.app = app
         self._pool: ConnectionPool[psycopg.Connection[Any]] | None = None
@@ -318,9 +353,11 @@ class SyncApp:
                 max_size=self.app.pool_size,
                 open=False,
                 name="ripresa-client-sync",
+                check=pool_check_sync(self.app.clock),
             )
             pool.open(wait=True, timeout=30)
             self._pool = pool
+            _open_sync.add(self)  # closed at exit unless closed before (_close_at_exit)
         return self._pool
 
     def _rows(
@@ -335,6 +372,7 @@ class SyncApp:
                 cur.execute(sql, params)
                 return cur.fetchall()
 
+            require_test_install_sync(self.app)  # a virtual clock: a test install only (PY15-B1)
             return call_sync(on_caller, retry=False)
 
         def on_pool() -> list[dict[str, Any]]:
@@ -351,7 +389,7 @@ class SyncApp:
                     cur.execute(sql, params)
                     return cur.fetchall()
 
-        return call_sync(on_pool)
+        return call_sync(on_pool)  # as in App._rows: the pool's checkout asks (PY16-B2)
 
     def migrate(
         self,
@@ -363,6 +401,7 @@ class SyncApp:
         bundle: str | os.PathLike[str] | None = None,
     ) -> MigrateResult:
         """``App.migrate``, synchronously."""
+        require_test_install_sync(self.app, migrating=True)
         return migrate_dsn(
             self.app.dsn, install_dir=self.app._sql_dir, bundle=bundle, takeover=takeover,  # pyright: ignore[reportPrivateUsage]
             lock_wait=lock_wait, role=role, dry_run=dry_run,
@@ -413,6 +452,7 @@ class SyncApp:
             pause = min(pause * 1.5, 1.0)
 
     def close(self) -> None:
+        _open_sync.discard(self)
         pool, self._pool = self._pool, None
         if pool is not None:
             pool.close()
@@ -422,6 +462,23 @@ class SyncApp:
 
     def __exit__(self, *exc: object) -> None:
         self.close()
+
+
+# The synchronous facades whose pools are open, closed at interpreter exit (Python round 16, item 4).
+# A script that enqueues through ``task.sync.enqueue`` and exits without closing ``app.sync`` left
+# its pool to psycopg_pool's ``__del__`` at shutdown, which joins each of the pool's threads for 5 s
+# once they can no longer run: 20 s and four "couldn't stop thread" warnings. ``atexit`` runs while
+# the pool's (daemon) threads still run, so the close takes milliseconds.
+_open_sync: weakref.WeakSet[SyncApp] = weakref.WeakSet()
+
+
+def _close_at_exit() -> None:
+    for facade in list(_open_sync):
+        with contextlib.suppress(Exception):
+            facade.close()
+
+
+atexit.register(_close_at_exit)
 
 
 # Why an App takes only its own handles, items and references (PY13-B1): what it stores is sealed
@@ -520,8 +577,9 @@ def _uuid(value: uuid.UUID | str) -> uuid.UUID:
 
 
 def _deadline(timeout: float | None) -> float | None:
-    """When ``result`` stops waiting: ``timeout`` seconds from now, a finite number, 0 or more, at
-    most 100 years; checked before it is converted, so a huge one is refused naming it (PY12-S2)."""
+    """When ``result`` stops waiting: ``timeout`` real seconds from now (whatever the app's clock), a
+    finite number, 0 or more, at most 100 years; checked before it is converted, so a huge one is
+    refused naming it (PY12-S2)."""
     if timeout is None:
         return None
     return time.monotonic() + check_seconds("timeout", timeout)
