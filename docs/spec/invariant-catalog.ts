@@ -184,25 +184,44 @@ export const INVARIANTS: readonly Invariant[] = [
          LEFT JOIN (SELECT task_id, count(*) AS n, min(epoch) AS lo, max(epoch) AS hi
                       FROM ripresa.attempts GROUP BY task_id) a ON a.task_id = t.id
         WHERE coalesce(a.n, 0) <> t.epoch OR coalesce(a.hi, 0) <> t.epoch OR (a.n > 0 AND a.lo <> 1)`,
-      // Today: failures = the failed and lost attempts since the last continue_as_new (E06: its
-      // attempt ends succeeded, records the operation continue_as_new, and resets failures), less
-      // the counts that the resumes since then cleared (each resume's audit row records its count).
+      // Today: failures = the failed and lost attempts since the last reset: E06's continue_as_new
+      // (its attempt ends succeeded, records the operation continue_as_new, and resets failures) or
+      // a resume (each resume's audit row records the count it cleared).
       // A lease reaped after a cancellation request isn't charged (contract section 2, expire: the
       // reaper ends the task cancelled), so a cancelled task's last attempt, lost with its request
       // still set, isn't counted, unless cancel ended the task (E18's entered_by 'X'): a lease reaped
       // and charged, the task ready again, then cancelled, also leaves the request set (request_cancel).
       // The generative run found it once the check read finished tasks (E17 B2c); on an engine
       // without entered_by the old reading stands.
-      // Audit rows carry the statement's time, not a post-lock sample, so which resumes came after
-      // the continue_as_new isn't derived from time: a resume row that records the task's epoch is
-      // placed by it; without one, the count is checked against the range every placement allows
-      // (exact when the task has no continue_as_new or no resume). Planned (revised OI-14, when
-      // tasks has reset_epoch, which continue_as_new must set too): failures and losses each count
-      // their own outcome above reset_epoch.
+      // Segment-exact (E17 B2c, revised OI-14's provenance): resume's audit row also records the
+      // task's epoch, read under its row lock, so each reset has its place among the attempts, and
+      // failures must equal the charged attempts above the later of the last continue_as_new and the
+      // last resume's epoch. Above both, the only loss that may be uncharged is the task's current
+      // one: an earlier one ended the task cancelled, and only a resume, which records that epoch or
+      // a later one, runs it again. An engine whose resume records the epoch (its source names it:
+      // an uncorrelated EXISTS on pg_proc, an InitPlan evaluated once) writes it on every resume row,
+      // so a row without it is a violation, never a fall back to the range below; so is an epoch
+      // that isn't a whole number from 0 to the task's (malformed).
+      // Range (an engine before it, whose resume rows carry no epoch; Ripresa installs fresh before
+      // 0.1, so no upgraded install mixes the two): a task resumed from cancelled may have ended with
+      // such an uncharged loss too, but once it has run again its request, state and entered_by are
+      // gone, and its resume row records only what it cleared (0 for that loss): so each resume
+      // from cancelled allows one lost attempt the counter never charged, below the exact count
+      // (uncharged; the generative run's seed 475167406 with buckets, E17 B2c's resume: a loss
+      // reaped after a cancel request, a resume, three charged losses, a resume, three more).
+      // Never more than the lost attempts counted (each loss is uncharged once at most: an
+      // acknowledged cancellation ends its attempt cancelled, not lost, and allows none). Without
+      // the epoch a charge too many after such a resume isn't distinguishable from durable records:
+      // the same rows arise when the cancel came before any claim and every loss after the resume
+      // was charged. Audit rows carry the statement's time, not a post-lock sample, so which resumes
+      // came after the continue_as_new isn't derived from time either: the count is checked against
+      // the range every placement allows (exact when the task has no continue_as_new or no resume).
+      // Planned (revised OI-14, when tasks has reset_epoch, which continue_as_new must set too):
+      // failures and losses each count their own outcome above reset_epoch.
       // The planned columns are read through to_jsonb(x), which runs on an engine without them,
       // only when tasks has one: the uncorrelated EXISTS on pg_attribute is an InitPlan, evaluated
       // once, so today's engine pays nothing per row for them (round 6's report, decided).
-      `SELECT t.id AS task_id, t.failures, k.counted, k.sure, k.maybe, k.malformed,
+      `SELECT t.id AS task_id, t.failures, k.counted, k.sure, k.maybe, k.malformed, k.bare, k.last_epoch,
               t.r ->> 'losses' AS losses, t.r ->> 'reset_epoch' AS reset_epoch
          FROM (SELECT x.*,
                       CASE WHEN EXISTS (SELECT 1 FROM pg_catalog.pg_attribute
@@ -213,6 +232,9 @@ export const INVARIANTS: readonly Invariant[] = [
                                           WHERE attrelid = 'ripresa.tasks'::regclass AND attname = 'entered_by'
                                             AND attnum > 0 AND NOT attisdropped)
                             THEN to_jsonb(x) ->> 'entered_by' END AS entered_code,
+                      EXISTS (SELECT 1 FROM pg_catalog.pg_proc p
+                               WHERE p.oid = to_regprocedure('ripresa_v1.resume(uuid, jsonb)')
+                                 AND p.prosrc LIKE '%''epoch''%') AS epoch_audited,
                       (SELECT max(s.epoch) FROM ripresa.attempts s
                         WHERE s.task_id = x.id AND s.outcome = 'succeeded'
                           AND to_jsonb(s) ->> 'operation' = 'continue_as_new') AS cut
@@ -224,13 +246,27 @@ export const INVARIANTS: readonly Invariant[] = [
                              AND t.cancel_requested AND t.entered_code IS DISTINCT FROM 'X')) AS counted,
                  coalesce(sum(z.cleared) FILTER (WHERE t.cut IS NULL OR z.epoch >= t.cut), 0) AS sure,
                  coalesce(sum(z.cleared) FILTER (WHERE t.cut IS NOT NULL AND z.epoch IS NULL), 0) AS maybe,
-                 coalesce(bool_or(z.cleared IS NULL), false) AS malformed
+                 coalesce(bool_or(z.cleared IS NULL
+                                  OR (z.placed AND (z.epoch IS NULL OR z.epoch < 0 OR z.epoch > t.epoch
+                                                    OR z.epoch <> trunc(z.epoch)))), false) AS malformed,
+                 (SELECT count(*) FROM ripresa.attempts a WHERE a.task_id = t.id
+                     AND a.outcome = 'lost' AND a.epoch > coalesce(t.cut, 0)
+                     AND NOT (a.epoch = t.epoch AND t.state = 'cancelled'
+                              AND t.cancel_requested AND t.entered_code IS DISTINCT FROM 'X')) AS lost,
+                  count(*) FILTER (WHERE z.from_state = 'cancelled' AND (t.cut IS NULL OR z.epoch IS NULL OR z.epoch >= t.cut)
+                                     AND (z.epoch IS NULL OR EXISTS (SELECT 1 FROM ripresa.attempts a WHERE a.task_id = t.id
+                                                                       AND a.epoch = z.epoch AND a.outcome = 'lost'))) AS uncharged,
+                 count(*) FILTER (WHERE NOT z.placed) AS bare,
+                 max(z.epoch) AS last_epoch
             FROM (SELECT CASE WHEN jsonb_typeof(r.details -> 'failures') = 'number'
                               THEN (r.details ->> 'failures')::numeric END AS cleared,
                          CASE WHEN jsonb_typeof(r.details -> 'epoch') = 'number'
-                              THEN (r.details ->> 'epoch')::numeric END AS epoch
+                              THEN (r.details ->> 'epoch')::numeric END AS epoch,
+                         r.details ? 'epoch' AS placed,
+                         r.details ->> 'from' AS from_state
                     FROM ripresa.audit r WHERE r.task_id = t.id AND r.action = 'resume') z) k
         WHERE k.malformed
+           OR (t.epoch_audited AND k.bare > 0)
            OR CASE WHEN t.r ? 'reset_epoch' THEN
                 t.failures <> (SELECT count(*) FROM ripresa.attempts a WHERE a.task_id = t.id
                                 AND a.outcome = 'failed' AND a.epoch > (t.r ->> 'reset_epoch')::bigint)
@@ -238,7 +274,13 @@ export const INVARIANTS: readonly Invariant[] = [
                                 AND a.outcome = 'lost' AND a.epoch > (t.r ->> 'reset_epoch')::bigint
                                 AND NOT (a.epoch = t.epoch AND t.state = 'cancelled' AND t.cancel_requested
                                          AND t.entered_code IS DISTINCT FROM 'X'))
-              ELSE t.failures > k.counted - k.sure OR t.failures < k.counted - k.sure - k.maybe
+              WHEN k.bare = 0 AND k.last_epoch IS NULL THEN t.failures <> k.counted
+              WHEN k.bare = 0 THEN
+                t.failures <> (SELECT count(*) FROM ripresa.attempts a WHERE a.task_id = t.id
+                                AND a.outcome IN ('failed', 'lost') AND a.epoch > greatest(coalesce(t.cut, 0), k.last_epoch)
+                                AND NOT (a.outcome = 'lost' AND a.epoch = t.epoch AND t.state = 'cancelled'
+                                         AND t.cancel_requested AND t.entered_code IS DISTINCT FROM 'X'))
+              ELSE t.failures > k.counted - k.sure OR t.failures < k.counted - k.sure - k.maybe - least(k.uncharged, k.lost)
               END`,
       `SELECT id AS task_id, state, failures, max_attempts
          FROM (SELECT x.*,

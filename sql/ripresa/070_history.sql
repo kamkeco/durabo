@@ -405,13 +405,22 @@ create function ripresa.history_move_rows_max() returns int language sql immutab
 
 -- A final task's members out of the live tables into bucket_at's partitions, members in order
 -- (heads whole, then rows oldest first while the rows moved total at most history_move_bytes and
--- history_move_rows_max); once a member leaves rows, the later ones stay whole in the live tables
--- (job 72 moves them in the same order), so nothing moves ahead of what it belongs to. Returns
--- whether any history stays pending. A member with no rows costs its statement's one index probe:
--- nothing is deleted or inserted, and no partition is opened.
-create function ripresa.history_members_out(p_id uuid, p_bucket_at timestamptz) returns boolean
+-- p_rows, history_move_rows_max or less in a tick job's batch: history_move_out); once a member
+-- leaves rows, the later ones stay whole in the live tables (job 72 moves them in the same order),
+-- so nothing moves ahead of what it belongs to. o_moved: the rows it moved; o_pending: whether any
+-- history stays pending. A member with no rows costs its statement's one index probe: nothing is
+-- deleted or inserted, and no partition is opened.
+create function ripresa.history_members_out(p_id uuid, p_bucket_at timestamptz, p_rows int,
+  out o_moved int, out o_pending boolean)
 language plpgsql
-as $$ begin return false; end $$;
+as $$ begin o_moved := 0; o_pending := false; end $$;
+
+-- How many live history rows task p_id has over every member, counted up to p_limit: one probe of
+-- each member by task_id, which reads at most p_limit entries of it. A tick job's admission and its
+-- move read it (history_move_writes, history_move_out).
+create function ripresa.history_members_count(p_id uuid, p_limit int) returns int
+language plpgsql
+as $$ begin return 0; end $$;
 
 -- A resumed task's members back from its twins into the live tables, whatever the bound.
 create function ripresa.history_members_back(p_id uuid) returns void
@@ -448,7 +457,7 @@ as $$
   where c.oid = p_rel
 $$;
 
--- Writes the five functions above for the members and columns there are now.
+-- Writes the six functions above for the members and columns there are now.
 create function ripresa.history_compile() returns void
 language plpgsql
 as $$
@@ -460,8 +469,10 @@ declare
   v_from text;
   v_ins text;
   v_keys text;
+  v_pk text;
   v_out text := '';
   v_back text := '';
+  v_count text := '';
   v_body text;
 begin
   for v_m in select m.live, m.twin, m.order_key, m.size_column, m.kind from ripresa.history_members() as m loop
@@ -471,7 +482,23 @@ begin
     v_keys := (select string_agg(format('x.%I', u.k), ', ' order by u.n) from unnest(v_m.order_key) with ordinality as u(k, n));
     v_live := ripresa.history_name(v_m.live);
     v_twin := ripresa.history_name(v_m.twin);
+    -- In a tick job's slice (ripresa.move_allowance is a count: history_move_out) and in claim's
+    -- deadline transition (ripresa.move_nowait is 'on': 200_claim.sql) the move never waits
+    -- (contract section 8, rule c): it first takes, with SKIP LOCKED, the member's rows it
+    -- may move (the first p_rows in its order, a superset of what the bounds let it take), and if
+    -- any is held elsewhere it moves none of them and leaves the member and the later ones pending
+    -- for job 72, as a bound does (o_pending: one row, which the move's reservation covers, since
+    -- at least one row it reserved two for stays behind). A lock that follows a concurrent update
+    -- returns a version at another ctid, so it counts as held too.
     v_out := v_out || format($b$
+  if not v_pending and v_nowait and v_rows > 0 then
+    v_lock := (select count(*)::int from (select 1 from %2$s as x where x.task_id = p_id order by %3$s limit v_rows) as c);
+    if v_lock > 0 and (select count(*)::int from (
+         select 1 from (select x.ctid as c from %2$s as x where x.task_id = p_id order by %3$s limit v_rows) as r
+         join %2$s as l on l.ctid = r.c and l.task_id = p_id for update of l skip locked) as k) < v_lock then
+      v_pending := true;
+    end if;
+  end if;
   if not v_pending then
     with r as (select x.ctid as c, sum(x.%1$I) over w as s, row_number() over w as n
                from %2$s as x where x.task_id = p_id window w as (order by %3$s)),
@@ -490,11 +517,27 @@ begin
   with m as (delete from %1$s as f where f.task_id = p_id returning f.*)
   insert into %2$s (%3$s) overriding system value select %4$s from m;$b$,
       v_twin, v_live, v_ins, ripresa.history_columns(v_m.live, true, 'm.'));
+    -- Counted in the order of the member's primary key, which leads with task_id: an order no other
+    -- index gives without the sort tick disables, so the probe is the primary key's whatever the
+    -- statistics (rule g; wait_results_child also holds task_id).
+    v_pk := (select string_agg(format('x.%I', a.attname), ', ' order by k.n)
+             from pg_catalog.pg_index as i
+             cross join lateral unnest(i.indkey) with ordinality as k(attnum, n)
+             join pg_catalog.pg_attribute as a on a.attrelid = i.indrelid and a.attnum = k.attnum
+             where i.indrelid = v_m.live and i.indisprimary);
+    v_count := v_count || format($b$
+  v_n := v_n + (select count(*)::int from (select 1 from %1$s as x where x.task_id = p_id%2$s limit p_limit) as c);$b$,
+        v_live, case when v_pk is not null then ' order by ' || v_pk else '' end);
   end loop;
 
-  v_body := 'declare v_bytes bigint := ripresa.history_move_bytes(); v_rows int := ripresa.history_move_rows_max(); '
-    || 'v_n int; v_b bigint; v_had int; v_pending boolean := false; begin' || v_out || E'\n  return v_pending;\nend';
-  execute format('create or replace function ripresa.history_members_out(p_id uuid, p_bucket_at timestamptz) returns boolean language plpgsql as %L', v_body);
+  v_body := 'declare v_bytes bigint := ripresa.history_move_bytes(); v_rows int := p_rows; '
+    || 'v_n int; v_b bigint; v_had int; v_lock int; v_pending boolean := false; '
+    || $b$v_nowait boolean := coalesce(current_setting('ripresa.move_allowance', true) ~ '^[0-9]{1,9}$', false)
+         or coalesce(current_setting('ripresa.move_nowait', true) = 'on', false); begin$b$ || v_out
+    || E'\n  o_moved := p_rows - v_rows;\n  o_pending := v_pending;\nend';
+  execute format('create or replace function ripresa.history_members_out(p_id uuid, p_bucket_at timestamptz, p_rows int, out o_moved int, out o_pending boolean) language plpgsql as %L', v_body);
+  v_body := 'declare v_n int := 0; begin' || v_count || E'\n  return least(v_n, p_limit);\nend';
+  execute format('create or replace function ripresa.history_members_count(p_id uuid, p_limit int) returns int language plpgsql as %L', v_body);
   v_body := 'begin' || v_back || E'\nend';
   execute format('create or replace function ripresa.history_members_back(p_id uuid) returns void language plpgsql as %L', v_body);
 
@@ -564,12 +607,88 @@ as $$
                      where x.state = 'open' and x.hi > p_expire_at order by x.hi limit 1) as b on true
 $$;
 
+-- The queue's own width (B, "Retention per queue inside a bucket"): a day, widened as the bucket
+-- width is, for its own retention.
+create function ripresa.history_queue_width(p_retention_ms bigint) returns interval
+language sql stable
+as $$
+  select make_interval(days => greatest(1, -floor(
+    -coalesce(p_retention_ms, 0)::numeric / 86400000 / (ripresa.history_cap() - 2))::int))
+$$;
+
+-- What a tick job reserves for a final transition's move (contract section 8, rule f; P1), the
+-- writes it makes besides the transition's own, at most; history_move_out never writes more than
+-- the job reserved for the batch. Given the task's queue, whether it has an idempotency key and
+-- cascade_pending, the earliest time its batch can read (p_at; the batch reads its fence time after
+-- this), and p_extra, the rows the transition itself adds to its history (a cancelled wait's
+-- checkpoint):
+-- - o_fixed: the finished row's insert and the live row's delete; the reservation's bucket; the
+--   final parent's side row (ripresa.final_parents); and, unless row_delete can't be set, its due
+--   entry and the fence's registration. It can't when one open bucket holds every expire_at the
+--   transition can set, from p_at to an hour later, and ends within the queue's own width of the
+--   earliest; the registration also needs a published fence within an hour of that, or REPEATABLE
+--   READ or SERIALIZABLE (whose retention signal another transaction may move meanwhile).
+-- - o_history: the history it moves, two rows a row (the live delete and the twin's insert), as
+--   much as the transition's bound takes (history_move_rows_max; the byte bound only moves fewer),
+--   and one for history_moves when rows stay pending.
+-- - o_held: the history's cost when the job keeps it all pending (job 72 moves it, P3): one row
+--   for history_moves when it has any, none otherwise.
+-- An overflow task moves no history (B, round 4): what was reserved for it isn't written.
+create function ripresa.history_move_writes(p_id uuid, p_queue text, p_idempotent boolean, p_cascade boolean,
+  p_at timestamptz, p_extra int, out o_fixed int, out o_history int, out o_held int)
+language plpgsql stable
+as $$
+declare
+  v_max int := ripresa.history_move_rows_max();
+  v_n int := ripresa.history_members_count(p_id, v_max + 1) + coalesce(p_extra, 0);
+  v_q record;
+begin
+  select q.retention_ms, ripresa.add_ms(p_at, q.retention_ms) as e into v_q
+  from ripresa.queues as q where q.name = p_queue;
+  o_fixed := 2 + case when p_idempotent then 1 else 0 end + case when p_cascade then 1 else 0 end;
+  if v_q.e is null or not exists (
+       select 1 from (select x.lo, x.hi from ripresa.history_buckets as x
+                      where x.state = 'open' and x.hi > v_q.e order by x.hi limit 1) as b
+       where b.lo <= v_q.e and b.hi > v_q.e + interval '1 hour'
+         and b.hi - v_q.e <= ripresa.history_queue_width(v_q.retention_ms)) then
+    o_fixed := o_fixed + 1;
+    if v_q.e is null
+       or current_setting('transaction_isolation') in ('repeatable read', 'serializable')
+       or (select c.published_fence from ripresa.retention_cursor as c) >= v_q.e - interval '1 hour' then
+      o_fixed := o_fixed + 1;
+    end if;
+  end if;
+  o_history := 2 * least(v_n, v_max) + case when v_n > v_max then 1 else 0 end;
+  o_held := case when v_n > 0 then 1 else 0 end;
+end $$;
+
 -- Moves final task p_id out of ripresa.tasks (P1, steps 2 to 6), in the transaction of its final
 -- update, under its row lock: the bucket signal, the route, row_delete with its due entry and the
 -- fence's registration, the history within the bound (the rest pending, for job 72), the task row
 -- with its reservation's bucket and, for a final parent with a cascade pending, its side row; then
 -- the delete, which the retention guard lets through by the marker and E18's delete trigger skips
 -- (a final row). Called by tasks_final_move, so every final transition moves its task.
+-- In a tick job's slice (contract section 8, rule f) the move writes no more history than the job
+-- reserved: the slice's runner (tick_next, 401_tick_run.sql) sets ripresa.move_allowance to the
+-- rows it reserved for the slice's moves (history_move_writes' o_history each) and
+-- ripresa.move_hold to the tasks whose history it keeps pending (o_held). A held task moves none
+-- and leaves it pending (one row, history_moves); any other moves all the bound takes when the
+-- allowance covers it, else as many rows as leave room for the pending row, and the allowance
+-- shrinks by what it wrote. There, and in claim's deadline transition (ripresa.move_nowait), the
+-- move never waits on history another transaction holds (rule c: history_members_out). Outside
+-- them the bound alone applies.
+-- The three are ordinary custom settings, which any role may set for its own session or
+-- transaction, and nothing resets them on entry; the guarantees don't rest on who can set them:
+-- - nothing they hold raises a move's writes: the bound caps every move (history_move_rows_max),
+--   the allowance only lowers it and is read only when it is a plain count (digits, at most nine:
+--   anything else counts as unset, never an error), and the hold is read only with an allowance;
+-- - they reach no other task: only the move of a task the calling transaction itself finishes,
+--   under that task's row lock, reads them, and a caller's value can only keep that task's history
+--   pending (one history_moves row; job 72 moves it, P3) or skip rows another transaction holds;
+-- - the engine sets them transaction-locally only, overwrites them for each slice (tick_next),
+--   clears them when the slices end (tick_report) and restores claim's on return, so no value of
+--   the engine's outlives the transaction or reaches a later public call; the hold's list is split
+--   once a move, at its caller's own cost.
 create function ripresa.history_move_out(p_id uuid) returns void
 language plpgsql
 as $$
@@ -581,6 +700,10 @@ declare
   v_fence timestamptz;
   v_signal bigint;
   v_pending boolean := false;
+  v_moved int := 0;
+  v_max int;
+  v_allow int;
+  v_have int;
 begin
   -- Its current row, which history_task_out copies: one probe.
   select t.* into v_task from ripresa.tasks as t where t.id = p_id and t.state in ('succeeded', 'failed', 'cancelled');
@@ -592,8 +715,7 @@ begin
   v_route := ripresa.history_route(v_task.expire_at);
   -- B, "Retention per queue inside a bucket": it leaves by the cursor when its bucket ends more
   -- than its queue's own width after its expiry; an overflow task always does.
-  v_row_delete := v_route.o_bucket = 0 or v_route.o_hi - v_task.expire_at > make_interval(days => greatest(1, -floor(
-    -coalesce(v_retention_ms, 0)::numeric / 86400000 / (ripresa.history_cap() - 2))::int));
+  v_row_delete := v_route.o_bucket = 0 or v_route.o_hi - v_task.expire_at > ripresa.history_queue_width(v_retention_ms);
   if v_row_delete then
     insert into ripresa.retention_due (expire_at, task_id) values (v_task.expire_at, p_id) on conflict do nothing;
     -- The registration (B, "The horizon").
@@ -609,11 +731,32 @@ begin
   perform ripresa.history_moving(p_id, case when v_route.o_bucket > 0 then v_route.o_bucket_at end);
   -- An overflow task's history stays in the live tables (B, round 4).
   if v_route.o_bucket > 0 then
-    v_pending := ripresa.history_members_out(p_id, v_route.o_bucket_at);
+    v_max := ripresa.history_move_rows_max();
+    v_allow := case when current_setting('ripresa.move_allowance', true) ~ '^[0-9]{1,9}$'
+      then current_setting('ripresa.move_allowance', true)::int end;
+    if v_allow is not null
+       and p_id::text = any (string_to_array(nullif(current_setting('ripresa.move_hold', true), ''), ',')) then
+      v_max := 0;
+      v_have := 1;
+    elsif v_allow is not null then
+      v_have := ripresa.history_members_count(p_id, v_max + 1);
+      if 2 * least(v_have, v_max) + (case when v_have > v_max then 1 else 0 end) > v_allow then
+        v_max := greatest(v_allow - 1, 0) / 2;
+      end if;
+    end if;
+    if v_have is null or v_have > 0 then
+      select o.o_moved, o.o_pending into v_moved, v_pending
+      from ripresa.history_members_out(p_id, v_route.o_bucket_at, v_max) as o;
+    end if;
+    if v_allow is not null then
+      perform set_config('ripresa.move_allowance',
+        greatest(v_allow - 2 * v_moved - case when v_pending then 1 else 0 end, 0)::text, true);
+    end if;
   end if;
+  -- The flag of history left pending goes in with the row: no second write of it.
+  v_task.history_pending := v_pending;
   perform ripresa.history_task_out(v_task, v_route.o_bucket_at, v_route.o_bucket, v_row_delete);
   if v_pending then
-    update ripresa.finished as f set history_pending = true where f.id = p_id and f.bucket_at = v_route.o_bucket_at;
     insert into ripresa.history_moves (task_id, bucket) values (p_id, v_route.o_bucket)
     on conflict (task_id) do update set bucket = excluded.bucket;
   end if;

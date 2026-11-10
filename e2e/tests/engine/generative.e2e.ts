@@ -8,6 +8,11 @@
 //
 // The seed is printed and in every failure; RIPRESA_E2E_SEED=<seed> replays a run, and
 // RIPRESA_E2E_STEPS sets its length (default 2000).
+//
+// E17's history layout: buckets exist for the run's first days, as tick's bucket job would make
+// them, so the transitions there move their task and history into a bucket (tick's within what
+// its batch reserved, rule f), and those after the clock passes them go to the overflow table.
+// The teardown's invariants read both places.
 
 import { expect, test } from '../../fixtures/index.ts';
 import {
@@ -207,6 +212,7 @@ test('seeded: whatever the engine accepts, claims, transitions and tick process'
   console.log(`generative engine run: RIPRESA_E2E_SEED=${seed} RIPRESA_E2E_STEPS=${steps}`);
   const rng = new Rng(seed);
   const e = await Engine.open(db);
+  await e.query('select ripresa.history_ensure_buckets(ripresa.now())');
   let step = 0;
   let where = '';
 
@@ -411,7 +417,10 @@ test('seeded: whatever the engine accepts, claims, transitions and tick process'
       const call = () => e.one('select * from ripresa_v1.sleep($1, $2, $3, $4, $5, $6, $7)', [...lease, seq, 'nap', wakeAt, delayMs]);
       const outcome = await run(`sleep(${c.task_id}, ${seq}, ${wakeAt}, ${delayMs})`, call);
       check(valid, outcome);
-      if (outcome.ok && (outcome.value as { status: string }).status !== 'conflict') ending(call, outcome.value);
+      // 'elapsed' ends nothing: the attempt goes on and nothing is recorded (310_checkpoints.sql), so
+      // once the lease is lost a repeat answers lease_lost (seed 4060268856, at HEAD 1608c593 too).
+      const status = outcome.ok ? (outcome.value as { status: string }).status : null;
+      if (outcome.ok && status !== 'conflict' && status !== 'elapsed') ending(call, outcome.value);
     } else {
       const batch = live.filter(() => rng.chance(0.5)).slice(0, 20);
       const leaseMs = rng.chance(0.95) ? rng.pick([1000, 10_000, 3_600_000]) : rng.pick([999, null]);

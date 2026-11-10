@@ -1628,7 +1628,28 @@ Variables: per task, its row's place (`active`, `finished(b)`, gone) and its his
      rows, round 4), then its `rows` members' rows, oldest first, while the rows moved, heads
      included, total at most 1 MiB and 500 rows (each row's stored size is recorded when it is
      written, as the value profile already measures it; review F6), inserting into `b`'s history
-     tables and deleting from the live ones; mark the rest pending (P3); a head is never pending;
+     tables and deleting from the live ones; mark the rest pending (P3); a head is never pending.
+   In a `tick` job's batch the move also stays within what the job reserved for it before
+   writing (core-contract section 8, rule f; B2c's finishing round): the job admits each unit
+   by its move's rows too (`history_move_writes`: the finished row, the live row's delete, the
+   side rows and two rows a history row), the runner hands each slice its reservation
+   (`ripresa.move_allowance`, `ripresa.move_hold`), and a unit over the batch's bound alone
+   keeps all its history pending (one `history_moves` row), so the lone unit stays bounded
+   (1,022 rows). There, and in `claim`'s deadline transition (`ripresa.move_nowait`), the move
+   never waits either (rule c): it takes each member's rows it may move with `SKIP LOCKED` first
+   and, if another transaction holds one, leaves that member and the later ones pending, within
+   the same reservation (in `claim`, within the bound). The task's idempotency key reservation,
+   whose bucket the move records and which a producer repeating the key holds while its
+   enqueue's transaction lasts, can't be left behind that way: every tick job whose transition
+   may end final takes it with `SKIP LOCKED` with the task's other rows (`tick_lock_waits`,
+   `400_tick.sql`), and so does `claim` before its deadline transition, and a task whose
+   reservation is held stays as it is, due, for a later pass. These are ordinary custom settings any
+   role may set, and the guarantee doesn't rest on who can: the bound caps every move whatever
+   they hold (an allowance only lowers it and counts only when it is a plain count, never an
+   error; the hold counts only with an allowance), only the move of a task the caller's own
+   transaction finishes reads them, `tick` clears them on entry and when its slices end, and
+   `claim` restores its caller's value. A caller's own setting can only keep that task's history
+   pending (one `history_moves` row) or skip rows another transaction holds;
   6. delete T from `ripresa.tasks`, clear the marker; commit. E18 doesn't count the delete of a
      final task, so the move is one transition.
 - **`tasks_final_moved`, the check that no final row stays in `ripresa.tasks`** (B2, round 3;

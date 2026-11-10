@@ -316,7 +316,7 @@ The catalog inlines `sleeps` into each query. A malformed stored sleep is a viol
 
 **Statement.** `epoch` increases by exactly one per claim and never decreases, not even on resume; a task's attempts have epochs `1..epoch` without gaps. Release, sleep, wait, cancellation and quarantine never change the budget counters, and a task that can still run is inside its budget:
 
-- **Today** (engine core on `main`): `failures` equals the number of attempts that ended `failed` or `lost` since the last reset: a resume, which sets it to 0 (T19), or E06's `continue_as_new`, which does the same while keeping the attempts, and a task in `scheduled`, `ready`, `held`, `running` or `waiting` has `failures < max_attempts`. Each resume records the count it cleared in its audit row, so the attempts before the last resume are accounted for by the sum of those counts.
+- **Today** (engine core on `main`): `failures` equals the number of attempts that ended `failed` or `lost` since the last reset: a resume, which sets it to 0 (T19), or E06's `continue_as_new`, which does the same while keeping the attempts, and a task in `scheduled`, `ready`, `held`, `running` or `waiting` has `failures < max_attempts`. Each resume records in its audit row the count it cleared and the task's epoch, read under its row lock, which places the reset among the attempts: `failures` counts the charged attempts above the later of the last `continue_as_new` and the last resume's epoch.
 - **Planned** (revised OI-14, not implemented yet): `failures` counts the attempts that ended `failed`, and `losses` those that ended `lost`, both since the last reset: with an epoch above `reset_epoch`, the epoch at the last resume (0 before any). Such a task has `failures < max_attempts` and `losses < max_losses`, and `failures + losses <= epoch - reset_epoch`.
 
 **Kind.** State; step for monotonicity.
@@ -331,35 +331,35 @@ LEFT JOIN (SELECT task_id, count(*) AS n, min(epoch) AS lo, max(epoch) AS hi
 WHERE coalesce(a.n, 0) <> t.epoch OR coalesce(a.hi, 0) <> t.epoch
    OR (a.n > 0 AND a.lo <> 1);
 
--- Today: failures isn't the failed and lost attempts since the last continue_as_new (E06),
--- less the counts the resumes since then cleared; or a resume row lacks its count. A resume
--- row that records the task's epoch is placed by it; without one, the count must lie in the
--- range every placement allows (exact without a continue_as_new or without resumes). A lease
--- reaped after a cancellation request isn't charged (contract section 2, expire): a cancelled
--- task's last attempt, lost with the request still set, isn't counted, unless cancel itself ended
--- the task (entered_by 'X'): a lease reaped and charged, then a cancel of the ready task, leaves
--- the request set too.
+-- Today: failures isn't the failed and lost attempts since the last reset, the later of the
+-- last continue_as_new (E06) and the last resume, placed by the epoch its audit row records;
+-- or a resume row lacks its count or its epoch, or records an epoch that isn't a whole number
+-- from 0 to the task's. A lease reaped after a cancellation request isn't charged (contract
+-- section 2, expire): a cancelled task's last attempt, lost with the request still set, isn't
+-- counted, unless cancel itself ended the task (entered_by 'X'): a lease reaped and charged,
+-- then a cancel of the ready task, leaves the request set too. Above the last reset that is the
+-- only loss that may be uncharged: an earlier one ended the task cancelled, and only a resume,
+-- which records that epoch or a later one, runs it again.
 SELECT t.id FROM
   (SELECT x.*, (SELECT max(s.epoch) FROM ripresa.attempts s
                 WHERE s.task_id = x.id AND s.outcome = 'succeeded'
                   AND s.operation = 'continue_as_new') AS cut
    FROM ripresa.tasks x) t
 CROSS JOIN LATERAL (
-  SELECT (SELECT count(*) FROM ripresa.attempts a WHERE a.task_id = t.id
-            AND a.outcome IN ('failed', 'lost') AND a.epoch > coalesce(t.cut, 0)
-            AND NOT (a.outcome = 'lost' AND a.epoch = t.epoch AND t.state = 'cancelled'
-                     AND t.cancel_requested AND t.entered_by <> 'X')) AS counted,
-         coalesce(sum(z.cleared) FILTER (WHERE t.cut IS NULL OR z.epoch >= t.cut), 0) AS sure,
-         coalesce(sum(z.cleared) FILTER (WHERE t.cut IS NOT NULL AND z.epoch IS NULL), 0) AS maybe,
-         coalesce(bool_or(z.cleared IS NULL), false) AS malformed
+  SELECT coalesce(bool_or(z.cleared IS NULL OR z.epoch IS NULL OR z.epoch < 0
+                          OR z.epoch > t.epoch OR z.epoch <> trunc(z.epoch)), false) AS malformed,
+         max(z.epoch) AS last_epoch
   FROM (SELECT CASE WHEN jsonb_typeof(r.details -> 'failures') = 'number'
                     THEN (r.details ->> 'failures')::numeric END AS cleared,
                CASE WHEN jsonb_typeof(r.details -> 'epoch') = 'number'
                     THEN (r.details ->> 'epoch')::numeric END AS epoch
         FROM ripresa.audit r WHERE r.task_id = t.id AND r.action = 'resume') z) k
 WHERE k.malformed
-   OR t.failures > k.counted - k.sure
-   OR t.failures < k.counted - k.sure - k.maybe;
+   OR t.failures <> (SELECT count(*) FROM ripresa.attempts a WHERE a.task_id = t.id
+                     AND a.outcome IN ('failed', 'lost')
+                     AND a.epoch > greatest(coalesce(t.cut, 0), coalesce(k.last_epoch, 0))
+                     AND NOT (a.outcome = 'lost' AND a.epoch = t.epoch AND t.state = 'cancelled'
+                              AND t.cancel_requested AND t.entered_by <> 'X'));
 
 -- Planned: each counter is its own outcome since reset_epoch.
 SELECT t.id FROM ripresa.tasks t
@@ -374,7 +374,7 @@ WHERE state IN ('scheduled', 'ready', 'held', 'running', 'waiting')
   AND failures >= max_attempts;
 ```
 
-The catalog picks the planned form when `tasks` has a `reset_epoch` column, and today's otherwise. It reads the planned columns (`losses`, `max_losses`, `reset_epoch`) through `to_jsonb` of the task's row, which works on an engine without them, and only when the table has one: each such term is guarded by an uncorrelated `EXISTS` on `pg_attribute`, which PostgreSQL evaluates once per query, so today's engine pays nothing per row for them (over 72,007 tasks, checks 2 and 3 went from 751 and 1,144 ms to 184 and 14 ms). Before this check, any resume in a task's history disabled the comparison for good; deriving the count from the audit rows keeps it on. Every reset is derived from durable records, none from time: a resume from its audit row and the count it cleared, and a `continue_as_new` (E06), which ends its attempt `succeeded` and sets `failures = 0` while the attempts stay, from that attempt's response record (`operation = 'continue_as_new'`). Audit rows carry the statement's time, so a resume isn't placed against a `continue_as_new` by time; until resume records the task's epoch, a task with both is checked against a range rather than one number. The planned form needs `continue_as_new` to set `reset_epoch` too.
+The catalog picks the planned form when `tasks` has a `reset_epoch` column, and today's otherwise. It reads the planned columns (`losses`, `max_losses`, `reset_epoch`) through `to_jsonb` of the task's row, which works on an engine without them, and only when the table has one: each such term is guarded by an uncorrelated `EXISTS` on `pg_attribute`, which PostgreSQL evaluates once per query, so today's engine pays nothing per row for them (over 72,007 tasks, checks 2 and 3 went from 751 and 1,144 ms to 184 and 14 ms). Before this check, any resume in a task's history disabled the comparison for good; deriving the count from the audit rows keeps it on. Every reset is derived from durable records, none from time: a resume from its audit row and the count it cleared, and a `continue_as_new` (E06), which ends its attempt `succeeded` and sets `failures = 0` while the attempts stay, from that attempt's response record (`operation = 'continue_as_new'`). Audit rows carry the statement's time, so a resume isn't placed against a `continue_as_new` by time, but by the epoch its row records (E17 B2c, revised OI-14's provenance): the count is exact, with one reset point. Without it, whether the reaper charged a loss before a resume from `cancelled` isn't recorded once the task runs again, so one charge too many after it would be consistent with a history in which the cancel came before any claim and every later loss was charged. The catalog (`docs/spec/invariant-catalog.ts`) keeps, for an engine whose resume doesn't record the epoch (its `ripresa_v1.resume` source doesn't name it), the range every placement allows, with one uncharged loss at most per resume from `cancelled` and never more than the lost attempts; on an engine that records it, a resume row without its epoch is a violation, never a fall back to that range. Ripresa installs fresh before 0.1, so no install holds rows of both kinds. The planned form needs `continue_as_new` to set `reset_epoch` too.
 
 Monotonicity: the workbench samples `(task_id, epoch)` repeatedly and checks no sample is lower than an earlier one.
 

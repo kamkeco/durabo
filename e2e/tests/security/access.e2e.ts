@@ -252,7 +252,7 @@ test('roles reach the engine only through their functions, and the audit names w
       "select actor, on_behalf_of, action, details from ripresa.audit where action <> 'configure_grants' order by at, id",
     );
     expect(audit).toEqual([
-      { actor: roles.administrator, on_behalf_of: 'alice', action: 'resume', details: { from: 'failed', reason: 'rerun', failures: 1 } },
+      { actor: roles.administrator, on_behalf_of: 'alice', action: 'resume', details: { from: 'failed', reason: 'rerun', failures: 1, epoch: 1 } },
       { actor: roles.administrator, on_behalf_of: null, action: 'cancel', details: { from: 'ready', status: 'cancelled', reason: 'wrong order' } },
       { actor: roles.administrator, on_behalf_of: 'bob', action: 'put_queue', details: { queue: 'q', changes: { paused: { from: false, to: true } } } },
     ]);

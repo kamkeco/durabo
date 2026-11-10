@@ -171,8 +171,9 @@ end $$;
 -- Job 2, running (405_tick_promote.sql is the template). A batch selects at most 125 tasks, and
 -- admits them by the rows their transitions will write (tick_prefix, 400_tick.sql, rule f): four
 -- for most (the task, its lease, its attempt and its parent), more for a task whose final
--- transition deletes its parent's wait and records its children, or frees slots; the rest, which
--- this transaction holds, start the next batch. One that alone writes more than a batch runs alone.
+-- transition deletes its parent's wait and records its children, or frees slots, and the move of
+-- one that may end final (E17); the rest, which this transaction holds, start the next batch. One
+-- that alone writes more than a batch runs alone.
 create function ripresa.tick_running(p_now timestamptz, p_budget_end timestamptz, p_subxacts int)
 returns jsonb
 language plpgsql
@@ -242,6 +243,8 @@ begin
       v_after_id := (v_items[cardinality(v_items)]).id;
     end if;
     v_run := ripresa.tick_batch(v_run, v_prefix.o_ids, (select min(i.due) from unnest(v_items) as i), v_pass = 1);
+    -- What each final transition's move may write of its history (rule f; history_move_out).
+    v_run.moves := v_prefix.o_moves;
     v_run.locked := v_run.locked + cardinality(v_items) - cardinality(v_run.ids);
     loop
       v_run := ripresa.tick_next(v_run);

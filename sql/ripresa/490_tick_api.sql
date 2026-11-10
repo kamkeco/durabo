@@ -57,6 +57,10 @@ declare
   v_next timestamptz;
 begin
   perform ripresa.check_int('max_ms', p_max_ms, 1, 60000);
+  -- The move's settings (history_move_out, 070_history.sql) are the engine's inside tick: a
+  -- caller's own reach none of the jobs' moves, whose slices tick_next hands their reservation.
+  perform set_config('ripresa.move_allowance', '', true), set_config('ripresa.move_hold', '', true),
+    set_config('ripresa.move_nowait', '', true);
   -- The budget is real elapsed time: it bounds tick's own work, and no task logic depends on it.
   v_end := clock_timestamp() + p_max_ms * interval '1 millisecond';
 

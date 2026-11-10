@@ -207,7 +207,9 @@ begin
 end $$;
 
 -- Resumes a quarantined, failed or cancelled task: ready now, keeping its checkpoints, with a
--- fresh attempt budget (failures = 0) and no start or total deadline. Audited.
+-- fresh attempt budget (failures = 0) and no start or total deadline. Audited with the state it
+-- left, the count it cleared and the task's epoch, read under its row lock: the reset's place among
+-- the attempts (I5 counts failures from it; revised OI-14's provenance, its epoch alone here).
 -- Options: on_behalf_of (who asked, 1–255 bytes), reason (1–1,000 bytes).
 -- Status: resumed, not_resumable (another state) or not_found, as well for a task whose deletion
 -- retention began (tasks.deleting, 430_tick_retention.sql): part of its history is gone, so it is
@@ -284,7 +286,7 @@ begin
   where k.task_id = p_task_id and k.expires_at is not null;
   -- Not the task's error: workers write it, and it may quote the payload.
   perform ripresa.audit('resume', p_task_id, v_on_behalf_of, jsonb_build_object(
-    'from', v_task.state, 'reason', v_reason, 'failures', v_task.failures));
+    'from', v_task.state, 'reason', v_reason, 'failures', v_task.failures, 'epoch', v_task.epoch));
   return 'resumed';
 end $$;
 
