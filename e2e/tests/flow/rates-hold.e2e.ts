@@ -183,17 +183,17 @@ test.describe('rate limits: no overtaking (path 4), enqueue\'s hold and the visi
     await e.advance(50);
     expect(await tickFlow(e)).toMatchObject({ admitted: 0, due: 100 });
     expect((await task(e, s)).state).toBe('ready');
-    // At the token's time, s, ready, would overtake the held task: the claim parks it.
+    // At the token's time, s, ready, would overtake the held task: the claim parks it. Its walk
+    // over, the claim's own admission (path 5) gives the token to the oldest held task, which no
+    // rule of no-overtaking parks again, and the claim's second walk starts it.
     await e.advance(50);
-    expect(await e.claim('q', { limit: 1 })).toEqual([]);
+    expect((await e.claim('q', { limit: 1 })).map((c) => c.task_id)).toEqual([ids[1]]);
     expect(await task(e, s)).toEqual({ state: 'held', held_by: b?.id, rate_admitted: false });
     // Enqueue holds at once, by a plain read of held_due.
     const late = await e.enqueue('q', 'job', 'late');
     expect(await task(e, late)).toEqual({ state: 'held', held_by: b?.id, rate_admitted: false });
-    // The token goes to the oldest held task, which no rule of no-overtaking parks again.
-    expect(await tickFlow(e)).toMatchObject({ admitted: 1 });
-    expect(await task(e, ids[1] as string)).toEqual({ state: 'ready', held_by: null, rate_admitted: true });
-    expect((await e.claim('q', { limit: 5 })).map((c) => c.task_id)).toEqual([ids[1]]);
+    // The token spent, the job has nothing to admit before the next one.
+    expect(await tickFlow(e)).toMatchObject({ admitted: 0 });
     expect(await counts(e)).toEqual({ held: 2, running: 2 });
     // Held in claim order, they start in it, one each 100 ms.
     const starts: string[] = [];
@@ -265,7 +265,7 @@ async function heldByNothing(e: Engine): Promise<number> {
 }
 
 test.describe('rate limits: removing a rate', () => {
-  test('removal with 1,200 held: the job releases 500 a call, oldest first, moving those under the key\'s bucket to it; the rows survive the first two calls and go when nothing is held', { timeout: 120_000 }, async ({ db }) => {
+  test('removal with 1,200 held: the job releases a batch of work a call, oldest first, moving those under the key\'s bucket to it; the rows survive the first two calls and go when nothing is held', { timeout: 120_000 }, async ({ db }) => {
     const e = await Engine.open(db);
     await spent(e);
     // A keyless task parked on the queue's bucket, then 1,200 held by enqueue behind it, every other
@@ -283,7 +283,14 @@ test.describe('rate limits: removing a rate', () => {
     expect(await e.query('select queue from ripresa.flow_rates_retire')).toEqual([{ queue: 'q' }]);
     const left = async (): Promise<number> => (await e.one<{ n: number }>("select count(*)::int as n from ripresa.tasks where state = 'held' and held_by = $1", [own])).n;
     const rows = async (): Promise<number> => (await e.one<{ n: number }>("select count(*)::int as n from ripresa.flow_rates where queue = 'q' and key = ''")).n;
-    for (const [released, stays] of [[500, 701], [500, 201]] as const) {
+    // A call's retirement batch is 500 units of work (round 2b, Astra's R2-B1): the queue's marker 2,
+    // the bucket's shard locked 1 and its deletion reserved 1, key k's bucket used 3 (one shard
+    // locked, made if missing, its held_due written), the round robin cursor's write held back 1
+    // (Astra R3), the release position's write and delete held back 1 each (Astra R4), and 1 a
+    // task: 490 released a call. From the second call on, the position the first one wrote is left
+    // at the call's start, so the retirement's batch also holds back the 4 of the release
+    // positions' sweep, which shares it should the deadline pass (round 8): 486.
+    for (const [released, stays] of [[490, 711], [486, 225]] as const) {
       const { report } = await e.tick();
       expect(report.flow).toMatchObject({ rates_released: released, rates_retired: 0, more: true });
       expect(await left()).toBe(stays);
@@ -293,7 +300,7 @@ test.describe('rate limits: removing a rate', () => {
         .toEqual(order.slice(1201 - stays));
     }
     const { report } = await e.tick();
-    expect(report.flow).toMatchObject({ rates_released: 201, rates_retired: 1 });
+    expect(report.flow).toMatchObject({ rates_released: 225, rates_retired: 1 });
     expect(await rows()).toBe(0);
     expect(await e.query('select queue from ripresa.flow_rates_retire')).toEqual([]);
     // Every keyed task moved to key k's bucket (no token: held, with its due time); every keyless one ready.

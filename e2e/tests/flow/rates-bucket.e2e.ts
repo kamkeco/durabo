@@ -114,6 +114,9 @@ test.describe("rate limits: round 2's item 0 (Astra's review of round 1)", () =>
       ];
       for (const [options, change] of steps) {
         const before = (await audits()).length;
+        // Each row at its own time: the rows order by (at, id), and two uuidv7 ids made in one
+        // millisecond of the real clock under a frozen test clock compare by their random bits.
+        await e.advance(1);
         await e.putQueue('q', options);
         const after = await audits();
         expect(after.length - before, JSON.stringify(options)).toBe(change === null ? 0 : 1);
