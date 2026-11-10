@@ -148,6 +148,8 @@ declare
   v_out_at timestamptz[] := '{}';
   v_out_expires timestamptz[] := '{}';
   v_which text;
+  -- Whether the walk has been made again after rate limits' path 5 (below).
+  v_walked boolean := false;
 begin
   if p_worker_id is null then
     perform ripresa.invalid('worker_id', 'must not be null');
@@ -170,6 +172,10 @@ begin
   from (select distinct u.task, u.version from unnest(v_caps) as u) as c;
   v_ncaps := cardinality(v_cap_task);
 
+  -- The walk below, made at most twice: once, and again after rate limits' path 5 admitted held
+  -- tasks (the end of the loop). Its body keeps the indentation of a single walk.
+  <<walk>>
+  loop
   -- The heads, by walking the capabilities in index order. Each probe descends the index once,
   -- to the first ready task at or after capability v_i: it either is that capability's head, or
   -- shows that every capability below its routing key has nothing ready. So the probes are at
@@ -339,6 +345,19 @@ begin
       v_k := v_k - 1;
     end if;
   end loop;
+
+  -- Rate limits' path 5 (780_flow_rates.sql, flow_rate_claim_due): with slots left after the walk,
+  -- the held tasks of the queue's due buckets are admitted, oldest first, and the walk is made once
+  -- more to take them now, each spending its token here. After the walk, not before it: a ready
+  -- task the walk reaches first is parked by a bucket that holds tasks (path 4), never left to take
+  -- the token of an older held task admitted beside it.
+  exit walk when v_claimed >= p_limit or v_more or v_walked
+    or not (v_queue.rate_limit is not null or v_queue.rate_limit_per_key is not null);
+  v_walked := true;
+  exit walk when ripresa.flow_rate_claim_due(p_queue, p_limit - v_claimed) = 0;
+  v_i := 1;
+  v_k := 0;
+  end loop walk;
 
   for i in 1 .. v_claimed loop
     select * into v_task from ripresa.tasks as t where t.id = v_out[i];

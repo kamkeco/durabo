@@ -305,11 +305,15 @@ begin
   end if;
   -- A removed rate: its buckets are retired by the flow job, which releases their held tasks first
   -- (flow_rate_retire_run, 760_flow_tick.sql). No bucket is touched here, so put_queue never waits
-  -- for a claim taking a token.
+  -- for a claim taking a token. The queue's marker row is written every time, a row it already has
+  -- too (Astra's R2-B2): the job reads the settings only after locking the marker SKIP LOCKED, so
+  -- this write either commits before that lock (the job sees this removal) or waits for the job's
+  -- commit and then writes the marker again (the next call retires what this removal left); under
+  -- REPEATABLE READ and SERIALIZABLE a job whose snapshot predates it gets 40001 at the lock.
   if (p_old.rate_limit is not null and p_new.rate_limit is null)
      or (p_old.rate_limit_per_key is not null and p_new.rate_limit_per_key is null) then
     insert into ripresa.flow_rates_retire as x (queue) values (p_new.name)
-    on conflict (queue) do update set after_key = '' where x.after_key <> '';
+    on conflict (queue) do update set after_key = '';
   end if;
   if (p_old.max_running, p_old.keep_slots) is distinct from (p_new.max_running, p_new.keep_slots) then
     perform ripresa.flow_set_limit(p_new.name, null, p_new.max_running, p_new.keep_slots, p_now);

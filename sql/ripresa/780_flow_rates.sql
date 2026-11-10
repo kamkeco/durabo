@@ -28,11 +28,21 @@ create table ripresa.flow_rates (
   tat numeric not null,
   -- Shard 0 only: while the bucket holds tasks, when its next admission is worth making (R2).
   held_due timestamptz,
+  -- Shard 0 only: where the next walk of its held tasks starts, after this task in claim order
+  -- (claim_rank, run_at, id), when the last one was cut by its row limit or the allowance with tasks
+  -- left; NULL: from the first. Tasks another transaction holds (skipped, not waited for) can't keep
+  -- every walk from the tasks behind them (Astra's R3 locked prefix, core contract section 8(d)).
+  held_after_rank timestamptz,
+  held_after_run_at timestamptz,
+  held_after_id uuid,
   created_at timestamptz not null,
   primary key (queue, key, shard),
   constraint flow_rates_id_shard unique (id, shard)
 ) with (fillfactor = 50);
-create index flow_rates_due on ripresa.flow_rates (held_due) where held_due is not null;
+-- In due order, ties by id: path 1's cursor (flow_sweep.rates_due_after_*) is a position in it.
+create index flow_rates_due on ripresa.flow_rates (held_due, id) where held_due is not null;
+-- A queue's due buckets, for its claims' own admission (flow_rate_claim_due, path 5).
+create index flow_rates_queue_due on ripresa.flow_rates (queue, held_due) where held_due is not null;
 -- Every start updates a row (HOT: tat isn't indexed): vacuum it as often as the slot tables.
 alter table ripresa.flow_rates set (autovacuum_vacuum_scale_factor = 0, autovacuum_vacuum_threshold = 500);
 
@@ -545,10 +555,12 @@ end $$;
 -- keyed claim, the tasks of its key that either bucket holds. Shard 0 of each of its buckets is
 -- locked first (flow_rate_room: SKIP LOCKED, its own already when the take used it), and one it
 -- can't lock skips path 2. It reads at most 100 rows of each list, each task locked without
--- waiting, moves nothing and writes no held_due: the job admits the rest and keeps the due time.
--- Under sustained demand each take so admits what accrued since the last, without tick. The claimed
--- task p_task_id, whose token the take just spent, still carries its admission until the claim's
--- start clears it, so it isn't counted twice. Returns the tasks admitted.
+-- waiting, and moves nothing: the job admits the rest. Under sustained demand each take so admits
+-- what accrued since the last, without tick. The claimed task p_task_id, whose token the take just
+-- spent, still carries its admission until the claim's start clears it, so it isn't counted twice.
+-- Then, under the shard 0 locks it holds, each of its buckets that holds tasks or that an admission
+-- here charged: the witness write and the due time the take refreshed (below). Returns the tasks
+-- admitted.
 create function ripresa.flow_rate_claim_admit(
   p_queue text, p_key text, p_limit int, p_interval_ms int, p_burst int,
   p_limit_key int, p_interval_ms_key int, p_burst_key int, p_at timestamptz, p_task_id uuid)
@@ -563,6 +575,10 @@ declare
   v_room_own int;
   v_room_key int;
   v_n int := 0;
+  -- The admissions charged to the queue's bucket and to the key's.
+  v_n_own int := 0;
+  v_n_key int := 0;
+  v_due timestamptz;
   t record;
 begin
   if p_limit is not null then
@@ -597,8 +613,10 @@ begin
         entered_by = ripresa.entered_code('admit'), entered_at = p_at
       where h.id = t.id;
       v_room_own := v_room_own - 1;
+      v_n_own := v_n_own + 1;
       if p_limit_key is not null and t.flow_key is not null then
         v_room_key := v_room_key - 1;
+        v_n_key := v_n_key + 1;
       end if;
       v_n := v_n + 1;
     end loop;
@@ -616,9 +634,40 @@ begin
         entered_by = ripresa.entered_code('admit'), entered_at = p_at
       where h.id = t.id;
       v_room_key := v_room_key - 1;
-      v_room_own := v_room_own - 1;
+      v_n_key := v_n_key + 1;
+      if p_limit is not null then
+        v_room_own := v_room_own - 1;
+        v_n_own := v_n_own + 1;
+      end if;
       v_n := v_n + 1;
     end loop;
+  end if;
+  -- Every bucket an admission here charged gets its shard 0 written, held_due kept or brought
+  -- forward: the write witness of design section 4 (Astra's R2-B4), so a transaction whose
+  -- snapshot predates these admissions gets 40001 at its lock on the bucket instead of counting
+  -- the admitted tasks from before them. And the due time this take moved (Astra's R2-B3): the
+  -- admitted task this claim starts no longer holds a reservation, so a bucket whose burst was all
+  -- admitted (due q tokens' time and at least 100 ms on, flow_rate_due) is due at its next token;
+  -- room left that this path couldn't use (tasks under a bucket it doesn't hold, or locked) 100 ms
+  -- on, as the job's own walk leaves it. Only ever earlier, and only while the bucket holds tasks
+  -- (held_due set): an unchanged due time and no admission write nothing.
+  if p_limit is not null then
+    v_due := ripresa.flow_rate_due(p_limit, p_interval_ms, p_burst, v_own.o_tokens,
+      v_own.o_admitted - v_self + v_n_own, v_own.o_base, p_at);
+    if v_due <= p_at then
+      v_due := ripresa.flow_rate_time(ripresa.flow_rate_us(p_at) + 100000);
+    end if;
+    update ripresa.flow_rates as x set held_due = case when x.held_due > v_due then v_due else x.held_due end
+    where x.id = v_own.o_id and x.shard = 0 and (v_n_own > 0 or x.held_due > v_due);
+  end if;
+  if v_keyed then
+    v_due := ripresa.flow_rate_due(p_limit_key, p_interval_ms_key, p_burst_key, v_key.o_tokens,
+      v_key.o_admitted - v_self + v_n_key, v_key.o_base, p_at);
+    if v_due <= p_at then
+      v_due := ripresa.flow_rate_time(ripresa.flow_rate_us(p_at) + 100000);
+    end if;
+    update ripresa.flow_rates as x set held_due = case when x.held_due > v_due then v_due else x.held_due end
+    where x.id = v_key.o_id and x.shard = 0 and (v_n_key > 0 or x.held_due > v_due);
   end if;
   return v_n;
 end $$;
@@ -746,22 +795,50 @@ as $$
   select case when p_key = '' then p_queue.rate_limit is not null else p_queue.rate_limit_per_key is not null end
 $$;
 
+-- The cost in the flow job's work allowance (760_flow_tick.sql, Astra's R2-B1) of using bucket
+-- p_key of queue row p_queue ('' its own) in an admission, a move or a release: its shards locked
+-- (S, from the settings; 8 when the settings name no such rate), the shards a missing bucket's
+-- making inserts (S again), and the one write of its shard 0 (its held_due or its witness).
+create function ripresa.flow_rate_open_cost(p_queue ripresa.queues, p_key text) returns int
+language sql stable
+as $$
+  select 2 * coalesce(case when p_key = ''
+    then ripresa.flow_rate_shards(p_queue.rate_limit, coalesce(p_queue.rate_interval_ms, 1000),
+           coalesce(p_queue.rate_burst, p_queue.rate_limit))
+    else ripresa.flow_rate_shards(p_queue.rate_limit_per_key, coalesce(p_queue.rate_interval_ms_per_key, 1000),
+           coalesce(p_queue.rate_burst_per_key, p_queue.rate_limit_per_key)) end, 8) + 1
+$$;
+
 -- Joint admission (T21 by a bucket, design section 3a) of up to p_max tasks held by bucket
--- (p_queue, p_key) (key '' for the queue's own), oldest first, at p_at: a task whose every bucket
--- has room is admitted (ready, rate_admitted, held_by NULL) and charges each of them; one whose
--- holding bucket has room but another of its buckets hasn't moves to the first such bucket in lock
--- order (held_by := it), keeping its place in claim order; the walk stops at the first task its
--- holding bucket has no room for. A bucket it can't lock skips the task (all or nothing). Every
--- bucket is held, shard 0 first, until the caller's transaction ends (a key's bucket after the
--- queue's when the queue has a rate: lock order). Then the due times, under the shard 0 locks it
--- holds (design section 3, "held_due and stranding"): the holding bucket's held_due is its next
--- admission time while it holds a task, p_at while p_max stopped the walk with tasks left, NULL once
--- it holds none; a bucket a task moved to gets one if it has none (the same write as a park).
--- Returns the tasks admitted: 0, writing nothing, when the holding bucket doesn't exist or its shard
--- 0 is another transaction's. A bucket the queue's settings no longer name admits nothing and its
--- held_due is cleared: the flow job retires it and releases its tasks (760_flow_tick.sql).
--- The flow job's paths 1 and 3 call it (760_flow_tick.sql).
-create function ripresa.flow_rate_admit(p_queue text, p_key text, p_at timestamptz, p_max int) returns int
+-- (p_queue, p_key) (key '' for the queue's own), oldest first, at p_at, within p_work units of the
+-- flow job's work allowance: a task whose every bucket has room is admitted (ready, rate_admitted,
+-- held_by NULL) and charges each of them; one whose holding bucket has room but another of its
+-- buckets hasn't moves to the first such bucket in lock order (held_by := it), keeping its place in
+-- claim order; the walk stops at the first task its holding bucket has no room for. It starts after
+-- the bucket's held_after when that is set (a walk its row limit or the allowance cut), from the first
+-- task otherwise, and leaves held_after at the last task it read when cut so, else NULL: a bucket's
+-- walks go round its held tasks, each reaching tasks past the last one's. A bucket it
+-- can't lock skips the task (all or nothing). Every bucket is held, shard 0 first, until the
+-- caller's transaction ends (a key's bucket after the queue's when the queue has a rate: lock
+-- order). Then the writes, under the shard 0 locks it holds (design section 3, "held_due and
+-- stranding"; section 4): the holding bucket's held_due is its next admission time while it holds
+-- a task, p_at while the allowance or p_max cut the walk with tasks left, NULL once it holds none;
+-- a bucket a task moved to gets one if it has none (the same write as a park); and every bucket an
+-- admission charged has its shard 0 written, its held_due unchanged when nothing else changes it:
+-- the admission's witness (Astra's R2-B4), so a transaction whose snapshot predates it gets 40001
+-- at its lock on any of them, whichever list it admits from.
+-- The work (o_work, at most p_work): each held task the walk reads, 1 (its lock and its write);
+-- each bucket it uses, flow_rate_open_cost, charged before it is locked; nothing more. o_capped:
+-- the allowance, its row limit (500) or p_max stopped the walk with tasks left, and the bucket is due
+-- again now, its next walk going on after the last task read; a walk that reached the last task
+-- with room it couldn't use (every task it read locked, or under a bucket it couldn't lock) is due
+-- 100 ms on, so a bucket whose tasks are all locked is walked round once, then backs off. Returns
+-- nothing, writing nothing, when the holding
+-- bucket doesn't exist or its shard 0 is another transaction's (its cost charged all the same). A
+-- bucket the queue's settings no longer name admits nothing and its held_due is cleared: the flow
+-- job retires it and releases its tasks (760_flow_tick.sql). The flow job's paths 1 and 3 call it.
+create function ripresa.flow_rate_admit_work(p_queue text, p_key text, p_at timestamptz, p_max int, p_work int,
+  out o_admitted int, out o_work int, out o_capped boolean)
 language plpgsql
 as $$
 declare
@@ -770,47 +847,93 @@ declare
   -- By bucket: flow_rate_room's row (o_id NULL: not locked), its room and count kept current.
   v_info jsonb := '{}';
   v_moved text[] := '{}';
-  v_admitted int := 0;
-  v_capped boolean := false;
+  v_charged text[] := '{}';
+  v_changed int := 0;
   v_due timestamptz;
   v_buckets text[];
   v_to text;
   v_ok boolean;
+  v_cost int;
+  v_limit int;
+  v_read int := 0;
+  -- The walk's start (held_after) and the last task it read: claim order.
+  v_from_rank timestamptz;
+  v_from_run timestamptz;
+  v_from_id uuid;
+  v_last_rank timestamptz;
+  v_last_run timestamptz;
+  v_last_id uuid;
+  -- The row limit or the allowance cut the walk with tasks left.
+  v_cut boolean := false;
   b text;
   rr record;
   t record;
 begin
+  o_admitted := 0;
+  o_work := 0;
+  o_capped := false;
   select * into v_queue from ripresa.queues as q where q.name = p_queue;
   if not exists (select 1 from ripresa.flow_rates as r where r.queue = p_queue and r.key = p_key and r.shard = 0) then
-    return 0;
+    return;
   end if;
   if not coalesce(ripresa.flow_rate_named(v_queue, p_key), false) then
+    -- Its shard 0 locked and written.
+    if p_work < 2 then
+      o_capped := true;
+      return;
+    end if;
+    o_work := 2;
     update ripresa.flow_rates as r set held_due = null
     where r.id = (select r0.id from ripresa.flow_rates as r0
                   where r0.queue = p_queue and r0.key = p_key and r0.shard = 0 for no key update skip locked)
       and r.shard = 0 and r.held_due is not null;
-    return 0;
+    return;
   end if;
+  -- The holding bucket, and the queue's before it for a key's: their cost and a task's at least.
+  v_cost := ripresa.flow_rate_open_cost(v_queue, p_key)
+    + case when p_key <> '' and v_queue.rate_limit is not null then ripresa.flow_rate_open_cost(v_queue, '') else 0 end;
+  if p_work < v_cost + 1 then
+    o_capped := true;
+    return;
+  end if;
+  o_work := v_cost;
   if p_key <> '' and v_queue.rate_limit is not null then
     select * into rr from ripresa.flow_rate_room_of(v_queue, '', p_at);
     v_info := jsonb_build_object('', to_jsonb(rr));
   end if;
   select * into rr from ripresa.flow_rate_room_of(v_queue, p_key, p_at);
   if rr.o_id is null then
-    return 0;
+    return;
   end if;
   v_id := rr.o_id;
   v_info := v_info || jsonb_build_object(p_key, to_jsonb(rr));
+  -- Its shard 0, locked by flow_rate_room_of: where the walk starts.
+  select r.held_after_rank, r.held_after_run_at, r.held_after_id into v_from_rank, v_from_run, v_from_id
+  from ripresa.flow_rates as r where r.id = v_id and r.shard = 0;
+  v_last_rank := v_from_rank;
+  v_last_run := v_from_run;
+  v_last_id := v_from_id;
+  -- From the first: a start before every task, so the walk is one index range scan on tasks_held
+  -- either way, under a generic plan too (a task's claim_rank and run_at are finite: above the
+  -- start whatever its id).
+  if v_from_id is null then
+    v_from_rank := '-infinity';
+    v_from_run := '-infinity';
+    v_from_id := '00000000-0000-0000-0000-000000000000';
+  end if;
+  -- No more rows read than the allowance can charge.
+  v_limit := least(500, p_work - o_work);
   for t in
-    select h.id, h.flow_key from ripresa.tasks as h
+    select h.id, h.flow_key, h.claim_rank, h.run_at from ripresa.tasks as h
     where h.state = 'held' and h.held_by = v_id
+      and (h.claim_rank, h.run_at, h.id) > (v_from_rank, v_from_run, v_from_id)
     order by h.claim_rank, h.run_at, h.id
-    limit 500
+    limit v_limit
   loop
     -- The holding bucket without room stops the walk.
     exit when (v_info -> p_key ->> 'o_room')::int <= 0;
-    if v_admitted >= p_max then
-      v_capped := true;
+    if o_admitted >= p_max then
+      o_capped := true;
       exit;
     end if;
     -- Its buckets, in lock order: the queue's own, then its key's.
@@ -821,6 +944,23 @@ begin
     if v_queue.rate_limit_per_key is not null and t.flow_key is not null then
       v_buckets := v_buckets || t.flow_key;
     end if;
+    -- Its cost: its row and each of its buckets not used yet, within the allowance.
+    v_cost := 1;
+    foreach b in array v_buckets loop
+      if not v_info ? b then
+        v_cost := v_cost + ripresa.flow_rate_open_cost(v_queue, b);
+      end if;
+    end loop;
+    if o_work + v_cost > p_work then
+      o_capped := true;
+      v_cut := true;
+      exit;
+    end if;
+    o_work := o_work + v_cost;
+    v_read := v_read + 1;
+    v_last_rank := t.claim_rank;
+    v_last_run := t.run_at;
+    v_last_id := t.id;
     v_ok := true;
     v_to := null;
     foreach b in array v_buckets loop
@@ -846,16 +986,31 @@ begin
       foreach b in array v_buckets loop
         v_info := jsonb_set(jsonb_set(v_info, array[b, 'o_room'], to_jsonb((v_info -> b ->> 'o_room')::int - 1)),
           array[b, 'o_admitted'], to_jsonb((v_info -> b ->> 'o_admitted')::int + 1));
+        if not b = any (v_charged) then
+          v_charged := v_charged || b;
+        end if;
       end loop;
-      v_admitted := v_admitted + 1;
+      o_admitted := o_admitted + 1;
     else
       update ripresa.tasks as h set held_by = (v_info -> v_to ->> 'o_id')::bigint where h.id = t.id;
       if not v_to = any (v_moved) then
         v_moved := v_moved || v_to;
       end if;
     end if;
+    v_changed := v_changed + 1;
   end loop;
-  if v_capped then
+  -- A walk its row limit ended may have left tasks: the next goes on after the last it read.
+  if not o_capped and v_read >= v_limit then
+    o_capped := true;
+    v_cut := true;
+  end if;
+  if not v_cut then
+    -- It reached the last task, or stopped for room or p_max: the next starts from the first.
+    v_last_rank := null;
+    v_last_run := null;
+    v_last_id := null;
+  end if;
+  if o_capped then
     v_due := p_at;
   elsif exists (select 1 from ripresa.tasks as h where h.state = 'held' and h.held_by = v_id) then
     v_due := ripresa.flow_rate_due_of(v_queue, p_key, (v_info -> p_key ->> 'o_tokens')::int,
@@ -865,15 +1020,69 @@ begin
       v_due := ripresa.flow_rate_time(ripresa.flow_rate_us(p_at) + 100000);
     end if;
   end if;
-  update ripresa.flow_rates as r set held_due = v_due
-  where r.id = v_id and r.shard = 0 and r.held_due is distinct from v_due;
-  foreach b in array v_moved loop
+  update ripresa.flow_rates as r
+  set held_due = v_due, held_after_rank = v_last_rank, held_after_run_at = v_last_run, held_after_id = v_last_id
+  where r.id = v_id and r.shard = 0 and (r.held_due is distinct from v_due or p_key = any (v_charged)
+    or r.held_after_id is distinct from v_last_id);
+  -- The other buckets: a move's due time if it has none, an admission's witness; one write each.
+  foreach b in array array(select distinct x from unnest(v_moved || v_charged) as x where x <> p_key) loop
     update ripresa.flow_rates as r
-    set held_due = ripresa.flow_rate_due_of(v_queue, b, (v_info -> b ->> 'o_tokens')::int,
-      (v_info -> b ->> 'o_admitted')::int, (v_info -> b ->> 'o_base')::numeric, p_at)
-    where r.id = (v_info -> b ->> 'o_id')::bigint and r.shard = 0 and r.held_due is null;
+    set held_due = case when b = any (v_moved) and r.held_due is null
+      then ripresa.flow_rate_due_of(v_queue, b, (v_info -> b ->> 'o_tokens')::int,
+        (v_info -> b ->> 'o_admitted')::int, (v_info -> b ->> 'o_base')::numeric, p_at)
+      else r.held_due end
+    where r.id = (v_info -> b ->> 'o_id')::bigint and r.shard = 0 and (b = any (v_charged) or r.held_due is null);
   end loop;
-  return v_admitted;
+end $$;
+
+-- flow_rate_admit_work without the allowance (its walk's 500 rows bound it): the tasks admitted.
+-- Tests and tools drive a bucket's admission with it.
+create function ripresa.flow_rate_admit(p_queue text, p_key text, p_at timestamptz, p_max int) returns int
+language plpgsql
+as $$
+begin
+  return (select a.o_admitted from ripresa.flow_rate_admit_work(p_queue, p_key, p_at, p_max, 2147483647) as a);
+end $$;
+
+-- Path 5 (design section 3, "A claim's own admission"; Astra6's cadence finding): a claim of queue
+-- p_queue for p_limit tasks first admits, jointly, up to p_limit held tasks of the queue's buckets
+-- whose held_due has come, so the claim's walk then takes them in the same transaction, each
+-- spending its token at the claim as every start does. Without it a bucket's token that comes
+-- between the flow job's calls waits for the next call to be admitted and for the next claim after
+-- that to be taken: with a small burst, the refill while an admitted task waits is lost, and a
+-- worker that waits for the due time tick returns (the SDKs) starts about one task a wait. The
+-- queue's first 10 due buckets in due order, read from flow_rates_queue_due without a lock (its
+-- (queue, held_due) order, so no other queue's bucket is read), then each shard 0 locked by id FOR
+-- NO KEY UPDATE SKIP LOCKED as the flow job's path 1 locks it (a bucket another transaction holds is
+-- left to it and the job): at most 10 index entries and 10 lock probes a claim, however many of the
+-- queue's buckets are due or busy (Astra R3: a SKIP LOCKED scan reads past every locked row), and
+-- each admission flow_rate_admit_work's, within one batch of work (500) a bucket: nothing a claim
+-- admits beyond its tokens, and nothing it admits that its walk can't take is lost (the task is
+-- ready, rate-admitted, as the job's admission leaves it). A queue with a rate but no due bucket
+-- costs its claims one index probe. Returns the tasks admitted.
+create function ripresa.flow_rate_claim_due(p_queue text, p_limit int) returns int
+language plpgsql
+as $$
+declare
+  v_at timestamptz := ripresa.fence_now();
+  v_n int := 0;
+  v_res record;
+  b record;
+begin
+  for b in
+    select r.id, r.key from ripresa.flow_rates as r
+    where r.queue = p_queue and r.held_due <= v_at
+    order by r.queue, r.held_due
+    limit 10
+  loop
+    exit when v_n >= p_limit;
+    perform 1 from ripresa.flow_rates as r where r.id = b.id and r.shard = 0 and r.held_due <= v_at
+    for no key update skip locked;
+    continue when not found;
+    select * into v_res from ripresa.flow_rate_admit_work(p_queue, b.key, v_at, p_limit - v_n, 500);
+    v_n := v_n + v_res.o_admitted;
+  end loop;
+  return v_n;
 end $$;
 
 -- Queues whose put_queue removed a rate (rate_limit or rate_limit_per_key set to NULL), whose
@@ -885,44 +1094,150 @@ create table ripresa.flow_rates_retire (
   queue text primary key,
   after_key text not null default ''
 );
+-- Where the retirement's walk of flow_rates_retire stopped: the last queue it began, '' to start
+-- over (queue names are never empty). Each call goes on after it, round robin, so a queue whose
+-- buckets other transactions hold costs a call its lock probes once a round and never keeps the
+-- queues after it waiting (Astra6's retirement fairness finding).
+alter table ripresa.flow_sweep add column rates_retire_after text not null default '';
+-- Path 1's position in flow_rates_due (held_due, id): the last due bucket the previous call examined,
+-- NULL from the first. Each call goes on after it and wraps once to the first, so due buckets
+-- another transaction holds cost a call one charged probe each, once a round, and never keep the
+-- buckets after them from path 1 however many they are (Astra R3: a SKIP LOCKED scan for the first
+-- lockable bucket read past every locked one, uncharged, every call).
+alter table ripresa.flow_sweep add column rates_due_after_at timestamptz;
+alter table ripresa.flow_sweep add column rates_due_after_id bigint;
+-- Where a removal's release of the tasks held by held_by stopped (flow_rate_release_work, or the
+-- visit's window for an id under a queue with no rate: flow_held_window), after
+-- this task in claim order (claim_rank, run_at, id): a row while a walk its row limit or the
+-- allowance cut left tasks behind it (both read one task past their last to know), deleted by the
+-- walk that reaches the last task and with the bucket. held_by is a bucket being retired or an id
+-- that names nothing any more (a late hold), so the position can't live on a bucket's row. Tasks
+-- another transaction holds, passed over SKIP LOCKED, so never keep every release from the tasks
+-- behind them (Astra R4: 500 of 601 locked kept the other 101 held after the rate's removal, call
+-- after call). A row whose id's tasks all leave held another way after a cut (a cancellation, a
+-- deadline, an admission by id) is deleted by the job's sweep of the positions
+-- (flow_rates_release_sweep; round 7: before it such a row stayed, never read again).
+create table ripresa.flow_rates_release (
+  held_by bigint primary key,
+  after_rank timestamptz not null,
+  after_run_at timestamptz not null,
+  after_id uuid not null
+);
 
--- Step 2 of a removal (design section 3, "Removing a rate"): up to p_max tasks held by p_held_by, a
--- bucket being retired or an id that names neither a bucket nor a slot limit any more, oldest
--- first, each locked without waiting. A task its buckets didn't admit that is under another
--- bucket still set (its queue's, then its key's, in lock order) moves to it (held_by := it, its
--- held_due set if NULL under its shard 0's lock, made if missing, as joint admission's move: a
--- bucket it can't lock leaves the task for the next call); any other is ready with held_by NULL and
--- its claim applies whatever limits then exist. rate_admitted stays as it is (the remaining
--- buckets count it; its claim clears it). Returns the tasks released or moved.
-create function ripresa.flow_rate_release(p_held_by bigint, p_at timestamptz, p_max int) returns int
+-- Step 2 of a removal (design section 3, "Removing a rate"): tasks held by p_held_by, a bucket
+-- being retired or an id that names neither a bucket nor a slot limit any more, oldest first from
+-- where the last walk its row limit or allowance cut stopped (flow_rates_release), within p_work
+-- units of the flow job's work allowance (Astra's R2-B1), each locked without waiting. A task its buckets didn't admit that is under another bucket still set (its queue's,
+-- then its key's, in lock order) moves to it (held_by := it, its held_due set if NULL under its
+-- shard 0's lock, made if missing, as joint admission's move: a bucket it can't lock leaves the
+-- task for the next call); any other is ready with held_by NULL and its claim applies whatever
+-- limits then exist. rate_admitted stays as it is (the remaining buckets count it; its claim clears
+-- it). o_released: the tasks released or moved. o_work: each task read, 1 (its lock and its
+-- write; one another transaction holds too), each bucket used, flow_rate_open_cost, charged before
+-- it is locked, and the position's write or delete, 1 (held back). A walk its row limit or the
+-- allowance cuts with a task after its last (the row limit's look-ahead: one index entry more read,
+-- within the position's unit) records the last task it read and the next goes on after it; one that
+-- reaches the last task deletes the position, and the next starts from the first (round 7: without
+-- the look-ahead a walk whose row limit was exactly the tasks left recorded a position after the
+-- last, which nothing then deleted). o_capped: the allowance stopped it, or its limit was less than
+-- a full batch (500), with tasks left; a full batch the row limit ended is not capped (the next call
+-- goes on after it), whatever it released.
+create function ripresa.flow_rate_release_work(p_held_by bigint, p_at timestamptz, p_work int,
+  out o_released int, out o_work int, out o_capped boolean)
 language plpgsql
 as $$
 declare
   v_queue ripresa.queues;
   v_info jsonb := '{}';
   v_to bigint;
-  v_n int := 0;
+  v_admitted boolean;
+  v_cost int;
+  -- One unit held back for the position's write or delete.
+  v_budget int := p_work - 1;
+  v_limit int := greatest(0, least(500, p_work - 1));
+  v_read int := 0;
+  v_cut boolean := false;
+  v_more boolean := false;
+  v_pos_id uuid;
+  v_from_rank timestamptz;
+  v_from_run timestamptz;
+  v_from_id uuid;
+  v_last_rank timestamptz;
+  v_last_run timestamptz;
+  v_last_id uuid;
   b text;
   rr record;
   t record;
 begin
+  o_released := 0;
+  o_work := 0;
+  o_capped := false;
+  if v_limit = 0 then
+    o_capped := true;
+    return;
+  end if;
+  select p.after_rank, p.after_run_at, p.after_id into v_from_rank, v_from_run, v_from_id
+  from ripresa.flow_rates_release as p where p.held_by = p_held_by;
+  v_pos_id := v_from_id;
+  v_last_rank := v_from_rank;
+  v_last_run := v_from_run;
+  v_last_id := v_from_id;
+  -- From the first: a start before every task, so the walk is one index range scan on tasks_held
+  -- either way (as flow_rate_admit_work's).
+  if v_from_id is null then
+    v_from_rank := '-infinity';
+    v_from_run := '-infinity';
+    v_from_id := '00000000-0000-0000-0000-000000000000';
+  end if;
   for t in
-    select h.id, h.queue, h.flow_key, h.rate_admitted from ripresa.tasks as h
+    select h.id, h.queue, h.flow_key, h.claim_rank, h.run_at from ripresa.tasks as h
     where h.state = 'held' and h.held_by = p_held_by
+      and (h.claim_rank, h.run_at, h.id) > (v_from_rank, v_from_run, v_from_id)
     order by h.claim_rank, h.run_at, h.id
-    limit p_max
-    for no key update skip locked
+    limit v_limit + 1
   loop
+    if v_read >= v_limit then
+      -- The look-ahead: a task after the walk's last.
+      v_more := true;
+      exit;
+    end if;
+    if o_work >= v_budget then
+      o_capped := true;
+      v_cut := true;
+      exit;
+    end if;
+    o_work := o_work + 1;
+    v_read := v_read + 1;
+    select h.rate_admitted into v_admitted from ripresa.tasks as h
+    where h.id = t.id and h.state = 'held' and h.held_by = p_held_by
+    for no key update skip locked;
+    if not found then
+      -- Another transaction's: read and charged; the walk goes on after it.
+      v_last_rank := t.claim_rank;
+      v_last_run := t.run_at;
+      v_last_id := t.id;
+      continue;
+    end if;
     if v_queue.name is distinct from t.queue then
       select * into v_queue from ripresa.queues as q where q.name = t.queue;
       v_info := '{}';
     end if;
     v_to := null;
-    if not t.rate_admitted then
+    if not v_admitted then
       foreach b in array array_remove(array[
           case when v_queue.rate_limit is not null then '' end,
           case when v_queue.rate_limit_per_key is not null then t.flow_key end], null) loop
         if not v_info ? b then
+          v_cost := ripresa.flow_rate_open_cost(v_queue, b);
+          if o_work + v_cost > v_budget then
+            -- The task stays as it is, locked and charged: the allowance is spent, and the next walk
+            -- reads it again (the position stays before it).
+            o_capped := true;
+            v_cut := true;
+            v_to := -2;
+            exit;
+          end if;
+          o_work := o_work + v_cost;
           select * into rr from ripresa.flow_rate_room_of(v_queue, b, p_at);
           v_info := v_info || jsonb_build_object(b, to_jsonb(rr));
         end if;
@@ -940,6 +1255,11 @@ begin
         exit;
       end loop;
     end if;
+    exit when v_to = -2;
+    v_last_rank := t.claim_rank;
+    v_last_run := t.run_at;
+    v_last_id := t.id;
+    -- Under a bucket it couldn't lock: passed over until the walk comes round again.
     continue when v_to = -1;
     if v_to is not null then
       update ripresa.tasks as h set held_by = v_to where h.id = t.id;
@@ -948,21 +1268,219 @@ begin
         entered_by = ripresa.entered_code('admit'), entered_at = p_at
       where h.id = t.id;
     end if;
-    v_n := v_n + 1;
+    o_released := o_released + 1;
   end loop;
-  return v_n;
+  -- A walk its row limit ended with a task after its last: the next goes on after the last it read
+  -- (capped when the limit was the allowance's, less than a full batch).
+  if not v_cut and v_more then
+    v_cut := true;
+    o_capped := o_capped or v_limit < 500;
+  end if;
+  if v_cut then
+    if v_last_id is distinct from v_pos_id then
+      insert into ripresa.flow_rates_release as p (held_by, after_rank, after_run_at, after_id)
+      values (p_held_by, v_last_rank, v_last_run, v_last_id)
+      on conflict (held_by) do update
+      set after_rank = excluded.after_rank, after_run_at = excluded.after_run_at, after_id = excluded.after_id;
+      o_work := o_work + 1;
+    end if;
+  elsif v_pos_id is not null then
+    -- It reached the last task: the next walk starts from the first.
+    delete from ripresa.flow_rates_release as p where p.held_by = p_held_by;
+    o_work := o_work + 1;
+  end if;
 end $$;
 
--- Retires bucket (p_queue, p_key) of a removed rate (design section 3, "Removing a rate"), at most
--- p_max of its held tasks a call: 1. all its shards locked FOR NO KEY UPDATE SKIP LOCKED, shard 0
--- first, and in the same statement the queue's settings as committed then (the job runs at READ
--- COMMITTED): a rate set again keeps the bucket, tat and all ('kept'); a shard another transaction
--- holds leaves the bucket for the next call ('busy'); 2. its held tasks released or moved
--- (flow_rate_release); 3. with none left, its rows deleted, still locked ('deleted'; else
--- 'releasing'). Nothing is ever held by a missing bucket on the job's account; a late hold (enqueue
--- reading old settings) is released by the visit.
-create function ripresa.flow_rate_retire(p_queue text, p_key text, p_at timestamptz, p_max int,
-  out o_state text, out o_released int)
+-- The flow job visit's selection of the held tasks of p_held_by, an id that names neither a slot
+-- limit nor a bucket under a queue with no rate (a removed limit, or a bucket a rate's final removal
+-- retired that a late hold names: design section 3, "Late holds"), for its admission batch, which
+-- keeps the slot admission's statement (flow_admit_rows), batches and error handling (deferral):
+-- the window of at most p_work - 1 (and 500) tasks after the release position (flow_rates_release,
+-- the same as flow_rate_release_work's for this id), read without a lock in claim order, each then
+-- locked by id FOR NO KEY UPDATE SKIP LOCKED with its predicates checked on the version locked; one
+-- another transaction holds, or deferred (unless p_clear), is passed over. bg-25 (round 5): a
+-- `LIMIT room ... SKIP LOCKED` selection read past every locked task, uncharged, every call, and
+-- never reached those behind them faster. o_items: the tasks locked; o_work: each task examined, 1
+-- (the lock or its probe, and the admission's write), and the position's write or delete, 1 (held
+-- back); a window with a task after its last (one index entry more read, its look-ahead, within the
+-- position's unit) records the last task examined and the next goes on after it; one that reaches
+-- the last task deletes the position, so no position outlives the tasks a window took last.
+-- o_capped: the window was cut with tasks left (its size is the allowance's, less than a full
+-- batch), or there was no room for one.
+create function ripresa.flow_held_window(p_held_by bigint, p_work int, p_clear boolean,
+  out o_items ripresa.tick_item[], out o_work int, out o_capped boolean)
+language plpgsql
+as $$
+declare
+  -- One unit held back for the position's write or delete.
+  v_room int := greatest(0, least(500, p_work - 1));
+  v_read int := 0;
+  v_pos_id uuid;
+  v_from_rank timestamptz;
+  v_from_run timestamptz;
+  v_from_id uuid;
+  v_last_rank timestamptz;
+  v_last_run timestamptz;
+  v_last_id uuid;
+  v_more boolean := false;
+  v_item ripresa.tick_item;
+  t record;
+begin
+  o_items := '{}';
+  o_work := 0;
+  o_capped := false;
+  if v_room = 0 then
+    o_capped := true;
+    return;
+  end if;
+  select p.after_rank, p.after_run_at, p.after_id into v_from_rank, v_from_run, v_from_id
+  from ripresa.flow_rates_release as p where p.held_by = p_held_by;
+  v_pos_id := v_from_id;
+  -- From the first: a start before every task, one index range scan on tasks_held either way.
+  if v_from_id is null then
+    v_from_rank := '-infinity';
+    v_from_run := '-infinity';
+    v_from_id := '00000000-0000-0000-0000-000000000000';
+  end if;
+  for t in
+    select h.id, h.claim_rank, h.run_at from ripresa.tasks as h
+    where h.state = 'held' and h.held_by = p_held_by
+      and (h.claim_rank, h.run_at, h.id) > (v_from_rank, v_from_run, v_from_id)
+    order by h.claim_rank, h.run_at, h.id
+    limit v_room + 1
+  loop
+    if v_read >= v_room then
+      -- The look-ahead: a task after the window's last.
+      v_more := true;
+      exit;
+    end if;
+    o_work := o_work + 1;
+    v_read := v_read + 1;
+    v_last_rank := t.claim_rank;
+    v_last_run := t.run_at;
+    v_last_id := t.id;
+    continue when not p_clear and exists (select 1 from ripresa.tick_deferrals as d
+                                          where d.job = 40 and d.task_id = t.id);
+    select h.run_at, h.id, null::text into v_item from ripresa.tasks as h
+    where h.id = t.id and h.state = 'held' and h.held_by = p_held_by
+    for no key update skip locked;
+    if found then
+      o_items := o_items || v_item;
+    end if;
+  end loop;
+  if v_more then
+    -- Cut by its size: the next window goes on after the last task examined.
+    o_capped := v_room < 500;
+    if v_last_id is distinct from v_pos_id then
+      insert into ripresa.flow_rates_release as p (held_by, after_rank, after_run_at, after_id)
+      values (p_held_by, v_last_rank, v_last_run, v_last_id)
+      on conflict (held_by) do update
+      set after_rank = excluded.after_rank, after_run_at = excluded.after_run_at, after_id = excluded.after_id;
+      o_work := o_work + 1;
+    end if;
+  elsif v_pos_id is not null then
+    -- It reached the last task: the next window starts from the first.
+    delete from ripresa.flow_rates_release as p where p.held_by = p_held_by;
+    o_work := o_work + 1;
+  end if;
+end $$;
+
+-- Where the sweep of the release positions stopped (flow_rates_release_sweep): the last held_by it
+-- examined, NULL to start from the first.
+alter table ripresa.flow_sweep add column rates_release_after bigint;
+
+-- The flow job's sweep of the release positions (round 7): a position outlives its walks when the
+-- tasks of its id all leave held another way after a cut (a cancellation, a deadline, an admission
+-- by id), and the visit, which walks the held_by values of held tasks, never meets that id again.
+-- Each call examines at most 100 positions, round robin from the last one the previous call examined
+-- (flow_sweep.rates_release_after), wrapping once to the first and up to where it started: each
+-- read without a lock (one index probe of the primary key), then locked by its key FOR UPDATE SKIP
+-- LOCKED, 1, whether or not another transaction holds it (then passed over until the next round);
+-- locked, one probe of tasks_held for a held task of its id, 1: with one, the position is a walk's
+-- progress and stays; with none, it is deleted, 1. The cursor's write, once a call when it moved, 1,
+-- is held back, and no position is examined without room for its probe, its test, its delete and
+-- the cursor (4). So positions other transactions hold, or whose ids still hold tasks, cost a call
+-- one or two charged probes each, at most 100, and never keep the ones after them. A position the
+-- sweep deletes while its id's late hold is still committing only sends the id's next walk from
+-- the first. o_more: a position this call didn't examine is left, and the call deleted one (a call
+-- that deleted none, every position held or live, waits for the job's next call rather than
+-- making tick due again now).
+create function ripresa.flow_rates_release_sweep(p_work int,
+  out o_deleted int, out o_work int, out o_more boolean)
+language plpgsql
+as $$
+declare
+  v_start bigint;
+  v_last bigint;
+  v_first bigint;
+  v_cand bigint;
+  v_wrapped boolean := false;
+  v_cut boolean := false;
+  v_n int := 0;
+begin
+  o_deleted := 0;
+  o_work := 0;
+  o_more := false;
+  -- The index's head, in its order.
+  if (select p.held_by from ripresa.flow_rates_release as p order by p.held_by limit 1) is null then
+    return;
+  end if;
+  v_start := (select s.rates_release_after from ripresa.flow_sweep as s where s.one);
+  v_last := v_start;
+  loop
+    -- The next position, read without a lock: one index probe, whoever holds it.
+    if v_last is null then
+      v_cand := (select p.held_by from ripresa.flow_rates_release as p order by p.held_by limit 1);
+    else
+      v_cand := (select p.held_by from ripresa.flow_rates_release as p where p.held_by > v_last
+                 order by p.held_by limit 1);
+    end if;
+    if v_cand is null then
+      -- The end of the table: once round to the first, up to where this call started.
+      exit when v_wrapped or v_start is null;
+      v_wrapped := true;
+      v_cand := (select p.held_by from ripresa.flow_rates_release as p order by p.held_by limit 1);
+      exit when v_cand is null;
+    end if;
+    exit when v_wrapped and v_cand > v_start;
+    -- A position left that this call won't examine.
+    if v_n >= 100 or p_work - o_work < 4 then
+      v_cut := true;
+      exit;
+    end if;
+    v_n := v_n + 1;
+    v_first := coalesce(v_first, v_cand);
+    v_last := v_cand;
+    o_work := o_work + 1;
+    perform 1 from ripresa.flow_rates_release as p where p.held_by = v_cand for update skip locked;
+    continue when not found;
+    o_work := o_work + 1;
+    continue when exists (select 1 from ripresa.tasks as t where t.state = 'held' and t.held_by = v_cand);
+    delete from ripresa.flow_rates_release as p where p.held_by = v_cand;
+    o_work := o_work + 1;
+    o_deleted := o_deleted + 1;
+  end loop;
+  if v_first is not null and v_last is distinct from v_start then
+    update ripresa.flow_sweep as s set rates_release_after = v_last where s.one;
+    o_work := o_work + 1;
+  end if;
+  o_more := v_cut and o_deleted > 0;
+end $$;
+
+-- Retires bucket (p_queue, p_key) of a removed rate (design section 3, "Removing a rate"), within
+-- p_work units of the flow job's work allowance (at least 19: the caller's check): 1. all its shards
+-- locked FOR NO KEY UPDATE SKIP LOCKED, shard 0 first, and in the same statement the queue's
+-- settings as committed then (the job runs at READ COMMITTED): a rate set again keeps the bucket,
+-- tat and all ('kept'); a shard another transaction holds leaves the bucket for the next call
+-- ('busy'); 2. its held tasks released or moved (flow_rate_release_work, with the allowance less
+-- the deletion's and its release position's); 3. with none left, its rows deleted, still locked,
+-- and its release position with them ('deleted'; else 'releasing'). Nothing is ever held by a
+-- missing bucket on the job's account; a late hold (enqueue reading old settings) is released by the
+-- visit. o_work: the shards locked, the release's work, the rows deleted and the position deleted
+-- (1, when a walk cut at the last task left one); o_capped: the release's (the allowance cut it with
+-- tasks left).
+create function ripresa.flow_rate_retire(p_queue text, p_key text, p_at timestamptz, p_work int,
+  out o_state text, out o_released int, out o_work int, out o_capped boolean)
 language plpgsql
 as $$
 declare
@@ -970,8 +1488,11 @@ declare
   v_all int;
   v_id bigint;
   v_named boolean;
+  v_res record;
 begin
   o_released := 0;
+  o_work := 0;
+  o_capped := false;
   with l as (
     select r.id, r.shard from ripresa.flow_rates as r where r.queue = p_queue and r.key = p_key
     order by r.shard for no key update skip locked)
@@ -979,6 +1500,7 @@ begin
          (select count(*) from ripresa.flow_rates as r where r.queue = p_queue and r.key = p_key),
          (select ripresa.flow_rate_named(q, p_key) from ripresa.queues as q where q.name = p_queue)
   into v_locked, v_id, v_all, v_named;
+  o_work := v_locked;
   if v_all = 0 then
     o_state := 'gone';
   elsif coalesce(v_named, false) then
@@ -986,11 +1508,19 @@ begin
   elsif v_locked < v_all then
     o_state := 'busy';
   else
-    o_released := ripresa.flow_rate_release(v_id, p_at, p_max);
+    select * into v_res from ripresa.flow_rate_release_work(v_id, p_at, p_work - o_work - v_all - 1);
+    o_released := v_res.o_released;
+    o_work := o_work + v_res.o_work;
+    o_capped := v_res.o_capped;
     if exists (select 1 from ripresa.tasks as h where h.state = 'held' and h.held_by = v_id) then
       o_state := 'releasing';
     else
       delete from ripresa.flow_rates as r where r.queue = p_queue and r.key = p_key;
+      o_work := o_work + v_all;
+      delete from ripresa.flow_rates_release as p where p.held_by = v_id;
+      if found then
+        o_work := o_work + 1;
+      end if;
       o_state := 'deleted';
     end if;
   end if;
