@@ -7,11 +7,86 @@
 -- (a passed deadline; for a running task tick's own precedence, 410_tick_running.sql), then how the
 -- task entered its state (entered_by), then whether anything can take it now (a ready task's
 -- paused queue, its limit's free slot, a live serving worker, what is ahead of it). It reads what
--- task_detail reads, through the same helpers (932_reads_task_detail.sql), and five bounded
--- probes: the queue's live registrations (to 1,000), its limit's free slot and slots in use (to
--- 1,000), the tasks ahead in tasks_ready (to 1,000), the open children (to 1,000) and one job's due
--- head. No value: no payload, header, result or checkpoint value; of an error its type, its
--- value-free fields and its message cut at 500 characters.
+-- task_detail reads, through the same helpers (932_reads_task_detail.sql), but the task's audit and
+-- sleep, which it reads by their own helpers below (its current audit row; its current attempt's
+-- sleep), and five bounded probes: the queue's live registrations (to 1,000), its limit's free
+-- slot and slots in use (to 1,000), the tasks ahead in tasks_ready (to 1,000), the open children
+-- (to 1,000) and one job's due head. No value: no payload, header, result or checkpoint value; of
+-- an error its type, its value-free fields and its message cut at 500 characters, and of the
+-- fields a reason names (a deadline, a cascade's reason) only the engine's own words.
+
+-- The engine's names for a deadline (200_claim.sql, 410_tick_running.sql, 420_tick_deadlines.sql)
+-- and for a cascade's reason (520_children.sql): the field's text when it is one of them, else
+-- null, which explain reports as unknown. Whatever else an error holds there (a worker's fail or
+-- quarantine writes any JSON, 64 KiB at most) stays out of the facts and the message.
+create function ripresa.explain_word(p_value jsonb, p_words text[]) returns text
+language sql immutable
+as $$
+  select case when jsonb_typeof(p_value) = 'string' then
+    case when p_value #>> '{}' = any (p_words) then p_value #>> '{}' end end
+$$;
+
+-- The task's current administrative event, {"at", "actor", "on_behalf_of", "action"}, or null:
+-- the audit row tasks.audit_id names, which the last cancel or resume wrote with the row under the
+-- task's row lock (950_admin.sql), one entry of the audit's primary key however many rows the task
+-- has (review B2). Never an order of the audit's rows: their at is the calling statement's start,
+-- which a call that waited for the lock has from before the transition it then follows, and their
+-- ids tie within a millisecond. The row lock orders the transitions, and the pointer is the last
+-- one's, in the same snapshot as the task's row. A row gone from the audit (or none) is null.
+-- The read is the id alone behind a materialized one-row CTE, and only then the task check (the
+-- pointer is always the task's own: it is its guard, not its access path). With both in one
+-- WHERE, a generic plan's estimates for id and task_id tie at one row, and after ANALYZE of a
+-- skewed audit (one task a quarter of it) the planner took audit_task and filtered by id: every
+-- row of the task (review B2 round 3, 5,001 entries). The CTE's fence keeps task_id out of it.
+create function ripresa.explain_audit(p_audit_id uuid, p_task_id uuid) returns jsonb
+language sql stable
+set jit = off
+set enable_seqscan = off
+set enable_bitmapscan = off
+set enable_sort = off
+set enable_incremental_sort = off
+set plan_cache_mode = force_generic_plan
+as $$
+  with a as materialized (
+    select a.at, a.actor, a.on_behalf_of, a.action, a.task_id from ripresa.audit as a where a.id = p_audit_id
+  )
+  select jsonb_build_object('at', ripresa.iso(a.at), 'actor', a.actor, 'on_behalf_of', a.on_behalf_of, 'action', a.action)
+  from a where a.task_id = p_task_id
+$$;
+
+-- The sleep a scheduled task is in (review S1), {"name", "seq"}, or null when it can't be told: the
+-- checkpoint the current attempt's sleep wrote (epoch p_epoch, kind sleep), when its wake_at is the
+-- task's run_at, never another attempt's surviving checkpoint (task_detail's sleep is the highest
+-- seq). A sleep ends its attempt, so it is the last checkpoint its epoch writes, nearly always the
+-- task's highest seq, but an earlier attempt's can sit above it: the read walks the task's
+-- checkpoints down from the highest seq by primary key, 1,000 at most, and stops at the first of
+-- the epoch's sleeps. A replayed sleep (its checkpoint an earlier attempt's: the epoch wrote none)
+-- or one beyond the walk is null, and the verdict says the step is unknown. At most 1,001 entries.
+create function ripresa.explain_sleep(p_task_id uuid, p_epoch bigint, p_wake_at timestamptz) returns jsonb
+language plpgsql stable
+set jit = off
+set enable_seqscan = off
+set enable_bitmapscan = off
+set enable_sort = off
+set enable_incremental_sort = off
+set plan_cache_mode = force_generic_plan
+as $$
+declare
+  c record;
+begin
+  -- Without the value: a step's may be large, and only the match's wake_at is read.
+  for c in select x.seq, x.kind, x.name, x.epoch from ripresa.checkpoints as x where x.task_id = p_task_id
+           order by x.seq desc limit 1000 loop
+    if c.epoch = p_epoch and c.kind = 'sleep' then
+      if (select x.value ->> 'wake_at' from ripresa.checkpoints as x where x.task_id = p_task_id and x.seq = c.seq)
+         is distinct from ripresa.iso(p_wake_at) then
+        return null;
+      end if;
+      return jsonb_build_object('name', c.name, 'seq', c.seq);
+    end if;
+  end loop;
+  return null;
+end $$;
 
 -- What a live registration is: seen within 30 s, as ready_versions' and worker_health's default.
 create function ripresa.explain_live_ms() returns int
@@ -200,29 +275,28 @@ declare
   v_lease timestamptz;
   v_x jsonb;
   v_n bigint;
-  v_e jsonb;
+  v_word text;
 begin
   -- The row without its values: no payload, headers or result.
   select t.id, t.queue, t.task, t.state, t.handler_version, t.run_at, t.epoch, t.failures, t.max_attempts,
          t.losses, t.max_losses, t.run, t.entered_by, t.entered_at, t.worker_id, t.cancel_requested,
          t.cancel_requested_at, t.cancel_lease_ms, t.error, t.finished_at, t.expire_at, t.start_deadline_at,
          t.total_deadline_at, t.attempt_deadline_at, t.progress_at, t.progress_ms, t.parent_id, t.flow_key,
-         t.flow_held, t.held_by, t.claim_rank, t.deleting
+         t.flow_held, t.held_by, t.claim_rank, t.deleting, t.audit_id
   into r from ripresa.tasks as t where t.id = p_task_id;
   if not found then
     return null;
   end if;
   v_by := ripresa.entered_name(r.entered_by);
   v_paused := coalesce(ripresa.cli_detail_paused(r.queue), false);
-  -- The newest of the audit rows task_detail reads (a later row wins a tie: rows are appended).
-  for v_e in select a.value from jsonb_array_elements(ripresa.cli_detail_audit(r.id)) as a loop
-    if v_audit is null or v_e ->> 'at' >= v_audit ->> 'at' then
-      v_audit := v_e;
-    end if;
-    if v_e ->> 'action' = 'cancel' and (v_request is null or v_e ->> 'at' >= v_request ->> 'at') then
-      v_request := v_e;
-    end if;
-  end loop;
+  -- The task's current administrative event, and the cancellation request it is: a cancel is
+  -- audited at the request, a repeated request becomes the current event, and only a resume (an
+  -- event too) ends the cancellation's cycle, so a cancel that isn't the current event is a past
+  -- cycle's, never the current one's.
+  v_audit := ripresa.explain_audit(r.audit_id, r.id);
+  if v_audit ->> 'action' = 'cancel' then
+    v_request := v_audit;
+  end if;
   -- The current attempt, the one of tasks.epoch: the newest task_detail reads, when it is that one.
   if r.epoch > 0 then
     v_att := ripresa.cli_detail_attempts(r.id) -> 0;
@@ -266,10 +340,13 @@ begin
       v_what := 'recover';
       v_msg := format('Attempt %s lost its lease (%s of %s losses): its recovery retry is at %s.', r.epoch, r.losses, r.max_losses, ripresa.iso(r.run_at));
     elsif v_by = 'suspended' then
-      v_x := ripresa.cli_detail_sleep(r.id, r.state);
+      -- The wake time is run_at, which the sleep set; the step, the current attempt's sleep, or
+      -- null (unknown) when no checkpoint of its own says which.
+      v_x := ripresa.explain_sleep(r.id, r.epoch, r.run_at);
       v_reason := 'scheduled.sleep';
-      v_facts := jsonb_build_object('step', v_x ->> 'name', 'seq', v_x -> 'seq', 'wake_at', coalesce(v_x ->> 'wake_at', ripresa.iso(r.run_at)));
-      v_msg := format('It sleeps until %s.', ripresa.iso(r.run_at));
+      v_facts := jsonb_build_object('step', v_x -> 'name', 'seq', v_x -> 'seq', 'wake_at', ripresa.iso(r.run_at));
+      v_msg := format('It sleeps until %s%s.', ripresa.iso(r.run_at),
+        case when v_x is null then '; which of its sleeps is unknown' else '' end);
     elsif v_by = 'succeeded' then
       v_reason := 'scheduled.continued';
       v_facts := jsonb_build_object('run', r.run, 'run_at', ripresa.iso(r.run_at));
@@ -487,9 +564,12 @@ begin
     elsif r.state = 'failed' then
       v_actions := array['resume'];
       if v_err ->> 'error_type' = 'deadline_exceeded' then
+        -- The engine's deadline names only (review B1): a worker's fail may write this type with
+        -- any deadline field, which is its data, not a deadline.
+        v_word := ripresa.explain_word(r.error -> 'deadline', array['start', 'run', 'progress', 'total']);
         v_reason := 'failed.deadline';
-        v_facts := jsonb_build_object('deadline', left(r.error ->> 'deadline', 255), 'finished_at', ripresa.iso(r.finished_at));
-        v_msg := format('It failed at %s: it passed its %s deadline.', ripresa.iso(r.finished_at), coalesce(r.error ->> 'deadline', 'unknown'));
+        v_facts := jsonb_build_object('deadline', v_word, 'finished_at', ripresa.iso(r.finished_at));
+        v_msg := format('It failed at %s: it passed its %s deadline.', ripresa.iso(r.finished_at), coalesce(v_word, 'unknown'));
       elsif r.failures >= r.max_attempts then
         v_reason := 'failed.exhausted';
         v_facts := jsonb_build_object('attempts', r.epoch, 'failures', r.failures, 'max_attempts', r.max_attempts,
@@ -506,16 +586,19 @@ begin
       v_x := case when v_request is not null then jsonb_build_object('actor', v_request -> 'actor',
         'on_behalf_of', v_request -> 'on_behalf_of', 'at', v_request -> 'at') end;
       if v_by = 'cancel' and v_audit ->> 'action' = 'cancel' then
-        -- An administrator's cancel, the newest audit row: a cascade writes none, and the error a
+        -- An administrator's cancel, the current event: a cascade writes none, and the error a
         -- cascade left survives resume, so only the audit tells a later cancel from it.
         v_reason := 'cancelled.requested';
         v_facts := v_x;
         v_msg := format('It was cancelled by %s at %s, before it ran again.', v_x ->> 'actor', v_x ->> 'at');
       elsif v_by = 'cancel' and v_err ->> 'error_type' = 'cancelled' then
+        -- The cascade's reasons only: resume keeps a worker's error, which may have this type.
+        v_word := ripresa.explain_word(r.error -> 'reason', array['parent_finished', 'abandoned']);
         v_reason := 'cancelled.cascade';
-        v_facts := jsonb_build_object('reason', left(r.error ->> 'reason', 255), 'parent_id', r.parent_id);
-        v_msg := format('It was cancelled because %s.', case r.error ->> 'reason'
-          when 'parent_finished' then 'its parent finished first' else 'the task that started it stopped waiting for it' end);
+        v_facts := jsonb_build_object('reason', v_word, 'parent_id', r.parent_id);
+        v_msg := format('It was cancelled because %s.', case v_word
+          when 'parent_finished' then 'its parent finished first' when 'abandoned' then 'the task that started it stopped waiting for it'
+          else 'of a cascade whose reason is unknown' end);
       elsif v_by = 'cancelled' and v_att ->> 'outcome' = 'cancelled' and v_att ->> 'error_type' = 'cancel_enforced'
             and (select a.operation from ripresa.attempts as a where a.task_id = r.id and a.epoch = r.epoch) is null then
         -- Enforced by tick: the current attempt's error and its operation (tick records none), never

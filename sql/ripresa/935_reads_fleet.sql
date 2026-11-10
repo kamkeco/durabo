@@ -46,6 +46,7 @@ set enable_seqscan = off
 set enable_bitmapscan = off
 set enable_sort = off
 set enable_incremental_sort = off
+set plan_cache_mode = force_generic_plan
 as $$
 declare
   q ripresa.queues;
@@ -132,6 +133,7 @@ set enable_seqscan = off
 set enable_bitmapscan = off
 set enable_sort = off
 set enable_incremental_sort = off
+set plan_cache_mode = force_generic_plan
 as $$
 #variable_conflict use_column
 begin
@@ -164,6 +166,7 @@ set enable_seqscan = off
 set enable_bitmapscan = off
 set enable_sort = off
 set enable_incremental_sort = off
+set plan_cache_mode = force_generic_plan
 as $$
 declare
   v_now timestamptz := ripresa.now();
@@ -259,6 +262,7 @@ set enable_seqscan = off
 set enable_bitmapscan = off
 set enable_sort = off
 set enable_incremental_sort = off
+set plan_cache_mode = force_generic_plan
 as $$
 declare
   v_items jsonb[];
@@ -305,6 +309,7 @@ set enable_seqscan = off
 set enable_bitmapscan = off
 set enable_sort = off
 set enable_incremental_sort = off
+set plan_cache_mode = force_generic_plan
 as $$
 declare
   v_since timestamptz;

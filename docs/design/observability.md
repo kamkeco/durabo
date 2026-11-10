@@ -1007,7 +1007,7 @@ that are draining (`workers.draining`, as `ready_versions` already excludes them
 | `failed` | `failed.deadline` | its error is `deadline_exceeded` | `deadline` (`start`, `run`, `progress`, `total`), `finished_at` |
 | | `failed.exhausted` | `failures` reached `max_attempts`, handler failures only (OI-14: a lost lease charges `losses`) | `attempts`, `failures`, `max_attempts`, `error_type`, `error_message` |
 | | `failed.not_retried` | otherwise: a non-retryable error, the `none` policy, or a retry that would fall at or after its total deadline | `error_type`, `error_message`, `attempts`, `max_attempts` |
-| `cancelled` | `cancelled.requested` | `entered_by` is `cancel` and the newest audit row is the `cancel` that did it (built first: see below) | `actor`, `on_behalf_of`, `at` |
+| `cancelled` | `cancelled.requested` | `entered_by` is `cancel` and the current administrative event (`tasks.audit_id`) is the `cancel` that did it (built first: see below) | `actor`, `on_behalf_of`, `at` |
 | | `cancelled.cascade` | `entered_by` is `cancel` and its error is `cancelled` (`parent_finished`, `abandoned`) | `reason`, `parent_id` |
 | | `cancelled.enforced` | `entered_by` is `cancelled` and the attempt that transition ended, the current one, has error type `cancel_enforced` and was ended by `tick` (its `operation`), never `tasks.error` alone, which `resume` keeps (`950_admin.sql:225–228`) | `requested_at`, `finished_at` |
 | | `cancelled.acknowledged` | `entered_by` is `cancelled` from `running`: its worker stopped at the request | `requested_at`, `finished_at`, the request's audit row |
@@ -1028,6 +1028,14 @@ no provenance, or `<state>.unknown` where every one would.
 (`tasks_open_children`, to 1,000), and one job's due head as `maintenance_lag()` probes it. At most
 about 7,100 entries, within `cli_scan_rows()`, and in practice a few dozen (Part 3.2 times
 `task_detail` on the large database). It keeps the operator reads' planner settings and plan guard.
+Its entries are counted as the operator reads' (core contract, "Operator reads (E19)"): those the
+call sees. An entry of a dead row version is passed over uncounted until vacuum removes it, and a
+snapshot held in the task's database, or a transaction id held in any, keeps the scan from marking
+it dead (the contract's MVCC and vacuum envelope, section 7). So the task row's own transitions
+cost every lookup of it, `task_detail`'s and `explain`'s alike: after 51 `cancel` and `resume`
+calls under such a hold, B2's call reads 54 entries (52 of `tasks_pkey`, the row's versions) for
+the 3 it reads with nothing held or after vacuum, and 4,404 after 4,401 calls. That is the
+envelope, not a larger budget.
 
 **As built (round 2, `sql/ripresa/910_explain.sql`).** Where the build differs from the above, and
 why:
@@ -1045,11 +1053,48 @@ why:
 - *The job's due head.* `running`'s probe reads the running set to 1,000 tasks (`capped` beyond),
   not `maintenance_lag()`'s quarter of the budget, to stay well within it beside the rest; the
   `flow` job has no due head, so `held.limit_removed` says how long the task has waited.
-- *The newest audit row* is the newest by time of the 50 `task_detail` reads (a later row wins a
-  tie). A task with more than 50 audit rows may be judged on an older one.
+- *The current administrative event* (review B2, round 2) is the audit row `tasks.audit_id` names
+  (`050_tables.sql`): `cancel` and `resume` write their audit row and, under the task's row lock
+  and in the same transaction, the pointer to it (`950_admin.sql`; `ripresa.audit` returns the
+  row's id). The row lock orders the transitions, so the last call to take it is the current
+  event, whatever its row's `at` (the calling statement's start, which a call that waited for the
+  lock has from before the transition it follows) or id (UUIDv7s tie within a millisecond, as in
+  one statement); a rollback, to a savepoint too, takes back both, and a call that changes nothing
+  (`already_finished`, `not_resumable`) writes neither. `explain` reads it by the audit's primary
+  key, one entry however many rows the task has (`ripresa.explain_audit`), in the snapshot of the
+  task's row. The id is looked up alone, behind a materialized one-row CTE, and the row's `task_id`
+  is checked after it: with both in one condition a generic plan's estimates tie, and after
+  `ANALYZE` of a skewed audit (one task a quarter of 20,001 rows) the planner walked `audit_task`
+  and filtered by id, 5,001 entries (review B2 round 3; the regression measures one row, 5,001 hot
+  rows and 15,000 unrelated ones, stale then fresh statistics). B2's call bound (round 5) is read
+  against the task row's own versions: in one REPEATABLE READ snapshot with these planner settings,
+  an exact-id read of the row (once to settle, then `V`, the `tasks_pkey` entries of its id), the
+  call, and the read again. The call reads no `audit_task` entry, at most one of `audit_pkey`, one
+  visible task row through `tasks_pkey` in at most `V` entries, and at most 9 others; vacuumed, `V`
+  is 1 and the original 10 holds. A same-database snapshot and another database's transaction id
+  are held on purpose (25 cycles, and 2,200), then released and vacuumed. `task_detail`'s 50 rows are any 50
+  and `explain` no longer reads them. No order of
+  the audit's rows decides, and `audit_task` stays on `(task_id)`. The cancellation request of
+  `requested`, `acknowledged` and `at_end` is that event when it is a `cancel`: a resume ends a
+  cancellation's cycle, so an earlier `cancel` is a past cycle's. The fact's `at` is the audit
+  row's own time. A pointer whose row is gone (none of the engine's writers deletes one) reads as
+  no event. Cost: one `uuid` column on `tasks` (null until a cancel or resume), set in the update
+  `resume` and a non-running `cancel` already make; a running task's `cancel` adds one update of
+  an unindexed column (HOT when the page has room). `rerun` and `purge` don't set it.
+- *The sleep* (review S1) is the current attempt's own sleep checkpoint (`epoch` the task's,
+  `wake_at` its `run_at`), found by walking the task's checkpoints down from the highest `seq`
+  by primary key, without values, to 1,000 (`ripresa.explain_sleep`), never `task_detail`'s
+  highest checkpoint, which an earlier attempt's can be. `wake_at` is `run_at`. A replayed sleep
+  (the attempt wrote no checkpoint) or one below 1,000 others has `step` and `seq` null, and the
+  message says which sleep is unknown.
+- *Error fields a reason names* (review B1): `failed.deadline`'s `deadline` is one of the engine's
+  names (`start`, `run`, `progress`, `total`) when the error holds that string, else null and
+  "unknown" in the message; `cancelled.cascade`'s `reason` likewise (`parent_finished`,
+  `abandoned`). A worker's `fail` may write any JSON under those keys, which never reaches the
+  verdict.
 - *`cancelled.requested` before `cascade`.* A cascade writes no audit row and `resume` keeps the
   error it left, so a resumed cascaded task cancelled by an administrator still has error type
-  `cancelled`: the newest audit row being its `cancel` decides first. For the pair below (a cascade,
+  `cancelled`: the current administrative event being its `cancel` decides first. For the pair below (a cascade,
   then an admin cancel attempt on the finished task, which audits nothing) the order is the design's.
 - *`cancelled.at_end`* covers every attempt outcome but `cancelled` (`lost`, `waiting` and
   `quarantined` too: each ends the task cancelled when a cancellation was pending); a completion

@@ -6,7 +6,10 @@ language sql immutable
 as $$ select jsonb_build_object('count', least(p_read, 1000), 'capped', p_read > 1000) $$;
 
 -- task_detail's reads, one helper each, which explain (910_explain.sql, E18 round 2) calls too, so
--- the record and the verdict read a task the same way. Each repeats the operator reads' planner
+-- the record and the verdict read a task the same way; but for the audit and the sleep, where the
+-- verdict needs the current administrative event (tasks.audit_id) and the current attempt's sleep,
+-- which explain reads by its own
+-- helpers (explain_audit, explain_sleep). Each repeats the operator reads' planner
 -- settings, since a cached plan doesn't see who calls (930_reads_tasks.sql, cli_counts), and a
 -- condition on a parameter alone (the task's state) gates its read: no entry for another state.
 
@@ -162,6 +165,7 @@ set enable_seqscan = off
 set enable_bitmapscan = off
 set enable_sort = off
 set enable_incremental_sort = off
+set plan_cache_mode = force_generic_plan
 as $$
   select jsonb_build_object(
     'task_id', t.id, 'queue', t.queue, 'task', t.task, 'state', t.state, 'deleting', t.deleting, 'version', t.handler_version,
@@ -214,6 +218,7 @@ set enable_seqscan = off
 set enable_bitmapscan = off
 set enable_sort = off
 set enable_incremental_sort = off
+set plan_cache_mode = force_generic_plan
 as $$
 declare
   v_budget int := ripresa.cli_scan_rows();

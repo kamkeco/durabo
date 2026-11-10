@@ -9,9 +9,9 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
-import type pg from 'pg';
+import pg from 'pg';
 
-import { SQL_DIR } from '../../fixtures/db.ts';
+import { ADMIN_URL, SQL_DIR } from '../../fixtures/db.ts';
 import { expect, test } from '../../fixtures/index.ts';
 import { planProblems, statementPlans } from '../claims/helpers.ts';
 import { BOOM, CAPS, Engine, type Lease, sqlError, WORKER_A, WORKER_B } from '../engine/helpers.ts';
@@ -534,6 +534,378 @@ test.describe('explain: precedence pairs', () => {
   }
 });
 
+/**
+ * The independent review's findings (B1, B2, S1), each failing before its fix: a worker's
+ * deadline_exceeded error leaking into the verdict, a decision on any 50 of a task's audit rows,
+ * and a surviving checkpoint taken for the current sleep.
+ */
+test.describe('explain: review fixes (E18 round 2 review: B1, B2, S1)', () => {
+  test("B1: a deadline_exceeded error a worker wrote shows only the engine's deadline names; a structured, oversized or unknown one is unknown, in the facts and the message, to an administrator", async ({ db }) => {
+    const e = await Engine.open(db);
+    const SECRET = 'explain-b1-canary';
+    const deadlines: unknown[] = [{ secret: SECRET, padding: 'x'.repeat(1_000) }, `${SECRET}-${'y'.repeat(1_000)}`, [SECRET], 42, 'run'];
+    const ids: string[] = [];
+    for (const deadline of deadlines) {
+      ids.push(await e.enqueue('q', 'job', {}));
+      expect((await e.fail(await e.claimOne(), { type: 'deadline_exceeded', message: 'handler failure', deadline }, false)).status).toBe('failed');
+    }
+    // A cascade's reason the same way: a worker's error of type cancelled, kept by resume, then a
+    // cancel whose audit row is gone (as cancelled.other's case), so the cascade's branch reads it.
+    const cascade = await e.enqueue('q', 'job', {});
+    ids.push(cascade);
+    expect((await e.fail(await e.claimOne(), { type: 'cancelled', message: 'handler failure', reason: { secret: SECRET } }, false)).status).toBe('failed');
+    await e.advance(1);
+    expect((await e.one<{ s: string }>('select ripresa_v1.resume($1) as s', [cascade])).s).toBe('resumed');
+    await e.advance(1);
+    expect(await e.cancel(cascade)).toBe('cancelled');
+    await e.query("delete from ripresa.audit where task_id = $1 and action = 'cancel'", [cascade]);
+
+    // Read as an administrator alone, the role that sees errors but no values.
+    const verdicts = await withRoles(db, ['administrator'], async (roles) => {
+      await db.query('select * from ripresa_v1.configure_grants($1)', [JSON.stringify({ administrator: [roles.administrator] })]);
+      const s = await db.session();
+      await s.query(`set session authorization ${quoteIdent(roles.administrator ?? '')}`);
+      const out: Verdict[] = [];
+      for (const id of ids) out.push((await s.query<{ v: Verdict }>('select ripresa_v1.explain($1) as v', [id])).rows[0]?.v as Verdict);
+      await s.query('reset session authorization');
+      return out;
+    });
+    for (const v of verdicts) {
+      expect(JSON.stringify(v), v.reason).not.toContain(SECRET);
+      expect(v.message.length, v.message).toBeLessThan(120);
+    }
+    for (const v of verdicts.slice(0, 4)) {
+      expect(v).toMatchObject({ reason: 'failed.deadline', facts: { deadline: null }, message: expect.stringContaining('its unknown deadline') });
+    }
+    expect(verdicts[4]).toMatchObject({ reason: 'failed.deadline', facts: { deadline: 'run' }, message: expect.stringContaining('its run deadline') });
+    expect(verdicts[5]).toMatchObject({ reason: 'cancelled.cascade', facts: { reason: null } });
+  });
+
+  test('B2: 51 audit rows from 26 cancels and 25 resumes: the current event decides (the last cancel, no stale resume), read as one audit entry; task_detail still lists 50', async ({ db }) => {
+    const e = await Engine.open(db);
+    const id = await e.enqueue('q', 'job', {});
+    const cancel = async (who: string) => (await e.one<{ s: string }>('select ripresa_v1.cancel($1, $2) as s', [id, JSON.stringify({ on_behalf_of: who })])).s;
+    const resume = async () => (await e.one<{ s: string }>('select ripresa_v1.resume($1) as s', [id])).s;
+    expect(await cancel('first-actor')).toBe('cancelled');
+    for (let i = 0; i < 25; i++) {
+      await e.advance(1);
+      expect(await resume()).toBe('resumed');
+      await e.advance(1);
+      expect(await cancel(`actor-${i}`)).toBe('cancelled');
+    }
+    expect(await e.one('select count(*)::int as n from ripresa.audit where task_id = $1', [id])).toEqual({ n: 51 });
+    const v = await explain(e, id);
+    expect(v, JSON.stringify(v)).toMatchObject({
+      reason: 'cancelled.requested',
+      facts: { on_behalf_of: 'actor-24', at: '2030-01-01T00:00:00.050000Z' },
+      message: expect.stringContaining('2030-01-01T00:00:00.050000Z'),
+    });
+    expect(v.facts).not.toHaveProperty('resumed');
+    // The call's reads (round 5), first as the suite runs it: a horizon held anywhere (another
+    // worker's open transaction id) keeps the index entries of the task row's 51 transitions from
+    // being marked dead, and every lookup of the row passes over them (contract "Operator reads
+    // (E19)": uncounted until vacuum). So the bound is read against the row's own versions, V; then,
+    // vacuumed, V is 1 and the original 10 holds as before. The held cases are measured below.
+    const sql = `select ripresa_v1.explain('${id}')`;
+    const asRun = await pointRead(e.client, id, sql);
+    console.log(`explain: B2 reads as run ${JSON.stringify(asRun)}`);
+    expectPointBound(asRun, 'as run');
+    await e.query('vacuum (index_cleanup on) ripresa.tasks');
+    expect(await explain(e, id)).toMatchObject({ reason: 'cancelled.requested', facts: { on_behalf_of: 'actor-24' } });
+    const vacuumed = await pointRead(e.client, id, sql);
+    expectPointBound(vacuumed, 'vacuumed');
+    expect(vacuumed.v, JSON.stringify(vacuumed)).toBe(1);
+    expect(await entriesRead(e.client, sql)).toBeLessThanOrEqual(10);
+    expect((await e.one<{ d: { audit: unknown[] } }>('select ripresa_v1.task_detail($1) as d', [id])).d.audit).toHaveLength(50);
+
+    // Resumed once more: the newest row is that resume.
+    await e.advance(1);
+    expect(await resume()).toBe('resumed');
+    await register(e, WORKER_A);
+    expect(await explain(e, id)).toMatchObject({ reason: 'ready.next', facts: { resumed: { at: '2030-01-01T00:00:00.051000Z' } } });
+    // Claimed, a request, acknowledged: the request is the current one, not an older cycle's.
+    const l = await e.claimOne();
+    await e.advance(1);
+    expect(await cancel('final-request')).toBe('cancel_requested');
+    expect(await e.acknowledgeCancel(l)).toBe('cancelled');
+    const acknowledged = await explain(e, id);
+    expect(acknowledged, JSON.stringify(acknowledged)).toMatchObject({
+      reason: 'cancelled.acknowledged',
+      facts: { request: { on_behalf_of: 'final-request', at: '2030-01-01T00:00:00.052000Z' } },
+    });
+    expect(acknowledged.facts).not.toHaveProperty('resumed');
+  });
+
+  test('S1: a sleep for 0 at seq 10, then one for an hour at seq 5: the facts name the current sleep, its step and its wake time', async ({ db }) => {
+    const e = await Engine.open(db);
+    const id = await e.enqueue('q', 'job', {});
+    expect((await e.sleep(await e.claimOne(), 10, 'old-high-sequence', { delayMs: 0 })).status).toBe('suspended');
+    expect((await e.sleep(await e.claimOne(), 5, 'current-sleep', { delayMs: HOUR })).status).toBe('suspended');
+    const v = await explain(e, id);
+    expect(v, JSON.stringify(v)).toMatchObject({
+      reason: 'scheduled.sleep',
+      facts: { step: 'current-sleep', seq: 5, wake_at: '2030-01-01T01:00:00.000000Z' },
+      next: { at: '2030-01-01T01:00:00.000000Z' },
+      message: 'It sleeps until 2030-01-01T01:00:00.000000Z.',
+    });
+    // task_detail keeps its own sleep, the highest checkpoint.
+    expect((await e.one<{ d: { sleep: unknown } }>('select ripresa_v1.task_detail($1) as d', [id])).d.sleep).toMatchObject({ name: 'old-high-sequence', seq: 10 });
+  });
+
+  test("S1: a sleep replayed by a later attempt, and one below 1,000 of an earlier attempt's checkpoints: the step is unknown, the wake time still the task's, in a bounded read", { timeout: 120_000 }, async ({ db }) => {
+    const e = await Engine.open(db);
+    // Cancelled in its sleep (the checkpoint stays), resumed, and the sleep replayed: it suspends
+    // again on the stored wake time, but this attempt wrote no checkpoint of its own.
+    const replayed = await e.enqueue('q', 'job', {});
+    const first = await e.claimOne();
+    await e.putCheckpoint(first, 1, 'step', 'a', { ok: null });
+    expect(await e.cancel(replayed)).toBe('cancel_requested');
+    expect((await e.sleep(first, 2, 'nap', { delayMs: HOUR })).status).toBe('cancelled');
+    await e.advance(1);
+    expect((await e.one<{ s: string }>('select ripresa_v1.resume($1) as s', [replayed])).s).toBe('resumed');
+    expect((await e.sleep(await e.claimOne(), 2, 'nap', { delayMs: HOUR })).status).toBe('suspended');
+    const v = await explain(e, replayed);
+    expect(v, JSON.stringify(v)).toMatchObject({
+      reason: 'scheduled.sleep',
+      facts: { step: null, seq: null, wake_at: '2030-01-01T01:00:00.000000Z' },
+      message: 'It sleeps until 2030-01-01T01:00:00.000000Z; which of its sleeps is unknown.',
+    });
+
+    // 1,001 checkpoints of an earlier attempt above the current sleep: the walk stops at 1,000.
+    const deep = await e.enqueue('d', 'job', {});
+    const l = await e.claimOne('d');
+    await e.query("select ripresa_v1.put_checkpoint($1, $2, $3, g, 'step', 's' || g, '{\"ok\": null}') from generate_series(2, 1002) as g", [deep, l.epoch, l.lease_token]);
+    expect(await e.release(l)).toBe('ok');
+    expect((await e.sleep(await e.claimOne('d'), 1, 'low', { delayMs: HOUR })).status).toBe('suspended');
+    const capped = await explain(e, deep);
+    expect(capped).toMatchObject({ reason: 'scheduled.sleep', facts: { step: null, seq: null, wake_at: expect.stringMatching(/^2030-01-01T01:00:00/) } });
+    const reads = await entriesRead(e.client, `select ripresa_v1.explain('${deep}')`);
+    expect(reads).toBeGreaterThanOrEqual(1_000);
+    expect(reads).toBeLessThanOrEqual(1_100);
+    expect(planProblems(await statementPlans(e.client, `select ripresa_v1.explain('${deep}')`), 1_001)).toEqual([]);
+  });
+
+  test("B2 round 2: a cancel queued on the task's row lock behind a resume is the current event, though its audit row's time is the earlier", async ({ db }) => {
+    // The database's real clock: an audit row's at is its statement's start, which the queued
+    // cancel takes before the resume it then follows.
+    const holder = await Engine.openRealClock(db);
+    const waiter = await Engine.openRealClock(db);
+    const watcher = await Engine.openRealClock(db);
+    await waiter.query('set session characteristics as transaction isolation level read committed');
+    const id = await holder.enqueue('q', 'job', {});
+    expect(await holder.cancel(id)).toBe('cancelled');
+    // The holder takes the row lock through the public API (a cancel of a finished task locks it and
+    // audits nothing), the waiter's cancel queues on it, then the holder resumes and commits.
+    await holder.query('begin isolation level read committed');
+    let pending: Promise<{ s: string }> | undefined;
+    try {
+      expect(await holder.cancel(id)).toBe('already_finished');
+      const pid = await waiter.pid();
+      pending = waiter.one<{ s: string }>('select ripresa_v1.cancel($1, $2) as s', [id, JSON.stringify({ on_behalf_of: 'queued-canceller' })]);
+      let blocked = false;
+      for (let i = 0; i < 2_000 && !blocked; i++) {
+        blocked = (await watcher.one<{ b: boolean }>('select cardinality(pg_blocking_pids($1)) > 0 as b', [pid])).b;
+      }
+      expect(blocked, 'the cancel waits on the held row').toBe(true);
+      expect((await holder.one<{ s: string }>('select ripresa_v1.resume($1) as s', [id])).s).toBe('resumed');
+      await holder.query('commit');
+    } finally {
+      await holder.query('rollback').catch(() => undefined);
+    }
+    expect((await pending).s).toBe('cancelled');
+    // The trap: by the audit's times the resume is the newer row.
+    const audit = await watcher.query<{ action: string; on_behalf_of: string | null }>(
+      'select action, on_behalf_of from ripresa.audit where task_id = $1 order by at, id', [id]);
+    expect(audit.map((a) => a.action)).toEqual(['cancel', 'cancel', 'resume']);
+    expect(audit[1]?.on_behalf_of).toBe('queued-canceller');
+    const v = await explain(watcher, id);
+    expect(v, JSON.stringify(v)).toMatchObject({ state: 'cancelled', reason: 'cancelled.requested', facts: { on_behalf_of: 'queued-canceller' } });
+    expect(v.facts).not.toHaveProperty('resumed');
+  });
+
+  test('B2 round 2: cancels and resumes in one statement (equal audit times, ids within a millisecond) and rolled-back ones: the last applied is the current event, read as one entry', async ({ db }) => {
+    const e = await Engine.openRealClock(db);
+    // 60 tasks, each cancelled, then resumed and cancelled 8 times, all in one statement.
+    await e.query(`do $$
+      declare t uuid; i int; j int;
+      begin
+        for i in 1 .. 60 loop
+          select task_id into t from ripresa_v1.enqueue('ties', 'job', '{}');
+          perform ripresa_v1.cancel(t, '{"on_behalf_of": "initial"}');
+          for j in 1 .. 8 loop
+            perform ripresa_v1.resume(t);
+            perform ripresa_v1.cancel(t, jsonb_build_object('on_behalf_of', 'last-' || j));
+          end loop;
+        end loop;
+      end $$`);
+    const ids = (await e.query<{ id: string }>("select id from ripresa.tasks where queue = 'ties' order by id")).map((r) => r.id);
+    expect(ids).toHaveLength(60);
+    const tied = await e.one<{ n: number }>("select count(distinct at)::int as n from ripresa.audit where task_id = any ($1::uuid[])", [ids]);
+    expect(tied.n).toBe(1);
+    const wrong: Verdict[] = [];
+    for (const id of ids) {
+      const v = await explain(e, id);
+      if (v.reason !== 'cancelled.requested' || v.facts.on_behalf_of !== 'last-8' || 'resumed' in v.facts) wrong.push(v);
+    }
+    expect(wrong, JSON.stringify(wrong[0])).toEqual([]);
+    const [first] = ids as [string];
+    // The audit read is one primary-key entry of the 17 rows (the task's row, rewritten 17 times in
+    // one transaction, has its own index entries to step over, which no audit read adds to).
+    const audit = `select coalesce(sum(pg_stat_get_xact_tuples_returned(c.oid)), 0)::bigint as n from pg_class as c
+                   where c.oid in ('ripresa.audit_pkey'::regclass, 'ripresa.audit_task'::regclass)`;
+    await e.query('begin');
+    try {
+      const before = Number((await e.one<{ n: string }>(audit)).n);
+      await e.query('select ripresa_v1.explain($1)', [first]);
+      expect(Number((await e.one<{ n: string }>(audit)).n) - before).toBe(1);
+    } finally {
+      await e.query('rollback');
+    }
+    expect(await entriesRead(e.client, `select ripresa_v1.explain('${first}')`)).toBeLessThanOrEqual(40);
+
+    // Rolled back, to a savepoint or whole, a resume or cancel changes nothing; a resume then a
+    // cancel in one committed transaction leave the cancel; a call that changes nothing audits
+    // nothing and leaves the event.
+    await e.query('begin');
+    await e.query('select ripresa_v1.resume($1)', [first]);
+    await e.query('savepoint s');
+    await e.query("select ripresa_v1.cancel($1, '{\"on_behalf_of\": \"rolled-back\"}')", [first]);
+    await e.query('rollback to savepoint s');
+    expect(await explain(e, first)).toMatchObject({ state: 'ready', facts: { resumed: { actor: expect.any(String) } } });
+    await e.query('rollback');
+    expect(await explain(e, first)).toMatchObject({ reason: 'cancelled.requested', facts: { on_behalf_of: 'last-8' } });
+    expect(await e.cancel(first)).toBe('already_finished');
+    expect(await e.one('select ripresa_v1.resume($1) as s', [first])).toEqual({ s: 'resumed' });
+    expect(await e.one('select ripresa_v1.resume($1) as s', [first])).toEqual({ s: 'not_resumable' });
+    const resumed = await explain(e, first);
+    expect(resumed.facts).toHaveProperty('resumed');
+    await e.query('begin');
+    await e.query("select ripresa_v1.cancel($1, '{\"on_behalf_of\": \"after-resume\"}')", [first]);
+    await e.query('commit');
+    expect(await explain(e, first)).toMatchObject({ reason: 'cancelled.requested', facts: { on_behalf_of: 'after-resume' } });
+  });
+
+  test('B2 round 3: a hot task (5,001 audit rows) among 15,000 unrelated ones, stale then fresh statistics: the current event is one audit_pkey entry, never a walk of audit_task, and only the task\'s own', { timeout: 300_000 }, async ({ db }) => {
+    const e = await Engine.open(db);
+    const s = e.client;
+    const hot = await e.enqueue('hot', 'job', {});
+    await e.query("select ripresa_v1.cancel($1, '{\"on_behalf_of\": \"initial\"}')", [hot]);
+    const AUDIT = `select coalesce(sum(pg_stat_get_xact_tuples_returned(c.oid)), 0)::bigint as n from pg_class as c
+                   where c.oid in ('ripresa.audit_pkey'::regclass, 'ripresa.audit_task'::regclass)`;
+    const auditRead = async (sql: string, args: unknown[] = []): Promise<number> => {
+      await s.query('begin');
+      try {
+        const before = Number((await s.query<{ n: string }>(AUDIT)).rows[0]?.n);
+        await s.query(sql, args);
+        return Number((await s.query<{ n: string }>(AUDIT)).rows[0]?.n) - before;
+      } finally {
+        await s.query('rollback');
+      }
+    };
+    const reads: Array<{ stage: string; audit: number; full: number }> = [];
+    const measure = async (stage: string, actor: string) => {
+      const v = await explain(e, hot);
+      expect(v, `${stage}: ${JSON.stringify(v)}`).toMatchObject({ reason: 'cancelled.requested', facts: { on_behalf_of: actor } });
+      expect(v.facts, stage).not.toHaveProperty('resumed');
+      const sql = `select ripresa_v1.explain('${hot}')`;
+      reads.push({ stage, audit: await auditRead(sql), full: await entriesRead(s, sql) });
+    };
+    await measure('one row', 'initial');
+    // 5,000 more of the task's own rows, all through the API: the hot task, stale statistics.
+    await s.query(`do $$ declare i int; begin for i in 1 .. 2500 loop
+      perform ripresa_v1.resume('${hot}');
+      perform ripresa_v1.cancel('${hot}', jsonb_build_object('on_behalf_of', 'last-' || i));
+    end loop; end $$`);
+    await measure('5,001 hot rows, stale statistics', 'last-2500');
+    // 15,000 other tasks' rows (each enqueued and cancelled), still stale.
+    await s.query(`do $$ declare t uuid; i int; begin for i in 1 .. 15000 loop
+      select task_id into t from ripresa_v1.enqueue('other', 'job', '{}');
+      perform ripresa_v1.cancel(t);
+    end loop; end $$`);
+    expect((await e.one<{ n: number }>('select count(*)::int as n from ripresa.audit')).n).toBe(20_001);
+    await measure('+15,000 unrelated rows, stale statistics', 'last-2500');
+    // Fresh statistics see the skew: the hot task is a quarter of the audit, and a generic plan's
+    // estimates for task_id and id tie, which is what once took the read down audit_task.
+    await s.query('analyze ripresa.audit, ripresa.tasks');
+    const skew = await e.one<{ f: number }>("select most_common_freqs[1]::float8 as f from pg_stats where schemaname = 'ripresa' and tablename = 'audit' and attname = 'task_id'");
+    expect(skew.f).toBeGreaterThan(0.2);
+    await measure('fresh statistics', 'last-2500');
+    await measure('fresh statistics, repeated', 'last-2500');
+    const limit = (await e.one<{ n: number }>('select ripresa.cli_scan_rows() as n')).n;
+    console.log(`explain: hot audit reads ${JSON.stringify(reads)}`);
+    expect(reads.filter((r) => r.audit !== 1 || r.full > 40 || r.full > limit), JSON.stringify(reads)).toEqual([]);
+    // The ownership guard stays: another task's pointer read for the hot task is no event (still
+    // one entry), and the hot task's own pointer is its last cancel.
+    const own = (await e.one<{ a: string }>('select audit_id as a from ripresa.tasks where id = $1', [hot])).a;
+    const foreign = (await e.one<{ a: string }>("select audit_id as a from ripresa.tasks where queue = 'other' and audit_id is not null limit 1")).a;
+    expect(await e.one('select ripresa.explain_audit($1, $2) as v', [foreign, hot])).toEqual({ v: null });
+    expect(await e.one("select ripresa.explain_audit($1, $2) ->> 'on_behalf_of' as v", [own, hot])).toEqual({ v: 'last-2500' });
+    expect(await auditRead('select ripresa.explain_audit($1, $2)', [foreign, hot])).toBe(1);
+    expect(await auditRead('select ripresa.explain_audit($1, $2)', [own, hot])).toBe(1);
+  });
+});
+
+/**
+ * B2's bound under a held horizon (round 5): the reviewer's focused run read 54 entries for B2's
+ * call, 52 of them tasks_pkey entries of the task row's own versions, kept by a horizon held while
+ * the 51 transitions ran (the holder wasn't captured). Held here on purpose, before the transitions:
+ * a REPEATABLE READ snapshot in the test's database (it holds nothing elsewhere), and an open
+ * transaction id in another database, which every snapshot in the cluster has to step over. The
+ * call reads the audit's one entry whatever is held, and of the task's row only what an exact-id
+ * read of it reads in the same snapshot; vacuumed after the hold, V is 1 and the original 10 holds.
+ */
+test.describe('explain: B2 under a held horizon (round 5)', () => {
+  const ARMS = [
+    ['a snapshot held in the same database, 25 cycles', 'snapshot', 25],
+    ["another database's open transaction id, 25 cycles", 'xid', 25],
+    ['a snapshot held in the same database, 2,200 cycles', 'snapshot', 2_200],
+  ] as const;
+  for (const [name, kind, cycles] of ARMS) {
+    test(`${name}: one audit_pkey entry, no audit_task entry, the task row's own versions and at most 9 more; vacuumed, at most 10`, { timeout: 300_000 }, async ({ db }) => {
+      const e = await Engine.open(db);
+      const id = await e.enqueue('q', 'job', {});
+      const sql = `select ripresa_v1.explain('${id}')`;
+      const holder = kind === 'snapshot' ? await db.session() : new pg.Client({ connectionString: ADMIN_URL, application_name: 'ripresa-e2e-explain-horizon' });
+      try {
+        if (kind === 'xid') {
+          await holder.connect();
+          await holder.query('begin');
+          await holder.query('select pg_current_xact_id()');
+        } else {
+          await holder.query('begin isolation level repeatable read');
+          await holder.query('select count(*) from pg_class');
+        }
+        const cancel = async (who: string) => (await e.one<{ s: string }>('select ripresa_v1.cancel($1, $2) as s', [id, JSON.stringify({ on_behalf_of: who })])).s;
+        expect(await cancel('first-actor')).toBe('cancelled');
+        for (let i = 0; i < cycles; i++) {
+          expect((await e.one<{ s: string }>('select ripresa_v1.resume($1) as s', [id])).s).toBe('resumed');
+          expect(await cancel(`actor-${i}`)).toBe('cancelled');
+        }
+        const v = await explain(e, id);
+        expect(v, JSON.stringify(v)).toMatchObject({ reason: 'cancelled.requested', facts: { on_behalf_of: `actor-${cycles - 1}` } });
+        expect(v.facts).not.toHaveProperty('resumed');
+        const held = await pointRead(e.client, id, sql);
+        console.log(`explain: B2 held (${name}) ${JSON.stringify(held)}`);
+        expectPointBound(held, 'held');
+        // The hold took: more of the row's versions than cycles, none marked dead during the read.
+        expect(held.v, JSON.stringify(held)).toBeGreaterThan(cycles);
+        expect(held.vAfter, JSON.stringify(held)).toBe(held.v);
+      } finally {
+        await holder.query('rollback').catch(() => undefined);
+        if (kind === 'xid') await holder.end().catch(() => undefined);
+      }
+      await e.query('vacuum (index_cleanup on) ripresa.tasks');
+      expect(await explain(e, id)).toMatchObject({ reason: 'cancelled.requested', facts: { on_behalf_of: `actor-${cycles - 1}` } });
+      const vacuumed = await pointRead(e.client, id, sql);
+      console.log(`explain: B2 vacuumed (${name}) ${JSON.stringify(vacuumed)}`);
+      expectPointBound(vacuumed, 'vacuumed');
+      expect(vacuumed.v, JSON.stringify(vacuumed)).toBe(1);
+      expect(vacuumed.by.tasks_pkey, JSON.stringify(vacuumed)).toBe(1);
+      expect(await entriesRead(e.client, sql)).toBeLessThanOrEqual(10);
+    });
+  }
+});
+
 test.describe("explain: Astra's journal fixtures", () => {
   test('a sleep for 0 then a one-hour retry is the retry, though the last checkpoint is the sleep', async ({ db }) => {
     const e = await Engine.open(db);
@@ -623,6 +995,92 @@ async function entriesRead(s: pg.Client, sql: string): Promise<number> {
   } finally {
     await s.query('rollback');
   }
+}
+
+/** Each of ripresa's indexes: the entries this backend's scans returned from it, and the visible heap rows they fetched through it. */
+const BY_INDEX = `select c.relname::text as index, pg_stat_get_xact_tuples_returned(c.oid)::bigint as returned,
+                         pg_stat_get_xact_tuples_fetched(c.oid)::bigint as fetched
+                    from pg_class as c where c.relnamespace = 'ripresa'::regnamespace and c.relkind = 'i'`;
+
+/** The exact-id read of a task's row: one lookup of tasks_pkey under the operator reads' planner settings (set by pointRead). */
+const OWN_ROW = 'select t.state from ripresa.tasks as t where t.id = $1';
+
+interface PointRead {
+  /** The tasks_pkey entries an exact-id read of the task's row returns in the call's snapshot, just before the call. */
+  v: number;
+  /** The same, just after the call. */
+  vAfter: number;
+  /** The entries the call returned, by index (those it read). */
+  by: Record<string, number>;
+  /** The visible task rows the call fetched through tasks_pkey: one per lookup of the task's row. */
+  taskRows: number;
+  total: number;
+  /** total less tasks_pkey. */
+  other: number;
+}
+
+/**
+ * One call's reads against its task's own row versions (B2 round 5), in one REPEATABLE READ
+ * snapshot with the operator reads' planner settings: an exact-id read of the task's row (to mark
+ * dead what can be, so that V isn't inflated by what the call would no longer read), then V (the
+ * same read), the call, and the read again. Each exact-id read must be one tasks_pkey lookup that
+ * finds the row, and nothing else.
+ */
+async function pointRead(s: pg.Client, id: string, sql: string): Promise<PointRead> {
+  type Counters = Map<string, { returned: number; fetched: number }>;
+  const counters = async (): Promise<Counters> =>
+    new Map((await s.query<{ index: string; returned: string; fetched: string }>(BY_INDEX)).rows.map((r) => [r.index, { returned: Number(r.returned), fetched: Number(r.fetched) }]));
+  const step = async (text: string, args: unknown[] = []) => {
+    const before = await counters();
+    const rows = (await s.query(text, args)).rowCount;
+    const after = await counters();
+    const returned: Record<string, number> = {};
+    const fetched: Record<string, number> = {};
+    for (const [index, n] of after) {
+      const was = before.get(index) ?? { returned: 0, fetched: 0 };
+      if (n.returned !== was.returned) returned[index] = n.returned - was.returned;
+      if (n.fetched !== was.fetched) fetched[index] = n.fetched - was.fetched;
+    }
+    return { rows, returned, fetched };
+  };
+  const own = async (): Promise<number> => {
+    const r = await step(OWN_ROW, [id]);
+    if (r.rows !== 1 || r.fetched.tasks_pkey !== 1 || Object.keys(r.returned).some((index) => index !== 'tasks_pkey')) {
+      throw new Error(`the exact-id read of ${id} is not one tasks_pkey lookup: ${JSON.stringify(r)}`);
+    }
+    return r.returned.tasks_pkey ?? 0;
+  };
+  await s.query('begin isolation level repeatable read');
+  try {
+    await s.query('set local jit = off; set local enable_seqscan = off; set local enable_bitmapscan = off; set local enable_sort = off; set local enable_incremental_sort = off; set local plan_cache_mode = force_generic_plan');
+    await own();
+    const v = await own();
+    const call = await step(sql);
+    const vAfter = await own();
+    const total = Object.values(call.returned).reduce((a, b) => a + b, 0);
+    return { v, vAfter, by: call.returned, taskRows: call.fetched.tasks_pkey ?? 0, total, other: total - (call.returned.tasks_pkey ?? 0) };
+  } finally {
+    await s.query('rollback');
+  }
+}
+
+/**
+ * B2's bound on one call, read against the task's own row versions. The contract counts the entries
+ * a call sees: an entry of a dead row version is passed over uncounted until vacuum removes it, and
+ * a horizon held anywhere keeps the task row's from being marked dead ("Operator reads (E19)", and
+ * the claims' MVCC and vacuum envelope). The defect's kill stays whatever is held: no audit_task
+ * entry, at most one of audit_pkey. Of the task's row, one visible lookup (two would fetch it twice),
+ * reading at most the V entries an exact-id read of it reads; of everything else, at most 9, the
+ * original 10 less that lookup's one entry. Vacuumed, V is 1 and this is the original 10.
+ */
+function expectPointBound(m: PointRead, stage: string): void {
+  const raw = `${stage}: ${JSON.stringify(m)}`;
+  expect(m.by.audit_task ?? 0, raw).toBe(0);
+  expect(m.by.audit_pkey ?? 0, raw).toBeLessThanOrEqual(1);
+  expect(m.taskRows, raw).toBe(1);
+  expect(m.by.tasks_pkey ?? 0, raw).toBeLessThanOrEqual(m.v);
+  expect(m.other, raw).toBeLessThanOrEqual(9);
+  expect(m.total, raw).toBeLessThanOrEqual(9 + m.v);
 }
 
 test('the budget: every probe bounded, within cli_scan_rows() on a large database (1,000 registrations, 1,001 tasks ahead, 1,001 open children, 1,001 held, 1,001 running), each statement by index', { timeout: 300_000 }, async ({ db }) => {
