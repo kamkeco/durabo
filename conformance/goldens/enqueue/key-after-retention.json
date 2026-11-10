@@ -32,6 +32,7 @@
       "state": "succeeded",
       "epoch": 1,
       "failures": 0,
+      "losses": 0,
       "payload": {"try":4},
       "result": {"try":4},
       "error": null,

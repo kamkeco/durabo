@@ -82,7 +82,9 @@ test.describe("tick's running and deadlines jobs admit a batch by the rows it wr
     const e = await Engine.open(db);
     await e.enqueue('q', 'parent', {});
     const p = await e.claimOne('q', { caps: CAPS, leaseMs: 60_000 });
-    const kids = await spawnMany(e, p, 600, { queue: 'kids', max_attempts: 1 });
+    // The last child's lease and total deadline both pass, so the reaper fails it (a lost lease alone
+    // retries, charged to the recovery budget, revised OI-14).
+    const kids = await spawnMany(e, p, 600, { queue: 'kids', max_attempts: 1, deadlines: { total_ms: 1_500 } });
     expect((await waitTasks(e, p, 600, 'all', kids)).status).toBe('waiting');
     const claimed = await e.claim('kids', { caps: CAPS, limit: 600, leaseMs: 1_000 });
     expect(claimed).toHaveLength(600);
@@ -95,9 +97,10 @@ test.describe("tick's running and deadlines jobs admit a batch by the rows it wr
     const calls = [await measured(e, ONE_BATCH('running')), await measured(e, ONE_BATCH('running'))];
     // The reap of the last child: its row, lease and attempt, its parent's row, then the resolution:
     // the wait, the checkpoint, the parent's row again and 600 recorded rows.
-    expect(calls.map((c) => ({ reaped: c.r.reaped, batches: c.r.batches, written: c.written })).sort((a, b) => a.written - b.written)).toEqual([
+    const shown = calls.map((c) => ({ reaped: c.r.reaped, deadline_total: c.r.deadline_total, batches: c.r.batches, written: c.written }));
+    expect(shown.sort((a, b) => a.written - b.written)).toEqual([
       { reaped: 1, batches: 1, written: 3 },
-      { reaped: 1, batches: 1, written: 607 },
+      { deadline_total: 1, batches: 1, written: 607 },
     ]);
     expect((await e.task(last!.task_id)).state).toBe('failed');
     expect((await e.one<{ n: number }>('select count(*)::int as n from ripresa.wait_results where task_id = $1', [p.task_id])).n).toBe(600);

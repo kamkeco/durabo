@@ -21,7 +21,8 @@ set plan_cache_mode = force_generic_plan
 as $$
   select jsonb_build_object(
     'queue', p_queue.name, 'paused', p_queue.paused, 'retention_ms', p_queue.retention_ms,
-    'default_max_attempts', p_queue.default_max_attempts, 'default_lease_ms', p_queue.default_lease_ms,
+    'default_max_attempts', p_queue.default_max_attempts, 'default_max_losses', p_queue.default_max_losses,
+    'default_lease_ms', p_queue.default_lease_ms,
     'default_retry', p_queue.default_retry,
     'flow', jsonb_build_object('max_running', p_queue.max_running, 'max_running_per_key', p_queue.max_running_per_key,
                                'keep_slots', p_queue.keep_slots, 'keep_slots_per_key', p_queue.keep_slots_per_key,
@@ -131,7 +132,7 @@ returns table (
   name text, paused boolean, retention_ms bigint, default_max_attempts int,
   default_retry jsonb, default_lease_ms int, created_at timestamptz, updated_at timestamptz,
   max_running int, max_running_per_key int, keep_slots boolean, keep_slots_per_key boolean,
-  max_outstanding bigint)
+  max_outstanding bigint, default_max_losses int)
 language plpgsql stable security definer
 set search_path = pg_catalog, ripresa, pg_temp
 set jit = off
@@ -147,7 +148,7 @@ begin
   return query
     select q.name, q.paused, q.retention_ms, q.default_max_attempts, q.default_retry,
            q.default_lease_ms, q.created_at, q.updated_at, q.max_running, q.max_running_per_key,
-           q.keep_slots, q.keep_slots_per_key, q.max_outstanding
+           q.keep_slots, q.keep_slots_per_key, q.max_outstanding, q.default_max_losses
     from ripresa.queues as q where q.name = p_name;
 end $$;
 

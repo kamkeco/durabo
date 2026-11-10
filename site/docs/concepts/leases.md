@@ -12,9 +12,10 @@ every claim. The Python worker renews every lease it holds every third of the le
 seconds by default) on a connection of its own, and a watchdog aborts any handler whose lease
 hasn't been renewed for two thirds of it, whether or not the renewal returned. A lease that runs
 out is lost: the task is reaped by the first maintenance pass after the expiry that can lock it,
-and retried, and the lost lease counts as a failed attempt
+and retried; the lost lease is charged to the task's recovery budget (`max_losses`), never to
+`max_attempts`
 ([with a ticker calling tick every second, each expired lease is reaped by the first tick after it expires](../../../e2e/tests/maintenance/recovery.e2e.ts),
-[a lost lease counts as a failure, up to max_attempts](../../../e2e/tests/engine/retries.e2e.ts)).
+[a lost lease charges losses, never failures: max_attempts 1 with retry none runs again](../../../e2e/tests/engine/recovery.e2e.ts)).
 
 A claim whose reply came late runs nothing: before the handler's first line the worker checks that
 at least half of the lease is left, and drops the task otherwise, to be recovered when its lease

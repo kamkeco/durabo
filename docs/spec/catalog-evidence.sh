@@ -152,7 +152,9 @@ core_workload() {
     inject 'expire_at kept by a resumed task' I9.1 "update ripresa.tasks set expire_at = clock_timestamp() where id = '$t'"
   fi
   inject 'failures after resume' I5.2 "update ripresa.tasks set failures = 2 where id = '$t'"
-  inject 'resume audit without its count' I5.2 "update ripresa.audit set details = details - 'failures' where task_id = '$t'"
+  inject 'losses after resume' I5.2 "update ripresa.tasks set losses = 1 where id = '$t'"
+  inject 'a resume that left reset_epoch behind' I5.2 "update ripresa.tasks set reset_epoch = 0 where id = '$t'"
+  inject 'reset_epoch past the epoch' I5.2 "update ripresa.tasks set reset_epoch = epoch + 1 where id = '$t'"
   # A lease reaped after a cancellation request, before tick enforces it (one lease after the
   # request): the task ends cancelled and the loss isn't charged (contract section 2, expire), so
   # I5's check 2 doesn't count that lost attempt (found by the e2e suite's teardown check).
@@ -167,11 +169,24 @@ core_workload() {
   export PGOPTIONS="-c ripresa.fake_now=$t31"
   sql "select next_due_at from ripresa_v1.tick()" >/dev/null
   unset PGOPTIONS
-  if [[ $(sql "select t.state || ' ' || t.failures || ' ' || a.outcome from ripresa.tasks t join ripresa.attempts a on a.task_id = t.id where t.id = '$t'") != 'cancelled 0 lost' ]]; then
+  if [[ $(sql "select t.state || ' ' || t.failures || ' ' || t.losses || ' ' || a.outcome from ripresa.tasks t join ripresa.attempts a on a.task_id = t.id where t.id = '$t'") != 'cancelled 0 0 lost' ]]; then
     bad=$((bad + 1)); echo "  FAIL lease reaped after a cancel request: the task isn't cancelled, uncharged, its attempt lost"
   fi
   legal 'lease reaped after a cancel request'
   inject 'a reap after a cancel request charged' I5.2 "update ripresa.tasks set failures = 1 where id = '$t'"
+  inject 'a reap after a cancel request charged a loss' I5.2 "update ripresa.tasks set losses = 1 where id = '$t'"
+  # A plain lost lease (the recovery budget, revised OI-14): one loss, no failure, retried at once.
+  export PGOPTIONS="-c ripresa.fake_now=$t0"
+  enq lose '{"max_attempts": 1, "retry": {"kind": "none"}}' >/dev/null; read -r t e k <<<"$(claim lose)"
+  export PGOPTIONS="-c ripresa.fake_now=$t31"
+  sql "select next_due_at from ripresa_v1.tick()" >/dev/null
+  unset PGOPTIONS
+  if [[ $(sql "select state || ' ' || failures || ' ' || losses from ripresa.tasks where id = '$t'") != 'ready 0 1' ]]; then
+    bad=$((bad + 1)); echo "  FAIL a lost lease: the task isn't ready again with one loss and no failure"
+  fi
+  legal 'a lost lease, retried'
+  inject 'a lost lease charged as a failure' I5.2 "update ripresa.tasks set failures = 1, losses = 0 where id = '$t'"
+  inject 'a runnable task past its recovery budget' I5.3 "update ripresa.tasks set max_losses = 1 where id = '$t'"
 }
 
 # Polls a query until it returns the expected value, for up to 10 s.

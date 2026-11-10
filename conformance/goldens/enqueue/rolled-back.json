@@ -14,6 +14,7 @@
       "state": "succeeded",
       "epoch": 1,
       "failures": 0,
+      "losses": 0,
       "payload": {"n":2},
       "result": "kept",
       "error": null,

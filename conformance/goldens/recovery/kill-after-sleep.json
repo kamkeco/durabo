@@ -5,6 +5,7 @@
       "state": "succeeded",
       "epoch": 2,
       "failures": 0,
+      "losses": 0,
       "payload": {"order":42},
       "result": {"booked":true},
       "error": null,

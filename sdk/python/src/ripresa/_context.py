@@ -145,7 +145,8 @@ class _Base:
 
     @property
     def failures(self) -> int:
-        """Failed attempts and lost leases so far."""
+        """Failed attempts so far, since the last ``resume`` or ``continue_as_new``. A lost lease is
+        charged to the task's recovery budget instead, never here (revised OI-14)."""
         return self._run.claimed.failures
 
     @property

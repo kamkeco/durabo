@@ -362,7 +362,8 @@ Each page's cursor carries its filters: a page goes on only with the same ones (
 
 JSON: `{"tasks": [{"task_id", "queue", "task", "state",
 "version", "priority", "run_at", "enqueued_at", "started_at", "finished_at", "epoch", "failures",
-"max_attempts", "cancel_requested", "parent_id", "error_type"}], "next", "scanned", "capped"}`.
+"max_attempts", "losses", "cancel_requested", "parent_id", "error_type"}], "next", "scanned", "capped"}`
+(`losses`: lost leases, the recovery budget, never counted in `failures`).
 
 ### `tasks show <task-id>`
 

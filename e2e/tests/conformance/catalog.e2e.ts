@@ -83,9 +83,9 @@ if (process.env[PROBE_ENV] === '1') {
       const message = failed.attempts.at(-1)?.error?.message ?? '';
       expect(message).toContain("invariants failed at teardown, on the test's database");
       // The invariant, where the spec states it, the query that returned rows, and the rows.
-      expect(message).toContain('I5 violated: attempts are numbered 1..epoch, and only failed or lost attempts use up the budget (docs/spec/invariants.md#i5');
-      expect(message).toContain('check 2 of 3: SELECT t.id AS task_id, t.failures, k.counted');
-      expect(message).toMatch(/\{"check":2,"task_id":"[0-9a-f-]{36}","failures":2,"counted":"0"/);
+      expect(message).toContain('I5 violated: attempts are numbered 1..epoch; only failed attempts use up max_attempts, and only lost ones the recovery budget (docs/spec/invariants.md#i5');
+      expect(message).toContain('check 2 of 3: SELECT t.id AS task_id, t.state, t.epoch, t.reset_epoch, t.failures, t.losses, c.failed, c.lost');
+      expect(message).toMatch(/\{"check":2,"task_id":"[0-9a-f-]{36}","state":"ready","epoch":"0","reset_epoch":"0","failures":2,"losses":0,"failed":"0","lost":"0"/);
       expect(message).toContain("invariants.optOut('<why>', ['<id>'])");
       expect(message).not.toContain('I8 violated');
       expect(outcome('a test opted out of the invariant it violates').status, run.output()).toBe('passed');

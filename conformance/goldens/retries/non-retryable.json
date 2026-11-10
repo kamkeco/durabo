@@ -5,6 +5,7 @@
       "state": "failed",
       "epoch": 1,
       "failures": 1,
+      "losses": 0,
       "payload": {"order":42},
       "result": null,
       "error": {"message":"card declined","type":"PaymentDeclined"},

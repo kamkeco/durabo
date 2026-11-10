@@ -36,6 +36,17 @@ as $$
   select case when p_requested then ripresa.add_ms_saturating(p_requested_at, p_lease_ms) end
 $$;
 
+-- The recovery backoff (revised OI-14): the delay before a task runs again after its lost lease
+-- number p_losses (1 for the first) since the last reset, independent of the handler's retry policy,
+-- so retry: none doesn't disable crash recovery. A fixed schedule: the first loss retries at once,
+-- since the expired lease already waited a lease and the usual cause (a worker that died, a database
+-- restart) is over; a second waits 1 s, a third 10 s, and every later one 60 s, because a task
+-- that keeps losing its lease is probably killing its workers. The default budget of 10 losses
+-- thus spends at most 6 min 11 s in backoff, besides the leases, before it quarantines the task.
+create function ripresa.recovery_delay_ms(p_losses int) returns bigint
+language sql immutable parallel safe
+as $$ select case when p_losses <= 1 then 0 when p_losses = 2 then 1000 when p_losses = 3 then 10000 else 60000 end::bigint $$;
+
 -- running's set-based statement for one batch of locked running tasks. Decides each row's fate
 -- from its own columns and lease, then ends attempts, drops or extends leases and moves tasks in
 -- one statement. p_now is the time sampled after the batch's locks. Returns the count of each
@@ -49,10 +60,11 @@ declare
 begin
   with d as (
     select t.id, t.epoch, t.cancel_requested, t.failures, t.max_attempts, t.retry,
-      t.total_deadline_at, l.lease_ms,
+      t.losses, t.max_losses, t.total_deadline_at, l.lease_ms,
+      l.task_id is null or l.expires_at <= p_now as lease_gone,
       -- Precedence (contract section 2): with the lease gone, a requested cancellation ends the
       -- task cancelled (reaped, not charged), then a passed total deadline fails it, then the
-      -- lost lease is reaped and charged.
+      -- lost lease is reaped and charged to the recovery budget.
       case
         when l.task_id is null or l.expires_at <= p_now then
           case when not t.cancel_requested and t.total_deadline_at <= p_now then 'deadline_total'
@@ -68,25 +80,25 @@ begin
     left join ripresa.leases as l on l.task_id = t.id
     where t.id = any (p_ids) and t.state = 'running'
   ),
-  -- What each row is charged: one failure for a failed attempt, nothing for an enforced
-  -- cancellation.
+  -- What each row is charged: one failure for an attempt that failed with its lease held; one
+  -- loss for a lost lease, whether it is retried, quarantined or failed by a passed total deadline
+  -- (THE LOST-LEASE CHARGE, contract section 2, expire: the recovery budget, revised OI-14), never
+    -- a failure; nothing for a cancellation, enforced or found with the lease gone.
   c as (
     select d.*,
-      case d.what
-        when 'cancelled' then d.failures
-        -- THE LOST-LEASE CHARGE (contract section 2, expire): a reaped lease counts as a failure,
-        -- unless cancellation was requested. Kept in this one place so it can move to a recovery
-        -- budget of its own.
-        when 'reaped' then d.failures + case when d.cancel_requested then 0 else 1 end
-        else d.failures + 1
-      end as failures_after
+      case when d.what = 'cancelled' or d.lease_gone then d.failures else d.failures + 1 end as failures_after,
+      case when d.lease_gone and not d.cancel_requested then d.losses + 1 else d.losses end as losses_after
     from d
   ),
   -- Rows that leave running, with their error and, for a retryable failure, the retry time.
   -- Materialized once: retry_delay_ms draws the jitter.
   f as materialized (
-    select c.id, c.epoch, c.what, c.cancel_requested, c.total_deadline_at, c.failures_after,
-      case c.what
+    select c.id, c.epoch, c.what, c.cancel_requested, c.total_deadline_at, c.failures_after, c.losses_after,
+      c.lease_gone, c.what = 'reaped' and not c.cancel_requested and c.losses_after >= c.max_losses as exhausted,
+      case when c.what = 'reaped' and not c.cancel_requested and c.losses_after >= c.max_losses
+        then jsonb_build_object('type', 'recovery_budget_exhausted', 'losses', c.losses_after,
+          'message', format('the task lost its lease %s times, its recovery budget (max_losses)', c.losses_after))
+      else case c.what
         when 'deadline_total' then jsonb_build_object('type', 'deadline_exceeded', 'deadline', 'total',
           'message', 'the task passed its total deadline')
         when 'reaped' then jsonb_build_object('type', 'lease_expired',
@@ -97,19 +109,23 @@ begin
           'message', 'the attempt made no durable progress within its progress deadline')
         when 'cancelled' then jsonb_build_object('type', 'cancel_enforced',
           'message', 'the lease holder did not acknowledge the cancellation within one lease')
-      end as error,
-      case when c.what in ('reaped', 'deadline_run', 'deadline_progress') and not c.cancel_requested
-             and c.failures_after < c.max_attempts
-        then ripresa.add_ms_saturating(p_now, ripresa.retry_delay_ms(c.retry, c.failures_after)) end as retry_at
+      end end as error,
+      case when c.cancel_requested then null
+        -- A lost lease retries after the recovery backoff while the recovery budget lasts.
+        when c.what = 'reaped' and c.losses_after < c.max_losses
+          then ripresa.add_ms_saturating(p_now, ripresa.recovery_delay_ms(c.losses_after))
+        when c.what in ('deadline_run', 'deadline_progress') and c.failures_after < c.max_attempts
+          then ripresa.add_ms_saturating(p_now, ripresa.retry_delay_ms(c.retry, c.failures_after)) end as retry_at
     from c
     where c.what in ('deadline_total', 'reaped', 'deadline_run', 'deadline_progress', 'cancelled')
   ),
   -- A retry due at or after the total deadline fails now instead.
-  -- The attempt's outcome, one column for the attempt row and the task's provenance (E18).
+  -- The attempt's outcome, one column for the attempt row and the task's provenance (E18): lost
+  -- whenever the lease was gone, even when a total deadline fails the task or a cancellation ends it.
   h as (
-    select f.id, f.epoch, f.what, f.cancel_requested, f.error, f.failures_after,
+    select f.id, f.epoch, f.what, f.cancel_requested, f.error, f.failures_after, f.losses_after, f.exhausted,
       case when f.total_deadline_at is null or f.retry_at < f.total_deadline_at then f.retry_at end as retry_at,
-      case f.what when 'reaped' then 'lost' when 'cancelled' then 'cancelled' else 'failed' end as outcome
+      case when f.what = 'cancelled' then 'cancelled' when f.lease_gone then 'lost' else 'failed' end as outcome
     from f
   ),
   ended as (
@@ -127,17 +143,20 @@ begin
     update ripresa.tasks as t set
       state = case
         when h.what = 'cancelled' or h.cancel_requested then 'cancelled'
+        -- The recovery budget exhausted: quarantined (not final), for an operator to look at.
+        when h.exhausted then 'quarantined'
         when h.retry_at is null then 'failed'
         when h.retry_at <= p_now then 'ready'
         else 'scheduled' end,
       entered_by = ripresa.entered_code(h.outcome),
       entered_at = p_now,
       run_at = coalesce(h.retry_at, t.run_at),
-      finished_at = case when h.retry_at is null then p_now end,
+      finished_at = case when h.retry_at is null and not h.exhausted then p_now end,
       -- Retention fixed at the final transition (E17): the queue's retention now, probed per row.
-      expire_at = case when h.retry_at is null
+      expire_at = case when h.retry_at is null and not h.exhausted
                        then ripresa.add_ms(p_now, (select q.retention_ms from ripresa.queues as q where q.name = t.queue)) end,
       failures = h.failures_after,
+      losses = h.losses_after,
       error = h.error,
       worker_id = null,
       lease_token = null,
