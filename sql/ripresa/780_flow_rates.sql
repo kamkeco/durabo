@@ -1385,6 +1385,155 @@ begin
   end if;
 end $$;
 
+-- The flow job's visit of a live slot limit with room (760 tick_flow, round 10; the coordinator's
+-- decision of 2026-11-10: the limit keeps its bound, and the next-tick promise becomes a
+-- work-qualified one). Before, `limit room ... for update skip locked` over the limit's held tasks
+-- read past every locked one, uncharged (2,000 locked rows read for one admission). Now a charged,
+-- resumable frontier over tasks_held, in claim order, the position kept in flow_rates_release (the
+-- id is the limit's, from flow_keys' sequence, never a bucket's), which the release sweep deletes
+-- once the id holds no task:
+-- - the head: the limit's first v_head (10) candidates from the first, every visit, at most half
+--   the window, so a task near the front that another transaction let go is taken in order;
+-- - then on from the saved position (or from the head's last examined, whichever is later), up to
+--   the window: at most p_work - 1, and 500, candidates in all, one unit held back for the
+--   position's write or delete;
+-- each candidate read without a lock by its index entry (the deferred ones passed over unless
+-- p_clear), then locked by its id FOR NO KEY UPDATE SKIP LOCKED with the predicates tested again
+-- on the version locked, and charged 1 whether taken, locked or deferred; at most p_room taken.
+-- A one-row look-ahead: a frontier that reaches the last task deletes the position, so the next
+-- round starts behind the head. o_capped: the window was cut by p_work with a task after it (the
+-- caller visits the limit again from the position). So a held task is examined within
+-- ceil(held / (window - head)) visits of its limit that have room; ordering holds among the tasks
+-- the head and the frontier examine, and a task behind the head that becomes takeable (another
+-- transaction lets it go, or it is held with a claim rank before the frontier) after the frontier
+-- passed waits at most one round of the frontier.
+create function ripresa.flow_limit_window(p_key bigint, p_room int, p_work int, p_clear boolean,
+  out o_items ripresa.tick_item[], out o_work int, out o_capped boolean)
+language plpgsql
+as $$
+declare
+  v_head constant int := 10;
+  v_max int := greatest(0, least(500, p_work - 1));
+  v_hmax int;
+  v_read int := 0;
+  v_pos_rank timestamptz;
+  v_pos_run timestamptz;
+  v_pos_id uuid;
+  v_from_rank timestamptz := '-infinity';
+  v_from_run timestamptz := '-infinity';
+  v_from_id uuid := '00000000-0000-0000-0000-000000000000';
+  v_last_id uuid;
+  v_moved boolean := false;
+  v_more boolean := false;
+  v_item ripresa.tick_item;
+  t record;
+begin
+  o_items := '{}';
+  o_work := 0;
+  o_capped := false;
+  if p_room <= 0 then
+    return;
+  end if;
+  if v_max = 0 then
+    o_capped := true;
+    return;
+  end if;
+  select p.after_rank, p.after_run_at, p.after_id into v_pos_rank, v_pos_run, v_pos_id
+  from ripresa.flow_rates_release as p where p.held_by = p_key;
+  -- The head, from the first.
+  v_hmax := least(v_head, v_max / 2);
+  if v_hmax > 0 then
+    for t in
+      select h.id, h.claim_rank, h.run_at from ripresa.tasks as h
+      where h.state = 'held' and h.held_by = p_key
+      order by h.claim_rank, h.run_at, h.id
+      limit v_hmax + 1
+    loop
+      if v_read >= v_hmax or cardinality(o_items) >= p_room then
+        v_more := true;
+        exit;
+      end if;
+      o_work := o_work + 1;
+      v_read := v_read + 1;
+      v_from_rank := t.claim_rank;
+      v_from_run := t.run_at;
+      v_from_id := t.id;
+      continue when not p_clear and exists (select 1 from ripresa.tick_deferrals as d
+                                            where d.job = 40 and d.task_id = t.id);
+      select h.run_at, h.id, null::text into v_item from ripresa.tasks as h
+      where h.id = t.id and h.state = 'held' and h.held_by = p_key
+      for no key update skip locked;
+      if found then
+        o_items := o_items || v_item;
+      end if;
+    end loop;
+    if not v_more then
+      -- The head reached the last task: no frontier to keep.
+      if v_pos_id is not null then
+        delete from ripresa.flow_rates_release as p where p.held_by = p_key;
+        o_work := o_work + 1;
+      end if;
+      return;
+    end if;
+    if cardinality(o_items) >= p_room then
+      -- Room filled within the head: the frontier stays where it is.
+      return;
+    end if;
+    v_more := false;
+  else
+    v_more := true;
+  end if;
+  -- The frontier: on from the saved position when it is past the head's last.
+  if v_pos_id is not null and (v_pos_rank, v_pos_run, v_pos_id) > (v_from_rank, v_from_run, v_from_id) then
+    v_from_rank := v_pos_rank;
+    v_from_run := v_pos_run;
+    v_from_id := v_pos_id;
+  end if;
+  for t in
+    select h.id, h.claim_rank, h.run_at from ripresa.tasks as h
+    where h.state = 'held' and h.held_by = p_key
+      and (h.claim_rank, h.run_at, h.id) > (v_from_rank, v_from_run, v_from_id)
+    order by h.claim_rank, h.run_at, h.id
+    limit v_max - v_read + 1
+  loop
+    if v_read >= v_max or cardinality(o_items) >= p_room then
+      -- The look-ahead: a task after the last examined.
+      v_more := true;
+      o_capped := v_read >= v_max and cardinality(o_items) < p_room;
+      exit;
+    end if;
+    o_work := o_work + 1;
+    v_read := v_read + 1;
+    v_from_rank := t.claim_rank;
+    v_from_run := t.run_at;
+    v_from_id := t.id;
+    v_last_id := t.id;
+    v_moved := true;
+    continue when not p_clear and exists (select 1 from ripresa.tick_deferrals as d
+                                          where d.job = 40 and d.task_id = t.id);
+    select h.run_at, h.id, null::text into v_item from ripresa.tasks as h
+    where h.id = t.id and h.state = 'held' and h.held_by = p_key
+    for no key update skip locked;
+    if found then
+      o_items := o_items || v_item;
+    end if;
+  end loop;
+  if v_more then
+    -- Cut by the room or the window: the next visit goes on after the last task examined.
+    if v_moved and v_last_id is distinct from v_pos_id then
+      insert into ripresa.flow_rates_release as p (held_by, after_rank, after_run_at, after_id)
+      values (p_key, v_from_rank, v_from_run, v_from_id)
+      on conflict (held_by) do update
+      set after_rank = excluded.after_rank, after_run_at = excluded.after_run_at, after_id = excluded.after_id;
+      o_work := o_work + 1;
+    end if;
+  elsif v_pos_id is not null then
+    -- The frontier reached the last task: the next round starts behind the head.
+    delete from ripresa.flow_rates_release as p where p.held_by = p_key;
+    o_work := o_work + 1;
+  end if;
+end $$;
+
 -- Where the sweep of the release positions stopped (flow_rates_release_sweep): the last held_by it
 -- examined, NULL to start from the first.
 alter table ripresa.flow_sweep add column rates_release_after bigint;

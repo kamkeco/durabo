@@ -701,6 +701,21 @@ begin
           -- Tokens minus owed rows minus admitted tasks: a limit past the payment's bound keeps
           -- its tokens beside its debts, which its next claims pay (review 3's V1).
           v_room := ripresa.flow_room(v_key, 500);
+          -- Its held tasks up to the room, by the limit's charged, resumable frontier (round 10,
+          -- flow_limit_window: the old `limit room ... skip locked` read past every locked task,
+          -- uncharged): every task examined costs 1. Cut by the allowance as the pass's first limit
+          -- with nothing taken (all it examined locked or deferred), it is passed over until the
+          -- next round, its frontier kept; cut otherwise, the next pass or call goes on from it.
+          if v_room > 0 then
+            select * into v_win from ripresa.flow_limit_window(v_key, v_room, v_left, v_clear);
+            v_left := v_left - v_win.o_work;
+            v_items := v_items || v_win.o_items;
+            exit when v_win.o_capped and (cardinality(v_win.o_items) > 0 or not v_first);
+            if v_win.o_capped then
+              v_after := v_key;
+            end if;
+          end if;
+          v_room := 0;
         elsif exists (select 1 from ripresa.flow_rates as r where r.id = v_key and r.shard = 0) then
           -- A rate bucket (path 3, design section 3): its tasks are admitted by its own joint
           -- admission, here when it has no due time (a task held while the job cleared held_due:
@@ -763,19 +778,6 @@ begin
             end if;
             v_room := 0;
           end if;
-        end if;
-        v_room := least(v_room, v_left);
-        if v_room > 0 then
-          v_n := cardinality(v_items);
-          v_items := v_items || array(
-            select row(h.run_at, h.id, null)::ripresa.tick_item from ripresa.tasks as h
-            where h.state = 'held' and h.held_by = v_key
-              and (v_clear or (select d.task_id from ripresa.tick_deferrals as d
-                               where d.job = 40 and d.task_id = h.id) is null)
-            order by h.claim_rank, h.run_at, h.id
-            limit v_room
-            for no key update skip locked);
-          v_left := v_left - (cardinality(v_items) - v_n);
         end if;
         -- A limit that spent what was left is visited again by the next pass.
         exit when v_left <= 0;
