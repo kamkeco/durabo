@@ -137,13 +137,20 @@ create table ripresa.version_drains (
 alter table ripresa.queues add column drains int not null default 0 check (drains >= 0);
 
 -- A routing key's live tasks in the states that tasks_ready and the running set don't hold, each
--- state's range in id (enqueue) order: drain_status's exact check probes each range's head, and the
--- version inventory (versioning.md section 2.5, E11's next round) counts them. Only transitions into
--- these states add an entry: a delayed enqueue, a sleep, a retry with a backoff, a wait, a
+-- state's range in id order (UUIDv7: only roughly enqueue order, its bits after the millisecond
+-- random and the clock able to step back, so a head is the lowest id, roughly the earliest
+-- enqueued): drain_status's exact check probes each range's head, and the
+-- version inventory (versioning.md section 2.5, 860_inventory.sql) counts them. An entry is added by
+-- a transition into these states: a delayed enqueue, a sleep, a retry with a backoff, a wait, a
 -- quarantine, and a hold, flow control's included (an immediate enqueue held, or a ready task a claim
--- parks, when its queue or key has no free slot). Completions, renewals, and claims and immediate
--- enqueues that flow control doesn't hold never touch it. The bench gate measures each kind:
--- enqueue_delayed_buffers, sleep_buffers, enqueue_held_buffers and claim_park_buffers.
+-- parks, when its queue or key has no free slot), and by a non-HOT update of a task that stays in one
+-- of them (as for every index on tasks). Completions, renewals, and claims and immediate enqueues that
+-- flow control doesn't hold add no entry for the row they complete, renew or claim; finalizing a
+-- child (a completion, or a claim rejecting a deadline-expired child) also writes its parent, which
+-- adds one when it quarantines a waiting parent or updates a held, waiting or quarantined parent
+-- non-HOT (E11 engine round 1b review, S2). The bench gate measures representative scheduled and
+-- held inserts and updates (enqueue_delayed_buffers, sleep_buffers, enqueue_held_buffers,
+-- claim_park_buffers); retries, waits and quarantines pay the same one entry, unmeasured.
 create index tasks_versions on ripresa.tasks (queue, task, handler_version, state, id)
   where state in ('scheduled', 'held', 'waiting', 'quarantined');
 

@@ -4,6 +4,7 @@
     "t1": {
       "state": "succeeded",
       "epoch": 2,
+      "losses": 1,
       "payload": {"empty_array":[],"empty_object":{},"empty_string":"","false":false,"list":[null,{"x":null}],"present_null":null,"zero":0},
       "result": {"copy":{"empty_array":[],"empty_object":{},"empty_string":"","false":false,"list":[null,{"x":null}],"present_null":null,"zero":0},"nothing":null},
       "error": {"message":"the lease expired before the attempt finished","type":"lease_expired"},

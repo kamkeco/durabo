@@ -82,7 +82,7 @@ test.describe('python sdk: leases', () => {
 
     // s1 completed before the crash: its checkpoint is replayed, never re-run.
     expect(await fxSummary(fx, id)).toEqual(RESUMED);
-    expect(await taskRow(db, id)).toMatchObject({ failures: 1, result: { ok: true, epoch: 2 } });
+    expect(await taskRow(db, id)).toMatchObject({ failures: 0, losses: 1, result: { ok: true, epoch: 2 } });
   });
 
   // Not a test of lease timing: its property is that the worker reconnects and keeps its lease, so
@@ -158,7 +158,7 @@ test.describe('python sdk: leases', () => {
     // The engine reaps the expired lease and the same worker runs the task again from s1's checkpoint.
     await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('succeeded');
     expect(await fxSummary(fx, id)).toEqual({ ...RESUMED, 's2/cancelled@1': 1 });
-    expect(await taskRow(db, id)).toMatchObject({ failures: 1, result: { ok: true, epoch: 2 } });
+    expect(await taskRow(db, id)).toMatchObject({ failures: 0, losses: 1, result: { ok: true, epoch: 2 } });
   });
 
   test('SIGSTOP past the lease, then SIGCONT: the paused worker writes nothing after the takeover', { timeout: 90_000 }, async ({ db, fx, python }) => {

@@ -198,6 +198,7 @@ const QUEUE_OPTIONS: Record<string, [string[], string[]]> = {
   paused: [['false', 'false', 'true'], ['"yes"', '1']],
   retention_ms: [['0', '1000', '604800000', '3153600000000'], ['-1', '3153600000001', '1e300']],
   default_max_attempts: [['1', '3', '1000'], ['0', '1001']],
+  default_max_losses: [['1', '10', '1000'], ['0', '1001', '2.5']],
   default_lease_ms: [['1000', '30000', '3600000'], ['999', '3600001']],
 };
 
@@ -522,11 +523,15 @@ test('seeded: whatever the engine accepts, claims, transitions and tick process'
   await e.setNow('2200-01-01T00:00:00Z');
   for (let round = 0; round < 20 && (await drainRound()); round++);
 
-  const left = await e.query<{ id: string; state: string; run_at: Date }>(
-    `select id, state, run_at from ripresa.tasks
+  // A task that kept losing its lease in the random phase is quarantined by its recovery budget
+  // (revised OI-14), as intended; those aren't stuck either.
+  const left = await e.query<{ id: string; state: string; run_at: Date; error_type: string | null }>(
+    `select id, state, run_at, error ->> 'type' as error_type from ripresa.tasks
      where state not in ('succeeded', 'failed', 'cancelled') and run_at <= '2200-01-01 00:00:00+00'`,
   );
-  const stuck = left.filter((t) => !(t.state === 'quarantined' && quarantinedByUs.has(t.id)));
+  const stuck = left
+    .filter((t) => !(t.state === 'quarantined' && (quarantinedByUs.has(t.id) || t.error_type === 'recovery_budget_exhausted')))
+    .map(({ error_type: _, ...t }) => t);
   expect({ seed, stuck }).toEqual({ seed, stuck: [] });
   const health = await e.one(
     `select (select count(*) from ripresa.maintenance_errors) as maintenance_errors,

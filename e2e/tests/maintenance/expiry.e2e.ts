@@ -78,18 +78,18 @@ test.describe('retention fixed when a task finishes (E17)', () => {
     ms = await retention();
     expect(await e.claim('q')).toEqual([]);
     await check('claim past a deadline', id, 'failed', ms);
-    // tick's deadlines job (420), the reaper (410: a lost lease with no attempt left) and an
-    // enforced cancellation (410).
+    // tick's deadlines job (420), the reaper (410: a lost lease past the total deadline; a lost lease
+    // alone retries, revised OI-14) and an enforced cancellation (410).
     id = await e.enqueue('q', 'job', 'deadlines', { delay_ms: 60_000, deadlines: { total_ms: 1000 } });
     await e.advance(2000);
     ms = await retention();
     expect((await e.tick()).report.deadlines).toMatchObject({ failed: 1 });
     await check('deadlines', id, 'failed', ms);
-    id = await e.enqueue('q', 'job', 'reaped', { max_attempts: 1 });
+    id = await e.enqueue('q', 'job', 'reaped', { max_attempts: 1, deadlines: { total_ms: 1000 } });
     await claim('q', 1000);
     await e.advance(2000);
     ms = await retention();
-    expect((await e.tick()).report.running).toMatchObject({ reaped: 1 });
+    expect((await e.tick()).report.running).toMatchObject({ deadline_total: 1 });
     await check('reaper', id, 'failed', ms);
     // The cancellation is due a lease after the request; a renewal keeps the lease live past it.
     id = await e.enqueue('q', 'job', 'enforced');

@@ -86,8 +86,9 @@ test.describe("a final transition takes its queue's retention as its call sees i
   test('the deadlines, running and cascade jobs, the last cancelling a child a timed-out wait abandoned', async ({ db, sessions }) => {
     const e = await Engine.open(db);
     await e.putQueue('q', { retention_ms: OLD });
-    // A running task whose lease runs out on its last attempt, a ready one past its total deadline.
-    const lost = await e.enqueue('q', 'job', {}, { max_attempts: 1 });
+    // A running task whose lease and total deadline run out (a lost lease alone retries, revised
+    // OI-14), a ready one past its total deadline.
+    const lost = await e.enqueue('q', 'job', {}, { max_attempts: 1, deadlines: { total_ms: 1_000 } });
     expect((await e.claimOne('q', { caps: CAPS, leaseMs: 1_000 })).task_id).toBe(lost);
     const late = await e.enqueue('q', 'job', {}, { deadlines: { total_ms: 1_000 } });
     await e.enqueue('p', 'parent', {});

@@ -102,6 +102,10 @@ const MATRIX: Record<string, Role[]> = {
   'drain_version(text,text,integer,jsonb)': ['administrator'],
   'undrain_version(text,text,integer,jsonb)': ['administrator'],
   'drain_status(text,text,integer)': ['administrator'],
+  // The version inventory is an operator read: counts and ids, no values.
+  'version_inventory(text,integer,jsonb,integer)': ['observer', 'administrator'],
+  // The export returns payloads, values and results: the observer's, never the administrator's alone.
+  'export_page(jsonb,jsonb,integer)': ['observer'],
   // E18 (observability): the scrape and the demand read (decided: observer and administrator).
   'metrics(text,boolean,boolean)': ['observer', 'administrator'],
   'demand(text,integer)': ['observer', 'administrator'],
@@ -252,7 +256,7 @@ test('roles reach the engine only through their functions, and the audit names w
       "select actor, on_behalf_of, action, details from ripresa.audit where action <> 'configure_grants' order by at, id",
     );
     expect(audit).toEqual([
-      { actor: roles.administrator, on_behalf_of: 'alice', action: 'resume', details: { from: 'failed', reason: 'rerun', failures: 1, epoch: 1 } },
+      { actor: roles.administrator, on_behalf_of: 'alice', action: 'resume', details: { from: 'failed', reason: 'rerun', failures: 1, losses: 0, epoch: 1 } },
       { actor: roles.administrator, on_behalf_of: null, action: 'cancel', details: { from: 'ready', status: 'cancelled', reason: 'wrong order' } },
       { actor: roles.administrator, on_behalf_of: 'bob', action: 'put_queue', details: { queue: 'q', changes: { paused: { from: false, to: true } } } },
     ]);

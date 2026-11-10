@@ -5,6 +5,7 @@
       "state": "cancelled",
       "epoch": 1,
       "failures": 0,
+      "losses": 0,
       "cancel_requested": true,
       "payload": null,
       "result": null,

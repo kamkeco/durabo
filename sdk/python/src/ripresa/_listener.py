@@ -36,8 +36,11 @@ from psycopg.conninfo import conninfo_to_dict
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
+from . import _faults
+from ._clock import REAL, Clock, sync_fake_now
 from ._conn import PROTOCOL, READ_COMMITTED, log
 from ._dberrors import no_answer_code
+from ._errors import NotATestInstall
 from ._failure import describe
 from ._hello import CLIENT, HELLO, mismatch
 from ._sql import (
@@ -139,7 +142,10 @@ class Listener:
     """The listener of one worker process; see the module's docstring. ``fetch`` runs a statement
     on the worker's pool."""
 
-    def __init__(self, dsn: str, work: list[dict[str, Any]], fetch: Fetch, worker_id: uuid.UUID) -> None:
+    def __init__(
+        self, dsn: str, work: list[dict[str, Any]], fetch: Fetch, worker_id: uuid.UUID, clock: Clock = REAL
+    ) -> None:
+        self.clock = clock  # the app's: its session's engine calls see its time (``_clock.py``)
         self.dsn = dsn
         self.kwargs = listener_kwargs(dsn)
         self.work = work  # the claimable set, exactly what the claims pass (p_work)
@@ -249,10 +255,12 @@ class Listener:
             for channel in [*self.shards, self.ping_channel]:
                 self._halted()
                 await self._call(sql.SQL("LISTEN {}").format(sql.Identifier(channel)), None, rows=False)
-        except Exception as exc:  # noqa: BLE001 - nothing was armed yet: drop it and try again later
+        except Exception as exc:
             await self._drop()
             if isinstance(exc, _Halted):
                 return False
+            if isinstance(exc, NotATestInstall):
+                raise  # a virtual clock on a database that isn't a test install: the worker stops (PY16-B2)
             refused = mismatch(exc)
             if refused is not None:
                 raise refused from None
@@ -308,7 +316,7 @@ class Listener:
             raise ListenerTimeout("the listener isn't connected")
         await self._pause()
         with untracked():
-            call = asyncio.ensure_future(_execute(conn, query, params, rows))
+            call = asyncio.ensure_future(_execute(conn, query, params, rows, self.clock))
         call.add_done_callback(_retrieved)
         try:
             done, _ = await asyncio.wait({call}, timeout=CALL_TIMEOUT)
@@ -745,8 +753,11 @@ class Listener:
 
 
 async def _execute(
-    conn: psycopg.AsyncConnection[Any], query: Any, params: tuple[Any, ...] | None, rows: bool
+    conn: psycopg.AsyncConnection[Any], query: Any, params: tuple[Any, ...] | None, rows: bool, clock: Clock = REAL
 ) -> list[dict[str, Any]]:
+    await sync_fake_now(clock, conn)  # nothing with the real clock
+    if _faults.ARMED is not None:
+        await _faults.fire("listener.dropped")  # the session's call fails as on a lost connection
     async with conn.cursor(row_factory=dict_row) as cur:
         await cur.execute(query, params)
         return await cur.fetchall() if rows else []

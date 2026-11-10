@@ -10,6 +10,9 @@ create table ripresa.queues (
     check (retention_ms between 0 and 3153600000000),
   default_max_attempts int not null default 5
     check (default_max_attempts between 1 and 1000),
+  -- The recovery budget a task gets at enqueue (revised OI-14): how many lost leases it survives.
+  default_max_losses int not null default 10
+    check (default_max_losses between 1 and 1000),
   default_retry jsonb not null
     default '{"kind": "exponential", "base_ms": 1000, "factor": 2, "max_ms": 300000, "jitter": 0.1}',
   default_lease_ms int not null default 30000
@@ -72,8 +75,15 @@ create table ripresa.tasks (
   retry jsonb not null,
   -- Claims so far: the fencing token.
   epoch bigint not null default 0 check (epoch >= 0),
-  -- Failed attempts and lost leases: the only things that use up attempts.
+  -- Failed attempts since the last reset: the only thing that uses up attempts (max_attempts).
   failures int not null default 0 check (failures >= 0),
+  -- The recovery budget (revised OI-14): lost leases since the last reset, against max_losses,
+  -- snapshotted at enqueue from the queue's default_max_losses. A lost lease is never a failure.
+  losses int not null default 0 check (losses >= 0),
+  max_losses int not null default 10 check (max_losses between 1 and 1000),
+  -- The epoch at the last reset of both counters (resume, continue_as_new; 0 before any): failures
+  -- and losses count the failed and lost attempts above it (I5).
+  reset_epoch bigint not null default 0 check (reset_epoch >= 0),
   -- The run: 1 for a new task, one more at each continue_as_new, which starts a fresh history.
   -- Nothing else changes it (retries, lost leases and resume keep it). The claim returns it, so an
   -- SDK's idempotency keys tell the runs apart (contract section 6).

@@ -121,7 +121,7 @@ E06 adds (contract section "Waits, mailboxes and child workflows (E06)", on `mai
 | Point | Where |
 |---|---|
 | Signatures and statuses of the E08, E09 and E11 functions (E06's are in §6) | E08, E09, E11 |
-| The recovery budget (`losses`, `max_losses`, `reset_epoch`): decided, a planned follow-up | OI-14 |
+| The recovery budget (`losses`, `max_losses`, `reset_epoch`; `put_queue`'s `default_max_losses`; `task`'s `losses` and `max_losses`): built (`ws/oi14`), contract §2 and §5 | OI-14 |
 | `renew` answering `busy` for a row another transaction holds, instead of waiting: decided, the engine's next round | §5 |
 | The reserved `ripresa:` key and `ripresa-` header prefixes at every producer ingress: decided, built for `enqueue`'s key on `ws/schedules` | §3 |
 | Wake-ups by idle arming (producers notify a shard only while one of its workers is armed): decided, round 3, after `ws/notify-security` merges; needs its TLA+ model with a broken variant per requirement before the SQL | ADR 0004 |

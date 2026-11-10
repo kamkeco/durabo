@@ -5,6 +5,7 @@
       "state": "succeeded",
       "epoch": 2,
       "failures": 1,
+      "losses": 0,
       "payload": {"amount":4242424242,"card":"s3cr3t-4242-4242"},
       "result": {"booked":"s3cr3t-result"},
       "error": {"message":"try again: err0r-s33d","type":"Flaky"},

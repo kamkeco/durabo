@@ -6,7 +6,7 @@
 create view ripresa.cli_task_rows as
   select t.id, t.queue, t.task, t.state, t.handler_version, t.priority, t.run_at, t.claim_rank,
          t.enqueued_at, t.started_at, t.finished_at, t.epoch, t.failures, t.max_attempts,
-         t.cancel_requested, t.parent_id, t.error ->> 'type' as error_type, t.worker_id, false as moved
+         t.cancel_requested, t.parent_id, t.error ->> 'type' as error_type, t.worker_id, t.losses, false as moved
   from ripresa.tasks as t;
 
 -- Finished tasks as a page shows them, over both finished tables (E17, P1; L2-B2r, item 2). The
@@ -16,12 +16,12 @@ create view ripresa.cli_task_rows as
 create view ripresa.cli_finished_rows as
   select t.id, t.queue, t.task, t.state, t.handler_version, t.priority, t.run_at, t.claim_rank,
          t.enqueued_at, t.started_at, t.finished_at, t.epoch, t.failures, t.max_attempts,
-         t.cancel_requested, t.parent_id, t.error ->> 'type' as error_type, t.worker_id, true as moved
+         t.cancel_requested, t.parent_id, t.error ->> 'type' as error_type, t.worker_id, t.losses, true as moved
   from ripresa.finished as t
   union all
   select t.id, t.queue, t.task, t.state, t.handler_version, t.priority, t.run_at, t.claim_rank,
          t.enqueued_at, t.started_at, t.finished_at, t.epoch, t.failures, t.max_attempts,
-         t.cancel_requested, t.parent_id, t.error ->> 'type' as error_type, t.worker_id, true as moved
+         t.cancel_requested, t.parent_id, t.error ->> 'type' as error_type, t.worker_id, t.losses, true as moved
   from ripresa.finished_overflow as t;
 
 -- Every task, live and finished: listings by id and a parent's children by (parent_id, id) merge
@@ -323,7 +323,7 @@ begin
         'task_id', r.id, 'queue', r.queue, 'task', r.task, 'state', r.state, 'version', r.handler_version,
         'priority', r.priority, 'run_at', ripresa.iso(r.run_at), 'enqueued_at', ripresa.iso(r.enqueued_at),
         'started_at', ripresa.iso(r.started_at), 'finished_at', ripresa.iso(r.finished_at), 'epoch', r.epoch,
-        'failures', r.failures, 'max_attempts', r.max_attempts, 'cancel_requested', r.cancel_requested,
+        'failures', r.failures, 'max_attempts', r.max_attempts, 'losses', r.losses, 'cancel_requested', r.cancel_requested,
         'parent_id', r.parent_id, 'error_type', r.error_type);
       v_n := v_n + 1;
     end if;

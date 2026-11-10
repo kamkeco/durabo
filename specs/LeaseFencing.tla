@@ -115,6 +115,7 @@ EXTENDS Integers, FiniteSets
 CONSTANTS
     Tasks,        \* task ids
     MaxAttempts,  \* max_attempts of every task
+    MaxLosses,    \* max_losses of every task: the recovery budget (OI-14)
     MaxSuspends,  \* bound on successful releases and sleeps, all tasks together
     MaxRenews,    \* bound on successful renewals without a pending cancellation
     Seqs,         \* checkpoint sequence numbers a handler may write
@@ -124,6 +125,7 @@ CONSTANTS
     Variant
 
 ASSUME MaxAttempts \in Nat \ {0}
+ASSUME MaxLosses \in Nat \ {0}
 ASSUME MaxSuspends \in Nat /\ MaxRenews \in Nat
 ASSUME Seqs \subseteq Nat \ {0}
 ASSUME LeaseLen \in Nat /\ LeaseLen >= 2
@@ -136,7 +138,8 @@ ASSUME Variant \in {"snapshots", "snapshotread"} => ~Jumps
 VARIABLES
     state,       \* state[t]: the task's state
     epoch,       \* epoch[t]: claims so far, the fencing token
-    failures,    \* failures[t]: failed attempts and lost leases
+    failures,    \* failures[t]: failed attempts
+    losses,      \* losses[t]: lost leases, the recovery budget (revised OI-14)
     runIn,       \* runIn[t]: time until run_at (meaningful while scheduled)
     lease,       \* lease[t]: time left on the lease row; -1 no row, 0 expired
     cancelReq,   \* cancelReq[t]: cancel_requested
@@ -151,7 +154,8 @@ VARIABLES
     staleWrite,  \* ghost: a transition was committed by a handler that wasn't live
     lateCommit,  \* ghost: a call that started after its lease expired committed
     expiredSeen, \* ghost: expiredSeen[t], the current attempt's lease has expired
-    forced,      \* ghost: forced[t], tick enforced a cancellation (T23)
+    forced,      \* ghost: forced[t], how tick ended a cancellation: "enforced"
+                 \* (T23), "reaped" (T17 found the lease lost, uncharged) or "no"
     resp,        \* resp[t][e]: the response record of attempt e (OI-15): the
                  \* operation of the call that ended it, or "none"
     expiredCommit, \* ghost: a call committed although fence_now, sampled
@@ -159,16 +163,21 @@ VARIABLES
     badReply     \* ghost: a call that failed the fence got an answer other
                  \* than lease_lost, or the recorded one for an exact repeat
 
-vars == <<state, epoch, failures, runIn, lease, cancelReq, graceIn, attempt,
+vars == <<state, epoch, failures, losses, runIn, lease, cancelReq, graceIn, attempt,
           lock, ckpt, pc, suspends, renews, badCkpt, staleWrite, lateCommit,
           expiredSeen, forced, resp, expiredCommit, badReply>>
 
-MaxEpoch == MaxAttempts + MaxSuspends
+\* At most MaxAttempts - 1 failures and MaxLosses - 1 losses before the
+\* attempt that ends the task (or quarantines it), besides the suspensions.
+MaxEpoch == MaxAttempts + MaxLosses - 1 + MaxSuspends
 Epochs == 1..MaxEpoch
 Conns == {"main", "renewer"}
 Calls == Tasks \X Epochs \X Conns
 Terminal == {"succeeded", "failed", "cancelled"}
-States == {"scheduled", "ready", "running"} \union Terminal
+\* Quarantined is where an exhausted recovery budget parks a task: not final
+\* (an administrator may resume it), but nothing in this model leaves it.
+Ended == Terminal \union {"quarantined"}
+States == {"scheduled", "ready", "running"} \union Ended
 Outcomes == {"none", "running", "succeeded", "failed", "lost",
              "released", "suspended", "cancelled"}
 MainOps == {"ckpt", "complete", "fail", "suspend", "ack"}
@@ -199,6 +208,7 @@ TypeOK ==
     /\ state \in [Tasks -> States]
     /\ epoch \in [Tasks -> 0..MaxEpoch]
     /\ failures \in [Tasks -> 0..MaxAttempts]
+    /\ losses \in [Tasks -> 0..MaxLosses]
     /\ runIn \in [Tasks -> 0..MaxDelay]
     /\ lease \in [Tasks -> NoLease..LeaseLen]
     /\ cancelReq \in [Tasks -> BOOLEAN]
@@ -213,7 +223,7 @@ TypeOK ==
     /\ renews \in 0..MaxRenews
     /\ badCkpt \in BOOLEAN /\ staleWrite \in BOOLEAN /\ lateCommit \in BOOLEAN
     /\ expiredSeen \in [Tasks -> BOOLEAN]
-    /\ forced \in [Tasks -> BOOLEAN]
+    /\ forced \in [Tasks -> {"no", "enforced", "reaped"}]
     /\ resp \in [Tasks -> [Epochs -> EndOps \union {"none"}]]
     /\ expiredCommit \in BOOLEAN /\ badReply \in BOOLEAN
 
@@ -223,6 +233,7 @@ Init ==                                                 \* T01 enqueue
     /\ \A t \in Tasks : (state[t] = "ready") <=> (runIn[t] = 0)
     /\ epoch = [t \in Tasks |-> 0]
     /\ failures = [t \in Tasks |-> 0]
+    /\ losses = [t \in Tasks |-> 0]
     /\ lease = [t \in Tasks |-> NoLease]
     /\ cancelReq = [t \in Tasks |-> FALSE]
     /\ graceIn = [t \in Tasks |-> 0]
@@ -234,7 +245,7 @@ Init ==                                                 \* T01 enqueue
     /\ renews = 0
     /\ badCkpt = FALSE /\ staleWrite = FALSE /\ lateCommit = FALSE
     /\ expiredSeen = [t \in Tasks |-> FALSE]
-    /\ forced = [t \in Tasks |-> FALSE]
+    /\ forced = [t \in Tasks |-> "no"]
     /\ resp = [t \in Tasks |-> [e \in Epochs |-> "none"]]
     /\ expiredCommit = FALSE /\ badReply = FALSE
 
@@ -277,7 +288,7 @@ Leave(t, s, d) ==
     /\ cancelReq' = [cancelReq EXCEPT ![t] = FALSE]
     /\ graceIn' = [graceIn EXCEPT ![t] = 0]
 
-\* Where a failed or lost attempt leaves the task (T06, T07, T17), as
+\* Where a failed attempt leaves the task (T06, T07), as
 \* <<state, delay>>: cancelled when cancellation is pending (OI-1), a retry
 \* while the budget lasts (at once, or after a delay), otherwise failed.
 AfterFailure(t, retryable) ==
@@ -303,7 +314,7 @@ Tick ==
     /\ pc' = IF Snapshots THEN [x \in Calls |-> IF InFlight(x) THEN [pc[x] EXCEPT !.snap = Dec(@)]
                                                 ELSE pc[x]]
             ELSE pc
-    /\ UNCHANGED <<state, epoch, failures, cancelReq, attempt, lock, ckpt,
+    /\ UNCHANGED <<state, epoch, failures, losses, cancelReq, attempt, lock, ckpt,
                    suspends, renews, badCkpt, staleWrite, lateCommit, forced, resp, expiredCommit, badReply>>
 
 \* A backward jump: any running timer moves back up.
@@ -319,7 +330,7 @@ BackJump ==
          \/ /\ cancelReq[t] /\ graceIn[t] < LeaseLen
             /\ \E v \in (graceIn[t] + 1)..LeaseLen : graceIn' = [graceIn EXCEPT ![t] = v]
             /\ UNCHANGED <<lease, runIn>>
-    /\ UNCHANGED <<state, epoch, failures, cancelReq, attempt, lock, ckpt, pc,
+    /\ UNCHANGED <<state, epoch, failures, losses, cancelReq, attempt, lock, ckpt, pc,
                    suspends, renews, badCkpt, staleWrite, lateCommit,
                    expiredSeen, forced, resp, expiredCommit, badReply>>
 
@@ -330,7 +341,7 @@ BackJump ==
 Promote(t) ==               \* T02: run_at <= fence_now
     /\ state[t] = "scheduled" /\ runIn[t] = 0 /\ lock[t] = Free
     /\ state' = [state EXCEPT ![t] = "ready"]
-    /\ UNCHANGED <<epoch, failures, runIn, lease, cancelReq, graceIn, attempt,
+    /\ UNCHANGED <<epoch, failures, losses, runIn, lease, cancelReq, graceIn, attempt,
                    lock, ckpt, pc, suspends, renews, badCkpt, staleWrite,
                    lateCommit, expiredSeen, forced, resp, expiredCommit, badReply>>
 
@@ -343,39 +354,53 @@ Claim(t) ==                 \* T03: epoch + 1, a new attempt, lease fence_now + 
          /\ lease' = [lease EXCEPT ![t] = LeaseLen]
          /\ expiredSeen' = [expiredSeen EXCEPT ![t] = FALSE]
          /\ pc' = [Touch(pc, t) EXCEPT ![<<t, e, "main">>] = Idle, ![<<t, e, "renewer">>] = Idle]
-    /\ UNCHANGED <<failures, runIn, cancelReq, graceIn, lock, ckpt, suspends,
+    /\ UNCHANGED <<failures, losses, runIn, cancelReq, graceIn, lock, ckpt, suspends,
                    renews, badCkpt, staleWrite, lateCommit, forced, resp, expiredCommit, badReply>>
 
-Reap(t) ==                  \* T17: a lost lease counts as a failure
+\* T17, the recovery budget (revised OI-14): the attempt ends lost, never a
+\* failure. A requested cancellation ends the task cancelled, charging
+\* nothing; otherwise one loss, then a recovery retry (at once or after the
+\* recovery backoff, whatever the handler's policy) while losses remain,
+\* else quarantined (recovery_budget_exhausted). The model has no total
+\* deadline, the precedence's middle branch.
+Reap(t) ==
     /\ state[t] = "running" /\ lease[t] = 0 /\ lock[t] = Free
     /\ attempt' = [attempt EXCEPT ![t][epoch[t]] = "lost"]
-    /\ failures' = [failures EXCEPT ![t] = @ + 1]
-    /\ \E sd \in AfterFailure(t, TRUE) : Leave(t, sd[1], sd[2])
+    /\ IF cancelReq[t]
+       THEN /\ Leave(t, "cancelled", 0)
+            /\ forced' = [forced EXCEPT ![t] = "reaped"]
+            /\ UNCHANGED losses
+       ELSE /\ losses' = [losses EXCEPT ![t] = @ + 1]
+            /\ UNCHANGED forced
+            /\ IF losses[t] + 1 < MaxLosses
+               THEN \E sd \in {<<"ready", 0>>} \union {<<"scheduled", d>> : d \in 1..MaxDelay} :
+                      Leave(t, sd[1], sd[2])
+               ELSE Leave(t, "quarantined", 0)
     /\ pc' = Touch(pc, t)
-    /\ UNCHANGED <<epoch, lock, ckpt, suspends, renews, badCkpt, staleWrite,
-                   lateCommit, expiredSeen, forced, resp, expiredCommit, badReply>>
+    /\ UNCHANGED <<epoch, failures, lock, ckpt, suspends, renews, badCkpt, staleWrite,
+                   lateCommit, expiredSeen, resp, expiredCommit, badReply>>
 
 ForceCancel(t) ==           \* T23: one lease after the request, renewed or not
     /\ Variant # "noforce"
     /\ state[t] = "running" /\ cancelReq[t] /\ graceIn[t] = 0 /\ lock[t] = Free
     /\ attempt' = [attempt EXCEPT ![t][epoch[t]] = "cancelled"]
     /\ Leave(t, "cancelled", 0)
-    /\ forced' = [forced EXCEPT ![t] = TRUE]
+    /\ forced' = [forced EXCEPT ![t] = "enforced"]
     /\ pc' = Touch(pc, t)
-    /\ UNCHANGED <<epoch, failures, lock, ckpt, suspends, renews, badCkpt,
+    /\ UNCHANGED <<epoch, failures, losses, lock, ckpt, suspends, renews, badCkpt,
                    staleWrite, lateCommit, expiredSeen, resp, expiredCommit, badReply>>
 
 CancelNow(t) ==             \* T14
     /\ state[t] \in {"scheduled", "ready"} /\ lock[t] = Free
     /\ Leave(t, "cancelled", 0)
-    /\ UNCHANGED <<epoch, failures, attempt, lock, ckpt, pc, suspends, renews,
+    /\ UNCHANGED <<epoch, failures, losses, attempt, lock, ckpt, pc, suspends, renews,
                    badCkpt, staleWrite, lateCommit, expiredSeen, forced, resp, expiredCommit, badReply>>
 
 RequestCancel(t) ==         \* T15: cancel_requested_at, once
     /\ state[t] = "running" /\ ~cancelReq[t] /\ lock[t] = Free
     /\ cancelReq' = [cancelReq EXCEPT ![t] = TRUE]
     /\ graceIn' = [graceIn EXCEPT ![t] = LeaseLen]
-    /\ UNCHANGED <<state, epoch, failures, runIn, lease, attempt, lock, ckpt, pc,
+    /\ UNCHANGED <<state, epoch, failures, losses, runIn, lease, attempt, lock, ckpt, pc,
                    suspends, renews, badCkpt, staleWrite, lateCommit,
                    expiredSeen, forced, resp, expiredCommit, badReply>>
 
@@ -400,7 +425,7 @@ Start(c, op, s) ==
                                 rep |-> "no",
                                 snap |-> IF Snapshots THEN lease[c[1]] ELSE 0,
                                 chg |-> FALSE]]
-    /\ UNCHANGED <<state, epoch, failures, runIn, lease, cancelReq, graceIn,
+    /\ UNCHANGED <<state, epoch, failures, losses, runIn, lease, cancelReq, graceIn,
                    attempt, lock, ckpt, suspends, renews, badCkpt, staleWrite,
                    lateCommit, expiredSeen, forced, resp, expiredCommit, badReply>>
 
@@ -409,7 +434,7 @@ StopRenewing(c) ==
     /\ c[3] = "renewer" /\ pc[c].phase = "idle"
     /\ pc[<<c[1], c[2], "main">>].phase = "off"
     /\ pc' = [pc EXCEPT ![c] = Off]
-    /\ UNCHANGED <<state, epoch, failures, runIn, lease, cancelReq, graceIn,
+    /\ UNCHANGED <<state, epoch, failures, losses, runIn, lease, cancelReq, graceIn,
                    attempt, lock, ckpt, suspends, renews, badCkpt, staleWrite,
                    lateCommit, expiredSeen, forced, resp, expiredCommit, badReply>>
 
@@ -421,7 +446,7 @@ Lock(c) ==
     /\ lock[c[1]] = Free
     /\ lock' = [lock EXCEPT ![c[1]] = <<c[2], c[3]>>]
     /\ pc' = [pc EXCEPT ![c].phase = "locked"]
-    /\ UNCHANGED <<state, epoch, failures, runIn, lease, cancelReq, graceIn,
+    /\ UNCHANGED <<state, epoch, failures, losses, runIn, lease, cancelReq, graceIn,
                    attempt, ckpt, suspends, renews, badCkpt, staleWrite,
                    lateCommit, expiredSeen, forced, resp, expiredCommit, badReply>>
 
@@ -446,7 +471,7 @@ Commit(c) ==
     /\ expiredCommit' = (expiredCommit \/ (Live(t, e) /\ lease[t] <= 0))
     /\ staleWrite' = (staleWrite \/ (op # "ckpt" /\ ~Live(t, e)))
     /\ badCkpt' = (badCkpt \/ (op = "ckpt" /\ ckpt[t][s] = 0 /\ ~Live(t, e)))
-    /\ UNCHANGED <<epoch, expiredSeen, forced, badReply>>
+    /\ UNCHANGED <<epoch, losses, expiredSeen, forced, badReply>>
     /\ \/ /\ op = "ckpt"               \* stored, or exists: first write wins
           /\ ckpt' = [ckpt EXCEPT ![t][s] = IF @ = 0 THEN e ELSE @]
           /\ pc' = [pc EXCEPT ![c] = Idle]
@@ -496,7 +521,7 @@ Finish(c) ==
     /\ lock' = [lock EXCEPT ![c[1]] = Free]
     /\ IF SnapshotFails(c)
        THEN /\ pc' = [pc EXCEPT ![c] = Idle]   \* 40001: rolled back; the SDK calls again
-            /\ UNCHANGED <<state, epoch, failures, runIn, lease, cancelReq, graceIn,
+            /\ UNCHANGED <<state, epoch, failures, losses, runIn, lease, cancelReq, graceIn,
                            attempt, ckpt, suspends, renews, badCkpt, staleWrite,
                            lateCommit, expiredSeen, forced, resp, expiredCommit, badReply>>
        ELSE IF Live(c[1], c[2]) /\ ExpiryOK(c)
@@ -505,7 +530,7 @@ Finish(c) ==
        THEN Commit(c)
        ELSE /\ pc' = [pc EXCEPT ![c] = Off]
             /\ badReply' = (badReply \/ (Matches(c) # ExactRepeat(c)))
-            /\ UNCHANGED <<state, epoch, failures, runIn, lease, cancelReq,
+            /\ UNCHANGED <<state, epoch, failures, losses, runIn, lease, cancelReq,
                            graceIn, attempt, ckpt, suspends, renews, badCkpt,
                            staleWrite, lateCommit, expiredSeen, forced, resp,
                            expiredCommit>>
@@ -519,7 +544,7 @@ CheckUnlocked(c) ==
     /\ pc[c].phase = "wait" /\ pc[c].op = "ckpt"
     /\ pc' = [pc EXCEPT ![c] = IF Live(c[1], c[2]) /\ lease[c[1]] > 0
                                 THEN [@ EXCEPT !.phase = "checked"] ELSE Off]
-    /\ UNCHANGED <<state, epoch, failures, runIn, lease, cancelReq, graceIn,
+    /\ UNCHANGED <<state, epoch, failures, losses, runIn, lease, cancelReq, graceIn,
                    attempt, lock, ckpt, suspends, renews, badCkpt, staleWrite,
                    lateCommit, expiredSeen, forced, resp, expiredCommit, badReply>>
 
@@ -538,14 +563,14 @@ InsertUnlocked(c) ==
     /\ lateCommit' = (lateCommit \/ pc[c].late)
     /\ expiredCommit' = (expiredCommit \/ (Live(t, e) /\ lease[t] <= 0))
     /\ pc' = [pc EXCEPT ![c] = Idle]
-    /\ UNCHANGED <<state, epoch, failures, runIn, lease, cancelReq, graceIn,
+    /\ UNCHANGED <<state, epoch, failures, losses, runIn, lease, cancelReq, graceIn,
                    attempt, lock, suspends, renews, staleWrite, expiredSeen,
                    forced, resp, badReply>>
 
 \* Every task is terminal and every connection has stopped: the only
 \* behaviour left is stuttering, said explicitly so that TLC's deadlock check
 \* reports any other state without a successor.
-Done == /\ \A t \in Tasks : state[t] \in Terminal
+Done == /\ \A t \in Tasks : state[t] \in Ended
         /\ \A c \in Calls : pc[c].phase = "off"
 Finished == Done /\ UNCHANGED vars
 
@@ -605,11 +630,15 @@ NoRevival == \A t \in Tasks : expiredSeen[t] /\ state[t] = "running" => lease[t]
 \* I4: only due tasks become ready, so only due tasks run.
 NoRunBeforeDue == \A t \in Tasks : state[t] \in {"ready", "running"} => runIn[t] = 0
 
-\* I5: failures counts failed and lost attempts and nothing else, so release
-\* and sleep never use up a retry.
+\* I5: failures counts failed attempts and losses lost ones, and nothing else,
+\* so release and sleep never use up a retry and a lost lease never uses up an
+\* attempt (revised OI-14). A lease reaped after a cancellation request ends
+\* the task cancelled and isn't charged: its lost attempt is the last one.
 FailuresCountOnlyFailures ==
     \A t \in Tasks :
-        failures[t] = Cardinality({e \in Epochs : attempt[t][e] \in {"failed", "lost"}})
+        /\ failures[t] = Cardinality({e \in Epochs : attempt[t][e] = "failed"})
+        /\ losses[t] = Cardinality({e \in Epochs : attempt[t][e] = "lost"})
+                       - (IF forced[t] = "reaped" THEN 1 ELSE 0)
 
 \* S1-S6 of the state machine, as far as this model has them.
 StatePredicates ==
@@ -618,6 +647,7 @@ StatePredicates ==
         /\ graceIn[t] > 0 => cancelReq[t]
         /\ (lease[t] # NoLease) <=> (state[t] = "running")      \* S4
         /\ state[t] \notin Terminal => failures[t] < MaxAttempts
+        /\ state[t] \notin Ended => losses[t] < MaxLosses
         /\ \A e \in Epochs : (attempt[t][e] = "none") <=> (e > epoch[t])
         /\ \A e \in Epochs, k \in Conns : e > epoch[t] => pc[<<t, e, k>>].phase = "off"
         /\ lock[t] # Free => pc[<<t, lock[t][1], lock[t][2]>>].phase = "locked"
@@ -644,7 +674,8 @@ CheckpointsImmutable ==
 \* I6: no task is lost; every task ends, even when every worker crashes,
 \* under the fairness above and with handlers that suspend and renew only
 \* finitely often unless cancelled.
-EventuallyTerminal == <>[](\A t \in Tasks : state[t] \in Terminal)
+\* With the recovery budget, a task may end parked in quarantine instead.
+EventuallyTerminal == <>[](\A t \in Tasks : state[t] \in Ended)
 
 \* OI-7: a requested cancellation ends the task, even if the handler keeps
 \* renewing and never acknowledges.
@@ -662,7 +693,9 @@ NeverLostThenSucceeded ==
     ~\E t \in Tasks : state[t] = "succeeded" /\ \E e \in Epochs : attempt[t][e] = "lost"
 NeverSuspendedThenSucceeded ==
     ~\E t \in Tasks : state[t] = "succeeded" /\ \E e \in Epochs : attempt[t][e] = "suspended"
-NeverForcedCancel == ~\E t \in Tasks : forced[t]
+NeverForcedCancel == ~\E t \in Tasks : forced[t] = "enforced"
+\* The recovery budget runs out and quarantines a task (revised OI-14).
+NeverRecoveryExhausted == ~\E t \in Tasks : state[t] = "quarantined"
 \* A stale handler's call is in flight while a newer claim runs.
 NeverStaleCallRaces ==
     ~\E c \in Calls : c[2] < epoch[c[1]] /\ state[c[1]] = "running"

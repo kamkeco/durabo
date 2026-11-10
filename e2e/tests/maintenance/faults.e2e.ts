@@ -21,12 +21,13 @@ test.describe('tick faults', () => {
     await e.advance(1000);
     const { next_due_at, report } = await e.tick();
     expect(report.running).toMatchObject({ reaped: 1, errors: 0 });
-    expect((await e.task(healthy)).state).toBe('scheduled');
+    // A first lost lease retries at once (the recovery backoff, revised OI-14).
+    expect((await e.task(healthy)).state).toBe('ready');
     expect(next_due_at).not.toBeNull();
     // The corrupt task's lease runs out too, and it's reaped like any other.
     await e.advance(60_000);
     expect((await e.tick()).report.running).toMatchObject({ reaped: 1, errors: 0, quarantined: 0 });
-    expect((await e.task(corrupt)).state).toBe('scheduled');
+    expect((await e.task(corrupt)).state).toBe('ready');
   });
 
   test('a corrupt finished row doesn\'t fail retention or next_due_at', async ({ db }) => {

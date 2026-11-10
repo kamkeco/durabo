@@ -183,7 +183,8 @@ begin
   insert into ripresa.tasks (
     id, queue, task, state, priority, run_at, handler_version, payload, headers,
     idempotency_key, max_attempts, retry, enqueued_at, start_deadline_at, total_deadline_at,
-    run_ms, progress_ms, root_id, notify_result, flow_key, held_by, counted, entered_by, entered_at)
+    run_ms, progress_ms, root_id, notify_result, flow_key, held_by, counted, entered_by, entered_at,
+    max_losses)
   values (
     v_id, r.queue, r.task,
     case when r.run_at > p_now then 'scheduled' when v_held_by is not null then 'held' else 'ready' end,
@@ -193,7 +194,9 @@ begin
     case when r.start_ms is not null then ripresa.add_ms(r.run_at, r.start_ms) end,
     case when r.total_ms is not null then ripresa.add_ms(p_now, r.total_ms) end,
     r.run_ms, r.progress_ms, v_id, coalesce(r.notify_result, false), r.concurrency_key, v_held_by,
-    v_queue.max_outstanding is not null, ripresa.entered_code('create'), p_now);
+    v_queue.max_outstanding is not null, ripresa.entered_code('create'), p_now,
+    -- The recovery budget, snapshotted from the queue (revised OI-14).
+    v_queue.default_max_losses);
   o_task_id := v_id;
   o_created := true;
 end $$;

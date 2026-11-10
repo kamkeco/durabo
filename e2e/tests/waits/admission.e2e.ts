@@ -131,7 +131,9 @@ test.describe("tick's running and deadlines jobs admit a batch by the rows it wr
     await buckets(e);
     await e.enqueue('q', 'parent', {});
     const p = await e.claimOne('q', { caps: CAPS, leaseMs: 60_000 });
-    const kids = await spawnMany(e, p, 600, { queue: 'kids', max_attempts: 1 });
+    // The last child's lease and total deadline both pass, so the reaper fails it (a lost lease alone
+    // retries, charged to the recovery budget, revised OI-14).
+    const kids = await spawnMany(e, p, 600, { queue: 'kids', max_attempts: 1, deadlines: { total_ms: 1_500 } });
     expect((await waitTasks(e, p, 600, 'all', kids)).status).toBe('waiting');
     const claimed = await e.claim('kids', { caps: CAPS, limit: 600, leaseMs: 1_000 });
     expect(claimed).toHaveLength(600);
@@ -146,9 +148,10 @@ test.describe("tick's running and deadlines jobs admit a batch by the rows it wr
     // the wait, the checkpoint, the parent's row again and 600 recorded rows; and its move (E17),
     // over the bound with its attempt (611), so it keeps that pending: the finished row's insert,
     // the live row's delete and its history_moves row. The other reap retries: it doesn't move.
-    expect(calls.map((c) => ({ reaped: c.r.reaped, batches: c.r.batches, written: c.written })).sort((a, b) => a.written - b.written)).toEqual([
+    const shown = calls.map((c) => ({ reaped: c.r.reaped, deadline_total: c.r.deadline_total, batches: c.r.batches, written: c.written }));
+    expect(shown.sort((a, b) => a.written - b.written)).toEqual([
       { reaped: 1, batches: 1, written: 3 },
-      { reaped: 1, batches: 1, written: 607 + 3 },
+      { deadline_total: 1, batches: 1, written: 607 + 3 },
     ]);
     expect((await e.task(last!.task_id)).state).toBe('failed');
     expect(await place(e, last!.task_id)).toEqual({ place: 'bucket', state: 'failed', pending: true });

@@ -5,6 +5,7 @@
       "state": "succeeded",
       "epoch": 2,
       "failures": 1,
+      "losses": 0,
       "payload": {"order":42},
       "result": {"charge":4200,"notify":"sent","reserve":{"seat":"12A"}},
       "error": {"message":"try again later","type":"mail_down"},

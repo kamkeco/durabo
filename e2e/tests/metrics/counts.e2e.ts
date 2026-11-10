@@ -151,10 +151,6 @@ test.describe('what the trigger counts', () => {
 
 /** A randomized workload of every transition, with ground truth kept from each call's response. */
 test('a randomized workload of every transition: every gauge equals the table and every event its ground truth', { timeout: 280_000 }, async ({ db, invariants }) => {
-  invariants.optOut(
-    "I5's count of charged attempts counts a lease lost after a cancel request again once the task is resumed (the catalog's gap, reported; the engine charges it nothing)",
-    ['I5'],
-  );
   const seed = seedFromEnv();
   const rng = new Rng(seed);
   const steps = Number(process.env.RIPRESA_E2E_STEPS ?? 400);
@@ -265,9 +261,10 @@ test('a randomized workload of every transition: every gauge equals the table an
 
   const tick = async () => {
     // Leases tick reaps into a retry: the reaper's rule (contract section 2) applied to the running
-    // tasks as they were before the tick, whatever later jobs of the same tick do to them.
+    // tasks as they were before the tick, whatever later jobs of the same tick do to them. A lost
+    // lease is charged to the recovery budget (revised OI-14).
     const before = await e.query<{ id: string; epoch: string; retry: boolean }>(
-      "select id, epoch, not cancel_requested and failures + 1 < max_attempts as retry from ripresa.tasks where state = 'running'",
+      "select id, epoch, not cancel_requested and losses + 1 < max_losses as retry from ripresa.tasks where state = 'running'",
     );
     await e.tick();
     const lost = new Set(

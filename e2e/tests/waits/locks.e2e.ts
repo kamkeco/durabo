@@ -62,7 +62,9 @@ test.describe('a row that names a task never makes tick wait', () => {
 
   test("running: a held wait row of the parent a reaped child's failure resolves leaves the reap for later", async ({ db, sessions }) => {
     const e = await Engine.open(db);
-    const { parent, child } = await waitingParent(e, { max_attempts: 1 });
+    // The child's lease and total deadline both pass: the reaper fails it (a lost lease alone retries,
+    // charged to the recovery budget, revised OI-14).
+    const { parent, child } = await waitingParent(e, { max_attempts: 1, deadlines: { total_ms: 1_500 } });
     await e.claimOne('kids', { caps: CAPS, leaseMs: 1_000 });
     const holder = await sessions.holding('parent', WAIT_ROW, [parent]);
     await e.advance(2_000);
@@ -71,7 +73,7 @@ test.describe('a row that names a task never makes tick wait', () => {
     expect(watched.report!.running).toMatchObject({ processed: 0, locked: 1, errors: 0, quarantined: 0 });
     expect([await stateOf(e, child), await stateOf(e, parent)]).toEqual(['running', 'waiting']);
     await holder.rollback();
-    expect((await e.tick(60_000)).report.running).toMatchObject({ reaped: 1, locked: 0 });
+    expect((await e.tick(60_000)).report.running).toMatchObject({ deadline_total: 1, locked: 0 });
     expect([await stateOf(e, child), await stateOf(e, parent)]).toEqual(['failed', 'ready']);
   });
 

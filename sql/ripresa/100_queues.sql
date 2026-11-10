@@ -178,7 +178,7 @@ returns table (
   name text, paused boolean, retention_ms bigint, default_max_attempts int,
   default_retry jsonb, default_lease_ms int, created_at timestamptz, updated_at timestamptz,
   max_running int, max_running_per_key int, keep_slots boolean, keep_slots_per_key boolean,
-  max_outstanding bigint)
+  max_outstanding bigint, default_max_losses int)
 language plpgsql security definer
 set search_path = pg_catalog, ripresa, pg_temp
 as $$
@@ -190,6 +190,7 @@ declare
   v_paused boolean;
   v_retention bigint;
   v_max_attempts int;
+  v_max_losses int;
   v_retry jsonb;
   v_lease int;
   v_keep boolean;
@@ -201,7 +202,8 @@ begin
   perform ripresa.check_name('name', p_name);
   v_opts := ripresa.check_options('options', p_options,
     array['paused', 'retention_ms', 'default_max_attempts', 'default_retry', 'default_lease_ms',
-          'max_running', 'max_running_per_key', 'keep_slots', 'keep_slots_per_key', 'max_outstanding']);
+          'max_running', 'max_running_per_key', 'keep_slots', 'keep_slots_per_key', 'max_outstanding',
+          'default_max_losses']);
   v := ripresa.opt(v_opts, 'keep_slots');
   if v is not null then
     v_keep := ripresa.json_bool('options.keep_slots', v);
@@ -224,6 +226,11 @@ begin
   v := ripresa.opt(v_opts, 'default_max_attempts');
   if v is not null then
     v_max_attempts := ripresa.json_int('options.default_max_attempts', v, 1, 1000);
+  end if;
+  -- The recovery budget new tasks get (revised OI-14): lost leases, never charged to max_attempts.
+  v := ripresa.opt(v_opts, 'default_max_losses');
+  if v is not null then
+    v_max_losses := ripresa.json_int('options.default_max_losses', v, 1, 1000);
   end if;
   v := ripresa.opt(v_opts, 'default_retry');
   if v is not null then
@@ -265,6 +272,7 @@ begin
     paused = coalesce(v_paused, q.paused),
     retention_ms = coalesce(v_retention, q.retention_ms),
     default_max_attempts = coalesce(v_max_attempts, q.default_max_attempts),
+    default_max_losses = coalesce(v_max_losses, q.default_max_losses),
     default_retry = coalesce(v_retry, q.default_retry),
     default_lease_ms = coalesce(v_lease, q.default_lease_ms),
     max_running = ripresa.limit_option(v_opts, 'max_running', q.max_running, 1, 100000),
@@ -280,6 +288,6 @@ begin
   return query
     select q.name, q.paused, q.retention_ms, q.default_max_attempts, q.default_retry,
            q.default_lease_ms, q.created_at, q.updated_at, q.max_running, q.max_running_per_key,
-           q.keep_slots, q.keep_slots_per_key, q.max_outstanding
+           q.keep_slots, q.keep_slots_per_key, q.max_outstanding, q.default_max_losses
     from ripresa.queues as q where q.name = p_name;
 end $$;
