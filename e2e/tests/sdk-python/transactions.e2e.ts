@@ -207,7 +207,7 @@ test.describe('python sdk: transactional steps', () => {
     const commit = await gate.inFlight();
     proxy.reset(); // at the step's COMMIT itself, sent and unanswered
     proxy.pass();
-    await gate.waitedOnBy(commit); // the probe waits on the task's row lock that COMMIT holds
+    await gate.waitedOnBy(commit, id); // the probe waits on the task's row lock that COMMIT holds
     await gate.open();
     await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('succeeded');
     expect(await taskRow(db, id)).toMatchObject({ result: { step: { ok: { debited: 1 } }, epoch: 1 }, epoch: '1' });
@@ -215,6 +215,37 @@ test.describe('python sdk: transactional steps', () => {
     expect(await checkpoints(db, id)).toEqual([{ seq: 0, kind: 'transaction', name: 'debit', value: { ok: { debited: 1 } } }]);
     expect(worker.output()).toMatch(new RegExp(`task ${id}: the COMMIT of transactional step 'debit' failed with no answer`));
     expect(worker.output()).toMatch(new RegExp(`task ${id}: transactional step 'debit' committed`));
+  });
+
+  // PY14-S2 (Python round 15): the gate opened once any backend waited on the COMMIT, and a renewal
+  // takes the task's row FOR NO KEY UPDATE too, so it could open before the probe had taken its
+  // snapshot. The negative control: a COMMIT held at the gate with the task's row locked, and a
+  // renewal-like waiter of the worker's application_name on that row; the gate stays closed.
+  test('the COMMIT gate stays closed while a waiter that is not the in-doubt probe waits on the task\'s row', { timeout: 60_000 }, async ({ db }) => {
+    await ledgerTable(db);
+    const gate = await commitGate(db);
+    const id = await enqueue(db, 'tx', 'tx_in_doubt', {});
+    const step = await db.session();
+    await step.query("set application_name = 'tx-in-doubt'");
+    await step.query('begin');
+    await step.query('select 1 from ripresa.tasks where id = $1 for no key update', [id]);
+    await step.query('insert into public.tx_ledger values ($1, 1, 1)', [id]);
+    const committing = step.query('COMMIT');
+    const commit = await gate.inFlight();
+    const renewal = await db.session();
+    await renewal.query("set application_name = 'ripresa-worker'");
+    const waiting = renewal.query('select 1 from ripresa.tasks where id = $1 for no key update', [id]);
+    await waitUntil(
+      async () => ((await db.query('select 1 from pg_stat_activity where $1::int = any(pg_blocking_pids(pid))', [commit])).length > 0 ? true : undefined),
+      'the renewal-like waiter blocked by the COMMIT',
+      { timeoutMs: 20_000, intervalMs: 20 },
+    );
+    const opened = await gate.waitedOnBy(commit, id, { timeoutMs: 1_500 }).then(() => true, () => false);
+    expect(opened, 'the gate took a waiter that is not the probe').toBe(false);
+    await gate.open();
+    await committing;
+    await waiting;
+    expect(await rows(db, id)).toEqual([{ epoch: '1', n: 1 }]);
   });
 
   // Review 7, F3: the probe begins at READ COMMITTED, whatever the session's default. Here the
@@ -236,7 +267,7 @@ test.describe('python sdk: transactional steps', () => {
       const commit = await gate.inFlight();
       proxy.reset(); // at the step's COMMIT itself, sent and unanswered
       proxy.pass();
-      await gate.waitedOnBy(commit); // the probe's snapshot is taken: it waits on the task's row lock
+      await gate.waitedOnBy(commit, id); // the probe's snapshot is taken: it waits on the task's row lock
       await gate.open();
       await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('succeeded');
       const defaults = await db.query<{ setconfig: string[] }>(

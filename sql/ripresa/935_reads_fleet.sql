@@ -8,9 +8,16 @@ create index workers_seen on ripresa.workers (last_seen_at, id);
 
 -- A queue as a page shows it: its settings, flow control's included (E09: null for no limit), its
 -- task counts per state (p_counts, as ripresa.cli_counts counted them for the page) and when its
--- oldest finished task finished.
+-- oldest finished task finished. That read repeats list_queues's planner settings, as
+-- ripresa.cli_counts does, since a cached plan doesn't see who calls (CLI Astra review 6, S1).
 create function ripresa.cli_queue_item(p_queue ripresa.queues, p_counts jsonb) returns jsonb
 language sql stable
+set jit = off
+set enable_seqscan = off
+set enable_bitmapscan = off
+set enable_sort = off
+set enable_incremental_sort = off
+set plan_cache_mode = force_generic_plan
 as $$
   select jsonb_build_object(
     'queue', p_queue.name, 'paused', p_queue.paused, 'retention_ms', p_queue.retention_ms,

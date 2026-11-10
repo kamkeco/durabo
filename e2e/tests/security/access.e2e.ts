@@ -102,6 +102,10 @@ const MATRIX: Record<string, Role[]> = {
   'drain_version(text,text,integer,jsonb)': ['administrator'],
   'undrain_version(text,text,integer,jsonb)': ['administrator'],
   'drain_status(text,text,integer)': ['administrator'],
+  // The version inventory is an operator read: counts and ids, no values.
+  'version_inventory(text,integer,jsonb,integer)': ['observer', 'administrator'],
+  // The export returns payloads, values and results: the observer's, never the administrator's alone.
+  'export_page(jsonb,jsonb,integer)': ['observer'],
   // E18 (observability): the scrape and the demand read (decided: observer and administrator).
   'metrics(text,boolean,boolean)': ['observer', 'administrator'],
   'demand(text,integer)': ['observer', 'administrator'],

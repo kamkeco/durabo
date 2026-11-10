@@ -9,7 +9,8 @@
   SQLSTATE with a description of its own (``DECODING``), PostgreSQL's message only with the
   worker's ``debug_values``.
 * A per-task bound (``RP003``, E06) raises ``TaskBound``, naming the bound its CONSTRAINT field
-  names.
+  names. A wait that would deadlock a concurrency limit (``RP005``, E09) raises ``WaitDeadlock``, a
+  workflow's programming error, not retried.
 * A serialization failure (``40001``) or a deadlock (``40P01``) rolls the transaction back: the
   SDK runs its own transactions again, a few times with a growing, jittered delay. On a caller's
   connection the transaction is the caller's, so the error goes to the caller, who owns the retry.
@@ -31,7 +32,7 @@ import psycopg
 from psycopg_pool import PoolTimeout
 
 from ._conn import log
-from ._errors import RipresaError, TaskBound, ValueProfileError
+from ._errors import RipresaError, TaskBound, ValueProfileError, WaitDeadlock
 from ._hello import mismatch
 from ._profile import debug_values
 
@@ -85,10 +86,17 @@ def task_bound(exc: BaseException) -> TaskBound | None:
     return TaskBound(db_message(exc), BOUNDS.get(constraint or ""))
 
 
+def wait_deadlock(exc: BaseException) -> WaitDeadlock | None:
+    """The ``WaitDeadlock`` an RP005 means (core contract, "Flow control (E09)"); None otherwise."""
+    if not isinstance(exc, psycopg.Error) or exc.sqlstate != "RP005":
+        return None
+    return WaitDeadlock(db_message(exc))
+
+
 def mapped_error(exc: psycopg.Error) -> RipresaError | None:
-    """The SDK's error for a database error, if it has one: ``ValueProfileError``, ``TaskBound``, or
-    ``ProtocolMismatch`` for ``RP002`` (section 6, item 17)."""
-    return value_profile_error(exc) or task_bound(exc) or mismatch(exc)
+    """The SDK's error for a database error, if it has one: ``ValueProfileError``, ``TaskBound``,
+    ``WaitDeadlock``, or ``ProtocolMismatch`` for ``RP002`` (section 6, item 17)."""
+    return value_profile_error(exc) or task_bound(exc) or wait_deadlock(exc) or mismatch(exc)
 
 
 def transient(exc: BaseException) -> bool:

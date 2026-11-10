@@ -56,6 +56,7 @@ from ._errors import (
     ControlFlow,
     LeaseLost,
     Nondeterminism,
+    NotATestInstall,
     ProtocolMismatch,
     Quarantined,
     RipresaError,
@@ -63,6 +64,7 @@ from ._errors import (
     Suspended,
     TaskBound,
     ValueProfileError,
+    WaitDeadlock,
     WorkerStopping,
 )
 from ._failure import bounded, clean_json, describe, error_object, traceback_of
@@ -90,8 +92,8 @@ if TYPE_CHECKING:
 wlog = log.getChild("worker")
 T = TypeVar("T")
 # How an engine call fails past the worker's retries: a database error, no connection, or the
-# error call_async maps one to: the value profile's (22023, an input-decoding error), RP003's.
-_FAILED = (psycopg.Error, PoolTimeout, ValueProfileError, TaskBound)
+# error call_async maps one to: the value profile's (22023, an input-decoding error), RP003's, RP005's.
+_FAILED = (psycopg.Error, PoolTimeout, ValueProfileError, TaskBound, WaitDeadlock)
 _POLL = 0.005  # how often a held or draining call looks again
 
 
@@ -130,9 +132,9 @@ class Runtime(Protocol):
 
     async def engine_database(self) -> EngineDatabase: ...
 
-    def refused(self, exc: ProtocolMismatch, where: str) -> None:
-        """The database refused this SDK's protocol on a connection of the worker's own: the worker
-        stops, as at shutdown. Thread-safe."""
+    def refused(self, exc: ProtocolMismatch | NotATestInstall, where: str) -> None:
+        """The database refused this SDK's protocol, or isn't the test install a virtual clock needs,
+        on a connection of the worker's own: the worker stops, as at shutdown. Thread-safe."""
 
 
 @dataclass(frozen=True)
@@ -535,11 +537,11 @@ class Run:
         abort_at = 0.0
         waited = False
         while lease.others(keep) > 0:
-            now = time.monotonic()
-            if now >= lease.expires:
+            if time.monotonic() >= lease.expires:
                 # Only with stuck_handler='warn' (the watchdog ends the process otherwise): the
                 # outcome is given up, the lease expires and the task runs again elsewhere.
                 raise LeaseLost(f"task {self.task_id}: work its handler started still runs at the lease deadline")
+            now = time.monotonic()
             if now >= abort_at:
                 abort_at = now + 0.1
                 self._abort(keep)
@@ -1032,14 +1034,14 @@ class Run:
         until = self.quarantined_at + SUSPEND_GRACE_S
         abort_at = 0.0
         while lease.running > 0 or time.monotonic() > until:
-            now = time.monotonic()
-            if now > until:
+            if time.monotonic() > until:
                 lease.log(
                     logging.ERROR, "task %s: its code still ran %g s after its quarantine was decided, so the quarantine"
                     " isn't recorded: its lease runs out, and the next attempt meets the same history (epoch %d)",
                     self.task_id, SUSPEND_GRACE_S, epoch,
                 )  # fmt: skip
                 return
+            now = time.monotonic()
             if now >= abort_at:
                 abort_at = now + 0.1
                 self._abort(frozenset())

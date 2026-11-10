@@ -54,10 +54,60 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
-if TYPE_CHECKING:
-    from ._lease import Lease, Work
+from .._clock import AttemptRunning, VirtualClock
+from .._testing_faults import (
+    FAULT_POINTS,
+    KILL_STATUS,
+    Armed,
+    arm,
+    arm_from_env,
+    disarm,
+    fault_boundary,
+    fired,
+    release,
+)
+from .._testing_worker import InProcessWorker, StuckHandler, worker
+from ._history import Record, assert_once, history
 
-__all__ = ["Boundary", "BoundaryInfo", "BoundaryPoint", "BoundarySignal"]
+if TYPE_CHECKING:
+    from .._app import App
+    from .._lease import Lease, Work
+
+__all__ = [
+    "FAULT_POINTS",
+    "KILL_STATUS",
+    "Armed",
+    "AttemptRunning",
+    "Boundary",
+    "BoundaryInfo",
+    "BoundaryPoint",
+    "BoundarySignal",
+    "InProcessWorker",
+    "Record",
+    "StuckHandler",
+    "VirtualClock",
+    "arm",
+    "arm_from_env",
+    "assert_once",
+    "disarm",
+    "fault_boundary",
+    "fired",
+    "history",
+    "install_clock",
+    "release",
+    "worker",
+]
+
+
+def install_clock(app: App, clock: VirtualClock) -> VirtualClock:
+    """Puts ``app`` and every worker made from it on ``clock`` (``ripresa._clock``): the engine of a
+    test install follows it, through ``ripresa.fake_now`` on each of the app's connections. The SDK's
+    own timers (leases, renewals, the local lease deadline, retry back-offs, ``result()``'s timeout)
+    stay real. Only this app: another one in the process keeps its own clock. Install it before the
+    app opens a connection or makes a worker; returns the clock."""
+    app.clock = clock  # refused once the app has opened a pool
+    return clock
+
 
 BoundaryPoint = Literal[
     "worker_ready",
@@ -136,7 +186,7 @@ async def hold(
     hold returns only when all of it has ended: the attempt's stop handling, its release and the
     keeper's forgetting of its lease come after. At ``worker_ready`` there is no attempt (``lease``
     None): nothing is tracked, and an abort cancels the observer without waiting for it."""
-    from ._work import adopt, current, untracked
+    from .._work import adopt, current, untracked
 
     parent = current()
     call: asyncio.Future[None] = asyncio.ensure_future(_observing(observer, point, info, signal))
@@ -172,7 +222,7 @@ async def _observing(observer: Boundary, point: BoundaryPoint, info: BoundaryInf
     attempt released, never charged to the task (PY12-S1); and the call's own code is tracked. It is
     the attempt's code even when the point is reached inside ``ripresa.untracked()``: what it starts
     is tracked."""
-    from ._work import track_here
+    from .._work import track_here
 
     track_here()
     await observer(point, info, signal)
