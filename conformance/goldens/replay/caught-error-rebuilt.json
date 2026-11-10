@@ -5,6 +5,7 @@
       "state": "succeeded",
       "epoch": 3,
       "failures": 2,
+      "losses": 0,
       "payload": null,
       "result": {"note":"noted"},
       "error": {"message":"try again","type":"Flaky"},

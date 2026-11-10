@@ -4,6 +4,7 @@
     "t1": {
       "state": "succeeded",
       "epoch": 2,
+      "losses": 1,
       "payload": {"order":42},
       "result": {"reserve":{"seat":"12A"}},
       "error": {"message":"the lease expired before the attempt finished","type":"lease_expired"},

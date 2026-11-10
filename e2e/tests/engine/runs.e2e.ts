@@ -33,13 +33,13 @@ test.describe('runs', () => {
     c = await claim();
     expect([c.epoch, c.failures, c.run]).toEqual(['3', 1, 2]);
 
-    // A lost lease, reaped by tick.
+    // A lost lease, reaped by tick: charged to the recovery budget, not to failures (revised OI-14).
     await e.advance(10_001);
     await e.tick();
     await e.tick();
     expect((await e.attempts(id)).at(-1)?.outcome).toBe('lost');
     c = await claim();
-    expect([c.epoch, c.failures, c.run]).toEqual(['4', 2, 2]);
+    expect([c.epoch, c.failures, c.run]).toEqual(['4', 1, 2]);
 
     // Failed for good, then resumed.
     expect((await e.fail(c, undefined, false)).status).toBe('failed');

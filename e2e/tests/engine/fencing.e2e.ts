@@ -48,7 +48,7 @@ test.describe('fencing', () => {
 
       // A's call resumes on B's row and finds its lease gone.
       expect(await pending).toBe(lost(name));
-      expect(await holder.task(id)).toMatchObject({ state: 'running', epoch: '2', failures: 1 });
+      expect(await holder.task(id)).toMatchObject({ state: 'running', epoch: '2', failures: 0, losses: 1 });
       expect(await holder.attempts(id)).toEqual([
         { epoch: '1', outcome: 'lost', worker_id: WORKER_A },
         { epoch: '2', outcome: 'running', worker_id: WORKER_B },
@@ -136,7 +136,7 @@ test.describe('fencing', () => {
     expect(await e.checkpoints(id)).toEqual([]);
 
     expect((await e.tick()).report.running).toMatchObject({ reaped: 1 });
-    expect(await e.task(id)).toMatchObject({ state: 'ready', epoch: '1', failures: 1 });
+    expect(await e.task(id)).toMatchObject({ state: 'ready', epoch: '1', failures: 0, losses: 1 });
     expect(await e.attempts(id)).toEqual([{ epoch: '1', outcome: 'lost', worker_id: WORKER_A }]);
   });
 

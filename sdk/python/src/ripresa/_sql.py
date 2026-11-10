@@ -38,10 +38,16 @@ FAIL: Final = "select * from ripresa_v1.fail(%s, %s, %s, %s, %s)"
 RELEASE: Final = "select * from ripresa_v1.release(%s, %s, %s)"
 ACKNOWLEDGE_CANCEL: Final = "select * from ripresa_v1.acknowledge_cancel(%s, %s, %s)"
 QUARANTINE: Final = "select * from ripresa_v1.quarantine(%s, %s, %s, %s)"
-# The wait until next_due_at is computed by the database, so the worker never compares clocks.
+# The wait until next_due_at is computed by the database, so the worker never compares clocks: from
+# the engine's own now, which is the session's ripresa.fake_now where an App's VirtualClock set it
+# (the SDK sets it on a test install only, '' elsewhere), or the statement's time (Python round 18:
+# against statement_timestamp() alone, a stopped virtual clock fell behind real time, due_in went
+# negative and the idle worker polled every 10 ms).
 TICK: Final = (
     "select t.next_due_at, t.report,"
-    " extract(epoch from t.next_due_at - statement_timestamp())::float8 as due_in"
+    " extract(epoch from t.next_due_at"
+    " - coalesce(nullif(current_setting('ripresa.fake_now', true), '')::timestamptz, statement_timestamp())"
+    ")::float8 as due_in"
     " from ripresa_v1.tick(%s, %s) t"
 )
 CHECKPOINTS: Final = "select seq, kind, name, value, created_at from ripresa_v1.checkpoints(%s, %s, %s)"
@@ -178,6 +184,10 @@ class TaskInfo:
     enqueued_at: datetime | None
     finished_at: datetime | None
     cancel_requested: bool
+    # The recovery budget (revised OI-14): lost leases since the last reset, never counted in
+    # failures, and the bound snapshotted at enqueue. None from an engine without it.
+    losses: int | None = None
+    max_losses: int | None = None
 
     @classmethod
     def from_row(cls, row: Mapping[str, Any]) -> TaskInfo:

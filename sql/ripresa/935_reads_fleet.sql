@@ -8,13 +8,21 @@ create index workers_seen on ripresa.workers (last_seen_at, id);
 
 -- A queue as a page shows it: its settings, flow control's included (E09: null for no limit), its
 -- task counts per state (p_counts, as ripresa.cli_counts counted them for the page) and when its
--- oldest finished task finished.
+-- oldest finished task finished. That read repeats list_queues's planner settings, as
+-- ripresa.cli_counts does, since a cached plan doesn't see who calls (CLI Astra review 6, S1).
 create function ripresa.cli_queue_item(p_queue ripresa.queues, p_counts jsonb) returns jsonb
 language sql stable
+set jit = off
+set enable_seqscan = off
+set enable_bitmapscan = off
+set enable_sort = off
+set enable_incremental_sort = off
+set plan_cache_mode = force_generic_plan
 as $$
   select jsonb_build_object(
     'queue', p_queue.name, 'paused', p_queue.paused, 'retention_ms', p_queue.retention_ms,
-    'default_max_attempts', p_queue.default_max_attempts, 'default_lease_ms', p_queue.default_lease_ms,
+    'default_max_attempts', p_queue.default_max_attempts, 'default_max_losses', p_queue.default_max_losses,
+    'default_lease_ms', p_queue.default_lease_ms,
     'default_retry', p_queue.default_retry,
     'flow', jsonb_build_object('max_running', p_queue.max_running, 'max_running_per_key', p_queue.max_running_per_key,
                                'keep_slots', p_queue.keep_slots, 'keep_slots_per_key', p_queue.keep_slots_per_key,
@@ -45,6 +53,7 @@ set enable_seqscan = off
 set enable_bitmapscan = off
 set enable_sort = off
 set enable_incremental_sort = off
+set plan_cache_mode = force_generic_plan
 as $$
 declare
   q ripresa.queues;
@@ -123,7 +132,7 @@ returns table (
   name text, paused boolean, retention_ms bigint, default_max_attempts int,
   default_retry jsonb, default_lease_ms int, created_at timestamptz, updated_at timestamptz,
   max_running int, max_running_per_key int, keep_slots boolean, keep_slots_per_key boolean,
-  max_outstanding bigint)
+  max_outstanding bigint, default_max_losses int)
 language plpgsql stable security definer
 set search_path = pg_catalog, ripresa, pg_temp
 set jit = off
@@ -131,6 +140,7 @@ set enable_seqscan = off
 set enable_bitmapscan = off
 set enable_sort = off
 set enable_incremental_sort = off
+set plan_cache_mode = force_generic_plan
 as $$
 #variable_conflict use_column
 begin
@@ -138,7 +148,7 @@ begin
   return query
     select q.name, q.paused, q.retention_ms, q.default_max_attempts, q.default_retry,
            q.default_lease_ms, q.created_at, q.updated_at, q.max_running, q.max_running_per_key,
-           q.keep_slots, q.keep_slots_per_key, q.max_outstanding
+           q.keep_slots, q.keep_slots_per_key, q.max_outstanding, q.default_max_losses
     from ripresa.queues as q where q.name = p_name;
 end $$;
 
@@ -163,6 +173,7 @@ set enable_seqscan = off
 set enable_bitmapscan = off
 set enable_sort = off
 set enable_incremental_sort = off
+set plan_cache_mode = force_generic_plan
 as $$
 declare
   v_now timestamptz := ripresa.now();
@@ -258,6 +269,7 @@ set enable_seqscan = off
 set enable_bitmapscan = off
 set enable_sort = off
 set enable_incremental_sort = off
+set plan_cache_mode = force_generic_plan
 as $$
 declare
   v_items jsonb[];
@@ -304,6 +316,7 @@ set enable_seqscan = off
 set enable_bitmapscan = off
 set enable_sort = off
 set enable_incremental_sort = off
+set plan_cache_mode = force_generic_plan
 as $$
 declare
   v_since timestamptz;

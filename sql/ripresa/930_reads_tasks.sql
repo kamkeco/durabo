@@ -9,7 +9,11 @@
 -- share of the budget and says so (capped), until E18's incremental metrics exist. Like tick's
 -- (contract section 8), the planner settings keep every statement on its index whatever the
 -- statistics say; incremental sorts are off too, or a partial index on fewer columns would be read
--- and sorted. Observers and administrators call these (960_roles.sql).
+-- and sorted. Observers and administrators call these (960_roles.sql). Every budgeted read keeps
+-- one generic plan a statement (plan_cache_mode, CLI slice 8, item 1): a plan made for the values
+-- in hand has the planner read an index's actual end wherever a value lies past the statistics'
+-- histogram (get_actual_variable_range), entries the call reads but its charge doesn't count; with
+-- statistics taken at 1,000 of 5,001 queues, find_tasks_by_key's first page read 10,006.
 
 -- The states operators list by queue that have no queue-led index of their own (tasks_ready,
 -- tasks_finished and the running set serve the others). No ready or running task is in it, so
@@ -45,6 +49,7 @@ set enable_seqscan = off
 set enable_bitmapscan = off
 set enable_sort = off
 set enable_incremental_sort = off
+set plan_cache_mode = force_generic_plan
 as $$
 #variable_conflict use_column
 declare
@@ -147,6 +152,7 @@ set enable_seqscan = off
 set enable_bitmapscan = off
 set enable_sort = off
 set enable_incremental_sort = off
+set plan_cache_mode = force_generic_plan
 as $$
 #variable_conflict use_column
 begin

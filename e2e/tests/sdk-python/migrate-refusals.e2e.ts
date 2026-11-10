@@ -113,4 +113,24 @@ test.describe("python sdk: migrate()'s advice for the engine's refusals (E17)", 
     expect(out.message).toContain("; Ripresa's migration loop must run at READ COMMITTED: migrate() opens its session at READ COMMITTED, so a step changed the session's isolation level");
     expect(await firstStepDone(db)).toBe(true); // the step that set the level, before the call it refused
   });
+
+  // PY14-S1 (Python round 15): PostgreSQL names a function on the search path without its schema, so
+  // an application's public.migrate_user_step() raising 25000 showed as `PL/pgSQL function
+  // migrate_user_step()` and got the engine's isolation advice. Only a `ripresa.`-qualified frame is
+  // the engine's (each engine function sets its own search_path); a step's own error gets none.
+  test("an application's own migrate_* function raising 25000 in a step gets no engine advice", { timeout: 120_000 }, async ({ db, python }) => {
+    await db.query(`create function public.migrate_user_step() returns void language plpgsql as $$
+      begin raise exception using errcode = '25000', message = 'application precondition failed'; end $$`);
+    const out = await refused(db, python, [tx('select public.migrate_user_step()')]);
+    expect(out).toMatchObject({ sqlstate: '25000', version: 2, step: 1 });
+    expect(out.message).toBe('migration 2 step 1 (tx, run): 25000: application precondition failed');
+    expect(await firstStepDone(db)).toBe(false);
+  });
+
+  test("an ordinary error of a step's statement gets no engine advice", { timeout: 120_000 }, async ({ db, python }) => {
+    const out = await refused(db, python, [tx('select 1 / 0')]);
+    expect(out).toMatchObject({ sqlstate: '22012', version: 2, step: 1 });
+    expect(out.message).toBe('migration 2 step 1 (tx, run): 22012: division by zero');
+    expect(await firstStepDone(db)).toBe(false);
+  });
 });

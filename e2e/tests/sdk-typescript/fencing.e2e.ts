@@ -53,7 +53,8 @@ test.describe('typescript sdk: leases', () => {
     if (final === 2) expect(await fxSummary(fx, id)).toEqual(RESUMED);
     const summary = await fxSummary(fx, id);
     expect(Object.entries(summary).filter(([k]) => !k.startsWith('s2/start@'))).toEqual([['s1/done@1', 1], [`s2/end@${final}`, 1], [`s3/done@${final}`, 1]]);
-    expect(row).toMatchObject({ failures: final - 1, result: { ok: true } });
+    // Each lost lease is charged to the recovery budget (revised OI-14), never to failures.
+    expect(row).toMatchObject({ failures: 0, losses: final - 1, result: { ok: true } });
   });
 
   test('SIGSTOP past the lease, then SIGCONT: the paused worker writes nothing after the takeover', { timeout: 120_000 }, async ({ db, fx, typescript }) => {
@@ -112,7 +113,8 @@ test.describe('typescript sdk: leases', () => {
     expect(effects.filter((e) => e.pid === b.pid).map((e) => `${e.effect.slice(id.length + 1)}/${e.phase}`)).toEqual(['s2/start', 's2/end', 's3/done']);
     const row = await taskRow(db, id);
     expect(row.result).toMatchObject({ ok: true });
-    expect(row.failures).toBeGreaterThanOrEqual(1);
+    expect(row.failures).toBe(0); // a lost lease is a loss (the recovery budget, revised OI-14)
+    expect(row.losses).toBeGreaterThanOrEqual(1);
     expect((await attempts(db, id))[0]).toMatchObject({ epoch: 1, outcome: 'lost' });
   });
 

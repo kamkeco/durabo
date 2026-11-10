@@ -28,7 +28,7 @@ Ripresa's guarantees hold under these assumptions; the sections below say what h
 | G5 | **Waits** (E06, provisional). A wait is resolved **at most once**, and a resolution writes its outcome (`value`, `timeout` or `cancelled`) as the wait's checkpoint in the transaction that closes it, so every replay of that `seq` sees that outcome. Resolution is **conditional**: a wait is resolved only once something qualifies (its deadline passes, a matching message is sent, the children it waits for finish, or the task is cancelled) and that resolver runs, which for a deadline needs `tick` to keep running and eventually lock the row (A5, A6). A wait with no deadline that nothing satisfies stays open, and its task parks (G3). A wait **dropped** by a maintenance quarantine or a total deadline (T11d) gets no outcome at all: no replay sees one, and a resumed task registers the wait again at the same `seq` | I3 |
 | G6 | **Budget.** Only failures and lost leases use up attempts | I5 |
 | G7 | **Limits.** Flow-control slots are never over-allocated and never leaked | I7 |
-| G8 | **Delivery.** A committed task is delivered at least once, with retries, until it finishes or exhausts its budget, not once per attempt: a claim whose reply is lost uses an attempt without running a handler, and a budget can run out before any handler ran. Recorded results are written once; side effects are at least once. A task lost with an asynchronous failover is never delivered | — |
+| G8 | **Delivery.** A committed task is delivered at least once, with retries, until it finishes or exhausts its budget, not once per attempt: a claim whose reply is lost uses a loss of the recovery budget without running a handler (never an attempt, OI-14), and that budget can run out before any handler ran. Recorded results are written once; side effects are at least once. A task lost with an asynchronous failover is never delivered | — |
 
 ## Summary matrix
 
@@ -36,15 +36,15 @@ Ripresa's guarantees hold under these assumptions; the sections below say what h
 
 | Failure | G1 | G2 | G3 | G4 | G5 | G6 | G7 | Side effects |
 |---|---|---|---|---|---|---|---|---|
-| Crash of a producer, worker or `tick` at any boundary | ✓ | ✓ | ✓ after one lease, and the first pass that can lock the row | ✓ | ✓ | ◐ a lost lease costs an attempt | ✓ | may repeat |
-| Lost lease (pause, overload) | ✓ | ✓ | ✓ | ✓ | ✓ | ◐ costs an attempt | ✓ | may run concurrently |
+| Crash of a producer, worker or `tick` at any boundary | ✓ | ✓ | ✓ after one lease, and the first pass that can lock the row | ✓ | ✓ | ◐ a lost lease costs a loss of the recovery budget, never an attempt (OI-14) | ✓ | may repeat |
+| Lost lease (pause, overload) | ✓ | ✓ | ✓ | ✓ | ✓ | ◐ costs a loss of the recovery budget, never an attempt (OI-14) | ✓ | may run concurrently |
 | Noisy partition | ✓ | ✓ | ✓ | ✓ | ✓ | ◐ | ✓ | may repeat, not overlap |
 | Silent partition | ✓ | ✓ | ✓ | ✓ | ✓ | ◐ | ✓ | may repeat; overlap only if the handler ignores abort |
 | Lost or duplicated notification | ✓ | ✓ | ✓ latency up to the poll interval | ✓ | ✓ | ✓ | ✓ | ✓ |
 | Full notification queue | ✓ | ✓ the notifying transaction aborts and is retried | ◐ | ✓ | ✓ | ✓ | ✓ | may repeat |
 | Database clock jump | ✓ | ✓ | ✓ | ◐ shifted by the jump | ✓ | ◐ forward jumps reap live leases | ✓ | may repeat |
-| Database crash and restart | ✓ | ✓ (A1) | ✓ | ◐ | ✓ | ◐ outage burns attempts (OI-14) | ✓ | may repeat |
-| Failover, synchronous standby | ✓ | ✓ | ✓ | ◐ new host's clock | ✓ | ◐ (OI-14) | ✓ | may repeat |
+| Database crash and restart | ✓ | ✓ (A1) | ✓ | ◐ | ✓ | ◐ an outage costs each running task one loss of its recovery budget and no attempt; it runs again at once (OI-14) | ✓ | may repeat |
+| Failover, synchronous standby | ✓ | ✓ | ✓ | ◐ new host's clock | ✓ | ◐ one loss each, no attempt (OI-14) | ✓ | may repeat |
 | Failover, asynchronous standby | ✓ | ✗ last commits lost | ✗ a lost enqueue never runs | ◐ | ◐ a lost resolution resolves again | ◐ | ✓ | may repeat, or never happen |
 | Pooler restart | ✓ | ✓ | ✓ | ✓ | ✓ | ◐ | ✓ | may repeat; ambiguous replies (OI-15) |
 
@@ -57,7 +57,7 @@ Every API call is one transaction, so a crash either happens before its commit (
 | Producer, before `enqueue` commits | no task; the idempotency key stays free | retry the enqueue |
 | Producer, after commit, before the reply | the task exists; the producer doesn't know | retry with the same `idempotency_key`: `created = false` and the same `task_id`. Without a key the retry creates a duplicate, so producers that retry must use keys |
 | Worker, during `claim` | rolled back; tasks stay `ready`; no epoch is used | none needed |
-| Worker, after `claim` commits, before it gets the rows | the tasks are `running` under leases nobody holds | they expire after `lease_ms`; `tick` reaps them as lost (T17), **which costs an attempt although no handler ran** (today a failure; with the planned OI-14 follow-up, a loss against `max_losses`) |
+| Worker, after `claim` commits, before it gets the rows | the tasks are `running` under leases nobody holds | they expire after `lease_ms`; `tick` reaps them as lost (T17), charged as a loss against the recovery budget (`max_losses`, OI-14), never an attempt, and retried at once |
 | Worker, inside a step, before its checkpoint commits | the step's side effects may have happened | the lease expires, `tick` reaps, a retry replays to that step and **runs it again** |
 | Worker, after `put_checkpoint` commits, before the reply | stored | the replay returns the stored value; the step doesn't run again |
 | Worker, during `complete`, `fail`, `sleep`, `release` | rolled back; still `running` | as for a crash inside a step: reaped, retried, replayed |
@@ -95,7 +95,7 @@ Only the database server's clock matters (design rule 5); a worker's clock never
 
 ## Database crash and failover
 
-- **Crash and restart.** Committed work survives (A1); uncommitted work rolls back; every session is dropped, so every in-flight call fails and every advisory lock and `LISTEN` is released. Leases keep counting on the database clock during the outage, so after an outage longer than `lease_ms` every running task's lease has expired and the first `tick` reaps them all as failures. A long outage can therefore fail tasks on their last attempt that did nothing wrong. The planned **OI-14** follow-up charges such losses to a separate recovery budget (`max_losses`) instead of `max_attempts`; it never extends an expired lease.
+- **Crash and restart.** Committed work survives (A1); uncommitted work rolls back; every session is dropped, so every in-flight call fails and every advisory lock and `LISTEN` is released. Leases keep counting on the database clock during the outage, so after an outage longer than `lease_ms` every running task's lease has expired and the first `tick` reaps them all as lost. **OI-14** charges each such loss to a separate recovery budget (`losses` against `max_losses`, 10 by default) instead of `max_attempts`, and the first loss retries at once, so an outage uses no attempt and fails no task, `max_attempts = 1` and `retry: none` included; it never extends an expired lease. Only a task that loses its lease `max_losses` times since its last reset is quarantined (`recovery_budget_exhausted`).
 - **Failover to a synchronous standby.** As a crash, plus the new primary's clock, which may differ from the old one's (a clock jump of the skew between the hosts).
 - **Failover to an asynchronous standby.** Commits not yet replicated are lost although they were acknowledged, so G2 holds only up to the replication lag: an acknowledged enqueue can vanish and then never runs at all, a completed task can be `running` again and re-run, a checkpoint can be lost and its step re-run, an idempotency reservation can disappear and let a duplicate in, and a wait resolution can be lost and the wait resolved again, possibly with another outcome. None of the guarantees holds for the lost window, at-least-once delivery included: what was lost is simply gone. Ripresa's documentation must recommend synchronous replication (A1) wherever an acknowledged commit must survive failover.
 - UUIDv7 ids generated after a failover may sort before earlier ones if the new primary's clock is behind. No guarantee depends on id order.
