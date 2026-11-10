@@ -290,13 +290,21 @@ of live workers and of schedules (by state); and how far tick is behind. JSON: `
 found anything has `due_at` and `lag_ms` null; the text says what is unknown on a line of its own
 under `tick:`, never "nothing overdue"). With every task in a few states, `status` reads the
 budget's share of each: 6,000 ready, 6,000 scheduled and 5,100 running tasks show as `5,926+`,
-`2,963+` and `1,111+`; with every state over its share, each is counted to at least 1,111.
+`2,963+` and `1,111+`; with every state over its share, each live state is counted to at least
+1,111. Final tasks, which leave the live tables for the history layout's finished tables, are
+counted in one pass on their three shares: finished to at least 3,333, failed and cancelled as
+that pass finds them, exact when it isn't capped (`+`), otherwise each capped with no minimum of
+its own.
 
 ### `queues [--limit <n>] [--after <cursor>]`
 
 Queues by name, 50 a page (at most 100): paused, task counts per state up to 1,000, retention, flow
 control's limits (`LIMITS`: `running <n>`, `per key <n>`, either with `(keeps slots)`, and
-`outstanding <n>`; `-` for none), and when the oldest finished task finished. JSON: `{"queues":
+`outstanding <n>`; `-` for none), and when the oldest finished task finished: exact while that
+task is in the live tables, else, once the queue's final tasks have moved to the history buckets,
+estimated to a bucket (the oldest bucket still held, less the queue's retention: a day's
+granularity at the default width, earlier when the oldest buckets hold none of the queue's tasks);
+`-` only for a queue with no finished task. JSON: `{"queues":
 [{"queue", "paused", "retention_ms", "default_max_attempts", "default_lease_ms", "default_retry",
 "flow": {"max_running", "max_running_per_key", "keep_slots", "keep_slots_per_key",
 "max_outstanding"}, "created_at", "updated_at", "counts": {"<state>": {"count", "capped"}},

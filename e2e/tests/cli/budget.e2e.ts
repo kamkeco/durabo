@@ -133,6 +133,12 @@ test('task_counts counts each state to at least 1,111 when all nine are over the
   // failed and cancelled are counted within finished's entries.
   expect(counts.filter((c) => c.state !== 'failed' && c.state !== 'cancelled').reduce((sum, c) => sum + c.count, 0)).toBeLessThanOrEqual(BUDGET);
   expect(await entriesRead(s, 'select * from ripresa_v1.task_counts(null, 10000)')).toBeLessThanOrEqual(BUDGET + 9);
+  // What a final count promises (contract, task_counts): exact when the joint pass isn't capped.
+  // A queue's pass reads every queue's final rows, checking each row's queue, and here reaches
+  // n6c's cancelled tasks, the oldest, within its shares: every one counted, nothing capped.
+  const inC = Object.fromEntries((await s.query<{ state: string; count: number; capped: boolean }>("select * from ripresa_v1.task_counts('n6c', 10000)")).rows
+    .map((c) => [c.state, `${c.count}${c.capped ? '+' : ''}`]));
+  expect(inC, JSON.stringify(inC)).toMatchObject({ finished: String(n), cancelled: String(n), failed: '0' });
 });
 
 test('every read function reads at most its budget of index entries a call, at two backlog sizes', { timeout: 240_000 }, async ({ db }) => {

@@ -717,8 +717,11 @@ twice L1's CPU a read (review F7). So:
     within the table above, and F0 = 29 stands. The `parent_id` index of the finished tables is
     `(parent_id, id)`, still two indexes, so the operator reads list a parent's children by id over
     both places. The finished tables have no state or queue index, so the operator reads check
-    those row by row within their budget, `task_counts` counts the three final states in one pass,
-    and `oldest_finished_at` reads only the live tables (contract, "Upgrades and history (E17)").
+    those row by row within their budget, `task_counts` counts the three final states in one pass
+    (failed and cancelled exact when it isn't capped, with no minimum of their own otherwise), and
+    `oldest_finished_at`, once a queue's final tasks have moved, is estimated from the oldest bucket
+    still held (its start less the queue's retention, one probe of `history_buckets`; the
+    coordinator's decisions 2 and 3 on round L2-B2r; contract, "The history layout").
 
   So `F0 + 3P ≤ max_locks_per_transaction − 16` with F0 = 29 (`wait_results`, the widest hot
   path): the cap is **6** at the default 64 (29 + 18 = 47), **27** at 128 and **49** at 192, the

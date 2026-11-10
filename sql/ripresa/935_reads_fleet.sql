@@ -6,6 +6,10 @@
 -- update last_seen_at, so they are no longer HOT; a worker heartbeats every few seconds.
 create index workers_seen on ripresa.workers (last_seen_at, id);
 
+-- The history buckets still held (E17; neither retiring nor gone) by their start: the oldest is
+-- list_queues' estimate of when a queue's oldest moved task finished (ripresa.cli_queue_item).
+create index history_buckets_held on ripresa.history_buckets (lo) where state in ('open', 'closing', 'sealed');
+
 -- A queue as a page shows it: its settings, flow control's included (E09: null for no limit), its
 -- task counts per state (p_counts, as ripresa.cli_counts counted them for the page) and when its
 -- oldest finished task finished. That read repeats list_queues's planner settings, as
@@ -28,12 +32,20 @@ as $$
                                'max_outstanding', p_queue.max_outstanding),
     'created_at', ripresa.iso(p_queue.created_at),
     'updated_at', ripresa.iso(p_queue.updated_at), 'counts', p_counts,
-    -- The live final tasks only (E17, L2-B2r): the finished tables have no queue index (B,
-    -- "Partitions and reads"), so a queue's oldest moved task can't be found by an index probe;
-    -- NULL once its final tasks have moved, until E18's per-queue metrics carry it.
-    'oldest_finished_at', (select ripresa.iso(t.finished_at) from ripresa.tasks as t
-                           where t.state in ('succeeded', 'failed', 'cancelled') and t.queue = p_queue.name
-                           order by t.queue, t.finished_at, t.id limit 1))
+    -- The live final tasks' oldest, exact. Once they have moved (E17), no index finds a queue's
+    -- oldest moved task (the finished tables have no queue index: B, "Partitions and reads"), so
+    -- when the page's counts found a finished task of the queue (or stopped before finding out) it
+    -- is estimated to the bucket: the oldest held bucket's start less the queue's retention, the
+    -- earliest a task of the queue's retention whose expiry that bucket holds finished. One probe of
+    -- history_buckets_held; NULL only for a queue without finished tasks (or with no bucket held).
+    'oldest_finished_at', ripresa.iso(coalesce(
+      (select t.finished_at from ripresa.tasks as t
+       where t.state in ('succeeded', 'failed', 'cancelled') and t.queue = p_queue.name
+       order by t.queue, t.finished_at, t.id limit 1),
+      (select ripresa.add_ms(b.lo, -p_queue.retention_ms) from ripresa.history_buckets as b
+       where b.state in ('open', 'closing', 'sealed')
+         and ((p_counts -> 'finished' ->> 'count')::int > 0 or (p_counts -> 'finished' ->> 'capped')::boolean)
+       order by b.lo limit 1))))
 $$;
 
 -- A page of queues by name (ripresa.cli_queue_item). p_limit is 1 to 100, p_cap 1 to 10,000, and
@@ -104,8 +116,9 @@ begin
       v_capped := true;
       exit;
     end if;
-    -- Its oldest finished task's entry, then its counts.
-    v_left := v_left - 1;
+    -- Its oldest finished task's entries (a live one's, else the oldest held bucket's), then its
+    -- counts.
+    v_left := v_left - 2;
     select jsonb_object_agg(x.state, jsonb_build_object('count', x.count, 'capped', x.capped)),
            sum(x.read)::int, bool_or(x.capped and x.count < p_cap)
       into v_counts, v_read, v_short
