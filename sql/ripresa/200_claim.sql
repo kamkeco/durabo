@@ -67,7 +67,8 @@ end $$;
 -- Flow control (contract: "Flow control (E09)"): a task under a concurrency limit runs only with a slot of
 -- each limit it is under, which the claim takes without waiting (ripresa.flow_claim). Without one,
 -- the task is held (T20): out of the ready structure until a slot frees, so a full key with any
--- number of tasks behind it costs claims nothing.
+-- number of tasks behind it costs claims nothing. After the slots, a token of each rate limit
+-- (contract: "Rate limits"; 780_flow_rates.sql), or the task is held by the bucket.
 --
 -- The claimed rows are returned at the end, read back by id, so that every row carries the call's
 -- final more.
@@ -132,6 +133,9 @@ declare
   v_counted boolean;
   -- Whether the task is under a concurrency limit, and the limit that holds it, if one does.
   v_flow boolean;
+  -- Whether it is under a rate bucket (780_flow_rates.sql), and whether a bucket parked it.
+  v_rates boolean;
+  v_rate_park boolean;
   v_park bigint;
   v_task ripresa.tasks;
   v_claimed int := 0;
@@ -144,6 +148,8 @@ declare
   v_out_at timestamptz[] := '{}';
   v_out_expires timestamptz[] := '{}';
   v_which text;
+  -- Whether the walk has been made again after rate limits' path 5 (below).
+  v_walked boolean := false;
 begin
   if p_worker_id is null then
     perform ripresa.invalid('worker_id', 'must not be null');
@@ -166,6 +172,10 @@ begin
   from (select distinct u.task, u.version from unnest(v_caps) as u) as c;
   v_ncaps := cardinality(v_cap_task);
 
+  -- The walk below, made at most twice: once, and again after rate limits' path 5 admitted held
+  -- tasks (the end of the loop). Its body keeps the indentation of a single walk.
+  <<walk>>
+  loop
   -- The heads, by walking the capabilities in index order. Each probe descends the index once,
   -- to the first ready task at or after capability v_i: it either is that capability's head, or
   -- shows that every capability below its routing key has nothing ready. So the probes are at
@@ -230,7 +240,7 @@ begin
         v_which := case when v_total_deadline <= v_at then 'total' else 'start' end;
         update ripresa.tasks as t set
           state = 'failed', entered_by = ripresa.entered_code('deadline'), entered_at = v_at,
-          finished_at = v_at, expire_at = ripresa.add_ms(v_at, v_queue.retention_ms),
+          finished_at = v_at, expire_at = ripresa.add_ms(v_at, v_queue.retention_ms), rate_admitted = false,
           error = jsonb_build_object('type', 'deadline_exceeded', 'deadline', v_which,
             'message', format('the task passed its %s deadline', v_which))
         where t.ctid = v_ctid;
@@ -249,11 +259,17 @@ begin
       -- key limit being made, left ready for the next claim: either way a head not taken.
       v_flow := v_flow_held or v_queue.max_running is not null
         or (v_queue.max_running_per_key is not null and v_flow_key is not null);
-      if v_flow then
-        v_park := ripresa.flow_claim(v_h_id[v_j], v_epoch + 1, p_queue, v_queue.max_running is not null,
-          v_queue.max_running_per_key is not null, v_flow_key, v_flow_held, v_at);
+      v_rates := v_queue.rate_limit is not null or (v_queue.rate_limit_per_key is not null and v_flow_key is not null);
+        if v_flow or v_rates then
+          select f.o_park, f.o_rate into v_park, v_rate_park
+        from ripresa.flow_claim(v_h_id[v_j], v_epoch + 1, p_queue, v_queue.max_running is not null,
+          v_queue.max_running_per_key is not null, v_flow_key, v_flow_held, v_at,
+            v_queue.rate_limit, v_queue.rate_interval_ms, v_queue.rate_burst,
+          v_queue.rate_limit_per_key, v_queue.rate_interval_ms_per_key, v_queue.rate_burst_per_key) as f;
         if v_park > 0 then
+          -- A rate park clears the task's rate admission, a slot park keeps it (design 3a).
           update ripresa.tasks as t set state = 'held', held_by = v_park,
+            rate_admitted = t.rate_admitted and not v_rate_park,
             entered_by = ripresa.entered_code('park'), entered_at = v_at
           where t.ctid = v_ctid;
         end if;
@@ -276,6 +292,7 @@ begin
           cancel_lease_ms = null,
           flow_held = v_flow,
           held_by = null,
+          rate_admitted = false,
           counted = t.counted or v_queue.max_outstanding is not null
         where t.ctid = v_ctid
         returning t.* into v_task;
@@ -328,6 +345,19 @@ begin
       v_k := v_k - 1;
     end if;
   end loop;
+
+  -- Rate limits' path 5 (780_flow_rates.sql, flow_rate_claim_due): with slots left after the walk,
+  -- the held tasks of the queue's due buckets are admitted, oldest first, and the walk is made once
+  -- more to take them now, each spending its token here. After the walk, not before it: a ready
+  -- task the walk reaches first is parked by a bucket that holds tasks (path 4), never left to take
+  -- the token of an older held task admitted beside it.
+  exit walk when v_claimed >= p_limit or v_more or v_walked
+    or not (v_queue.rate_limit is not null or v_queue.rate_limit_per_key is not null);
+  v_walked := true;
+  exit walk when ripresa.flow_rate_claim_due(p_queue, p_limit - v_claimed) = 0;
+  v_i := 1;
+  v_k := 0;
+  end loop walk;
 
   for i in 1 .. v_claimed loop
     select * into v_task from ripresa.tasks as t where t.id = v_out[i];

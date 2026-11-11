@@ -78,8 +78,8 @@ end $$;
 -- function needn't know about auditing. Only settings count: creating a queue with defaults (as
 -- enqueue does) or a call that changes nothing isn't recorded, and neither will be columns added
 -- later that aren't settings. Every setting put_queue accepts is one, the flow-control limits
--- (contract: "Flow control (E09)") included: the record names each one that changed, with its old
--- and new value (JSON null for a limit removed or not set).
+-- and rate limits (contract: "Flow control (E09)", "Rate limits") included: the record names each one
+-- that changed, with its old and new value (JSON null for a limit removed or not set).
 create function ripresa.audit_queue_settings() returns trigger
 language plpgsql
 as $$
@@ -91,7 +91,8 @@ declare
 begin
   foreach v_setting in array array['paused', 'retention_ms', 'default_max_attempts', 'default_retry',
     'default_lease_ms', 'max_running', 'max_running_per_key', 'keep_slots', 'keep_slots_per_key',
-    'max_outstanding', 'default_max_losses'] loop
+    'max_outstanding', 'default_max_losses', 'rate_limit', 'rate_interval_ms', 'rate_burst',
+    'rate_limit_per_key', 'rate_interval_ms_per_key', 'rate_burst_per_key'] loop
     if v_old -> v_setting is distinct from v_new -> v_setting then
       v_changes := v_changes || jsonb_build_object(v_setting,
         jsonb_build_object('from', v_old -> v_setting, 'to', v_new -> v_setting));
@@ -108,11 +109,15 @@ create trigger queues_audit_settings
   after update on ripresa.queues
   for each row when ((old.paused, old.retention_ms, old.default_max_attempts, old.default_retry,
                       old.default_lease_ms, old.max_running, old.max_running_per_key, old.keep_slots,
-                      old.keep_slots_per_key, old.max_outstanding, old.default_max_losses)
+                      old.keep_slots_per_key, old.max_outstanding, old.default_max_losses, old.rate_limit,
+                      old.rate_interval_ms, old.rate_burst, old.rate_limit_per_key, old.rate_interval_ms_per_key,
+                      old.rate_burst_per_key)
                      is distinct from
                      (new.paused, new.retention_ms, new.default_max_attempts, new.default_retry,
                       new.default_lease_ms, new.max_running, new.max_running_per_key, new.keep_slots,
-                      new.keep_slots_per_key, new.max_outstanding, new.default_max_losses))
+                      new.keep_slots_per_key, new.max_outstanding, new.default_max_losses, new.rate_limit,
+                      new.rate_interval_ms, new.rate_burst, new.rate_limit_per_key, new.rate_interval_ms_per_key,
+                      new.rate_burst_per_key))
   execute function ripresa.audit_queue_settings();
 
 -- A task's status; no row when the task is unknown. losses and max_losses are the recovery budget
@@ -182,7 +187,7 @@ begin
     update ripresa.tasks as t set audit_id = v_audit_id where t.id = p_task_id;
   else
     update ripresa.tasks as t set state = 'cancelled', entered_by = ripresa.entered_code('cancel'),
-      entered_at = v_now, finished_at = v_now,
+      entered_at = v_now, finished_at = v_now, rate_admitted = false,
       expire_at = ripresa.add_ms(v_now, (select q.retention_ms from ripresa.queues as q where q.name = t.queue)),
       audit_id = v_audit_id
     where t.id = p_task_id;

@@ -314,7 +314,7 @@ begin
     -- A sibling is gone without a record (only a delete that bypassed the retention guard does
     -- that): the wait can't resolve truthfully, so the parent waits for an operator. Its wait is
     -- dropped; a resumed parent registers it again on replay.
-    update ripresa.tasks as t set state = 'quarantined',
+    update ripresa.tasks as t set state = 'quarantined', rate_admitted = false,
       entered_by = ripresa.entered_code('quarantined'), entered_at = p_now, error = jsonb_build_object(
       'type', 'missing_child', 'task_id', v_value ->> 'missing',
       'message', format('child %s of a wait was deleted before the wait recorded it', v_value ->> 'missing'))

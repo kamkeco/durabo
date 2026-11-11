@@ -11,13 +11,14 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import contextlib
 import contextvars
 import inspect
 import logging
 import random
 import time
 import uuid
-from collections.abc import Awaitable, Callable, Coroutine, Sequence
+from collections.abc import Awaitable, Callable, Coroutine, Generator, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, NamedTuple, NoReturn, TypeVar, cast, overload
 
@@ -32,12 +33,16 @@ from ._errors import (
     NonRetryable,
     RipresaError,
     StepTimeout,
+    Suspended,
     ValueProfileError,
     WaitCancelled,
     WorkerStopping,
 )
 from ._failure import describe
 from ._lease import Work
+from ._otel import Attrs, Span, send_attrs, sent, task_attrs
+from ._otel import current as current_span
+from ._otel import op_name as span_name
 from ._profile import RetryPolicy, check_int, check_text, check_timestamp, duration_ms
 from ._run import Run
 from ._sql import RECEIVE, SEND_DURABLE, SPAWN, WAIT_TASKS
@@ -278,17 +283,84 @@ class _Base:
         )  # fmt: skip
         return delay
 
+    # -- spans (docs/design/observability.md, 2.6) ----------------------------------------------------
+
+    @contextlib.contextmanager
+    def _span(
+        self, kind: str, name: str, seq: int, more: Callable[[], Attrs] | None = None, title: str | None = None
+    ) -> Generator[Span]:
+        """A durable call's span, ``{kind} {name}`` (or ``title``), a child of the current span: the
+        attempt's, or the enclosing call's; and its time in ``ripresa.step.duration``, by kind and
+        outcome (``succeeded``, ``replayed``, ``failed``, ``suspended``, ``aborted``)."""
+        run = self._run
+        claimed = run.claimed
+        telemetry = run.rt.telemetry
+
+        def attributes() -> Attrs:
+            out = task_attrs(claimed.queue, claimed.task, claimed.handler_version, claimed.task_id)
+            out["ripresa.step.seq"] = seq
+            if more is not None:
+                out.update(more())
+            return out
+
+        started = time.monotonic()
+        outcome = "aborted"
+        try:
+            with telemetry.span(title or f"{kind} {name}", "internal", attributes) as span:
+                yield span
+            outcome = "replayed" if seq in run.replayed else "succeeded"
+        except Exception:
+            outcome = "failed"
+            raise
+        except Suspended:
+            outcome = "suspended"
+            raise
+        finally:
+            if telemetry.meter is not None:
+                measured = {
+                    "ripresa.task.name": claimed.task,
+                    "ripresa.step.kind": kind,
+                    "ripresa.step.outcome": outcome,
+                }
+                telemetry.timed("step", time.monotonic() - started, measured)
+
+    @contextlib.contextmanager
+    def _transaction_span(self, name: str, seq: int, level: IsolationLevel) -> Generator[None]:
+        """A transactional step's span, with its isolation and whether it committed."""
+        isolation = level.name.lower().replace("_", " ")
+        with self._span("transaction", name, seq, lambda: {"ripresa.transaction.isolation": isolation}) as span:
+            try:
+                yield
+            except Exception:
+                span.set("ripresa.transaction.outcome", "rolled_back")
+                raise
+            span.set("ripresa.transaction.outcome", "committed")
+
     # -- waits, mailboxes and child workflows (E06): the calls' bodies, on the worker's loop -------
 
     def _wait_args(self, timeout: float | timedelta | None) -> int | None:
         return None if timeout is None else duration_ms("timeout", timeout)
 
     async def _spawn(self, seq: int, name: str, request: SpawnRequest) -> Child[Any]:
+        """A spawn's ``send`` span is the child's producer span: its context goes into the child's
+        headers, and the child's attempts are its children. One answered from its checkpoint enqueues
+        nothing and makes no span: the child keeps pointing at the original one."""
         run = self._run
         found = await run.lookup(seq, "spawn", name)
         if found is None:
-            args = (request.task, Jsonb(request.payload), Jsonb(request.options))
-            row = await run.op(SPAWN, args, seq, "spawn", name)
+            tel = run.rt.telemetry
+            queue = str(request.options.get("queue") or run.claimed.queue)
+            key = [(queue, request.task, cast("int", request.options.get("handler_version", 1)))]
+            with tel.span(f"send {queue}", "producer", lambda: send_attrs(key)) as span:
+                options = request.options
+                if tel.tracer is not None:
+                    given = cast("dict[str, str] | None", options.get("headers"))
+                    headers = tel.inject(given, queue, request.task)
+                    if headers:
+                        options = {**options, "headers": cast("JSON", headers)}
+                args = (request.task, Jsonb(request.payload), Jsonb(options))
+                row = await run.op(SPAWN, args, seq, "spawn", name)
+                sent(span, [{"task_id": row["child_id"], "created": row["created"]}])
             return Child(row["child_id"], bool(row["created"]), request.result_type, run.rt.app)
         stored = stored_child(found.value)
         if stored is None:
@@ -297,8 +369,13 @@ class _Base:
         return Child(stored[0], stored[1], request.result_type, run.rt.app)
 
     async def _send(self, seq: int, name: str, target: JSON, topic: str, body: JSON) -> SendResult:
+        with self._span("message", name, seq, title=span_name("message", name, topic)):
+            return await self._send_at(seq, name, target, topic, body)
+
+    async def _send_at(self, seq: int, name: str, target: JSON, topic: str, body: JSON) -> SendResult:
         run = self._run
         found = await run.lookup(seq, "send", name)
+        current_span().set("ripresa.step.replayed", found is not None)
         if found is not None:
             value = found.value
         else:
@@ -312,8 +389,16 @@ class _Base:
     async def _receive(
         self, seq: int, name: str, topic: str, timeout_ms: int | None, returns: Any, line: frozenset[Work] | None
     ) -> Received[Any] | TimedOut:
+        title = span_name("receive", name, topic)
+        with self._span("receive", name, seq, lambda: {"ripresa.wait.topic": topic}, title=title):
+            return await self._receive_at(seq, name, topic, timeout_ms, returns, line)
+
+    async def _receive_at(
+        self, seq: int, name: str, topic: str, timeout_ms: int | None, returns: Any, line: frozenset[Work] | None
+    ) -> Received[Any] | TimedOut:
         run = self._run
         found = await run.lookup(seq, "receive", name)
+        current_span().set("ripresa.step.replayed", found is not None)
         if found is not None:
             stored = found.value
         else:
@@ -342,8 +427,24 @@ class _Base:
         cancel: bool,
         line: frozenset[Work] | None,
     ) -> AllDone[Any] | FirstDone[Any] | TimedOut:
+        more: Callable[[], Attrs] = lambda: {"ripresa.wait.mode": mode, "ripresa.wait.children": len(ids)}
+        with self._span("wait", name, seq, more):
+            return await self._wait_children_at(seq, mode, name, children, ids, timeout_ms, cancel, line)
+
+    async def _wait_children_at(
+        self,
+        seq: int,
+        mode: str,
+        name: str,
+        children: Sequence[Child[Any]],
+        ids: list[uuid.UUID],
+        timeout_ms: int | None,
+        cancel: bool,
+        line: frozenset[Work] | None,
+    ) -> AllDone[Any] | FirstDone[Any] | TimedOut:
         run = self._run
         found = await run.lookup(seq, "wait", name)
+        current_span().set("ripresa.step.replayed", found is not None)
         if found is not None:
             stored = found.value
         else:
@@ -413,6 +514,8 @@ class _Base:
             )
             await run.undecodable(f"checkpoint {seq} ({kind} {name!r})", not_outcome)
         state, value = outcome
+        answer = {"value": "message" if kind == "receive" else "children"}.get(state, state)
+        current_span().set("ripresa.wait.outcome", answer)  # message, children, timeout or cancelled
         if state == "cancelled":
             raise WaitCancelled(
                 f"task {self.task_id}: {kind} {name!r} (seq {seq}) recorded the outcome cancelled: the task was"
@@ -511,8 +614,23 @@ class Context(_Base):
         returns: Any,
         reconcile: Callable[[], Any] | None = None,
     ) -> Any:
+        with self._span("step", name, seq):
+            return await self._step_at(seq, name, fn, max_attempts, retry, timeout, returns, reconcile)
+
+    async def _step_at(
+        self,
+        seq: int,
+        name: str,
+        fn: Callable[[], Any],
+        max_attempts: int,
+        retry: RetryPolicy | None,
+        timeout: float | None,
+        returns: Any,
+        reconcile: Callable[[], Any] | None = None,
+    ) -> Any:
         run = self._run
         found = await run.lookup(seq, "step", name)
+        current_span().set("ripresa.step.replayed", found is not None)
         tp = returns if returns is not None else callable_result_type(fn)
         started = reconcile is not None and await self._started(seq, name)
         if found is not None:
@@ -531,6 +649,7 @@ class Context(_Base):
                 attempt = 1
                 while True:
                     run.check()
+                    current_span().set("ripresa.step.retry", attempt)
                     try:
                         value = await _invoke(run, fn, timeout)
                         break
@@ -657,8 +776,26 @@ class Context(_Base):
         level: IsolationLevel,
         timeout: float | None = None,
     ) -> Any:
+        with self._transaction_span(name, seq, level):
+            return await self._transaction_at(
+                seq, name, fn, connection, max_attempts, retry, returns, level, timeout
+            )  # fmt: skip
+
+    async def _transaction_at(
+        self,
+        seq: int,
+        name: str,
+        fn: Callable[[Any], Any],
+        connection: Any,
+        max_attempts: int,
+        retry: RetryPolicy | None,
+        returns: Any,
+        level: IsolationLevel,
+        timeout: float | None = None,
+    ) -> Any:
         run = self._run
         found = await run.lookup(seq, "transaction", name)
+        current_span().set("ripresa.step.replayed", found is not None)
         tp = returns if returns is not None else callable_result_type(fn)
         if found is not None:
             return await self._replay(seq, name, found.value, tp, "transaction")
@@ -671,6 +808,7 @@ class Context(_Base):
                 attempt = 1
                 while True:
                     run.check()
+                    current_span().set("ripresa.step.retry", attempt)
                     try:
                         stored = await guarded(run, seq, name, fn, connection, level, timeout)
                         break
@@ -717,11 +855,13 @@ class Context(_Base):
         return self._run.register(self._sleep(seq, name, wake_at, None), seq, f"sleep {name!r}", suspends=True)
 
     async def _sleep(self, seq: int, name: str, wake_at: datetime | None, delay_ms: int | None) -> None:
-        found = await self._run.lookup(seq, "sleep", name)
-        if found is None:
-            await self._run.suspend(seq, name, wake_at, delay_ms, _line())
-        else:
-            await self._run.resleep(seq, name, found, _line())
+        with self._span("sleep", name, seq):
+            found = await self._run.lookup(seq, "sleep", name)
+            _sleep_marked(found, wake_at)
+            if found is None:
+                await self._run.suspend(seq, name, wake_at, delay_ms, _line())
+            else:
+                await self._run.resleep(seq, name, found, _line())
 
     def race(self, *calls: Awaitable[T]) -> Coroutine[Any, Any, T]:
         """Settles like the first of ``calls`` to settle, chosen once: the winner's index is
@@ -1059,11 +1199,27 @@ class SyncContext(_Base):
         timeout = self._step_args(name, max_attempts, reconcile, timeout=timeout, retry=retry)
         run = self._run
         seq = run.reserve(1 if reconcile is None else 2)
+        with self._span("step", name, seq):
+            return cast("T", self._step_at(seq, name, fn, max_attempts, retry, timeout, returns, reconcile))
+
+    def _step_at(
+        self,
+        seq: int,
+        name: str,
+        fn: Callable[[], Any],
+        max_attempts: int,
+        retry: RetryPolicy | None,
+        timeout: float | None,
+        returns: Any,
+        reconcile: Callable[[], Any] | None,
+    ) -> Any:
+        run = self._run
         found = self._call(run.lookup(seq, "step", name))
+        current_span().set("ripresa.step.replayed", found is not None)
         tp = returns if returns is not None else callable_result_type(fn)
         started = reconcile is not None and self._call(self._started(seq, name))
         if found is not None:
-            return self._replay(seq, name, found.value, tp)  # type: ignore[no-any-return]
+            return self._replay(seq, name, found.value, tp)
         if reconcile is not None:
             if started:
                 fn = reconcile  # it started before and recorded no result: find out what became of it
@@ -1078,6 +1234,7 @@ class SyncContext(_Base):
                 attempt = 1
                 while True:
                     run.check()
+                    current_span().set("ripresa.step.retry", attempt)
                     try:
                         value = _invoke_sync(run, fn, timeout)
                         break
@@ -1100,7 +1257,7 @@ class SyncContext(_Base):
         if substitute is not None:
             deliver(substitute)  # with no context or cause, as on replay
         stored = self._call(run.finish_step(seq, name, {"ok": plain}))  # even if the attempt ends meanwhile
-        return self._replay(seq, name, stored, tp)  # type: ignore[no-any-return]
+        return self._replay(seq, name, stored, tp)
 
     def _replay(self, seq: int, name: str, value: JSON, tp: Any, kind: str = "step") -> Any:
         outcome, inner = _envelope(value)
@@ -1137,10 +1294,28 @@ class SyncContext(_Base):
         )
         run = self._run
         seq = run.reserve()
+        with self._transaction_span(name, seq, level):
+            done = self._transaction_at(seq, name, fn, connection, max_attempts, retry, returns, level, timeout)
+            return cast("T", done)
+
+    def _transaction_at(
+        self,
+        seq: int,
+        name: str,
+        fn: Callable[[Any], Any],
+        connection: Any,
+        max_attempts: int,
+        retry: RetryPolicy | None,
+        returns: Any,
+        level: IsolationLevel,
+        timeout: float | None,
+    ) -> Any:
+        run = self._run
         found = self._call(run.lookup(seq, "transaction", name))
+        current_span().set("ripresa.step.replayed", found is not None)
         tp = returns if returns is not None else callable_result_type(fn)
         if found is not None:
-            return self._replay(seq, name, found.value, tp, "transaction")  # type: ignore[no-any-return]
+            return self._replay(seq, name, found.value, tp, "transaction")
         policy = retry or _DEFAULT_RETRY
         stored: JSON = None
         substitute: Exception | None = None
@@ -1150,6 +1325,7 @@ class SyncContext(_Base):
                 attempt = 1
                 while True:
                     run.check()
+                    current_span().set("ripresa.step.retry", attempt)
                     try:
                         stored = transact_sync(run, self._call, seq, name, fn, connection, level, timeout)
                         break
@@ -1171,7 +1347,7 @@ class SyncContext(_Base):
             deliver(substitute)  # with no context or cause, as on replay
         if run.observer is not None:  # its transaction committed (or a try's was found committed)
             self._call(run.observe("after_checkpoint", seq=seq, kind="transaction", name=name))
-        return self._replay(seq, name, stored, tp, "transaction")  # type: ignore[no-any-return]
+        return self._replay(seq, name, stored, tp, "transaction")
 
     def sleep(self, duration: float | timedelta, *, name: str = "sleep") -> None:
         """Suspends the run for ``duration``; see ``Context.sleep``."""
@@ -1187,11 +1363,13 @@ class SyncContext(_Base):
     def _sleep(self, name: str, wake_at: datetime | None, delay_ms: int | None) -> None:
         check_text("sleep name", name, 255)
         seq = self._run.reserve()
-        found = self._call(self._run.lookup(seq, "sleep", name))
-        if found is None:
-            self._call(self._run.suspend(seq, name, wake_at, delay_ms, _line()))
-        else:
-            self._call(self._run.resleep(seq, name, found, _line()))
+        with self._span("sleep", name, seq):
+            found = self._call(self._run.lookup(seq, "sleep", name))
+            _sleep_marked(found, wake_at)
+            if found is None:
+                self._call(self._run.suspend(seq, name, wake_at, delay_ms, _line()))
+            else:
+                self._call(self._run.resleep(seq, name, found, _line()))
 
     # -- waits, mailboxes and child workflows (E06): see Context ----------------------------------
 
@@ -1329,6 +1507,21 @@ class SyncContext(_Base):
 
 
 _helpers = concurrent.futures.ThreadPoolExecutor(thread_name_prefix="ripresa-step")
+
+
+def _sleep_marked(found: Any, wake_at: datetime | None) -> None:
+    """A sleep's span: whether its checkpoint answered it, and its wake time when known (a replay's
+    from its checkpoint; a first run's ``sleep_until``'s, or the engine's answer, ``Run.suspend``)."""
+    span = current_span()
+    if not span.recording:
+        return
+    span.set("ripresa.step.replayed", found is not None)
+    value = getattr(found, "value", None)
+    if isinstance(value, dict):
+        wake = cast("dict[str, Any]", value).get("wake_at")
+        span.set("ripresa.sleep.wake_at", wake if isinstance(wake, str) else None)
+    elif wake_at is not None:
+        span.set("ripresa.sleep.wake_at", wake_at.isoformat())
 
 
 def _line() -> frozenset[Work]:

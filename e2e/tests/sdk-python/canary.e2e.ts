@@ -5,10 +5,14 @@
 // attempt and its retry, a sleep, a child, sends and receives, continue-as-new, and a schedule's
 // occurrences. The canary is then in no notification, in no line any process logs, at any level
 // from DEBUG up with debug_values off, and in no body of the worker's health endpoints.
-// Spans: once E18 (observability) exports them, this test collects every span the workload's
-// processes export (an in-process exporter in secret_values.py) and adds them to `leaks` below.
+// Spans (E18, E20's line 4): every process exports every span it ends through the tests'
+// OpenTelemetry SDK (e2e/workers/python/otel_export.py, one JSON line each), and the canary is in no
+// span name, attribute, event, link or status either.
 
 import { randomBytes } from 'node:crypto';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
 import { expect, test } from '../../fixtures/index.ts';
 import type { ManagedProcess } from '../../support/processes.ts';
@@ -24,8 +28,14 @@ test.describe('python sdk: the canary (E20)', () => {
     const CANARY = `CANARY-${randomBytes(8).toString('hex')}`;
     const env = { LOG_LEVEL: 'DEBUG' };
     const processes: ManagedProcess[] = [];
+    const dir = mkdtempSync(join(tmpdir(), 'ripresa-canary-'));
+    const spanFiles: string[] = [];
+    const spans = (): string => {
+      spanFiles.push(join(dir, `${spanFiles.length}.jsonl`));
+      return spanFiles.at(-1) as string;
+    };
     const run = async (...args: string[]): Promise<Record<string, unknown>> => {
-      const done = await python.run('secret_values.py', ['-', '-', ...args], { name: `canary-${args[0] ?? ''}`, env, timeoutMs: 90_000 });
+      const done = await python.run('secret_values.py', ['-', '-', ...args], { name: `canary-${args[0] ?? ''}`, env: { ...env, SPANS: spans() }, timeoutMs: 90_000 });
       expect(done.code, done.process.output()).toBe(0);
       processes.push(done.process);
       return last(done.stdout);
@@ -35,7 +45,7 @@ test.describe('python sdk: the canary (E20)', () => {
     const listener = await Listener.open(db, ALL_WAKE_CHANNELS, { arm: false });
     const worker = await python.spawn('secret_values.py', ['-', '-', 'work', 'enc'], {
       name: 'canary-worker',
-      env: { ...env, HEALTH: '1', MARKER: CANARY }, // and enc_every's occurrences, every second, carry it too
+      env: { ...env, HEALTH: '1', MARKER: CANARY, SPANS: spans() }, // and enc_every's occurrences, every second, carry it too
       ready: /ripresa\.worker: worker \S+ started/,
     });
     processes.push(worker);
@@ -65,10 +75,16 @@ test.describe('python sdk: the canary (E20)', () => {
     expect(logs.filter((l) => / DEBUG /.test(l)).length).toBeGreaterThan(10); // DEBUG was on
     expect(logs.some((l) => /enc_flow.*failed|first attempt fails/.test(l))).toBe(true); // the failure was logged
     expect(health.some((l) => l.startsWith('health: /readyz {'))).toBe(true);
+    const spanLines = spanFiles.flatMap((f) => (existsSync(f) ? readFileSync(f, 'utf8').split('\n') : [])).filter((l) => l.trim() !== '');
+    rmSync(dir, { recursive: true, force: true });
+    console.log(`canary spans: ${spanLines.length}`);
+    const spanNames = new Set(spanLines.map((l) => (JSON.parse(l) as { name: string }).name));
+    for (const name of ['send enc', 'process enc', 'step remember', 'transaction record', 'sleep sleep', 'send enc', 'wait wait', 'receive', 'message']) expect(spanNames.has(name), name).toBe(true);
     const leaks = [
       ...notes.map((n) => `notification ${JSON.stringify(n)}`),
       ...logs.map((l) => `log ${l}`),
       ...health.map((l) => `health ${l}`),
+      ...spanLines.map((l) => `span ${l}`),
     ].filter((text) => text.includes(CANARY) || text.includes(CANARY.slice(7)));
     expect(leaks).toEqual([]);
   });

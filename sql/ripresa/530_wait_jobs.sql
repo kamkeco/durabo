@@ -258,6 +258,7 @@ begin
   -- Probes by id, whatever the planner thinks of a join with the arrays.
   update ripresa.tasks as t set
     state = 'cancelled', finished_at = p_now, entered_by = ripresa.entered_code('cancel'), entered_at = p_now,
+    rate_admitted = false,
     expire_at = ripresa.add_ms(p_now, (select q.retention_ms from ripresa.queues as q where q.name = t.queue)),
     error = jsonb_build_object('type', 'cancelled', 'reason', p_reasons[array_position(p_ids, t.id)], 'message',
       case p_reasons[array_position(p_ids, t.id)] when 'parent_finished' then 'the task''s parent finished first'
