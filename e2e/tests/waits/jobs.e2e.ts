@@ -67,7 +67,11 @@ test.describe("tick's wait and cascade jobs", () => {
     expect(held!.next_due_at).toEqual(NOW);
     expect(await stateOf(e, child)).toBe('ready');
 
+    // Counted as locked and set aside for a second (rule d; the coordinator's decision for S2): the
+    // next tick after it is due again takes the family.
+    expect(held!.report.cascade).toMatchObject({ locked: 1 });
     await producer.commit();
+    await ticker.query("select set_config('ripresa.fake_now', $1, false)", [new Date(NOW.getTime() + 1_000).toISOString()]);
     const [done] = await ticker.query<{ next_due_at: Date | null; report: Report }>(TICK_SQL);
     expect(done!.report.cascade).toMatchObject({ cancelled: 1, parents_done: 1, quarantined: 0, next_due_at: null });
     expect(await stateOf(e, child)).toBe('cancelled');

@@ -102,6 +102,36 @@ test.describe('a row that names a task never makes tick wait', () => {
     expect([await stateOf(e, orphan), await stateOf(e, abandoned), await stateOf(e, finished)]).toEqual(['cancelled', 'cancelled', 'succeeded']);
   });
 
+  test("cascade: a held final parent at the head is counted as locked and set aside, the families behind it go on, and the next tick passes over it", async ({ db, sessions }) => {
+    const e = await Engine.open(db);
+    // Three parents that finish in turn, each leaving a ready child: the first is the cascade's head.
+    const families: { parent: string; child: string }[] = [];
+    for (let i = 0; i < 3; i++) {
+      const parent = await e.enqueue('q', 'parent', {});
+      const p = await e.claimOne('q', { caps: CAPS });
+      const child = (await spawn(e, p, 0, 'spawn', 'child', {}, { queue: 'kids' })).child_id as string;
+      expect(await e.complete(p, null)).toBe('ok');
+      families.push({ parent, child });
+      await e.advance(10);
+    }
+    const [head, ...rest] = families;
+    const holder = await sessions.holding('head', 'select 1 from ripresa.tasks where id = $1 for no key update', [head!.parent]);
+    const watched = await tickWatched(db, e);
+    expect(watched.blocked).toBeNull();
+    // Rule (c): the held family is skipped and counted; rule (d): set aside for a second.
+    expect(watched.report!.cascade).toMatchObject({ cancelled: 2, locked: 1, errors: 0 });
+    expect(await Promise.all(families.map((f) => stateOf(e, f.child)))).toEqual(['ready', 'cancelled', 'cancelled']);
+    expect(await e.query('select reason from ripresa.tick_deferrals where job = 11 and task_id = $1', [head!.parent])).toEqual([{ reason: 'locked' }]);
+    // Still held, within the second: the next tick's selector passes over it, examining nothing.
+    expect((await e.tick(60_000)).report.cascade).toMatchObject({ cancelled: 0, locked: 0, errors: 0 });
+    expect(await stateOf(e, head!.child)).toBe('ready');
+    await holder.rollback();
+    await e.advance(1_000);
+    expect((await e.tick(60_000)).report.cascade).toMatchObject({ cancelled: 1, locked: 0, errors: 0 });
+    expect(await stateOf(e, head!.child)).toBe('cancelled');
+    expect(rest).toHaveLength(2);
+  });
+
   test('retention: a held message of an expired task keeps the task, and the tick goes on', async ({ db, sessions }) => {
     const e = await Engine.open(db);
     await e.putQueue('q', { retention_ms: 0 });

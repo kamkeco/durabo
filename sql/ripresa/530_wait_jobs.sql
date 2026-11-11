@@ -353,23 +353,31 @@ end $$;
 -- deferred rows due again. p_parents: the previous batch's frontier, the children it cancelled that
 -- have children of their own, final parents in turn, which this transaction holds already;
 -- following it takes a deep tree one level per batch without going back to the index, never by
--- recursion. Neither: the oldest final parents in tasks_cascade. A family another transaction holds
--- is passed over, so it never starves the others, and stays due; so are the children the job set
--- aside. Running children already asked to cancel are left to their lease holder or to the running
--- job. Every child and parent is probed by its key (rule g): a child through its parent's entry in
--- tasks_open_children, a parent by its id. Key: the reason.
-create function ripresa.cascade_victims(p_parents uuid[], p_ids uuid[], p_clear boolean)
-returns ripresa.tick_item[]
+-- recursion. Neither: the oldest final parents in tasks_cascade, past the parents the job set
+-- aside, until 50 children are taken or 1,000 parents examined. A family another transaction holds is passed over, so it never starves
+-- the others; so are the children the job set aside. A parent held by another transaction, its
+-- children taken first (rule c's lock order), is returned in o_held: the job counts it as locked
+-- and sets it aside for a second (rule d), so the next tick's selector passes over it rather than
+-- taking it first again. Running children already asked to cancel are left to their lease holder
+-- or to the running job. Every child and parent is probed by its key (rule g): a child through its
+-- parent's entry in tasks_open_children, a parent by its id. Key: the reason.
+create function ripresa.cascade_victims(p_parents uuid[], p_ids uuid[], p_clear boolean,
+  out o_items ripresa.tick_item[], out o_held uuid[])
 language plpgsql
 as $$
+declare
+  r record;
+  v_p record;
+  v_kids uuid[];
 begin
+  o_held := '{}';
   if p_ids is not null then
     -- In p_ids' order: each child taken, then its parent taken, and the child kept when the parent
     -- is final with its flag as the lateral that locks it returns it: at READ COMMITTED a lock that
     -- follows a concurrent committed update returns the version it locked, which a read of the row
     -- beside the lock doesn't (a parent resumed after the statement's snapshot keeps its children).
     -- The finish time comes from that version too. Its filters stay outside the probe (rule g).
-    return array(
+    o_items := array(
       select row(p.finished_at, c.id, 'parent_finished')::ripresa.tick_item
       from unnest(p_ids) with ordinality as k(id, n)
       cross join lateral (select c.id, c.parent_id from ripresa.tasks as c
@@ -380,8 +388,9 @@ begin
                           where p.id = c.parent_id offset 0 for no key update skip locked) as p
       where p.cascade_pending and p.state in ('succeeded', 'failed', 'cancelled')
       order by k.n);
+    return;
   elsif p_parents is not null then
-    return array(
+    o_items := array(
       select row(p.finished_at, c.id, 'parent_finished')::ripresa.tick_item
       from unnest(p_parents) as k(id)
       cross join lateral (select p.finished_at from ripresa.tasks as p where p.id = k.id offset 0) as p
@@ -391,20 +400,38 @@ begin
                             and (p_clear or (select d.task_id from ripresa.tick_deferrals as d where d.job = 11 and d.task_id = c.id) is null)
                           offset 0 for no key update skip locked) as c
       limit 50);
+    return;
   end if;
-  -- The parents in tasks_cascade's order, each child taken before its parent.
-  return array(
-    select row(p.finished_at, c.id, 'parent_finished')::ripresa.tick_item
-    from ripresa.tasks as p
-    cross join lateral (select c.id from ripresa.tasks as c
-                        where c.parent_id = p.id
-                          and c.state not in ('succeeded', 'failed', 'cancelled') and not (c.state = 'running' and c.cancel_requested)
-                          and (p_clear or (select d.task_id from ripresa.tick_deferrals as d where d.job = 11 and d.task_id = c.id) is null)
-                        offset 0 for no key update skip locked) as c
+  -- The parents in tasks_cascade's order, read without a lock; each one's children taken first,
+  -- then the parent, qualified on the version its lock returns.
+  o_items := '{}';
+  for r in
+    select p.id from ripresa.tasks as p
     where p.cascade_pending and p.state in ('succeeded', 'failed', 'cancelled')
+      and (p_clear or (select d.task_id from ripresa.tick_deferrals as d where d.job = 11 and d.task_id = p.id) is null)
     order by p.finished_at, p.id
-    limit 50
-    for no key update of p skip locked);
+    -- At most 1,000 parents examined a call, whose families others hold or the job set aside, before
+    -- the 50 children taken: a held prefix never starves the families behind it.
+    limit 1000
+  loop
+    v_kids := array(select c.id from ripresa.tasks as c
+                    where c.parent_id = r.id
+                      and c.state not in ('succeeded', 'failed', 'cancelled') and not (c.state = 'running' and c.cancel_requested)
+                      and (p_clear or (select d.task_id from ripresa.tick_deferrals as d where d.job = 11 and d.task_id = c.id) is null)
+                    limit 50 - cardinality(o_items)
+                    for no key update skip locked);
+    continue when cardinality(v_kids) = 0;
+    select p.id, p.finished_at, p.cascade_pending, p.state into v_p
+    from ripresa.tasks as p where p.id = r.id for no key update skip locked;
+    if v_p.id is null then
+      o_held := o_held || r.id;
+      continue;
+    end if;
+    continue when not (v_p.cascade_pending and v_p.state in ('succeeded', 'failed', 'cancelled'));
+    o_items := o_items || array(select row(v_p.finished_at, k.id, 'parent_finished')::ripresa.tick_item
+                                from unnest(v_kids) as k(id));
+    exit when cardinality(o_items) >= 50;
+  end loop;
 end $$;
 
 -- Up to 50 final parents with cascade_pending and no child left to cancel (running children
@@ -700,6 +727,8 @@ declare
   v_alone boolean := false;
   v_held uuid[];
   v_set_aside int;
+  v_cv record;
+  v_waits_aside int;
   v_parents ripresa.tick_item[];
   v_ab record;
   v_ab_examined int;
@@ -757,10 +786,20 @@ begin
     end if;
     v_run.locked := v_run.locked + v_queue.o_locked;
     v_alone := v_queue.o_rows > v_room;
-    v_victims := case when v_alone then '{}'
-                      else ripresa.cascade_victims(case when not v_deferred then v_frontier end,
-                                                   case when v_deferred then v_due end,
-                                                   v_clear and v_run.deferred + v_run.locked = 0) end;
+    v_victims := '{}';
+    v_set_aside := 0;
+    if not v_alone then
+      select * into v_cv from ripresa.cascade_victims(case when not v_deferred then v_frontier end,
+                                                      case when v_deferred then v_due end,
+                                                      v_clear and v_run.deferred + v_run.locked = 0);
+      v_victims := v_cv.o_items;
+      -- A parent another transaction holds: counted as locked and set aside for a second (rule d),
+      -- its deferral one of (A)'s rows, so the next tick's selector passes over it.
+      if cardinality(v_cv.o_held) > 0 then
+        v_set_aside := ripresa.tick_defer(11, v_cv.o_held, p_now, 1000, false, 'locked', null, 'parent held');
+        v_run.locked := v_run.locked + v_set_aside;
+      end if;
+    end if;
     -- A task both queued and a child of a final parent is cancelled once, as a queue entry.
     v_victims := array(select i from unnest(v_victims) as i
                        where i.id <> all (array(select q.id from unnest(v_queue.o_items) as q)));
@@ -768,11 +807,11 @@ begin
     -- waiting too (rule c): a child whose wait another transaction holds is set aside for a
     -- second, its deferral one of (A)'s rows, so that the selectors pass over it.
     v_held := ripresa.tick_lock_waits(array(select i.id from unnest(v_victims) as i), true);
-    v_set_aside := 0;
     if cardinality(v_held) < cardinality(v_victims) then
-      v_set_aside := ripresa.tick_defer(11, array(select i.id from unnest(v_victims) as i where i.id <> all (v_held)),
+      v_waits_aside := ripresa.tick_defer(11, array(select i.id from unnest(v_victims) as i where i.id <> all (v_held)),
         p_now, 1000, false, 'locked', null, 'wait held');
-      v_run.locked := v_run.locked + v_set_aside;
+      v_set_aside := v_set_aside + v_waits_aside;
+      v_run.locked := v_run.locked + v_waits_aside;
       v_victims := array(select i from unnest(v_victims) as i where i.id = any (v_held));
     end if;
     v_prefix := ripresa.tick_prefix(array(select i.id from unnest(v_victims) as i), 'cancel',
