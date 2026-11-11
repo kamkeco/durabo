@@ -729,7 +729,7 @@ roles, bounds, cursors, orderings and caps are public interface, stated in the c
 | `list_workers(p_all boolean default false, p_live_ms int default 30000, p_after jsonb, p_limit int default 50)` | `{"workers", "next", "running_capped"}` |
 | `list_schedules(p_after text, p_limit int default 50)` | `{"schedules", "next"}` |
 | `ready_versions(p_live_ms int default 30000, p_limit int default 100, p_after jsonb default null)` | `{"versions": [{"queue", "task", "version", "ready", "capped", "oldest_run_at", "workers"}], "next", "capped", "workers_capped"}`: a page of ready routing keys |
-| `maintenance_lag()` | `(job, due_at, lag_ms, item, capped)` per tick job with something due, or whose probe the budget stopped |
+| `maintenance_lag(p_running_tasks)` | `(job, due_at, lag_ms, item, capped)` per tick job with something due, or whose probe the budget stopped; the running probe reads to `p_running_tasks` tasks (default 2,500, the CLI's) |
 | `role_map()` | `(role, signature, installed, mapped)`: the role map as it applies to the caller |
 
 Two indexes back them: `tasks_listed (state, queue, id)` over scheduled, waiting, held,

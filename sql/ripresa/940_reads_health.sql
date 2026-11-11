@@ -4,13 +4,15 @@
 -- with something due, the earliest item that fell due and isn't done, how long ago (lag_ms) and
 -- which. Workers call tick about once a second, so a lag of more than a few seconds means nothing
 -- calls it, or not often enough. Most probes read an index head. Two read more: running reads the
--- running set (by id, two entries a task with its lease) up to half the call's budget, and a probe
+-- running set (by id, two entries a task with its lease) up to p_running_tasks tasks (1 to 2,500;
+-- by default half the call's budget, 2,500; E18's scrape asks for 100, so its whole call is bounded
+-- whatever the running set, E05), and a probe
 -- the budget stopped says capped: its row is what it found in what it read, or, when that was
 -- nothing, a row with no due_at or lag_ms that says how far it got; retention reads finished tasks
 -- in the order of their expire_at (E17), past the tasks it set aside (tick_deferrals, job 4), 20 at
 -- most, two entries each, well within what the budget has left: when all 20 are set aside, it says
 -- so in a capped row, since a task behind them may be overdue.
-create function ripresa_v1.maintenance_lag()
+create function ripresa_v1.maintenance_lag(p_running_tasks int default null)
 returns table (job text, due_at timestamptz, lag_ms bigint, item text, capped boolean)
 language plpgsql stable security definer
 set search_path = pg_catalog, ripresa, pg_temp
@@ -44,8 +46,11 @@ begin
   -- running: expired leases, from the running set, which worker concurrency bounds; at most half
   -- the budget, two entries a task (its entry in tasks_running and its lease's). One task more
   -- than that tells there are more. The lease is looked up task by task: a join could read the
-  -- whole of leases.
-  v_max := v_left / 4;
+  -- whole of leases. A caller may ask for fewer tasks (the scrape: 100).
+  if p_running_tasks is not null then
+    perform ripresa.check_int('running_tasks', p_running_tasks, 1, v_left / 4);
+  end if;
+  v_max := coalesce(p_running_tasks, v_left / 4);
   select min(x.at) as at, count(*) filter (where x.at <= v_now) as n, count(*) as read into r
   from (select (select l.expires_at from ripresa.leases as l where l.task_id = t.id) as at
         from ripresa.tasks as t where t.state = 'running' limit v_max + 1) as x;
