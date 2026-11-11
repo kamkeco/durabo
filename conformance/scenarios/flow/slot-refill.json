@@ -1,0 +1,29 @@
+{
+  "$schema": "../../schema/scenario.schema.json",
+  "format": 1,
+  "id": "flow/slot-refill",
+  "title": "a queue limited to one running task holds the second at enqueue, and the first's completion frees its slot and admits the held task, which then runs",
+  "description": "Flow control (contract, \"Flow control (E09)\", Slots): max_running 1. t1 takes the only token in its claim; t2, enqueued while t1 holds it, is held at once (held_by the queue's limit) though the worker has a free handler. t1's complete frees the slot in its own transaction, which admits t2 (ready), and the next claim runs it. The catalog's I7 checks that no limit is ever over-allocated.",
+  "guarantees": ["T17", "T20", "T22"],
+  "queues": { "q": { "max_running": 1 } },
+  "worker": { "concurrency": 2 },
+  "handlers": { "job": [{ "op": "step", "name": "a", "returns": "a" }, { "op": "complete", "result": "done" }] },
+  "tasks": {
+    "t1": { "queue": "q", "task": "job", "payload": null },
+    "t2": { "queue": "q", "task": "job", "payload": null }
+  },
+  "script": [
+    { "do": "start", "runner": "A" },
+    { "do": "enqueue", "task": "t1" },
+    { "do": "await_kill_point", "runner": "A", "task": "t1", "point": "after_checkpoint", "op": 0, "attempt": 1 },
+    { "do": "enqueue", "task": "t2" },
+    { "do": "await_state", "task": "t2", "state": "held" },
+    { "do": "continue", "runner": "A" },
+    { "do": "await_state", "task": "t1", "state": "succeeded" },
+    { "do": "await_state", "task": "t2", "state": "succeeded" }
+  ],
+  "expect": {
+    "t1": { "state": "succeeded", "attempts": ["succeeded"] },
+    "t2": { "state": "succeeded", "attempts": ["succeeded"], "result": "done" }
+  }
+}
