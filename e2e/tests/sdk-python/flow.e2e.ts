@@ -56,7 +56,7 @@ test.describe('python sdk: control flow', () => {
     // Exactly the contract's members ("Changing workflow code (E11)", Nondeterminism's reason).
     expect(Object.keys((await taskRow(db, id)).error ?? {}).sort()).toEqual(['message', 'recorded', 'replayed', 'seq', 'type']);
     await worker.waitForLine(/ERROR ripresa\.worker: task \S+ quarantined: replay diverged at seq 0/);
-    const attempts = await db.query<{ outcome: string }>('select outcome from ripresa.attempts where task_id = $1 order by epoch', [id]);
+    const attempts = await db.query<{ outcome: string }>('select outcome from ripresa_test.attempts where task_id = $1 order by epoch', [id]);
     expect(attempts.map((a) => a.outcome)).toEqual(['suspended', 'quarantined']);
   });
 

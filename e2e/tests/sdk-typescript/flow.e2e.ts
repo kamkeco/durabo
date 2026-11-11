@@ -270,7 +270,7 @@ test.describe('typescript sdk: control flow', () => {
     // The slow step ignores its signal, and nothing aborted it: the sleep waited for it to finish
     // and be recorded (STATUS, suspending calls drain), so the replay ran neither step again.
     expect(await fxSummary(fx, id)).toEqual({ 'slow/done@1': 1, 'fast/done@1': 1 });
-    const history = await db.query<{ seq: number; name: string; created_at: Date }>('select seq, name, created_at from ripresa.checkpoints where task_id = $1 order by seq', [id]);
+    const history = await db.query<{ seq: number; name: string; created_at: Date }>('select seq, name, created_at from ripresa_test.checkpoints where task_id = $1 order by seq', [id]);
     expect(history.map((c) => [c.seq, c.name])).toEqual([[0, 'slow'], [1, 'fast'], [2, 'sleep']]);
     expect((history[0]?.created_at as Date).getTime()).toBeLessThanOrEqual((history[2]?.created_at as Date).getTime());
   });
@@ -324,7 +324,7 @@ test.describe('typescript sdk: control flow', () => {
     expect((await db.one<{ s: string }>('select ripresa_v1.resume($1) as s', [id])).s).toBe('resumed');
     await expect.poll(async () => (await attempts(db, id)).map((a) => a.outcome), { timeout: 10_000 }).toEqual(['suspended', 'suspended']);
     // Asleep again until the recorded wake time, not for another 4 s from the replay.
-    const again = await db.one<{ state: string; run_at: Date }>('select state, run_at from ripresa.tasks where id = $1', [id]);
+    const again = await db.one<{ state: string; run_at: Date }>('select state, run_at from ripresa_test.tasks where id = $1', [id]);
     expect(again.state).toBe('scheduled');
     expect(again.run_at.getTime()).toBe(Date.parse(wakeAt));
     await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('succeeded');

@@ -10,6 +10,10 @@ import { callBuffers, lit } from '../claims/helpers.ts';
 import { Engine } from '../engine/helpers.ts';
 
 test.describe('retention', () => {
+  // E17 B3: finished tasks leave by the row-delete cursor (430_tick_retention.sql). On the test's
+  // clock (2030) no bucket is open, so every final transition goes to the overflow table, which the
+  // cursor empties; the first pass that finds a due row past the settled fence publishes the next
+  // fence, and the next tick's seal settles it, so a deletion takes one tick more than L1's sweep.
   test('a kept task stays, the ones after it are deleted, and it is asked again only after the recheck interval', async ({ db }) => {
     const e = await Engine.open(db);
     await e.putQueue('q', { retention_ms: 0 });
@@ -22,9 +26,10 @@ test.describe('retention', () => {
       create or replace function ripresa.retention_keeps(p_task_id uuid) returns boolean
       language plpgsql volatile as $$
       begin insert into public.asked values (p_task_id); return p_task_id = '${kept}'; end $$;`);
+    expect((await e.tick()).report.retention).toMatchObject({ fence_published: true, deleted: 0 });
     const first = await e.tick();
     expect(first.report.retention).toMatchObject({ deleted: 2, kept: 1, errors: 0 });
-    expect((await e.query('select id from ripresa.tasks')).map((r) => r.id)).toEqual([kept]);
+    expect((await e.query('select id from ripresa_test.tasks')).map((r) => r.id)).toEqual([kept]);
     // The kept task is asked once, then not again until the recheck: ticks pass over it.
     for (let i = 0; i < 3; i++) {
       await e.advance(10_000);
@@ -41,7 +46,7 @@ test.describe('retention', () => {
       language sql volatile as $$ select false $$`);
     await e.advance(120_000);
     expect((await e.tick()).report.retention).toMatchObject({ deleted: 1 });
-    expect(await e.query('select id from ripresa.tasks')).toEqual([]);
+    expect(await e.query('select id from ripresa_test.tasks')).toEqual([]);
   });
 
   test('a task with 2,000 checkpoints is deleted in chunks of at most one batch, over several ticks', async ({ db }) => {
@@ -55,6 +60,8 @@ test.describe('retention', () => {
       [id],
     );
     await e.complete(lease);
+    // The fence's publication (E17): nothing deleted in this tick.
+    expect((await e.tick(1)).report.retention).toMatchObject({ fence_published: true, deleted: 0, history: 0 });
     let ticks = 0;
     let gone = false;
     while (!gone && ticks < 20) {
@@ -63,7 +70,7 @@ test.describe('retention', () => {
       const r = report.retention as { deleted: number; history: number };
       // Every row deleted counts against the batch bound of 500.
       expect(r.history + r.deleted).toBeLessThanOrEqual(500);
-      gone = (await e.query('select 1 from ripresa.tasks where id = $1', [id])).length === 0;
+      gone = (await e.query('select 1 from ripresa_test.tasks where id = $1', [id])).length === 0;
       // What's left is due at once.
       if (!gone) expect(next_due_at?.getTime()).toBe(e.now.getTime());
     }
@@ -87,7 +94,7 @@ test.describe('retention', () => {
       await e.complete(lease);
       return id;
     };
-    const left = async (id: string) => (await e.query('select 1 from ripresa.tasks where id = $1', [id])).length > 0;
+    const left = async (id: string) => (await e.query('select 1 from ripresa_test.tasks where id = $1', [id])).length > 0;
     const tick = async () => {
       const t = await e.tick(60_000);
       const r = t.report.retention as { more: boolean; deleted: number; history: number; next_due_at: string | null };
@@ -97,6 +104,8 @@ test.describe('retention', () => {
     // The review's reproduction: 2,000 checkpoints, a minute's budget. Every tick deletes a batch's
     // worth, never stops on the budget, and reports what's left due now, the first tick included.
     const long = await history('q', 2000);
+    // The fence's publication (E17), then the batches.
+    expect((await tick()).r).toMatchObject({ deleted: 0, history: 0 });
     let ticks = 0;
     while ((await left(long)) && ticks < 10) {
       ticks++;
@@ -110,6 +119,8 @@ test.describe('retention', () => {
 
     // A checkpoint another transaction holds: the rest goes, and the task is due again in a second,
     // not at the cursor's recheck a minute later.
+    // Finished at the settled fence's instant, so its transition registered it (E17, 430): the
+    // deferrals take it in the next tick, with no publication.
     const held = await history('held', 10);
     const s = await db.session();
     await s.query('begin');
@@ -136,8 +147,10 @@ test.describe('retention', () => {
     // before it. A tick that read every queue fails the first bound (shown in round 4's report).
     await e.query('alter table ripresa.queues set (autovacuum_enabled = off)');
     await e.query('alter table ripresa.tasks set (autovacuum_enabled = off)');
+    await e.query('alter table ripresa.finished_overflow set (autovacuum_enabled = off)');
+    await e.query('alter table ripresa.retention_due set (autovacuum_enabled = off)');
     const warm = async (): Promise<number> => {
-      await s.query('vacuum analyze ripresa.queues, ripresa.tasks');
+      await s.query('vacuum analyze ripresa.queues, ripresa.tasks, ripresa.finished_overflow, ripresa.retention_due');
       // The metrics job (E18) folds the inserted tasks' deltas first, until it has nothing to do.
       for (let i = 0; i < 1000; i++) {
         const { rows } = await s.query<{ report: { metrics: { batches?: number } } }>('select report from ripresa_v1.tick(null, 100)');
@@ -155,18 +168,22 @@ test.describe('retention', () => {
     const many = await warm();
     expect(many - few).toBeLessThanOrEqual(5);
 
-    // 1,000 queues, each with a finished task that expires in a day (and a millisecond apart): the
-    // sweep reads tasks_expire in expiry order, every queue at once, so one tick sees that nothing
+    // 1,000 queues, each with a finished task that expires in a day (and a millisecond apart), in
+    // the overflow table with their due entries, as the move puts them there on this clock (E17): the
+    // cursor reads the due list in expiry order, every queue at once, so one tick sees that nothing
     // has expired, and reports the first expiry.
     await e.query(`insert into ripresa.queues (name, retention_ms, created_at, updated_at)
                    select 'warm-' || lpad(g::text, 4, '0'), 86400000, ripresa.now(), ripresa.now()
                    from generate_series(1, 1000) as g`);
-    await e.query(`insert into ripresa.tasks (id, queue, task, state, run_at, payload, max_attempts, retry,
-                     enqueued_at, root_id, epoch, finished_at, expire_at, result)
-                   select x.id, 'warm-' || lpad(x.g::text, 4, '0'), 'job', 'succeeded', ripresa.now(), '{}', 1,
-                     '{"kind": "none"}', ripresa.now(), x.id, 1, ripresa.now() + x.g * interval '1 ms',
-                     ripresa.now() + x.g * interval '1 ms' + interval '1 day', '{}'
-                   from (select gen_random_uuid() as id, g from generate_series(1, 1000) as g) as x`);
+    await e.query(`with x as (select gen_random_uuid() as id, g from generate_series(1, 1000) as g),
+                   f as (insert into ripresa.finished_overflow (id, queue, task, state, run_at, payload, max_attempts, retry,
+                           enqueued_at, root_id, epoch, finished_at, expire_at, result, bucket_at, row_delete)
+                         select x.id, 'warm-' || lpad(x.g::text, 4, '0'), 'job', 'succeeded', ripresa.now(), '{}', 1,
+                           '{"kind": "none"}', ripresa.now(), x.id, 1, ripresa.now() + x.g * interval '1 ms',
+                           ripresa.now() + x.g * interval '1 ms' + interval '1 day', '{}',
+                           ripresa.now() + x.g * interval '1 ms' + interval '1 day', true
+                         from x returning id, expire_at)
+                   insert into ripresa.retention_due (expire_at, task_id) select f.expire_at, f.id from f`);
     const finished = await warm();
     console.log(`retention: a warm tick reads ${few} buffers over 2,000 queues, ${many} over 10,000, ${finished} with 1,000 finished tasks`);
     expect(finished - many).toBeLessThanOrEqual(5);

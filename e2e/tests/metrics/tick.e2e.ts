@@ -23,10 +23,11 @@ test.describe("the metrics job in tick's order", () => {
          from unnest(ripresa.tick_jobs()) with ordinality as j(name, n)`,
     );
     expect(shares.shares).toEqual(Object.fromEntries(jobs.map((name, i) => [name, max - min * (jobs.length - 1 - i)])));
-    // The last listed job, retention, gets the whole budget: nothing after it reserves a share.
-    expect(jobs[jobs.length - 1]).toBe('retention');
-    expect(shares.shares.retention).toBe(max);
-    expect(shares.shares.cascade).toBe(max - 2 * min);
+    // The last listed job, E17's bucket job, gets the whole budget: nothing after it reserves a
+    // share. The cascade leaves one to each of flow, history, retention and buckets.
+    expect(jobs[jobs.length - 1]).toBe('buckets');
+    expect(shares.shares.buckets).toBe(max);
+    expect(shares.shares.cascade).toBe(max - 4 * min);
     expect(shares.shares.running).toBe(max - min * (jobs.length - 1));
     // The job still runs on its own line, after the listed jobs, and keeps its report key.
     const t = await e.tick(60_000);

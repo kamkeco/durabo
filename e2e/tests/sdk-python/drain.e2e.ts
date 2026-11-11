@@ -12,7 +12,7 @@ import { attempts, enqueue, fxSummary, taskRow, taskState, waitForEffect } from 
 const PARENTS = ['--queues', 'waits', '--concurrency', '4', '--poll', '0.2'];
 
 async function history(db: TestDb, task: string): Promise<string[]> {
-  const rows = await db.query<{ seq: number; kind: string; name: string }>('select seq, kind, name from ripresa.checkpoints where task_id = $1 order by seq', [task]);
+  const rows = await db.query<{ seq: number; kind: string; name: string }>('select seq, kind, name from ripresa_test.checkpoints where task_id = $1 order by seq', [task]);
   return rows.map((c) => `${c.seq} ${c.kind} ${c.name}`);
 }
 
@@ -22,7 +22,7 @@ async function send(db: TestDb, task: string, topic: string, value: unknown): Pr
 }
 
 async function queued(db: TestDb, task: string, topic: string): Promise<number> {
-  return (await db.one<{ n: number }>('select count(*)::int as n from ripresa.messages where task_id = $1 and topic = $2', [task, topic])).n;
+  return (await db.one<{ n: number }>('select count(*)::int as n from ripresa_test.messages where task_id = $1 and topic = $2', [task, topic])).n;
 }
 
 test.describe('python sdk: suspending calls drain', () => {
@@ -46,7 +46,7 @@ test.describe('python sdk: suspending calls drain', () => {
       expect((await taskRow(db, id)).result).toBe(task === 'sleep_beside' ? 1 : 'StepTimeout');
       expect(await attempts(db, id)).toEqual([{ epoch: 1, outcome: 'suspended' }, { epoch: 2, outcome: 'succeeded' }]);
       const rows = await db.query<{ seq: number; kind: string; value: unknown; created_at: Date }>(
-        'select seq, kind, value, created_at from ripresa.checkpoints where task_id = $1 order by seq', [id]);
+        'select seq, kind, value, created_at from ripresa_test.checkpoints where task_id = $1 order by seq', [id]);
       expect(rows.map((c) => [c.seq, c.kind])).toEqual([[0, 'step'], [1, 'sleep']]);
       if (task === 'sleep_beside') expect(rows[0]?.value).toEqual({ ok: 1 });
       else expect(rows[0]?.value).toMatchObject({ error: { type: 'step_timeout' } });

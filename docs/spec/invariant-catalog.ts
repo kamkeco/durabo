@@ -22,6 +22,13 @@
 // scenario on the same clock; a backward jump can make them report rows that were written correctly.
 // Nothing compares an audit row's time (the statement's start) with them: resets and drops are
 // placed by epochs and counts. docs/spec/catalog-evidence.sh runs every query against real installs.
+// E17's history layout moves a finished task and its history out of ripresa.tasks and the members
+// (checkpoints, attempts, messages, wait_results) into ripresa.finished, its overflow table and the
+// twins. The queries name the live relations; the e2e harness (overBothPlaces in
+// e2e/support/invariants.ts) reads each one that has a test view through it (ripresa_test.tasks,
+// ripresa_test.checkpoints, ...: both places, e2e/fixtures/db.ts), so every teardown check covers
+// moved tasks too. Each query is written to hold over both places: a finished task has no open wait,
+// lease or running attempt, and its history moves with it in one transaction.
 //
 // Keep this file and the SQL in docs/spec/invariants.md in step: the ids and queries are the same.
 
@@ -113,7 +120,10 @@ export const INVARIANTS: readonly Invariant[] = [
     // the hot path merged; the engine core's earlier claim used the statement's start (invariants.md I4).
     // Check 2 looks only at checkpoints of later attempts: durable calls made beside a sleep may
     // commit before it in its own attempt, and in an attempt that a resume let start before the
-    // wake time (T8, a replayed sleep suspends again), so a task ever resumed is left out.
+    // wake time (T8, a replayed sleep suspends again), so a task ever resumed is left out. Check 3
+    // leaves it out too: a resumed task's next attempt may finish without replaying the sleep (the
+    // generative run found one, a sleeping task cancelled, resumed and completed, once the check read
+    // finished tasks: E17 B2c).
     id: 'I4',
     title: 'no attempt starts before run_at, nothing after a durable sleep commits before its wake time, and every stored sleep is well formed',
     violations: [
@@ -149,7 +159,8 @@ export const INVARIANTS: readonly Invariant[] = [
                                '^([0-9]{4})-([0-9]{2})-([0-9]{2})[Tt ]([0-9]{2}):([0-9]{2})(?::([0-9]{2})(?:[.][0-9]{1,9})?)?(?:[Zz]|[+-]([0-9]{2})(?::?([0-9]{2}))?)$') AS r(m)) AS wake_at
                  FROM ripresa.checkpoints WHERE kind = 'sleep') s
          JOIN ripresa.tasks t ON t.id = s.task_id
-        WHERE t.state = 'succeeded' AND t.finished_at < s.wake_at`,
+        WHERE t.state = 'succeeded' AND t.finished_at < s.wake_at
+          AND NOT EXISTS (SELECT 1 FROM ripresa.audit r WHERE r.task_id = s.task_id AND r.action = 'resume')`,
       `SELECT s.task_id, s.seq, s.value
          FROM (SELECT task_id, seq, value, (SELECT CASE
                              WHEN r.m IS NULL THEN NULL

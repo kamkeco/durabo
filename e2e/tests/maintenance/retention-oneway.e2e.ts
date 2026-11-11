@@ -11,6 +11,7 @@
 import { expect, test } from '../../fixtures/index.ts';
 import type { TestDb } from '../../fixtures/index.ts';
 import { BOOM, Engine } from '../engine/helpers.ts';
+import { settlePublished } from '../layout/helpers.ts';
 import { LEVELS, sessionAt, settle, spawn } from '../waits/helpers.ts';
 
 const CAPS = [
@@ -52,7 +53,9 @@ async function recordMarks(db: TestDb): Promise<void> {
   await db.query(`create table public.marks (task_id uuid);
     create function public.record_mark() returns trigger language plpgsql as $$
       begin insert into public.marks values (new.id); return null; end $$;
-    create trigger record_mark after update of deleting on ripresa.tasks
+    create trigger record_mark after update of deleting on ripresa.finished
+      for each row when (new.deleting and not old.deleting) execute function public.record_mark();
+    create trigger record_mark after update of deleting on ripresa.finished_overflow
       for each row when (new.deleting and not old.deleting) execute function public.record_mark();`);
 }
 
@@ -66,12 +69,16 @@ test.describe('a deletion is one-way once it starts', () => {
         const e = await Engine.open(db);
         await e.putQueue('q', { retention_ms: 0 });
         const id = await failedWith(e, 501);
+        // The fence's publication and settlement first (E17, 430): the cursor deletes nothing past a
+        // settled fence, and the admin's snapshot, taken next, mustn't be the one the barrier waits on.
+        expect((await e.tick(60_000)).report.retention).toMatchObject({ fence_published: true, deleted: 0 });
+        await settlePublished(db, e);
 
         // The admin's snapshot predates the batch; the batch deletes 495 checkpoints, marks the task
         // and holds its row while the admin's call waits on it.
         const admin = await sessionAt(sessions, 'admin', level);
         await admin.begin();
-        expect(await admin.query('select state from ripresa.tasks where id = $1', [id])).toEqual([{ state: 'failed' }]);
+        expect(await admin.query('select state from ripresa_test.tasks where id = $1', [id])).toEqual([{ state: 'failed' }]);
         const ticker = await sessionAt(sessions, 'ticker', 'read committed');
         await ticker.begin();
         const [tick] = await ticker.query<{ report: Record<string, Record<string, unknown>> }>(TICK_SQL);
@@ -82,13 +89,13 @@ test.describe('a deletion is one-way once it starts', () => {
         expect(await settle(level, admin, pending, sql, [id])).toEqual([{ s: 'not_found' }]);
 
         // Nothing revived it: still failed, its checkpoints still 6, no new task.
-        expect(await e.query("select id, state from ripresa.tasks where queue = 'q'")).toEqual([{ id, state: 'failed' }]);
+        expect(await e.query("select id, state from ripresa_test.tasks where queue = 'q'")).toEqual([{ id, state: 'failed' }]);
         expect(await history(e, id)).toBe(6);
         expect(await e.query('select action from ripresa.audit where task_id = $1', [id])).toEqual([]);
 
         // The next tick deletes the rest, and the task.
         expect((await e.tick(60_000)).report.retention).toMatchObject({ deleted: 1, history: 7, errors: 0 });
-        expect(await e.query('select id from ripresa.tasks where id = $1', [id])).toEqual([]);
+        expect(await e.query('select id from ripresa_test.tasks where id = $1', [id])).toEqual([]);
         expect(await e.query(sql, [id])).toEqual([{ s: 'not_found' }]);
       });
     }
@@ -99,19 +106,22 @@ test.describe('a deletion is one-way once it starts', () => {
     const e = await Engine.open(db);
     await e.putQueue('q', { retention_ms: 0 });
     const small = await failedWith(e, 10);
+    expect((await e.tick(60_000)).report.retention).toMatchObject({ fence_published: true, deleted: 0 });
     expect((await e.one<{ t: { deleting: boolean } }>('select ripresa_v1.task_detail($1) as t', [small])).t.deleting).toBe(false);
     expect((await e.tick(60_000)).report.retention).toMatchObject({ deleted: 1, history: 11, errors: 0 });
     expect(await e.query('select task_id from public.marks')).toEqual([]);
 
+    // Finished at the settled fence's instant: its transition registered it (E17, 430), so the
+    // deferrals take it, a batch of one candidate (496 rows) each time.
     const big = await failedWith(e, 1200);
-    expect((await e.tick(60_000)).report.retention).toMatchObject({ deleted: 0, history: 495 });
+    expect((await e.tick(60_000)).report.retention).toMatchObject({ deleted: 0, history: 496 });
     expect((await e.one<{ t: { state: string; deleting: boolean } }>('select ripresa_v1.task_detail($1) as t', [big])).t).toMatchObject({
       state: 'failed',
       deleting: true,
     });
     expect((await e.tick(60_000)).report.retention).toMatchObject({ deleted: 0, history: 496 });
-    expect(await history(e, big)).toBe(1200 - 495 - 496);
-    expect((await e.tick(60_000)).report.retention).toMatchObject({ deleted: 1, history: 1200 + 1 - 495 - 496 });
+    expect(await history(e, big)).toBe(1200 - 496 - 496);
+    expect((await e.tick(60_000)).report.retention).toMatchObject({ deleted: 1, history: 1200 + 1 - 496 - 496 });
     expect(await e.query('select task_id from public.marks')).toEqual([{ task_id: big }]);
   });
 
@@ -126,8 +136,9 @@ test.describe('a deletion is one-way once it starts', () => {
     expect(await e.query('select ripresa_v1.resume($1) as s', [id])).toEqual([{ s: 'not_found' }]);
     expect(await e.query('select status as s from ripresa_v1.rerun($1)', [id])).toEqual([{ s: 'not_found' }]);
     await holder.rollback();
+    expect((await e.tick(60_000)).report.retention).toMatchObject({ fence_published: true, deleted: 0 });
     expect((await e.tick(60_000)).report.retention).toMatchObject({ deleted: 1, history: 1, errors: 0 });
-    expect(await e.query('select id from ripresa.tasks where id = $1', [id])).toEqual([]);
+    expect(await e.query('select id from ripresa_test.tasks where id = $1', [id])).toEqual([]);
   });
 
   test('a marked child is never kept again: its parent, final when the deletion began and resumed since, never recorded it', async ({ db }) => {
@@ -142,6 +153,7 @@ test.describe('a deletion is one-way once it starts', () => {
     expect((await e.fail(c, BOOM, false)).status).toBe('failed');
     expect((await e.fail(p, BOOM, false)).status).toBe('failed');
 
+    expect((await e.tick(60_000)).report.retention).toMatchObject({ fence_published: true, deleted: 0 });
     // The parent is final, so nothing keeps the child: its deletion begins. The parent, which has a
     // child, is kept. Two candidates leave the batch 491 rows of history.
     expect((await e.tick(60_000)).report.retention).toMatchObject({ deleted: 0, kept: 1, history: 491 });
@@ -150,6 +162,6 @@ test.describe('a deletion is one-way once it starts', () => {
     expect(await e.query('select ripresa_v1.resume($1) as s', [p.task_id])).toEqual([{ s: 'resumed' }]);
     expect(await e.query('select ripresa_v1.resume($1) as s', [child])).toEqual([{ s: 'not_found' }]);
     expect((await e.tick(60_000)).report.retention).toMatchObject({ deleted: 1, history: 11 });
-    expect(await e.query('select id from ripresa.tasks where id = $1', [child])).toEqual([]);
+    expect(await e.query('select id from ripresa_test.tasks where id = $1', [child])).toEqual([]);
   });
 });

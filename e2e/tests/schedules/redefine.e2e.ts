@@ -43,7 +43,7 @@ test.describe('a new definition', () => {
       await s.setNow(at(t + 4000));
       expect((await s.tick()).report).toMatchObject({ fired: 1, quarantined: 0 });
       const made = await s.e.query<{ run_at: Date; queue: string; task: string; payload: unknown; priority: number }>(
-        "select run_at, queue, task, payload, priority from ripresa.tasks where headers ->> 'ripresa-schedule' = $1 order by run_at",
+        "select run_at, queue, task, payload, priority from ripresa_test.tasks where headers ->> 'ripresa-schedule' = $1 order by run_at",
         [name],
       );
       // Never the waiting one's fire time, with either definition.

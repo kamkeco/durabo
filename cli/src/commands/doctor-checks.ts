@@ -462,9 +462,15 @@ export async function checkRetention(db: Db, f: Facts): Promise<CheckResult> {
     ...queues.map((q) => `queue ${q.queue}: finished tasks kept ${q.retention_ms === 0 ? 'not at all' : duration(q.retention_ms)}`),
   ];
   if (behind.length > 0) {
+    // E17: a head past the settled retention fence waits for the backend maintenance_lag names
+    // (430_tick_retention.sql, retention_fence_text): a long transaction, or an old snapshot.
+    const fenced = behind.some((l) => l.item.includes('held by the retention fence'));
     return result('retention', 'problem', `retention is ${duration((behind[0] as (typeof behind)[number]).lag_ms)} behind: finished tasks outlive their queue's retention`,
       [...behind.map((l) => `oldest past retention: ${l.item}, due ${time(l.due_at)}`), ...details],
-      'tick runs retention: make sure it is called (see tick); with a huge backlog of finished tasks, call tick more often or with a larger p_max_ms');
+      [
+        fenced ? 'the retention fence deletes nothing until every transaction and snapshot older than its publication has ended: end the backend it names (its transaction, or the session holding the snapshot), as its owner or a superuser: select pg_terminate_backend(<pid>); without pg_read_all_stats the engine\'s owner can\'t tell autovacuum workers apart and waits for them too (a backend whose type isn\'t visible): grant it to the owner, as a superuser: GRANT pg_read_all_stats TO <owner>' : '',
+        'tick runs retention: make sure it is called (see tick); with a huge backlog of finished tasks, call tick more often or with a larger p_max_ms',
+      ].filter(Boolean).join('; '));
   }
   const none = queues.filter((q) => q.retention_ms === 0);
   const long = queues.filter((q) => q.retention_ms > 90 * 86_400_000);
@@ -475,7 +481,7 @@ export async function checkRetention(db: Db, f: Facts): Promise<CheckResult> {
       long.length ? `${long.map((q) => q.queue).join(', ')} keep${long.length === 1 ? 's' : ''} finished tasks over 90 days: the history grows with the workload` : '',
     ].filter(Boolean).join('; ');
     const fixes = [
-      blind.length ? 'see why retention sets them aside, as the engine\'s owner: select task_id, reason, until, streak, message from ripresa.tick_deferrals where job = 4 order by until limit 20 (a task whose history or reservation another transaction holds goes once it is released, tick retrying it at until)' : '',
+      blind.length ? 'see why retention sets them aside, as the engine\'s owner: select task_id, recheck_at, backoff_ms from ripresa.retention_deferred order by recheck_at, task_id limit 20 (a task whose history or reservation another transaction holds goes once it is released, tick retrying it at recheck_at; one the keep rule keeps is asked again after backoff_ms; a failing one is in ripresa.maintenance_errors)' : '',
       none.length || long.length ? 'set each queue\'s retention_ms to how long producers need results, as an administrator: ripresa queues set <queue> retention_ms=604800000 (7 days)' : '',
     ].filter(Boolean).join('; ');
     return result('retention', 'warn', what, details, fixes);

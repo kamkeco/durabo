@@ -18,6 +18,11 @@ const Q = 'versioning';
 interface Vectors {
   read: Array<{ stored: unknown; outcome: string; value?: unknown; codec?: string }>;
   write: Array<{ plain: unknown; stored: unknown }>;
+  layers: {
+    key: { id: string; hex: string };
+    read: Array<{ reader: string; stored: unknown; outcome: string; value?: unknown; codec?: string; key?: string }>;
+    write: Array<{ writer: string; plain: unknown; deterministic?: boolean; stored?: unknown; refused?: boolean }>;
+  };
 }
 
 async function settled(db: TestDb, id: string, state: string): Promise<void> {
@@ -32,6 +37,7 @@ test.describe('python sdk: codec envelopes (E11)', () => {
     const out = JSON.parse(done.stdout.trim().split('\n').at(-1) ?? '{}') as {
       read: Array<{ stored: unknown; outcome: string; value?: unknown; message?: string }>;
       write: Array<{ plain: unknown; stored: unknown }>;
+      layers: { read: Array<{ outcome: string; value?: unknown; message?: string }>; write: Array<{ plain: unknown; stored?: unknown; refused?: boolean; message?: string }> };
     };
     expect(out.read).toHaveLength(vectors.read.length);
     vectors.read.forEach((v, i) => {
@@ -44,6 +50,24 @@ test.describe('python sdk: codec envelopes (E11)', () => {
       expect(got?.message ?? '').not.toContain('s3cr3t');
     });
     expect(out.write).toEqual(vectors.write);
+
+    // With encryption (versioning.md 2.7, "With E20's encryption"): the codec envelope is the outer
+    // layer, the encryption envelope under it, its plaintext never read for a codec envelope.
+    expect(out.layers.read).toHaveLength(vectors.layers.read.length);
+    vectors.layers.read.forEach((v, i) => {
+      const got = out.layers.read[i];
+      const what = `${v.reader} reader: ${JSON.stringify(v.stored)}`;
+      expect(got?.outcome, what).toBe(v.outcome);
+      if (v.outcome === 'plain') expect(got?.value, what).toEqual(v.value);
+      if (v.outcome === 'unknown_codec') expect(got?.message, what).toContain(`'${v.codec}'`);
+      if (v.outcome === 'undecryptable' && v.key !== undefined) expect(got?.message, what).toContain(`'${v.key}'`);
+      // Never the plaintext, nor the ciphertext.
+      expect(got?.message ?? '', what).not.toContain('s3cr3t');
+      const data = (v.stored as { data?: unknown } | null)?.data;
+      if (typeof data === 'string' && data.length > 8) expect(got?.message ?? '', what).not.toContain(data);
+    });
+    expect(out.layers.write.map((w) => (w.refused ? { plain: w.plain, refused: true } : { plain: w.plain, stored: w.stored })))
+      .toEqual(vectors.layers.write.map((w) => (w.refused ? { plain: w.plain, refused: true } : { plain: w.plain, stored: w.stored })));
   });
 
   test('a value a codec the SDK lacks wrote, or a malformed envelope, quarantines its task naming the id, never the data', { timeout: 90_000 }, async ({ db, python }) => {
@@ -74,10 +98,10 @@ test.describe('python sdk: codec envelopes (E11)', () => {
     // What the handler and the producer saw: the application's own objects, exactly.
     expect(out.result).toEqual({ $codec: 'zz/9', data: [{ $codec: 'anything' }, { $codec: 'plain/1', data: 1 }] });
     // What the database holds: each escaped once.
-    const row = await db.one<{ payload: unknown; result: unknown }>('select payload, result from ripresa.tasks where id = $1', [out.task_id]);
+    const row = await db.one<{ payload: unknown; result: unknown }>('select payload, result from ripresa_test.tasks where id = $1', [out.task_id]);
     expect(row.payload).toEqual({ $codec: 'plain/1', data: { $codec: 'anything' } });
     expect(row.result).toEqual({ $codec: 'plain/1', data: { $codec: 'zz/9', data: [{ $codec: 'anything' }, { $codec: 'plain/1', data: 1 }] } });
-    const value = await db.one<{ value: unknown }>('select value from ripresa.checkpoints where task_id = $1 and seq = 0', [out.task_id]);
+    const value = await db.one<{ value: unknown }>('select value from ripresa_test.checkpoints where task_id = $1 and seq = 0', [out.task_id]);
     expect(value.value).toEqual({ ok: { $codec: 'plain/1', data: { $codec: 'plain/1', data: 1 } } });
   });
 });

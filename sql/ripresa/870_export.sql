@@ -80,17 +80,32 @@ begin
         return;
       end if;
       o_key := jsonb_build_array(v_id);
+      -- Over both places (E17, P1, Read): a STABLE function's statements share its caller's
+      -- snapshot, which sees a moving task in exactly one.
       select t.* into o_task from ripresa.tasks as t where t.id = v_id;
+      if o_task.id is null then
+        o_task := (ripresa.history_read(v_id)).o_task;
+        o_read := o_read + 1;
+      end if;
       o_read := o_read + 1;
       return;
     elsif o_path = 'ids' then
-      v_id := coalesce((v_key ->> 0)::uuid, (p_filter ->> 'before_id')::uuid);
-      if v_id is null then
-        select t.* into o_task from ripresa.tasks as t order by t.id desc limit 1;
-      else
-        select t.* into o_task from ripresa.tasks as t where t.id < v_id order by t.id desc limit 1;
+      v_id := coalesce((v_key ->> 0)::uuid, (p_filter ->> 'before_id')::uuid, 'ffffffff-ffff-ffff-ffff-ffffffffffff');
+      -- Every task by id over both places (E17): the next id below the key in each place's id
+      -- index, the highest of the three, then its row from wherever it is.
+      select x.id into v_id from (
+        (select t.id from ripresa.tasks as t where t.id < v_id order by t.id desc limit 1)
+        union all (select f.id from ripresa.finished as f where f.id < v_id order by f.id desc limit 1)
+        union all (select f.id from ripresa.finished_overflow as f where f.id < v_id order by f.id desc limit 1)) as x
+      order by x.id desc limit 1;
+      o_task := null;
+      if v_id is not null then
+        select t.* into o_task from ripresa.tasks as t where t.id = v_id;
+        if o_task.id is null then
+          o_task := (ripresa.history_read(v_id)).o_task;
+        end if;
       end if;
-      o_read := o_read + 1;
+      o_read := o_read + 4;
       if o_task.id is null then
         o_path := 'done';
       else
@@ -284,6 +299,10 @@ begin
             hint = 'Roll back and export the task again from its first line, in a REPEATABLE READ READ ONLY transaction.';
       end if;
       select t.* into v_t from ripresa.tasks as t where t.id = (v_after -> 'task' ->> 'id')::uuid;
+      if v_t.id is null then
+        v_t := (ripresa.history_read((v_after -> 'task' ->> 'id')::uuid)).o_task;
+        v_left := v_left - 1;
+      end if;
       v_left := v_left - 1;
       v_tpath := v_path;
       v_tkey := v_key;
@@ -346,9 +365,20 @@ begin
       end if;
     end if;
     if v_t.id is not null and not v_stop and v_part = 'attempts' then
-      for r in select a.epoch, a.outcome, a.started_at, a.ended_at, a.error from ripresa.attempts as a
-               where a.task_id = v_t.id and a.epoch > coalesce((v_pafter #>> '{}')::bigint, -1)
-               order by a.task_id, a.epoch limit greatest(v_left, 0) + 1 loop
+      -- A finished task's history is in its twins' partitions (E17, P1, Read), read through each
+      -- twin's parent as checkpoints() reads them, and in the live tables (what its move left
+      -- pending); a live task's only in the live tables (the twin's branch a one-time false filter).
+      -- The move takes a member's rows oldest first, so the twin's come before the live ones in the
+      -- member's order: the twin's branch, then the live one, each on its own index in that order
+      -- (an Append runs its branches in turn), with no sort over both.
+      for r in (select a.epoch, a.outcome, a.started_at, a.ended_at, a.error from ripresa.finished_attempts as a
+                where v_t.state in ('succeeded', 'failed', 'cancelled')
+                  and a.task_id = v_t.id and a.epoch > coalesce((v_pafter #>> '{}')::bigint, -1)
+                order by a.task_id, a.epoch limit greatest(v_left, 0) + 1)
+               union all
+               (select a.epoch, a.outcome, a.started_at, a.ended_at, a.error from ripresa.attempts as a
+                where a.task_id = v_t.id and a.epoch > coalesce((v_pafter #>> '{}')::bigint, -1)
+                order by a.task_id, a.epoch limit greatest(v_left, 0) + 1) loop
         if v_left <= 0 then v_stop := true; exit; end if;
         v_left := v_left - 1;
         v_line := jsonb_build_object('type', 'attempt', 'task_id', v_t.id, 'epoch', r.epoch, 'outcome', r.outcome,
@@ -366,9 +396,14 @@ begin
       end if;
     end if;
     if v_t.id is not null and not v_stop and v_part = 'checkpoints' then
-      for r in select c.seq, c.kind, c.name, c.value, c.epoch, c.written_by, c.created_at from ripresa.checkpoints as c
-               where c.task_id = v_t.id and c.seq > coalesce((v_pafter #>> '{}')::int, -2147483648)
-               order by c.task_id, c.seq limit greatest(v_left, 0) + 1 loop
+      for r in (select c.seq, c.kind, c.name, c.value, c.epoch, c.written_by, c.created_at from ripresa.finished_checkpoints as c
+                where v_t.state in ('succeeded', 'failed', 'cancelled')
+                  and c.task_id = v_t.id and c.seq > coalesce((v_pafter #>> '{}')::int, -2147483648)
+                order by c.task_id, c.seq limit greatest(v_left, 0) + 1)
+               union all
+               (select c.seq, c.kind, c.name, c.value, c.epoch, c.written_by, c.created_at from ripresa.checkpoints as c
+                where c.task_id = v_t.id and c.seq > coalesce((v_pafter #>> '{}')::int, -2147483648)
+                order by c.task_id, c.seq limit greatest(v_left, 0) + 1) loop
         if v_left <= 0 then v_stop := true; exit; end if;
         v_left := v_left - 1;
         v_line := jsonb_build_object('type', 'checkpoint', 'task_id', v_t.id, 'seq', r.seq, 'kind', r.kind, 'name', r.name,
@@ -386,10 +421,15 @@ begin
       end if;
     end if;
     if v_t.id is not null and not v_stop and v_part = 'wait_results' then
-      for r in select w.seq, w.idx, w.child_id, w.state, w.result, w.error from ripresa.wait_results as w
-               where w.task_id = v_t.id
-                 and (w.task_id, w.seq, w.idx) > (v_t.id, coalesce((v_pafter ->> 0)::int, -2147483648), coalesce((v_pafter ->> 1)::int, -2147483648))
-               order by w.task_id, w.seq, w.idx limit greatest(v_left, 0) + 1 loop
+      for r in (select w.seq, w.idx, w.child_id, w.state, w.result, w.error from ripresa.finished_wait_results as w
+                where v_t.state in ('succeeded', 'failed', 'cancelled') and w.task_id = v_t.id
+                  and (w.task_id, w.seq, w.idx) > (v_t.id, coalesce((v_pafter ->> 0)::int, -2147483648), coalesce((v_pafter ->> 1)::int, -2147483648))
+                order by w.task_id, w.seq, w.idx limit greatest(v_left, 0) + 1)
+               union all
+               (select w.seq, w.idx, w.child_id, w.state, w.result, w.error from ripresa.wait_results as w
+                where w.task_id = v_t.id
+                  and (w.task_id, w.seq, w.idx) > (v_t.id, coalesce((v_pafter ->> 0)::int, -2147483648), coalesce((v_pafter ->> 1)::int, -2147483648))
+                order by w.task_id, w.seq, w.idx limit greatest(v_left, 0) + 1) loop
         if v_left <= 0 then v_stop := true; exit; end if;
         v_left := v_left - 1;
         v_line := jsonb_build_object('type', 'wait_result', 'task_id', v_t.id, 'seq', r.seq, 'idx', r.idx,

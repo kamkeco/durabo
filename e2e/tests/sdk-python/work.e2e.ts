@@ -47,7 +47,7 @@ test.describe('python sdk: tracked work', () => {
     const summary = await fxSummary(fx, id);
     expect(Object.keys(summary).sort()).toEqual(['after/done@2', expect.stringMatching(/^late\/aborted while (scheduled|ready|running)@1$/)]);
     const late = (await taskEffects(fx, id)).find((e) => e.effect === `${id}/late`);
-    const sleep = await db.one<{ created_at: Date }>("select created_at from ripresa.checkpoints where task_id = $1 and kind = 'sleep'", [id]);
+    const sleep = await db.one<{ created_at: Date }>("select created_at from ripresa_test.checkpoints where task_id = $1 and kind = 'sleep'", [id]);
     expect(late?.at.getTime()).toBeGreaterThanOrEqual(sleep.created_at.getTime());
     expect(await taskRow(db, id)).toMatchObject({ result: 2, failures: 0 });
   });
@@ -59,7 +59,7 @@ test.describe('python sdk: tracked work', () => {
       await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('succeeded');
       expect(await fxSummary(fx, id)).toEqual({ 'late/aborted while running@1': 1 });
       const late = await waitForEffect(fx, id, 'late', { phase: 'aborted while running' });
-      const row = await db.one<{ finished_at: Date }>('select finished_at from ripresa.tasks where id = $1', [id]);
+      const row = await db.one<{ finished_at: Date }>('select finished_at from ripresa_test.tasks where id = $1', [id]);
       expect(late.at.getTime()).toBeLessThanOrEqual(row.finished_at.getTime());
       expect(await taskRow(db, id)).toMatchObject({ result: 'done', epoch: '1' });
     });

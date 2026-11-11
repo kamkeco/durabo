@@ -148,6 +148,8 @@ declare
   v_out_at timestamptz[] := '{}';
   v_out_expires timestamptz[] := '{}';
   v_which text;
+  v_nowait text;
+  v_idem text;
   -- Whether the walk has been made again after rate limits' path 5 (below).
   v_walked boolean := false;
 begin
@@ -218,8 +220,10 @@ begin
     -- rejects it, and stays locked until this transaction ends: a decided limitation (contract,
     -- "A head rejected on recheck stays locked"), since a subtransaction per head to release it
     -- halved 32 claimers' throughput.
-    select t.ctid, t.start_deadline_at, t.total_deadline_at, t.parent_id, t.epoch, t.flow_key, t.flow_held, t.counted
-    into v_ctid, v_start_deadline, v_total_deadline, v_parent_id, v_epoch, v_flow_key, v_flow_held, v_counted
+    select t.ctid, t.start_deadline_at, t.total_deadline_at, t.parent_id, t.epoch, t.flow_key, t.flow_held, t.counted,
+           t.idempotency_key
+    into v_ctid, v_start_deadline, v_total_deadline, v_parent_id, v_epoch, v_flow_key, v_flow_held, v_counted,
+         v_idem
     from ripresa.tasks as t
     where t.id = v_h_id[v_j] and t.state = 'ready'
     for no key update skip locked;
@@ -240,14 +244,29 @@ begin
         perform 1 from ripresa.tasks as p where p.id = v_parent_id for no key update skip locked;
         v_got := found or not exists (select 1 from ripresa.tasks as p where p.id = v_parent_id);
       end if;
+      -- Its move records its bucket in its key's reservation (E17, P1), which a producer repeating
+      -- the key holds while its enqueue's transaction lasts (110_enqueue.sql): taken without waiting
+      -- too, and a head whose reservation is held is left for tick, which takes it the same way.
+      if v_got and v_idem is not null then
+        perform 1 from ripresa.idempotency_keys as k
+        where k.queue = p_queue and k.key = v_idem and k.task_id = v_h_id[v_j] for update skip locked;
+        v_got := found or not exists (select 1 from ripresa.idempotency_keys as k
+                                      where k.queue = p_queue and k.key = v_idem and k.task_id = v_h_id[v_j]);
+      end if;
       if v_got then
         v_which := case when v_total_deadline <= v_at then 'total' else 'start' end;
+        -- Its move (E17, P1) never waits either (contract section 8, rule c): history another
+        -- transaction holds stays pending, for job 72, within the move's bound (070_history.sql).
+        -- The caller's own value is back once the update is done (or rolled back with it).
+        v_nowait := current_setting('ripresa.move_nowait', true);
+        perform set_config('ripresa.move_nowait', 'on', true);
         update ripresa.tasks as t set
           state = 'failed', entered_by = ripresa.entered_code('deadline'), entered_at = v_at,
           finished_at = v_at, expire_at = ripresa.add_ms(v_at, v_queue.retention_ms), rate_admitted = false,
           error = jsonb_build_object('type', 'deadline_exceeded', 'deadline', v_which,
             'message', format('the task passed its %s deadline', v_which))
         where t.ctid = v_ctid;
+        perform set_config('ripresa.move_nowait', coalesce(v_nowait, ''), true);
         v_expired := v_expired + 1;
         if v_expired >= 100 then
           v_more := true;

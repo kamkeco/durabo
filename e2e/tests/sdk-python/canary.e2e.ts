@@ -54,14 +54,14 @@ test.describe('python sdk: the canary (E20)', () => {
     const again = String((await run('enqueue', 'enc', 'enc_again', CANARY)).task_id);
     await listener.listen(await Promise.all([flow, again].map((id) => resultChannel(db, id))));
     for (const id of [flow, again]) await expect.poll(() => taskState(db, id), { timeout: 90_000 }).toBe('succeeded');
-    await expect.poll(async () => (await db.query("select 1 from ripresa.tasks where task = 'enc_tick' and state = 'succeeded'")).length, { timeout: 30_000 }).toBeGreaterThan(0);
+    await expect.poll(async () => (await db.query("select 1 from ripresa_test.tasks where task = 'enc_tick' and state = 'succeeded'")).length, { timeout: 30_000 }).toBeGreaterThan(0);
     await expect.poll(() => worker.output('out').split('\n').filter((l) => l.startsWith('health: ')).length, { timeout: 30_000 }).toBeGreaterThan(10);
 
     // The workload carried it: in the values the database stores, and in what the producer reads.
     expect((await run('result', flow)).value).toMatchObject({ secret: CANARY, step: { step: CANARY }, tx: { tx: CANARY }, child: { child: CANARY }, note: { secret: CANARY }, hello: { secret: CANARY } });
-    const stored = await db.one<{ n: number }>("select count(*)::int as n from ripresa.tasks where strpos(payload::text, $1) > 0 and strpos(result::text, $1) > 0", [CANARY]);
+    const stored = await db.one<{ n: number }>("select count(*)::int as n from ripresa_test.tasks where strpos(payload::text, $1) > 0 and strpos(result::text, $1) > 0", [CANARY]);
     expect(stored.n).toBeGreaterThanOrEqual(4); // enc_flow, enc_child, enc_again, enc_tick
-    const failed = await db.one<{ failures: number }>('select failures from ripresa.tasks where id = $1', [flow]);
+    const failed = await db.one<{ failures: number }>('select failures from ripresa_test.tasks where id = $1', [flow]);
     expect(failed.failures).toBe(1); // the retry ran
 
     const notes = await listener.drain(db);

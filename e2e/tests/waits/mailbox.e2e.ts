@@ -1,5 +1,6 @@
 import { expect, test } from '../../fixtures/index.ts';
 import { INVARIANTS } from '../../support/invariant-catalog.ts';
+import { overBothPlaces } from '../../support/invariants.ts';
 import { Engine, sqlError } from '../engine/helpers.ts';
 import { checkpointAt, mailbox, receive, send, sendDurable, waitRow } from './helpers.ts';
 
@@ -215,5 +216,17 @@ test.describe('mailboxes', () => {
       await e.query('rollback');
     }
     expect(await violations()).toEqual([]);
+
+    // Once the task finishes, its attempts move with it to the history layout's twins (E17): the
+    // moved attempt keeps its seq and name, and I2r, read over both places, still holds.
+    const again = await e.claimOne();
+    expect(await e.complete(again, null)).toBe('ok');
+    expect(await e.query('select place from ripresa_test.tasks where id = $1', [id])).not.toEqual([{ place: 'active' }]);
+    expect(await e.query('select finished, epoch::text, outcome, wait_seq, wait_name from ripresa_test.attempts where task_id = $1 order by epoch', [id])).toEqual([
+      { finished: true, epoch: '1', outcome: 'waiting', wait_seq: 3, wait_name: 'approval' },
+      { finished: true, epoch: '2', outcome: 'succeeded', wait_seq: null, wait_name: null },
+    ]);
+    const both = queries.map((q) => overBothPlaces(q, ['tasks', 'attempts', 'checkpoints']));
+    expect((await Promise.all(both.map((q) => e.query(`select * from (${q}) as v where v.task_id = $1`, [id])))).flat()).toEqual([]);
   });
 });

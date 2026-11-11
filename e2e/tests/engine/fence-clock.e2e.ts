@@ -66,10 +66,10 @@ test.describe('fence clock', () => {
     };
     const times = (id: string) =>
       e.one<{ ended_at: Date | null; finished_at: Date | null; progress_at: Date | null; created_at: Date | null }>(
-        `select (select max(a.ended_at) from ripresa.attempts as a where a.task_id = $1) as ended_at,
+        `select (select max(a.ended_at) from ripresa_test.attempts as a where a.task_id = $1) as ended_at,
                 t.finished_at, t.progress_at,
-                (select max(c.created_at) from ripresa.checkpoints as c where c.task_id = $1) as created_at
-         from ripresa.tasks as t where t.id = $1`,
+                (select max(c.created_at) from ripresa_test.checkpoints as c where c.task_id = $1) as created_at
+         from ripresa_test.tasks as t where t.id = $1`,
         [id],
       );
 

@@ -30,7 +30,7 @@ aborted: list[int] = []
 
 LEASE = (
     "select t.state, t.epoch, l.expires_at > ripresa.now(), extract(epoch from l.expires_at - ripresa.now())::float8"
-    " from ripresa.tasks t left join ripresa.leases l on l.task_id = t.id where t.id = %s"
+    " from ripresa_test.tasks t left join ripresa.leases l on l.task_id = t.id where t.id = %s"
 )
 
 

@@ -149,11 +149,11 @@ export class Scheduler {
     throw new Error('the schedules job still had work after 1000 ticks');
   }
 
-  /** A schedule's occurrences, oldest first. */
+  /** A schedule's occurrences, oldest first, live or finished (E17's history layout: ripresa_test.tasks). */
   async occurrences(name: string): Promise<Occurrence[]> {
     return this.e.query<Occurrence>(
       `select id as task_id, state, run_at, headers ->> 'ripresa-fire-at' as fire_at, idempotency_key, payload
-         from ripresa.tasks where headers ->> 'ripresa-schedule' = $1 order by run_at, id`,
+         from ripresa_test.tasks where headers ->> 'ripresa-schedule' = $1 order by run_at, id`,
       [name],
     );
   }

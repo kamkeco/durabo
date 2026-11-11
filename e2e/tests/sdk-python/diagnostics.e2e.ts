@@ -38,7 +38,7 @@ test.describe('python sdk: diagnostics', () => {
     // The decoding case's own SQL quotes its own value in its own error: a result, which its stored
     // error keeps (below); every other value stays out of what is stored, and all of them out of logs.
     const stored = JSON.stringify(await Promise.all(Object.values(ids).filter((id) => id !== ids.decoding).map((id) => taskRow(db, id))));
-    const checkpoints = JSON.stringify(await db.query('select value from ripresa.checkpoints'));
+    const checkpoints = JSON.stringify(await db.query('select value from ripresa_test.checkpoints'));
     const logs = worker.output();
     for (const text of [stored, checkpoints, logs]) expect(text).not.toMatch(/RV_SECRET/);
 

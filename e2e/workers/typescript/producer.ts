@@ -106,7 +106,7 @@ async function shapes(): Promise<void> {
   for (const [name, payload, options] of cases) {
     try {
       const ref = await add.enqueue(payload as { a: number; b: number }, options);
-      const row = (await app.pool.query('select payload, headers, ripresa.iso(run_at) as run_at from ripresa.tasks where id = $1', [ref.taskId])).rows[0] as {
+      const row = (await app.pool.query('select payload, headers, ripresa.iso(run_at) as run_at from ripresa_test.tasks where id = $1', [ref.taskId])).rows[0] as {
         payload: unknown;
         headers: unknown;
         run_at: string;
@@ -178,7 +178,7 @@ async function many(): Promise<void> {
   } catch (err) {
     rejected = failure(err);
   }
-  out({ refs: refs.map((r) => ({ taskId: r.taskId, created: r.created })), rejected, tasks: Number((await app.pool.query('select count(*) from ripresa.tasks')).rows[0]?.count) });
+  out({ refs: refs.map((r) => ({ taskId: r.taskId, created: r.created })), rejected, tasks: Number((await app.pool.query('select count(*) from ripresa_test.tasks')).rows[0]?.count) });
 }
 
 async function results(): Promise<void> {
