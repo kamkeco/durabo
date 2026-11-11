@@ -85,6 +85,11 @@ export const EXPECTED_ERRORS: readonly ExpectedError[] = [
     why: "TypeScript's watchdog aborting a handler whose lease a fault kept from being renewed for 2/3 of the lease (a stop, a partition, a reset, rows held), or ending the process (70) when the handler still runs: the fencing working",
   },
   {
+    pattern: /the process didn't exit with status 7[01] within \d+ ms; killing it with SIGKILL/,
+    faults: RENEWAL_FAULTS,
+    why: "TypeScript's lease thread killing its own process (SIGKILL) when the exit it asked for hadn't happened by the lease deadline: after a stop past the deadline it wakes late, as the SDK's README says (Workers, exit statuses)",
+  },
+  {
     pattern: /(could not report its outcome|and reporting it failed too|checkpointing its step failures failed).*(the|its) lease will (expire|run out)/s,
     faults: RENEWAL_FAULTS,
     why: "TypeScript's worker unable to write an attempt's outcome over connections a fault cut or held up: it lets the lease run out and the task is recovered (sdk/typescript/src/worker.ts)",
