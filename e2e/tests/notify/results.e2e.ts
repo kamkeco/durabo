@@ -117,7 +117,8 @@ test('watch_result: LISTEN, watch, read never misses a completion, in either ord
   const done = await worker.enqueue('q', 'job', {});
   expect(await worker.complete(await worker.claimOne('q'))).toBe('ok');
   expect(await watch(done)).toBe('succeeded');
-  expect(await client.one('select notify_result from ripresa.tasks where id = $1', [done])).toEqual({ notify_result: false });
+  // Finished, the task is in the finished tables (E17, L2): read over both places.
+  expect(await client.one('select notify_result from ripresa_test.tasks where id = $1', [done])).toEqual({ notify_result: false });
   expect(await watch('00000000-0000-7000-8000-000000000000')).toBe('not_found');
   const err = await client.query('select ripresa_v1.watch_result(null)').catch((error: Error) => error);
   expect(err).toMatchObject({ code: '22023', message: 'task_id: must not be null' });

@@ -102,8 +102,16 @@ test.describe('a row that names a task never makes tick wait', () => {
     expect([await stateOf(e, orphan), await stateOf(e, abandoned), await stateOf(e, finished)]).toEqual(['cancelled', 'cancelled', 'succeeded']);
   });
 
-  test.skip('until E17 B3: retention\'s sweep of finished tasks and job 72 delete a finished task\'s mailbox: retention: a held message of an expired task keeps the task, and the tick goes on', async ({ db, sessions }) => {
+  test('retention: a held message of an expired task keeps the task, and the tick goes on', async ({ db, sessions }) => {
     const e = await Engine.open(db);
+    // E17: a retention fence settled at now first (a throwaway task, the tick that publishes the
+    // fence and the one that settles it): a held row's xid would hold the seal's barrier, and the
+    // tasks finishing at this instant register themselves in the cursor's deferrals instead.
+    await e.putQueue('fence', { retention_ms: 0 });
+    await e.enqueue('fence', 'job', {});
+    expect(await e.complete(await e.claimOne('fence', { caps: CAPS }), null)).toBe('ok');
+    expect((await e.tick(60_000)).report.retention).toMatchObject({ fence_published: true });
+    expect((await e.tick(60_000)).report.retention).toMatchObject({ deleted: 1 });
     await e.putQueue('q', { retention_ms: 0 });
     const ids = [await e.enqueue('q', 'job', {}), await e.enqueue('q', 'job', {})];
     for (const id of ids) expect((await send(e, id, 't', 1)).status).toBe('queued');
@@ -112,10 +120,10 @@ test.describe('a row that names a task never makes tick wait', () => {
     const watched = await tickWatched(db, e);
     expect(watched.blocked).toBeNull();
     expect(watched.report!.retention).toMatchObject({ deleted: 1, errors: 0 });
-    expect(await e.query('select id from ripresa.tasks')).toEqual([{ id: ids[0] }]);
+    expect(await e.query("select id from ripresa_test.tasks where queue = 'q'")).toEqual([{ id: ids[0] }]);
     await holder.rollback();
     await e.advance(1_000);
     expect((await e.tick(60_000)).report.retention).toMatchObject({ deleted: 1, errors: 0 });
-    expect(await e.query('select id from ripresa.tasks')).toEqual([]);
+    expect(await e.query("select id from ripresa_test.tasks where queue = 'q'")).toEqual([]);
   });
 });

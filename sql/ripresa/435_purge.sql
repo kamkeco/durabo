@@ -31,8 +31,11 @@ begin
                                         limit p_limit - v_n) as x);
   end if;
   if v_n < p_limit then
+    -- In the primary key's order (rule g): wait_results_child, led by child_id, would answer a
+    -- probe by task_id on statistics taken before a parent recorded a child (430's retention runs
+    -- this in tick).
     v_n := v_n + (select count(*) from (select 1 from ripresa.wait_results as r where r.task_id = p_task_id
-                                        limit p_limit - v_n) as x);
+                                        order by r.seq, r.idx limit p_limit - v_n) as x);
   end if;
   if v_n < p_limit then
     v_n := v_n + (select count(*) from (select 1 from ripresa.finished_checkpoints as c where c.task_id = p_task_id
@@ -82,6 +85,13 @@ declare
   v_hit uuid[] := '{}';
   v_more uuid[];
   v_moved boolean := (select true from ripresa.purge_expiry limit 1) is not null;
+  v_queues text[];
+  v_keys text[];
+  v_finished timestamptz[];
+  v_buckets bigint[];
+  v_due timestamptz[];
+  v_expire timestamptz[];
+  v_i int;
 begin
   with d as (delete from ripresa.checkpoints as c where c.ctid = any (array(
                select x.ctid from ripresa.checkpoints as x where x.task_id = any (p_ids) for update skip locked))
@@ -155,27 +165,38 @@ begin
                                where p.task_id = x.id and p.finished_at = x.finished_at), x.expire_at)
                 else x.expire_at end as expire_at
     from (select * from bucketed union all select * from overflowed) as x
-  ), reserved as (
-    update ripresa.idempotency_keys as k
-    set expires_at = coalesce(ripresa.add_ms_saturating(greatest(p_now, d.expire_at),
-                                ripresa.ms_between(d.finished_at, d.expire_at)), p_now)
-    from d
-    where d.idempotency_key is not null
-      and k.queue = d.queue and k.key = d.idempotency_key and k.task_id = d.id
   ), moved as (
     delete from ripresa.purge_expiry as p where v_moved and p.task_id = any (array(select g.id from d as g))
-  ), due as (
-    delete from ripresa.retention_due as r using d where r.expire_at = d.due_at and r.task_id = d.id
-  ), deferred as (
-    delete from ripresa.retention_deferred as r where r.task_id = any (array(select g.id from d as g))
-  ), moves as (
+    ), deferred as (
+      delete from ripresa.retention_deferred as r where r.task_id = any (array(select g.id from d as g))
+    ), moves as (
     delete from ripresa.history_moves as m where m.task_id = any (array(select g.id from d as g))
-  ), owners as (
-    delete from ripresa.budget_owners as o using d where o.bucket = d.bucket and o.task_id = d.id
-  ), parents as (
-    delete from ripresa.final_parents as p where p.task_id = any (array(select g.id from d as g))
-  )
-  select array(select g.id from d as g) into v_gone;
+    ), parents as (
+      delete from ripresa.final_parents as p where p.task_id = any (array(select g.id from d as g))
+    )
+  select coalesce(array_agg(d.id), '{}'), coalesce(array_agg(d.queue), '{}'), coalesce(array_agg(d.idempotency_key), '{}'),
+           coalesce(array_agg(d.finished_at), '{}'), coalesce(array_agg(d.bucket), '{}'), coalesce(array_agg(d.due_at), '{}'),
+           coalesce(array_agg(d.expire_at), '{}')
+    into v_gone, v_queues, v_keys, v_finished, v_buckets, v_due, v_expire
+  from d;
+    -- Each by its key (rule g: a join of these tables with the deleted rows is planned, on stale
+  -- statistics, as a scan of the whole index; tick's retention runs this too, 430): the reservation
+    -- one probe a task with a key, its due entry and its owner's pin by their ctids, found by key.
+  for v_i in 1 .. cardinality(v_gone) loop
+    continue when v_keys[v_i] is null;
+      update ripresa.idempotency_keys as k
+      set expires_at = coalesce(ripresa.add_ms_saturating(greatest(p_now, v_expire[v_i]),
+                                ripresa.ms_between(v_finished[v_i], v_expire[v_i])), p_now)
+    where k.queue = v_queues[v_i] and k.key = v_keys[v_i] and k.task_id = v_gone[v_i];
+  end loop;
+  delete from ripresa.retention_due as r
+  where r.ctid = any (array(
+    select x.ctid from unnest(v_due, v_gone) as u(e, i)
+    cross join lateral (select r2.ctid from ripresa.retention_due as r2 where r2.expire_at = u.e and r2.task_id = u.i offset 0) as x));
+  delete from ripresa.budget_owners as o
+  where o.ctid = any (array(
+    select x.ctid from unnest(v_buckets, v_gone) as u(b, i)
+    cross join lateral (select o2.ctid from ripresa.budget_owners as o2 where o2.bucket = u.b and o2.task_id = u.i offset 0) as x));
   -- The mark (B4-R3): a task whose history went in part and whose row stays.
   v_hit := array(select distinct h from unnest(v_hit) as h where h <> all (v_gone));
   if cardinality(v_hit) > 0 then

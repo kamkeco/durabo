@@ -65,6 +65,14 @@ export async function installTransitionLog(sql: Sql): Promise<void> {
       for each row when (old.state is distinct from new.state
                          or old.cancel_requested is distinct from new.cancel_requested)
       execute function conformance.log_transition();
+    -- E17 B3: retention deletes a finished task from the finished tables (the row-delete cursor), and
+    -- a resume or a keep-move leaves them with ripresa.moving set, which the function passes over.
+    drop trigger if exists conformance_log_finished on ripresa.finished;
+    create trigger conformance_log_finished after delete on ripresa.finished
+      for each row execute function conformance.log_transition();
+    drop trigger if exists conformance_log_overflow on ripresa.finished_overflow;
+    create trigger conformance_log_overflow after delete on ripresa.finished_overflow
+      for each row execute function conformance.log_transition();
 
     -- Every change of an attempt's outcome, for T12: an attempt's outcome is written once.
     create table if not exists conformance.attempt_outcomes (

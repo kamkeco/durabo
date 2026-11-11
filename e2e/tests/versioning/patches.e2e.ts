@@ -241,7 +241,7 @@ test.describe("a run's history, patches included", () => {
     expect(await history(e, id)).toEqual([{ seq: -1, kind: 'patch', name: 'p', value: { seq: 0 } }]);
   });
 
-  test.skip("until E17 B3: retention's sweep of finished tasks and job 72 delete a finished task's history: retention deletes a finished task's patches with the rest of its history", async ({ db }) => {
+  test("retention deletes a finished task's patches with the rest of its history", async ({ db }) => {
     const e = await Engine.open(db);
     await e.putQueue('q', { retention_ms: 0 });
     const id = await e.enqueue('q', 'job', {});
@@ -250,8 +250,10 @@ test.describe("a run's history, patches included", () => {
     await e.putCheckpoint(l, 0, 'step', 'a', { ok: 0 });
     expect(await e.complete(l, 'done')).toBe('ok');
     await e.advance(1_000);
+    // E17: the tick that publishes the retention fence, then the one whose seal settles it.
     await e.tick(10_000);
-    expect(await e.query('select id from ripresa.tasks where id = $1', [id])).toEqual([]);
+    await e.tick(10_000);
+    expect(await e.query('select id from ripresa_test.tasks where id = $1', [id])).toEqual([]);
     expect(await e.query('select seq from ripresa.checkpoints where task_id = $1', [id])).toEqual([]);
   });
 });

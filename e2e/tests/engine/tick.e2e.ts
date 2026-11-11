@@ -28,8 +28,20 @@ test.describe('tick', () => {
     await injectFault(e, bad);
 
     await e.advance(2000);
-    const { report } = await e.tick();
-    expect(report.promote).toMatchObject({ promoted: 249, quarantined: 1, errors: 0, more: false });
+    // Promote's share is 16 scopes a tick since E17's history and bucket jobs joined tick_jobs()
+    // (rule a): the halving down to the bad row can take a second tick, which goes on where the
+    // first stopped (tick_bisections).
+    const total = { promoted: 0, quarantined: 0, errors: 0 };
+    let more = true;
+    for (let tick = 0; tick < 3 && more; tick++) {
+      const { report } = await e.tick();
+      const p = report.promote as { promoted: number; quarantined: number; errors: number; more: boolean };
+      total.promoted += p.promoted;
+      total.quarantined += p.quarantined;
+      total.errors += p.errors;
+      more = p.more;
+    }
+    expect({ ...total, more }).toEqual({ promoted: 249, quarantined: 1, errors: 0, more: false });
     const quarantined = await e.task(bad);
     expect(quarantined).toMatchObject({
       state: 'quarantined',
@@ -128,8 +140,11 @@ test.describe('tick', () => {
     expect(await e.complete(t, 'late')).toBe('lease_lost');
   });
 
-  test.skip('until E17 B3: the failed task\'s expiry is tick\'s next item through its bucket\'s closing or the row-delete cursor: next_due_at is the earliest scheduled task, lease or deadline, and NULL when idle', async ({ db }) => {
+  test('next_due_at is the earliest scheduled task, lease or deadline, and NULL when idle', async ({ db }) => {
     const e = await Engine.open(db);
+    // E17: on the test's clock every bucket the install made is past, so the first ticks close,
+    // seal, retire and (with no maintainer) empty them; then the tick is idle.
+    for (let i = 0; i < 4; i++) await e.tick();
     expect((await e.tick()).next_due_at).toBeNull();
     await e.enqueue('q', 'job', {}, { delay_ms: 30_000 });
     expect((await e.tick()).next_due_at?.getTime()).toBe(e.now.getTime() + 30_000);

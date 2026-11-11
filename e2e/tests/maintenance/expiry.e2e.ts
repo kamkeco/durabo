@@ -28,6 +28,18 @@ async function expiry(e: Engine, id: string): Promise<{ state: string; retained:
 
 const left = async (e: Engine, id: string): Promise<boolean> => (await e.query('select 1 from ripresa_test.tasks where id = $1', [id])).length > 0;
 
+/**
+ * A tick's retention report, after the tick that publishes the retention fence when that one does
+ * (E17, 430: the row-delete cursor deletes nothing past the settled fence, and the next tick's seal
+ * settles the published one).
+ */
+async function retentionTick(e: Engine): Promise<Record<string, unknown>> {
+  const first = (await e.tick()).report.retention as Record<string, unknown>;
+  if (first.fence_published !== true) return first;
+  expect(first).toMatchObject({ deleted: 0 });
+  return (await e.tick()).report.retention as Record<string, unknown>;
+}
+
 test.describe('retention fixed when a task finishes (E17)', () => {
   test('every final transition stores expire_at, its queue\'s retention at that moment past finished_at, and a transition that isn\'t final stores none', async ({ db }) => {
     const e = await Engine.open(db);
@@ -128,7 +140,7 @@ test.describe('retention fixed when a task finishes (E17)', () => {
     expect(seen).toEqual(want);
   });
 
-  test.skip('until E17 B3: retention\'s sweep of finished tasks (row-delete cursor) deletes them: a queue\'s retention lowered after a task finished doesn\'t delete it early, and raised doesn\'t keep it longer', async ({ db }) => {
+  test('a queue\'s retention lowered after a task finished doesn\'t delete it early, and raised doesn\'t keep it longer', async ({ db }) => {
     const e = await Engine.open(db);
     await e.putQueue('q', { retention_ms: HOUR });
     const early = await e.enqueue('q', 'job', 'early');
@@ -138,25 +150,25 @@ test.describe('retention fixed when a task finishes (E17)', () => {
     // Lowered to a minute: the task finished before keeps its hour; one finishing now gets a minute.
     await e.putQueue('q', { retention_ms: 60_000 });
     await e.advance(120_000);
-    expect((await e.tick()).report.retention).toMatchObject({ deleted: 0 });
+    expect(await retentionTick(e)).toMatchObject({ deleted: 0 });
     expect(await left(e, early)).toBe(true);
     const late = await e.enqueue('q', 'job', 'late');
     await e.complete(await e.claimOne());
     expect(await expiry(e, late)).toEqual({ state: 'succeeded', retained: 60_000, expires: at(180_000) });
     await e.advance(60_000);
-    expect((await e.tick()).report.retention).toMatchObject({ deleted: 1 });
+    expect(await retentionTick(e)).toMatchObject({ deleted: 1 });
     expect([await left(e, early), await left(e, late)]).toEqual([true, false]);
 
     // Raised to a day: the early task still goes at its hour.
     await e.putQueue('q', { retention_ms: 24 * HOUR });
     await e.setNow(new Date(at(HOUR) - 1));
-    expect((await e.tick()).report.retention).toMatchObject({ deleted: 0 });
+    expect(await retentionTick(e)).toMatchObject({ deleted: 0 });
     await e.setNow(new Date(at(HOUR)));
-    expect((await e.tick()).report.retention).toMatchObject({ deleted: 1 });
+    expect(await retentionTick(e)).toMatchObject({ deleted: 1 });
     expect(await left(e, early)).toBe(false);
   });
 
-  test.skip('until E17 B3: retention\'s sweep of finished tasks (row-delete cursor) deletes it: resume clears expire_at, and the next finish sets it again from the queue\'s retention then', async ({ db }) => {
+  test('resume clears expire_at, and the next finish sets it again from the queue\'s retention then', async ({ db }) => {
     const e = await Engine.open(db);
     await e.putQueue('q', { retention_ms: HOUR });
     const id = await e.enqueue('q', 'job', {});
@@ -167,15 +179,15 @@ test.describe('retention fixed when a task finishes (E17)', () => {
     expect(await expiry(e, id)).toEqual({ state: 'ready', retained: null, expires: null });
     // Past its old expire_at, a task that isn't final stays.
     await e.setNow(new Date(at(2 * HOUR)));
-    expect((await e.tick()).report.retention).toMatchObject({ deleted: 0 });
+    expect(await retentionTick(e)).toMatchObject({ deleted: 0 });
     await e.putQueue('q', { retention_ms: 60_000 });
     await e.complete(await e.claimOne());
     expect(await expiry(e, id)).toEqual({ state: 'succeeded', retained: 60_000, expires: at(2 * HOUR + 60_000) });
     await e.advance(60_000);
-    expect((await e.tick()).report.retention).toMatchObject({ deleted: 1 });
+    expect(await retentionTick(e)).toMatchObject({ deleted: 1 });
   });
 
-  test.skip('until E17 B3: retention\'s sweep of finished tasks (row-delete cursor) applies the keep rule and deletes them: E06\'s keep rule holds a parent past its expire_at until its child is gone, and the delete guard holds it against any delete', async ({ db }) => {
+  test('E06\'s keep rule holds a parent past its expire_at until its child is gone, and the delete guard holds it against any delete', async ({ db }) => {
     const e = await Engine.open(db);
     // The parent's queue keeps a minute, the child's an hour.
     await e.putQueue('q', { retention_ms: 60_000 });
@@ -188,8 +200,8 @@ test.describe('retention fixed when a task finishes (E17)', () => {
     expect([(await expiry(e, parent)).expires, (await expiry(e, child)).expires]).toEqual([at(60_000), at(HOUR)]);
     // Past the parent's expire_at: kept, since it has a child; and no delete gets past the guard.
     await e.setNow(new Date(at(120_000)));
-    expect((await e.tick()).report.retention).toMatchObject({ deleted: 0, kept: 1 });
-    await e.query('delete from ripresa.tasks where id = $1', [parent]);
+    expect(await retentionTick(e)).toMatchObject({ deleted: 0, kept: 1 });
+    await e.query('delete from ripresa.finished_overflow where id = $1', [parent]);
     expect(await left(e, parent)).toBe(true);
     // The child goes at its hour, and the parent after it.
     await e.setNow(new Date(at(HOUR)));
@@ -201,7 +213,7 @@ test.describe('retention fixed when a task finishes (E17)', () => {
     expect([await left(e, child), await left(e, parent), deleted]).toEqual([false, false, 2]);
   });
 
-  test.skip('until E17 B3: retention\'s sweep of finished tasks (row-delete cursor) deletes them: a reservation\'s expiry is fixed when its task is deleted: the retention fixed into the task, past the deletion, whatever the queue says later', async ({ db }) => {
+  test('a reservation\'s expiry is fixed when its task is deleted: the retention fixed into the task, past the deletion, whatever the queue says later', async ({ db }) => {
     const e = await Engine.open(db);
     await e.putQueue('q', { retention_ms: HOUR });
     const reservation = async (key: string) =>
@@ -217,12 +229,15 @@ test.describe('retention fixed when a task finishes (E17)', () => {
     await e.putQueue('q', { retention_ms: 10 * HOUR });
     // a goes on time, at its hour: its key runs out an hour later, not ten.
     await e.setNow(new Date(at(HOUR)));
-    expect((await e.tick()).report.retention).toMatchObject({ deleted: 1 });
+    expect(await retentionTick(e)).toMatchObject({ deleted: 1 });
     expect(await reservation('a')).toEqual({ task_id: a, expires_at: new Date(at(2 * HOUR)) });
     // b goes half an hour late, at two hours, when a's key runs out: b's key runs out an hour
     // after b went, a whole retention period, not an hour after its expire_at.
+    // (E17: b lies past the fence settled at an hour, so this tick publishes the next fence while
+    // a's key runs out, and the next deletes b, at the same instant.)
     await e.setNow(new Date(at(2 * HOUR)));
-    expect((await e.tick()).report.retention).toMatchObject({ deleted: 1, keys_expired: 1 });
+    expect((await e.tick()).report.retention).toMatchObject({ fence_published: true, deleted: 0, keys_expired: 1 });
+    expect((await e.tick()).report.retention).toMatchObject({ deleted: 1, keys_expired: 0 });
     expect([await reservation('a'), await reservation('b')]).toEqual([undefined, { task_id: b, expires_at: new Date(at(3 * HOUR)) }]);
     // Lowered afterwards: the reservation doesn't move, and the key still answers with the task.
     await e.putQueue('q', { retention_ms: 1000 });
@@ -235,7 +250,7 @@ test.describe('retention fixed when a task finishes (E17)', () => {
     expect(await reservation('b')).toBeUndefined();
   });
 
-  test.skip('until E17 B3: retention\'s sweep of finished tasks (row-delete cursor) deletes the one that expires: a retention that runs past the value profile saturates expire_at at its last instant, which never passes: the task stays, and is never due', async ({ db }) => {
+  test('a retention that runs past the value profile saturates expire_at at its last instant, which never passes: the task stays, and is never due', async ({ db }) => {
     const e = await Engine.open(db);
     const LAST = '9999-12-31T00:00:00.000Z';
     await e.putQueue('q', { retention_ms: HOUR });
@@ -248,7 +263,7 @@ test.describe('retention fixed when a task finishes (E17)', () => {
     const gone = await e.enqueue('q', 'job', 'gone');
     await e.complete(await e.claimOne());
     await e.setNow(new Date(LAST));
-    expect((await e.tick()).report.retention).toMatchObject({ deleted: 1, errors: 0 });
+    expect(await retentionTick(e)).toMatchObject({ deleted: 1, errors: 0 });
     expect([await left(e, kept), await left(e, gone)]).toEqual([true, false]);
     const again = await e.tick();
     expect(again.report.retention).toMatchObject({ deleted: 0, errors: 0, next_due_at: null });
@@ -268,7 +283,7 @@ test.describe('retention fixed when a task finishes (E17)', () => {
       for (let q = 1; q <= 10; q++) {
         await growBacklog(s, { queue: `r${q}`, series: series * 16 + q, state: 'succeeded', version: 1, runAt: `${lit(CLAIMS_T0)}::timestamptz - interval '2 hours'` }, 0, n / 10);
       }
-      await s.query('vacuum analyze ripresa.tasks');
+      await s.query('vacuum analyze ripresa.tasks, ripresa.finished_overflow, ripresa.retention_due');
     };
     const retentionPass = 'select ripresa.tick_retention(ripresa.now(), clock_timestamp() + interval \'100 milliseconds\', 4)';
     for (const setting of ['jit = off', 'enable_seqscan = off', 'enable_bitmapscan = off', 'enable_sort = off']) await s.query(`set ${setting}`);
@@ -282,13 +297,16 @@ test.describe('retention fixed when a task finishes (E17)', () => {
     const many = await idle();
     expect(many - few).toBeLessThanOrEqual(3);
     // A day and an hour later, queue r1's tasks have expired (finished an hour before T0, a day's
-    // retention): one pass deletes a batch of them, in expiry order, and plans index probes.
+    // retention). E17: they are in the overflow table with their due entries (growBacklog), so the
+    // row-delete cursor deletes them: the first tick publishes the retention fence, and the next,
+    // whose seal settles it, deletes them in expiry order through index probes.
     await s.query(`set ripresa.fake_now = ${lit(new Date(Date.parse(CLAIMS_T0) + 86_400_000).toISOString())}`);
+    const report = async () => (await s.query<{ report: Record<string, Record<string, unknown>> }>('select report from ripresa_v1.tick(null, 60000)')).rows[0]!.report;
+    expect((await report()).retention).toMatchObject({ fence_published: true, deleted: 0 });
     const plans = await statementPlans(s, 'select * from ripresa_v1.tick(null, 60000)');
     expect(planProblems(plans)).toEqual([]);
-    expect(plans.some((p) => p.query.replace(/\s+/g, ' ').includes('and t.expire_at <= p_now'))).toBe(true);
-    const tick = (await s.query<{ report: Record<string, Record<string, unknown>> }>('select report from ripresa_v1.tick(null, 60000)')).rows[0]!;
-    expect(tick.report.retention).toMatchObject({ deleted: 1010, errors: 0 });
-    expect(await s.query("select queue, count(*)::int as n from ripresa.tasks where queue in ('r1', 'r2') group by queue order by queue").then((r) => r.rows)).toEqual([{ queue: 'r2', n: 1010 }]);
+    expect(plans.some((p) => p.query.replace(/\s+/g, ' ').includes('and d.expire_at <= v_limit'))).toBe(true);
+    expect((await report()).retention).toMatchObject({ deleted: 1010, errors: 0 });
+    expect(await s.query("select queue, count(*)::int as n from ripresa_test.tasks where queue in ('r1', 'r2') group by queue order by queue").then((r) => r.rows)).toEqual([{ queue: 'r2', n: 1010 }]);
   });
 });

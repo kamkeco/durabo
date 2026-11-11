@@ -457,7 +457,7 @@ export async function checkRetention(db: Db, f: Facts): Promise<CheckResult> {
       long.length ? `${long.map((q) => q.queue).join(', ')} keep${long.length === 1 ? 's' : ''} finished tasks over 90 days: the history grows with the workload` : '',
     ].filter(Boolean).join('; ');
     const fixes = [
-      blind.length ? 'see why retention sets them aside, as the engine\'s owner: select task_id, reason, until, streak, message from ripresa.tick_deferrals where job = 4 order by until limit 20 (a task whose history or reservation another transaction holds goes once it is released, tick retrying it at until)' : '',
+      blind.length ? 'see why retention sets them aside, as the engine\'s owner: select task_id, recheck_at, backoff_ms from ripresa.retention_deferred order by recheck_at, task_id limit 20 (a task whose history or reservation another transaction holds goes once it is released, tick retrying it at recheck_at; one the keep rule keeps is asked again after backoff_ms; a failing one is in ripresa.maintenance_errors)' : '',
       none.length || long.length ? 'set each queue\'s retention_ms to how long producers need results, as an administrator: ripresa queues set <queue> retention_ms=604800000 (7 days)' : '',
     ].filter(Boolean).join('; ');
     return result('retention', 'warn', what, details, fixes);

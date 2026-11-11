@@ -127,7 +127,7 @@ test.describe('purge', () => {
     expect((await e.one<{ n: number }>('select count(*)::int as n from ripresa.purge_expiry where task_id = $1', [big])).n).toBe(1);
   });
 
-  test.skip("until E17 B3: the row-delete cursor deletes finished tasks: a task whose history doesn't fit the call's row budget is scheduled: its expire_at is now, the retention job deletes it in batches, and its key stays reserved as long as it would have", async ({ db }) => {
+  test("a task whose history doesn't fit the call's row budget is scheduled: its expire_at is now, the retention job deletes it in batches, and its key stays reserved as long as it would have", async ({ db }) => {
     const e = await Engine.open(db);
     await e.putQueue('q', { retention_ms: DAY });
     // In id order: one attempt; one attempt and 10,001 checkpoints, past the budget of 10,000; one
@@ -177,7 +177,7 @@ test.describe('purge', () => {
     });
   });
 
-  test.skip("until E17 B3: the row-delete cursor deletes finished tasks: at max_ts(), a task purge schedules gets its finished_at as its expire_at, since one at the bound never passes, and the retention job deletes it; its key's reservation runs out at the bound", async ({
+  test("at max_ts(), a task purge schedules gets its finished_at as its expire_at, since one at the bound never passes, and the retention job deletes it; its key's reservation runs out at the bound", async ({
     db,
     sessions,
   }) => {
@@ -198,8 +198,10 @@ test.describe('purge', () => {
     // Brought forward to its finished_at, a retention of 0, not to now, which as an expire_at never passes.
     expect(await e.query('select expire_at from ripresa_test.tasks where id = $1', [id])).toEqual([{ expire_at: new Date(EVE) }]);
 
-    // The retention job deletes it at once. Its key's reservation, a week past the bound, saturates
-    // to max_ts() and runs out there, as a lease does: dropped in the same tick.
+    // The retention job deletes it at once (E17: the row-delete cursor, once the fence the first
+    // tick publishes is settled by the next). Its key's reservation, a week past the bound,
+    // saturates to max_ts() and runs out there, as a lease does: dropped in the same tick.
+    expect((await e.tick(60_000)).report.retention).toMatchObject({ fence_published: true, deleted: 0 });
     expect((await e.tick(60_000)).report.retention).toMatchObject({ deleted: 1, keys_expired: 1, errors: 0 });
     expect(await e.query('select 1 from ripresa_test.tasks where id = $1', [id])).toEqual([]);
     expect(await reservation(e, 'late')).toBeUndefined();

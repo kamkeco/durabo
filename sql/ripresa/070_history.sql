@@ -30,6 +30,13 @@ create table ripresa.history_buckets (
   -- the barrier against close_mark took, recorded by the tick that took it when the barrier must
   -- wait, so the next tick resumes at the xid step (440_tick_buckets.sql, tick_seal).
   seal_horizon xid8,
+  -- The keep scan's progress (P2, step 3; 440_tick_buckets.sql): the last task id of the sealed
+  -- bucket the scan has asked the keep rule about, and whether it has asked about every one.
+  keep_after uuid,
+  keep_scanned boolean not null default false,
+  -- The fallback's progress without a maintainer (B, "Without a maintainer"; 430_tick_retention.sql):
+  -- the last task id of the retiring bucket the retention job has emptied up to.
+  empty_after uuid,
   created_at timestamptz not null,
   -- Row zero: when the maintainer last ran (B4).
   maintained_at timestamptz,
@@ -99,7 +106,7 @@ create table ripresa.history_moves (
   from_bucket bigint
 );
 create index history_moves_bucket on ripresa.history_moves (bucket);
-create index history_moves_from on ripresa.history_moves (from_bucket) where from_bucket is not null;
+create index history_moves_from on ripresa.history_moves (from_bucket, task_id) where from_bucket is not null;
 
 -- The owner's pin (round 5, B2-R4): a finished task in a bucket that owns a task or tree budget. Its
 -- bucket doesn't retire while the row is there; the cursor's batch that deletes the task and its
@@ -128,10 +135,12 @@ insert into ripresa.retention_cursor default values;
 create sequence ripresa.retention_signal as bigint cache 1 no cycle;
 
 -- Tasks the cursor set aside or a transition registered (B, "The registration"), with when to look
--- again; the pass takes the due ones first, oldest first.
+-- again; the pass takes the due ones first, oldest first. backoff_ms: a kept or failing task's last
+-- wait, which doubles from a minute to an hour (430_tick_retention.sql, retention_defer).
 create table ripresa.retention_deferred (
   task_id uuid primary key,
-  recheck_at timestamptz not null
+  recheck_at timestamptz not null,
+  backoff_ms int not null default 0
 );
 create index retention_deferred_due on ripresa.retention_deferred (recheck_at, task_id);
 
@@ -732,9 +741,11 @@ declare
   v_allow int;
   v_have int;
 begin
-  -- Its current row, which history_task_out copies: one probe.
-  select t.* into v_task from ripresa.tasks as t where t.id = p_id and t.state in ('succeeded', 'failed', 'cancelled');
-  if v_task.id is null then
+  -- Its current row, which history_task_out copies: one probe by its key alone, the state checked on
+  -- the row it returns (rule g: a state filter beside the key lets statistics taken small answer it
+  -- from tasks_finished, whose predicate it matches, reading every finished row there).
+  select t.* into v_task from ripresa.tasks as t where t.id = p_id;
+  if v_task.id is null or v_task.state not in ('succeeded', 'failed', 'cancelled') then
     return;
   end if;
   select q.retention_ms into v_retention_ms from ripresa.queues as q where q.name = v_task.queue;
@@ -810,6 +821,7 @@ language plpgsql
 as $$
 declare
   v_found record;
+  v_from bigint;
 begin
   v_found := ripresa.history_locate(p_id, false);
   if (v_found.o_task).id is null or (v_found.o_task).deleting then
@@ -821,6 +833,17 @@ begin
     where b.id = v_found.o_bucket and b.state in ('open', 'closing', 'sealed');
     if not found then
       return false;
+    end if;
+    -- A keep-move's batches under way (P2, step 3): the source bucket history_from names holds the
+    -- rest of the history; Resume records itself there too, on the same terms.
+    v_from := (select f.history_from from ripresa.finished as f where f.id = p_id and f.bucket_at = v_found.o_bucket_at);
+    if v_from is not null then
+      update ripresa.history_buckets as b
+      set moved_mark = greatest(coalesce(b.moved_mark, '0'::xid8), pg_current_xact_id())
+      where b.id = v_from and b.state in ('open', 'closing', 'sealed');
+      if not found then
+        return false;
+      end if;
     end if;
   end if;
   perform ripresa.history_moving(p_id, case when v_found.o_bucket > 0 then v_found.o_bucket_at end);

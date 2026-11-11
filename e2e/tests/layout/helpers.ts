@@ -2,7 +2,33 @@
 // both places (the readers over both places are round B2's; these read the tables directly).
 
 import { expect } from '../../fixtures/index.ts';
+import type { TestDb } from '../../fixtures/index.ts';
 import { CAPS, type Engine } from '../engine/helpers.ts';
+
+/**
+ * Settles the retention fence a tick has published (E17, 430; design B, "The horizon"), with the
+ * retention job held off by its lock (4, which another session holds without an xid) so the ticks
+ * that settle it delete nothing: ticks until the cursor's row shows the published fence settled. A
+ * snapshot or xid older than the publication (an autovacuum worker's, which an ordinary owner
+ * can't tell apart) holds the seal's barrier a moment, so it tries again for up to five seconds.
+ */
+export async function settlePublished(db: TestDb, e: Engine): Promise<void> {
+  const job4 = await db.session();
+  await job4.query('select pg_advisory_lock(ripresa.lock_space(), 4)');
+  try {
+    for (let i = 0; i < 50; i++) {
+      const { done } = await e.one<{ done: boolean }>(
+        'select coalesce(c.settled_fence = c.published_fence, false) as done from ripresa.retention_cursor as c',
+      );
+      if (done) return;
+      await e.tick();
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    throw new Error('the retention fence did not settle within five seconds');
+  } finally {
+    await job4.query('select pg_advisory_unlock(ripresa.lock_space(), 4)');
+  }
+}
 
 export type Place = 'active' | 'bucket' | 'overflow' | 'gone';
 

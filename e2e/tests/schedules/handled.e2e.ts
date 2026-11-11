@@ -16,14 +16,17 @@ async function watermark(s: Scheduler, name: string): Promise<Date | null> {
 /** Cancels the schedule's occurrences and ticks, so retention (retention_ms 0) deletes them and their keys. */
 async function forget(s: Scheduler, name: string): Promise<void> {
   for (const o of await s.occurrences(name)) expect(await s.e.cancel(o.task_id)).toBe('cancelled');
-  const { report } = await s.e.tick();
+  // E17: the row-delete cursor deletes them once a retention fence covers them, published by a tick
+  // and settled by the next one's seal.
+  let { report } = await s.e.tick();
+  if ((report.retention as Record<string, unknown>).fence_published === true) ({ report } = await s.e.tick());
   expect(report.retention).toMatchObject({ keys_expired: expect.any(Number) });
   expect(await s.occurrences(name)).toEqual([]);
   expect(await s.e.query('select key from ripresa.idempotency_keys')).toEqual([]);
 }
 
 test.describe('the handled-through watermark', () => {
-  test.skip('until E17 B3: retention\'s sweep of finished tasks (row-delete cursor) deletes the cancelled occurrences: a clock set back, then a resume or a timing edit, never fires again what retention forgot', async ({ db }) => {
+  test('a clock set back, then a resume or a timing edit, never fires again what retention forgot', async ({ db }) => {
     const s = await Scheduler.open(db, T0);
     await s.e.putQueue('ret', { retention_ms: 0 });
     await s.put('back', { every_ms: 1000, queue: 'ret', task: 'job' });

@@ -216,11 +216,20 @@ test.describe('export_page: bounds and one snapshot per task', () => {
   });
 
   for (const between of ['a patch inserted', 'continue_as_new', 'retention deleting the task'] as const) {
-    // The finished task's deletion is the row-delete cursor's (E17 B3).
-    const declare = between === 'retention deleting the task' ? test.skip : test;
-    declare(`${between === 'retention deleting the task' ? 'until E17 B3: retention\'s sweep of finished tasks (row-delete cursor) deletes it: ' : ''}a task read across two calls, ${between} between them: the history as of the snapshot with its end line; any other continuation refused`, async ({ db, sessions }) => {
+    // The finished task's deletion is the row-delete cursor's (E17 B3), which deletes nothing past
+    // the settled retention fence, and the exporter's snapshot would hold the seal's barrier: so a
+    // fence is settled first (a throwaway task, the publishing tick and the settling one), and the
+    // task, finishing at that instant, registers itself in the cursor's deferrals.
+    test(`a task read across two calls, ${between} between them: the history as of the snapshot with its end line; any other continuation refused`, async ({ db, sessions }) => {
       const e = await Engine.open(db);
-      if (between === 'retention deleting the task') await e.putQueue('q', { retention_ms: 0 });
+      if (between === 'retention deleting the task') {
+        await e.putQueue('q', { retention_ms: 0 });
+        await e.putQueue('fence', { retention_ms: 0 });
+        await e.enqueue('fence', 'job', {});
+        expect(await e.complete(await e.claimOne('fence'), null)).toBe('ok');
+        expect((await e.tick(10_000)).report.retention).toMatchObject({ fence_published: true });
+        expect((await e.tick(10_000)).report.retention).toMatchObject({ deleted: 1 });
+      }
       const { id, lease } = await bigTask(e);
       if (between === 'retention deleting the task') expect(await e.complete(lease, 'done')).toBe('ok');
       const x = await inTransaction(sessions, 'exporter', 'isolation level repeatable read read only');
@@ -232,7 +241,7 @@ test.describe('export_page: bounds and one snapshot per task', () => {
       } else {
         await e.advance(1_000);
         await e.tick(10_000);
-        expect(await e.query('select id from ripresa.tasks where id = $1', [id])).toEqual([]);
+        expect(await e.query('select id from ripresa_test.tasks where id = $1', [id])).toEqual([]);
       }
       // Continued at READ COMMITTED, in another transaction, read-write, or holding an xid: 25000.
       const rc = await sessionAt(sessions, 'rc', 'read committed');

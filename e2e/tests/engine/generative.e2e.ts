@@ -537,7 +537,10 @@ test('seeded: whatever the engine accepts, claims, transitions and tick process'
     `select (select count(*) from ripresa.maintenance_errors) as maintenance_errors,
             (select count(*) from ripresa.tasks t where (t.state = 'running') <> exists (select 1 from ripresa.leases l where l.task_id = t.id)) as lease_mismatches,
             (select count(*) from ripresa.leases l where not exists (select 1 from ripresa.tasks t where t.id = l.task_id and t.state = 'running')) as stray_leases,
-            (select count(*) from ripresa_test.tasks t where t.epoch <> (select count(*) from ripresa_test.attempts a where a.task_id = t.id)) as attempt_mismatches`,
+            (select count(*) from ripresa_test.tasks t
+              -- A task retention has begun deleting (deleting, B4-R3) lost part of its history: E17's
+              -- row-delete cursor deletes a long history over several ticks.
+              where not t.deleting and t.epoch <> (select count(*) from ripresa_test.attempts a where a.task_id = t.id)) as attempt_mismatches`,
   );
   expect({ seed, health }).toEqual({
     seed,

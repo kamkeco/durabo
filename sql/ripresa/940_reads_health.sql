@@ -119,21 +119,19 @@ begin
   v_best := null;
   v_read := 0;
   v_head := false;
-  -- Over both places (E17): the live final tasks by tasks_expire, merged in expiry order with the
-  -- finished tasks that leave by the row-delete cursor (ripresa.retention_due, by its key; a
-  -- bucket's others leave with its partitions, B3), each set aside by job 4 or by the cursor's
-  -- deferrals.
-  for r in select x.id, x.queue, x.at from (
-             (select t.id, t.queue, t.expire_at as at from ripresa.tasks as t
-              where t.state in ('succeeded', 'failed', 'cancelled') and t.expire_at < ripresa.max_ts()
-              order by t.expire_at, t.id)
-             union all
-             (select d.task_id, null, d.expire_at from ripresa.retention_due as d
-              where d.expire_at < ripresa.max_ts() order by d.expire_at, d.task_id)) as x
-           order by x.at, x.id limit 20 loop
+  -- E17: a finished task leaves with its bucket's partitions or, row_delete, by the row-delete
+  -- cursor (430_tick_retention.sql): the due list (ripresa.retention_due) from the cursor, by its
+  -- key, each task the cursor set aside in its deferrals passed over.
+  for r in select d.task_id as id, null::text as queue, d.expire_at as at
+           from ripresa.retention_cursor as c
+           cross join lateral (
+             select d.task_id, d.expire_at from ripresa.retention_due as d
+             where (d.expire_at, d.task_id) > (coalesce(c.cursor_expire_at, '-infinity'),
+                                               coalesce(c.cursor_id, '00000000-0000-0000-0000-000000000000'))
+               and d.expire_at < ripresa.max_ts()
+             order by d.expire_at, d.task_id limit 20) as d loop
     v_read := v_read + 1;
-    continue when exists (select 1 from ripresa.tick_deferrals as d where d.job = 4 and d.task_id = r.id)
-      or exists (select 1 from ripresa.retention_deferred as d where d.task_id = r.id);
+    continue when exists (select 1 from ripresa.retention_deferred as d where d.task_id = r.id);
     v_head := true;
     if r.at <= v_now then
       v_best := r.at;
@@ -148,7 +146,7 @@ begin
     return next;
   elsif not v_head and v_read = 20 then
     job := 'retention'; due_at := null; lag_ms := null; capped := true;
-    item := 'the first 20 finished tasks in expiry order are all set aside by retention (tick_deferrals, until they can go); the probe reads no further, so whether a task behind them is overdue is unknown';
+    item := 'the first 20 finished tasks in expiry order are all set aside by retention (retention_deferred, until they can go); the probe reads no further, so whether a task behind them is overdue is unknown';
     return next;
   end if;
 end $$;

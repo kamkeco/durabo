@@ -15,8 +15,23 @@ const TICK_SQL = 'select * from ripresa_v1.tick(null, 60000)';
 
 type Report = Record<string, Record<string, unknown>>;
 
+/**
+ * The retention fence settled at now (E17, 430: the row-delete cursor deletes nothing past the
+ * settled fence): a throwaway task of queue `fence` (retention 0) finished, the tick that publishes
+ * the fence, and the one whose seal settles it. A task finishing at this instant registers itself in
+ * the cursor's deferrals, which the next tick takes, at any isolation level, as L1's sweep did.
+ */
+async function settleFence(e: Engine): Promise<void> {
+  await e.putQueue('fence', { retention_ms: 0 });
+  await e.enqueue('fence', 'child', {});
+  expect(await e.complete(await e.claimOne('fence', { caps: CAPS }), null)).toBe('ok');
+  expect((await e.tick(60_000)).report.retention).toMatchObject({ fence_published: true });
+  expect((await e.tick(60_000)).report.retention).toMatchObject({ deleted: 1 });
+}
+
 /** A parent with two children on a queue whose finished tasks retention may delete at once. */
 async function family(e: Engine) {
+  await settleFence(e);
   await e.putQueue('q', { retention_ms: 0 });
   const parent = await e.enqueue('q', 'parent', {});
   const p = await e.claimOne('q', { caps: CAPS });
@@ -29,14 +44,14 @@ async function family(e: Engine) {
 const exists = async (e: Engine, id: string) => (await e.query('select 1 from ripresa_test.tasks where id = $1', [id])).length === 1;
 
 test.describe('retention of waits and child workflows', () => {
-  test.skip("until E17 B3: retention's sweep of finished tasks (row-delete cursor) applies the keep rule and deletes them: a finished child stays while its parent may wait for it, and goes once a wait recorded it", async ({ db }) => {
+  test("a finished child stays while its parent may wait for it, and goes once a wait recorded it", async ({ db }) => {
     const e = await Engine.open(db);
     const { parent, p, kids, leases } = await family(e);
     expect(await e.complete(leases[0]!, 'first')).toBe('ok');
     await e.tick(60_000);
     expect(await exists(e, kids[0]!)).toBe(true);
     // Deleting it any other way is refused too.
-    await e.query('delete from ripresa.tasks where id = $1', [kids[0]]);
+    await e.query('delete from ripresa.finished_overflow where id = $1', [kids[0]]);
     expect(await exists(e, kids[0]!)).toBe(true);
 
     expect((await waitTasks(e, p, 2, 'all', kids)).status).toBe('waiting');
@@ -55,8 +70,9 @@ test.describe('retention of waits and child workflows', () => {
     expect([await exists(e, kids[0]!), await exists(e, kids[1]!), await exists(e, parent)]).toEqual([false, false, true]);
   });
 
-  test.skip('until E17 B3: retention\'s sweep of finished tasks (row-delete cursor) applies the keep rule and deletes them: a finished root with a live descendant is kept, and a tree goes leaves first', async ({ db }) => {
+  test('a finished root with a live descendant is kept, and a tree goes leaves first', async ({ db }) => {
     const e = await Engine.open(db);
+    await settleFence(e);
     await e.putQueue('q', { retention_ms: 0 });
     const root = await e.enqueue('q', 'parent', {});
     const p = await e.claimOne('q', { caps: CAPS });
@@ -75,15 +91,15 @@ test.describe('retention of waits and child workflows', () => {
     for (let pass = 0; pass < 6; pass++) {
       await e.advance(3_600_000);
       await e.tick(60_000);
-      const left = await e.query<{ id: string; parent_id: string | null }>('select id, parent_id from ripresa.tasks');
+      const left = await e.query<{ id: string; parent_id: string | null }>("select id, parent_id from ripresa_test.tasks where queue = 'q'");
       const ids = new Set(left.map((t) => t.id));
       for (const t of left) if (t.parent_id) expect(ids.has(t.parent_id)).toBe(true);
     }
-    expect(await e.query('select id from ripresa.tasks')).toEqual([]);
+    expect(await e.query("select id from ripresa_test.tasks where queue = 'q'")).toEqual([]);
   });
 
   for (const level of LEVELS) {
-    test.skip(`until E17 B3: retention's sweep of finished tasks (row-delete cursor) races the registration: ${level}: retention racing a wait's registration never deletes the child the wait needs`, async ({ db, sessions }) => {
+    test(`${level}: retention racing a wait's registration never deletes the child the wait needs`, async ({ db, sessions }) => {
       const e = await Engine.open(db);
       const { parent, p, kids, leases } = await family(e);
       expect(await e.complete(leases[0]!, 'first')).toBe('ok');
@@ -105,7 +121,7 @@ test.describe('retention of waits and child workflows', () => {
       expect(await childWaitAt(e, parent, 2)).toMatchObject({ outcome: 'value', value: [{ task_id: kids[0], result: 'first' }, { task_id: kids[1] }] });
     });
 
-    test.skip(`until E17 B3: retention's sweep of finished tasks (row-delete cursor) races the spawn: ${level}: retention racing a spawn and the wait it leads to keeps the finished child the parent's wait needs`, async ({ db, sessions }) => {
+    test(`${level}: retention racing a spawn and the wait it leads to keeps the finished child the parent's wait needs`, async ({ db, sessions }) => {
       const e = await Engine.open(db);
       const { parent, p, kids, leases } = await family(e);
       expect(await e.complete(leases[0]!, 'first')).toBe('ok');
@@ -136,7 +152,7 @@ test.describe('retention of waits and child workflows', () => {
   }
 
   for (const level of ['repeatable read', 'serializable'] as const) {
-    test.skip(`until E17 B3: retention's sweep of finished tasks (row-delete cursor) locks the finished child: ${level}: a tick whose snapshot predates a committed registration fails with 40001 in retention, and its rerun keeps the child`, async ({ db, sessions }) => {
+    test(`${level}: a tick whose snapshot predates a committed registration fails with 40001 in retention, and its rerun keeps the child`, async ({ db, sessions }) => {
       const e = await Engine.open(db);
       const { parent, p, kids, leases } = await family(e);
       expect(await e.complete(leases[0]!, 'first')).toBe('ok');
@@ -180,7 +196,7 @@ test.describe('retention of waits and child workflows', () => {
     expect(await e.query('select 1 from ripresa.waits where task_id = $1', [parent])).toEqual([]);
   });
 
-  test.skip('until E17 B3: retention\'s sweep of finished tasks (row-delete cursor) deletes the second child: a new first-wait over children retention deleted compares the completion times their records kept', async ({ db }) => {
+  test('a new first-wait over children retention deleted compares the completion times their records kept', async ({ db }) => {
     const e = await Engine.open(db);
     const { parent, p, kids, leases } = await family(e);
     const [a, b] = kids as [string, string];
@@ -199,8 +215,9 @@ test.describe('retention of waits and child workflows', () => {
     expect([await exists(e, a), await exists(e, b)]).toEqual([false, true]);
     expect((await waitTasks(e, p, 4, 'w4', [a, b], 'first')).status).toBe('resolved');
     expect(await childWaitAt(e, parent, 4)).toEqual(winnerB);
-    // Retention deletes b too: between two records, still b.
-    await e.tick(60_000);
+    // Retention deletes b too: between two records, still b. (E17: b finished after the settled
+    // fence, so the first tick publishes the next one, and the second's seal settles it.)
+    for (let i = 0; i < 2 && (await exists(e, b)); i++) await e.tick(60_000);
     expect(await exists(e, b)).toBe(false);
     expect((await waitTasks(e, p, 5, 'w5', [a, b], 'first')).status).toBe('resolved');
     expect(await childWaitAt(e, parent, 5)).toEqual(winnerB);

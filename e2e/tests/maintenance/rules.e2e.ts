@@ -9,6 +9,7 @@ import type pg from 'pg';
 
 import { expect, test } from '../../fixtures/index.ts';
 import { Engine, type PgError, sqlError } from '../engine/helpers.ts';
+import { settlePublished } from '../layout/helpers.ts';
 
 /** Every update that changes the state of a task whose payload holds "poison" raises 23514. */
 const POISON = `
@@ -64,17 +65,23 @@ test.describe('tick rules', () => {
     expect((await e.tick()).report.promote).toMatchObject({ promoted: 1, quarantined: 0, errors: 0 });
   });
 
-  test.skip('until E17 B3: retention\'s sweep of finished tasks (row-delete cursor) locks the finished task: a serialization failure in retention aborts the tick too, and nothing is logged as a maintenance error', async ({
+  test('a serialization failure in retention aborts the tick too, and nothing is logged as a maintenance error', async ({
     db,
   }) => {
     const e = await Engine.open(db);
     await e.putQueue('q', { retention_ms: 0 });
     const id = await e.enqueue('q', 'job', {});
     await e.complete(await e.claimOne());
+    // E17: the row-delete cursor reaches the task once a retention fence is settled: published by
+    // this tick, settled by the next one's seal, whose retention job another session holds off (its
+    // lock, 4), since a tick at REPEATABLE READ or SERIALIZABLE runs no seal.
+    expect((await e.tick()).report.retention).toMatchObject({ fence_published: true, deleted: 0 });
+    await settlePublished(db, e);
+    // The finished task's row is in the overflow table on this clock (E17, L2).
     await e.query(`create table public.gate (n int); insert into public.gate values (0);
       create function public.touch() returns trigger language plpgsql as $$
       begin update public.gate set n = n + 1; return old; end $$;
-      create trigger touch before delete on ripresa.tasks for each row execute function public.touch();`);
+      create trigger touch before delete on ripresa.finished_overflow for each row execute function public.touch();`);
     for (const level of ['repeatable read', 'serializable']) {
       await e.query(`begin isolation level ${level}`);
       await e.query('select n from public.gate');
@@ -85,7 +92,7 @@ test.describe('tick rules', () => {
     }
     expect(await e.query('select * from ripresa.maintenance_errors')).toEqual([]);
     expect((await e.tick()).report.retention).toMatchObject({ deleted: 1, errors: 0 });
-    expect(await e.query('select id from ripresa.tasks where id = $1', [id])).toEqual([]);
+    expect(await e.query('select id from ripresa_test.tasks where id = $1', [id])).toEqual([]);
   });
 
   test('a deadlock reported inside a job aborts the tick', async ({ db }) => {
@@ -110,7 +117,9 @@ test.describe('tick rules', () => {
     const healthy = await e.enqueue('q', 'job', { healthy: true }, { delay_ms: 1001 });
     await e.advance(2000);
     let promoted = false;
-    for (let tick = 0; tick < 3 && !promoted; tick++) {
+    // Promote's share is 16 scopes a tick since E17's history and bucket jobs joined tick_jobs()
+    // (rule a), against 24 before: the halvings and failed quarantines of 16 rows take more ticks.
+    for (let tick = 0; tick < 6 && !promoted; tick++) {
       await e.query('begin');
       const { report } = await e.tick(60_000);
       // Every scope counted, quarantine attempts included, within the one budget below 64.
@@ -174,7 +183,7 @@ test.describe('tick rules', () => {
     expect({ reported: totalSubxacts(report) }).toEqual({ reported: entered.batch + entered.quarantine });
   });
 
-  test.skip('until E17 B3: retention\'s sweep of finished tasks (row-delete cursor) deletes the finished task: no job starves: with running and promote failing on every row, deadlines and retention still run in the same tick', async ({
+  test('no job starves: with running and promote failing on every row, deadlines and retention still run in the same tick', async ({
     db,
   }) => {
     const e = await Engine.open(db);
@@ -183,6 +192,8 @@ test.describe('tick rules', () => {
     await e.enqueue('done', 'job', {});
     await e.putQueue('done', { retention_ms: 0 });
     await e.complete(await e.claimOne('done'));
+    // E17: a tick publishes the retention fence; the measured tick's seal settles it.
+    expect((await e.tick()).report.retention).toMatchObject({ fence_published: true, deleted: 0 });
     const late = await e.enqueue('late', 'job', {}, { deadlines: { start_ms: 500 } });
     // 40 running and 40 scheduled rows that fail processing and quarantine alike.
     await e.query(`select ripresa_v1.enqueue_many(jsonb_agg(jsonb_build_object('queue', 'q', 'task', 'job',

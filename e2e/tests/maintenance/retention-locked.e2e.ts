@@ -26,21 +26,42 @@ const weekAfter = (at: string) => new Date(Date.parse(at) + WEEK);
 const MAX_TS = '9999-12-31T00:00:00.000Z';
 const EVE = '9999-12-30T23:59:59.000Z';
 
-/** Makes the test database's tick_retention wait at `gate` in the sweep's lock of its candidates. */
+/**
+ * Makes the test database's retention wait at `gate` in the cursor's lock of its candidates (E17,
+ * 430: retention_finished_batch's lock of the overflow table's rows, where every finished task of
+ * this clock is).
+ */
 async function gateSweepLock(db: TestDb, gate: Gate): Promise<void> {
   await db.query(`create function public.at_gate(uuid) returns boolean language plpgsql volatile as $$
                   begin perform pg_advisory_xact_lock_shared(${gate.key[0]}, ${gate.key[1]}); return true; end $$`);
-  const { def } = await db.one<{ def: string }>("select pg_get_functiondef('ripresa.tick_retention(timestamptz, timestamptz, int)'::regprocedure) as def");
-  const lock =
-    /(where t\.id = any \(array\(select i\.id from unnest\(v_items\) as i\)\)\s+and t\.state in \('succeeded', 'failed', 'cancelled'\))(\s+order by t\.id for update skip locked)/g;
+  const { def } = await db.one<{ def: string }>(
+    "select pg_get_functiondef('ripresa.retention_finished_batch(ripresa.tick_run, uuid[], int)'::regprocedure) as def",
+  );
+  const lock = /(select f\.id from ripresa\.finished_overflow as f where f\.id = any \(p_ids\))(\s+order by f\.id for update skip locked)/g;
   const found = [...def.matchAll(lock)];
   expect(found.map((m) => m[0].replace(/\s+/g, ' '))).toHaveLength(1);
-  await db.query(def.replace(lock, (_, where: string, rest: string) => `${where} and public.at_gate(t.id)${rest}`));
+  await db.query(def.replace(lock, (_, where: string, rest: string) => `${where} and public.at_gate(f.id)${rest}`));
+}
+
+/**
+ * The retention fence settled at now (E17, 430; design B, "The horizon"): a throwaway task of queue
+ * `fence` (retention 0) finished, the tick that publishes the fence, then the tick whose seal
+ * settles it and whose pass deletes the task. A task finishing after it at this instant is behind
+ * the settled fence, so a tick at REPEATABLE READ (whose seal doesn't run) or one beside a
+ * transaction holding an xid (which the barrier would wait for) still reaches it.
+ */
+async function settleFence(e: Engine): Promise<void> {
+  await e.putQueue('fence', { retention_ms: 0 });
+  await e.enqueue('fence', 'job', {});
+  expect(await e.complete(await e.claimOne('fence', { caps: CAPS }), null)).toBe('ok');
+  expect((await e.tick(60_000)).report.retention).toMatchObject({ fence_published: true, deleted: 0 });
+  expect((await e.tick(60_000)).report.retention).toMatchObject({ deleted: 1 });
 }
 
 test.describe('retention decides on the expire_at of the row it locked', () => {
-  test.skip('until E17 B3: retention\'s sweep of finished tasks (row-delete cursor) locks and decides on the finished row: a task it set aside, then resumed and finished again, stays until its new expire_at', async ({ db }) => {
+  test('a task it set aside, then resumed and finished again, stays until its new expire_at', async ({ db }) => {
     const e = await Engine.open(db);
+    await settleFence(e);
     await e.putQueue('q', { retention_ms: 0 });
     await e.putQueue('kids', { retention_ms: 0 });
     await e.enqueue('q', 'parent', {});
@@ -48,8 +69,8 @@ test.describe('retention decides on the expire_at of the row it locked', () => {
     const child = (await spawn(e, p, 0, 'spawn', 'child', {}, { queue: 'kids' })).child_id as string;
     expect((await e.fail(await e.claimOne('kids', { caps: CAPS }), BOOM, false)).status).toBe('failed');
     // Expired at once, but its running parent may still wait for it: kept, set aside for a minute.
-    expect((await e.tick(60_000)).report.retention).toMatchObject({ deleted: 0, errors: 0 });
-    expect(await e.query('select reason from ripresa.tick_deferrals where job = 4 and task_id = $1', [child])).toEqual([{ reason: 'kept' }]);
+    expect((await e.tick(60_000)).report.retention).toMatchObject({ deleted: 0, kept: 1, errors: 0 });
+    expect(await e.query('select backoff_ms from ripresa.retention_deferred where task_id = $1', [child])).toEqual([{ backoff_ms: 60_000 }]);
 
     // Resumed and completed again with a week's retention, and its parent finishes: nothing keeps it.
     await e.putQueue('kids', { retention_ms: WEEK });
@@ -60,24 +81,27 @@ test.describe('retention decides on the expire_at of the row it locked', () => {
     // Its deferral falls due: it hasn't expired, so it isn't deleted, and the deferral is done with.
     await e.advance(61_000);
     expect((await e.tick(60_000)).report.retention).toMatchObject({ deleted: 0, errors: 0 });
-    expect(await e.query('select state, expire_at from ripresa.tasks where id = $1', [child])).toEqual([
+    expect(await e.query('select state, expire_at from ripresa_test.tasks where id = $1', [child])).toEqual([
       { state: 'succeeded', expire_at: weekAfter(T0) },
     ]);
-    expect(await e.query('select reason from ripresa.tick_deferrals where job = 4 and task_id = $1', [child])).toEqual([]);
+    expect(await e.query('select 1 from ripresa.retention_deferred where task_id = $1', [child])).toEqual([]);
   });
 
-  test.skip('until E17 B3: retention\'s sweep of finished tasks (row-delete cursor) locks and decides on the finished row: a task it set aside, then resumed and finished again with the expire_at that never passes, stays when the clock reaches it', async ({
+  test('a task it set aside, then resumed and finished again with the expire_at that never passes, stays when the clock reaches it', async ({
     db,
     sessions,
   }) => {
     const e = await Engine.open(db);
+    await settleFence(e);
     await e.putQueue('q', { retention_ms: 0 });
     const id = await e.enqueue('q', 'job', {});
     expect((await e.fail(await e.claimOne('q', { caps: CAPS }), BOOM, false)).status).toBe('failed');
     // Expired at once, but another session holds its attempt: set aside for a second.
     const holder = await sessions.holding('holder', 'select 1 from ripresa.attempts where task_id = $1 for update', [id]);
     expect((await e.tick(60_000)).report.retention).toMatchObject({ deleted: 0, locked: 1, errors: 0 });
-    expect(await e.query('select reason from ripresa.tick_deferrals where job = 4 and task_id = $1', [id])).toEqual([{ reason: 'locked' }]);
+    expect(await e.query('select backoff_ms, recheck_at from ripresa.retention_deferred where task_id = $1', [id])).toEqual([
+      { backoff_ms: 0, recheck_at: new Date(e.now.getTime() + 1000) },
+    ]);
     await holder.rollback();
 
     // Resumed and completed a second before max_ts() with a week's retention: its expire_at saturates.
@@ -85,23 +109,24 @@ test.describe('retention decides on the expire_at of the row it locked', () => {
     await e.setNow(EVE);
     expect(await e.query('select ripresa_v1.resume($1) as s', [id])).toEqual([{ s: 'resumed' }]);
     expect(await e.complete(await e.claimOne('q', { caps: CAPS }), 'done')).toBe('ok');
-    expect(await e.query('select expire_at from ripresa.tasks where id = $1', [id])).toEqual([{ expire_at: new Date(MAX_TS) }]);
+    expect(await e.query('select expire_at from ripresa_test.tasks where id = $1', [id])).toEqual([{ expire_at: new Date(MAX_TS) }]);
 
     // At max_ts() its deferral is due: the task stays, and the deferral is done with.
     await e.setNow(MAX_TS);
     expect((await e.tick(60_000)).report.retention).toMatchObject({ deleted: 0, errors: 0 });
-    expect(await e.query('select state, expire_at from ripresa.tasks where id = $1', [id])).toEqual([
+    expect(await e.query('select state, expire_at from ripresa_test.tasks where id = $1', [id])).toEqual([
       { state: 'succeeded', expire_at: new Date(MAX_TS) },
     ]);
-    expect(await e.query('select reason from ripresa.tick_deferrals where job = 4 and task_id = $1', [id])).toEqual([]);
+    expect(await e.query('select 1 from ripresa.retention_deferred where task_id = $1', [id])).toEqual([]);
   });
 
   for (const level of LEVELS) {
-    test.skip(`until E17 B3: retention's sweep of finished tasks (row-delete cursor) locks and decides on the finished row: a task resumed and cancelled after a ${level} sweep read it as expired, before its lock, stays until its new expire_at`, async ({
+    test(`a task resumed and cancelled after a ${level} sweep read it as expired, before its lock, stays until its new expire_at`, async ({
       db,
       sessions,
     }) => {
       const e = await Engine.open(db);
+      await settleFence(e);
       await e.putQueue('q', { retention_ms: 0 });
       const id = await e.enqueue('q', 'job', {});
       expect((await e.fail(await e.claimOne('q', { caps: CAPS }), BOOM, false)).status).toBe('failed');
@@ -121,16 +146,17 @@ test.describe('retention decides on the expire_at of the row it locked', () => {
       const [tick] = await settle(level, ticker, pending, TICK_SQL, []);
 
       expect(tick!.report.retention).toMatchObject({ deleted: 0, errors: 0 });
-      expect(await e.query('select state, expire_at from ripresa.tasks where id = $1', [id])).toEqual([
+      expect(await e.query('select state, expire_at from ripresa_test.tasks where id = $1', [id])).toEqual([
         { state: 'cancelled', expire_at: weekAfter(T0) },
       ]);
     });
 
-    test.skip(`until E17 B3: retention's sweep of finished tasks (row-delete cursor) locks and decides on the finished row: a task resumed and completed with the expire_at that never passes, after a ${level} sweep at that instant read it as expired, stays`, async ({
+    test(`a task resumed and completed with the expire_at that never passes, after a ${level} sweep at that instant read it as expired, stays`, async ({
       db,
       sessions,
     }) => {
       const e = await Engine.open(db);
+      await settleFence(e);
       await e.putQueue('q', { retention_ms: 0 });
       const id = await e.enqueue('q', 'job', {});
       expect((await e.fail(await e.claimOne('q', { caps: CAPS }), BOOM, false)).status).toBe('failed');
@@ -148,15 +174,15 @@ test.describe('retention decides on the expire_at of the row it locked', () => {
       await e.putQueue('q', { retention_ms: WEEK });
       expect(await e.query('select ripresa_v1.resume($1) as s', [id])).toEqual([{ s: 'resumed' }]);
       expect(await e.complete(await e.claimOne('q', { caps: CAPS }), 'done')).toBe('ok');
-      expect(await e.query('select expire_at from ripresa.tasks where id = $1', [id])).toEqual([{ expire_at: new Date(MAX_TS) }]);
+      expect(await e.query('select expire_at from ripresa_test.tasks where id = $1', [id])).toEqual([{ expire_at: new Date(MAX_TS) }]);
       await gate.open();
       const [tick] = await settle(level, ticker, pending, TICK_SQL, []);
 
       expect(tick!.report.retention).toMatchObject({ deleted: 0, errors: 0 });
-      expect(await e.query('select state, expire_at from ripresa.tasks where id = $1', [id])).toEqual([
+      expect(await e.query('select state, expire_at from ripresa_test.tasks where id = $1', [id])).toEqual([
         { state: 'succeeded', expire_at: new Date(MAX_TS) },
       ]);
-      expect(await e.query('select reason from ripresa.tick_deferrals where job = 4 and task_id = $1', [id])).toEqual([]);
+      expect(await e.query('select 1 from ripresa.retention_deferred where task_id = $1', [id])).toEqual([]);
     });
   }
 });

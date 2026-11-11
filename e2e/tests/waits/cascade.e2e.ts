@@ -511,8 +511,16 @@ test.describe('the cancellation cascade', () => {
     expect((await e.task(grandchild)).state).toBe('cancelled');
     expect((await e.task(root)).state).toBe('succeeded');
   });
-  test.skip('until E17 B3: retention deletes finished tasks by the row-delete cursor: retention keeps a finished parent until the cascade has passed it', async ({ db }) => {
+  test('retention keeps a finished parent until the cascade has passed it', async ({ db }) => {
     const e = await Engine.open(db);
+    // E17: a retention fence settled at now first (a throwaway task, the tick that publishes the
+    // fence and the one that settles it), so the tasks finishing at this instant register themselves
+    // in the row-delete cursor's deferrals, which the next tick takes.
+    await e.putQueue('fence', { retention_ms: 0 });
+    await e.enqueue('fence', 'node', {});
+    expect(await e.complete(await e.claimOne('fence', { caps: NODE_CAPS }), null)).toBe('ok');
+    expect((await e.tick(60_000)).report.retention).toMatchObject({ fence_published: true });
+    expect((await e.tick(60_000)).report.retention).toMatchObject({ deleted: 1 });
     await e.putQueue('q', { retention_ms: 0 });
     const root = await e.enqueue('q', 'node', {});
     const r = await e.claimOne('q', { caps: NODE_CAPS });
