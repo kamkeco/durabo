@@ -24,8 +24,6 @@
     { "do": "tick" },
     { "do": "release_call", "runner": "A" },
     { "do": "await_handler", "runner": "A", "task": "t1", "attempt": 1, "outcome": "lease_lost" },
-    { "do": "advance_clock", "ms": 600000 },
-    { "do": "tick" },
     { "do": "await_state", "task": "t1", "state": "succeeded" }
   ],
   "expect": {

@@ -314,13 +314,18 @@ _FIX_READ_COMMITTED: Final = (
     " step changed the session's isolation level (SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL,"
     " or default_transaction_isolation without LOCAL); take that out of the migration, then run migrate() again"
 )
-_ENGINE_FUNCTION: Final = re.compile(r"PL/pgSQL function (?:ripresa\.)?(\w+)\(")
+# Only a schema-qualified frame is the engine's: every engine function runs with its own
+# ``search_path = pg_catalog, pg_temp``, so PostgreSQL names it ``ripresa.migrate_...(`` in the error's
+# context, while an application's function on the step's search path (``public.migrate_x()``) shows
+# unqualified and gets no engine advice (PY14-S1).
+_ENGINE_FUNCTION: Final = re.compile(r"PL/pgSQL function ripresa\.(\w+)\(")
 
 
 def _engine_call(exc: psycopg.Error) -> str | None:
     """The engine's function an error inside a step came out of, as the error's context names it
-    (the outermost of ``ripresa``'s): ``migrate_begin`` or a report (``migrate_done``,
-    ``migrate_cleaned``, ``migrate_started``); None for an error of the step's statement itself."""
+    (the outermost schema-qualified ``ripresa.`` frame): ``migrate_begin`` or a report (``migrate_done``,
+    ``migrate_cleaned``, ``migrate_started``); None for an error of the step's statement itself,
+    an application's own functions included, whatever their names."""
     try:
         context = exc.diag.context
     except BaseException:  # noqa: BLE001 - a broken error object names no function

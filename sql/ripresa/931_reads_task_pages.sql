@@ -5,7 +5,7 @@
 create view ripresa.cli_task_rows as
   select t.id, t.queue, t.task, t.state, t.handler_version, t.priority, t.run_at, t.claim_rank,
          t.enqueued_at, t.started_at, t.finished_at, t.epoch, t.failures, t.max_attempts,
-         t.cancel_requested, t.parent_id, t.error ->> 'type' as error_type, t.worker_id
+         t.cancel_requested, t.parent_id, t.error ->> 'type' as error_type, t.worker_id, t.losses
   from ripresa.tasks as t;
 
 -- The lowest UUIDv7 of the millisecond p_at falls in (ids are UUIDv7, their first 48 bits the
@@ -44,6 +44,7 @@ set enable_seqscan = off
 set enable_bitmapscan = off
 set enable_sort = off
 set enable_incremental_sort = off
+set plan_cache_mode = force_generic_plan
 as $$
 declare
   v_listing jsonb := jsonb_build_object('state', p_state, 'queue', p_queue, 'task', p_task);
@@ -249,7 +250,7 @@ begin
         'task_id', r.id, 'queue', r.queue, 'task', r.task, 'state', r.state, 'version', r.handler_version,
         'priority', r.priority, 'run_at', ripresa.iso(r.run_at), 'enqueued_at', ripresa.iso(r.enqueued_at),
         'started_at', ripresa.iso(r.started_at), 'finished_at', ripresa.iso(r.finished_at), 'epoch', r.epoch,
-        'failures', r.failures, 'max_attempts', r.max_attempts, 'cancel_requested', r.cancel_requested,
+        'failures', r.failures, 'max_attempts', r.max_attempts, 'losses', r.losses, 'cancel_requested', r.cancel_requested,
         'parent_id', r.parent_id, 'error_type', r.error_type);
       v_n := v_n + 1;
     end if;

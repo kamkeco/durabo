@@ -5,6 +5,7 @@
       "state": "succeeded",
       "epoch": 1,
       "failures": 0,
+      "losses": 0,
       "payload": null,
       "result": {"first":{"outcome":"value","value":{"n":1}},"second":{"outcome":"value","value":{"n":2}}},
       "error": null,

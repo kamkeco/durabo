@@ -39,8 +39,6 @@
     { "do": "continue", "runner": "A" },
     { "do": "await_handler", "runner": "A", "task": "t-return", "attempt": 1, "outcome": "lease_lost" },
     { "do": "await_handler", "runner": "A", "task": "t-raise", "attempt": 1, "outcome": "lease_lost" },
-    { "do": "advance_clock", "ms": 600000 },
-    { "do": "tick" },
     { "do": "await_state", "task": "t-return", "state": "succeeded" },
     { "do": "await_state", "task": "t-raise", "state": "succeeded" }
   ],

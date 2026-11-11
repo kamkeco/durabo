@@ -52,13 +52,15 @@ end $$;
 -- function's
 -- on_behalf_of option, else the session's ripresa.on_behalf_of setting (1–255 bytes), which also
 -- attributes actions without such an option, like put_queue. Details never hold payloads,
--- results, errors or checkpoint values (E20).
+-- results, errors or checkpoint values (E20). Returns the row's id, which cancel and resume keep
+-- as the task's current administrative event (tasks.audit_id).
 create function ripresa.audit(p_action text, p_task_id uuid, p_on_behalf_of text, p_details jsonb)
-returns void
+returns uuid
 language plpgsql
 as $$
 declare
   v_on_behalf_of text := p_on_behalf_of;
+  v_id uuid := ripresa.uuidv7();
 begin
   if v_on_behalf_of is null then
     v_on_behalf_of := nullif(current_setting('ripresa.on_behalf_of', true), '');
@@ -67,8 +69,9 @@ begin
     end if;
   end if;
   insert into ripresa.audit (id, at, actor, on_behalf_of, action, task_id, details)
-  values (ripresa.uuidv7(), ripresa.now(), session_user, v_on_behalf_of, p_action, p_task_id,
+  values (v_id, ripresa.now(), session_user, v_on_behalf_of, p_action, p_task_id,
           coalesce(p_details, '{}'));
+  return v_id;
 end $$;
 
 -- put_queue (100_queues.sql) changes queue settings; this trigger audits every change, so the
@@ -88,8 +91,8 @@ declare
 begin
   foreach v_setting in array array['paused', 'retention_ms', 'default_max_attempts', 'default_retry',
     'default_lease_ms', 'max_running', 'max_running_per_key', 'keep_slots', 'keep_slots_per_key',
-    'max_outstanding', 'rate_limit', 'rate_interval_ms', 'rate_burst', 'rate_limit_per_key',
-    'rate_interval_ms_per_key', 'rate_burst_per_key'] loop
+    'max_outstanding', 'default_max_losses', 'rate_limit', 'rate_interval_ms', 'rate_burst',
+    'rate_limit_per_key', 'rate_interval_ms_per_key', 'rate_burst_per_key'] loop
     if v_old -> v_setting is distinct from v_new -> v_setting then
       v_changes := v_changes || jsonb_build_object(v_setting,
         jsonb_build_object('from', v_old -> v_setting, 'to', v_new -> v_setting));
@@ -106,32 +109,36 @@ create trigger queues_audit_settings
   after update on ripresa.queues
   for each row when ((old.paused, old.retention_ms, old.default_max_attempts, old.default_retry,
                       old.default_lease_ms, old.max_running, old.max_running_per_key, old.keep_slots,
-                      old.keep_slots_per_key, old.max_outstanding, old.rate_limit, old.rate_interval_ms,
-                      old.rate_burst, old.rate_limit_per_key, old.rate_interval_ms_per_key, old.rate_burst_per_key)
+                      old.keep_slots_per_key, old.max_outstanding, old.default_max_losses, old.rate_limit,
+                      old.rate_interval_ms, old.rate_burst, old.rate_limit_per_key, old.rate_interval_ms_per_key,
+                      old.rate_burst_per_key)
                      is distinct from
                      (new.paused, new.retention_ms, new.default_max_attempts, new.default_retry,
                       new.default_lease_ms, new.max_running, new.max_running_per_key, new.keep_slots,
-                      new.keep_slots_per_key, new.max_outstanding, new.rate_limit, new.rate_interval_ms,
-                      new.rate_burst, new.rate_limit_per_key, new.rate_interval_ms_per_key, new.rate_burst_per_key))
+                      new.keep_slots_per_key, new.max_outstanding, new.default_max_losses, new.rate_limit,
+                      new.rate_interval_ms, new.rate_burst, new.rate_limit_per_key, new.rate_interval_ms_per_key,
+                      new.rate_burst_per_key))
   execute function ripresa.audit_queue_settings();
 
--- A task's status; no row when the task is unknown.
+-- A task's status; no row when the task is unknown. losses and max_losses are the recovery budget
+-- (revised OI-14): lost leases, which failures never counts.
 create function ripresa_v1.task(p_task_id uuid)
 returns table (
   task_id uuid, queue text, task text, state text, result jsonb, error jsonb, epoch bigint,
   failures int, max_attempts int, run_at timestamptz, enqueued_at timestamptz,
-  finished_at timestamptz, cancel_requested boolean)
+  finished_at timestamptz, cancel_requested boolean, losses int, max_losses int)
 language sql stable security definer
 set search_path = pg_catalog, ripresa, pg_temp
 as $$
   select t.id, t.queue, t.task, t.state, t.result, t.error, t.epoch, t.failures, t.max_attempts,
-         t.run_at, t.enqueued_at, t.finished_at, t.cancel_requested
+         t.run_at, t.enqueued_at, t.finished_at, t.cancel_requested, t.losses, t.max_losses
   from ripresa.tasks as t
   where t.id = p_task_id
 $$;
 
 -- Cancels a task: at once unless it's running, when its lease holder sees cancel_requested at its
--- next renewal. Quarantined tasks cancel at once too. Audited.
+-- next renewal. Quarantined tasks cancel at once too. Audited, the row the task's current
+-- administrative event (tasks.audit_id), set under the row lock.
 -- Options: on_behalf_of (who asked, 1–255 bytes), reason (1–1,000 bytes).
 -- Status: cancelled, cancel_requested, already_finished or not_found.
 create function ripresa_v1.cancel(p_task_id uuid, p_options jsonb default '{}')
@@ -147,6 +154,7 @@ declare
   v_reason text;
   v_task ripresa.tasks;
   v_status text;
+  v_audit_id uuid;
 begin
   if p_task_id is null then
     perform ripresa.invalid('task_id', 'must not be null');
@@ -169,26 +177,29 @@ begin
   if v_task.state in ('succeeded', 'failed', 'cancelled') then
     return 'already_finished';
   end if;
+  v_status := case when v_task.state = 'running' then 'cancel_requested' else 'cancelled' end;
+  v_audit_id := ripresa.audit('cancel', p_task_id, v_on_behalf_of,
+    jsonb_build_object('from', v_task.state, 'status', v_status, 'reason', v_reason));
+  -- The first request starts the clock of the enforced cancellation (E05, OI-7), from the fence
+  -- time after the lock; a repeated cancel or a renewal never postpones it.
+  perform ripresa.request_cancel(p_task_id, v_now);
   if v_task.state = 'running' then
-    -- The first request starts the clock of the enforced cancellation (E05, OI-7), from the fence
-    -- time after the lock; a repeated cancel or a renewal never postpones it.
-    perform ripresa.request_cancel(p_task_id, v_now);
-    v_status := 'cancel_requested';
+    update ripresa.tasks as t set audit_id = v_audit_id where t.id = p_task_id;
   else
-    perform ripresa.request_cancel(p_task_id, v_now);
     update ripresa.tasks as t set state = 'cancelled', entered_by = ripresa.entered_code('cancel'),
       entered_at = v_now, finished_at = v_now, rate_admitted = false,
-      expire_at = ripresa.add_ms(v_now, (select q.retention_ms from ripresa.queues as q where q.name = t.queue))
+      expire_at = ripresa.add_ms(v_now, (select q.retention_ms from ripresa.queues as q where q.name = t.queue)),
+      audit_id = v_audit_id
     where t.id = p_task_id;
-    v_status := 'cancelled';
   end if;
-  perform ripresa.audit('cancel', p_task_id, v_on_behalf_of,
-    jsonb_build_object('from', v_task.state, 'status', v_status, 'reason', v_reason));
   return v_status;
 end $$;
 
 -- Resumes a quarantined, failed or cancelled task: ready now, keeping its checkpoints, with a
--- fresh attempt budget (failures = 0) and no start or total deadline. Audited.
+-- fresh attempt budget and recovery budget (failures = losses = 0, reset_epoch = epoch; the epoch
+-- itself never goes back, revised OI-14) and no start or total deadline. Audited, with the counts
+-- it cleared and the epoch it reset at, the row the task's current administrative event
+-- (tasks.audit_id), set in the same update.
 -- Options: on_behalf_of (who asked, 1–255 bytes), reason (1–1,000 bytes).
 -- Status: resumed, not_resumable (another state) or not_found, as well for a task whose deletion
 -- retention began (tasks.deleting, 430_tick_retention.sql): part of its history is gone, so it is
@@ -206,6 +217,7 @@ declare
   v_on_behalf_of text;
   v_reason text;
   v_task ripresa.tasks;
+  v_audit_id uuid;
 begin
   if p_task_id is null then
     perform ripresa.invalid('task_id', 'must not be null');
@@ -229,17 +241,19 @@ begin
   end if;
   -- Ready from the fence clock, read once the row is locked (section 1).
   v_now := ripresa.fence_now();
+  -- Not the task's error: workers write it, and it may quote the payload.
+  v_audit_id := ripresa.audit('resume', p_task_id, v_on_behalf_of, jsonb_build_object(
+    'from', v_task.state, 'reason', v_reason, 'failures', v_task.failures, 'losses', v_task.losses,
+    'epoch', v_task.epoch));
   update ripresa.tasks as t set
     state = 'ready', entered_by = ripresa.entered_code('resume'), entered_at = v_now,
-    run_at = v_now, failures = 0, cancel_requested = false, result = null,
-    finished_at = null, expire_at = null, start_deadline_at = null, total_deadline_at = null
+    run_at = v_now, failures = 0, losses = 0, reset_epoch = t.epoch, cancel_requested = false, result = null,
+    finished_at = null, expire_at = null, start_deadline_at = null, total_deadline_at = null,
+    audit_id = v_audit_id
   where t.id = p_task_id;
   -- A resumed task holds its idempotency key again.
   update ripresa.idempotency_keys as k set expires_at = null
   where k.task_id = p_task_id and k.expires_at is not null;
-  -- Not the task's error: workers write it, and it may quote the payload.
-  perform ripresa.audit('resume', p_task_id, v_on_behalf_of, jsonb_build_object(
-    'from', v_task.state, 'reason', v_reason, 'failures', v_task.failures));
   return 'resumed';
 end $$;
 

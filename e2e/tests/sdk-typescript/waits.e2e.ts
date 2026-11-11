@@ -7,6 +7,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 import { expect } from '../../fixtures/index.ts';
 import type { TestDb } from '../../fixtures/db.ts';
@@ -15,6 +16,11 @@ import { attempts, enqueue, fxSummary, taskRow, taskState, test, waitForEffect }
 const lastJson = (stdout: string): unknown => JSON.parse(stdout.trim().split('\n').at(-1) ?? 'null');
 const PARENTS = ['--queues', 'waits', '--concurrency', '4'];
 const KIDS = ['--queues', 'kids', '--concurrency', '8'];
+/** Holds the worker's lease thread back from starting for `ms` (see e2e/workers/typescript/slow-keeper.ts). */
+const slowKeeper = (ms: number): Record<string, string> => ({
+  NODE_OPTIONS: `--import=${fileURLToPath(new URL('../../workers/typescript/slow-keeper.ts', import.meta.url))}`,
+  SLOW_KEEPER_MS: String(ms),
+});
 
 async function children(db: TestDb, parent: string): Promise<Array<{ id: string; n: number; state: string }>> {
   return db.query<{ id: string; n: number; state: string }>(
@@ -313,5 +319,16 @@ test.describe('typescript sdk: waits, mailboxes and child workflows (E06)', () =
     expect(await attempts(db, id)).toEqual([{ epoch: 1, outcome: 'waiting' }, { epoch: 2, outcome: 'succeeded' }]);
     expect(await fxSummary(fx, id)).toEqual({ 'before/done@1': 1, 'after/done@2': 1 });
     expect(await db.one('select count(*)::int as n, count(distinct child_id)::int as distinct_n from ripresa.wait_results where task_id = $1', [id])).toEqual({ n: 20, distinct_n: 20 });
+  });
+
+  // The stall behind the killed-worker test above (its 100 children stopped after exactly 24 = 8 * 2 + 8
+  // lease slots under load): handlers that finish before the lease thread confirms their slots leave the
+  // claim loop waiting with no free slot, and only a slot coming back may wake it. slow-keeper.ts holds
+  // the lease thread back so that every slot is pending at once, on any machine.
+  test('a lease thread slow to start: slots it returns later wake the claim loop, and every ready child runs', { timeout: 60_000 }, async ({ db, typescript }) => {
+    for (let n = 0; n < 40; n++) await enqueue(db, 'kids', 'kid', { n });
+    await typescript.worker(KIDS, { name: 'ts-kids-slow-keeper', env: slowKeeper(1500) });
+    const succeeded = async () => (await db.one<{ n: number }>("select count(*)::int as n from ripresa.tasks where queue = 'kids' and state = 'succeeded'")).n;
+    await expect.poll(succeeded, { timeout: 15_000, interval: 250 }).toBe(40);
   });
 });

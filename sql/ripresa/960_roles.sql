@@ -82,6 +82,11 @@ from (values
   ('administrator', 'drain_version(text,text,integer,jsonb)'),                           -- E11
   ('administrator', 'undrain_version(text,text,integer,jsonb)'),                         -- E11
   ('administrator', 'drain_status(text,text,integer)'),                                  -- E11
+  -- E11: the version inventory is an operator read, of counts and ids, without values.
+  ('observer,administrator', 'version_inventory(text,integer,jsonb,integer)'),           -- E11
+  -- E11: the export returns payloads, values and results: the observer's, never the
+  -- administrator's alone (operators act on tasks without reading the data in them).
+  ('observer', 'export_page(jsonb,jsonb,integer)'),                                       -- E11
   -- Administrators.
   ('administrator', 'resume(uuid,jsonb)'),
   -- A finished task run again as a new one (CLI slice 6, item 10): an operator's, audited.
@@ -127,6 +132,8 @@ from (values
   -- E18 (observability): the scrape and the demand read are an observer's (decided).
   ('observer,administrator', 'metrics(text,boolean,boolean)'),
   ('observer,administrator', 'demand(text,integer)'),
+  -- E18 round 2: the verdict on one task is an observer's read (design Part 4, Q1).
+  ('observer,administrator', 'explain(uuid)'),
   ('administrator', 'recount_metrics(text,jsonb)'),
   -- doctor's check of the caller's own privileges against this map: every role that connects.
   ('producer,worker,observer,administrator', 'role_map()')

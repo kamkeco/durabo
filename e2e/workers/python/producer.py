@@ -415,6 +415,10 @@ async def api() -> dict[str, Any]:
     out["cancel"] = await parked.cancel()
     info = await parked.info()
     out["cancelled_state"] = info.state if info else None
+    # Both budgets, as TaskInfo reports them (the recovery budget, revised OI-14).
+    out["counters"] = (
+        {k: getattr(info, k) for k in ("failures", "max_attempts", "losses", "max_losses")} if info else None
+    )
     try:
         await parked.result(timeout=5)
     except ripresa.TaskCancelled:
