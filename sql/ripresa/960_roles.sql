@@ -90,6 +90,12 @@ from (values
   ('producer,worker,observer', 'watch_stream(uuid,integer)'),                            -- E22
   -- E22: an approval's decision, audited: an application's approval endpoint or an operator.
   ('producer,administrator', 'decide(uuid,text,text,jsonb)'),                            -- E22
+  -- E22's budgets: a key budget is an application's or an operator's (audited); reservations and
+  -- settlements are lease-owned; the status is numbers, an observer's and an operator's read.
+  ('producer,administrator', 'put_budget(text,text,jsonb)'),                             -- E22
+  ('worker', 'budget_reserve(uuid,bigint,uuid,integer,jsonb,text[])'),                   -- E22
+  ('worker', 'budget_settle(uuid,bigint,uuid,integer,jsonb)'),                           -- E22
+  ('observer,administrator', 'budget_status(text)'),                                     -- E22
   -- E11: draining a version, undoing it and its report are an operator's, audited.
   ('administrator', 'drain_version(text,text,integer,jsonb)'),                           -- E11
   ('administrator', 'undrain_version(text,text,integer,jsonb)'),                         -- E11

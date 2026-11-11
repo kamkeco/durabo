@@ -1208,9 +1208,9 @@ and `otelSpanID` (with `otelTraceSampled` false for a non-recording one), as [ob
 
 ## Durable AI agents (E22)
 
-> **Built (Engines A and B): "Positions under the row lock", "Message logs", "Reserved topics",
-> "Streams" and "Approvals".** Budgets and the SDK rules are still a **draft**, from E22's design
-> round 3 (2026-11-07), for Engine C and the SDK rounds. Retention and `purge` delete a finished
+> **Built (Engines A, B and C): "Positions under the row lock", "Message logs", "Reserved topics",
+> "Streams", "Approvals" and "Budgets" (`340_budgets.sql`).** The SDK rules are still a **draft**,
+> from E22's design round 3 (2026-11-07), for the SDK rounds (1.1). Retention and `purge` delete a finished
 > task's logs and stream with the rest of its history (section 8, **Retention**), in every place
 > of the history layout (**In the history layout**, below). Design,
 > alternatives and measurements: [agents](agents.md); decisions: ADR 0013; models:
@@ -1346,10 +1346,19 @@ currency, created_at, updated_at)`: `scope` `task`, `tree` (the root's: every de
 no reservation takes `spent + reserved` past `budget_limit`, and only a settled overrun or an
 administrator's lower limit leaves it past.
 `ripresa.budget_holds (task_id, seq, budget_id, epoch, amount)`. Enqueue and spawn take the option
-`budgets` (`[{"scope": "task" | "tree", "unit", "limit"}]`). Whatever ends an attempt charges
-every hold of its epoch in full, summed by budget, the budgets locked in id order, in that
-transaction (a trigger, `WHEN` the task's `budget_held` flag is set). A key budget is never
-deleted with a task.
+`budgets` (`[{"scope": "task" | "tree", "unit", "limit"}]`, at most one a scope and unit; `tree`
+only at enqueue, a child's tree budget being its root's), inserted with the task row the call
+creates and only then: a repeat answered by an idempotency key creates none, and nothing creates a
+task or tree budget later, so a final task never gains one (E17's handoff). Whatever ends an
+attempt (a completion, a failure, a release, a suspension, a cancellation, `continue_as_new`,
+`tick`'s reaping of an expired lease) charges every hold of its epoch in full, summed by budget,
+the budgets locked in id order, in that transaction (a `BEFORE` trigger, `WHEN` the task's
+`budget_held` flag is set). A task owning a task or tree budget (`ripresa.tasks.budget_owner`, set
+by that enqueue) leaves by the row-delete cursor (`row_delete`) and pins its bucket
+(`ripresa.budget_owners`) until the cursor's batch, or `purge`, deletes it with its budgets; a
+keep-move carries the pin and Resume deletes it. A key budget is never deleted with a task.
+`task_detail` shows a task's budgets and its root's tree budgets (`budgets`: scope, unit, limit,
+spent, reserved, overrun, currency).
 
 | Function | Returns |
 |---|---|

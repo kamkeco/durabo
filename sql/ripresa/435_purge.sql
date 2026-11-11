@@ -74,6 +74,12 @@ begin
     v_n := v_n + (select count(*) from (select 1 from ripresa.stream_heads as h where h.task_id = p_task_id
                                         limit p_limit - v_n) as x);
   end if;
+  -- E22's budgets the task owns (at most 8) and their pin, which purge_finished deletes with it
+  -- (340_budgets.sql), so a batch's rows count them (rule f).
+  if v_n < p_limit then
+    v_n := v_n + (select count(*) + case when count(*) > 0 then 1 else 0 end
+                  from (select 1 from ripresa.budgets as b where b.owner = p_task_id limit 8) as x);
+  end if;
   -- E22's members' finished twins (E17's layout): the rows, then the heads, moved whole.
   if v_n < p_limit then
     v_n := v_n + (select count(*) from (select 1 from ripresa.finished_log_entries as e where e.task_id = p_task_id
@@ -321,6 +327,12 @@ begin
   where o.ctid = any (array(
     select x.ctid from unnest(v_buckets, v_gone) as u(b, i)
     cross join lateral (select o2.ctid from ripresa.budget_owners as o2 where o2.bucket = u.b and o2.task_id = u.i offset 0) as x));
+  -- E22's budgets the deleted tasks owned (task, and tree for a root: 340_budgets.sql), with their
+  -- pins above, each a probe of budgets_owner; key budgets are shared and stay. A root goes only
+  -- after its descendants (the keep rule), so no hold names a tree budget deleted here.
+  delete from ripresa.budgets as b
+  where b.id = any (array(select x.id from unnest(v_gone) as g(id)
+                          cross join lateral (select x.id from ripresa.budgets as x where x.owner = g.id offset 0) as x));
   -- The mark (B4-R3): a task whose history went in part and whose row stays.
   v_hit := array(select distinct h from unnest(v_hit) as h where h <> all (v_gone));
   if cardinality(v_hit) > 0 then

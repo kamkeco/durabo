@@ -302,7 +302,9 @@ begin
     'attempts', ripresa.cli_detail_attempts(t.id, v_bucket, v_from),
     'checkpoints', ripresa.cli_detail_checkpoints(t.id, v_bucket, v_from),
     'patches', ripresa.cli_detail_patches(t.id, v_bucket, v_from),
-    'audit', ripresa.cli_detail_audit(t.id))
+    'audit', ripresa.cli_detail_audit(t.id),
+    -- E22's budgets (340_budgets.sql): the task's own and its root's tree budgets, numbers only.
+    'budgets', ripresa.task_budgets(t.id, t.root_id))
     || case when has_function_privilege(session_user, 'ripresa_v1.task(uuid)', 'execute')
             then jsonb_build_object('result', t.result) else '{}'::jsonb end;
 end $$;

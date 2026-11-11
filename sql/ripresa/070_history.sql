@@ -738,7 +738,11 @@ begin
   select q.retention_ms, ripresa.add_ms(p_at, q.retention_ms) as e into v_q
   from ripresa.queues as q where q.name = p_queue;
   o_fixed := 2 + case when p_idempotent then 1 else 0 end + case when p_cascade then 1 else 0 end;
-  if v_q.e is null or not exists (
+  if ripresa.budget_owner(p_id) then
+    -- A budget owner (E22, 340_budgets.sql) is always row_delete: its due entry, the registration
+    -- and its pin (budget_owners).
+    o_fixed := o_fixed + 3;
+  elsif v_q.e is null or not exists (
        select 1 from (select x.lo, x.hi from ripresa.history_buckets as x
                       where x.state = 'open' and x.hi > v_q.e order by x.hi limit 1) as b
        where b.lo <= v_q.e and b.hi > v_q.e + interval '1 hour'
@@ -789,6 +793,7 @@ declare
   v_retention_ms bigint;
   v_route record;
   v_row_delete boolean;
+  v_owner boolean;
   v_fence timestamptz;
   v_signal bigint;
   v_pending boolean := false;
@@ -810,6 +815,12 @@ begin
   -- B, "Retention per queue inside a bucket": it leaves by the cursor when its bucket ends more
   -- than its queue's own width after its expiry; an overflow task always does.
   v_row_delete := v_route.o_bucket = 0 or v_route.o_hi - v_task.expire_at > ripresa.history_queue_width(v_retention_ms);
+  -- A task owning a task or tree budget (E22, 340_budgets.sql) leaves by the cursor too, whose batch
+  -- deletes its budgets with it (B, "History tables are a list": budgets; decision 11), and pins its
+  -- bucket until then (B, "The owner's pin": budget_owners). Its row says so (budget_owner, set by
+  -- the enqueue that created them), so no other task pays a probe.
+  v_owner := v_task.budget_owner;
+  v_row_delete := v_row_delete or v_owner;
   if v_row_delete then
     insert into ripresa.retention_due (expire_at, task_id) values (v_task.expire_at, p_id) on conflict do nothing;
     -- The registration (B, "The horizon").
@@ -821,7 +832,11 @@ begin
       on conflict (task_id) do update set recheck_at = least(ripresa.retention_deferred.recheck_at, excluded.recheck_at);
     end if;
   end if;
-  -- task and tree budgets' pins (budget_owners) come with E22's budgets, which don't exist yet.
+  -- The owner's pin, in the transaction that inserts it into its bucket; none for the overflow table,
+  -- which nothing drops.
+  if v_owner and v_route.o_bucket > 0 then
+    insert into ripresa.budget_owners (bucket, task_id) values (v_route.o_bucket, p_id) on conflict do nothing;
+  end if;
   perform ripresa.history_moving(p_id, case when v_route.o_bucket > 0 then v_route.o_bucket_at end);
   -- An overflow task's history stays in the live tables (B, round 4).
   if v_route.o_bucket > 0 then

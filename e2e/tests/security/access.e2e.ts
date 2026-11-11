@@ -115,6 +115,12 @@ const MATRIX: Record<string, Role[]> = {
   'stream_channel(uuid)': ['producer', 'worker', 'observer'],
   'watch_stream(uuid,integer)': ['producer', 'worker', 'observer'],
   'decide(uuid,text,text,jsonb)': ['producer', 'administrator'],
+  // E22's budgets: a key budget an application's or an operator's; reserving and settling
+  // lease-owned; the status numbers, read by a dashboard and an operator.
+  'put_budget(text,text,jsonb)': ['producer', 'administrator'],
+  'budget_reserve(uuid,bigint,uuid,integer,jsonb,text[])': ['worker'],
+  'budget_settle(uuid,bigint,uuid,integer,jsonb)': ['worker'],
+  'budget_status(text)': ['observer', 'administrator'],
   // The version inventory is an operator read: counts and ids, no values.
   'version_inventory(text,integer,jsonb,integer)': ['observer', 'administrator'],
   // The export returns payloads, values and results: the observer's, never the administrator's alone.

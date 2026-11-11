@@ -8,7 +8,7 @@ create type ripresa.enqueue_request as (
   queue text, task text, payload jsonb, run_at timestamptz, priority int, max_attempts int,
   retry jsonb, handler_version int, idempotency_key text, headers jsonb,
   start_ms bigint, run_ms bigint, total_ms bigint, progress_ms bigint, notify_result boolean,
-  concurrency_key text);
+  concurrency_key text, budgets jsonb);
 
 -- Validates and normalizes one task to enqueue, without locking, reading or writing any table.
 -- p_field prefixes field names in errors ('' or 'items[3].').
@@ -33,7 +33,7 @@ begin
   r.notify_result := false;
   v_opts := ripresa.check_options(p_field || 'options', p_options, array[
     'run_at', 'delay_ms', 'priority', 'max_attempts', 'retry', 'handler_version',
-    'idempotency_key', 'headers', 'deadlines', 'notify_result', 'concurrency_key']);
+    'idempotency_key', 'headers', 'deadlines', 'notify_result', 'concurrency_key', 'budgets']);
 
   if ripresa.opt(v_opts, 'run_at') is not null and ripresa.opt(v_opts, 'delay_ms') is not null then
     perform ripresa.invalid(p_field || 'options', 'set run_at or delay_ms, not both');
@@ -87,6 +87,11 @@ begin
   v := ripresa.opt(v_opts, 'concurrency_key');
   if v is not null then
     r.concurrency_key := ripresa.json_text(p_field || 'options.concurrency_key', v, 255);
+  end if;
+  -- The task's own and its tree's budgets (E22, 340_budgets.sql), created with it.
+  v := ripresa.opt(v_opts, 'budgets');
+  if v is not null then
+    r.budgets := ripresa.check_budgets_option(p_field || 'options.budgets', v, true);
   end if;
   v := ripresa.opt(v_opts, 'deadlines');
   if v is not null then
@@ -188,7 +193,7 @@ begin
     id, queue, task, state, priority, run_at, handler_version, payload, headers,
     idempotency_key, max_attempts, retry, enqueued_at, start_deadline_at, total_deadline_at,
     run_ms, progress_ms, root_id, notify_result, flow_key, held_by, counted, entered_by, entered_at,
-    max_losses)
+    max_losses, budget_owner)
   values (
     v_id, r.queue, r.task,
     case when r.run_at > p_now then 'scheduled' when v_held_by is not null then 'held' else 'ready' end,
@@ -200,7 +205,14 @@ begin
     r.run_ms, r.progress_ms, v_id, coalesce(r.notify_result, false), r.concurrency_key, v_held_by,
     v_queue.max_outstanding is not null, ripresa.entered_code('create'), p_now,
     -- The recovery budget, snapshotted from the queue (revised OI-14).
-    v_queue.default_max_losses);
+    v_queue.default_max_losses,
+    -- Whether it owns task or tree budgets (E22, 340_budgets.sql: its final transition's pin).
+    r.budgets is not null);
+  -- Its budgets, only with the row this call inserts: an idempotent repeat returned above with none
+  -- (E22, 340_budgets.sql: task and tree budgets exist only from their task's enqueue or spawn).
+  if r.budgets is not null then
+    perform ripresa.budgets_create(v_id, r.budgets, p_now);
+  end if;
   o_task_id := v_id;
   o_created := true;
 end $$;
