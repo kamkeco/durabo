@@ -1,7 +1,10 @@
 """``python -m ripresa migrate [DSN]``: the migration loop (core contract, "Upgrades and history
 (E17)") from the command line, as ``App.migrate`` runs it: installs the engine into a database
 without it, then runs the bundle's migrations the database hasn't. ``--dry-run`` says what a run
-would do and writes nothing. ``--json`` prints the result, or the error, as one JSON object."""
+would do and writes nothing. ``--json`` prints the result, or the error, as one JSON object.
+
+``python -m ripresa replay --app module:app --histories FILE``: the application's handlers against
+histories ``ripresa export`` wrote, with no database (``ripresa._replay``)."""
 
 from __future__ import annotations
 
@@ -41,8 +44,14 @@ def describe(result: MigrateResult) -> list[str]:
 
 
 def main(argv: list[str] | None = None) -> int:
+    given = sys.argv[1:] if argv is None else argv
+    if given[:1] == ["replay"]:
+        from ._replay import main as replay
+
+        return replay(given[1:])
     parser = argparse.ArgumentParser(prog="python -m ripresa")
     commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("replay", help="replay exported histories against the application's handlers", add_help=False)
     migrate = commands.add_parser("migrate", help="install the engine if absent, and run the bundle's migrations")
     migrate.add_argument("dsn", nargs="?", help="as the owner of Ripresa's schemas (default: RIPRESA_DSN)")
     migrate.add_argument("--role", help="SET ROLE to this role, the owner, after connecting as a member of it")
@@ -56,7 +65,7 @@ def main(argv: list[str] | None = None) -> int:
     migrate.add_argument("--bundle", help="the bundle file (default: the package's)")
     migrate.add_argument("--sql-dir", help="the install files (default: RIPRESA_SQL_DIR or the package's)")
     migrate.add_argument("--json", action="store_true", help="print the result or the error as one JSON object")
-    args = parser.parse_args(argv)
+    args = parser.parse_args(given)
     enable_logging()
     try:
         result = App(args.dsn, sql_dir=args.sql_dir).sync.migrate(

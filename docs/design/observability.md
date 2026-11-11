@@ -1327,19 +1327,26 @@ user code under the lease-deadline rule, as `Lease.log` tracks them today.
 
 **SDK metrics** (OpenTelemetry names; a Prometheus exporter adds the unit suffix):
 `ripresa.client.operation.duration`, `ripresa.step.duration`, `ripresa.worker.slots.used`,
-`ripresa.worker.slots.limit`, `ripresa.worker.ready`, `ripresa.tick.duration` (2.6).
+`ripresa.worker.slots.limit`, `ripresa.worker.ready`, `ripresa.tick.duration`,
+`ripresa.client.trace_context.dropped` (2.6).
 
 **Span names:** `send {queue}`, `process {queue}`, `step {name}`, `sleep {name}`, `receive {name}`,
 `wait {name}`, `transaction {name}`, `message {name}` (E06's durable `send`, renamed so it can't be
-read as an enqueue to a queue of that name).
+read as an enqueue to a queue of that name). Two names drop their suffix: a batch whose tasks don't
+share one queue is `send` alone (2.6, "Batches"), and a `receive` or a durable `send` whose name is
+its topic (the default when the caller names none) is `receive` or `message` alone, since a topic
+may carry business identifiers and is never a span name (2.6); the topic stays in
+`ripresa.wait.topic`.
 
 **Attribute keys:** `messaging.system`, `messaging.destination.name`, `messaging.operation.type`,
 `messaging.operation.name`, `messaging.message.id`, `messaging.batch.message_count`, `error.type`,
 `exception.type` (on the `exception` event, alone); `ripresa.error.code`;
 `ripresa.task.id`, `.name`, `.version`, `.epoch`, `.run`, `.failures`; `ripresa.worker.id`;
-`ripresa.attempt.outcome`; `ripresa.enqueue.outcome`; `ripresa.step.seq`, `.replayed`, `.retry`,
+`ripresa.attempt.outcome`; `ripresa.enqueue.outcome`, and on a batch's span its counts
+`ripresa.enqueue.created` and `ripresa.enqueue.existing`; `ripresa.step.seq`, `.replayed`, `.retry`,
 `.kind`, `.outcome`; `ripresa.sleep.wake_at`; `ripresa.wait.topic`, `.mode`, `.children`,
-`.deadline_at`, `.outcome`; `ripresa.transaction.isolation`, `.outcome`; `ripresa.operation`.
+`.deadline_at`, `.outcome`; `ripresa.transaction.isolation`, `.outcome`; `ripresa.operation`;
+`ripresa.header` (on `ripresa.client.trace_context.dropped`).
 **Log attributes:** 2.7's table. **`explain`:** 2.5's reason codes, fact names and action names.
 
 **How the policy covers them.** `docs/versioning.md` already covers "metric names, types, units and

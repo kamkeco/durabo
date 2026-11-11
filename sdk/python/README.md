@@ -672,6 +672,47 @@ app = ripresa.App(dsn, encryption=AesGcmSiv(keys, current="2026-11"))
 - **The format** is the core contract's section 6, item 22: a 1.0 promise, since encrypted data
   outlives a release. The TypeScript SDK adopts it in 1.1, to read and write the same values.
 
+## Changing workflow code
+
+Deployed code must replay the histories of the tasks it finds (docs/design/versioning.md; core
+contract, "Changing workflow code (E11)"). Every durable call takes the run's next sequence number in
+program order, and a replay checks each call's kind and name against its record: a reordered, renamed
+or removed step quarantines the task with exactly `{"type": "nondeterminism", "message", "seq",
+"replayed": {"kind", "name"}, "recorded": {"kind", "name"}}` (`{"kind": "return"}` for a handler that
+returned with recorded operations left), never running it down another path.
+
+- **`ctx.patched("change-id")`**, synchronous on both contexts, for a change made in place:
+  `if ctx.patched("charge-in-cents"): <new code> else: <old code>`. A task that had already passed
+  that point when the change was deployed answers `False` on every replay and keeps the old path; a
+  new one, or one that hadn't reached it, answers `True`, and the SDK records the change for the run
+  before its next durable call, so its replays answer `True` too. A patch takes no sequence number,
+  so patches can be added, nested and retired freely: retire one by deleting the call and the old
+  branch once no live task can still need the old path, and never reuse an id. The id follows the
+  queue-name rule (ids starting `ripresa:` are the SDK's); like every durable call it is refused inside
+  a step's function. A run holds at most 1,000 patches (`TaskBound`, bound `patches`).
+- **Versions.** `@app.task("checkout", version=2)` beside version 1's handler: one worker serves both,
+  each claim running the handler of the claimed task's version. A handle enqueues its own version;
+  `app.tasks[name]` is the highest version registered, `app.task_versions` every one.
+- **Drains.** Once an administrator drains a version (`ripresa versions drain`), every enqueue,
+  `enqueue_many` (the whole batch), spawn and `continue_as_new` into it raises **`VersionDrained`**
+  (RP004), never retried; a repeated idempotency key still returns its task. A handler may catch it and
+  continue as new into another version. A spawn that raises it leaves its sequence number without a
+  record, so no durable call follows it in that attempt.
+- **Stored values** are plain JSON or a codec envelope at their top level, `{"$codec": "<name>/<version>",
+  "data": ...}`: the SDK writes plain JSON and escapes a value whose top level has a `$codec` member as
+  `{"$codec": "plain/1", "data": <value>}`, and reads `plain/1`; a value another codec wrote (or a
+  malformed envelope) quarantines its task as `undecodable_checkpoint`, naming the codec, never the
+  data (conformance/vectors/codec-envelopes.json).
+- **The offline replay.** Before a deploy, replay production's histories against the new code, with
+  no database: `ripresa export --live --out histories.jsonl` (the CLI), then
+  `python -m ripresa replay --app myproject.tasks:app --histories histories.jsonl`. Each task is
+  `compatible`, `diverged` (the seq, and what the code did there against what the history has),
+  `undecodable`, `raised` (the handler raised before the end of its history), `unserved` (no handler
+  for its version) or `skipped` (its lines are cut or don't match their `end` line's counts). Exit 0
+  when nothing diverged or was undecodable (with `--fail-on raised,unserved`, those too), 1 otherwise,
+  2 for a usage error; `--json` writes a line per task and a summary, `--workers N` deals the tasks
+  over N processes, `--task NAME` keeps one task's.
+
 ## Testing
 
 `ripresa.testing` is the testing kit: virtual time, an in-process worker, named fault points, a

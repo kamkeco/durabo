@@ -292,6 +292,61 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
+  # E11's CI job (epics/E11-changing-workflow-code.md, Done-when 3): a workload records 10,000
+  # histories, `ripresa export` writes them, and `python -m ripresa replay` passes a compatible change
+  # and flags a diverging one, with no engine connection (e2e/tests/versioning/replay-ci.e2e.ts; the
+  # default suite runs the same with 200 histories).
+  replay:
+    name: Offline replay (10,000 exported histories)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: ripresa
+          POSTGRES_PASSWORD: ripresa
+          POSTGRES_DB: ripresa
+        ports:
+          - 5432:5432
+        options: >-
+          --shm-size 256m
+          --health-cmd "pg_isready -U ripresa -d postgres"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
+    env:
+      RIPRESA_TEST_ADMIN_URL: postgres://ripresa:ripresa@127.0.0.1:5432/postgres
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Configure PostgreSQL like the dev database
+        env:
+          CONTAINER: ${{ job.services.postgres.id }}
+        run: .github/scripts/tune-postgres.sh "$CONTAINER"
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: '**/package-lock.json'
+      - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
+        with:
+          python-version: '3.13'
+      - name: Record, export and replay 10,000 histories
+        env:
+          RIPRESA_E2E_HEAVY: '1'
+        run: scripts/e2e.sh --workers 2 tests/versioning/replay-ci.e2e.ts
+      - name: Keep the test output
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: e2e-replay
+          path: e2e/.e2e/
+          include-hidden-files: true
+          if-no-files-found: ignore
+          retention-days: 7
+
   # The documentation site (E21): the strict, offline build of site/ and the docs tests, which run
   # every sample as its page has it, compare the outputs the pages show, and check every link to a
   # test. Any warning fails the build (mkdocs build --strict). Nothing is published.
@@ -443,7 +498,7 @@ jobs:
     if: always()
     # bench-gate isn't required until it has run green on GitHub once: its baseline was measured on
     # the dev machine's PostgreSQL 17 build (epics/STATUS.md, decisions).
-    needs: [lint, dco, e2e, cli, docs, tla-models, tla]
+    needs: [lint, dco, e2e, cli, replay, docs, tla-models, tla]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
