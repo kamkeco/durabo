@@ -193,7 +193,8 @@ end $$;
 
 -- Validates a schedule definition into a schedules row with the definition columns set:
 -- p_allowed lists the keys the caller accepts, p_field prefixes field names in errors, and with
--- p_timing_only the task fields may be absent (previews).
+-- p_timing_only the task fields may be absent and nothing is written (previews: a time zone found
+-- the slow way isn't added to ripresa.time_zones).
 create function ripresa.schedule_definition(
   p_field text, p_spec jsonb, p_allowed text[], p_timing_only boolean)
 returns ripresa.schedules
@@ -214,7 +215,7 @@ begin
   if v is not null and jsonb_typeof(v) <> 'string' then
     perform ripresa.invalid(p_field || '.time_zone', 'must be a string such as "Europe/Rome"');
   end if;
-  s.time_zone := ripresa.check_time_zone(p_field || '.time_zone', coalesce(v #>> '{}', 'UTC'));
+  s.time_zone := ripresa.check_time_zone(p_field || '.time_zone', coalesce(v #>> '{}', 'UTC'), not p_timing_only);
 
   if ripresa.opt(v_spec, 'cron') is not null and ripresa.opt(v_spec, 'every_ms') is not null then
     perform ripresa.invalid(p_field, 'set cron or every_ms, not both');

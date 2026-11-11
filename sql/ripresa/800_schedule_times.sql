@@ -26,7 +26,9 @@ insert into ripresa.time_zones (name)
 select z.name from pg_catalog.pg_timezone_names as z where ripresa.zone_name_allowed(z.name);
 
 -- A schedule's time zone: an IANA name, in any case, returned as the time-zone database spells it.
-create function ripresa.check_time_zone(p_field text, p_value text) returns text
+-- A name found the slow way is added to the list only with p_store: a preview (preview_schedule,
+-- which every role may call) writes nothing.
+create function ripresa.check_time_zone(p_field text, p_value text, p_store boolean default true) returns text
 language plpgsql
 as $$
 declare
@@ -38,7 +40,7 @@ begin
     where lower(z.name) = lower(p_value) and ripresa.zone_name_allowed(z.name)
     order by z.name = p_value desc
     limit 1;
-    if v_name is not null then
+    if v_name is not null and p_store then
       insert into ripresa.time_zones (name) values (v_name) on conflict do nothing;
     end if;
   end if;
