@@ -174,6 +174,18 @@ test('the logs check: an error the plan or a fault on that process explains is c
   expect(asked).toEqual([{ process: 'ts-worker#3', when: at, kinds: ['stop', 'blackhole', 'reset', 'locks'], lookbackMs: 20_000 }]);
   fleet2.onError({ process: 'ts-worker#4', at, sdk: 'ts', text: lost });
   expect(journal2.violations).toMatchObject([{ check: 'logs', message: 'ts-worker#4 logged an error no fault explains' }]);
+
+  // Every record a fault that holds a worker up explains, as the SDKs write them.
+  const explained = [
+    "2026-11-11T14:23:22.873Z ERROR ripresa.worker: task t (epoch 1): lease not renewed for 9.50 s and its handler still runs after the abort; exiting the process with status 70 (stuckHandler: 'exit') before another worker can take over",
+    "2026-11-11T14:54:57.638Z ERROR ripresa.worker: the process didn't exit with status 70 within 0 ms; killing it with SIGKILL, -7336 ms before its deadline",
+    '2026-11-11T14:54:57.638Z ERROR ripresa.worker: task t: could not report its outcome: Connection terminated unexpectedly; the lease will expire',
+    '2026-11-11T14:54:57.638Z ERROR ripresa.worker: task t failed (Error: x) and reporting it failed too: timeout; its lease will expire',
+    '2026-11-11T14:54:57.638Z ERROR ripresa.worker: task t: Connection terminated unexpectedly; its lease will expire',
+    '{"level": "CRITICAL", "message": "user code of task t still runs at its local lease deadline; ending the process (exit status 70) so that it can\'t act"}',
+  ];
+  for (const text of explained) fleet2.onError({ process: 'ts-worker#3', at, sdk: 'ts', text });
+  expect(journal2.violations).toHaveLength(1);
 });
 
 test('the fault scheduler says which faults struck a process when', async ({ db, invariants, network, python, typescript }) => {

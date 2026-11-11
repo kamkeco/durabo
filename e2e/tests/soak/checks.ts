@@ -90,9 +90,11 @@ export const EXPECTED_ERRORS: readonly ExpectedError[] = [
     why: "TypeScript's lease thread killing its own process (SIGKILL) when the exit it asked for hadn't happened by the lease deadline: after a stop past the deadline it wakes late, as the SDK's README says (Workers, exit statuses)",
   },
   {
-    pattern: /(could not report its outcome|and reporting it failed too|checkpointing its step failures failed).*(the|its) lease will (expire|run out)/s,
+    // Its outcome, its step failures or a call of the attempt (a page of history, say) failed on a
+    // connection the fault cut: "...; its lease will expire" (sdk/typescript/src/worker.ts).
+    pattern: /^\S+Z ERROR ripresa\.worker: task \S+(:| failed \(| \().*(the|its) lease will (expire|run out)/s,
     faults: RENEWAL_FAULTS,
-    why: "TypeScript's worker unable to write an attempt's outcome over connections a fault cut or held up: it lets the lease run out and the task is recovered (sdk/typescript/src/worker.ts)",
+    why: "TypeScript's worker unable to write an attempt's outcome, or to make a call of it, over connections a fault cut or held up: it lets the lease run out and the task is recovered (sdk/typescript/src/worker.ts)",
   },
   {
     pattern: /ending the process \(exit status 70\)/,
