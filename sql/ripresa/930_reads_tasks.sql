@@ -171,11 +171,13 @@ begin
 end $$;
 
 -- How many tasks are in each state, in one queue or in all, counting at most p_cap (1 to 10,000)
--- of each, within the call's budget (ripresa.cli_counts shares it: every state is counted to at
--- least 1,111, plus the entry that tells it has more); capped is true when the count stopped and
--- there are more. finished counts
--- succeeded, failed and cancelled tasks together, as tasks_finished holds them; failed and
--- cancelled are also counted alone.
+-- of each, within the call's budget (ripresa.cli_counts shares it: every live state is counted to
+-- at least 1,111, plus the entry that tells it has more); capped is true when the count stopped and
+-- there are more. finished counts succeeded, failed and cancelled tasks together, over both places
+-- (E17), in one pass on the three final states' shares (at least 3,333 entries; a queue's rows
+-- checked as they are read, as the running set's are); failed and cancelled are what that pass found
+-- of each: exact when it isn't capped, otherwise capped with no minimum of their own (L2-B2r; the
+-- coordinator's decision 2, B3 brief).
 create function ripresa_v1.task_counts(p_queue text default null, p_cap int default 10000)
 returns table (state text, count int, capped boolean)
 language plpgsql stable security definer

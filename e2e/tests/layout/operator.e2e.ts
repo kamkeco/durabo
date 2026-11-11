@@ -94,6 +94,36 @@ test.describe('operator reads over both places', () => {
     expect(inQ).toMatchObject({ finished: '3', cancelled: '0', ready: '1' });
   });
 
+  test('list_queues\' oldest_finished_at estimates a queue\'s moved tasks from the oldest held bucket, null only for a queue without finished tasks', async ({ db }) => {
+    const e = await Engine.open(db);
+    await buckets(e);
+    await e.putQueue('q', {});
+    await e.putQueue('r', {});
+    await e.enqueue('r', 'job', {});
+    const id = await e.enqueue('q', 'job', {});
+    expect(await e.complete(await e.claimOne('q', { caps: CAPS }), {})).toBe('ok');
+    expect((await place(e, id)).place).toBe('bucket');
+    const oldest = async () => Object.fromEntries((await e.one<{ p: { queues: Array<{ queue: string; oldest_finished_at: string | null }> } }>(
+      'select ripresa_v1.list_queues(null, 100, 1000) as p')).p.queues.map((q) => [q.queue, q.oldest_finished_at]));
+    // The oldest bucket neither retiring nor gone, less q's retention: no later than the task finished.
+    const { want, finished } = await e.one<{ want: string; finished: Date }>(
+      `select ripresa.iso(ripresa.add_ms(b.lo, -q.retention_ms)) as want, f.finished_at as finished
+       from ripresa.history_buckets as b, ripresa.queues as q, ripresa.finished as f
+       where b.state in ('open', 'closing', 'sealed') and q.name = 'q' and f.id = $1 order by b.lo limit 1`, [id]);
+    const before = await oldest();
+    expect(before).toEqual({ q: want, r: null });
+    expect(new Date(want).getTime()).toBeLessThanOrEqual(finished.getTime());
+    // The oldest held bucket retiring: the next one's start.
+    await e.query(`update ripresa.history_buckets set state = 'retiring' where id = (
+                     select id from ripresa.history_buckets where state = 'open' order by lo limit 1)`);
+    const next = (await e.one<{ w: string }>(`select ripresa.iso(ripresa.add_ms(b.lo, -q.retention_ms)) as w
+                     from ripresa.history_buckets as b, ripresa.queues as q
+                     where b.state = 'open' and q.name = 'q' order by b.lo limit 1`)).w;
+    expect((await oldest()).q).toBe(next);
+    expect(next > want).toBe(true);
+    await e.query("update ripresa.history_buckets set state = 'open' where state = 'retiring'");
+  });
+
   test('task_detail and find_tasks_by_key read a moved task: its attempts, checkpoints and deleting from its finished row', async ({ db }) => {
     const e = await Engine.open(db);
     await buckets(e);
