@@ -174,8 +174,9 @@ test.describe('typescript sdk: stuck handlers and late replies', () => {
   });
 
   test('a run with less than half its lease left when user code would start is dropped, not run', { timeout: 120_000 }, async ({ db, fx, sessions, typescript }) => {
-    // The prefetch waits on a lock (a slow read) while renewals wait on the task row (a hanging
-    // renew): when the prefetch returns, more than half the lease has passed without a renewal.
+    // The prefetch waits on a lock (a slow read) while another transaction holds the task row, so
+    // every renew answers busy: when the prefetch returns, more than half the lease has passed
+    // without a renewal.
     const reads = await sessions.open('reads');
     await reads.query('begin');
     await reads.query('lock table ripresa.checkpoints in access exclusive mode');

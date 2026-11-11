@@ -21,16 +21,30 @@ end $$;
 -- Locks the task row, then reads the fence clock, then the lease row, which it locks too (below).
 -- Returns that time (o_now), which the caller uses for everything it decides or records, and the
 -- task (o_task) when it is running under this epoch and token with a lease that expires after
--- o_now; o_task is NULL when the lease is lost.
+-- o_now; o_task is NULL when the lease is lost. With p_skip_locked (renew, E03) it never waits for
+-- the task row: a row another transaction holds is skipped, and o_busy is true when it exists (a
+-- task that doesn't is lost); o_task is then NULL and nothing is locked.
 create function ripresa.lock_lease(
-  p_task_id uuid, p_epoch bigint, p_lease_token uuid, out o_task ripresa.tasks, out o_now timestamptz)
+  p_task_id uuid, p_epoch bigint, p_lease_token uuid, p_skip_locked boolean default false,
+  out o_task ripresa.tasks, out o_now timestamptz, out o_busy boolean)
 language plpgsql
 as $$
 declare
   v_task ripresa.tasks;
   v_expires timestamptz;
 begin
-  select * into v_task from ripresa.tasks as t where t.id = p_task_id for no key update;
+  o_busy := false;
+  if p_skip_locked then
+    select * into v_task from ripresa.tasks as t where t.id = p_task_id for no key update skip locked;
+    if v_task.id is null then
+      -- Skipped or gone: a bare read tells them apart (a second probe only on this rare path).
+      o_busy := exists (select from ripresa.tasks as t where t.id = p_task_id);
+      o_now := ripresa.fence_now();
+      return;
+    end if;
+  else
+    select * into v_task from ripresa.tasks as t where t.id = p_task_id for no key update;
+  end if;
   -- Read after the lock: a call that waited for the row sees the time it got it, so a lease that
   -- expired meanwhile stays expired.
   o_now := ripresa.fence_now();
@@ -41,7 +55,7 @@ begin
     return;
   end if;
   -- Whoever writes a lease row holds the task row lock first, as this function now does, so the
-  -- lease row's lock never waits. It is taken because a renewal changes only the lease row, and can
+  -- lease row's lock never waits for engine code (renew's skip included). It is taken because a renewal changes only the lease row, and can
   -- shorten the lease: under REPEATABLE READ or SERIALIZABLE a bare read would see the expiry as of
   -- the transaction's snapshot, and a lease shortened and expired since would pass. FOR SHARE makes
   -- a row changed after the snapshot raise 40001 instead (contract section 3, "Snapshots"); FOR KEY
@@ -158,10 +172,10 @@ end $$;
 
 -- Extends every lease in p_leases ([{"task_id", "epoch", "lease_token"}], at most 1,000) to
 -- p_lease_ms from the fence clock read after each row's lock. Rows are locked, and returned, in
--- descending task_id order: a child's final transition (E06) locks the child and then its parent,
--- and a child's UUIDv7 usually sorts after its parent's, since it's made later, so the two orders
--- usually agree. Ids made in the same millisecond sort at random, so renew can still deadlock with
--- such a transition; that 40P01 is retried (contract section 3). Status: ok, lost, or
+-- descending task_id order. Renew never waits for a task row (E03): one another transaction holds
+-- is skipped and answered 'busy' (not renewed, nothing changed; the SDK keeps the lease and asks
+-- again at its next renewal), so renew can't deadlock with a child's final transition (E06), which
+-- locks the child and then its parent, whatever order their ids sort in. Status: ok, lost, busy, or
 -- cancel_requested (renewed, but the handler should stop and call acknowledge_cancel).
 create function ripresa_v1.renew(p_worker_id uuid, p_leases jsonb, p_lease_ms int)
 returns table (task_id uuid, status text, lease_expires_at timestamptz)
@@ -209,10 +223,13 @@ begin
     select l.id, l.epoch, l.token from unnest(v_ids, v_epochs, v_tokens) as l(id, epoch, token)
     order by l.id desc
   loop
-    v_lock := ripresa.lock_lease(r.id, r.epoch, r.token);
+    v_lock := ripresa.lock_lease(r.id, r.epoch, r.token, true);
     v_task := v_lock.o_task;
     task_id := r.id;
-    if v_task.id is null then
+    if v_lock.o_busy then
+      status := 'busy';
+      lease_expires_at := null;
+    elsif v_task.id is null then
       status := 'lost';
       lease_expires_at := null;
     else
