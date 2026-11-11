@@ -8,6 +8,8 @@ import { Engine, LEASE_OWNED, type Lease, lost, pause, snapshot, waitUntilBlocke
 
 test.describe('fence clock', () => {
   for (const [name, call] of LEASE_OWNED) {
+    // renew never waits for the row (E03; fencing.e2e.ts, "renew never waits ...").
+    if (name === 'renew') continue;
     test(`${name} that waited for the row while its lease expired changes nothing, before any tick`, async ({ db }) => {
       const e = await Engine.openRealClock(db);
       const holder = await Engine.openRealClock(db);
@@ -71,11 +73,12 @@ test.describe('fence clock', () => {
         [id],
       );
 
-    // renew: the new expiry counts from the lock, not from the statement's start.
+    // renew doesn't wait for the row (E03): it answers busy and changes nothing.
     let l = await claimed();
-    const renewed = await stalled(l.id, () => e.renew([l], 10_000));
-    expect(renewed.result[0]?.status).toBe('ok');
-    expect(renewed.result[0]?.lease_expires_at?.getTime()).toBeGreaterThanOrEqual(renewed.released + 10_000);
+    await holder.query('begin');
+    await holder.query('select 1 from ripresa.tasks where id = $1 for update', [l.id]);
+    expect((await e.renew([l], 10_000)).map((r) => [r.status, r.lease_expires_at])).toEqual([['busy', null]]);
+    await holder.query('commit');
 
     // fail: retry_at, and the attempt's end.
     l = await claimed();

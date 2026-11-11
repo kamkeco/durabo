@@ -520,6 +520,9 @@ export class SqlRunner {
       r.abort.abort(new Stop('lease_lost'));
       return;
     }
+    // busy: another transaction holds the task's row, and renew didn't wait for it (E03). Not a
+    // renewal: the lease is kept, and the next pass asks again.
+    if (status === 'busy') return;
     r.renewedAt = sentAt; // measured from when the renewal was sent
     if (status === 'cancel_requested') r.abort.abort(new Stop('cancelled'));
   }
