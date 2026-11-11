@@ -190,10 +190,15 @@ create function ripresa.history_cap() returns int
 language sql stable
 as $$ select greatest((current_setting('max_locks_per_transaction')::int - 16 - 29) / 3, 3) $$;
 
--- The longest retention any queue has, or the default's (7 days) when that is longer.
+-- The longest retention any queue has, or the default's (7 days) when that is longer: one probe of
+-- the end of queues_retention (440), ORDER BY ... LIMIT 1 (rule g; tick's bucket job asks it every
+-- call, and max() was planned on 15 and 16 as an aggregate over a full index-only scan of queues).
 create function ripresa.history_longest_ms() returns bigint
 language sql stable
-as $$ select greatest(coalesce(max(q.retention_ms), 0), 604800000) from ripresa.queues as q $$;
+as $$
+  select greatest(coalesce((select q.retention_ms from ripresa.queues as q where q.retention_ms is not null
+                            order by q.retention_ms desc limit 1), 0), 604800000)
+$$;
 
 -- The bucket width: a day, widened until the longest retention plus two buckets fits the cap (B,
 -- "Recommendation"): 2 days for 7 days' retention at the default, 23 for 90.

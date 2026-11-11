@@ -140,9 +140,14 @@ begin
   v_hit := v_hit || v_more;
   -- The tasks with nothing left that names them; the side tables follow the rows the deletes
   -- returned, so a row the guard (finished_retention_guard, 500_waits.sql) keeps keeps them too.
+  -- Each of p_ids probed by its id in either finished table (rule g): purge_rows' `id = any
+  -- (p_ids)`, inlined here where only the id is read, was planned on 15 and 16 as a full index-only
+  -- scan of every partition's parent_id index, filtering on id (maintenance/plans, grown and shrunk).
   with gone as (
-    select f.id from ripresa.purge_rows(p_ids) as f
-    where (select 1 from ripresa.checkpoints as c where c.task_id = f.id limit 1) is null
+    select f.id from unnest(p_ids) as f(id)
+    where ((select 1 from ripresa.finished as y where y.id = f.id limit 1) is not null
+           or (select 1 from ripresa.finished_overflow as y where y.id = f.id limit 1) is not null)
+      and (select 1 from ripresa.checkpoints as c where c.task_id = f.id limit 1) is null
       and (select 1 from ripresa.attempts as a where a.task_id = f.id limit 1) is null
       and (select 1 from ripresa.messages as m where m.task_id = f.id limit 1) is null
       and (select 1 from ripresa.wait_results as r where r.task_id = f.id order by r.seq, r.idx limit 1) is null
