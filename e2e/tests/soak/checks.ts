@@ -26,6 +26,7 @@ import type { TestDb } from '../../fixtures/db.ts';
 import type { InvariantChecks } from '../../fixtures/invariants.ts';
 import { formatFailures } from '../../support/invariants.ts';
 import { sleep } from '../../support/wait.ts';
+import type { FaultKind } from './faults.ts';
 import type { ErrorLine, Fleet } from './fleet.ts';
 import type { Journal } from './journal.ts';
 
@@ -41,6 +42,8 @@ export interface ChecksOptions {
   /** A running task's lease, or a scheduled task's run_at, this far past is overdue. */
   readonly overdueMs: number;
   readonly maxConnections: number;
+  /** The workers' lease: a fault explains a record up to two leases after it. */
+  readonly leaseMs: number;
   /** Catalog invariants left out while the soak runs (I2 and I4 under clock jumps), with why. */
   readonly skipInvariants?: { readonly ids: readonly string[]; readonly why: string };
   /** The soak's queues, for recount_metrics. */
@@ -57,12 +60,33 @@ export const DEFAULT_CHECKS: Omit<ChecksOptions, 'queues'> = {
   logsEveryMs: 5_000,
   overdueMs: 60_000,
   maxConnections: 150,
+  leaseMs: 10_000,
 };
 
+/** Fault kinds that hold up a worker's renewals: its process stopped, its connections cut, or task rows it renews held by another session. */
+const RENEWAL_FAULTS: readonly FaultKind[] = ['stop', 'blackhole', 'reset', 'locks'];
+
+export interface ExpectedError {
+  readonly pattern: RegExp;
+  readonly why: string;
+  /** Expected only when one of these faults struck the process within two leases before the record; always when absent. */
+  readonly faults?: readonly FaultKind[];
+}
+
 /** Records at ERROR the plan or a fault explains: anything else in a log is a violation. */
-export const EXPECTED_ERRORS: readonly { readonly pattern: RegExp; readonly why: string }[] = [
+export const EXPECTED_ERRORS: readonly ExpectedError[] = [
   { pattern: /the program fails here/, why: "a program's `fail` operation (NonRetryable), or a kid planned to fail: the task fails for good, which both SDKs log at ERROR" },
   { pattern: /wait_cancelled|WaitCancelled/, why: 'a task resumed after a cancellation replays the wait that recorded it and fails for good (wait_cancelled), as the SDKs document' },
+  {
+    pattern: /lease not renewed for [\d.]+ s \(2\/3 of the lease\); aborting its handler/,
+    faults: RENEWAL_FAULTS,
+    why: "TypeScript's watchdog aborting a handler whose lease a fault kept from being renewed for 2/3 of the lease (a stop, a partition, a reset, rows held): the fencing working",
+  },
+  {
+    pattern: /ending the process \(exit status 70\)/,
+    faults: RENEWAL_FAULTS,
+    why: "the Python SDK's watchdog ending a worker whose user code still ran at its local lease deadline after a fault held its renewals up: the fencing working",
+  },
 ];
 
 /** Tables left out of the growth judgement: they grow by design, with the run. */
@@ -139,6 +163,8 @@ export class Checks {
   readonly #fleet: Fleet;
   readonly #journal: Journal;
   readonly #options: ChecksOptions;
+  /** Whether a fault of these kinds struck the process in the window (the fault scheduler's `struck`); none without one. */
+  readonly #struck: (process: string, at: number, kinds: readonly FaultKind[], lookbackMs: number) => boolean;
   readonly #stop = new AbortController();
   readonly #loops: Promise<void>[] = [];
   readonly runs: Record<string, CheckRun[]> = {};
@@ -148,8 +174,12 @@ export class Checks {
   #txAfter = 0;
   #catalogErrors = 0;
 
-  constructor(deps: { db: TestDb; invariants: InvariantChecks; fleet: Fleet; journal: Journal }, options: ChecksOptions) {
+  constructor(
+    deps: { db: TestDb; invariants: InvariantChecks; fleet: Fleet; journal: Journal; struck?: (process: string, at: number, kinds: readonly FaultKind[], lookbackMs: number) => boolean },
+    options: ChecksOptions,
+  ) {
     this.#db = deps.db;
+    this.#struck = deps.struck ?? (() => false);
     this.#invariants = deps.invariants;
     this.#fleet = deps.fleet;
     this.#journal = deps.journal;
@@ -329,7 +359,10 @@ export class Checks {
 
   /** Classifies one record at ERROR: expected (counted, by reason) or a violation. */
   #errorLine(line: ErrorLine): void {
-    const known = EXPECTED_ERRORS.find((e) => e.pattern.test(line.text));
+    const lookback = 2 * this.#options.leaseMs;
+    const known = EXPECTED_ERRORS.find(
+      (e) => e.pattern.test(line.text) && (e.faults === undefined || this.#struck(line.process, line.at, e.faults, lookback)),
+    );
     if (known !== undefined) {
       this.expected.set(known.why, (this.expected.get(known.why) ?? 0) + 1);
       this.#journal.count('log:expected-error');

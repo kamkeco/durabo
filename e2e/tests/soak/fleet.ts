@@ -35,11 +35,15 @@ export interface WorkerProc {
   readonly deploy: number;
   /** RIPRESA_FAULTS it was started with (Python), if any. */
   readonly faults?: string;
+  /** A stop fault (SIGSTOP) has struck it. */
+  stopped: boolean;
 }
 
 /** A log record at ERROR (or a Python traceback): the process, and the line. */
 export interface ErrorLine {
   readonly process: string;
+  /** When the process wrote it (epoch ms). */
+  readonly at: number;
   readonly sdk: Sdk | 'producer';
   readonly text: string;
 }
@@ -183,7 +187,7 @@ export class Fleet {
         if (line === undefined) continue;
         state.cursor = line.seq + 1;
         const pattern = state.sdk === 'py' || proc.name.startsWith('py-') ? PY_ERROR : TS_ERROR;
-        if (pattern.test(line.text)) this.onError({ process: proc.name, sdk: state.sdk, text: line.text.slice(0, 2_000) });
+        if (pattern.test(line.text)) this.onError({ process: proc.name, at: line.at, sdk: state.sdk, text: line.text.slice(0, 2_000) });
       }
       if (!proc.running && state.cursor >= proc.cursor) this.#scanned.delete(proc);
     }
@@ -231,7 +235,7 @@ export class Fleet {
       return;
     }
     const faults = 'RIPRESA_FAULTS' in env ? String((env as Record<string, string>).RIPRESA_FAULTS) : undefined;
-    const worker: WorkerProc = { name: proc.name, sdk, proc, proxy, deploy: this.#deploy, ...(faults === undefined ? {} : { faults }) };
+    const worker: WorkerProc = { name: proc.name, sdk, proc, proxy, deploy: this.#deploy, stopped: false, ...(faults === undefined ? {} : { faults }) };
     this.#workers.add(worker);
     this.#scanned.set(proc, { cursor: 0, sdk });
     this.#journal.count(`fleet:started:${sdk}`);
@@ -241,8 +245,13 @@ export class Fleet {
   #exited(worker: WorkerProc, status: { code: number | null; signal: NodeJS.Signals | null }): void {
     const how = status.signal ?? `exit ${status.code}`;
     this.#journal.count(`fleet:exit:${worker.sdk}:${how}`);
-    if (status.signal === null && !EXPECTED_CODES.has(status.code ?? -1) && !this.#stopping) {
-      this.onError({ process: worker.name, sdk: worker.sdk, text: `exited with status ${status.code}, which no fault explains` });
+    // The Python SDK's faulthandler backstop (sdk/python/src/ripresa/_lease.py): a process stopped
+    // past its local lease deadline wakes with the watchdog's exit (70) and the backstop's (status
+    // 1, a "Timeout (h:mm:ss)!" dump of every thread) both overdue, and either may end it first.
+    const backstop = status.code === 1 && worker.sdk === 'py' && worker.stopped && /^Timeout \(\d+:\d\d:\d\d/m.test(worker.proc.output('err'));
+    if (backstop) this.#journal.count('fleet:backstop-after-stop');
+    else if (status.signal === null && !EXPECTED_CODES.has(status.code ?? -1) && !this.#stopping) {
+      this.onError({ process: worker.name, at: Date.now(), sdk: worker.sdk, text: `exited with status ${status.code}, which no fault explains` });
     }
     this.#journal.note(`${worker.name} ${how}${worker.faults === undefined ? '' : ` (armed ${worker.faults})`}`);
     // A roll stops and replaces the workers it found itself.

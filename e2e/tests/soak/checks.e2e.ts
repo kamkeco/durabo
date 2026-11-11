@@ -8,6 +8,7 @@ import type { Network } from '../../fixtures/network.ts';
 import type { PythonScripts } from '../../fixtures/python.ts';
 import type { TypeScriptScripts } from '../../fixtures/typescript.ts';
 import { Checks, DEFAULT_CHECKS, GROWS_BY_DESIGN, judgeGrowth, type SizeSample } from './checks.ts';
+import { DEFAULT_RATES, FaultScheduler } from './faults.ts';
 import { Fleet } from './fleet.ts';
 import { Journal } from './journal.ts';
 import { setUp } from './workload.ts';
@@ -147,15 +148,47 @@ test('the catalog check: an invariant violated on the snapshot is a violation na
   expect(await quiet.catalog()).toBe(true);
 });
 
-test('the logs check: an error the plan explains is counted, any other is a violation', async ({ db, invariants, network, python, typescript }) => {
+test('the logs check: an error the plan or a fault on that process explains is counted, any other is a violation', async ({ db, invariants, network, python, typescript }) => {
   const deps = { invariants, network, python, typescript };
   const { checks: c, journal, fleet } = checks({ db, ...deps });
-  fleet.onError({ process: 'py-worker', sdk: 'py', text: '{"level": "ERROR", "message": "task x failed for good on attempt 1: ... NonRetryable: the program fails here"}' });
+  const at = Date.now();
+  fleet.onError({ process: 'py-worker', at, sdk: 'py', text: '{"level": "ERROR", "message": "task x failed for good on attempt 1: ... NonRetryable: the program fails here"}' });
   expect(journal.violations).toEqual([]);
   expect(journal.get('log:expected-error')).toBe(1);
   expect([...c.expected.keys()]).toHaveLength(1);
-  fleet.onError({ process: 'ts-worker#2', sdk: 'ts', text: '2026-11-11T12:00:00.000Z ERROR ripresa.worker: something else' });
+  fleet.onError({ process: 'ts-worker#2', at, sdk: 'ts', text: '2026-11-11T12:00:00.000Z ERROR ripresa.worker: something else' });
   expect(journal.violations).toMatchObject([{ check: 'logs', message: 'ts-worker#2 logged an error no fault explains' }]);
+
+  // A lease the watchdog gave up is expected only after a fault that holds renewals up struck that worker.
+  const lost = '2026-11-11T12:00:00.000Z ERROR ripresa.worker: task t: lease not renewed for 6.67 s (2/3 of the lease); aborting its handler {}';
+  const asked: unknown[] = [];
+  const journal2 = new Journal();
+  const fleet2 = new Fleet({ db, ...deps, journal: journal2, seed: 1 }, { python: 0, typescript: 0, leaseMs: 10_000, concurrency: 1, restartMaxMs: 1_000 });
+  const struck = (process: string, when: number, kinds: readonly string[], lookbackMs: number): boolean => {
+    asked.push({ process, when, kinds: [...kinds], lookbackMs });
+    return process === 'ts-worker#3';
+  };
+  new Checks({ db, ...deps, fleet: fleet2, journal: journal2, struck }, { ...DEFAULT_CHECKS, queues: [] });
+  fleet2.onError({ process: 'ts-worker#3', at, sdk: 'ts', text: lost });
+  expect(journal2.violations).toEqual([]);
+  expect(asked).toEqual([{ process: 'ts-worker#3', when: at, kinds: ['stop', 'blackhole', 'reset', 'locks'], lookbackMs: 20_000 }]);
+  fleet2.onError({ process: 'ts-worker#4', at, sdk: 'ts', text: lost });
+  expect(journal2.violations).toMatchObject([{ check: 'logs', message: 'ts-worker#4 logged an error no fault explains' }]);
+});
+
+test('the fault scheduler says which faults struck a process when', async ({ db, invariants, network, python, typescript }) => {
+  const journal = new Journal();
+  void invariants;
+  const fleet = new Fleet({ db, network, python, typescript, journal, seed: 1 }, { python: 0, typescript: 0, leaseMs: 10_000, concurrency: 1, restartMaxMs: 1_000 });
+  const faults = new FaultScheduler({ db, fleet, journal, seed: 3 }, { rates: { ...DEFAULT_RATES, locks: 600, kill: 0, stop: 0, blackhole: 0, reset: 0, 'tick-race': 0, 'producer-kill': 0 }, killPointShare: 0, killPointMaxAt: 1, leaseMs: 10_000 });
+  const before = Date.now();
+  faults.start();
+  while (journal.get('fault:locks') === 0) await new Promise((resolve) => setTimeout(resolve, 50));
+  await faults.stop();
+  // Held rows strike every worker: their renewals may need them.
+  expect(faults.struck('any-worker', Date.now(), ['locks'], 1_000)).toBe(true);
+  expect(faults.struck('any-worker', Date.now(), ['stop'], 1_000)).toBe(false);
+  expect(faults.struck('any-worker', before - 60_000, ['locks'], 1_000)).toBe(false);
 });
 
 test('the sizes check samples the engine\'s tables; growth in the steady phase is judged, tables that grow by design aside', async ({ db, invariants, network, python, typescript }) => {

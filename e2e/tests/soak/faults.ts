@@ -71,6 +71,17 @@ export interface FaultOptions {
   readonly everyKindFirst?: boolean;
 }
 
+/** A fault in force from `from` to `to`, on one process (its name) or on all of them (`*`). */
+export interface FaultWindow {
+  readonly kind: FaultKind;
+  target: string;
+  readonly from: number;
+  to: number;
+}
+
+/** Kinds whose fault strikes every worker at once (rows any worker's calls may need, ticks, the clock). */
+const GLOBAL: ReadonlySet<FaultKind> = new Set(['locks', 'tick-race', 'clock-jump']);
+
 export interface PlannedFault {
   readonly i: number;
   /** Since the previous fault. */
@@ -99,6 +110,8 @@ export class FaultScheduler {
   readonly #seed: number;
   readonly #stop = new AbortController();
   readonly #running = new Set<Promise<void>>();
+  /** The faults of the last ten minutes, for attributing what the processes log. */
+  readonly #windows: FaultWindow[] = [];
   #loop: Promise<void> | undefined;
   #starts = 0;
 
@@ -131,6 +144,24 @@ export class FaultScheduler {
     this.#fleet.heal();
   }
 
+  /**
+   * Whether a fault of one of `kinds` was in force on `process` (or on every process) at some time
+   * between `lookbackMs` before `at` and `at`.
+   */
+  struck(process: string, at: number, kinds: readonly FaultKind[], lookbackMs: number): boolean {
+    return this.#windows.some(
+      (w) => kinds.includes(w.kind) && (w.target === '*' || w.target === process) && w.from <= at && w.to >= at - lookbackMs,
+    );
+  }
+
+  #window(kind: FaultKind, target: string): FaultWindow {
+    const now = Date.now();
+    const window: FaultWindow = { kind, target: GLOBAL.has(kind) ? '*' : target, from: now, to: now };
+    this.#windows.push(window);
+    while (this.#windows.length > 0 && (this.#windows[0] as FaultWindow).to < now - 600_000) this.#windows.shift();
+    return window;
+  }
+
   #signal(): AbortSignal {
     return AbortSignal.any([this.#stop.signal, this.#journal.signal]);
   }
@@ -154,7 +185,7 @@ export class FaultScheduler {
       if (signal.aborted) return;
       const rng = new Rng(this.#seed).fork(`fault:${i}:do`);
       this.#journal.count(`fault:${fault.kind}`);
-      const doing = this.#inject(fault.kind, rng, signal).catch((error: Error) => {
+      const doing = this.#inject(fault.kind, rng, signal, (target) => this.#window(fault.kind, target)).catch((error: Error) => {
         this.#journal.note(`fault ${fault.kind} #${i}: ${error.message.split('\n')[0]}`);
         this.#journal.count(`fault-error:${fault.kind}`);
       });
@@ -163,10 +194,19 @@ export class FaultScheduler {
     }
   }
 
-  async #inject(kind: FaultKind, rng: Rng, signal: AbortSignal): Promise<void> {
-    const lease = this.#options.leaseMs;
+  async #inject(kind: FaultKind, rng: Rng, signal: AbortSignal, open: (target: string) => FaultWindow): Promise<void> {
     const workers = this.#fleet.workers.filter((w) => !w.proc.paused);
     const target = workers.length === 0 ? undefined : rng.pick(workers);
+    const window = target === undefined && !GLOBAL.has(kind) && kind !== 'producer-kill' ? undefined : open(target?.name ?? '*');
+    try {
+      await this.#strike(kind, rng, signal, target, window);
+    } finally {
+      if (window !== undefined) window.to = Date.now();
+    }
+  }
+
+  async #strike(kind: FaultKind, rng: Rng, signal: AbortSignal, target: Fleet['workers'][number] | undefined, window: FaultWindow | undefined): Promise<void> {
+    const lease = this.#options.leaseMs;
     switch (kind) {
       case 'kill':
         if (target === undefined) return;
@@ -177,6 +217,7 @@ export class FaultScheduler {
         if (target === undefined) return;
         const ms = Math.round(lease * (0.3 + rng.next() * 1.7));
         this.#journal.note(`fault: SIGSTOP ${target.name} for ${ms} ms`);
+        target.stopped = true;
         target.proc.pause();
         await sleep(ms, signal);
         target.proc.resume();
@@ -209,6 +250,7 @@ export class FaultScheduler {
         const producers = this.#fleet.producers.filter((p) => p.alive);
         if (producers.length === 0) return;
         const producer = rng.pick(producers);
+        if (window !== undefined) window.target = producer.proc.name;
         this.#journal.note(`fault: SIGKILL ${producer.proc.name}`);
         producer.proc.signal('SIGKILL');
         return;

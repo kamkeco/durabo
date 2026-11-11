@@ -47,7 +47,7 @@ function shortSoak(seed: number, seconds: number, quietSeconds: number, outDir: 
       deployEveryMs: 9_000,
       pollMs: 500,
     },
-    checks: { ...DEFAULT_CHECKS, catalogEveryMs: 4_000, ledgerEveryMs: 2_000, metricsEveryMs: 6_000, boundsEveryMs: 3_000, sizesEveryMs: 2_000, logsEveryMs: 1_000 },
+    checks: { ...DEFAULT_CHECKS, leaseMs: 6_000, catalogEveryMs: 4_000, ledgerEveryMs: 2_000, metricsEveryMs: 6_000, boundsEveryMs: 3_000, sizesEveryMs: 2_000, logsEveryMs: 1_000 },
     progressEveryMs: 5_000,
   };
 }

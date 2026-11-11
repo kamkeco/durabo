@@ -108,7 +108,7 @@ export function soakOptionsFromEnv(env: NodeJS.ProcessEnv = process.env, root = 
     fleet: { python: 2, typescript: 2, leaseMs, concurrency: 8, restartMaxMs: 3_000, notifications: { drop: 0.1, duplicate: 0.1, reorder: 0.1, seed } },
     faults: { rates, killPointShare: 0.5, killPointMaxAt: 40, leaseMs },
     workload: DEFAULT_WORKLOAD,
-    checks: rates['clock-jump'] > 0 ? { ...DEFAULT_CHECKS, skipInvariants: { ids: ['I2', 'I4'], why: 'clock jumps: I2 and I4 compare fence_now() samples, which hold only on a clock that never runs backwards' } } : DEFAULT_CHECKS,
+    checks: rates['clock-jump'] > 0 ? { ...DEFAULT_CHECKS, leaseMs, skipInvariants: { ids: ['I2', 'I4'], why: 'clock jumps: I2 and I4 compare fence_now() samples, which hold only on a clock that never runs backwards' } } : { ...DEFAULT_CHECKS, leaseMs },
     outDir: env.RIPRESA_SOAK_OUT ?? join(root, `${stamp}-${seed}`),
     progressEveryMs: 60_000,
   };
@@ -125,7 +125,10 @@ export async function runSoak(deps: SoakDeps, options: SoakOptions): Promise<Soa
   const [server] = await db.query<{ v: string }>('select version() as v');
   const fleet = new Fleet({ ...deps, journal, seed }, options.fleet);
   const faults = new FaultScheduler({ db, fleet, journal, seed }, options.faults);
-  const checks = new Checks({ ...deps, fleet, journal }, { ...options.checks, queues: SOAK_QUEUES });
+  const checks = new Checks(
+    { ...deps, fleet, journal, struck: (process, at, kinds, lookbackMs) => faults.struck(process, at, kinds, lookbackMs) },
+    { ...options.checks, queues: SOAK_QUEUES },
+  );
   const workload = new Workload({ db, fleet, journal, seed }, options.workload);
   const started = Date.now();
   let phase: SoakReport['phase'] = 'running';
