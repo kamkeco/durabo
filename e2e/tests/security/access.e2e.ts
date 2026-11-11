@@ -109,6 +109,8 @@ const MATRIX: Record<string, Role[]> = {
   // E18 (observability): the scrape and the demand read (decided: observer and administrator).
   'metrics(text,boolean,boolean)': ['observer', 'administrator'],
   'demand(text,integer)': ['observer', 'administrator'],
+  // E18 round 2: explain, the verdict on one task, is an observer's read (design Part 4, Q1).
+  'explain(uuid)': ['observer', 'administrator'],
   // The repair of the counts is an administrator's (decided).
   'recount_metrics(text,jsonb)': ['administrator'],
 };

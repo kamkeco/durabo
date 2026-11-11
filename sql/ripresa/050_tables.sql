@@ -127,6 +127,11 @@ create table ripresa.tasks (
   -- E17 (P3): the task is final and some of its history is still in the live tables, left for
   -- tick's job 72 by the final transition's bound. Set on the finished row, never on a live one.
   history_pending boolean not null default false,
+  -- The task's current administrative event (E18, explain): the audit row of the last cancel or
+  -- resume of it, written by that call under the task's row lock in the same transaction as the
+  -- row, so the last one to take the lock is the current one whatever the audit's times, and a
+  -- rollback takes both back. NULL before any. No foreign key: audit rows outlive their task.
+  audit_id uuid,
   -- The claim order of a ready task. Every transition that sets run_at, enqueued_at or priority
   -- places the task, without knowing about the ready index.
   claim_rank timestamptz not null

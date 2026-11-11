@@ -102,14 +102,23 @@ type JobReport = { subxacts?: number; more?: boolean; fired?: number; parked?: n
 
 /**
  * `total` every-second schedules, of which the first `poisoned` (by name) can't be written at all,
- * so firing and quarantining them fail and each can only be parked. Before every call, 18,000 more
- * scheduled tasks fall due, so promote, which runs before schedules, takes its whole share of the
- * 48 scopes (36 batches of 500 today), and schedules gets its minimum share, 4. The clock stays at
- * the schedules' first fire time, so no parking runs out. Each call
- * parks one poisoned schedule (a single schedule's worst case is 3 scopes, after 1 for the batch);
- * once all are parked, one batch fires the healthy ones. No call opens more than 48 scopes.
+ * so firing and quarantining them fail and each can only be parked. Before every call, more
+ * scheduled tasks fall due than promote, which runs before schedules, can take in its whole share
+ * of the tick's one budget of scopes (what the jobs after it are sure of left over, in batches of
+ * 500), so schedules gets its minimum share, 4. The clock stays at the schedules' first fire time,
+ * so no parking runs out. Each call parks one poisoned schedule (a single schedule's worst case is
+ * 3 scopes, after 1 for the batch); once all are parked, one batch fires the healthy ones. No call
+ * opens more scopes than the budget.
+ *
+ * `budget` below 48 is a test hook: this database's tick_max_subxacts() answers it instead, so
+ * promote's share, and the rows that fill it, shrink (at 32: 8 batches, 4,000 rows a call, against
+ * 24 batches at 48), while every job after promote keeps its minimum share as at 48.
  */
-async function sustainedLoad(db: TestDb, total: number, poisoned: number): Promise<void> {
+async function sustainedLoad(db: TestDb, total: number, poisoned: number, budget = 48): Promise<void> {
+  if (budget !== 48) {
+    // Before any session plans tick: the function is immutable, so a cached plan may have it inlined.
+    await db.query(`create or replace function ripresa.tick_max_subxacts() returns int language sql immutable as $$ select ${Number(budget)} $$`);
+  }
   const s = await Scheduler.open(db, T0);
   await s.e.query("select ripresa_v1.put_queue('load', '{}')");
   await s.e.query(
@@ -130,11 +139,14 @@ async function sustainedLoad(db: TestDb, total: number, poisoned: number): Promi
   const { later } = await s.e.one<{ later: number }>(
     "select cardinality(ripresa.tick_jobs()) - array_position(ripresa.tick_jobs(), 'promote') as later",
   );
-  const promoteShare = 48 - 4 * later;
+  const promoteShare = budget - 4 * later;
+  expect(promoteShare).toBeGreaterThan(4);
+  // A batch more than promote's share each call: what it leaves is due at the next one too.
+  const rows = (promoteShare + 1) * 500;
 
   await s.setNow(at(1000));
   for (let call = 1; call <= poisoned + 1; call++) {
-    await growBacklog(s.e.client, { queue: 'load', series: call, state: 'scheduled', version: 1, runAt: `'${iso(1000)}'::timestamptz` }, 0, 18_000);
+    await growBacklog(s.e.client, { queue: 'load', series: call, state: 'scheduled', version: 1, runAt: `'${iso(1000)}'::timestamptz` }, 0, rows);
     await s.e.query('begin');
     const { report } = await tick(s);
     const cache = await subxactCache(s.e.client);
@@ -143,8 +155,8 @@ async function sustainedLoad(db: TestDb, total: number, poisoned: number): Promi
     const scopes = jobs.reduce((n, [, j]) => n + (j.subxacts ?? 0), 0);
     const promote = report.promote as JobReport;
     const schedules = report.schedules as JobReport;
-    expect({ call, scopes: scopes <= 48, promote: promote.subxacts }).toEqual({ call, scopes: true, promote: promoteShare });
-    if (cache !== null) expect({ call, ...cache, ok: cache.subxact_count <= 48 }).toMatchObject({ call, subxact_overflowed: false, ok: true });
+    expect({ call, scopes: scopes <= budget, promote: promote.subxacts }).toEqual({ call, scopes: true, promote: promoteShare });
+    if (cache !== null) expect({ call, ...cache, ok: cache.subxact_count <= budget }).toMatchObject({ call, subxact_overflowed: false, ok: true });
     if (call <= poisoned) {
       expect({ call, ...schedules }).toMatchObject({ call, subxacts: 4, processed: 0, fired: 0, parked: 1, errors: 1, more: true });
     } else {
@@ -160,13 +172,14 @@ async function sustainedLoad(db: TestDb, total: number, poisoned: number): Promi
 }
 
 test.describe('the schedules job under sustained load', () => {
-  test('with promote taking its whole share every call, 3 poisoned schedules of 10 are parked one per call, then the 7 healthy fire, no call above 48 scopes', { timeout: 120_000 }, async ({
+  // The budget at 32 (a test hook): 18,000 rows in all, against 72,000 at 48, which ran 33 to 40 s.
+  test('with promote taking its whole share every call, 3 poisoned schedules of 10 are parked one per call, then the 7 healthy fire, no call above the budget of scopes', { timeout: 120_000 }, async ({
     db,
   }) => {
-    await sustainedLoad(db, 10, 3);
+    await sustainedLoad(db, 10, 3, 32);
   });
 
-  test('the same with 30 poisoned schedules of 100 (heavy)', { timeout: 600_000 }, async ({ db }) => {
+  test('the same at the real budget of 48 scopes, with 30 poisoned schedules of 100 (heavy)', { timeout: 600_000 }, async ({ db }) => {
     test.skip(!HEAVY, 'heavy: set RIPRESA_E2E_HEAVY=1');
     await sustainedLoad(db, 100, 30);
   });

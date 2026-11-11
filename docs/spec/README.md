@@ -10,6 +10,7 @@ What Ripresa guarantees, written down before and beside the engine. The normativ
 | [failure-model.md](failure-model.md) | what crashes, lost leases, partitions, lost notifications, clock jumps, failovers and pooler restarts do to each guarantee |
 | [sql-protocol.md](sql-protocol.md) | the `ripresa_v1` protocol as a reference: functions, arguments, results, statuses, SQLSTATEs, value profile |
 | [traceability.md](traceability.md) | each guarantee mapped to its spec section, TLA+ properties and what each model assumes, broken variant, catalog check, workbench test and conformance scenario; which rows are provisional, and what CI doesn't check |
+| [research-faults.md](research-faults.md) | every fault the research reproduced in pgtask and Absurd, each with the Ripresa tests that show Ripresa doesn't have it (E15); `e2e/tests/docs/research-faults.e2e.ts` checks every link |
 | [open-issues.md](open-issues.md) | gaps and flaws found in the contract, with proposals and their status |
 | [runner-guide.md](runner-guide.md) | how an SDK author writes a conformance runner (E14): the SQL runner as the example, the Python runner as the worked case, and what a runner must never do on the SDK's behalf |
 

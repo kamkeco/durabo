@@ -51,6 +51,31 @@ test.describe('typescript sdk: control flow', () => {
     ]);
   });
 
+  // A16 (docs/spec/research-faults.md): Absurd's occurrence suffix names the second x "x#2", so a
+  // step really named x#2 gets the second x's value, [1, 2, 2] (research/astra-report.md:39).
+  test('steps named literally x, x and x#2 return 1, 2 and 3 across a replay, with three checkpoints of those names and three distinct idempotency keys', { timeout: 60_000 }, async ({ db, fx, typescript }) => {
+    await typescript.worker(WORKER);
+    const id = await enqueue(db, 'flow', 'suffix', { ms: 300 });
+    await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('succeeded');
+
+    expect(await taskRow(db, id)).toMatchObject({ result: [1, 2, 3] });
+    // x and x ran in attempt 1; after the sleep's replay, x#2 ran in attempt 2, and nothing ran twice.
+    expect(await fxSummary(fx, id)).toEqual({ 'x/done@1': 2, 'x#2/done@2': 1 });
+    expect(await attempts(db, id)).toEqual([{ epoch: 1, outcome: 'suspended' }, { epoch: 2, outcome: 'succeeded' }]);
+    const keys = (await taskEffects(fx, id)).map((e) => e.detail);
+    expect(keys).toEqual([`${id}:0:x`, `${id}:1:x`, `${id}:3:x#2`]);
+    expect(new Set(keys).size).toBe(3);
+    const checkpoints = await db.query<{ seq: number; kind: string; name: string; value: unknown }>(
+      'select seq, kind, name, value from ripresa_v1.checkpoints($1)', [id],
+    );
+    expect(checkpoints.filter((c) => c.kind === 'step').map((c) => [c.seq, c.name, c.value])).toEqual([
+      [0, 'x', { ok: 1 }],
+      [1, 'x', { ok: 2 }],
+      [3, 'x#2', { ok: 3 }],
+    ]);
+    expect(checkpoints.map((c) => `${c.seq}:${c.kind}:${c.name}`)).toEqual(['0:step:x', '1:step:x', '2:sleep:sleep', '3:step:x#2']);
+  });
+
   test('a replay that meets another step at a seq quarantines the task naming seq, kind and name, never values', { timeout: 60_000 }, async ({ db, typescript }) => {
     const worker = await typescript.worker(WORKER);
     const id = await enqueue(db, 'flow', 'diverge', { ms: 200, secret: 'RV_SECRET_123' });

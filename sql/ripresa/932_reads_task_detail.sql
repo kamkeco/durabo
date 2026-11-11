@@ -5,6 +5,183 @@ create function ripresa.cli_bounded(p_read bigint) returns jsonb
 language sql immutable
 as $$ select jsonb_build_object('count', least(p_read, 1000), 'capped', p_read > 1000) $$;
 
+-- task_detail's reads, one helper each, which explain (910_explain.sql, E18 round 2) calls too, so
+-- the record and the verdict read a task the same way; but for the audit and the sleep, where the
+-- verdict needs the current administrative event (tasks.audit_id) and the current attempt's sleep,
+-- which explain reads by its own
+-- helpers (explain_audit, explain_sleep). Each repeats the operator reads' planner
+-- settings, since a cached plan doesn't see who calls (930_reads_tasks.sql, cli_counts), and a
+-- condition on a parameter alone (the task's state) gates its read: no entry for another state.
+
+-- A held task's concurrency limit (E09, held_by), or null: the limit, whether suspended tasks keep
+-- their slots, and its slots in use, owed and held tasks, each counted to 1,000. At most 3,004
+-- entries.
+create function ripresa.cli_detail_flow(p_state text, p_held_by bigint) returns jsonb
+language sql stable
+set jit = off
+set enable_seqscan = off
+set enable_bitmapscan = off
+set enable_sort = off
+set enable_incremental_sort = off
+set plan_cache_mode = force_generic_plan
+as $$
+  select jsonb_build_object('limit', case when k.key is null then 'queue' else 'key' end, 'queue', k.queue, 'key', k.key,
+                            'max_running', k.max_running, 'keep_slots', k.keep_slots,
+                            'in_use', ripresa.cli_bounded((select count(*) from (select 1 from ripresa.flow_slots as s where s.key_id = k.id limit 1001) as x)),
+                            'owed', ripresa.cli_bounded((select count(*) from (select 1 from ripresa.flow_owed as o where o.key_id = k.id limit 1001) as x)),
+                            'held', ripresa.cli_bounded((select count(*) from (select 1 from ripresa.tasks as h where h.state = 'held' and h.held_by = k.id limit 1001) as x)))
+  from ripresa.flow_keys as k where p_state = 'held' and k.id = p_held_by
+$$;
+
+-- When the task's lease expires, or null without one: one entry.
+create function ripresa.cli_detail_lease(p_task_id uuid) returns timestamptz
+language sql stable
+set jit = off
+set enable_seqscan = off
+set enable_bitmapscan = off
+set enable_sort = off
+set enable_incremental_sort = off
+set plan_cache_mode = force_generic_plan
+as $$ select l.expires_at from ripresa.leases as l where l.task_id = p_task_id $$;
+
+-- Whether the queue is paused: one entry.
+create function ripresa.cli_detail_paused(p_queue text) returns boolean
+language sql stable
+set jit = off
+set enable_seqscan = off
+set enable_bitmapscan = off
+set enable_sort = off
+set enable_incremental_sort = off
+set plan_cache_mode = force_generic_plan
+as $$ select q.paused from ripresa.queues as q where q.name = p_queue $$;
+
+-- The sleep a scheduled task is in, its last checkpoint when that is a sleep: {"name", "seq",
+-- "wake_at"}, or null. One entry, none for another state.
+create function ripresa.cli_detail_sleep(p_task_id uuid, p_state text) returns jsonb
+language sql stable
+set jit = off
+set enable_seqscan = off
+set enable_bitmapscan = off
+set enable_sort = off
+set enable_incremental_sort = off
+set plan_cache_mode = force_generic_plan
+as $$
+  select jsonb_build_object('name', c.name, 'seq', c.seq, 'wake_at', c.value ->> 'wake_at')
+  from (select c.seq, c.kind, c.name, c.value from ripresa.checkpoints as c where c.task_id = p_task_id order by c.seq desc limit 1) as c
+  where p_state = 'scheduled' and c.kind = 'sleep'
+$$;
+
+-- The task's wait, with a child wait's first 10 children, or null: one entry.
+create function ripresa.cli_detail_wait(p_task_id uuid) returns jsonb
+language sql stable
+set jit = off
+set enable_seqscan = off
+set enable_bitmapscan = off
+set enable_sort = off
+set enable_incremental_sort = off
+set plan_cache_mode = force_generic_plan
+as $$
+  select jsonb_build_object('kind', w.kind, 'name', w.name, 'seq', w.seq, 'topic', w.topic,
+                            'children', cardinality(w.children), 'child_ids', to_jsonb(w.children[1:10]), 'mode', w.mode,
+                            'deadline_at', ripresa.iso(w.deadline_at), 'since', ripresa.iso(w.created_at))
+  from ripresa.waits as w where w.task_id = p_task_id
+$$;
+
+-- A task's newest p_limit attempts, newest first, with their operation, wherever they are (E17, P1,
+-- Read; L2-B2r, item 2): for a live task, or one in the overflow table (p_bucket 0), the live table;
+-- for a moved one, the live table (what its move left pending), its bucket's partition of the twin
+-- and, while a keep-move's batches are under way, history_from's (else the bucket's own again under a
+-- false filter), in one statement composed from the bucket ids (B, "Partitions and reads", round 4),
+-- never the twin's parent. p_limit entries of each at most.
+create function ripresa.cli_detail_attempt_rows(p_task_id uuid, p_bucket bigint, p_from bigint, p_limit int)
+returns table (epoch bigint, worker_id uuid, started_at timestamptz, ended_at timestamptz, outcome text,
+  error jsonb, operation text)
+language plpgsql stable
+set jit = off
+set enable_seqscan = off
+set enable_bitmapscan = off
+set enable_sort = off
+set enable_incremental_sort = off
+set plan_cache_mode = force_generic_plan
+as $$
+declare
+  v_part text := 'finished_attempts_' || p_bucket;
+  v_from_part text := 'finished_attempts_' || coalesce(p_from, p_bucket);
+begin
+  if coalesce(p_bucket, 0) = 0 then
+    return query
+      select a.epoch, a.worker_id, a.started_at, a.ended_at, a.outcome, a.error, a.operation
+      from ripresa.attempts as a where a.task_id = p_task_id order by a.epoch desc limit p_limit;
+  else
+    return query execute format('select a.epoch, a.worker_id, a.started_at, a.ended_at, a.outcome, a.error, a.operation from (select a.task_id, a.epoch, a.worker_id, a.started_at, a.ended_at, a.outcome, a.error, a.operation from ripresa.attempts as a union all select a.task_id, a.epoch, a.worker_id, a.started_at, a.ended_at, a.outcome, a.error, a.operation from ripresa.%I as a union all select a.task_id, a.epoch, a.worker_id, a.started_at, a.ended_at, a.outcome, a.error, a.operation from ripresa.%I as a where $2) as a where a.task_id = $1 order by a.task_id desc, a.epoch desc limit $3',
+      v_part, v_from_part)
+      using p_task_id, p_from is not null, p_limit;
+  end if;
+end $$;
+
+-- The task's last 20 attempts, newest first, each error as its type and its message cut at 500
+-- characters: 20 entries at most (of each place, for a moved task: p_bucket and p_from as
+-- ripresa.history_read returns them).
+create function ripresa.cli_detail_attempts(p_task_id uuid, p_bucket bigint default 0, p_from bigint default null)
+returns jsonb
+language sql stable
+set jit = off
+set enable_seqscan = off
+set enable_bitmapscan = off
+set enable_sort = off
+set enable_incremental_sort = off
+set plan_cache_mode = force_generic_plan
+as $$
+  select to_jsonb(array(
+    select jsonb_build_object('epoch', a.epoch, 'worker_id', a.worker_id, 'started_at', ripresa.iso(a.started_at),
+                              'ended_at', ripresa.iso(a.ended_at), 'outcome', a.outcome,
+                              'error_type', a.error ->> 'type', 'error_message', left(a.error ->> 'message', 500))
+    from ripresa.cli_detail_attempt_rows(p_task_id, p_bucket, p_from, 20) as a order by a.epoch desc))
+$$;
+
+-- How many checkpoints the task has, {"count", "capped"}: 1,001 entries at most, over the places
+-- cli_detail_attempt_rows reads for a moved task.
+create function ripresa.cli_detail_checkpoints(p_task_id uuid, p_bucket bigint default 0, p_from bigint default null)
+returns jsonb
+language plpgsql stable
+set jit = off
+set enable_seqscan = off
+set enable_bitmapscan = off
+set enable_sort = off
+set enable_incremental_sort = off
+set plan_cache_mode = force_generic_plan
+as $$
+declare
+  v_n bigint;
+  v_part text := 'finished_checkpoints_' || p_bucket;
+  v_from_part text := 'finished_checkpoints_' || coalesce(p_from, p_bucket);
+begin
+  if coalesce(p_bucket, 0) = 0 then
+    select count(*) into v_n from (select 1 from ripresa.checkpoints as c where c.task_id = p_task_id limit 1001) as x;
+  else
+    execute format('select count(*) from (select 1 from (select c.task_id from ripresa.checkpoints as c union all select c.task_id from ripresa.%I as c union all select c.task_id from ripresa.%I as c where $2) as c where c.task_id = $1 limit 1001) as x',
+      v_part, v_from_part)
+      into v_n using p_task_id, p_from is not null;
+  end if;
+  return ripresa.cli_bounded(v_n);
+end $$;
+
+-- Up to 50 of the task's audit entries, in no particular order: 50 entries at most.
+create function ripresa.cli_detail_audit(p_task_id uuid) returns jsonb
+language sql stable
+set jit = off
+set enable_seqscan = off
+set enable_bitmapscan = off
+set enable_sort = off
+set enable_incremental_sort = off
+set plan_cache_mode = force_generic_plan
+as $$
+  select to_jsonb(array(
+    select jsonb_build_object('at', ripresa.iso(a.at), 'actor', a.actor, 'on_behalf_of', a.on_behalf_of,
+                              'action', a.action, 'details', a.details)
+    from ripresa.audit as a where a.task_id = p_task_id limit 50))
+$$;
+
 -- Everything about a task an operator needs to see why it is where it is, as one JSON object, or
 -- NULL when the task is unknown (or retention deleted it): its row without payload or headers
 -- (the payload's size instead), result and error as ripresa_v1.task returns them, its lease, its
@@ -31,9 +208,10 @@ as $$ select jsonb_build_object('count', least(p_read, 1000), 'capped', p_read >
 -- (ripresa.history_read: the finished table, then the overflow table), all under the STABLE
 -- function's one snapshot, so a moving task is seen in exactly one. A finished task's attempts and
 -- checkpoints are read from the live tables (what its move left pending, or all of an overflow
--- task's) and from the partitions of their twins its bucket and history_from name, in a statement
--- composed from the bucket ids (B, "Partitions and reads", round 4), never the twins' parents: the
--- path's lock footprint is 52 + 3P relations at most.
+-- task's) and from the partitions of their twins its bucket and history_from name, in statements
+-- composed from the bucket ids (cli_detail_attempt_rows, cli_detail_checkpoints; B, "Partitions and
+-- reads", round 4), never the twins' parents: the path's lock footprint is 52 + 3P relations at
+-- most. explain (910_explain.sql) reads a task the same way.
 create function ripresa_v1.task_detail(p_task_id uuid)
 returns jsonb
 language plpgsql stable security definer
@@ -48,14 +226,9 @@ as $$
 declare
   t ripresa.tasks;
   v_h record;
-  v_bucket bigint;
+  v_bucket bigint := 0;
   v_from bigint;
-  v_attempts jsonb;
-  v_checkpoints bigint;
-  v_attempts_part text;
-  v_attempts_from text;
-  v_checkpoints_part text;
-  v_checkpoints_from text;
+  v_lease timestamptz;
 begin
   select x.* into t from ripresa.tasks as x where x.id = p_task_id;
   if not found then
@@ -67,26 +240,7 @@ begin
     v_bucket := v_h.o_bucket;
     v_from := v_h.o_from;
   end if;
-  if coalesce(v_bucket, 0) = 0 then
-    -- A live task, or one in the overflow table, whose history stays live (B, round 4).
-    v_attempts := to_jsonb(array(
-      select jsonb_build_object('epoch', a.epoch, 'worker_id', a.worker_id, 'started_at', ripresa.iso(a.started_at),
-                                'ended_at', ripresa.iso(a.ended_at), 'outcome', a.outcome,
-                                'error_type', a.error ->> 'type', 'error_message', left(a.error ->> 'message', 500))
-      from ripresa.attempts as a where a.task_id = t.id order by a.epoch desc limit 20));
-    v_checkpoints := (select count(*) from (select 1 from ripresa.checkpoints as c where c.task_id = t.id limit 1001) as x);
-  else
-    -- The partitions' names, as history_create_partition writes them; history_from's only while
-    -- a keep-move's batches are under way, else the bucket's own again under a false filter.
-    v_attempts_part := 'finished_attempts_' || v_bucket;
-    v_attempts_from := 'finished_attempts_' || coalesce(v_from, v_bucket);
-    v_checkpoints_part := 'finished_checkpoints_' || v_bucket;
-    v_checkpoints_from := 'finished_checkpoints_' || coalesce(v_from, v_bucket);
-    execute format('select to_jsonb(array(select jsonb_build_object(''epoch'', a.epoch, ''worker_id'', a.worker_id, ''started_at'', ripresa.iso(a.started_at), ''ended_at'', ripresa.iso(a.ended_at), ''outcome'', a.outcome, ''error_type'', a.error ->> ''type'', ''error_message'', left(a.error ->> ''message'', 500)) from (select a.task_id, a.epoch, a.worker_id, a.started_at, a.ended_at, a.outcome, a.error from ripresa.attempts as a union all select a.task_id, a.epoch, a.worker_id, a.started_at, a.ended_at, a.outcome, a.error from ripresa.%I as a union all select a.task_id, a.epoch, a.worker_id, a.started_at, a.ended_at, a.outcome, a.error from ripresa.%I as a where $2) as a where a.task_id = $1 order by a.task_id desc, a.epoch desc limit 20)), (select count(*) from (select 1 from (select c.task_id from ripresa.checkpoints as c union all select c.task_id from ripresa.%I as c union all select c.task_id from ripresa.%I as c where $2) as c where c.task_id = $1 limit 1001) as x)',
-      v_attempts_part, v_attempts_from, v_checkpoints_part, v_checkpoints_from)
-    into v_attempts, v_checkpoints
-    using p_task_id, v_from is not null;
-  end if;
+  v_lease := ripresa.cli_detail_lease(t.id);
   return jsonb_build_object(
     'task_id', t.id, 'queue', t.queue, 'task', t.task, 'state', t.state, 'deleting', t.deleting, 'version', t.handler_version,
     'priority', t.priority, 'idempotency_key', t.idempotency_key,
@@ -101,28 +255,15 @@ begin
     'run_ms', t.run_ms, 'progress_ms', t.progress_ms, 'parent_id', t.parent_id, 'root_id', t.root_id,
     'error', t.error, 'payload_bytes', octet_length(t.payload::text), 'result_bytes', octet_length(t.result::text),
     'concurrency_key', t.flow_key,
-    'flow', (select jsonb_build_object('limit', case when k.key is null then 'queue' else 'key' end, 'queue', k.queue, 'key', k.key,
-                                       'max_running', k.max_running, 'keep_slots', k.keep_slots,
-                                       'in_use', ripresa.cli_bounded((select count(*) from (select 1 from ripresa.flow_slots as s where s.key_id = k.id limit 1001) as x)),
-                                       'owed', ripresa.cli_bounded((select count(*) from (select 1 from ripresa.flow_owed as o where o.key_id = k.id limit 1001) as x)),
-                                       'held', ripresa.cli_bounded((select count(*) from (select 1 from ripresa.tasks as h where h.state = 'held' and h.held_by = k.id limit 1001) as x)))
-             from ripresa.flow_keys as k where t.state = 'held' and k.id = t.held_by),
-    'lease_expires_at', (select ripresa.iso(l.expires_at) from ripresa.leases as l where l.task_id = t.id),
-    'lease_expired', (select l.expires_at <= ripresa.now() from ripresa.leases as l where l.task_id = t.id),
-    'queue_paused', (select q.paused from ripresa.queues as q where q.name = t.queue),
-    'sleep', (select jsonb_build_object('name', c.name, 'seq', c.seq, 'wake_at', c.value ->> 'wake_at')
-              from (select c.seq, c.kind, c.name, c.value from ripresa.checkpoints as c where c.task_id = t.id order by c.seq desc limit 1) as c
-              where t.state = 'scheduled' and c.kind = 'sleep'),
-    'wait', (select jsonb_build_object('kind', w.kind, 'name', w.name, 'seq', w.seq, 'topic', w.topic,
-                                       'children', cardinality(w.children), 'child_ids', to_jsonb(w.children[1:10]), 'mode', w.mode,
-                                       'deadline_at', ripresa.iso(w.deadline_at), 'since', ripresa.iso(w.created_at))
-             from ripresa.waits as w where w.task_id = t.id),
-    'attempts', v_attempts,
-    'checkpoints', jsonb_build_object('count', least(v_checkpoints, 1000), 'capped', v_checkpoints > 1000),
-    'audit', to_jsonb(array(
-      select jsonb_build_object('at', ripresa.iso(a.at), 'actor', a.actor, 'on_behalf_of', a.on_behalf_of,
-                                'action', a.action, 'details', a.details)
-      from ripresa.audit as a where a.task_id = t.id limit 50)))
+    'flow', ripresa.cli_detail_flow(t.state, t.held_by),
+    'lease_expires_at', ripresa.iso(v_lease),
+    'lease_expired', v_lease <= ripresa.now(),
+    'queue_paused', ripresa.cli_detail_paused(t.queue),
+    'sleep', ripresa.cli_detail_sleep(t.id, t.state),
+    'wait', ripresa.cli_detail_wait(t.id),
+    'attempts', ripresa.cli_detail_attempts(t.id, v_bucket, v_from),
+    'checkpoints', ripresa.cli_detail_checkpoints(t.id, v_bucket, v_from),
+    'audit', ripresa.cli_detail_audit(t.id))
     || case when has_function_privilege(session_user, 'ripresa_v1.task(uuid)', 'execute')
             then jsonb_build_object('result', t.result) else '{}'::jsonb end;
 end $$;

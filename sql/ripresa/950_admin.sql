@@ -52,13 +52,15 @@ end $$;
 -- function's
 -- on_behalf_of option, else the session's ripresa.on_behalf_of setting (1–255 bytes), which also
 -- attributes actions without such an option, like put_queue. Details never hold payloads,
--- results, errors or checkpoint values (E20).
+-- results, errors or checkpoint values (E20). Returns the row's id, which cancel and resume keep
+-- as the task's current administrative event (tasks.audit_id).
 create function ripresa.audit(p_action text, p_task_id uuid, p_on_behalf_of text, p_details jsonb)
-returns void
+returns uuid
 language plpgsql
 as $$
 declare
   v_on_behalf_of text := p_on_behalf_of;
+  v_id uuid := ripresa.uuidv7();
 begin
   if v_on_behalf_of is null then
     v_on_behalf_of := nullif(current_setting('ripresa.on_behalf_of', true), '');
@@ -67,8 +69,9 @@ begin
     end if;
   end if;
   insert into ripresa.audit (id, at, actor, on_behalf_of, action, task_id, details)
-  values (ripresa.uuidv7(), ripresa.now(), session_user, v_on_behalf_of, p_action, p_task_id,
+  values (v_id, ripresa.now(), session_user, v_on_behalf_of, p_action, p_task_id,
           coalesce(p_details, '{}'));
+  return v_id;
 end $$;
 
 -- put_queue (100_queues.sql) changes queue settings; this trigger audits every change, so the
@@ -144,7 +147,8 @@ as $$
 $$;
 
 -- Cancels a task: at once unless it's running, when its lease holder sees cancel_requested at its
--- next renewal. Quarantined tasks cancel at once too. Audited.
+-- next renewal. Quarantined tasks cancel at once too. Audited, the row the task's current
+-- administrative event (tasks.audit_id), set under the row lock.
 -- Options: on_behalf_of (who asked, 1–255 bytes), reason (1–1,000 bytes).
 -- Status: cancelled, cancel_requested, already_finished or not_found.
 create function ripresa_v1.cancel(p_task_id uuid, p_options jsonb default '{}')
@@ -160,6 +164,7 @@ declare
   v_reason text;
   v_task ripresa.tasks;
   v_status text;
+  v_audit_id uuid;
 begin
   if p_task_id is null then
     perform ripresa.invalid('task_id', 'must not be null');
@@ -189,28 +194,29 @@ begin
   if v_task.state in ('succeeded', 'failed', 'cancelled') then
     return 'already_finished';
   end if;
+  v_status := case when v_task.state = 'running' then 'cancel_requested' else 'cancelled' end;
+  v_audit_id := ripresa.audit('cancel', p_task_id, v_on_behalf_of,
+    jsonb_build_object('from', v_task.state, 'status', v_status, 'reason', v_reason));
+  -- The first request starts the clock of the enforced cancellation (E05, OI-7), from the fence
+  -- time after the lock; a repeated cancel or a renewal never postpones it.
+  perform ripresa.request_cancel(p_task_id, v_now);
   if v_task.state = 'running' then
-    -- The first request starts the clock of the enforced cancellation (E05, OI-7), from the fence
-    -- time after the lock; a repeated cancel or a renewal never postpones it.
-    perform ripresa.request_cancel(p_task_id, v_now);
-    v_status := 'cancel_requested';
+    update ripresa.tasks as t set audit_id = v_audit_id where t.id = p_task_id;
   else
-    perform ripresa.request_cancel(p_task_id, v_now);
     update ripresa.tasks as t set state = 'cancelled', entered_by = ripresa.entered_code('cancel'),
       entered_at = v_now, finished_at = v_now,
-      expire_at = ripresa.add_ms(v_now, (select q.retention_ms from ripresa.queues as q where q.name = t.queue))
+      expire_at = ripresa.add_ms(v_now, (select q.retention_ms from ripresa.queues as q where q.name = t.queue)),
+      audit_id = v_audit_id
     where t.id = p_task_id;
-    v_status := 'cancelled';
   end if;
-  perform ripresa.audit('cancel', p_task_id, v_on_behalf_of,
-    jsonb_build_object('from', v_task.state, 'status', v_status, 'reason', v_reason));
   return v_status;
 end $$;
 
 -- Resumes a quarantined, failed or cancelled task: ready now, keeping its checkpoints, with a
 -- fresh attempt budget and recovery budget (failures = losses = 0, reset_epoch = epoch; the epoch
 -- itself never goes back, revised OI-14) and no start or total deadline. Audited, with the counts
--- it cleared and the epoch it reset at.
+-- it cleared and the epoch it reset at, the row the task's current administrative event
+-- (tasks.audit_id), set in the same update.
 -- Options: on_behalf_of (who asked, 1–255 bytes), reason (1–1,000 bytes).
 -- Status: resumed, not_resumable (another state) or not_found, as well for a task whose deletion
 -- retention began (tasks.deleting, 430_tick_retention.sql): part of its history is gone, so it is
@@ -228,6 +234,7 @@ declare
   v_on_behalf_of text;
   v_reason text;
   v_task ripresa.tasks;
+  v_audit_id uuid;
 begin
   if p_task_id is null then
     perform ripresa.invalid('task_id', 'must not be null');
@@ -277,18 +284,19 @@ begin
   end if;
   -- Ready from the fence clock, read once the row is locked (section 1).
   v_now := ripresa.fence_now();
+  -- Not the task's error: workers write it, and it may quote the payload.
+  v_audit_id := ripresa.audit('resume', p_task_id, v_on_behalf_of, jsonb_build_object(
+    'from', v_task.state, 'reason', v_reason, 'failures', v_task.failures, 'losses', v_task.losses,
+    'epoch', v_task.epoch));
   update ripresa.tasks as t set
     state = 'ready', entered_by = ripresa.entered_code('resume'), entered_at = v_now,
     run_at = v_now, failures = 0, losses = 0, reset_epoch = t.epoch, cancel_requested = false, result = null,
-    finished_at = null, expire_at = null, start_deadline_at = null, total_deadline_at = null
+    finished_at = null, expire_at = null, start_deadline_at = null, total_deadline_at = null,
+    audit_id = v_audit_id
   where t.id = p_task_id;
   -- A resumed task holds its idempotency key again.
   update ripresa.idempotency_keys as k set expires_at = null
   where k.task_id = p_task_id and k.expires_at is not null;
-  -- Not the task's error: workers write it, and it may quote the payload.
-  perform ripresa.audit('resume', p_task_id, v_on_behalf_of, jsonb_build_object(
-    'from', v_task.state, 'reason', v_reason, 'failures', v_task.failures, 'losses', v_task.losses,
-    'epoch', v_task.epoch));
   return 'resumed';
 end $$;
 

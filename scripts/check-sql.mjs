@@ -186,25 +186,46 @@ const ALLOW = {
       ],
     ],
   },
-  'ripresa_v1.task_detail(uuid)': {
-    why: "a finished task's last 20 attempts and its checkpoints' count, from the partitions of finished_attempts and finished_checkpoints its bucket and history_from name (sql/ripresa/932_reads_task_detail.sql)",
+  // task_detail's and explain's reads of a finished task's history (E18 round 2's helpers, merged
+  // with the layout in B3): its newest attempts with their operation, and its checkpoints' count.
+  'ripresa.cli_detail_attempt_rows(uuid,bigint,bigint,integer)': {
+    why: "a finished task's newest attempts, from the partitions of finished_attempts its bucket and history_from name (sql/ripresa/932_reads_task_detail.sql)",
     templates: [
       [
-        "select to_jsonb(array(select jsonb_build_object('epoch', a.epoch, 'worker_id', a.worker_id, 'started_at', ripresa.iso(a.started_at), 'ended_at', ripresa.iso(a.ended_at), 'outcome', a.outcome, 'error_type', a.error ->> 'type', 'error_message', left(a.error ->> 'message', 500))" +
-          ' from (select a.task_id, a.epoch, a.worker_id, a.started_at, a.ended_at, a.outcome, a.error from ripresa.attempts as a' +
-          ' union all select a.task_id, a.epoch, a.worker_id, a.started_at, a.ended_at, a.outcome, a.error from ripresa.%I as a' +
-          ' union all select a.task_id, a.epoch, a.worker_id, a.started_at, a.ended_at, a.outcome, a.error from ripresa.%I as a where $2)' +
-          ' as a where a.task_id = $1 order by a.task_id desc, a.epoch desc limit 20)),' +
-          ' (select count(*) from (select 1 from (select c.task_id from ripresa.checkpoints as c' +
-          ' union all select c.task_id from ripresa.%I as c' +
-          ' union all select c.task_id from ripresa.%I as c where $2) as c where c.task_id = $1 limit 1001) as x)',
-        'v_attempts_part text',
-        'v_attempts_from text',
-        'v_checkpoints_part text',
-        'v_checkpoints_from text',
+        'select a.epoch, a.worker_id, a.started_at, a.ended_at, a.outcome, a.error, a.operation' +
+          ' from (select a.task_id, a.epoch, a.worker_id, a.started_at, a.ended_at, a.outcome, a.error, a.operation from ripresa.attempts as a' +
+          ' union all select a.task_id, a.epoch, a.worker_id, a.started_at, a.ended_at, a.outcome, a.error, a.operation from ripresa.%I as a' +
+          ' union all select a.task_id, a.epoch, a.worker_id, a.started_at, a.ended_at, a.outcome, a.error, a.operation from ripresa.%I as a where $2)' +
+          ' as a where a.task_id = $1 order by a.task_id desc, a.epoch desc limit $3',
+        'v_part text',
+        'v_from_part text',
       ],
     ],
   },
+  'ripresa.cli_detail_checkpoints(uuid,bigint,bigint)': {
+    why: "a finished task's checkpoints' count, from the partitions of finished_checkpoints its bucket and history_from name (sql/ripresa/932_reads_task_detail.sql)",
+  templates: [
+      [
+      'select count(*) from (select 1 from (select c.task_id from ripresa.checkpoints as c' +
+        ' union all select c.task_id from ripresa.%I as c' +
+        ' union all select c.task_id from ripresa.%I as c where $2) as c where c.task_id = $1 limit 1001) as x',
+      'v_part text',
+      'v_from_part text',
+    ],
+  ],
+},
+// tick's buckets ahead (E17 B3, 440_tick_buckets.sql; B "Where the drop runs"): a bucket's
+// partition, created empty like its twin and attached, from the bucket's id and the bounds the
+// engine computed, as history_create_partition's.
+'ripresa.history_attach_partition(regclass,bigint,timestamp with time zone,timestamp with time zone)': {
+  why:
+    "a bucket's partition of a finished table, added ahead by tick: the name from the table's relname and the bucket's id with " +
+    '%I, the table its schema-qualified name from its OID, the bounds two timestamps as literals (%L)',
+  templates: [
+    ['create table ripresa.%I (like %s including defaults including constraints)', 'v_name text', 'v_twin text'],
+    ['alter table %s attach partition ripresa.%I for values from (%L) to (%L)', 'v_twin text', 'v_name text', 'v_lo text', 'v_hi text'],
+  ],
+},
 };
 
 /**
