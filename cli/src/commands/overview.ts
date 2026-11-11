@@ -112,16 +112,32 @@ interface QueueItem {
     readonly keep_slots: boolean;
     readonly keep_slots_per_key: boolean;
     readonly max_outstanding: number | null;
+    /** Rate limits: starts per interval, with a burst; interval and burst null without a limit. */
+    readonly rate_limit?: number | null;
+    readonly rate_interval_ms?: number | null;
+    readonly rate_burst?: number | null;
+    readonly rate_limit_per_key?: number | null;
+    readonly rate_interval_ms_per_key?: number | null;
+    readonly rate_burst_per_key?: number | null;
   };
 }
 
 /** A queue's flow-control limits, for the queues table: `-` for none. */
 export function limits(f: QueueItem['flow']): string {
   const keep = (k: boolean) => (k ? ' (keeps slots)' : '');
+  // "rate 10 / 1 s", with "burst 20" when the burst isn't the limit.
+  const rate = (limit: number | null | undefined, interval: number | null | undefined, burst: number | null | undefined) =>
+    limit === null || limit === undefined
+      ? ''
+      : `${int(limit)} / ${(interval ?? 1000) % 1000 === 0 ? duration(interval ?? 1000) : `${int(interval ?? 1000)} ms`}${burst !== null && burst !== undefined && burst !== limit ? ` burst ${int(burst)}` : ''}`;
+  const queueRate = rate(f.rate_limit, f.rate_interval_ms, f.rate_burst);
+  const keyRate = rate(f.rate_limit_per_key, f.rate_interval_ms_per_key, f.rate_burst_per_key);
   const parts = [
     f.max_running === null ? '' : `running ${int(f.max_running)}${keep(f.keep_slots)}`,
     f.max_running_per_key === null ? '' : `per key ${int(f.max_running_per_key)}${keep(f.keep_slots_per_key)}`,
     f.max_outstanding === null ? '' : `outstanding ${int(f.max_outstanding)}`,
+    queueRate === '' ? '' : `rate ${queueRate}`,
+    keyRate === '' ? '' : `rate per key ${keyRate}`,
   ].filter(Boolean);
   return parts.length === 0 ? '-' : parts.join(', ');
 }
