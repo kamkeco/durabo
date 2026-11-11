@@ -192,6 +192,9 @@ class Lease:
         self.task_id = task_id
         self.epoch = epoch
         self.token = token
+        # The attempt's attributes on every record ``log`` makes (docs/design/observability.md, 2.7):
+        # the worker adds the routing key and its id. Identifiers only, never a value.
+        self.extra: dict[str, Any] = {"ripresa_task_id": str(task_id), "ripresa_epoch": epoch}
         self.lease_s = lease_s
         self.renewed_at = sent_at
         self.reason: Reason | None = None
@@ -319,7 +322,7 @@ class Lease:
             return
         work = self._track()
         try:
-            wlog.log(level, message, *args, stacklevel=2)
+            wlog.log(level, message, *args, stacklevel=2, extra=self.extra)
         finally:
             if work is not None:
                 self.end(work)
@@ -337,8 +340,10 @@ class Lease:
             work = lease._track()
             if work is not None:
                 tracked.append((lease, work))
+        worker = leases[0].extra.get("ripresa_worker_id") if leases else None
+        extra = None if worker is None else {"ripresa_worker_id": worker}  # about several attempts: its id only
         try:
-            wlog.log(level, message, *args, stacklevel=2)
+            wlog.log(level, message, *args, stacklevel=2, extra=extra)
         finally:
             for lease, work in tracked:
                 lease.end(work)

@@ -65,6 +65,7 @@ from ._hello import greet
 from ._lease import EXIT_STUCK_HANDLER, Keeper, Lease, StuckHandler
 from ._listener import Listener
 from ._migrate import check_protocol
+from ._otel import WORKER_ID, Telemetry, task_attrs, timing
 from ._profile import MAX_BATCH, check_int, check_name, check_seconds, lease_ms
 from ._run import Returned, Run
 from ._schedules import items as schedule_items
@@ -168,7 +169,9 @@ class Worker:
       ``health_address``), on ``health_host`` (default 127.0.0.1), from the start of ``run()`` to its
       end: 200 or 503 with ``health()`` as JSON. None (the default) serves nothing;
     * ``liveness_bound``: the seconds one pass of the claim loop may take outside its waits before
-      the worker isn't live (default: 60, or twice the lease if longer).
+      the worker isn't live (default: 60, or twice the lease if longer);
+    * ``tracer_provider``, ``meter_provider``: OpenTelemetry's, for this worker's spans and metrics
+      (default: the app's, else the global ones), with the extra ``ripresa[otel]``.
     """
 
     def __init__(
@@ -194,8 +197,16 @@ class Worker:
         health_host: str = "127.0.0.1",
         liveness_bound: float | None = None,
         reconcile_schedules: bool = True,
+        tracer_provider: Any = None,
+        meter_provider: Any = None,
     ) -> None:
         self.app = app
+        given = app._providers  # pyright: ignore[reportPrivateUsage]
+        self.telemetry = (
+            app.telemetry
+            if tracer_provider is None and meter_provider is None
+            else Telemetry(tracer_provider or given[0], meter_provider or given[1])
+        )
         self.codec = app.codec  # every attempt's values sealed and opened with the app's encryption
         if not isinstance(reconcile_schedules, bool):  # pyright: ignore[reportUnnecessaryIsInstance]
             raise ValueProfileError("reconcile_schedules", "must be True or False")
@@ -288,6 +299,8 @@ class Worker:
         self._phase = "starting"
         server: asyncio.Server | None = None
         self._clock.attach(self)  # a VirtualClock asks it before it moves (held_attempts)
+        named = WORKER_ID.set(str(self.worker_id))  # its records' ripresa_worker_id, its tasks' too (2.7)
+        self.telemetry.worker_started(self.concurrency, lambda: self.health().ready, str(self.worker_id))
         try:
             if self.health_port is not None:
                 server = await serve_health(self.health_host, self.health_port, self.health, str(self.worker_id))
@@ -302,6 +315,7 @@ class Worker:
                 server.close()
                 with contextlib.suppress(Exception):
                     await asyncio.wait_for(server.wait_closed(), 1.0)
+            WORKER_ID.reset(named)
 
     def health(self) -> Health:
         """Whether the worker is live and whether it's ready, with the reasons (``Health``). Cheap
@@ -501,7 +515,14 @@ class Worker:
         """Also returns the monotonic time just before the statement was sent: nothing can run
         between that moment and the send, so a lease measured from it is never overestimated. A
         call one of whose tries failed without an answer has no answer, whatever error a later try
-        ends with: that try may have done what it was asked (``unanswered``; review 8, N1)."""
+        ends with: that try may have done what it was asked (``unanswered``; review 8, N1). Timed
+        into ``ripresa.client.operation.duration``, its retries included."""
+        with timing(self.telemetry, sql):
+            return await self._fetch_retried(sql, params, retries, lease)
+
+    async def _fetch_retried(
+        self, sql: Any, params: tuple[Any, ...], retries: int, lease: Lease | None = None
+    ) -> tuple[list[dict[str, Any]], float]:
         assert self._pool is not None
         pool = self._pool
         attempt = 0
@@ -947,6 +968,10 @@ class Worker:
             for claimed in parsed:
                 got.more = got.more or claimed.more is True
                 lease = Lease(claimed.task_id, claimed.epoch, claimed.lease_token, self.lease_ms / 1000, sent)
+                lease.extra.update({
+                    "ripresa_queue": claimed.queue, "ripresa_task": claimed.task,
+                    "ripresa_version": claimed.handler_version, "ripresa_worker_id": str(self.worker_id),
+                })  # fmt: skip
                 slot = _Slot(claimed, lease)
                 self._running[claimed.task_id] = slot
                 self._keeper.add(lease)
@@ -1005,6 +1030,7 @@ class Worker:
     async def _tick(self) -> float | None:
         self._last_tick = time.monotonic()
         rows = await self.fetch(TICK, (self.worker_id, 100), retries=0)
+        self.telemetry.timed("tick", time.monotonic() - self._last_tick, {"ripresa.worker.id": str(self.worker_id)})
         due_in = rows[0].get("due_in") if rows else None
         return None if due_in is None else float(due_in)
 
@@ -1047,9 +1073,44 @@ class Worker:
     # -- running a handler ---------------------------------------------------------------------
 
     async def _execute(self, slot: _Slot) -> None:
+        """Runs one attempt in its ``process`` span (docs/design/observability.md, 2.6): a child of the
+        context in the task's ``traceparent``, a root without one or for a run after
+        ``continue_as_new`` (linked to it then); ended with the attempt's outcome. The handler, and
+        every durable call it makes, run in its context."""
+        claimed = slot.claimed
+        run = Run(self, claimed, slot.lease)
+        parent, root, links = self.telemetry.attempt_parent(claimed.headers, claimed.run)
+
+        def attributes() -> dict[str, str | bool | int | float]:
+            out = task_attrs(claimed.queue, claimed.task, claimed.handler_version, claimed.task_id)
+            out.update({
+                "messaging.operation.type": "process",
+                "messaging.operation.name": "process",
+                "messaging.message.id": str(claimed.task_id),
+                "ripresa.task.epoch": claimed.epoch,
+                "ripresa.task.run": claimed.run,
+                "ripresa.task.failures": claimed.failures,
+                "ripresa.worker.id": str(self.worker_id),
+            })  # fmt: skip
+            return out
+
+        name = f"process {claimed.queue}"
+        tel = self.telemetry
+        slots = {"ripresa.worker.id": str(self.worker_id)}
+        with tel.span(name, "consumer", attributes, parent=parent, root=root, links=links) as span:
+            run.span = span
+            if tel.meter is not None:
+                tel.slots_used.add(1, slots)
+            try:
+                await self._attempt(slot, run)
+            finally:
+                span.set("ripresa.attempt.outcome", run.outcome)
+                if tel.meter is not None:
+                    tel.slots_used.add(-1, slots)
+
+    async def _attempt(self, slot: _Slot, run: Run) -> None:
         claimed, lease = slot.claimed, slot.lease
         codec_debug.set(self.debug_values)  # this task's context, and the handler's
-        run = Run(self, claimed, lease)
         if self.boundary is not None:  # the testing observer: its signal also aborts once the worker stops
             run.observer = self.boundary
             run.signal = BoundarySignal(lambda: lease.state() or ("stopping" if self._stopping else None))
@@ -1063,6 +1124,7 @@ class Worker:
                 if task is None:
                     await self._quarantine_unknown(claimed, lease)
                     run.outcome = "quarantined"
+                    run.span.failed(Quarantined("no handler for the task"), UNKNOWN_TASK)
                     return
                 await run.load(0)
                 self._watch_hooks(loop)
@@ -1196,6 +1258,7 @@ class Worker:
                 log(logging.INFO, "task %s cancelled while shutting down (a cancellation was pending)", tid)
         elif isinstance(flow, LeaseLost):
             run.outcome = "lease_lost"
+            run.span.failed(flow)
             log(
                 logging.WARNING,
                 "task %s: attempt %d abandoned after losing its lease: %s",
@@ -1208,6 +1271,8 @@ class Worker:
         elif isinstance(flow, Quarantined):
             # Decided by a durable call; recorded here, once none of the attempt's code runs (PYA-B4).
             run.outcome = "quarantined"
+            reason = run.pending_quarantine.get("type") if run.pending_quarantine else None
+            run.span.failed(flow, reason if isinstance(reason, str) else None)
             await run.record_quarantine()
         else:
             log(logging.ERROR, "task %s: unexpected control flow %r", tid, flow)
@@ -1233,6 +1298,7 @@ class Worker:
 
     async def _fail(self, run: Run, exc: Exception) -> bool:
         """Reports a handler's exception; True when that ended the task."""
+        run.span.failed(exc)  # its type and code only (B5): the message and traceback go to the logs alone
         if not await self._quiesced(run, exc):
             return False
         retryable = not isinstance(exc, (NonRetryable, CodecError, ValueProfileError))
