@@ -507,7 +507,14 @@ class Worker:
         ``exists``. Claims pass ``retries=0``. A lease-owned call passes its attempt's ``lease``:
         its retries are that attempt's events, logged through ``Lease.log``, so the application's
         log handlers run for them as the attempt's user code (review 6, R6-2)."""
-        return (await self._fetch_timed(sql, params, retries, lease))[0]
+        return (await self._fetch_measured(sql, params, retries, lease))[0]
+
+    async def _fetch_measured(
+        self, sql: Any, params: tuple[Any, ...], retries: int, lease: Lease | None = None
+    ) -> tuple[list[dict[str, Any]], float]:
+        """``_fetch_timed``, timed into ``ripresa.client.operation.duration``, its retries included."""
+        with timing(self.telemetry, sql):
+            return await self._fetch_timed(sql, params, retries, lease)
 
     async def _fetch_timed(
         self, sql: Any, params: tuple[Any, ...], retries: int, lease: Lease | None = None
@@ -515,14 +522,7 @@ class Worker:
         """Also returns the monotonic time just before the statement was sent: nothing can run
         between that moment and the send, so a lease measured from it is never overestimated. A
         call one of whose tries failed without an answer has no answer, whatever error a later try
-        ends with: that try may have done what it was asked (``unanswered``; review 8, N1). Timed
-        into ``ripresa.client.operation.duration``, its retries included."""
-        with timing(self.telemetry, sql):
-            return await self._fetch_retried(sql, params, retries, lease)
-
-    async def _fetch_retried(
-        self, sql: Any, params: tuple[Any, ...], retries: int, lease: Lease | None = None
-    ) -> tuple[list[dict[str, Any]], float]:
+        ends with: that try may have done what it was asked (``unanswered``; review 8, N1)."""
         assert self._pool is not None
         pool = self._pool
         attempt = 0
@@ -950,7 +950,7 @@ class Worker:
         for queue in queues:
             params = (self.worker_id, queue, Jsonb(self._caps), free - len(got.slots), self.lease_ms)
             try:
-                rows, sent = await self._fetch_timed(CLAIM, params, retries=0)
+                rows, sent = await self._fetch_measured(CLAIM, params, retries=0)
             except Exception as exc:
                 if not got.slots:
                     raise
