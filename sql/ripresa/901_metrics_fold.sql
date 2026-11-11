@@ -183,18 +183,20 @@ for each row execute function ripresa.metric_job_error();
 
 -- The xids of this database's transactions running now, other than the caller's own, read as
 -- E11's barrier reads them (contract "Changing workflow code (E11)", step 3): each backend's
--- backend_xid after pg_stat_clear_snapshot(), then the prepared transactions'. Autovacuum workers
--- are kept, conservatively.
+-- backend_xid after pg_stat_clear_snapshot(), then the prepared transactions', by this database's
+-- oid (ripresa.database_oid(), 855_drains.sql), never through the views' datname and database,
+-- which join pg_database. Autovacuum workers are kept, conservatively.
 create function ripresa.metric_running_xids() returns xid[]
 language plpgsql volatile
 as $$
 declare
+  v_db oid := ripresa.database_oid();
   v xid[];
 begin
   perform pg_stat_clear_snapshot();
-  v := array(select a.backend_xid from pg_stat_activity as a
-             where a.datname = current_database() and a.pid <> pg_backend_pid() and a.backend_xid is not null);
-  return v || array(select p.transaction from pg_prepared_xacts as p where p.database = current_database());
+  v := array(select a.backend_xid from pg_stat_get_activity(null::integer) as a
+             where a.datid = v_db and a.pid <> pg_backend_pid() and a.backend_xid is not null);
+  return v || array(select p.transaction from pg_prepared_xact() as p where p.dbid = v_db);
 end $$;
 
 -- The job's next due time: now while a round is open, else null (unfolded deltas are never overdue).
