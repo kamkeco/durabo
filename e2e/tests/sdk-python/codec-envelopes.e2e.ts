@@ -74,10 +74,10 @@ test.describe('python sdk: codec envelopes (E11)', () => {
     // What the handler and the producer saw: the application's own objects, exactly.
     expect(out.result).toEqual({ $codec: 'zz/9', data: [{ $codec: 'anything' }, { $codec: 'plain/1', data: 1 }] });
     // What the database holds: each escaped once.
-    const row = await db.one<{ payload: unknown; result: unknown }>('select payload, result from ripresa.tasks where id = $1', [out.task_id]);
+    const row = await db.one<{ payload: unknown; result: unknown }>('select payload, result from ripresa_test.tasks where id = $1', [out.task_id]);
     expect(row.payload).toEqual({ $codec: 'plain/1', data: { $codec: 'anything' } });
     expect(row.result).toEqual({ $codec: 'plain/1', data: { $codec: 'zz/9', data: [{ $codec: 'anything' }, { $codec: 'plain/1', data: 1 }] } });
-    const value = await db.one<{ value: unknown }>('select value from ripresa.checkpoints where task_id = $1 and seq = 0', [out.task_id]);
+    const value = await db.one<{ value: unknown }>('select value from ripresa_test.checkpoints where task_id = $1 and seq = 0', [out.task_id]);
     expect(value.value).toEqual({ ok: { $codec: 'plain/1', data: { $codec: 'plain/1', data: 1 } } });
   });
 });

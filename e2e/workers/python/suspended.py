@@ -149,7 +149,7 @@ async def main() -> dict[str, Any]:
     async with await psycopg.AsyncConnection.connect(os.environ["RIPRESA_DSN"], autocommit=True) as db:
         deadline = asyncio.get_running_loop().time() + 60
         while asyncio.get_running_loop().time() < deadline:
-            query = "select id, state from ripresa.tasks where id = any(%s)"
+            query = "select id, state from ripresa_test.tasks where id = any(%s)"
             rows = await (await db.execute(query, ([ref.task_id for ref in refs.values()],))).fetchall()
             states = {str(row[0]): str(row[1]) for row in rows}
             if all(state in ("succeeded", "failed", "quarantined") for state in states.values()):

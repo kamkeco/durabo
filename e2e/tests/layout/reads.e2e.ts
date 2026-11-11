@@ -94,10 +94,14 @@ test.describe('reads over both places', () => {
     expect((await place(e, id)).place).toBe('bucket');
     // B, "Partitions and reads", round 4's table: F0 + 3P for each path.
     const paths: Record<string, { sql: string; f0: number }> = {
-      task: { sql: 'select * from ripresa_v1.task($1)', f0: 22 },
-      watch_result: { sql: 'select ripresa_v1.watch_result($1)', f0: 22 },
-      children: { sql: 'select * from ripresa.child_states($1, array[$1]::uuid[])', f0: 22 },
-      idempotency: { sql: 'select ripresa.history_place($1)', f0: 22 },
+      // Round 4's 22 is 23 since the rate build's tasks_rate_admitted (780, from main): one more
+      // index of ripresa.tasks, which the planner locks with the table on these four paths' probe of
+      // it (measured 58 → 59 at P = 12, 67 → 68 at P = 15). Still below the cap's widest path
+      // (wait_results, 29 + 3P), so history_cap() is unchanged.
+      task: { sql: 'select * from ripresa_v1.task($1)', f0: 23 },
+      watch_result: { sql: 'select ripresa_v1.watch_result($1)', f0: 23 },
+      children: { sql: 'select * from ripresa.child_states($1, array[$1]::uuid[])', f0: 23 },
+      idempotency: { sql: 'select ripresa.history_place($1)', f0: 23 },
       checkpoints: { sql: 'select * from ripresa_v1.checkpoints($1)', f0: 28 },
       recorded_response: { sql: "select * from ripresa.recorded_response($1, 1, gen_random_uuid(), 'complete', '\\x00'::bytea, null, '{}'::jsonb)", f0: 28 },
       wait_results: { sql: 'select * from ripresa_v1.wait_results($1, 0)', f0: 29 },

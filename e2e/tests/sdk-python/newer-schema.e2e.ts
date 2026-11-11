@@ -58,7 +58,11 @@ test.describe('python sdk: a newer 1.x schema (E17)', () => {
         hello: { secret: 'newer-schema', from: 'producer' },
       },
     });
-    // The SDK neither reads nor writes what it doesn't know: the new column stays null on its tasks.
-    expect(await db.one<{ n: number; noted: number }>('select count(*)::int as n, count(e17_note)::int as noted from ripresa.tasks')).toEqual({ n: 2, noted: 0 });
+    // The SDK neither reads nor writes what it doesn't know: the new column stays null on its tasks,
+    // live or finished (the migration's step mirrored it into the history layout's finished tables).
+    expect(await db.one<{ n: number; noted: number }>(
+      `select count(*)::int as n, count(e17_note)::int as noted from (select e17_note from ripresa.tasks
+         union all select e17_note from ripresa.finished union all select e17_note from ripresa.finished_overflow) as t`,
+    )).toEqual({ n: 2, noted: 0 });
   });
 });
