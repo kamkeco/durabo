@@ -116,7 +116,7 @@ test('walkthrough: ready for a handler version no worker serves: doctor finds it
   await register(db, ['q'], 1);
   const [task] = await enqueue(db, 'q', 'job', 1, { handler_version: 2 });
   const versions = async () => json<{ checks: Array<{ check: string; status: string; details: string[] }> }>(await cli(procs, db, ['doctor', '--json'])).checks.find((c) => c.check === 'versions');
-  expect(await versions()).toMatchObject({ status: 'problem', details: [expect.stringMatching(/^queue q: job@2, 1 ready since /)] });
+  expect(await versions()).toMatchObject({ status: 'problem', details: [expect.stringMatching(/^queue q: job@2, 1 ready, the oldest enqueued \d{4}-/)] });
   expect((await cli(procs, db, ['tasks', 'show', task as string])).stdout).toMatch(new RegExp(`^task: +${task}  job@2 in queue q$`, 'm'));
   // The cause: no worker registers job@2. One that does clears it.
   await register(db, ['q'], 2, '00000000-0000-4000-8000-0000000000e2');

@@ -167,7 +167,9 @@ class TransactionEnded(RipresaError, NonRetryable):
 class TaskBound(RipresaError):
     """A per-task bound of the engine (RP003): a spawn beyond its queue's ``max_task_children``
     children that aren't final (``bound`` is ``"children"``), or a send beyond the target's
-    ``max_task_messages`` unconsumed messages (``"messages"``). The engine names the bound in the
+    ``max_task_messages`` unconsumed messages (``"messages"``), or a run's 1,001st patch
+    (``"patches"``, ``ctx.patched``: raised by the durable call that recorded it, or by the
+    outcome). The engine names the bound in the
     error's CONSTRAINT field, which is what ``bound`` reads; None when it names neither. Stored with
     the type ``task_bound``. A spawn or a durable send that raises it leaves its sequence number
     without a record, so the attempt makes no durable call after it (it may continue as new)."""
@@ -188,6 +190,17 @@ class WaitDeadlock(RipresaError, NonRetryable):
     it, and no durable call may follow it (its sequence number has no record). Give the wait a
     timeout, the child a deadline or another key, or let the limit not keep slots. Stored with the
     type ``wait_deadlock``."""
+
+
+class VersionDrained(RipresaError, NonRetryable):
+    """The task's version is drained (RP004, core contract, "Changing workflow code (E11)"): an
+    administrator stopped new tasks of that ``(queue, task, version)`` (``ripresa versions drain``),
+    so an enqueue, an ``enqueue_many`` (the whole batch), a spawn or a ``continue_as_new`` into it
+    creates nothing. Never retried: create the task at the version that replaced it. In a handler, a
+    spawn that raises it leaves its sequence number without a record, so no durable call may follow
+    (the handler may still continue as new into another version, or return, or raise); a task that
+    fails with it fails without retrying. Stored with the type ``version_drained``. On your own
+    connection it is raised inside your transaction, without a retry."""
 
 
 class WaitCancelled(RipresaError, NonRetryable):
@@ -257,6 +270,7 @@ DATABASE_ERROR = "DatabaseError"  # a database error the server sent: {"type", "
 TASK_BOUND = "task_bound"  # RP003, a per-task bound (E06)
 WAIT_CANCELLED = "wait_cancelled"  # a replayed wait that recorded a cancellation (E06)
 WAIT_DEADLOCK = "wait_deadlock"  # RP005, a wait that would deadlock a concurrency limit (E09)
+VERSION_DRAINED = "version_drained"  # RP004, a drained version (E11)
 SDK_ERROR_TYPES: dict[type[BaseException], str] = {
     ValueProfileError: VALUE_PROFILE,
     StepTimeout: STEP_TIMEOUT,
@@ -265,6 +279,7 @@ SDK_ERROR_TYPES: dict[type[BaseException], str] = {
     TaskBound: TASK_BOUND,
     WaitCancelled: WAIT_CANCELLED,
     WaitDeadlock: WAIT_DEADLOCK,
+    VersionDrained: VERSION_DRAINED,
 }
 """The stored type of each SDK exception class a task error or a step failure record can hold."""
 SDK_ERROR_CLASSES: dict[str, type[Exception]] = {
@@ -275,6 +290,7 @@ SDK_ERROR_CLASSES: dict[str, type[Exception]] = {
     TASK_BOUND: TaskBound,
     WAIT_CANCELLED: WaitCancelled,
     WAIT_DEADLOCK: WaitDeadlock,
+    VERSION_DRAINED: VersionDrained,
 }
 """The class a replay raises for each stored type of ``SDK_ERROR_TYPES``."""
 
