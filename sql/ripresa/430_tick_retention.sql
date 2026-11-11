@@ -471,6 +471,101 @@ begin
   return jsonb_build_object('settled', false, 'waiting_for', p_waiting);
 end $$;
 
+-- What a barrier waits for now (for operators: maintenance_lag, history_status, `ripresa doctor`),
+-- read as xact_barrier reads it (855: step 2's snapshots at or before p_mark while no horizon is
+-- recorded, else step 4's xids older than p_horizon, then prepared transactions; p_xids false: the
+-- snapshot step alone, the detach's) but taking nothing and writing nothing. {"step" (snapshots or
+-- xids), "pid", "backend_type", "xact_age_ms", "xmin_age", "xid_age"}, or {"step", "pid": null,
+-- "prepared", "xid_age"} for a prepared transaction; pid null when nothing holds it now (the next
+-- call passes). backend_type and xact_age_ms are null where pg_stat_activity hides them: another
+-- role's backend, the owner without pg_read_all_stats. Reads this database's backends by its oid,
+-- never through pg_database.
+create function ripresa.barrier_holder(p_mark xid8, p_horizon xid8, p_xids boolean) returns jsonb
+language plpgsql volatile
+as $$
+declare
+  v_db oid := ripresa.database_oid();
+  v_a record;
+  v_p record;
+  v_out jsonb := jsonb_build_object('step', case when p_horizon is null then 'snapshots' else 'xids' end);
+begin
+  perform pg_stat_clear_snapshot();
+  if p_horizon is null then
+    select a.pid, a.backend_type, a.xact_start, a.backend_xmin, a.backend_xid into v_a
+    from pg_stat_get_activity(null::integer) as a
+    where a.datid = v_db and a.pid <> pg_backend_pid()
+      and a.backend_xmin is not null and age(a.backend_xmin) >= age(xid(p_mark))
+      and a.backend_type is distinct from 'autovacuum worker'
+    order by age(a.backend_xmin) desc, a.pid
+    limit 1;
+  else
+    select a.pid, a.backend_type, a.xact_start, a.backend_xmin, a.backend_xid into v_a
+    from pg_stat_get_activity(null::integer) as a
+    where a.datid = v_db and a.pid <> pg_backend_pid()
+      and a.backend_xid is not null and age(a.backend_xid) > age(xid(p_horizon))
+      and a.backend_type is distinct from 'autovacuum worker'
+    order by age(a.backend_xid) desc, a.pid
+    limit 1;
+  end if;
+  if v_a.pid is not null then
+    return v_out || jsonb_build_object('pid', v_a.pid, 'backend_type', v_a.backend_type,
+      'xact_age_ms', case when v_a.xact_start is not null then ripresa.ms_between(v_a.xact_start, clock_timestamp()) end,
+      'xmin_age', age(v_a.backend_xmin), 'xid_age', age(v_a.backend_xid));
+  end if;
+  if p_horizon is not null and p_xids then
+    select p.gid, p.transaction into v_p
+    from pg_prepared_xact() as p
+    where p.dbid = v_db and age(p.transaction) > age(xid(p_horizon))
+    order by age(p.transaction) desc, p.gid
+    limit 1;
+    if found then
+      return v_out || jsonb_build_object('pid', null, 'prepared', v_p.gid, 'xid_age', age(v_p.transaction));
+    end if;
+  end if;
+  return v_out || jsonb_build_object('pid', null);
+end $$;
+
+-- A held fence: with a publication waiting to settle, its time and age (p_now, the database clock)
+-- and what the seal's barrier waits for now (barrier_holder, against the cursor's mark and
+-- horizon): {"published_at", "age_ms", ...barrier_holder's}. Null when no publication waits.
+create function ripresa.retention_fence_holder(p_now timestamptz) returns jsonb
+language plpgsql volatile
+as $$
+declare
+  v_c record;
+begin
+  select c.published_fence, c.settled_fence, c.mark, c.horizon into v_c from ripresa.retention_cursor as c;
+  if v_c.mark is null or v_c.published_fence is null
+     or v_c.published_fence <= coalesce(v_c.settled_fence, '-infinity') then
+    return null;
+  end if;
+  return jsonb_build_object('published_at', ripresa.iso(v_c.published_fence),
+    'age_ms', ripresa.ms_between(v_c.published_fence, p_now))
+    || ripresa.barrier_holder(v_c.mark, v_c.horizon, true);
+end $$;
+
+-- The held fence as maintenance_lag's retention item says it (940): '' when none is held.
+create function ripresa.retention_fence_text(p_now timestamptz) returns text
+language plpgsql volatile
+as $$
+declare
+  h jsonb := ripresa.retention_fence_holder(p_now);
+begin
+  if h is null then
+    return '';
+  end if;
+  return format('; held by the retention fence published at %s (%s ms ago), which waits for %s',
+    h ->> 'published_at', h ->> 'age_ms',
+    case when h ? 'prepared' then format('prepared transaction %s (xid age %s)', h ->> 'prepared', h ->> 'xid_age')
+         when h ->> 'pid' is null then 'nothing now: the next tick settles it'
+         else format('backend pid %s (%s, transaction %s, %s %s xids old)', h ->> 'pid',
+                coalesce(h ->> 'backend_type', 'type not visible without pg_read_all_stats'),
+                coalesce((h ->> 'xact_age_ms') || ' ms old', 'age not visible'),
+                case when h ->> 'step' = 'snapshots' then 'its snapshot' else 'its xid' end,
+                coalesce(case when h ->> 'step' = 'snapshots' then h ->> 'xmin_age' else h ->> 'xid_age' end, '?'))
+    end);
+end $$;
+
 create function ripresa.tick_retention(p_now timestamptz, p_budget_end timestamptz, p_subxacts int)
 returns jsonb
 language plpgsql

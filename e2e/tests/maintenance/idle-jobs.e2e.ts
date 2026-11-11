@@ -45,6 +45,11 @@ test.describe('the idle tick', () => {
     // E17's row-delete cursor (430) reads its row, one descent of the due list and of the deferrals,
     // and one of the retiring buckets' index (the fallback without a maintainer, design B): 11, one
     // buffer more than L1's sweep, which had no fallback to look for.
+    // The bound, promote + 5 (6 + 5 = 11): before E17 retention was promote + 4 (10 against 6: its
+    // probes of the deferrals, the reservations and workers_seen beyond what promote reads); the
+    // fallback adds one keyed probe of the retiring buckets (history_buckets' partial index on
+    // state = 'retiring', empty when idle: its root page, one buffer). Nothing in it grows with the
+    // backlog; idle.e2e.ts checks the whole idle tick against 1M ready and 1M finished tasks.
     expect(cost.cascade).toBeLessThanOrEqual(cost.promote! + 1);
     expect(cost.retention).toBeLessThanOrEqual(cost.promote! + 5);
   });

@@ -121,8 +121,9 @@ begin
   v_head := false;
   -- E17: a finished task leaves with its bucket's partitions or, row_delete, by the row-delete
   -- cursor (430_tick_retention.sql): the due list (ripresa.retention_due) from the cursor, by its
-  -- key, each task the cursor set aside in its deferrals passed over.
-  for r in select d.task_id as id, null::text as queue, d.expire_at as at
+  -- key, each task the cursor set aside in its deferrals passed over. A head past the settled fence
+  -- waits for the fence (B, "The horizon"): its item says what holds it (retention_fence_text, 430).
+  for r in select d.task_id as id, null::text as queue, d.expire_at as at, c.settled_fence as settled
            from ripresa.retention_cursor as c
            cross join lateral (
              select d.task_id, d.expire_at from ripresa.retention_due as d
@@ -136,7 +137,8 @@ begin
     if r.at <= v_now then
       v_best := r.at;
       v_item := format('task %s of queue %s', r.id,
-        coalesce(r.queue, (select f.queue from ripresa.cli_finished_rows as f where f.id = r.id limit 1)));
+        coalesce(r.queue, (select f.queue from ripresa.cli_finished_rows as f where f.id = r.id limit 1)))
+        || case when r.at > coalesce(r.settled, '-infinity') then ripresa.retention_fence_text(v_now) else '' end;
     end if;
     exit;
   end loop;

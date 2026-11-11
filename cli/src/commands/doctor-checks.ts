@@ -462,9 +462,15 @@ export async function checkRetention(db: Db, f: Facts): Promise<CheckResult> {
     ...queues.map((q) => `queue ${q.queue}: finished tasks kept ${q.retention_ms === 0 ? 'not at all' : duration(q.retention_ms)}`),
   ];
   if (behind.length > 0) {
+    // E17: a head past the settled retention fence waits for the backend maintenance_lag names
+    // (430_tick_retention.sql, retention_fence_text): a long transaction, or an old snapshot.
+    const fenced = behind.some((l) => l.item.includes('held by the retention fence'));
     return result('retention', 'problem', `retention is ${duration((behind[0] as (typeof behind)[number]).lag_ms)} behind: finished tasks outlive their queue's retention`,
       [...behind.map((l) => `oldest past retention: ${l.item}, due ${time(l.due_at)}`), ...details],
-      'tick runs retention: make sure it is called (see tick); with a huge backlog of finished tasks, call tick more often or with a larger p_max_ms');
+      [
+        fenced ? 'the retention fence deletes nothing until every transaction and snapshot older than its publication has ended: end the backend it names (its transaction, or the session holding the snapshot), as its owner or a superuser: select pg_terminate_backend(<pid>); without pg_read_all_stats the engine\'s owner can\'t tell autovacuum workers apart and waits for them too (a backend whose type isn\'t visible): grant it to the owner, as a superuser: GRANT pg_read_all_stats TO <owner>' : '',
+        'tick runs retention: make sure it is called (see tick); with a huge backlog of finished tasks, call tick more often or with a larger p_max_ms',
+      ].filter(Boolean).join('; '));
   }
   const none = queues.filter((q) => q.retention_ms === 0);
   const long = queues.filter((q) => q.retention_ms > 90 * 86_400_000);

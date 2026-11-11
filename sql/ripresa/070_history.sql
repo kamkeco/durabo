@@ -37,6 +37,9 @@ create table ripresa.history_buckets (
   -- The fallback's progress without a maintainer (B, "Without a maintainer"; 430_tick_retention.sql):
   -- the last task id of the retiring bucket the retention job has emptied up to.
   empty_after uuid,
+  -- When it was marked retiring (440, on tick's clock): due for the maintainer's detach since then
+  -- (history_status, 975).
+  retired_at timestamptz,
   created_at timestamptz not null,
   -- Row zero: when the maintainer last ran (B4).
   maintained_at timestamptz,
@@ -337,6 +340,26 @@ begin
   -- And the move's statements, for the columns and members there are now (B2, item 1).
   perform ripresa.history_compile();
   return v_added;
+end $$;
+
+-- Whether a twin lacks a column of its live table: a migration's step added one (a compatible
+-- migration may: upgrades-and-history.md, "Compatible"), and history_mirror must run before the
+-- step commits, else a task finishing after it moves without the column's value (the compiled
+-- move names the old columns). migrate_done (973) and migration_finish (974) ask it, so a step
+-- that adds nothing writes no catalog row for the mirror.
+-- PL/pgSQL, so its body is bound when it runs: the finished tables come later in this file.
+create function ripresa.history_mirror_due() returns boolean
+language plpgsql stable
+as $$
+begin
+  return exists (
+    select 1
+    from (select 'ripresa.tasks'::regclass as live, 'ripresa.finished'::regclass as twin
+          union all select 'ripresa.tasks'::regclass, 'ripresa.finished_overflow'::regclass
+          union all select m.live, m.twin from ripresa.history_members() as m) as p
+    join pg_catalog.pg_attribute as a on a.attrelid = p.live and a.attnum > 0 and not a.attisdropped
+    where not exists (select 1 from pg_catalog.pg_attribute as t
+                      where t.attrelid = p.twin and t.attname = a.attname and not t.attisdropped));
 end $$;
 
 -- Finished tasks, partitioned by bucket_at (B, "Two timestamps"): the start of the bucket the task

@@ -6,6 +6,8 @@
 
 import { expect, test } from '../../fixtures/index.ts';
 import { BOOM, Engine } from '../engine/helpers.ts';
+import { migrate } from '../../support/migrate.ts';
+import { FINISH, type Step, bundleWith } from '../migrations/helpers.ts';
 import { buckets, history, place, running } from './helpers.ts';
 
 const MOVE = ['history_move_out', 'history_members_out', 'history_task_out', 'history_members_back', 'history_task_back', 'history_locate', 'history_move_back'];
@@ -62,6 +64,39 @@ test.describe('the move: its statements', () => {
     expect((await e.one<{ s: string }>('select ripresa_v1.resume($1) as s', [id])).s).toBe('resumed');
     expect(await e.query('select note from ripresa.checkpoints where task_id = $1', [id])).toEqual([{ note: 'kept' }, { note: 'kept' }]);
     expect(await e.query('select tag from ripresa.tasks where id = $1', [id])).toEqual([{ tag: 't' }]);
+  });
+
+  test("a column a migration's step adds to ripresa.tasks moves with a task that finishes in the migration's next step, and a public entry a step creates empties the move's marker", async ({ db }) => {
+    const e = await Engine.open(db);
+    await buckets(e);
+    await e.putQueue('q', {});
+    const id = await e.enqueue('q', 'job', {});
+    // Each step reports with migrate_done in its own transaction: the column's step mirrors it into
+    // the finished tables and recompiles the move there, so the cancel two steps later moves the
+    // value. Without it the finished tables lacked the column until (at best) migration_finish.
+    const step = (statement: string, locks: string, budget: number): Step => ({
+      kind: 'tx', statement, locks, lock_budget_ms: budget, timeout_ms: 5_000, estimate: { fixed_ms: 5 },
+    });
+    const bundle = await bundleWith(db, [{
+      name: 'a column on ripresa.tasks, then a task finishing',
+      steps: [
+        { ...step('alter table ripresa.tasks add column e17_tag text', 'AccessExclusiveLock', 300), verify: { column: ['ripresa.tasks', 'e17_tag'] } },
+        step(`update ripresa.tasks set e17_tag = 'kept' where id = '${id}'`, 'RowExclusiveLock', 0),
+        step(`select ripresa_v1.cancel('${id}'::uuid)`, 'RowExclusiveLock', 0),
+        // A public entry a step creates empties the move's marker on entry too (P1, S2), as 990 makes
+        // every installed one do: migrate_done resets it in the step's transaction.
+        step('create function ripresa_v1.e17_entry() returns int language sql as $f$ select 1 $f$', 'RowExclusiveLock', 0),
+        FINISH,
+      ],
+    }]);
+    await migrate({ url: db.directUrl, bundle: JSON.stringify(bundle) });
+    const { may } = await e.one<{ may: boolean }>("select has_parameter_privilege('ripresa.moving', 'set') as may");
+    expect(await e.query(`select coalesce('ripresa.moving=' = any (p.proconfig), false) as reset from pg_proc as p
+                          where p.oid = 'ripresa_v1.e17_entry()'::regprocedure`)).toEqual([{ reset: may }]);
+    expect(await place(e, id)).toMatchObject({ place: 'bucket', state: 'cancelled' });
+    expect(await e.query('select e17_tag from ripresa.finished where id = $1', [id])).toEqual([{ e17_tag: 'kept' }]);
+    expect((await e.one<{ s: string }>('select ripresa_v1.resume($1) as s', [id])).s).toBe('resumed');
+    expect(await e.query('select e17_tag from ripresa.tasks where id = $1', [id])).toEqual([{ e17_tag: 'kept' }]);
   });
 
   test('the move trigger is the last AFTER ROW UPDATE trigger on ripresa.tasks, and no trigger name sorts after it', async ({ db }) => {

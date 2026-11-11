@@ -9,6 +9,8 @@
 // row and marked emptied.
 
 import { expect, test } from '../../fixtures/index.ts';
+import { callBuffers } from '../claims/helpers.ts';
+import { cli, json } from '../cli/helpers.ts';
 import { Engine } from '../engine/helpers.ts';
 import { buckets, history, running } from './helpers.ts';
 
@@ -99,6 +101,45 @@ test.describe('the row-delete cursor (B3, 430)', () => {
     expect(r.retention).toMatchObject({ deleted: 1 });
   });
 
+  test("a held fence, for operators: maintenance_lag's retention item and doctor name the fence's age and the backend it waits for", async ({ db, procs }) => {
+    const e = await Engine.open(db);
+    await e.putQueue('q', { retention_ms: 3_600_000 });
+    await earlyInBucket(e);
+    await finished(e, 1);
+    await e.advance(3_600_000 + 1000);
+    const lag = async () => (await e.query<{ item: string }>("select item from ripresa_v1.maintenance_lag() where job = 'retention'"))[0]?.item;
+    // Due, nothing published yet: the item names the task alone.
+    expect(await lag()).toMatch(/^task \S+ of queue q$/);
+    const holder = await db.session();
+    await holder.query('begin isolation level repeatable read');
+    await holder.query('select 1');
+    const pid = (await holder.query<{ pid: number }>('select pg_backend_pid() as pid')).rows[0]!.pid;
+    try {
+      expect((await tick(e)).retention).toMatchObject({ fence_published: true, deleted: 0 });
+      // Two hours on (past doctor's hour of lag), the snapshot still open: the seal waits for it.
+      await e.advance(2 * 3_600_000);
+      expect((await tick(e)).seal!.fence).toMatchObject({ settled: false });
+      const { h } = await e.one<{ h: Record<string, unknown> }>('select ripresa.retention_fence_holder(ripresa.now()) as h');
+      // The same role as the holder's: its backend type and transaction start are visible.
+      expect(h).toMatchObject({ step: 'snapshots', age_ms: 2 * 3_600_000, pid, backend_type: 'client backend' });
+      expect(h.xact_age_ms).toEqual(expect.any(Number));
+      expect(Number(h.xmin_age)).toBeGreaterThan(0);
+      const item = await lag();
+      expect(item).toContain(`; held by the retention fence published at ${String(h.published_at)} (7200000 ms ago), which waits for backend pid ${pid} (client backend, transaction `);
+      expect(item).toMatch(/ ms old, its snapshot \d+ xids old\)$/);
+      const now = (await e.one<{ now: string }>("select current_setting('ripresa.fake_now') as now")).now;
+      const run = await cli(procs, null, ['doctor', '--json'], { url: db.directUrl, env: { PGOPTIONS: `-c ripresa.fake_now=${now}` } });
+      const check = json<{ checks: Array<{ check: string; status: string; details: string[]; fix?: string }> }>(run).checks.find((c) => c.check === 'retention');
+      expect(check).toMatchObject({ status: 'problem', fix: expect.stringContaining('the retention fence deletes nothing until') });
+      expect(check?.details[0]).toContain(`which waits for backend pid ${pid} (client backend`);
+    } finally {
+      await holder.query('commit');
+    }
+    // Ended: the next seal settles it, and the item no longer mentions a fence.
+    expect((await tick(e)).seal!.fence).toMatchObject({ settled: true });
+    expect(await e.one('select ripresa.retention_fence_holder(ripresa.now()) as h')).toEqual({ h: null });
+  });
+
   test('a history longer than a batch goes over several, the task marked deleting from the first, so Resume answers not_found', async ({ db }) => {
     const e = await Engine.open(db);
     await e.putQueue('q', { retention_ms: 3_600_000 });
@@ -168,5 +209,29 @@ test.describe('the row-delete cursor (B3, 430)', () => {
     // A maintainer that ran within a bucket's width turns the fallback off.
     await e.query('update ripresa.history_buckets set maintained_at = ripresa.now() where id = 0');
     expect(await e.one('select ripresa.retention_fallback(ripresa.now()) as f')).toEqual({ f: false });
+  });
+
+  test("after a batch of deletes the idle pass reads no dead entry: it costs what an empty due list does, without VACUUM (B, round 3)", async ({ db }) => {
+    const e = await Engine.open(db);
+    await e.putQueue('q', { retention_ms: 3_600_000 });
+    await earlyInBucket(e);
+    const pass = "select ripresa.tick_retention(ripresa.now(), clock_timestamp() + interval '100 milliseconds', 4)";
+    for (let i = 0; i < 4; i++) await e.query(pass);
+    const idle = async () => Math.min(await callBuffers(e.client, pass), await callBuffers(e.client, pass));
+    const empty = await idle();
+    // 1,000 tasks cancelled ready: final, row_delete, in the due list.
+    await e.query("select ripresa_v1.enqueue('q', 'job', '{}') from generate_series(1, 1000)");
+    await e.query("select ripresa_v1.cancel(t.id) from ripresa.tasks as t where t.queue = 'q'");
+    const due = async () => (await e.one<{ n: number }>('select count(*)::int as n from ripresa.retention_due')).n;
+    expect(await due()).toBe(1000);
+    await e.advance(3_600_000 + 1000);
+    for (let i = 0; i < 60 && (await due()) > 0; i++) {
+      await tick(e);
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    expect(await due()).toBe(0);
+    // 1,000 dead entries in the due list's index behind the cursor, and their dead rows: the seek from
+    // the cursor starts past them. One more level of the index at most.
+    expect(await idle()).toBeLessThanOrEqual(empty + 2);
   });
 });
