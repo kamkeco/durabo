@@ -106,6 +106,12 @@ test.describe('reads over both places', () => {
       recorded_response: { sql: "select * from ripresa.recorded_response($1, 1, gen_random_uuid(), 'complete', '\\x00'::bytea, null, '{}'::jsonb)", f0: 28 },
       wait_results: { sql: 'select * from ripresa_v1.wait_results($1, 0)', f0: 29 },
       task_detail: { sql: 'select ripresa_v1.task_detail($1)', f0: 52 },
+      // E22's reads of a finished task (round 4's row "E22's stream_read, the log's read": 28 + 3P):
+      // each names one rows member, the twin through its parent, as checkpoints does.
+      log_entries: { sql: "select * from ripresa_v1.log_entries($1, 'chat')", f0: 28 },
+      log_tail: { sql: "select * from ripresa_v1.log_tail($1, 'chat')", f0: 28 },
+      log_head: { sql: "select ripresa_v1.log_head($1, 'chat')", f0: 28 },
+      stream_read: { sql: 'select * from ripresa_v1.stream_read($1)', f0: 28 },
     };
     const measure = async () => {
       const p = await partitions(e);

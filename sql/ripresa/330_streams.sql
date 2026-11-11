@@ -3,8 +3,15 @@
 -- appended by the lease holder (from inside a step's function: an append is lease-owned and fenced,
 -- but takes no seq of its own, writes no checkpoint and isn't replayed), read from a cursor without
 -- a lease, and kept as a ring of the queue's stream_keep newest chunks. continue_as_new and resume
--- keep a task's stream. Nothing cascades from the task row: retention and purge drain these tables
--- first (retention_rows, 430_tick_retention.sql), the chunks then the head.
+-- keep a task's stream; retention and purge delete it with its history.
+--
+-- History members (E17's layout, 070_history.sql; docs/design/upgrades-and-history.md, B "History
+-- tables are a list"): the chunks are a rows member, the head a head member, which a final
+-- transition moves whole with the task row and Resume moves back with it, so positions continue,
+-- and which the row-delete cursor and purge delete only with the task row, after every chunk. So no
+-- foreign key names ripresa.tasks, and the one writer, stream_append, locks the task's active row
+-- first. The ring deletes chunks only on appends, under the lease, so a finished stream is frozen
+-- and moves like a log; an observer's stream_read of a finished task reads both places.
 --
 -- Positions from the head: stream_append takes the task row lock (lock_lease), then, in a later
 -- statement, its positions from the task's stream_heads row (an upsert adding the chunk count), and
@@ -22,16 +29,18 @@
 -- append would write a new version of the engine's hottest row); neither column is in an index and
 -- the table leaves room on its pages, so the update is HOT.
 create table ripresa.stream_heads (
-  task_id uuid primary key references ripresa.tasks (id),
+  task_id uuid primary key,
   next_position bigint not null check (next_position >= 1),
-  kept_from bigint not null default 0 check (kept_from between 0 and next_position)
+  kept_from bigint not null default 0 check (kept_from between 0 and next_position),
+  -- A head carries no value (E17: its row counts in the move's row bound, never past it).
+  stored_size int not null generated always as (0) stored
 ) with (fillfactor = 50);
 
 -- One chunk per row. (run, seq, epoch, try) is the chunk's stream identity: the call is (run, seq),
 -- and (epoch, try) orders its tries. value is a JSON value of at most 64 KiB; created_at is the
 -- append's fence time.
 create table ripresa.stream_chunks (
-  task_id uuid not null references ripresa.tasks (id),
+  task_id uuid not null,
   position bigint not null check (position >= 0),
   epoch bigint not null check (epoch >= 1),
   run int not null check (run >= 1),
@@ -39,8 +48,15 @@ create table ripresa.stream_chunks (
   try int not null check (try >= 1),
   value jsonb not null,
   created_at timestamptz not null,
+  -- The row's stored size as the value profile measures it (E17: the move's bounds).
+  stored_size int not null generated always as (octet_length(value::text)) stored,
   primary key (task_id, position)
 );
+
+-- The members (070_history.sql): the head first and whole, the chunks by position, the oldest
+-- first, after the logs (320) and before attempts (90).
+select ripresa.history_add_member('ripresa.stream_heads', 'finished_stream_heads', '{next_position}', 'stored_size', 'head', 61);
+select ripresa.history_add_member('ripresa.stream_chunks', 'finished_stream_chunks', '{position}', 'stored_size', 'rows', 60);
 
 -- Watches (contract "Notifications" as E22 extends it): one row per watched task, until when a
 -- reader asked for notifications of its appends, upserted by watch_stream with the greater until. A
@@ -190,7 +206,12 @@ end $$;
 -- same on every row): a reader whose cursor is behind it reports the gap cursor + 1 ..
 -- first_position - 1, which the ring trimmed. Read without a lease, the page and first_position in
 -- one statement, so from one snapshot: every snapshot holds a prefix of the positions still stored,
--- so a reader that asks for the positions after its last neither skips nor repeats one.
+-- so a reader that asks for the positions after its last neither skips nor repeats one. A live
+-- task's chunks are live; a finished one's are read over both places (E17, P1, Read: its bucket's
+-- partitions of finished_stream_chunks through the twin's parent, and the live table for what its
+-- move left pending or an overflow task's), each chunk in one place, under the STABLE function's one
+-- snapshot, as log_page (320) and checkpoints() (310) read: so a finished stream reads the same
+-- before and after its move, and first_position is the least over both.
 create function ripresa_v1.stream_read(p_task_id uuid, p_after bigint default -1, p_limit int default 100)
 returns table ("position" bigint, run int, seq int, epoch bigint, try int, value jsonb,
                created_at timestamptz, first_position bigint)
@@ -203,18 +224,39 @@ begin
   end if;
   perform ripresa.check_int('after', p_after, -1, 9007199254740991);
   perform ripresa.check_int('limit', p_limit, 1, 1000);
+  if ripresa.log_live(p_task_id) then
+    return query
+      select c.position, c.run, c.seq, c.epoch, c.try, c.value, c.created_at,
+             (select o.position from ripresa.stream_chunks as o
+              where o.task_id = p_task_id order by o.position limit 1)
+      from ripresa.stream_chunks as c
+      where c.task_id = p_task_id and c.position > p_after
+      order by c.position
+      limit p_limit;
+    return;
+  end if;
   return query
     select c.position, c.run, c.seq, c.epoch, c.try, c.value, c.created_at,
-           (select o.position from ripresa.stream_chunks as o
-            where o.task_id = p_task_id order by o.position limit 1)
-    from ripresa.stream_chunks as c
-    where c.task_id = p_task_id and c.position > p_after
+           least((select o.position from ripresa.stream_chunks as o
+                  where o.task_id = p_task_id order by o.position limit 1),
+                 (select o.position from ripresa.finished_stream_chunks as o
+                  where o.task_id = p_task_id order by o.position limit 1))
+    from (
+      select c.position, c.run, c.seq, c.epoch, c.try, c.value, c.created_at
+      from ripresa.stream_chunks as c
+      where c.task_id = p_task_id and c.position > p_after
+      union all
+      select c.position, c.run, c.seq, c.epoch, c.try, c.value, c.created_at
+      from ripresa.finished_stream_chunks as c
+      where c.task_id = p_task_id and c.position > p_after
+    ) as c
     order by c.position
     limit p_limit;
 end $$;
 
 -- The channel to LISTEN on before watching a task's stream, and whether stream notifications are on
--- for its queue now (for an unknown task, for the installation).
+-- for its queue now (for an unknown task, for the installation; a finished task's queue is read
+-- from its finished row, E17's history_read).
 create function ripresa_v1.stream_channel(p_task_id uuid)
 returns table (channel text, enabled boolean)
 language plpgsql stable security definer
@@ -227,7 +269,8 @@ begin
   end if;
   return query
     select ripresa.stream_channel_name(p_task_id),
-           ripresa.streams_enabled((select t.queue from ripresa.tasks as t where t.id = p_task_id));
+           ripresa.streams_enabled(coalesce((select t.queue from ripresa.tasks as t where t.id = p_task_id),
+                                            ((ripresa.history_read(p_task_id)).o_task).queue));
 end $$;
 
 -- Asks for notifications of a task's appends for p_ms (1,000 to 600,000) from now: locks the task
@@ -238,7 +281,10 @@ end $$;
 -- (at READ COMMITTED, the level SDKs append at; an appender whose REPEATABLE READ snapshot predates
 -- the watch doesn't see it, and the reader's poll bounds the delay). Renewed every p_ms / 2.
 -- Returns the task's state (a final one records nothing: a finished task appends nothing), or
--- not_found.
+-- not_found. A finished task is in ripresa.finished or the overflow table (E17, L2): a lock that
+-- finds no active row reads where the task is in one statement (one snapshot sees it in one place),
+-- answers a finished one's final state from there, and locks again when a Resume moved it back
+-- between the two (at READ COMMITTED; at REPEATABLE READ or SERIALIZABLE the snapshot the lock saw).
 create function ripresa_v1.watch_stream(p_task_id uuid, p_ms int)
 returns text
 language plpgsql security definer
@@ -252,10 +298,21 @@ begin
     perform ripresa.invalid('task_id', 'must not be null');
   end if;
   perform ripresa.check_int('ms', p_ms, 1000, 600000);
-  select t.state into v_state from ripresa.tasks as t where t.id = p_task_id for share;
-  if not found then
-    return 'not_found';
-  end if;
+  loop
+    select t.state into v_state from ripresa.tasks as t where t.id = p_task_id for share;
+    exit when found;
+    v_state := (select x.state from (
+                  select t.state from ripresa.tasks as t where t.id = p_task_id
+                  union all select f.state from ripresa.finished as f where f.id = p_task_id
+                  union all select f.state from ripresa.finished_overflow as f where f.id = p_task_id) as x
+                limit 1);
+    if v_state is null then
+      return 'not_found';
+    end if;
+    if v_state in ('succeeded', 'failed', 'cancelled') then
+      return v_state;
+    end if;
+  end loop;
   if v_state in ('succeeded', 'failed', 'cancelled') then
     return v_state;
   end if;

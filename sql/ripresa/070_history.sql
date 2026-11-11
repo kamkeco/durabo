@@ -466,6 +466,14 @@ create function ripresa.history_members_count(p_id uuid, p_limit int) returns in
 language plpgsql
 as $$ begin return 0; end $$;
 
+-- How many rows task p_id has in the head members (E22's stream head, log directory and count: at
+-- most 18), live: one probe of each head member by task_id. A tick job's admission reads it for a
+-- unit whose history it keeps pending, since a head is never pending (B, "History tables are a
+-- list": heads move whole with the task row), so the heads' writes are reserved even then.
+create function ripresa.history_heads_count(p_id uuid) returns int
+language plpgsql
+as $$ begin return 0; end $$;
+
 -- A resumed task's members back from its twins into the live tables, whatever the bound.
 create function ripresa.history_members_back(p_id uuid) returns void
 language plpgsql
@@ -507,7 +515,7 @@ as $$
   where c.oid = p_rel
 $$;
 
--- Writes the six functions above for the members and columns there are now.
+-- Writes the seven functions above for the members and columns there are now.
 create function ripresa.history_compile() returns void
 language plpgsql
 as $$
@@ -523,6 +531,7 @@ declare
   v_out text := '';
   v_back text := '';
   v_count text := '';
+  v_heads text := '';
   v_body text;
 begin
   for v_m in select m.live, m.twin, m.order_key, m.size_column, m.kind from ripresa.history_members() as m loop
@@ -578,6 +587,11 @@ begin
     v_count := v_count || format($b$
   v_n := v_n + (select count(*)::int from (select 1 from %1$s as x where x.task_id = p_id%2$s limit p_limit) as c);$b$,
         v_live, case when v_pk is not null then ' order by ' || v_pk else '' end);
+    if v_m.kind = 'head' then
+      v_heads := v_heads || format($b$
+    v_n := v_n + (select count(*)::int from (select 1 from %1$s as x where x.task_id = p_id%2$s) as c);$b$,
+          v_live, case when v_pk is not null then ' order by ' || v_pk else '' end);
+    end if;
   end loop;
 
   v_body := 'declare v_bytes bigint := ripresa.history_move_bytes(); v_rows int := p_rows; '
@@ -588,6 +602,8 @@ begin
   execute format('create or replace function ripresa.history_members_out(p_id uuid, p_bucket_at timestamptz, p_rows int, out o_moved int, out o_pending boolean) language plpgsql as %L', v_body);
   v_body := 'declare v_n int := 0; begin' || v_count || E'\n  return least(v_n, p_limit);\nend';
   execute format('create or replace function ripresa.history_members_count(p_id uuid, p_limit int) returns int language plpgsql as %L', v_body);
+  v_body := 'declare v_n int := 0; begin' || v_heads || E'\n  return v_n;\nend';
+  execute format('create or replace function ripresa.history_heads_count(p_id uuid) returns int language plpgsql as %L', v_body);
   v_body := 'begin' || v_back || E'\nend';
   execute format('create or replace function ripresa.history_members_back(p_id uuid) returns void language plpgsql as %L', v_body);
 
@@ -706,7 +722,8 @@ $$;
 --   much as the transition's bound takes (history_move_rows_max; the byte bound only moves fewer),
 --   and one for history_moves when rows stay pending.
 -- - o_held: the history's cost when the job keeps it all pending (job 72 moves it, P3): one row
---   for history_moves when it has any, none otherwise.
+--   for history_moves when it has rows, none otherwise, and two rows a head row (E22's heads move
+--   whole with the task row even then: a head is never pending).
 -- An overflow task moves no history (B, round 4): what was reserved for it isn't written.
 create function ripresa.history_move_writes(p_id uuid, p_queue text, p_idempotent boolean, p_cascade boolean,
   p_at timestamptz, p_extra int, out o_fixed int, out o_history int, out o_held int)
@@ -715,6 +732,7 @@ as $$
 declare
   v_max int := ripresa.history_move_rows_max();
   v_n int := ripresa.history_members_count(p_id, v_max + 1) + coalesce(p_extra, 0);
+  v_heads int := ripresa.history_heads_count(p_id);
   v_q record;
 begin
   select q.retention_ms, ripresa.add_ms(p_at, q.retention_ms) as e into v_q
@@ -733,7 +751,7 @@ begin
     end if;
   end if;
   o_history := 2 * least(v_n, v_max) + case when v_n > v_max then 1 else 0 end;
-  o_held := case when v_n > 0 then 1 else 0 end;
+  o_held := 2 * v_heads + case when v_n > v_heads then 1 else 0 end;
 end $$;
 
 -- Moves final task p_id out of ripresa.tasks (P1, steps 2 to 6), in the transaction of its final

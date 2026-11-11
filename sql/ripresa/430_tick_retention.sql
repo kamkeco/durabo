@@ -136,7 +136,9 @@ end $$;
 -- (B4-R3) in the same transaction once any row went; its history_moves row updated as each place
 -- empties (history_pending cleared with the last live row, history_from with the last row in that
 -- bucket) and deleted with the last (round 5, B1-R4), so the pins hold while rows are left.
--- Returns the rows deleted. A finished twin's rows are taken by (tableoid, ctid).
+-- Returns the rows deleted. A finished twin's rows are taken by (tableoid, ctid). Only rows members:
+-- E22's heads (stream_heads, logs, log_counts) go only with the task row, in purge_finished, after
+-- every row member (B, "History tables are a list": deletion with the task only).
 create function ripresa.retention_delete_some(p_id uuid, p_room int) returns int
 language plpgsql
 as $$
@@ -166,6 +168,17 @@ begin
                order by x.task_id, x.seq, x.idx limit greatest(p_room - v_n, 0) for update skip locked)) returning 1)
   select count(*) into v_k from d;
   v_n := v_n + v_k;
+  -- E22's rows members, live: a log's entries, a stream's chunks.
+  with d as (delete from ripresa.log_entries as c where c.ctid = any (array(
+               select x.ctid from ripresa.log_entries as x where x.task_id = p_id
+               limit greatest(p_room - v_n, 0) for update skip locked)) returning 1)
+  select count(*) into v_k from d;
+  v_n := v_n + v_k;
+  with d as (delete from ripresa.stream_chunks as c where c.ctid = any (array(
+               select x.ctid from ripresa.stream_chunks as x where x.task_id = p_id
+               limit greatest(p_room - v_n, 0) for update skip locked)) returning 1)
+  select count(*) into v_k from d;
+  v_n := v_n + v_k;
   with d as (delete from ripresa.finished_checkpoints as c using (
                select x.tableoid as o, x.ctid as r from ripresa.finished_checkpoints as x where x.task_id = p_id
                limit greatest(p_room - v_n, 0) for update skip locked) as k
@@ -190,6 +203,18 @@ begin
              where c.tableoid = k.o and c.ctid = k.r returning 1)
   select count(*) into v_k from d;
   v_n := v_n + v_k;
+  with d as (delete from ripresa.finished_log_entries as c using (
+               select x.tableoid as o, x.ctid as r from ripresa.finished_log_entries as x where x.task_id = p_id
+               limit greatest(p_room - v_n, 0) for update skip locked) as k
+             where c.tableoid = k.o and c.ctid = k.r returning 1)
+  select count(*) into v_k from d;
+  v_n := v_n + v_k;
+  with d as (delete from ripresa.finished_stream_chunks as c using (
+               select x.tableoid as o, x.ctid as r from ripresa.finished_stream_chunks as x where x.task_id = p_id
+               limit greatest(p_room - v_n, 0) for update skip locked) as k
+             where c.tableoid = k.o and c.ctid = k.r returning 1)
+  select count(*) into v_k from d;
+  v_n := v_n + v_k;
   if v_n = 0 then
     return 0;
   end if;
@@ -204,7 +229,9 @@ begin
      and (select 1 from ripresa.checkpoints as c where c.task_id = p_id limit 1) is null
      and (select 1 from ripresa.attempts as a where a.task_id = p_id limit 1) is null
      and (select 1 from ripresa.messages as m where m.task_id = p_id limit 1) is null
-     and (select 1 from ripresa.wait_results as r where r.task_id = p_id order by r.seq, r.idx limit 1) is null then
+     and (select 1 from ripresa.wait_results as r where r.task_id = p_id order by r.seq, r.idx limit 1) is null
+     and (select 1 from ripresa.log_entries as e where e.task_id = p_id limit 1) is null
+     and (select 1 from ripresa.stream_chunks as s where s.task_id = p_id limit 1) is null then
     update ripresa.finished as f set history_pending = false where f.id = p_id and f.bucket_at = v_f.bucket_at;
     update ripresa.history_moves as m set bucket = null where m.task_id = p_id;
   end if;
@@ -214,7 +241,9 @@ begin
        or ((select 1 from ripresa.finished_checkpoints as x where x.task_id = p_id and x.bucket_at >= v_b.lo and x.bucket_at < v_b.hi limit 1) is null
            and (select 1 from ripresa.finished_attempts as x where x.task_id = p_id and x.bucket_at >= v_b.lo and x.bucket_at < v_b.hi limit 1) is null
            and (select 1 from ripresa.finished_messages as x where x.task_id = p_id and x.bucket_at >= v_b.lo and x.bucket_at < v_b.hi limit 1) is null
-           and (select 1 from ripresa.finished_wait_results as x where x.task_id = p_id and x.bucket_at >= v_b.lo and x.bucket_at < v_b.hi limit 1) is null) then
+           and (select 1 from ripresa.finished_wait_results as x where x.task_id = p_id and x.bucket_at >= v_b.lo and x.bucket_at < v_b.hi limit 1) is null
+           and (select 1 from ripresa.finished_log_entries as x where x.task_id = p_id and x.bucket_at >= v_b.lo and x.bucket_at < v_b.hi limit 1) is null
+           and (select 1 from ripresa.finished_stream_chunks as x where x.task_id = p_id and x.bucket_at >= v_b.lo and x.bucket_at < v_b.hi limit 1) is null) then
       update ripresa.finished as f set history_from = null where f.id = p_id and f.bucket_at = v_f.bucket_at;
       update ripresa.history_moves as m set from_bucket = null where m.task_id = p_id;
     end if;

@@ -82,6 +82,33 @@ export function streamRead(r: Runner, taskId: string, after = -1, limit = 100): 
   return r.query<Chunk>('select * from ripresa_v1.stream_read($1, $2, $3)', [taskId, after, limit]);
 }
 
+/** E22's history members (E17's layout): two rows members and three heads. */
+export const MEMBERS = ['log_entries', 'logs', 'log_counts', 'stream_chunks', 'stream_heads'] as const;
+export const HEADS = ['logs', 'log_counts', 'stream_heads'] as const;
+
+export type Places = Record<string, { live: number; finished: number }>;
+
+/** A task's rows in each of E22's members, live and in the finished twins. */
+export async function members(r: Runner, id: string): Promise<Places> {
+  const out: Places = {};
+  for (const m of MEMBERS) {
+    out[m] = await r.one<{ live: number; finished: number }>(
+      `select (select count(*) from ripresa.${m} where task_id = $1)::int as live,
+              (select count(*) from ripresa.finished_${m} where task_id = $1)::int as finished`,
+      [id],
+    );
+  }
+  return out;
+}
+
+/** Rows of E22's members, in either place, whose task is in no place (the orphan check). */
+export async function orphans(r: Runner): Promise<number> {
+  return (await r.one<{ n: number }>(
+    `select (${MEMBERS.map((m) => `(select count(*)::int from ripresa_test.${m} as x where not exists (select 1 from ripresa_test.tasks as t where t.id = x.task_id))`).join(' + ')}) as n`,
+  )).n;
+}
+
+
 /** The stream's stored chunks as [position, value], and its head (null when it never streamed). */
 export async function streamStored(r: Runner, taskId: string): Promise<{ chunks: Array<[number, unknown]>; head: number | null }> {
   const rows = await r.query<{ position: string; value: unknown }>(
