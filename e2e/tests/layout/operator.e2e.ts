@@ -152,8 +152,8 @@ test.describe('operator reads over both places', () => {
     const lease = await e.claimOne('q', { caps: CAPS });
     // 25 patches at seqs -1 to -25, taken in the order p1, p2, ..., and 2 checkpoints of the run's own.
     await e.query(`insert into ripresa.checkpoints (task_id, seq, kind, name, value, epoch, created_at)
-                   select $1, -g, 'patch', 'p' || g, jsonb_build_object('seq', g), $2, ripresa.now() from generate_series(1, 25) as g
-                   union all select $1, g, 'step', 's', '{"outcome": "value", "value": 1}', $2, ripresa.now() from generate_series(0, 1) as g`, [id, lease.epoch]);
+                   select $1::uuid, -g, 'patch', 'p' || g, jsonb_build_object('seq', g), $2::bigint, ripresa.now() from generate_series(1, 25) as g
+                   union all select $1::uuid, g, 'step', 's', '{"outcome": "value", "value": 1}'::jsonb, $2::bigint, ripresa.now() from generate_series(0, 1) as g`, [id, lease.epoch]);
     expect(await e.complete(lease, { r: 1 })).toBe('ok');
     expect(await place(e, id)).toMatchObject({ place: 'bucket', pending: false });
     expect(await e.one('select count(*)::int as n from ripresa.checkpoints where task_id = $1', [id])).toEqual({ n: 0 });

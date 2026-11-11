@@ -196,7 +196,7 @@ test.describe('cli: versions (E11)', () => {
     await db.query(`insert into ripresa.checkpoints (task_id, seq, kind, name, value, epoch, created_at) values ($1, -1, 'patch', 'cents', '{"seq": 1}', 1, now()), ($1, -2, 'patch', 'drop-audit', '{"seq": 2}', 1, now()), ($1, 0, 'step', 'charge', '{"outcome": "value", "value": 1}', 1, now())`, [id]);
     await db.query(`select ripresa_v1.complete($1, $2, $3, '{}'::jsonb)`, [lease?.task_id, lease?.epoch, lease?.lease_token]);
     // Moved at finish: the task and its checkpoints are in its bucket, none left in the live tables.
-    const { rows: [where] } = await db.query<{ live: number; moved: number; left: number }>(
+    const [where] = await db.query<{ live: number; moved: number; left: number }>(
       `select (select count(*) from ripresa.tasks where id = $1)::int as live, (select count(*) from ripresa.finished where id = $1 and not history_pending)::int as moved,
               (select count(*) from ripresa.checkpoints where task_id = $1)::int as left`, [id]);
     expect(where).toEqual({ live: 0, moved: 1, left: 0 });
