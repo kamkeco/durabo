@@ -164,6 +164,25 @@ function str(value: Json | undefined, fallback: string): string {
 function int(value: Json | undefined, fallback: number): number {
   return value instanceof Num ? Number(value.text) : fallback;
 }
+/**
+ * A handler's instructions with every patch's branches after the patch itself, recursively (E11's
+ * `patch`: `new` and `old` are instruction lists run in its place).
+ */
+export function flatInstructions(list: readonly Json[]): JsonObject[] {
+  return list.filter(isObject).flatMap((ins) => [ins, ...(ins.op === 'patch'
+    ? flatInstructions([...(Array.isArray(ins.new) ? ins.new : []), ...(Array.isArray(ins.old) ? ins.old : [])]) : [])]);
+}
+
+/**
+ * The handler key a task runs (E11): its name, or `<name>@<version>` for a version above 1, from
+ * the enqueue options' (or a spawn's) `handler_version`.
+ */
+export function handlerKey(task: string, options: Json | undefined): string {
+  const v = isObject(options ?? null) ? (options as JsonObject).handler_version : undefined;
+  return v instanceof Num && v.text !== '1' ? `${task}@${v.text}` : task;
+}
+
+
 
 /** Reads and checks one scenario file; throws with every problem found. */
 export function loadScenario(file: string): Scenario {
@@ -196,7 +215,7 @@ export function loadScenario(file: string): Scenario {
   for (const alias of Object.keys(raw.expect as JsonObject)) if (!known(alias)) problems.push(`$.expect: unknown task ${alias}`);
   const errorTypes = (raw.error_types ?? []) as string[];
   for (const [task, list] of Object.entries(raw.handlers as JsonObject)) {
-    for (const [k, ins] of (list as JsonObject[]).entries()) {
+    for (const [k, ins] of flatInstructions(list as Json[]).entries()) {
       const members = Array.isArray(ins.steps) ? (ins.steps as JsonObject[]) : [ins];
       for (const m of members) {
         const error = (isObject(m.raises ?? null) ? (m.raises as JsonObject).error : m.error) as JsonObject | undefined;

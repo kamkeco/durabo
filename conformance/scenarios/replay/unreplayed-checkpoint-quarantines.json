@@ -79,7 +79,10 @@
         "quarantined"
       ],
       "error": {
-        "type": "nondeterminism"
+        "type": "nondeterminism",
+        "seq": 0,
+        "replayed": { "kind": "return" },
+        "recorded": { "kind": "step", "name": "reserve" }
       }
     }
   }

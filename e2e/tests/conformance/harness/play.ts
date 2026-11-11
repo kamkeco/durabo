@@ -12,7 +12,7 @@ import { type HoldPolicy, RunnerProcess, type RunnerEvent } from './driver.ts';
 import { attemptRewrites, type Effect, installTransitionLog, readHistory } from './history.ts';
 import { auditLogs, type LogRecord, logRecords } from './logs.ts';
 import { canonical, fromPlain, isObject, type Json, type JsonObject, Num, obj, summarizeLong, toPlain } from './json.ts';
-import type { RunnerSpec, Scenario } from './scenario.ts';
+import { flatInstructions, handlerKey, type RunnerSpec, type Scenario } from './scenario.ts';
 import { auditCalls, buildTraces, ENGINE_ERROR_TYPES, toldLost } from './trace.ts';
 import { RecordingProxy } from './wire.ts';
 
@@ -113,12 +113,12 @@ function num(value: Json | undefined): number | undefined {
 
 /** The handler instructions of a task by alias, children (`t1/c1`) by their parents' spawns. */
 export function handlerOf(scenario: Scenario, alias: string): Json[] | undefined {
-  const task = scenario.tasks[alias]?.task;
-  if (task !== undefined) return scenario.handlers[task];
+  const task = scenario.tasks[alias];
+  if (task !== undefined) return scenario.handlers[handlerKey(task.task, task.options)]; // E11: job@2 for version 2
   const cut = alias.lastIndexOf('/');
   if (cut < 0) return undefined;
-  const spawn = handlerOf(scenario, alias.slice(0, cut))?.find((i) => isObject(i) && i.op === 'spawn' && (i.name ?? i.task) === alias.slice(cut + 1));
-  return isObject(spawn ?? null) && typeof (spawn as JsonObject).task === 'string' ? scenario.handlers[(spawn as JsonObject).task as string] : undefined;
+  const spawn = flatInstructions(handlerOf(scenario, alias.slice(0, cut)) ?? []).find((i) => i.op === 'spawn' && (i.name ?? i.task) === alias.slice(cut + 1));
+  return spawn !== undefined && typeof spawn.task === 'string' ? scenario.handlers[handlerKey(spawn.task, spawn.options)] : undefined;
 }
 
 /** What a `step` instruction declares its catch receives (`"caught": {...}`), or undefined (`true`, or no catch). */
@@ -179,6 +179,7 @@ export async function play(scenario: Scenario, fx: PlayFixtures, options: PlayOp
   const aliases = new Map<string, string>(); // task id → alias
   const runners = new Map<string, { runner: RunnerProcess; proxy: FaultProxy }>();
   let locker: pg.Client | undefined; // a suite session holding a task's row lock (lock_task)
+  let heads: { locker: pg.Client; ids: string[] } | undefined; // the suite's locked heads (lock_heads)
   const events = new Map<string, RunnerEvent[]>();
 
   const session: pg.Client = await clock.session();
@@ -360,7 +361,7 @@ export async function play(scenario: Scenario, fx: PlayFixtures, options: PlayOp
       });
       runners.set(label, { runner, proxy });
       events.set(label, runner.events);
-      const missing = [...new Set(Object.values(scenario.handlers).flat().map((i) => String((i as JsonObject).op)))].filter((op) => !runner.supports.includes(op));
+      const missing = [...new Set(Object.values(scenario.handlers).flatMap(flatInstructions).map((i) => String(i.op)))].filter((op) => !runner.supports.includes(op));
       if (missing.length > 0) throw new Error(`runner ${options.runner.name} doesn't support ${missing.join(', ')}`);
     },
     stop: async (a) => {
@@ -435,6 +436,58 @@ export async function play(scenario: Scenario, fx: PlayFixtures, options: PlayOp
       if (a.via === 'suite') status = (await session.query<{ s: string }>('select ripresa_v1.cancel($1) as s', [id])).rows[0]!.s;
       else status = String((await runnerFor(a.via).request({ type: 'cancel', task_id: id }, awaitMs)).status);
       if (typeof a.expect === 'string' && status !== a.expect) throw new Error(`cancel ${String(a.task)}: ${status}, expected ${a.expect}`);
+    },
+    // S3: `count` ready tasks of (queue, handler) the suite enqueues itself, ahead of the script's,
+    // then holds locked (FOR UPDATE, as a claim in flight does) in a transaction of its own, so a
+    // claim meets `count` heads it can't take: at 100, the give-up row (contract section 7).
+    // unlock_heads cancels them in that transaction and commits, so nothing ever claims them. They
+    // are the suite's: in no history, and named head-1... for the stray-task check.
+    lock_heads: async (a) => {
+      if (heads !== undefined) throw new Error('lock_heads: heads are locked already');
+      const n = num(a.count) ?? 100;
+      const { rows } = await session.query<{ id: string }>(
+        "select (ripresa_v1.enqueue($1, $2, 'null'::jsonb, '{}'::jsonb)).task_id as id from generate_series(1, $3)", [String(a.queue), String(a.handler), n]);
+      rows.forEach(({ id }, k) => {
+        aliases.set(id, `head-${k + 1}`);
+      });
+      heads = { locker: await clock.session(), ids: rows.map((r) => r.id) };
+      await heads.locker.query('begin');
+      const locked = await heads.locker.query('select id from ripresa.tasks where id = any($1::uuid[]) for update', [heads.ids]);
+      if (locked.rowCount !== n) throw new Error(`lock_heads: locked ${locked.rowCount} of ${n} heads`);
+    },
+    unlock_heads: async () => {
+      if (heads === undefined) throw new Error('unlock_heads: no heads are locked');
+      for (const id of heads.ids) await heads.locker.query('select ripresa_v1.cancel($1)', [id]);
+      await heads.locker.query('commit');
+      heads = undefined;
+    },
+    // E11's drains (contract, "Versions and drains"), as an administrator makes them: the suite's own
+    // session, at READ COMMITTED, outside any transaction.
+    drain: async (a) => {
+      const { rows } = await session.query<{ s: string }>('select ripresa_v1.drain_version($1, $2, $3) as s', [String(a.queue), String(a.handler), num(a.version)]);
+      const want = typeof a.expect === 'string' ? a.expect : 'draining';
+      if (rows[0]!.s !== want) throw new Error(`drain ${String(a.queue)}/${String(a.handler)}@${String(num(a.version))}: ${rows[0]!.s}, expected ${want}`);
+    },
+    undrain: async (a) => {
+      const { rows } = await session.query<{ s: string }>('select ripresa_v1.undrain_version($1, $2, $3) as s', [String(a.queue), String(a.handler), num(a.version)]);
+      const want = typeof a.expect === 'string' ? a.expect : 'undrained';
+      if (rows[0]!.s !== want) throw new Error(`undrain ${String(a.queue)}/${String(a.handler)}@${String(num(a.version))}: ${rows[0]!.s}, expected ${want}`);
+    },
+    // Until drain_status reports the state; 40001 (the drain redone meanwhile) is asked again.
+    await_drain: async (a) => {
+      const deadline = Date.now() + waitMs(a);
+      let state = '';
+      for (;;) {
+        try {
+          const { rows } = await session.query<{ s: { state: string } }>('select ripresa_v1.drain_status($1, $2, $3) as s', [String(a.queue), String(a.handler), num(a.version)]);
+          state = rows[0]!.s.state;
+        } catch (error) {
+          if ((error as { code?: string }).code !== '40001') throw error;
+        }
+        if (state === a.state) return;
+        if (Date.now() > deadline) throw new Error(`drain ${String(a.queue)}/${String(a.handler)}@${String(num(a.version))} is ${state}, not ${String(a.state)}, after ${waitMs(a)} ms`);
+        await new Promise((r) => setTimeout(r, 25));
+      }
     },
     resume_task: async (a) => {
       const { rows } = await session.query<{ s: string }>('select ripresa_v1.resume($1) as s', [await taskId(a.task)]);
@@ -650,6 +703,12 @@ export async function play(scenario: Scenario, fx: PlayFixtures, options: PlayOp
     }
   }
   if (locker !== undefined) await locker.query('rollback').catch(() => {});
+  if (heads !== undefined) {
+    // A script that never unlocked its heads: cancel them, as unlock_heads would, so no runner claims the suite's tasks.
+    for (const id of heads.ids) await heads.locker.query('select ripresa_v1.cancel($1)', [id]).catch(() => {});
+    await heads.locker.query('commit').catch(() => {});
+    if (!failed) problems.push('the script locked heads it never unlocked (unlock_heads)');
+  }
   if (!failed) problems.push(...(await settle()));
   // Freeze the record: no runner may write while it is read.
   for (const { runner } of runners.values()) await runner.kill();
@@ -748,7 +807,7 @@ function auditEvents(scenario: Scenario, label: string, list: RunnerEvent[], ali
   }
   for (const run of runs.values()) {
     const alias = aliases.get(run.task);
-    const handler = alias === undefined ? undefined : scenario.handlers[scenario.tasks[alias]?.task ?? ''];
+    const handler = alias === undefined || scenario.tasks[alias] === undefined ? undefined : handlerOf(scenario, alias);
     if (handler === undefined) continue;
     const where = (op: unknown): string => `op ${String(op)} of ${alias} attempt ${run.attempt}`;
     for (const e of run.rejected) {

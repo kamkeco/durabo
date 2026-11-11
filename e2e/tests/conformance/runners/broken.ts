@@ -494,6 +494,44 @@ const defects: Record<string, new () => SqlRunner> = {
       return undefined;
     }
   },
+  // E11's conformance round (versioning.md 2.8): the broken runners its scenarios must catch.
+  /** Lets a patch take a seq, as an operation would: an old history's later operations misalign. */
+  'patch-takes-seq': class extends SqlRunner {
+    override patchSeqs(): number {
+      return 1;
+    }
+  },
+  /** Records a taken patch only before the attempt's outcome, after the operations that follow it: the engine answers conflict. */
+  'patch-recorded-late': class extends SqlRunner {
+    override patchesDue(outcome: boolean): boolean {
+      return outcome;
+    }
+  },
+  /** Answers every patch true: an old history takes the new branch where it recorded the old one. */
+  'patch-always-true': class extends SqlRunner {
+    override patchDecision(id: string, _k: number, outline: { lastSeq: number; patches: string[] }): { answer: boolean; record: boolean } {
+      return { answer: true, record: !outline.patches.includes(id) };
+    }
+  },
+  /** Sends a spawn the engine refused for a drained version (RP004) again, three times, as if it were transient. */
+  'retry-version-drained': class extends SqlRunner {
+    override async call<R extends pg.QueryResultRow>(sql: string, args: unknown[]): Promise<R[]> {
+      for (let tries = 1; ; tries++) {
+        try {
+          return await super.call<R>(sql, args);
+        } catch (error) {
+          if (!sql.includes('ripresa_v1.spawn(') || (error as { code?: string }).code !== 'RP004' || tries === 4) throw error;
+          await new Promise((r) => setTimeout(r, 20));
+        }
+      }
+    }
+  },
+  /** Hands a stored codec envelope to the handler as a plain object, never reading it (E11, Encodings). */
+  'envelope-as-plain': class extends SqlRunner {
+    override decodeValue(text: string): string | undefined {
+      return this.decodeStored(text);
+    }
+  },
 };
 
 const name = process.argv[2] ?? '';

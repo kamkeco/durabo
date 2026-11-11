@@ -10,17 +10,17 @@ import { goldenPath } from './harness/golden.ts';
 import { canonical, isObject, type Json, type JsonObject, Num, parseJson } from './harness/json.ts';
 import { entryProblems } from './harness/known.ts';
 import { scenarioValues, SECRET_DIGITS } from './harness/logs.ts';
-import { CONFORMANCE, loadRunners, loadScenarios, plays, ROOT, type RunnerSpec, type Scenario, validate } from './harness/scenario.ts';
+import { CONFORMANCE, flatInstructions, loadRunners, loadScenarios, plays, ROOT, type RunnerSpec, type Scenario, validate } from './harness/scenario.ts';
 import { SDK_ERROR_TYPES, SECRET_MARKER } from './harness/trace.ts';
 
 /**
  * Guarantees this slice covers: the engine core's rows of the traceability table
  * (docs/spec/traceability.md, whose numbers coverage.md uses), and E14's topics.
  */
-const IN_SCOPE = ['T1', 'T2', 'T3', 'T4', 'T5', 'T6', 'T7', 'T8', 'T9', 'T10', 'T11', 'T12', 'T13', 'T14', 'T15', 'T16', 'T21', 'T22', 'T23', 'T25', 'T27', 'T28',
-  'codec', 'timeouts', 'retries', 'cancellation', 'shutdown', 'recovery'];
+const IN_SCOPE = ['T1', 'T2', 'T3', 'T4', 'T5', 'T6', 'T7', 'T8', 'T9', 'T10', 'T11', 'T12', 'T13', 'T14', 'T15', 'T16', 'T17', 'T18', 'T19', 'T20', 'T21', 'T22', 'T23', 'T25', 'T27', 'T28',
+  'codec', 'timeouts', 'retries', 'cancellation', 'shutdown', 'recovery', 'versioning'];
 /** Rows that wait for another epic or round, or have no runner behaviour at all. */
-const LATER = ['T17', 'T18', 'T19', 'T20', 'T24', 'T26'];
+const LATER = ['T24', 'T26'];
 
 interface Row {
   running: string[];
@@ -112,7 +112,7 @@ test('conformance: in a scenario that reaches an SDK diagnostic, every value a d
   for (const s of loadScenarios()) {
     const reached = diagnosticsReached(s);
     for (const [handler, list] of Object.entries(s.handlers)) {
-      for (const ins of list.filter(isObject)) {
+      for (const ins of flatInstructions(list)) {
         for (const m of Array.isArray(ins.steps) ? ins.steps.filter(isObject) : [ins]) {
           // A diagnostic may carry an operation's name and repeat an error's text: neither may look like a quoted value.
           if (typeof m.name === 'string' && m.name.includes(SECRET_MARKER)) problems.push(`${s.id}: ${handler}'s operation ${m.name} has the marker in its name`);
@@ -210,8 +210,12 @@ const NOT_CHANNELS: Readonly<Record<string, string>> = {
  * (NOT_CHANNELS), so a field added to the format, whatever its type, is classified before it is used.
  */
 const STRUCTURE: Readonly<Record<'instruction' | 'script', ReadonlySet<string>>> = {
-  instruction: new Set(['op', 'name', 'task', 'queue', 'topic', 'to', 'children', 'mode', 'cancel_on_timeout', 'steps', 'raises', 'error', 'retryable', 'hangs', 'caught', 'key', 'echo', 'then', 'child', 'ends', 'rejected', 'bound', 'on_attempts', 'on_runs', 'stuck', 'awaited']),
-  script: new Set(['do', 'runner', 'worker', 'grace_ms', 'mode', 'task', 'via', 'rollback', 'wait', 'every', 'blocked', 'transaction', 'topic', 'target', 'delete_wait_result', 'expect', 'point', 'call', 'op', 'name', 'attempt', 'state', 'outcome', 'ms', 'after_ms', 'at', 'timeout_ms', 'code']),
+  // E11: a patch's id and its branches (instruction lists), a new run's handler version.
+  instruction: new Set(['op', 'name', 'task', 'queue', 'topic', 'to', 'children', 'mode', 'cancel_on_timeout', 'steps', 'raises', 'error', 'retryable', 'hangs', 'caught', 'key', 'echo', 'then', 'child', 'ends', 'rejected', 'bound', 'on_attempts', 'on_runs', 'stuck', 'awaited',
+    'id', 'new', 'old', 'handler_version']),
+  // E11: a drain's (queue, handler, version).
+  script: new Set(['do', 'runner', 'worker', 'grace_ms', 'mode', 'task', 'via', 'rollback', 'wait', 'every', 'blocked', 'transaction', 'topic', 'target', 'delete_wait_result', 'expect', 'point', 'call', 'op', 'name', 'attempt', 'state', 'outcome', 'ms', 'after_ms', 'at', 'timeout_ms', 'code',
+    'queue', 'handler', 'version', 'count']),
 };
 
 /** Every field of the format (`task.payload`, `sleep.delay_ms`, `script.message`), from its schema. */
@@ -242,7 +246,7 @@ function fieldsOf(s: Scenario): Map<string, Json[]> {
     put('task.payload', t.payload);
     if (t.options !== null) put('task.options', t.options);
   }
-  for (const ins of Object.values(s.handlers).flat().filter(isObject)) {
+  for (const ins of Object.values(s.handlers).flatMap(flatInstructions)) {
     for (const [k, v] of Object.entries(ins)) put(`${String(ins.op)}.${k}`, v);
     for (const m of Array.isArray(ins.steps) ? ins.steps.filter(isObject) : []) for (const [k, v] of Object.entries(m)) put(`group.${k}`, v);
   }

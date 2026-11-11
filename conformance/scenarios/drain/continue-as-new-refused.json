@@ -1,0 +1,35 @@
+{
+  "$schema": "../../schema/scenario.schema.json",
+  "format": 1,
+  "id": "drain/continue-as-new-refused",
+  "title": "continuing into a drained version is refused as version_drained, the run's own version kept or given; continuing into version 2 succeeds",
+  "description": "E11 (contract, \"Versions and drains\"): the drain lands while run 1 holds its step's checkpoint. Its continue_as_new keeps version 1, which is drained: refused with nothing written, and the handler goes on (continue_as_new takes no seq). Its next one gives handler_version 2, whose handler (loop@2) runs the new run and returns its payload.",
+  "guarantees": ["versioning"],
+  "queues": { "q": {} },
+  "handlers": {
+    "loop": [
+      { "op": "step", "name": "a", "returns": "a" },
+      { "op": "continue_as_new", "payload": { "n": 1 }, "rejected": "version_drained" },
+      { "op": "continue_as_new", "payload": { "n": 2 }, "handler_version": 2 }
+    ],
+    "loop@2": [{ "op": "complete", "echo": "payload" }]
+  },
+  "tasks": { "t1": { "queue": "q", "task": "loop", "payload": { "n": 0 } } },
+  "script": [
+    { "do": "start", "runner": "A" },
+    { "do": "enqueue", "task": "t1" },
+    { "do": "await_kill_point", "runner": "A", "task": "t1", "point": "after_checkpoint", "op": 0, "attempt": 1 },
+    { "do": "drain", "queue": "q", "handler": "loop", "version": 1 },
+    { "do": "continue", "runner": "A" },
+    { "do": "await_state", "task": "t1", "state": "succeeded" }
+  ],
+  "expect": {
+    "t1": {
+      "state": "succeeded",
+      "result": { "n": 2 },
+      "attempts": ["succeeded", "succeeded"],
+      "epoch": 2,
+      "checkpoints": []
+    }
+  }
+}

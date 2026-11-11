@@ -1,0 +1,36 @@
+{
+  "scenario": "drain/undrain",
+  "tasks": {
+    "t-refused": {
+      "state": "never enqueued",
+      "producer_calls": [],
+      "worker_calls": []
+    },
+    "t-after": {
+      "state": "succeeded",
+      "epoch": 1,
+      "failures": 0,
+      "losses": 0,
+      "payload": null,
+      "result": "ran",
+      "error": null,
+      "transitions": [
+        "enqueued ready",
+        "ready → running (attempt 1)",
+        "running → succeeded"
+      ],
+      "attempts": [
+        {"attempt":1,"outcome":"succeeded"}
+      ],
+      "checkpoints": [],
+      "effects": [],
+      "producer_calls": [
+        {"call":"enqueue","args":{"options":{},"payload":null,"queue":"q","task":"job"},"result":"created"}
+      ],
+      "worker_calls": [
+        {"call":"claim","args":{"queue":"q"},"result":"t-after@1"},
+        {"call":"complete","lease":"t-after@1","args":{"result":"ran"},"result":"ok"}
+      ]
+    }
+  }
+}

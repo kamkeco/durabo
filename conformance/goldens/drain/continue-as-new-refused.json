@@ -1,0 +1,41 @@
+{
+  "scenario": "drain/continue-as-new-refused",
+  "tasks": {
+    "t1": {
+      "state": "succeeded",
+      "epoch": 2,
+      "failures": 0,
+      "losses": 0,
+      "payload": {"n":2},
+      "result": {"n":2},
+      "error": null,
+      "transitions": [
+        "enqueued ready",
+        "ready → running (attempt 1)",
+        "running → ready",
+        "ready → running (attempt 2)",
+        "running → succeeded"
+      ],
+      "attempts": [
+        {"attempt":1,"outcome":"succeeded"},
+        {"attempt":2,"outcome":"succeeded"}
+      ],
+      "checkpoints": [],
+      "effects": [
+        {"step":"a","op":0,"attempt":1}
+      ],
+      "producer_calls": [
+        {"call":"enqueue","args":{"options":{},"payload":{"n":0},"queue":"q","task":"loop"},"result":"created"}
+      ],
+      "worker_calls": [
+        {"call":"claim","args":{"queue":"q"},"result":"t1@1"},
+        {"call":"put_checkpoint","lease":"t1@1","args":{"kind":"step","name":"a","seq":0,"value":{"ok":"a"}},"result":"stored"},
+        {"call":"continue_as_new","lease":"t1@1","args":{"options":{},"payload":{"n":1}},"result":{"error":"RP004"}},
+        {"call":"continue_as_new","lease":"t1@1","args":{"options":{"handler_version":2},"payload":{"n":2}},"result":"continued"},
+        {"call":"claim","args":{"queue":"q"},"result":"t1@2"},
+        {"call":"checkpoints"},
+        {"call":"complete","lease":"t1@2","args":{"result":{"n":2}},"result":"ok"}
+      ]
+    }
+  }
+}

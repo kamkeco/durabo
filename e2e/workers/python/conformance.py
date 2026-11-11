@@ -61,6 +61,7 @@ SUPPORTS = [
     "keep_going",
     "transaction",
     *(handlers.E06 if handlers.HAS_E06 else ()),
+    *(("patch",) if hasattr(ripresa.Context, "patched") else ()),  # E11's ctx.patched
 ]
 # The SQL broken runners' defects (runners/broken.ts) that a Python application gets from the SDK's
 # own options or its logging configuration, with no patch to the SDK (item 7).
@@ -231,9 +232,13 @@ class Runner:
         o = command["worker"]
         queue = o["queues"][0] if o["queues"] else "default"
         rt = runtime()
-        for task, instructions in command["handlers"].items():
+        for key, instructions in command["handlers"].items():
             # The definition's queue is only enqueue's default, which every enqueue command overrides.
-            self.handles[task] = self.app.task(task, queue=queue)(handlers.handler_for(instructions, rt))
+            # A key name@v is version v of the task (E11: several versions of a task in one App).
+            task, _, version = key.partition("@")
+            self.handles[key] = self.app.task(task, queue=queue, version=int(version or 1))(
+                handlers.handler_for(instructions, rt)
+            )
         settings: dict[str, Any] = {
             "queues": o["queues"], "concurrency": o["concurrency"], "lease": o["lease_ms"] / 1000,
             "poll_interval": o["poll_ms"] / 1000, "shutdown_grace": o["shutdown_grace_ms"] / 1000,
@@ -265,13 +270,14 @@ class Runner:
         os._exit(70)
 
     async def enqueue(self, command: dict[str, Any]) -> None:
-        handle = self.handles.get(command["task"])
+        options = {**handlers.enqueue_options(command.get("options")), "queue": command["queue"]}
+        # E11: a version's handle enqueues that version (the SDK's API has no version option on enqueue).
+        version = options.pop("handler_version", 1)
+        key = command["task"] if version == 1 else f"{command['task']}@{version}"
+        handle = self.handles.get(key)
         if handle is None:
-            raise RuntimeError(
-                f"no handler for task {command['task']}: the runner enqueues only the tasks it was given"
-            )
+            raise RuntimeError(f"no handler for task {key}: the runner enqueues only the tasks it was given")
         try:
-            options = {**handlers.enqueue_options(command.get("options")), "queue": command["queue"]}
             payload = handlers.native(command.get("payload"))
             end = command.get("transaction")
             if end is None:
@@ -286,6 +292,9 @@ class Runner:
                     await conn.close()
         except (ValueProfileError, psycopg.errors.DataError) as exc:
             protocol.emit({"event": "rejected", "id": command["id"], "error": "value_profile", "message": str(exc)})
+            return
+        except handlers.DRAINED as exc:  # E11: RP004, a drained (queue, task, version)
+            protocol.emit({"event": "rejected", "id": command["id"], "error": "version_drained", "message": str(exc)})
             return
         except (ValueError, TypeError) as exc:
             # Refused with another error than the SDK's value-profile one: said as it is, for the suite to judge.

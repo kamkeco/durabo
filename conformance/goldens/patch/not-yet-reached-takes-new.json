@@ -1,0 +1,49 @@
+{
+  "scenario": "patch/not-yet-reached-takes-new",
+  "tasks": {
+    "t1": {
+      "state": "succeeded",
+      "epoch": 2,
+      "failures": 0,
+      "losses": 0,
+      "payload": null,
+      "result": {"a":"a","b-new":"new"},
+      "error": null,
+      "transitions": [
+        "enqueued ready",
+        "ready → running (attempt 1)",
+        "running → scheduled",
+        "scheduled → ready",
+        "ready → running (attempt 2)",
+        "running → succeeded"
+      ],
+      "attempts": [
+        {"attempt":1,"outcome":"suspended"},
+        {"attempt":2,"outcome":"succeeded"}
+      ],
+      "checkpoints": [
+        {"seq":-1,"kind":"patch","name":"p","value":{"seq":2},"attempt":2},
+        {"seq":0,"kind":"step","name":"a","value":{"ok":"a"},"attempt":1},
+        {"seq":1,"kind":"sleep","name":"nap","value":{"wake_at":"2030-01-01T00:01:00.000000Z"},"attempt":1},
+        {"seq":2,"kind":"step","name":"b-new","value":{"ok":"new"},"attempt":2}
+      ],
+      "effects": [
+        {"step":"a","op":0,"attempt":1},
+        {"step":"b-new","op":3,"attempt":2}
+      ],
+      "producer_calls": [
+        {"call":"enqueue","args":{"options":{},"payload":null,"queue":"q","task":"job"},"result":"created"}
+      ],
+      "worker_calls": [
+        {"call":"claim","args":{"queue":"q"},"result":"t1@1"},
+        {"call":"put_checkpoint","lease":"t1@1","args":{"kind":"step","name":"a","seq":0,"value":{"ok":"a"}},"result":"stored"},
+        {"call":"sleep","lease":"t1@1","args":{"delay_ms":60000,"name":"nap","seq":1},"result":"suspended"},
+        {"call":"claim","args":{"queue":"q"},"result":"t1@2"},
+        {"call":"checkpoints"},
+        {"call":"patched","lease":"t1@2","args":{"name":"p","seq":2},"result":"stored"},
+        {"call":"put_checkpoint","lease":"t1@2","args":{"kind":"step","name":"b-new","seq":2,"value":{"ok":"new"}},"result":"stored"},
+        {"call":"complete","lease":"t1@2","args":{"result":{"a":"a","b-new":"new"}},"result":"ok"}
+      ]
+    }
+  }
+}
