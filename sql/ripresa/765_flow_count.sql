@@ -216,8 +216,12 @@ end $$;
 
 -- The flow job's part (760_flow_tick.sql): a step of the pass of each queue being established, up
 -- to 10 queues a tick, oldest first (by started_at, which put_queue setting the limit again moves
--- to the back), each row taken without waiting (put_queue may hold it). Returns the tasks counted,
--- the passes finished, and whether any pass is left.
+-- to the back), each row taken without waiting (put_queue may hold it). Round 10 of the rate build:
+-- before, `limit 1 for update skip locked` read past every row another transaction held. Now round
+-- robin from the last row the previous call examined (flow_sweep.establish_after_*), each row read
+-- by its index entry without a lock, then locked by its key FOR UPDATE SKIP LOCKED, at most 100
+-- examined a call, locked or not; a call that reaches the last row starts the next from the first.
+-- Returns the tasks counted, the passes finished, and whether any pass is left.
 create function ripresa.flow_establish_run(out o_counted int, out o_established int, out o_more boolean)
 language plpgsql
 as $$
@@ -225,16 +229,29 @@ declare
   v_queue text := '';
   v_at timestamptz := '-infinity';
   v_max bigint;
+  v_at0 timestamptz;
+  v_queue0 text;
+  v_steps int := 0;
   r record;
 begin
   o_counted := 0;
   o_established := 0;
   o_more := false;
-  for i in 1 .. 10 loop
+  select s.establish_after_at, s.establish_after_queue into v_at, v_queue from ripresa.flow_sweep as s where s.one;
+  v_at0 := v_at;
+  v_queue0 := v_queue;
+  for i in 1 .. 100 loop
+    exit when v_steps >= 10;
     select f.started_at, f.queue into v_at, v_queue from ripresa.flow_establish as f
-    where (f.started_at, f.queue) > (v_at, v_queue) order by f.started_at, f.queue limit 1
-    for update skip locked;
-    exit when not found;
+    where (f.started_at, f.queue) > (v_at, v_queue) order by f.started_at, f.queue limit 1;
+    if not found then
+      v_at := '-infinity';
+      v_queue := '';
+      exit;
+    end if;
+    perform 1 from ripresa.flow_establish as f where f.queue = v_queue for update skip locked;
+    continue when not found;
+    v_steps := v_steps + 1;
     select q.max_outstanding into v_max from ripresa.queues as q where q.name = v_queue;
     if v_max is null then
       -- The limit was removed since: nothing to establish.
@@ -249,6 +266,9 @@ begin
       o_more := true;
     end if;
   end loop;
+  if v_at is distinct from v_at0 or v_queue is distinct from v_queue0 then
+    update ripresa.flow_sweep as s set establish_after_at = v_at, establish_after_queue = v_queue where s.one;
+  end if;
   -- Passes left: past the tenth queue, or a row put_queue holds.
   o_more := (select f.queue from ripresa.flow_establish as f order by f.queue limit 1) is not null;
 end $$;

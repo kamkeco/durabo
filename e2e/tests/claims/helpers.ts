@@ -67,10 +67,6 @@ function scansOf(node: PlanNode): string[] {
  */
 const FIXED_SIZE = new Set([
   'installation', 'retention_sweep', 'tick_bisections', 'drain_ack', 'bucket_ack', 'retention_cursor',
-  // The cluster's catalogs behind pg_stat_activity and pg_prepared_xacts, which xact_barrier (E11)
-  // reads in tick's seal (E17: the buckets' seal and the retention fence's): sized by the cluster's
-  // databases and roles, never by the workload.
-  'pg_database', 'pg_authid',
 ]);
 
 /**

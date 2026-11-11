@@ -132,8 +132,10 @@ test.describe('flow-control costs', () => {
     expect(await e.claim('big', { limit: 1 })).toEqual([]);
     expect(await rows('big')).toEqual({ free: 1899, held: 2000, owed: 1899 });
     expect(await e.query("select count(*)::int as n from ripresa.tasks where queue = 'big' and state = 'ready'")).toEqual([{ n: 10 }]);
-    // The flow job pays the rest, 500 a call: 199 + 1,899 debts in five calls.
-    expect((await e.tick()).report.flow).toMatchObject({ paid: 500 });
+    // The flow job pays the rest, 499 a call (round 10 of the rate build: 1,000 units, every token
+    // and owed row examined 1 and each window's position 1, so 499 + 499 + 2): 199 + 1,899 debts in
+    // five calls.
+    expect((await e.tick()).report.flow).toMatchObject({ paid: 499 });
     for (let i = 0; i < 4; i++) await e.tick();
     expect(await rows('small')).toEqual({ free: 0, held: 200, owed: 0 });
     expect(await rows('big')).toEqual({ free: 0, held: 2000, owed: 0 });

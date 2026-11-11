@@ -10,6 +10,7 @@ declare
 begin
   update ripresa.tasks as t set
     state = 'failed', finished_at = p_now, entered_by = ripresa.entered_code('deadline'), entered_at = p_now,
+    rate_admitted = false,
     expire_at = ripresa.add_ms(p_now, (select q.retention_ms from ripresa.queues as q where q.name = t.queue)),
     error = jsonb_build_object('type', 'deadline_exceeded',
       'deadline', case when t.total_deadline_at <= p_now then 'total' else 'start' end,

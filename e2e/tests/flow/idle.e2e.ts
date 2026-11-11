@@ -32,6 +32,32 @@ test.describe('the idle tick', () => {
     expect(removed).toBeLessThan(limited);
   });
 
+  test('with rate buckets and nothing due, the flow job costs what it did without them (rates, E09 round 2)', async ({ db }) => {
+    const e = await Engine.open(db);
+    for (const s of ['jit = off', 'enable_seqscan = off', 'enable_bitmapscan = off', 'enable_sort = off']) await e.query(`set ${s}`);
+    for (let i = 0; i < 12; i++) await e.tick();
+    const idle = Math.min(await callBuffers(e.client, FLOW), await callBuffers(e.client, FLOW));
+    // A rate whose buckets hold nothing: the job's early exit, whatever their number.
+    await e.putQueue('r', { rate_limit: 1000, rate_limit_per_key: 1000 });
+    for (let i = 0; i < 20; i++) await e.enqueue('r', 'job', i, { concurrency_key: `k${i}` });
+    await e.claim('r', { limit: 20 });
+    await e.query(`insert into ripresa.flow_rates (id, shard, queue, key, tat, created_at)
+      select -g, 0, 'r', 'other' || g, 0, now() from generate_series(1, 1000) as g`);
+    for (let i = 0; i < 3; i++) await e.tick();
+    const rates = Math.min(await callBuffers(e.client, FLOW), await callBuffers(e.client, FLOW));
+    expect(rates).toBeLessThanOrEqual(idle + 12);
+    // Beside a slot limit, the full round: path 1 adds one probe of flow_rates_due's head, and
+    // tick's next due time one more.
+    await e.putQueue('q', { max_running: 2 });
+    for (let i = 0; i < 12; i++) await e.tick();
+    const limited = Math.min(await callBuffers(e.client, FLOW), await callBuffers(e.client, FLOW));
+    await e.query("delete from ripresa.flow_rates where queue = 'r'");
+    await e.putQueue('r', { rate_limit: null, rate_limit_per_key: null });
+    for (let i = 0; i < 3; i++) await e.tick();
+    const noRates = Math.min(await callBuffers(e.client, FLOW), await callBuffers(e.client, FLOW));
+    expect(limited).toBeLessThanOrEqual(noRates + 4);
+  });
+
   test('the waits, schedules and cascade jobs force generic plans, as the hot-path jobs do', async ({ db }) => {
     const e = await Engine.open(db);
     const rows = await e.query<{ name: string; config: string[] | null }>(`

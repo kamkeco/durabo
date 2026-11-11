@@ -27,15 +27,31 @@
 --
 -- 32-bit xids are compared through age(), which measures every one from the same point in a
 -- transaction (GetStableLatestTransactionId): every running xid and snapshot xmin is within 2^31 of
--- it. pg_stat_clear_snapshot() comes before each read of pg_stat_activity, which a transaction
--- otherwise reads once. Autovacuum workers are left out where backend_type is visible (the owner
--- granted pg_read_all_stats, or is a superuser) and waited for otherwise, conservatively: a vacuum
--- never creates a task.
+-- it. pg_stat_clear_snapshot() comes before each read of the backends (pg_stat_activity's own
+-- function), which a transaction otherwise reads once. Autovacuum workers are left out where
+-- backend_type is visible (the owner granted pg_read_all_stats, or is a superuser) and waited for
+-- otherwise, conservatively: a vacuum never creates a task.
+--
+-- Both reads filter by this database's oid (ripresa.database_oid()), from pg_stat_get_activity and
+-- pg_prepared_xact, the functions under the views pg_stat_activity and pg_prepared_xacts, never by
+-- the views' datname and database: those join pg_database, which a planner may read whole (a full
+-- index scan of it on PostgreSQL 18, inside tick's metrics job).
+
+-- This database's oid, from the caller's own entry in the backends' status (one entry, its own
+-- pid), so no read of the catalog pg_database. Every backend's entry names its database from its
+-- start; the oid shown to every role.
+create function ripresa.database_oid() returns oid
+language sql stable
+as $$
+  select s.datid from pg_stat_get_activity(pg_backend_pid()) as s
+$$;
+
 create function ripresa.xact_barrier(p_mark xid8, p_horizon xid8 default null, p_xids boolean default true)
 returns table (horizon xid8, passed boolean, waiting_for jsonb)
 language plpgsql
 as $$
 declare
+  v_db oid := ripresa.database_oid();
   v_horizon xid8 := p_horizon;
   v_pid int;
   v_xmin xid;
@@ -58,8 +74,8 @@ begin
     -- Step 2: snapshots.
     perform pg_stat_clear_snapshot();
     select a.pid, a.backend_xmin, a.backend_xid into v_pid, v_xmin, v_xid
-    from pg_stat_activity as a
-    where a.datname = current_database() and a.pid <> pg_backend_pid()
+    from pg_stat_get_activity(null::integer) as a
+    where a.datid = v_db and a.pid <> pg_backend_pid()
       and a.backend_xmin is not null and age(a.backend_xmin) >= age(xid(p_mark))
       and a.backend_type is distinct from 'autovacuum worker'
     order by age(a.backend_xmin) desc, a.pid
@@ -90,8 +106,8 @@ begin
   -- Step 4: xids older than the horizon, the backends' first, then the prepared transactions'.
   perform pg_stat_clear_snapshot();
   select a.pid, a.backend_xmin, a.backend_xid into v_pid, v_xmin, v_xid
-  from pg_stat_activity as a
-  where a.datname = current_database() and a.pid <> pg_backend_pid()
+  from pg_stat_get_activity(null::integer) as a
+  where a.datid = v_db and a.pid <> pg_backend_pid()
     and a.backend_xid is not null and age(a.backend_xid) > age(xid(v_horizon))
     and a.backend_type is distinct from 'autovacuum worker'
   order by age(a.backend_xid) desc, a.pid
@@ -104,8 +120,8 @@ begin
     return;
   end if;
   select p.gid, p.transaction into v_gid, v_xid
-  from pg_prepared_xacts as p
-  where p.database = current_database() and age(p.transaction) > age(xid(v_horizon))
+  from pg_prepared_xact() as p
+  where p.dbid = v_db and age(p.transaction) > age(xid(v_horizon))
   order by age(p.transaction) desc, p.gid
   limit 1;
   horizon := v_horizon;

@@ -518,7 +518,15 @@ PassEnd ==
 \* The flow job's admission: a held task becomes ready while the limit has
 \* room: the free tokens, locked or not, minus its owed rows outnumber the
 \* admitted tasks not yet claimed (T21, flow_room); once the limit is
-\* removed, it waits for nothing.
+\* removed, it waits for nothing. Any held task, atomically, under weak
+\* fairness: since round 10 of the rate build the SQL visit takes held tasks
+\* through a charged, resumable frontier (flow_limit_window: the first 10, then
+\* on from a saved position, skipping tasks other transactions hold), which
+\* examines every held task within a bounded number of visits of its limit, so
+\* a held task beside room is still admitted eventually: the abstraction, and
+\* NeverStranded's reading (the race leaves only the job to admit it), stand.
+\* What the model doesn't count is how many visits that takes (not the next
+\* tick: core-contract.md, "The flow job").
 AdmitJob(t) ==
     /\ state[t] = "held"
     /\ limit = 0 \/ Cardinality(free) > owed + Cardinality(admitted)

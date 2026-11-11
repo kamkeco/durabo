@@ -125,7 +125,7 @@ test.describe('rounds', () => {
 });
 
 // The seal records the running transactions of this database only (metric_running_xids filters
-// pg_stat_activity by datname, and prepared transactions by database): the shared server's other
+// the backends and the prepared transactions by this database's oid): the shared server's other
 // databases have transactions the fold never waits for (design 3.2, the xid 20360662 that stopped
 // the prototype's mark).
 test("a transaction holding an xid in another database doesn't stop the mark; one in this database does until it ends", async ({ db }) => {
