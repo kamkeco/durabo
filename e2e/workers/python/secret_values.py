@@ -26,7 +26,8 @@ secret_values.py KEYS CURRENT cross QUEUE MARKER         PY13-B1: hands app anot
 KEYS is "-" for an application without encryption, else id=seed pairs ("k1=a,k2=b"), each key the
 SHA-256 of its seed, and CURRENT the current key id. READ_PLAINTEXT=1: App(read_plaintext=True).
 LOG_LEVEL=DEBUG logs every logger from DEBUG up (debug_values stays off). RIPRESA_DSN names the
-database, FX_URL the ledger; no effect recorded there carries a value.
+database, FX_URL the ledger; no effect recorded there carries a value. SPANS=FILE: the tests'
+OpenTelemetry SDK (otel_export.py) writes every span the process ends to FILE.
 
 The workload, enc_flow: a step and a transactional step (replayed after its first attempt fails), a
 sleep, a child (enc_child) that sends its parent a message, the producer's message, and a result
@@ -60,6 +61,12 @@ from ripresa.encryption import AesGcmSiv
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "support"))
 import fx as ledger
+
+if os.environ.get("SPANS"):  # canary.e2e.ts: every span this process ends, one JSON line each
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import otel_export
+
+    otel_export.install()
 
 KEYS, CURRENT, MODE = sys.argv[1], sys.argv[2], sys.argv[3]
 ARGS = sys.argv[4:]

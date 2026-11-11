@@ -35,6 +35,7 @@ from ._encryption import Codec, Encryption
 from ._errors import ResultTimeout, RipresaError, ValueProfileError
 from ._hello import greet, greet_sync
 from ._migrate import LOCK_WAIT, MigrateResult, migrate_dsn, migrate_dsn_async
+from ._otel import Telemetry, send_attrs, send_name, sent, timing
 from ._profile import MAX_BATCH, RetryPolicy, check_int, check_seconds, check_text
 from ._schedules import Reconciled, Schedule, items, owner_name, reconciled
 from ._sql import CANCEL, ENQUEUE_MANY, RECONCILE_SCHEDULES, SEND, TASK, CancelOutcome, TaskInfo, first
@@ -68,6 +69,8 @@ class App:
         owner: str | None = None,
         encryption: Encryption | None = None,
         read_plaintext: bool = False,
+        tracer_provider: Any = None,
+        meter_provider: Any = None,
     ) -> None:
         """``owner`` names the application for the schedules it declares (``schedule``): the set
         ``reconcile_schedules`` makes the database's, which another application's never touches.
@@ -76,7 +79,11 @@ class App:
         stores, end to end (``ripresa.encryption.AesGcmSiv``, or your own ``ripresa.Encryption``),
         and decrypts what it reads. It then reads encrypted values only, unless ``read_plaintext``:
         set it while encryption is being turned on, for the values stored before. Every process of
-        the application needs the same keys."""
+        the application needs the same keys.
+
+        ``tracer_provider`` and ``meter_provider``: OpenTelemetry's, for this application's spans and
+        metrics and its workers' (the global ones by default), with the extra ``ripresa[otel]``;
+        without it they are ignored, and nothing of OpenTelemetry is imported or called."""
         resolved = dsn or os.environ.get("RIPRESA_DSN")
         if not resolved:
             raise RipresaError("no database: pass a DSN or set RIPRESA_DSN")
@@ -93,6 +100,9 @@ class App:
         # The app's clock (``_clock.py``): real unless ``ripresa.testing.install_clock`` put a
         # virtual one here, for this app and its workers only.
         self._clock: Clock = REAL
+        self._providers = (tracer_provider, meter_provider)
+        self.telemetry = Telemetry(tracer_provider, meter_provider)
+        """Its tracer and meter (``ripresa._otel``): none without the extra."""
 
     @property
     def clock(self) -> Clock:
@@ -211,7 +221,8 @@ class App:
                 return await cur.fetchall()
 
             await require_test_install(self)  # a virtual clock: a test install only (PY15-B1)
-            return await call_async(on_caller, retry=False)
+            with timing(self.telemetry, sql):
+                return await call_async(on_caller, retry=False)
 
         async def on_pool() -> list[dict[str, Any]]:
             pool = await self._get_pool()
@@ -228,7 +239,8 @@ class App:
                     return await cur.fetchall()
 
         # A virtual clock: each pooled connection's checkout asks the installation (PY16-B2).
-        return await call_async(on_pool)
+        with timing(self.telemetry, sql):
+            return await call_async(on_pool)
 
     async def migrate(
         self,
@@ -273,7 +285,10 @@ class App:
         if not items:
             return []
         _check_batch(items, self)
-        rows = await self._rows(ENQUEUE_MANY, (Jsonb([item.to_json() for item in items]),), conn)
+        keys = _keys(items)
+        with self.telemetry.span(send_name(keys), "producer", lambda: send_attrs(keys)) as span:
+            rows = await self._rows(ENQUEUE_MANY, (Jsonb(_traced(items, self.telemetry)),), conn)
+            sent(span, rows)
         return [
             TaskRef(row["task_id"], bool(row["created"]), self, items[i].task.result_type) for i, row in enumerate(rows)
         ]
@@ -373,7 +388,8 @@ class SyncApp:
                 return cur.fetchall()
 
             require_test_install_sync(self.app)  # a virtual clock: a test install only (PY15-B1)
-            return call_sync(on_caller, retry=False)
+            with timing(self.app.telemetry, sql):
+                return call_sync(on_caller, retry=False)
 
         def on_pool() -> list[dict[str, Any]]:
             pool = self._get_pool()
@@ -389,7 +405,8 @@ class SyncApp:
                     cur.execute(sql, params)
                     return cur.fetchall()
 
-        return call_sync(on_pool)  # as in App._rows: the pool's checkout asks (PY16-B2)
+        with timing(self.app.telemetry, sql):
+            return call_sync(on_pool)  # as in App._rows: the pool's checkout asks (PY16-B2)
 
     def migrate(
         self,
@@ -414,7 +431,10 @@ class SyncApp:
         if not items:
             return []
         _check_batch(items, self.app)
-        rows = self._rows(ENQUEUE_MANY, (Jsonb([item.to_json() for item in items]),), conn)
+        keys = _keys(items)
+        with self.app.telemetry.span(send_name(keys), "producer", lambda: send_attrs(keys)) as span:
+            rows = self._rows(ENQUEUE_MANY, (Jsonb(_traced(items, self.app.telemetry)),), conn)
+            sent(span, rows)
         return [
             SyncTaskRef(row["task_id"], bool(row["created"]), self.app, items[i].task.result_type)
             for i, row in enumerate(rows)
@@ -569,6 +589,27 @@ def _check_batch(items: Sequence[object], app: App) -> None:
             raise ValueProfileError(
                 f"items[{i}]", f"belongs to another App: enqueue it with the App whose task made it ({_OWN})"
             )
+
+
+def _keys(items: Sequence[EnqueueItem[Any]]) -> list[tuple[str, str, int]]:
+    """Each item's queue, task and handler version: what its ``send`` span says of the batch."""
+    return [(item.queue, item.task.name, cast("int", item.options.get("handler_version", item.task.version))) for item in items]  # fmt: skip
+
+
+def _traced(items: Sequence[EnqueueItem[Any]], telemetry: Telemetry) -> list[dict[str, Any]]:
+    """The batch as ``enqueue_many`` takes it, each item's headers carrying the current trace context
+    (the batch's ``send`` span), unless the caller set its own (``Telemetry.inject``)."""
+    if telemetry.tracer is None:
+        return [item.to_json() for item in items]
+    out: list[dict[str, Any]] = []
+    for item in items:
+        body: dict[str, Any] = dict(item.to_json())
+        given = cast("Mapping[str, str] | None", item.options.get("headers"))
+        headers = telemetry.inject(given, item.queue, item.task.name)
+        if headers:
+            body["options"] = {**item.options, "headers": headers}
+        out.append(body)
+    return out
 
 
 def _uuid(value: uuid.UUID | str) -> uuid.UUID:

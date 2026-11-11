@@ -35,7 +35,7 @@ import uuid
 import weakref
 from collections.abc import Coroutine, Generator, Mapping
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, NoReturn, Protocol, TypeVar, cast
 
 import psycopg
@@ -69,6 +69,8 @@ from ._errors import (
 )
 from ._failure import bounded, clean_json, describe, error_object, traceback_of
 from ._lease import SUSPEND_GRACE_S, Lease, Work
+from ._otel import NOSPAN, Span, Telemetry
+from ._otel import current as current_span
 from ._sql import (
     CHECKPOINTS,
     CONTINUE_AS_NEW,
@@ -97,6 +99,11 @@ _FAILED = (psycopg.Error, PoolTimeout, ValueProfileError, TaskBound, WaitDeadloc
 _POLL = 0.005  # how often a held or draining call looks again
 
 
+def _utc(value: object) -> str | None:
+    """A span's time attribute: ISO 8601 in UTC, whatever the session's time zone."""
+    return value.astimezone(UTC).isoformat() if isinstance(value, datetime) else None
+
+
 async def shielded(call: Coroutine[Any, Any, T]) -> tuple[T, asyncio.CancelledError | None]:
     """Awaits ``call`` in a task of its own, to its end, whatever cancels the calling task meanwhile
     (an engine call writing a record: core contract, section 6, item 19 (c)). Returns its result and
@@ -121,6 +128,7 @@ class Runtime(Protocol):
     checkpoint_page: int
     app: App  # whose tasks it runs: a child it spawns belongs to it
     codec: Codec  # how values are stored: the app's encryption, if it has one
+    telemetry: Telemetry  # its tracer and meter (``_otel``): none without the extra
 
     async def fetch(
         self, sql: Any, params: tuple[Any, ...], retries: int = 3, *, lease: Lease | None = None
@@ -204,6 +212,8 @@ class Run:
         self.observer: Boundary | None = None
         self.signal: BoundarySignal | None = None
         self.outcome = "aborted"
+        self.span: Span = NOSPAN  # the attempt's ``process`` span, set by the worker
+        self.replayed: set[int] = set()  # the seqs a checkpoint answered (``ripresa.step.duration``)
 
     @property
     def task_id(self) -> uuid.UUID:
@@ -439,6 +449,8 @@ class Run:
         if seq > self._loaded_through:
             await self.load(seq, f"{kind} {name!r}", seq)
         found = self._checkpoints.pop(seq, None)  # replayed once: keep only the unreplayed page
+        if found is not None:
+            self.replayed.add(seq)
         if found is not None and (found.kind != kind or found.name != name):
             await self.diverged(seq, kind, name, {"kind": found.kind, "name": found.name})
         # Read defensively before anything of it reaches user code: exactly the engine's form for its
@@ -661,6 +673,8 @@ class Run:
             status = row.get("status", first(row))
             if self.observer is not None:
                 await self.observe("after_sleep", **where, outcome=str(status), go_on=status == "elapsed")
+            woke = row.get("wake_at")
+            current_span().set("ripresa.sleep.wake_at", _utc(woke))
             if status == "suspended":
                 self._ended(Suspended(f"task {self.task_id} sleeps until {row.get('wake_at')}"), line)
             if status == "cancelled":
@@ -733,8 +747,9 @@ class Run:
             rows, cancelled = await self.write(sql, (*self.claimed.fence, seq, name, *args), kind, what, seq)
             row: Mapping[str, Any] = rows[0] if rows else {}
             status = row.get("status")
+            deadline = row.get("deadline_at")
+            current_span().set("ripresa.wait.deadline_at", _utc(deadline))
             if status == "waiting":
-                deadline = row.get("deadline_at")
                 until = f", until {deadline.isoformat()} at the latest" if isinstance(deadline, datetime) else ""
                 self._ended(Suspended(f"task {self.task_id} waits ({what} at seq {seq}{until})"), line)
             if status == "cancelled":
