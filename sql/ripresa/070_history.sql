@@ -194,11 +194,14 @@ as $$ select greatest((current_setting('max_locks_per_transaction')::int - 16 - 
 -- the end of queues_retention (440), ORDER BY ... LIMIT 1 (rule g; tick's bucket job asks it every
 -- call, and max() was planned on 15 and 16 as an aggregate over a full index-only scan of queues).
 create function ripresa.history_longest_ms() returns bigint
-language sql stable
+language plpgsql stable
 as $$
-  select greatest(coalesce((select q.retention_ms from ripresa.queues as q where q.retention_ms is not null
-                            order by q.retention_ms desc limit 1), 0), 604800000)
-$$;
+begin
+  -- PL/pgSQL keeps the plan (history_attached, 440_tick_buckets.sql): a SQL function with a subquery
+  -- is planned afresh on every call before PostgreSQL 18.
+  return greatest(coalesce((select q.retention_ms from ripresa.queues as q where q.retention_ms is not null
+                            order by q.retention_ms desc limit 1), 0), 604800000);
+end $$;
 
 -- The bucket width: a day, widened until the longest retention plus two buckets fits the cap (B,
 -- "Recommendation"): 2 days for 7 days' retention at the default, 23 for 90.
@@ -660,16 +663,23 @@ end$b$, v_from);
 end $$;
 
 -- Where a final task goes (P1, step 3): the open bucket holding p_expire_at, else the first open one
--- after it, with bucket_at raised to its start; else the overflow table (bucket 0).
+-- after it, with bucket_at raised to its start; else the overflow table (bucket 0, bucket_at
+-- p_expire_at). PL/pgSQL, which keeps the plan: every final transition calls it, and a SQL function
+-- with a FROM is planned afresh on every call before PostgreSQL 18 (bench gate, complete_buffers).
 create function ripresa.history_route(p_expire_at timestamptz, out o_bucket bigint, out o_bucket_at timestamptz,
   out o_hi timestamptz)
-language sql stable
+language plpgsql stable
 as $$
-  select coalesce(b.id, 0), greatest(b.lo, p_expire_at), b.hi
-  from (select) as one
-  left join lateral (select x.id, x.lo, x.hi from ripresa.history_buckets as x
-                     where x.state = 'open' and x.hi > p_expire_at order by x.hi limit 1) as b on true
-$$;
+begin
+  select x.id, greatest(x.lo, p_expire_at), x.hi into o_bucket, o_bucket_at, o_hi
+  from ripresa.history_buckets as x
+  where x.state = 'open' and x.hi > p_expire_at order by x.hi limit 1;
+  if not found then
+    o_bucket := 0;
+    o_bucket_at := p_expire_at;
+    o_hi := null;
+  end if;
+end $$;
 
 -- The queue's own width (B, "Retention per queue inside a bucket"): a day, widened as the bucket
 -- width is, for its own retention.

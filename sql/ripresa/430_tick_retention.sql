@@ -403,19 +403,23 @@ end $$;
 
 -- Whether the retention job empties retiring buckets itself (B, "Without a maintainer"): no
 -- maintainer has run within a bucket's width (history_buckets' row zero, maintained_at).
+-- PL/pgSQL, as this and the next are on the idle pass: a SQL function with a subquery or a FROM is
+-- planned afresh on every call before PostgreSQL 18 (history_attached, 440_tick_buckets.sql).
 create function ripresa.retention_fallback(p_now timestamptz) returns boolean
-language sql stable
+language plpgsql stable
 as $$
-  select coalesce((select b.maintained_at from ripresa.history_buckets as b where b.id = 0), '-infinity')
-         < p_now - ripresa.history_width()
-$$;
+begin
+  return coalesce((select b.maintained_at from ripresa.history_buckets as b where b.id = 0), '-infinity')
+         < p_now - ripresa.history_width();
+end $$;
 
--- The oldest retiring bucket, a seek on history_buckets_retiring (rule g).
+-- The oldest retiring bucket, a seek on history_buckets_retiring (rule g); NULL when none.
 create function ripresa.retention_retiring() returns ripresa.history_buckets
-language sql stable
+language plpgsql stable
 as $$
-  select b.* from ripresa.history_buckets as b where b.state = 'retiring' and b.id > 0 order by b.id limit 1
-$$;
+begin
+  return (select b from ripresa.history_buckets as b where b.state = 'retiring' and b.id > 0 order by b.id limit 1);
+end $$;
 
 -- When retention's next item falls due: the first due row past the cursor (unless it lies past
 -- the settled fence while a publication waits for the seal to settle it: the seal has no due time

@@ -34,9 +34,15 @@ end $$;
 
 -- The buckets that count against the partition cap: every attached one, emptied ones included (B,
 -- "The cap on that path"). history_buckets holds a row a bucket, at most the cap's attached.
+-- PL/pgSQL, as every helper tick calls on its idle path: a SQL function the planner can't inline
+-- (a FROM or a subquery) is planned afresh on every call before PostgreSQL 18, and its planning reads
+-- each candidate index's metapage (bench gate, tick_idle_buffers); PL/pgSQL keeps the plan.
 create function ripresa.history_attached() returns int
-language sql stable
-as $$ select count(*)::int from ripresa.history_buckets as b where b.id > 0 and b.state <> 'detached' $$;
+language plpgsql stable
+as $$
+begin
+  return (select count(*)::int from ripresa.history_buckets as b where b.id > 0 and b.state <> 'detached');
+end $$;
 
 -- Buckets ahead (B, "Recommendation"; "Where the drop runs"): as history_ensure_buckets places them
 -- (from the last one's end, or p_now's boundary after a jump of the clock past every bucket, to the
@@ -674,9 +680,10 @@ end $$;
 -- keep-move is under way, a sealed bucket's scan isn't done or it is unpinned (retiring is due), or
 -- a detached bucket's tables are left (each a probe by key; sealed buckets are at most the cap).
 create function ripresa.history_buckets_next_due(p_now timestamptz) returns timestamptz
-language sql stable
+language plpgsql stable
 as $$
-  select least(
+begin
+  return least(
     (select b.hi from ripresa.history_buckets as b where b.state = 'open' order by b.hi limit 1),
     case when ripresa.history_attached() < ripresa.history_cap() then
       (select max(b.hi) from ripresa.history_buckets as b where b.id > 0)
@@ -693,8 +700,8 @@ as $$
                                and (select o.id from ripresa.history_buckets as o
                                     where o.state = 'open' and o.hi > timestamptz '-infinity' limit 1) is not null end
                limit 1) is not null
-         then p_now end)
-$$;
+         then p_now end);
+end $$;
 
 -- The bucket job (lock 73): READ COMMITTED only, skipped and reported otherwise (B, "Where the drop
 -- runs"). Each bucket it attaches is an exception scope (history_buckets_ahead), so it is in
@@ -711,6 +718,7 @@ declare
   v_closed int;
   v_ahead record;
   v_work record;
+  v_due timestamptz;
 begin
   if current_setting('transaction_isolation') <> 'read committed' then
     return ripresa.tick_skipped(ripresa.history_buckets_next_due(p_now))
@@ -721,6 +729,23 @@ begin
   end if;
   v_run := ripresa.tick_start(73, 'buckets', p_subxacts, false, p_now, '{}');
   v_caught := ripresa.catch_up_bucket_signal();
+  -- Idle (bench gate, tick_idle_buffers): nothing falls due before history_buckets_next_due says,
+  -- no sealed bucket waits for its scan, its pins or its retiring, and the last bucket reaches the
+  -- horizon (so history_buckets_ahead's loop wouldn't run, at the cap or below it: a fresh install
+  -- is at the cap), so attaching, closing and the work on sealed and detached buckets would each
+  -- find nothing to do. Only the probes then; the report says what those three steps would have said.
+  v_due := ripresa.history_buckets_next_due(p_now);
+  if v_due > p_now
+     and (select b.id from ripresa.history_buckets as b where b.state = 'sealed' and b.id > 0 limit 1) is null
+     and (select max(b.hi) from ripresa.history_buckets as b where b.id > 0)
+           >= least(p_now + make_interval(secs => ripresa.history_longest_ms() / 1000.0) + 2 * ripresa.history_width(),
+                    timestamptz '9999-12-31 00:00:00+00') then
+    v_run.batches := 1;
+    return ripresa.tick_report(v_run, v_due, jsonb_build_object(
+      'created', 0, 'closed', 0, 'cap_reached', false, 'attach_held', false, 'attach_locked', false,
+      'signal_caught_up', v_caught, 'keep_asked', 0, 'kept', 0, 'keep_batches', 0, 'keep_rows', 0,
+      'keep_no_open_bucket', false, 'retired', 0, 'pinned', 0, 'dropped', 0));
+  end if;
   select x.o_made, x.o_capped, x.o_held, x.o_locked, x.o_used into v_ahead
   from ripresa.history_buckets_ahead(p_now, v_run.budget) as x;
   v_run.used := v_ahead.o_used;
