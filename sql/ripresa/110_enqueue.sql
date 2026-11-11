@@ -115,8 +115,12 @@ end $$;
 -- Enqueues a task that ripresa.check_enqueue validated: creates its queue on first use, reserves
 -- its idempotency key and inserts it. A queue with max_outstanding counts it, or refuses it with
 -- RP001 (contract: "Flow control (E09)"); a ready task a concurrency limit can't take now is held (T01).
+-- With p_reserved_for, the caller has itself inserted the key's reservation in this transaction,
+-- pointing to that id (schedules' create_occurrence, 820): the task takes that id and the
+-- reservation is written once, not inserted and then taken over.
 create function ripresa.enqueue_checked(
-  r ripresa.enqueue_request, p_now timestamptz, out o_task_id uuid, out o_created boolean)
+  r ripresa.enqueue_request, p_now timestamptz, p_reserved_for uuid default null,
+  out o_task_id uuid, out o_created boolean)
 language plpgsql
 as $$
 declare
@@ -129,14 +133,14 @@ declare
 begin
   -- Only valid requests create queues.
   v_queue := ripresa.ensure_queue(r.queue);
-  v_id := ripresa.uuidv7();
+  v_id := coalesce(p_reserved_for, ripresa.uuidv7());
 
   -- The task is inserted only once its key's reservation points to it, under the reservation's
   -- lock. A reservation can disappear while this waits for its lock (tick drops expired ones), so
   -- the protocol repeats until this enqueue holds the reservation or has found its live task.
   -- Whether a reservation has run out is decided with the fence clock read after its lock, since
   -- the wait for the lock can outlast it; the task's enqueued_at stays the statement's time.
-  if r.idempotency_key is not null then
+  if r.idempotency_key is not null and p_reserved_for is null then
     loop
       insert into ripresa.idempotency_keys (queue, key, task_id, created_at)
       values (r.queue, r.idempotency_key, v_id, p_now)

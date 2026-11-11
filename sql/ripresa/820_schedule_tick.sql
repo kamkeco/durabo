@@ -191,6 +191,7 @@ declare
   v_holder uuid;
   v_expires timestamptz;
   v_headers jsonb;
+  v_id uuid;
   r ripresa.enqueue_request;
   v_result record;
 begin
@@ -228,16 +229,18 @@ begin
     end if;
     -- Run out: enqueue_checked takes it over, under the lock held here.
   else
-    -- A placeholder, which enqueue_checked takes over, under this transaction's own lock.
+    -- The reservation, made once: it points to the task enqueue_checked inserts with that id, under
+    -- this transaction's own lock (no placeholder that it would take over: one row version a key).
+    v_id := ripresa.uuidv7();
     insert into ripresa.idempotency_keys (queue, key, task_id, created_at)
-    values (p_s.queue, v_key, ripresa.uuidv7(), p_now)
+    values (p_s.queue, v_key, v_id, p_now)
     on conflict (queue, key) do nothing;
     if not found then
       raise exception 'ripresa: the key of occurrence % of schedule % was reserved meanwhile', v_fire, p_s.name
         using errcode = 'lock_not_available';
     end if;
   end if;
-  v_result := ripresa.enqueue_checked(r, p_now);
+  v_result := ripresa.enqueue_checked(r, p_now, v_id);
   o_task_id := v_result.o_task_id;
   o_status := case when v_result.o_created then 'created' else 'existed' end;
 end $$;
