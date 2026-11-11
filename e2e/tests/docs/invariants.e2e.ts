@@ -117,7 +117,11 @@ test.describe('docs: the invariants page', () => {
         await e.client.query('rollback');
       }
     };
-    expect(await broken(page.sample('s'), 'update ripresa.tasks set finished_at = null where id = $1', [done]), 'S1: a final task without finished_at').toBeGreaterThan(0);
+    // A final task leaves ripresa.tasks (E17's history layout), which the page's checks read: the
+    // break is a final row left there without finished_at, which only the privileged bypass of the
+    // move's triggers can leave (contract, "A privileged bypass").
+    expect(await broken(page.sample('s'), `set local session_replication_role = replica;
+      update ripresa.tasks set state = 'succeeded', finished_at = null where id = '${ready}'`, []), 'S1: a final task without finished_at').toBeGreaterThan(0);
     expect(await broken(page.sample('i1'), "update ripresa.attempts set outcome = 'running' where task_id = $1", [done]), 'I1: a running attempt of a finished task').toBeGreaterThan(0);
     expect(await broken(page.sample('i6'), "update wb.enqueues set committed = true where task_id = $1", [lost]), 'I6: a committed enqueue with no task').toBeGreaterThan(0);
   });

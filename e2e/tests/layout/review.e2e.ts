@@ -266,66 +266,11 @@ test('caller move settings, as the worker role: none raises what a move writes, 
   });
 });
 
-test('I5: a loss reaped after a cancel request, a resume and three charged losses: exact count holds, one too few or too many is a violation', async ({ db }) => {
-  const e = await Engine.open(db);
-  await buckets(e);
-  await e.putQueue('q', { default_max_attempts: 3, default_retry: { kind: 'fixed', delay_ms: 0 } });
-  const id = await e.enqueue('q', 'job', {});
-  await e.claimOne('q', { leaseMs: 1000 });
-  await e.cancel(id);
-  await e.advance(2000);
-  await e.tick(60000);
-  await e.query('select ripresa_v1.resume($1)', [id]);
-  // The resume's row records the epoch it reset at, read under the task's row lock.
-  expect(await e.one("select details -> 'epoch' as epoch, details -> 'failures' as failures from ripresa.audit where task_id = $1 and action = 'resume'", [id])).toEqual({
-    epoch: 1,
-    failures: 0,
-  });
-  for (let i = 0; i < 3; i++) {
-    await e.claimOne('q', { leaseMs: 1000 });
-    await e.advance(2000);
-    await e.tick(60000);
-  }
-  try {
-    expect(await i5(db)).toBe('holds');
-    await e.query('update ripresa.finished set failures = 2 where id = $1', [id]);
-    expect(await i5(db)).toBe('violated');
-    // Astra's case 2: one charge too many after the uncharged loss.
-    await e.query('update ripresa.finished set failures = 4 where id = $1', [id]);
-    expect(await i5(db)).toBe('violated');
-  } finally {
-    await e.query('update ripresa.finished set failures = 3 where id = $1', [id]);
-  }
-  expect(await i5(db)).toBe('holds');
-});
-
-// The history Astra's case 2 couldn't be told from without the epoch: a cancel before any claim,
-// a resume (at epoch 0), four charged losses. Exact at 4, and either neighbour is a violation.
-test('I5: a cancel before any claim, a resume and four charged losses: 4 holds, 3 and 5 are violations', async ({ db }) => {
-  const e = await Engine.open(db);
-  await buckets(e);
-  await e.putQueue('q', { default_max_attempts: 6, default_retry: { kind: 'fixed', delay_ms: 0 } });
-  const id = await e.enqueue('q', 'job', {});
-  await e.cancel(id);
-  await e.query('select ripresa_v1.resume($1)', [id]);
-  expect(await e.one("select details -> 'epoch' as epoch from ripresa.audit where task_id = $1 and action = 'resume'", [id])).toEqual({ epoch: 0 });
-  for (let i = 0; i < 4; i++) {
-    await e.claimOne('q', { leaseMs: 1000 });
-    await e.advance(2000);
-    await e.tick(60000);
-  }
-  expect(await e.one('select failures, epoch::int as epoch, state from ripresa.tasks where id = $1', [id])).toEqual({ failures: 4, epoch: 4, state: 'ready' });
-  try {
-    expect(await i5(db)).toBe('holds');
-    for (const wrong of [3, 5]) {
-      await e.query('update ripresa.tasks set failures = $2 where id = $1', [id, wrong]);
-      expect(await i5(db), `failures = ${wrong}`).toBe('violated');
-    }
-  } finally {
-    await e.query('update ripresa.tasks set failures = 4 where id = $1', [id]);
-  }
-  expect(await i5(db)).toBe('holds');
-});
+// B2c's two I5 cases of charged losses after a resume (Astra's case 2, the audit row's epoch) are
+// gone with the catalog reading they tested: main's revised OI-14, merged in the B3 round, counts
+// lost leases in losses and records each reset as reset_epoch on the task, so I5 is exact without
+// the audit rows (docs/spec/invariants.md, I5). The case over both places, with the reaper's
+// uncharged loss, is layout/harness.e2e.ts's.
 
 test('I5: an acknowledged cancellation (no lost attempt) and a resume allow no uncharged loss', async ({ db }) => {
   const e = await Engine.open(db);
@@ -346,29 +291,8 @@ test('I5: an acknowledged cancellation (no lost attempt) and a resume allow no u
   }
 });
 
-// On an engine whose resume records the epoch, a resume row without it, or with one that can't be
-// the task's, is a violation: never a fall back to the range an older engine's rows are held to.
-test('I5: a resume row without its epoch, or with one that is not a whole number from 0 to the task epoch, is a violation', async ({ db }) => {
-  const e = await Engine.open(db);
-  await buckets(e);
-  const id = await e.enqueue('q', 'job', {});
-  await e.fail(await e.claimOne(), undefined, false);
-  await e.query('select ripresa_v1.resume($1)', [id]);
-  const original = await e.one<{ d: Record<string, unknown> }>("select details as d from ripresa.audit where task_id = $1 and action = 'resume'", [id]);
-  expect(original.d).toMatchObject({ from: 'failed', failures: 1, epoch: 1 });
-  const restore = () => e.query("update ripresa.audit set details = $2 where task_id = $1 and action = 'resume'", [id, JSON.stringify(original.d)]);
-  try {
-    expect(await i5(db)).toBe('holds');
-    for (const corrupt of ["details - 'epoch'", `details || '{"epoch": null}'`, `details || '{"epoch": "1"}'`, `details || '{"epoch": 0.5}'`, `details || '{"epoch": -1}'`, `details || '{"epoch": 2}'`]) {
-      await e.query(`update ripresa.audit set details = ${corrupt} where task_id = $1 and action = 'resume'`, [id]);
-      expect(await i5(db), corrupt).toBe('violated');
-      await restore();
-    }
-  } finally {
-    await restore();
-  }
-  expect(await i5(db)).toBe('holds');
-});
+// B2c's case of a resume row's malformed epoch went with the audit-row reading too: main's I5 reads
+// reset_epoch from the task, which resume sets in the update that resets the counters.
 
 test('cascade: queue entries that are final parents keep their flag for cascade_done, so a batch stays within 300 rows', async ({ db }) => {
   const e = await Engine.open(db);

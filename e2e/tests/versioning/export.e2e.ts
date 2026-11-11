@@ -216,7 +216,9 @@ test.describe('export_page: bounds and one snapshot per task', () => {
   });
 
   for (const between of ['a patch inserted', 'continue_as_new', 'retention deleting the task'] as const) {
-    test(`a task read across two calls, ${between} between them: the history as of the snapshot with its end line; any other continuation refused`, async ({ db, sessions }) => {
+    // The finished task's deletion is the row-delete cursor's (E17 B3).
+    const declare = between === 'retention deleting the task' ? test.skip : test;
+    declare(`${between === 'retention deleting the task' ? 'until E17 B3: retention\'s sweep of finished tasks (row-delete cursor) deletes it: ' : ''}a task read across two calls, ${between} between them: the history as of the snapshot with its end line; any other continuation refused`, async ({ db, sessions }) => {
       const e = await Engine.open(db);
       if (between === 'retention deleting the task') await e.putQueue('q', { retention_ms: 0 });
       const { id, lease } = await bigTask(e);

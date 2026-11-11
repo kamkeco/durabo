@@ -16,7 +16,7 @@ test.describe('docs: concepts, queues and flow control', () => {
       const { worker, printed } = await runBeside(procs, at);
       expect(printed.slice(-2)).toEqual(['same task: True, created: True, False', 'ada@example.com']);
       expect(lines(worker, 'welcome sent to ')).toEqual([expect.stringMatching(/^welcome sent to ada@example\.com, key \S+:\d+:send$/)]);
-      expect((await db.one<{ n: number }>("select count(*)::int as n from ripresa.tasks where task = 'welcome'")).n).toBe(1);
+      expect((await db.one<{ n: number }>("select count(*)::int as n from ripresa_test.tasks where task = 'welcome'")).n).toBe(1);
       await worker.kill();
     } finally {
       rmSync(at.dir, { recursive: true, force: true });
