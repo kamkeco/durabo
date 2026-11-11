@@ -10,7 +10,9 @@ import { migrateCommand } from './commands/migrate.ts';
 import { queues, status, version, workers } from './commands/overview.ts';
 import { queuesPause, queuesResume, queuesSet } from './commands/queues.ts';
 import { schedulesList, schedulesListAlias, schedulesPause, schedulesPreview, schedulesResume, schedulesShow } from './commands/schedules.ts';
+import { exportCommand } from './commands/export.ts';
 import { tasksCancel, tasksFind, tasksList, tasksRerun, tasksResume, tasksShow } from './commands/tasks.ts';
+import { versions, versionsDrain, versionsStatus, versionsUndrain } from './commands/versions.ts';
 import { Ctx } from './context.ts';
 import { redact } from './db.ts';
 import { CliError, EXIT, toCliError, usage } from './errors.ts';
@@ -31,13 +33,14 @@ const help: CommandSpec<Ctx> = {
 export const COMMANDS: ReadonlyArray<CommandSpec<Ctx>> = [
   doctor, status, queues, queuesPause, queuesResume, queuesSet, workers, tasksList, tasksShow, tasksFind, tasksCancel, tasksResume, tasksRerun,
   schedulesList, schedulesListAlias, schedulesShow, schedulesPause, schedulesResume, schedulesPreview,
+  versions, versionsDrain, versionsUndrain, versionsStatus, exportCommand,
   migrateCommand, version, help,
 ];
 
 const EXITS = [
   'exit status: 0 ok · 1 doctor found a problem · 2 usage · 3 connection · 4 no or incompatible engine ·',
   '             5 permission denied · 6 not found (migrate: the migration lock is held) ·',
-  '             7 refused in the current state (migrate: a step failed) · 70 internal error ·',
+  '             7 refused in the current state (migrate: a step failed; export: a task left out) · 70 internal error ·',
   '             130 SIGINT · 143 SIGTERM (the command\'s sessions stopped first; the message says what was confirmed)',
 ].join('\n');
 

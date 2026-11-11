@@ -397,30 +397,48 @@ export async function checkQuarantine(db: Db, f: Facts): Promise<CheckResult> {
 export async function checkVersions(db: Db, f: Facts): Promise<CheckResult> {
   if (!f.engine) return result('versions', 'skip', SKIP_ENGINE);
   if (!f.reads) return result('versions', 'skip', SKIP_READS);
-  type Version = { queue: string; task: string; version: number; ready: number; capped: boolean; oldest_run_at: string; workers: number };
+  // E11: the version inventory, every live state (a version with only sleeping or waiting tasks needs
+  // its workers as much as one with ready tasks), with stranded proven or unknown (version_inventory).
+  type Version = {
+    queue: string; task: string; version: number; ready: number; scheduled: number; sleeping: number; held: number; waiting: number;
+    running: number | null; quarantined: number; capped: string[]; oldest: { enqueued_at: string | null; exact: boolean } | null;
+    workers: number; stranded: boolean | null;
+  };
+  type Page = { versions: Version[]; next: unknown; running_exact: boolean; workers_exact: boolean };
   // Pages of routing keys, each within the call's budget: ten at most.
   const rows: Version[] = [];
   let after: unknown = null;
-  let workersCapped = false;
+  let workersExact = true;
   for (let page = 0; page < 10; page++) {
-    const p: { versions: Version[]; next: unknown; workers_capped: boolean } = (await db.one<{ page: { versions: Version[]; next: unknown; workers_capped: boolean } }>(
-      'select ripresa_v1.ready_versions($1, 1000, $2::jsonb) as page', [LIVE_MS, after === null ? null : JSON.stringify(after)])).page;
+    const p: Page = (await db.one<{ page: Page }>('select ripresa_v1.version_inventory(null, $1, $2::jsonb, 100) as page', [
+      LIVE_MS, after === null ? null : JSON.stringify(after),
+    ])).page;
     rows.push(...p.versions);
-    workersCapped ||= p.workers_capped;
+    workersExact &&= p.workers_exact;
     after = p.next;
     if (after === null) break;
   }
   const keys = `${int(rows.length)}${after === null ? '' : '+'} routing key(s)`;
   const unread = after === null ? [] : [`checked the first ${int(rows.length)} routing keys (ten pages); more remain`];
-  const stranded = rows.filter((r) => r.workers === 0);
-  if (rows.length === 0) return result('versions', 'ok', 'no ready tasks');
-  if (stranded.length === 0) return result('versions', 'ok', `every version with ready tasks has a live worker (${keys})`, unread);
-  const details = [...stranded.slice(0, 10).map((r) => `queue ${r.queue}: ${r.task}@${r.version}, ${int(r.ready)}${r.capped ? '+' : ''} ready since ${time(r.oldest_run_at)}`), ...unread];
-  const fix = 'start workers that register these tasks at these versions on these queues (`ripresa workers` shows what each live worker serves), or resume the code that had them';
-  if (workersCapped) {
-    return result('versions', 'warn', `${stranded.length} version(s) have ready tasks and no live worker among the 5,000 one call reads; there are more live workers`, details, fix);
+  const live = (r: Version): string => {
+    const parts = (['ready', 'scheduled', 'sleeping', 'held', 'waiting'] as const).filter((s) => r[s] > 0).map((s) => `${int(r[s])}${r.capped.includes(s) ? '+' : ''} ${s}`);
+    if (r.running !== null && r.running > 0) parts.push(`${int(r.running)} running`);
+    return parts.join(', ') || 'live tasks';
+  };
+  const since = (r: Version): string => (r.oldest === null ? '' : `, the oldest enqueued ${r.oldest.exact ? '' : '≥ '}${time(r.oldest.enqueued_at)}`);
+  const stranded = rows.filter((r) => r.stranded === true);
+  const unknown = rows.filter((r) => r.stranded === null && r.workers === 0);
+  if (rows.length === 0) return result('versions', 'ok', 'no live tasks');
+  const fix = 'start workers that register these tasks at these versions on these queues (`ripresa workers` shows what each live worker serves), or deploy the code that had them; `ripresa versions` shows every version';
+  if (stranded.length > 0) {
+    const details = [...stranded.slice(0, 10).map((r) => `queue ${r.queue}: ${r.task}@${r.version}, ${live(r)}${since(r)}`), ...unread];
+    return result('versions', 'problem', `${stranded.length} version(s) have live tasks and no live worker to run them`, details, fix);
   }
-  return result('versions', 'problem', `${stranded.length} version(s) have ready tasks and no live worker to claim them`, details, fix);
+  if (unknown.length > 0 && !workersExact) {
+    const details = [...unknown.slice(0, 10).map((r) => `queue ${r.queue}: ${r.task}@${r.version}, ${live(r)}${since(r)}`), ...unread];
+    return result('versions', 'warn', `${unknown.length} version(s) have live tasks and no live worker among the 2,500 one call reads; there are more live workers`, details, fix);
+  }
+  return result('versions', 'ok', `every version with live tasks has a live worker (${keys})`, unread);
 }
 
 export async function checkRetention(db: Db, f: Facts): Promise<CheckResult> {

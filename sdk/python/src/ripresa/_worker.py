@@ -214,7 +214,7 @@ class Worker:
         if boundary is not None and not callable(boundary):
             raise ValueProfileError("boundary", "must be a function: boundary(point, info, signal)")
         self.boundary = boundary
-        names = list(queues) if queues else sorted({task.queue for task in app.tasks.values()}) or ["default"]
+        names = list(queues) if queues else sorted({task.queue for task in app.task_versions.values()}) or ["default"]
         self.queues = [check_name("queue", q) for q in names]
         # The engine takes at most 1,000 leases per renew and 1,000 tasks per claim.
         self.concurrency = check_int("concurrency", concurrency, 1, MAX_BATCH)
@@ -244,7 +244,8 @@ class Worker:
         # Set by ``ripresa.testing.worker`` only, before ``run()``: user code past a limit is reported
         # to the test (``testing.StuckHandler``) instead of ending the process.
         self.on_stuck: Callable[[str], None] | None = None
-        self._caps = [{"task": t.name, "version": t.version} for t in app.tasks.values()]
+        # Every registered version: one worker serves several versions of a task name (E11).
+        self._caps = [{"task": t.name, "version": t.version} for t in app.task_versions.values()]
         if not 1 <= len(self._caps) <= MAX_BATCH:
             raise ValueProfileError(
                 "capabilities", f"a worker runs 1 to {MAX_BATCH} tasks, this app has {len(self._caps)}"
@@ -578,14 +579,14 @@ class Worker:
         attempt, they would be pieces of it, aborted when it ends (review 6, R6-1). The shutdown
         closes both. Neither connects before a step asks it for a connection."""
         kwargs = {"autocommit": True, **self._kwargs}
-        if any(task.is_async for task in self.app.tasks.values()):
+        if any(task.is_async for task in self.app.task_versions.values()):
             pool: AsyncConnectionPool[psycopg.AsyncConnection[Any]] = AsyncConnectionPool(
                 self.app.dsn, kwargs=kwargs, min_size=0, max_size=self.concurrency, open=False, timeout=10.0,
                 name="ripresa-transactions", check=pool_check(self._clock),
             )  # fmt: skip
             await pool.open()
             self._tx_pool = pool
-        if any(not task.is_async for task in self.app.tasks.values()):
+        if any(not task.is_async for task in self.app.task_versions.values()):
             sync_pool: ConnectionPool[psycopg.Connection[Any]] = ConnectionPool(
                 self.app.dsn, kwargs=kwargs, min_size=0, max_size=self.threads, open=False, timeout=10.0,
                 name="ripresa-transactions-sync", check=pool_check_sync(self._clock),
@@ -1114,7 +1115,7 @@ class Worker:
         if self.boundary is not None:  # the testing observer: its signal also aborts once the worker stops
             run.observer = self.boundary
             run.signal = BoundarySignal(lambda: lease.state() or ("stopping" if self._stopping else None))
-        task = self.app.tasks.get(claimed.task)
+        task = self.app.task_versions.get((claimed.task, claimed.handler_version))  # the claimed version's handler
         loop = asyncio.get_running_loop()
         final = False  # the reported outcome ended the task: nobody can take it over
         try:
@@ -1126,6 +1127,7 @@ class Worker:
                     run.outcome = "quarantined"
                     run.span.failed(Quarantined("no handler for the task"), UNKNOWN_TASK)
                     return
+                await run.outline()  # what ctx.patched answers from (E11), with the first page
                 await run.load(0)
                 self._watch_hooks(loop)
                 lease.log(logging.DEBUG, "task %s (%s) started, epoch %d", claimed.task_id, claimed.task, claimed.epoch)

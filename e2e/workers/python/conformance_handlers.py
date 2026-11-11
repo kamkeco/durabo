@@ -25,6 +25,8 @@ from ripresa import NonRetryable, StepError, StepTimeout, ValueProfileError
 import conformance_errors
 
 Emit = Callable[[dict[str, Any]], None]
+# E11's drained-version error, on an SDK that has it.
+_DRAINED: type[Exception] = getattr(ripresa, "VersionDrained", type("_NoDrains", (Exception,), {}))
 
 
 def native(value: Any) -> Any:
@@ -284,11 +286,21 @@ def handler_for(instructions: list[dict[str, Any]], rt: Runtime) -> Callable[[ri
             ms = native(ins["timeout_ms"])
             return {"timeout": ms / 1000 if isinstance(ms, (int, float)) else ms}
 
-        for op, ins in enumerate(instructions):
+        # The instructions in program order; a patch puts the branch it takes in its place (E11).
+        pending = list(enumerate(instructions))
+        while pending:
+            op, ins = pending.pop(0)
             if not applies(ins, ctx):
                 continue
             kind = ins["op"]
             try:
+                if kind == "patch":
+                    # E11's patch (docs/design/versioning.md, section 2.8): if ctx.patched(id): new, else old.
+                    # The branch's instructions run in its place, under the patch's op.
+                    taken = ctx.patched(str(ins["id"]))
+                    branch = ins.get("new" if taken else "old") or []
+                    pending[0:0] = [(op, member) for member in branch]
+                    continue
                 if kind == "step":
                     name = str(ins["name"])
                     state.ops[name] = (op, None)
@@ -443,9 +455,17 @@ async def e06(
     rejected = ins.get("rejected") is not None
     if kind == "continue_as_new":
         state.continuing = True  # the SDK's attempt_ended calls a continued attempt completed
-        await ctx.continue_as_new(
-            native(ins.get("payload")), **({"delay": milliseconds(ins["delay_ms"])} if "delay_ms" in ins else {})
-        )
+        given: dict[str, Any] = {"delay": milliseconds(ins["delay_ms"])} if "delay_ms" in ins else {}
+        if "handler_version" in ins:
+            given["handler_version"] = int(native(ins["handler_version"]))
+        try:
+            await ctx.continue_as_new(native(ins.get("payload")), **given)
+        except _DRAINED as exc:  # E11: the drained version refused; the handler goes on
+            state.continuing = False
+            if ins.get("rejected") != "version_drained":
+                raise
+            rt.emit({"event": "op_rejected", "task_id": task_id, "attempt": attempt, "op": op,
+                     "error": "version_drained", "message": str(exc)})  # fmt: skip
         return
     default = {"spawn": ins.get("task"), "send": ins.get("topic"), "receive": ins.get("topic"), "wait": "wait"}[kind]
     name = str(ins.get("name") or default)
@@ -487,6 +507,12 @@ async def e06(
             raise
         rt.emit({"event": "op_rejected", "task_id": task_id, "attempt": attempt, "op": op, "error": "task_bound",
                  "bound": exc.bound, "message": str(exc)})  # fmt: skip
+        return
+    except _DRAINED as exc:  # E11: RP004, a drained version ("rejected": "version_drained")
+        if ins.get("rejected") != "version_drained":
+            raise
+        rt.emit({"event": "op_rejected", "task_id": task_id, "attempt": attempt, "op": op,
+                 "error": "version_drained", "message": str(exc)})  # fmt: skip
         return
     if rejected:
         rt.emit({"event": "op_accepted", "task_id": task_id, "attempt": attempt, "op": op})

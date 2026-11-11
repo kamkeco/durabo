@@ -52,7 +52,9 @@ test.describe('python sdk: control flow', () => {
     });
     // The difference by seq, kind and name: the recorded value stays out of the error.
     expect((await taskRow(db, id)).error).not.toHaveProperty('recorded.value');
-    expect((await taskRow(db, id)).error?.message).toBe("replay diverged at seq 0: the code ran step 'b', the history has {'kind': 'step', 'name': 'a'}");
+    expect((await taskRow(db, id)).error?.message).toBe("replay diverged at seq 0: the code ran step 'b', the history has step 'a' there");
+    // Exactly the contract's members ("Changing workflow code (E11)", Nondeterminism's reason).
+    expect(Object.keys((await taskRow(db, id)).error ?? {}).sort()).toEqual(['message', 'recorded', 'replayed', 'seq', 'type']);
     await worker.waitForLine(/ERROR ripresa\.worker: task \S+ quarantined: replay diverged at seq 0/);
     const attempts = await db.query<{ outcome: string }>('select outcome from ripresa.attempts where task_id = $1 order by epoch', [id]);
     expect(attempts.map((a) => a.outcome)).toEqual(['suspended', 'quarantined']);
