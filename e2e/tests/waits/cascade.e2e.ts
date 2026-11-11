@@ -123,21 +123,32 @@ async function horizonHolders(e: Engine): Promise<string[]> {
  * dead rows may otherwise leave the indexes as they are), once nothing holds this database's horizon
  * (HORIZON_SQL): a VACUUM that ran is no proof it could remove anything. This session holds nothing:
  * VACUUM refuses to run inside a transaction block, and its writes before committed.
+ * Since the history layout (E17) a final parent's cascade is found in ripresa.final_parents
+ * (final_parents_due), whose row the pass deletes once the parent's children are cancelled: the
+ * same storage as tasks_cascade's, vacuumed with it. Unvacuumed, its dead entries are what grew the
+ * rows a batch read (2026-11-11, PostgreSQL 17, 20 batches: 94 a level at 1,000 levels and 89 at
+ * 10,000 of final_parents_due alone, growing batch by batch; vacuumed, 13 of final_parents, flat).
  */
 async function vacuumTasks(e: Engine): Promise<void> {
   expect(await horizonHolders(e), "what holds this database's horizon, so that VACUUM can't remove the dead entries").toEqual([]);
-  await e.query('vacuum (index_cleanup on) ripresa.tasks');
+  await e.query('vacuum (index_cleanup on) ripresa.tasks, ripresa.final_parents');
 }
 
 /**
  * One cascade batch, measured: the job, given a budget already spent, runs its first batch and
  * stops, since its loop checks the budget from the second batch on (530_wait_jobs.sql,
  * tick_cascade). The job alone: no other job's probes, and no timing decides how many batches run.
+ * Under tick's own planner settings (ripresa_v1.tick's SET clause), the only ones the job runs with:
+ * called bare, the planner seq-scans the small tables the history layout's move reads
+ * (history_buckets, two lookups a moved task: 2 rows a bucket, 146 a level at 72 buckets; a new
+ * finished partition or the overflow table before its first ANALYZE, a row a task finished so
+ * far), which tick never does (rule g; 2026-11-11, PostgreSQL 17).
  */
 function oneBatch(e: Engine): Promise<{ value: CascadeReport; reads: number; by: string }> {
-  return measured(e, async () =>
-    (await e.one<{ r: CascadeReport }>("select ripresa.tick_cascade(ripresa.now(), clock_timestamp() - interval '1 second', 48) as r")).r,
-  );
+  return measured(e, async () => {
+    await e.query('set local jit = off; set local enable_seqscan = off; set local enable_bitmapscan = off; set local enable_sort = off');
+    return (await e.one<{ r: CascadeReport }>("select ripresa.tick_cascade(ripresa.now(), clock_timestamp() - interval '1 second', 48) as r")).r;
+  });
 }
 
 /**
@@ -318,13 +329,16 @@ async function cancelRoot(e: Engine, depth: number): Promise<void> {
   const run = await cascadeToTheEnd(e, depth);
   expect(await states(e)).toEqual({ cancelled: depth });
   // Each level's wait resolved as cancelled; no wait is left behind.
+  // Over both places (E17): each cancelled level is finished, its row and history moved or moving.
   const cps = await e.one<{ n: number }>(
-    "select count(*)::int as n from ripresa.checkpoints where value = '{\"outcome\": \"cancelled\"}'",
+    `select count(*)::int as n from ripresa_test.checkpoints as k join public.chain as c on c.id = k.task_id
+     where k.value = '{"outcome": "cancelled"}'`,
   );
   expect(cps.n).toBe(depth);
   expect(await e.query('select task_id from ripresa.waits')).toEqual([]);
   const reasons = await e.query<{ reason: string; n: number }>(
-    "select error ->> 'reason' as reason, count(*)::int as n from ripresa.tasks where id <> $1 group by 1",
+    `select t.error ->> 'reason' as reason, count(*)::int as n
+     from public.chain as c join ripresa_test.tasks as t on t.id = c.id where t.id <> $1 group by 1`,
     [root],
   );
   expect(reasons).toEqual([{ reason: 'parent_finished', n: depth - 1 }]);
@@ -380,7 +394,8 @@ async function completeRoot(e: Engine, depth: number): Promise<void> {
   // The contract's fate for the children of a finished parent: cancelled, reason parent_finished.
   expect(await states(e)).toEqual({ succeeded: 1, cancelled: depth - 1 });
   const reasons = await e.query<{ reason: string; n: number }>(
-    "select error ->> 'reason' as reason, count(*)::int as n from ripresa.tasks where id <> $1 group by 1",
+    `select t.error ->> 'reason' as reason, count(*)::int as n
+     from public.chain as c join ripresa_test.tasks as t on t.id = c.id where t.id <> $1 group by 1`,
     [root.task_id],
   );
   expect(reasons).toEqual([{ reason: 'parent_finished', n: depth - 1 }]);
