@@ -52,6 +52,10 @@ TICK: Final = (
 )
 CHECKPOINTS: Final = "select seq, kind, name, value, created_at from ripresa_v1.checkpoints(%s, %s, %s)"
 PUT_CHECKPOINT: Final = "select * from ripresa_v1.put_checkpoint(%s, %s, %s, %s, %s, %s, %s)"
+# Patches (E11, core contract "Changing workflow code (E11)"): the run's outline, read before the
+# handler at every attempt above epoch 1, and a taken patch's record, fenced as (task, epoch, token, k, id).
+REPLAY_OUTLINE: Final = "select last_seq, patches from ripresa_v1.replay_outline(%s)"
+PATCHED: Final = "select status, seq, kind, name from ripresa_v1.patched(%s, %s, %s, %s, %s)"
 SLEEP: Final = "select * from ripresa_v1.sleep(%s, %s, %s, %s, %s, %s, %s)"
 # Transactional steps (E08): on the connection that runs the step's SQL, inside its transaction:
 # its id first, before the step's code runs, then the checkpoint, after it.

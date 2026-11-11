@@ -93,7 +93,8 @@ class App:
         self.codec = Codec(encryption, read_plaintext=read_plaintext)
         """How values are stored: encrypted or not (``ripresa._encryption``)."""
         self._sql_dir = Path(sql_dir) if sql_dir is not None else None
-        self._tasks: dict[str, Task[Any, Any]] = {}
+        self._tasks: dict[str, Task[Any, Any]] = {}  # by name: the highest version registered
+        self._versions: dict[tuple[str, int], Task[Any, Any]] = {}  # by (name, version): every one
         self._schedules: dict[str, Schedule] = {}
         self._pool: AsyncConnectionPool[psycopg.AsyncConnection[Any]] | None = None
         self._sync: SyncApp | None = None
@@ -131,17 +132,32 @@ class App:
 
         Async handlers take a ``Context``; synchronous ones take a ``SyncContext`` and run in the
         worker's thread pool. ``max_attempts`` and ``retry`` are defaults for each enqueue.
+
+        ``version`` is the handler version (docs/design/versioning.md): register several versions of
+        one name, each with its own handler, and one worker serves them all, each claim running the
+        handler of the claimed task's version. A handle enqueues its own version; ``app.tasks[name]``
+        is the highest version registered.
         """
         return TaskDecorator(self, name, queue=queue, version=version, max_attempts=max_attempts, retry=retry)
 
     def register(self, task: Task[Any, Any]) -> None:
-        if task.name in self._tasks:
-            raise RipresaError(f"task {task.name!r} is already registered")
-        self._tasks[task.name] = task
+        key = (task.name, task.version)
+        if key in self._versions:
+            raise RipresaError(f"task {task.name!r} version {task.version} is already registered")
+        self._versions[key] = task
+        highest = self._tasks.get(task.name)
+        if highest is None or highest.version < task.version:
+            self._tasks[task.name] = task
 
     @property
     def tasks(self) -> Mapping[str, Task[Any, Any]]:
+        """The registered tasks by name: for a name registered at several versions, the highest."""
         return self._tasks
+
+    @property
+    def task_versions(self) -> Mapping[tuple[str, int], Task[Any, Any]]:
+        """Every registered task by ``(name, version)``: what a worker of this app serves."""
+        return self._versions
 
     def schedule(self, name: str, task: Task[Any, Any], **definition: Any) -> Schedule:
         """Declares schedule ``name``, which runs ``task`` on ``cron`` or ``every`` (see
@@ -153,7 +169,7 @@ class App:
             raise RipresaError("declaring schedules needs the application's name: App(owner=...)")
         if name in self._schedules:
             raise RipresaError(f"schedule {name!r} is already declared")
-        if task.name not in self._tasks or self._tasks[task.name] is not task:
+        if self._versions.get((task.name, task.version)) is not task:
             raise RipresaError(f"schedule {name!r}: its task must be one of this app's (@app.task)")
         declared = Schedule(name, task, **definition)
         declared.item(self.codec)  # refused now rather than at the next start

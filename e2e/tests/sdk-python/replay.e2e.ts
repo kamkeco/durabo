@@ -110,11 +110,14 @@ test.describe('python sdk: ctx.race', () => {
     const id = await enqueue(db, 'flow', 'race_shrinks', {});
     await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('quarantined');
     const row = await taskRow(db, id);
-    expect(row.error).toMatchObject({
+    // The exact reason (core contract, "Changing workflow code (E11)"): equal replayed and recorded, the
+    // failed check in the message, no other member.
+    expect(row.error).toEqual({
       type: 'nondeterminism',
       seq: 2,
       replayed: { kind: 'step', name: 'ripresa:race' },
-      recorded: { note: 'the race recorded call 1 as its winner, and the code passes 1 calls' },
+      recorded: { kind: 'step', name: 'ripresa:race' },
+      message: "replay diverged at seq 2 (step 'ripresa:race'): the race recorded call 1 as its winner, and the code passes 1 calls",
     });
   });
 });
