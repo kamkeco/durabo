@@ -88,6 +88,7 @@ const MATRIX: Record<string, Role[]> = {
   'list_schedules(text,integer)': ['observer', 'administrator'],
   'ready_versions(integer,integer,jsonb)': ['observer', 'administrator'],
   'maintenance_lag()': ['observer', 'administrator'],
+  'history_status()': ['observer', 'administrator'],
   'schema_migrations(integer,integer)': ['observer', 'administrator'],
   'worker_health(integer,integer,integer)': ['observer', 'administrator'],
   'role_map()': ALL,

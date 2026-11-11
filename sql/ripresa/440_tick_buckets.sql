@@ -641,7 +641,7 @@ begin
       continue;
     end if;
     exit when (select a.one from ripresa.bucket_ack as a for update skip locked) is null;
-    update ripresa.history_buckets as b set state = 'retiring', retire_mark = pg_current_xact_id()
+    update ripresa.history_buckets as b set state = 'retiring', retire_mark = pg_current_xact_id(), retired_at = p_now
     where b.id = v_s.id and b.state = 'sealed';
     update ripresa.bucket_ack as a set signal = nextval('ripresa.bucket_signal');
     v_retired := v_retired + 1;
