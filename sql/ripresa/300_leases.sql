@@ -87,16 +87,18 @@ create function ripresa.end_running(
   p_error jsonb default null, p_failures int default null, p_result jsonb default null,
   p_lease_token uuid default null, p_operation text default null, p_request_hash bytea default null,
   p_response_status text default null, p_response_at timestamptz default null,
-  p_payload jsonb default null, p_version int default null)
+  p_payload jsonb default null, p_version int default null,
+  p_wait_seq int default null, p_wait_name text default null)
 returns void
 language sql
 as $$
   -- The attempt first: flow control's trigger on the task's update reads its outcome (a suspended
-  -- attempt keeps its slots, 750_flow.sql).
+  -- attempt keeps its slots, 750_flow.sql). A suspension also records the registration's seq and
+  -- name (p_wait_seq, p_wait_name), in the same update.
   update ripresa.attempts as a
   set ended_at = p_now, outcome = p_outcome, error = p_error, lease_token = p_lease_token,
       operation = p_operation, request_hash = p_request_hash, response_status = p_response_status,
-      response_at = p_response_at
+      response_at = p_response_at, wait_seq = p_wait_seq, wait_name = p_wait_name
   where a.task_id = p_task_id and a.epoch = p_epoch;
   delete from ripresa.leases as l where l.task_id = p_task_id;
   update ripresa.tasks as t set

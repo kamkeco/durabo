@@ -83,11 +83,12 @@ WHERE c.written_by = 'holder'
        OR c.created_at < a.started_at
        OR c.created_at > coalesce(a.ended_at, 'infinity'));
 
--- A resolver row that isn't a wait outcome for the attempt of its epoch (catalog I2r, a
--- partial check): not a wait kind; that attempt didn't end `waiting`, or ended it on an
+-- A resolver row that isn't the outcome of the wait the attempt of its epoch registered
+-- (catalog I2r): not a wait kind; that attempt didn't end `waiting`, or ended it on an
 -- operation that registers another kind (`receive` for receive, `wait_tasks` for wait), or
--- ended after the row was written; another resolver row has the same epoch; or a wait at
--- that epoch or seq is still open.
+-- on a registration at another seq or under another name (the attempt's `wait_seq` and
+-- `wait_name`, which outlive the wait row), or ended after the row was written; another
+-- resolver row has the same epoch; or a wait at that epoch or seq is still open.
 SELECT c.task_id, c.seq, c.kind, c.epoch
 FROM ripresa.checkpoints c
 LEFT JOIN ripresa.attempts a ON a.task_id = c.task_id AND a.epoch = c.epoch
@@ -96,6 +97,8 @@ WHERE c.written_by = 'resolver'
        OR a.task_id IS NULL
        OR a.outcome IS DISTINCT FROM 'waiting'
        OR a.operation IS DISTINCT FROM CASE c.kind WHEN 'receive' THEN 'receive' ELSE 'wait_tasks' END
+       OR c.seq IS DISTINCT FROM a.wait_seq
+       OR c.name IS DISTINCT FROM a.wait_name
        OR c.created_at < a.ended_at
        OR EXISTS (SELECT 1 FROM ripresa.checkpoints r
                   WHERE r.task_id = c.task_id AND r.epoch = c.epoch
@@ -108,7 +111,7 @@ SELECT task_id, seq, written_by FROM ripresa.checkpoints
 WHERE written_by IS NULL OR written_by NOT IN ('holder', 'resolver');
 ```
 
-The resolver query reads E06's `ripresa.waits (task_id, seq, epoch, …)`, which holds a wait exactly while it is open, and the response record E06 leaves on the registering attempt (`operation`, OI-15). It is a **partial** check of "exactly one registration": once the wait resolves, its registration's `seq` and name are stored nowhere but the row itself, so the query can't confirm that the row sits at the registered `seq` under the registered name (a resolver row moved to another `seq` of the same kind passes). It checks what is durable: the kind against the operation that registered it, the epoch, that the row was written at or after that attempt ended, and at most one resolver row per registering epoch. It makes no assumption about the holder rows of that epoch: concurrent durable calls get their `seq` in program order but commit in any order (coordinator, concurrent durable calls), so a step at `seq` 1 can commit before the receive at `seq` 0 registers. Retaining the registration's `seq` and name after resolution (on the attempt, say) would make the check whole; that is E06's to decide. On an engine without the `written_by` column (the core, before E06), every row is a holder row; the catalog reads the column as `coalesce(to_jsonb(c)->>'written_by', 'holder')` so that the same query runs on both.
+The resolver query reads E06's `ripresa.waits (task_id, seq, epoch, …)`, which holds a wait exactly while it is open, and the response record E06 leaves on the registering attempt (`operation`, OI-15, and the registration's `wait_seq` and `wait_name`, written by the update that ends the attempt `waiting`). It checks "exactly one registration" whole: the kind against the operation that registered it, the `seq` and name against the registration's, which the attempt keeps after the wait row is deleted (until S2 they were kept nowhere, and a resolver row moved to another `seq` of the same kind passed), the epoch, that the row was written at or after that attempt ended, and at most one resolver row per registering epoch. It makes no assumption about the holder rows of that epoch: concurrent durable calls get their `seq` in program order but commit in any order (coordinator, concurrent durable calls), so a step at `seq` 1 can commit before the receive at `seq` 0 registers. On an engine without the `written_by` column (the core, before E06), every row is a holder row; the catalog reads the column as `coalesce(to_jsonb(c)->>'written_by', 'holder')` so that the same query runs on both.
 
 Immutability: snapshot `ripresa.checkpoints` into `saved` before a fault-injection run and check afterwards that no saved row changed or disappeared while its task still exists:
 

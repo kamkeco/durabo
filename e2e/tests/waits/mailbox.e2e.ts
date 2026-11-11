@@ -1,4 +1,5 @@
 import { expect, test } from '../../fixtures/index.ts';
+import { INVARIANTS } from '../../support/invariant-catalog.ts';
 import { Engine, sqlError } from '../engine/helpers.ts';
 import { checkpointAt, mailbox, receive, send, sendDurable, waitRow } from './helpers.ts';
 
@@ -188,5 +189,31 @@ test.describe('mailboxes', () => {
     }
     expect((await e.task(id)).state).toBe('running');
     expect(await mailbox(e, id)).toEqual([]);
+  });
+
+  test("a resolved wait's registration keeps its seq and name on the attempt, so I2r catches a resolver row at another seq or under another name", async ({ db }) => {
+    const e = await Engine.open(db);
+    const id = await e.enqueue('q', 'job', {});
+    const c = await e.claimOne();
+    expect((await receive(e, c, 3, 'approval', 'decision')).status).toBe('waiting');
+    expect((await send(e, id, 'decision', 1)).status).toBe('delivered');
+    expect(await waitRow(e, id)).toBeUndefined();
+    // The wait row is gone; the attempt that ended waiting keeps what it registered.
+    expect(await e.query('select epoch::text, outcome, wait_seq, wait_name from ripresa.attempts where task_id = $1', [id])).toEqual([
+      { epoch: '1', outcome: 'waiting', wait_seq: 3, wait_name: 'approval' },
+    ]);
+
+    const i2r = INVARIANTS.find((inv) => inv.id === 'I2r');
+    if (!i2r) throw new Error('no I2r in the catalog');
+    const queries = typeof i2r.violations === 'string' ? [i2r.violations] : [...i2r.violations];
+    const violations = async () => (await Promise.all(queries.map((q) => e.query(`select * from (${q}) as v where v.task_id = $1`, [id])))).flat();
+    expect(await violations()).toEqual([]);
+    for (const corrupt of ["set seq = 7 where task_id = $1 and seq = 3", "set name = 'other' where task_id = $1 and seq = 3"]) {
+      await e.query('begin');
+      await e.query(`update ripresa.checkpoints ${corrupt}`, [id]);
+      expect({ corrupt, rows: (await violations()).length }).toEqual({ corrupt, rows: 1 });
+      await e.query('rollback');
+    }
+    expect(await violations()).toEqual([]);
   });
 });

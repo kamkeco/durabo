@@ -11,6 +11,13 @@ alter table ripresa.attempts
   add column response_status text,
   add column response_at timestamptz;
 
+-- The registration an attempt ended waiting on (E06, T10): its seq and name, written by the update
+-- that ends the attempt (ripresa.suspend), so they outlive the wait row its resolution deletes and
+-- a resolver checkpoint can be checked against them (catalog I2r). NULL for any other outcome.
+alter table ripresa.attempts
+  add column wait_seq int,
+  add column wait_name text;
+
 -- A JSON value with every number at its least scale (trim_scale). jsonb compares numbers by value
 -- and objects whatever their key order, but its text keeps a number's scale: 1.0 and 1.00e1 render
 -- as 1.0 and 10.0. Once trimmed, values equal as jsonb render the same text. (numeric has no

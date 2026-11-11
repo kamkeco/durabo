@@ -249,6 +249,8 @@ e06_workload() {
   inject 'resolver row made a step at another seq' I2r.1 "update ripresa.checkpoints set kind = 'step', seq = 999 where task_id = '$w'"
   inject 'resolver kind not the registering operation' I2r.1 "update ripresa.checkpoints set kind = 'wait' where task_id = '$w'"
   inject 'resolver row of another epoch' I2r.1 "update ripresa.checkpoints set epoch = 99 where task_id = '$w'"
+  inject 'resolver row at a seq the registration did not name' I2r.1 "update ripresa.checkpoints set seq = 5 where task_id = '$w'"
+  inject 'resolver row under a name the registration did not give' I2r.1 "update ripresa.checkpoints set name = 'other' where task_id = '$w'"
   inject 'null wait outcome' I3.3 "update ripresa.checkpoints set value = '{\"outcome\": null}' where task_id = '$w'"
   inject 'resolver row deleted' I3.4 "delete from ripresa.checkpoints where task_id = '$w'"
   # F6, B: the step at seq 1 commits before the receive at seq 0 registers.

@@ -70,25 +70,28 @@ export const INVARIANTS: readonly Invariant[] = [
     source: `${spec}#i2--checkpoints-are-fenced-or-resolve-one-registered-wait`,
   },
   {
-    // E06: needs ripresa.waits, which holds a wait exactly while it is open. A partial
-    // check: once a wait resolves, its registration's seq and name are kept nowhere but the row
-    // itself, so this can't confirm the row sits at the registered seq under the registered name.
-    // What it checks: a wait kind, written for the attempt of its epoch, which ended waiting on the
-    // operation that registers that kind, at or after that end, the only resolver row of its epoch,
-    // with no wait open at its epoch or seq. Holder rows of the same epoch may sit at any seq:
-    // concurrent durable calls commit in any order (STATUS, concurrent durable calls).
+    // E06: needs ripresa.waits, which holds a wait exactly while it is open, and the attempt's
+    // wait_seq and wait_name, the registration's seq and name, which the attempt keeps after the
+    // wait row is gone (written as it ends waiting). What it checks: a wait kind, written for the
+    // attempt of its epoch, which ended waiting on the operation that registers that kind, at the
+    // registered seq under the registered name, at or after that end, the only resolver row of its
+    // epoch, with no wait open at its epoch or seq. Holder rows of the same epoch may sit at any
+    // seq: concurrent durable calls commit in any order (STATUS, concurrent durable calls).
     id: 'I2r',
-    title: 'every resolver checkpoint is a wait outcome for an attempt that ended waiting on that kind, written after it ended, one per epoch (partial)',
+    title: 'every resolver checkpoint is the outcome of the wait an attempt registered and ended waiting on (its kind, seq and name), written after it ended, one per epoch',
     violations: `
-      SELECT c.task_id, c.seq, c.kind, c.epoch, c.created_at, a.outcome, a.operation, a.ended_at
+      SELECT c.task_id, c.seq, c.kind, c.name, c.epoch, c.created_at, a.outcome, a.operation, a.ended_at, a.wait_seq, a.wait_name
         FROM ripresa.checkpoints c
-        LEFT JOIN (SELECT x.task_id, x.epoch, x.outcome, x.ended_at, to_jsonb(x) ->> 'operation' AS operation
+        LEFT JOIN (SELECT x.task_id, x.epoch, x.outcome, x.ended_at, to_jsonb(x) ->> 'operation' AS operation,
+                          (to_jsonb(x) ->> 'wait_seq')::int AS wait_seq, to_jsonb(x) ->> 'wait_name' AS wait_name
                      FROM ripresa.attempts x) a ON a.task_id = c.task_id AND a.epoch = c.epoch
        WHERE to_jsonb(c) ->> 'written_by' = 'resolver'
          AND (c.kind NOT IN ('receive', 'wait')
               OR a.task_id IS NULL
               OR a.outcome IS DISTINCT FROM 'waiting'
               OR a.operation IS DISTINCT FROM CASE c.kind WHEN 'receive' THEN 'receive' ELSE 'wait_tasks' END
+              OR c.seq IS DISTINCT FROM a.wait_seq
+              OR c.name IS DISTINCT FROM a.wait_name
               OR c.created_at < a.ended_at
               OR EXISTS (SELECT 1 FROM ripresa.checkpoints r
                           WHERE r.task_id = c.task_id AND r.epoch = c.epoch AND r.seq <> c.seq
