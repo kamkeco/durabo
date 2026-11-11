@@ -167,8 +167,12 @@ function pg_control_system    the cluster's identity from its control file (syst
 # checkpoint is written only in the transaction the SDK began for the step's SQL.
 function pg_current_xact_id   the id of the session's top-level transaction, assigned if it has none yet; it takes no argument
 
-# The allocation barrier (855_drains.sql's xact_barrier, E11): which xids and snapshots the other
-# sessions of this database hold, from pg_stat_activity and pg_prepared_xacts, views any role reads.
+# The allocation barrier (855_drains.sql's xact_barrier, E11) and the metrics fold's seal (901's
+# metric_running_xids): which xids and snapshots the other sessions of this database hold, from the
+# functions under pg_stat_activity and pg_prepared_xacts (views any role reads), filtered by this
+# database's oid (ripresa.database_oid()) so that no plan reads pg_database.
+function pg_stat_get_activity the backends' status entries (pid, database oid, xid, xmin, type), all or the one of a given pid, as pg_stat_activity shows them to the caller; it runs no SQL and reads no relation
+function pg_prepared_xact     the prepared transactions (xid, gid, owner and database oids), as pg_prepared_xacts shows them; it takes no argument and reads no relation
 function age                  how many xids an xid is older than the current one (or the interval since a timestamp); it computes from its argument alone
 function xid                  the 32-bit xid of an xid8, compared through age() with the activity views' xids
 function pg_current_xact_id_if_assigned the id of the session's top-level transaction, or null when it has none; it takes no argument and assigns nothing
