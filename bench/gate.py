@@ -54,6 +54,9 @@ Two databases: S with 2,000 ready tasks and L with 100,000, so each has an index
   stream_append_full_buffers     the same with the ring full: the append trims the oldest chunk
   stream_append_watched_buffers  the same, full and watched: the watch probe finds the watch and
                                  notifies
+  budget_reserve_buffers         buffers of a budget_reserve of 100 tokens under a task's own budget
+                                 and a key budget (E22: two rows locked in id order, two holds)
+  budget_settle_buffers          buffers of the budget_settle of that reservation (E22)
   recovery_overshoot_ms          recovery past a 1 s lease after a killed worker, worst of 3 trials
   burst_fresh_keys_ratio         32 claimers taking 1,000 tasks of fresh concurrency keys one at a
                                  time at READ COMMITTED, with no back-off: claim calls per task, over
@@ -132,6 +135,8 @@ GATES = {
     "stream_append_buffers": (True, None),
     "stream_append_full_buffers": (True, None),
     "stream_append_watched_buffers": (True, None),
+    "budget_reserve_buffers": (True, None),
+    "budget_settle_buffers": (True, None),
     "recovery_overshoot_ms": (False, 1000),
     "burst_fresh_keys_ratio": (True, 1.5),
 }
@@ -487,6 +492,7 @@ def measure(url_s: str, url_l: str) -> tuple[dict, dict]:
         numbers["stream_append_full_buffers"],
         numbers["stream_append_watched_buffers"],
     ) = stream_buffers(s)
+    numbers["budget_reserve_buffers"], numbers["budget_settle_buffers"] = budget_buffers(s)
     # Flow control (E09) holding work (review B1): a queue whose one slot a claimed task takes, with a
     # ready task beside it. An enqueue there is held, and a claim parks the ready task: each is a
     # transition into held, which the CLI's tasks_listed (E19) and E11's tasks_versions each index.
@@ -578,6 +584,28 @@ def stream_buffers(conn) -> tuple[float, float, float]:
     watched = call_buffers(conn, append, (*claimed, chunks(1)))
     conn.execute(claims.COMPLETE, claimed)
     return unwatched, full, watched
+
+
+def budget_buffers(conn) -> tuple[float, float]:
+    """E22's budgets: a claimed task under its own tokens budget and the key budget 'gate'. A
+    reservation of 100 tokens on both, rolled back; then the settle of one that committed, rolled
+    back."""
+    conn.execute("select * from ripresa_v1.put_budget('gate', 'tokens', '{\"limit\": 1000000000}')")
+    budgets = json.dumps({"budgets": [{"scope": "task", "unit": "tokens", "limit": 1000000000}]})
+    conn.execute("select * from ripresa_v1.enqueue('other', 'job', '{}', %s::jsonb)", (budgets,))
+    claimed = conn.execute(
+        "select task_id, epoch, lease_token from ripresa_v1.claim(%s, 'other', %s::jsonb, 1, 600000)",
+        (claims.WORKER, claims.CAPS),
+    ).fetchone()
+    reserve = (
+        "select status from ripresa_v1.budget_reserve(%s, %s, %s, %s, '{\"tokens\": 100}'::jsonb, array['gate'])"
+    )
+    reserved = call_buffers(conn, reserve, (*claimed, 0))
+    assert conn.execute(reserve, (*claimed, 1)).fetchone()[0] == "reserved"
+    settle = "select ripresa_v1.budget_settle(%s, %s, %s, 1, '{\"tokens\": 60}'::jsonb)"
+    settled = call_buffers(conn, settle, claimed)
+    conn.execute(claims.COMPLETE, claimed)
+    return reserved, settled
 
 
 def recovery_overshoot(conn, url: str, trials: int = 3) -> float:
