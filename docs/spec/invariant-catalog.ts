@@ -16,7 +16,8 @@
 // on an engine without its tables. Columns that only a later engine has (written_by, E17's
 // expire_at) are read through to_jsonb, so every query also runs on the core engine; I5 reads the
 // recovery budget's columns (losses, max_losses, reset_epoch, revised OI-14) and E18's entered_by
-// directly, and I3 and I5 rely on resume recording the task's epoch in its audit row.
+// directly, placing every reset by reset_epoch, and I3 relies on resume recording the task's epoch
+// in its audit row.
 // Timestamp comparisons (I2, I4) compare ripresa.fence_now() samples taken under each task's row
 // lock, so they hold on a database clock that doesn't run backwards, with every session of a
 // scenario on the same clock; a backward jump can make them report rows that were written correctly.
@@ -197,7 +198,7 @@ export const INVARIANTS: readonly Invariant[] = [
         WHERE state IN ('scheduled', 'ready', 'held', 'running', 'waiting')
           AND (failures >= max_attempts OR losses >= max_losses)`,
     ],
-    requires: ['ripresa.tasks', 'ripresa.attempts', 'ripresa.audit'],
+    requires: ['ripresa.tasks', 'ripresa.attempts'],
     source: `${spec}#i5--epochs-only-increase-suspensions-are-free`,
   },
   {
