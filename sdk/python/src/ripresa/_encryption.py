@@ -22,6 +22,16 @@ send records (the task reached; created or delivered), and a transactional step'
 
 The envelope, with the reference cipher's layout (``ripresa.encryption``), is the core contract's
 section 6, item 22: the Python SDK's 1.0 format, which the TypeScript SDK adopts in 1.1.
+
+Codec envelopes (core contract, "Changing workflow code (E11)", Encodings; docs/design/versioning.md,
+section 2.7): a stored value is plain JSON or, at its top level, exactly
+``{"$codec": "<name>/<version>", "data": <JSON>}``. This SDK writes plain JSON, and escapes a plain
+value whose top level is an object with a ``$codec`` member as ``{"$codec": "plain/1", "data":
+<value>}``, so that it is never taken for an envelope (an encryption envelope has no such member,
+so it is never escaped); it reads ``plain/1`` (unwrapped once) and refuses every other id, well formed
+or not, as an encoding it can't read, so that a value a later codec wrote is never handed to a handler
+as a plain object. The envelope is the stored form's outermost layer: the plaintext inside an
+encryption envelope is never read for one.
 """
 
 from __future__ import annotations
@@ -42,6 +52,13 @@ FORMAT = "ripresa/1"
 KEY_ID = re.compile(r"[A-Za-z0-9._:-]{1,64}")
 """A key id, stored in the clear in each envelope."""
 _MEMBERS = frozenset({"encrypted", "key", "data"})
+CODEC = "$codec"
+"""The member that makes a top-level object a codec envelope (section 2.7)."""
+CODEC_ID = re.compile(r"[a-z0-9][a-z0-9._-]{0,62}/[1-9][0-9]{0,8}")
+"""A codec id, ``<name>/<version>``, at most 73 bytes, compared byte for byte."""
+PLAIN_ID = "plain/1"
+"""The codec every SDK reads and writes: ``data`` is the value itself, unwrapped once."""
+_CODEC_MEMBERS = frozenset({CODEC, "data"})
 STEP_BYTES = MAX_JSON_BYTES - 8
 """The most a step's or a transaction's value may take as JSON: its checkpoint holds it as
 ``{"ok": value}``, 8 bytes and a level more, and the engine checks the whole envelope against the
@@ -88,7 +105,7 @@ class Codec:
         if _marked(plain):
             raise ValueProfileError(field, 'an object whose "encrypted" member starts with "ripresa/" is an envelope')
         if self.encryption is None:
-            return plain
+            return escaped(plain, field, max_bytes)
         text = json.dumps(plain, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
         key_id, data = self.encryption.encrypt(text, deterministic=deterministic)
         if not isinstance(key_id, str) or not KEY_ID.fullmatch(key_id) or not isinstance(data, bytes):  # pyright: ignore[reportUnnecessaryIsInstance]
@@ -121,8 +138,10 @@ class Codec:
 
     def open(self, stored: JSON, what: str) -> JSON:
         """The plain value of a stored one; ``CodecError``, quoting nothing of it, when this
-        application can't read it."""
-        if not _marked(stored):
+        application can't read it: a codec envelope it can't read (``unwrapped``), an encryption
+        envelope its keys can't open, or a plain value where it reads encrypted ones only."""
+        was_escaped, stored = unwrapped(stored, what)
+        if was_escaped or not _marked(stored):
             if self.read_plaintext:
                 return stored
             raise CodecError(
@@ -149,6 +168,65 @@ class Codec:
 
 PLAIN = Codec()
 """The codec of an application without encryption."""
+
+
+def escaped(plain: JSON, field: str, max_bytes: int = MAX_JSON_BYTES) -> JSON:
+    """``plain`` as this SDK stores it: bare, or ``{"$codec": "plain/1", "data": plain}`` when its
+    top level is an object with a ``$codec`` member, whatever that member holds. The escaped form is
+    checked against the value profile (its size against ``max_bytes``, its depth), naming ``field``."""
+    if not isinstance(plain, dict):
+        return plain
+    value = cast("dict[str, JSON]", plain)
+    if CODEC not in value:
+        return value
+    wrapped: dict[str, JSON] = {CODEC: PLAIN_ID, "data": value}
+    size = json_size(wrapped)
+    if size > max_bytes:
+        raise ValueProfileError(
+            field, f'its top level has a "$codec" member, so it is stored escaped as {{"$codec": "plain/1", "data":'
+            f" value}}, which takes {size} bytes as JSON, more than the {max_bytes} allowed"
+        )  # fmt: skip
+    try:
+        check_json(field, wrapped)
+    except ValueProfileError as exc:
+        raise ValueProfileError(
+            field, f'its top level has a "$codec" member, so it is stored escaped, a level deeper: {exc.args[1]}'
+        ) from None
+    return wrapped
+
+
+def unwrapped(stored: JSON, what: str) -> tuple[bool, JSON]:
+    """Reads a stored value's codec envelope (section 2.7): ``(False, stored)`` for a value that
+    isn't a top-level object with a ``$codec`` member; ``(True, data)`` for ``plain/1``, unwrapped
+    once, never read again for another envelope. ``CodecError`` otherwise, in this order: a
+    malformed envelope (not exactly ``$codec`` and ``data``), a malformed codec id (named by its
+    kind and length in bytes only, since it may hold anything), an unknown codec (named by its id).
+    Never quotes ``data``."""
+    if not isinstance(stored, dict):
+        return False, stored
+    envelope = cast("dict[str, JSON]", stored)
+    if CODEC not in envelope:
+        return False, envelope
+    if envelope.keys() != _CODEC_MEMBERS:
+        raise CodecError(f'{what}: a malformed codec envelope (not exactly the members "$codec" and "data")')
+    codec = envelope[CODEC]
+    if not isinstance(codec, str) or CODEC_ID.fullmatch(codec) is None:
+        kind = "a string" if isinstance(codec, str) else f"a JSON {_json_kind(codec)}"
+        size = len(codec.encode("utf-8", "surrogatepass")) if isinstance(codec, str) else json_size(codec)
+        raise CodecError(f"{what}: a malformed codec id ({kind} of {size} bytes)")
+    if codec == PLAIN_ID:
+        return True, envelope["data"]
+    raise CodecError(f"{what}: written by codec {codec!r}, which this SDK doesn't have")
+
+
+def _json_kind(value: JSON) -> str:
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "boolean"
+    if isinstance(value, (int, float)):
+        return "number"
+    return "array" if isinstance(value, list) else "object"
 
 
 def _marked(value: JSON) -> bool:

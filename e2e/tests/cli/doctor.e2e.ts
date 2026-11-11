@@ -153,6 +153,9 @@ test('quarantined tasks, ready versions no live worker serves, and retention, ea
   await db.query(`select ripresa_v1.quarantine($1, $2, $3, '{"type": "undecodable_checkpoint", "message": "bad"}')`, [lease?.task_id, lease?.epoch, lease?.lease_token]);
   await db.query(`select ripresa_v1.register_worker($1, '{"queues": ["q"], "capabilities": [{"task": "job", "version": 1}]}')`, [WORKER_ID]);
   await enqueue(db, 'q', 'job', 2, { handler_version: 2 });
+  // E11: the check reads the version inventory, so a version with only scheduled (or sleeping, or
+  // waiting) tasks and no worker is stranded too, not only one with ready tasks.
+  await enqueue(db, 'q', 'job', 1, { handler_version: 3, delay_ms: 3_600_000 });
   await db.query(`select * from ripresa_v1.put_queue('fleeting', '{"retention_ms": 0}')`);
   const r = await doctor(procs, db.directUrl);
   expect(r.by.quarantine).toMatchObject({
@@ -160,15 +163,16 @@ test('quarantined tasks, ready versions no live worker serves, and retention, ea
     details: [`task ${poisoned} (job@1 in q): ripresa tasks show ${poisoned}`], fix: expect.stringContaining('ripresa tasks resume <id>'),
   });
   expect(r.by.versions).toMatchObject({
-    status: 'problem', summary: '1 version(s) have ready tasks and no live worker to claim them',
-    details: [expect.stringMatching(/^queue q: job@2, 2 ready since /)], fix: expect.stringContaining('ripresa workers'),
+    status: 'problem', summary: '2 version(s) have live tasks and no live worker to run them',
+    details: [expect.stringMatching(/^queue q: job@2, 2 ready, the oldest enqueued \d{4}-/), expect.stringMatching(/^queue q: job@3, 1 scheduled, the oldest enqueued \d{4}-/)],
+    fix: expect.stringContaining('ripresa workers'),
   });
   expect(r.by.retention).toMatchObject({ status: 'warn', summary: expect.stringContaining('fleeting deletes finished tasks at once') });
   // The worker serving version 1 goes quiet: then version 1 has no live worker either... once
   // there are ready tasks of it.
   await enqueue(db, 'q', 'job', 1);
   await db.query("update ripresa.workers set last_seen_at = now() - interval '5 minutes'");
-  expect((await doctor(procs, db.directUrl)).by.versions?.details).toEqual([expect.stringContaining('job@1'), expect.stringContaining('job@2')]);
+  expect((await doctor(procs, db.directUrl)).by.versions?.details).toEqual([expect.stringContaining('job@1'), expect.stringContaining('job@2'), expect.stringContaining('job@3')]);
 });
 
 test('retention falling behind: finished tasks outlive their queue\'s retention', async ({ db, procs }) => {
@@ -387,6 +391,9 @@ test('3,001 running tasks, only the last one\'s lease expired: the running probe
                   where task_id = (select t.id from ripresa.tasks as t where t.state = 'running' order by t.id desc limit 1)`);
   const later = { PGOPTIONS: '-c ripresa.fake_now=2030-01-01T00:10:00Z' };
   await s.query("select set_config('ripresa.fake_now', '2030-01-01T00:10:00Z', false)");
+  // The worker heartbeats at the later time too: doctor's versions check reads the version inventory
+  // (E11), where 3,001 running tasks with no live worker would be stranded work.
+  await s.query('select ripresa_v1.heartbeat_worker($1, false)', [WORKER_ID]);
   const probe = (await s.query("select job, due_at, lag_ms, capped, item from ripresa_v1.maintenance_lag() where job = 'running'")).rows;
   expect(probe).toEqual([{ job: 'running', due_at: null, lag_ms: null, capped: true, item: "no expired lease among the first 2500 running tasks; the call's budget stopped it there" }]);
   // At 1887f27: doctor said "nothing is overdue", and status "tick: nothing overdue".

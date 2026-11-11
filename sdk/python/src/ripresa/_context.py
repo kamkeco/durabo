@@ -199,6 +199,21 @@ class _Base:
         run = self._run.claimed.run
         return f"{self.task_id}:r{run}:{seq}:{step}" if run > 1 else f"{self.task_id}:{seq}:{step}"
 
+    def patched(self, change_id: str) -> bool:
+        """Whether this run takes the change ``change_id``, made in place in deployed code
+        (docs/design/versioning.md, section 2.1): ``if ctx.patched("charge-in-cents"): <new code>
+        else: <old code>``. Synchronous, so it can sit in an ``if``. A run that had already passed
+        this point before the change was deployed answers False on every replay and keeps the old
+        path; a new run, or one that hadn't reached it, answers True, and the SDK records the change
+        for the run before its next durable call, so every replay answers True again. The first
+        call of an id decides for the run. Taking a patch takes no sequence number: patches can be
+        added, nested and retired freely (delete the call and the old branch once no live task can
+        still need the old path; never reuse an id). ``change_id`` follows the queue-name rule;
+        ids starting ``ripresa:`` are the SDK's. Like every durable call, refused inside a step's
+        function."""
+        self._outside_step("ctx.patched")
+        return self._run.patched(change_id)
+
     def _outside_step(self, what: str) -> None:
         """Durable calls belong to the handler: one made inside a step's function is refused before
         it takes a number, since a replay returns the step's checkpoint without running it."""

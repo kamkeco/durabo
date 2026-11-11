@@ -56,9 +56,11 @@ dev = [
     "cryptography>=42",
     "pytest>=8",
     "pytest-asyncio>=0.24",
-    # The tests' exporters (e2e/workers/python/otel_export.py): a test dependency only.
+    # The tests' exporters (e2e/workers/python/otel_export.py) and OpenTelemetry's logging
+    # instrumentation (otel_logs.py, logs.e2e.ts): test dependencies only.
     "opentelemetry-api>=1.27",
     "opentelemetry-sdk>=1.27",
+    "opentelemetry-instrumentation-logging>=0.48b0",
 ]
 
 [build-system]
