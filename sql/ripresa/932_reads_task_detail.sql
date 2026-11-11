@@ -125,12 +125,6 @@ end $$;
 create function ripresa.cli_detail_attempts(p_task_id uuid, p_bucket bigint default 0, p_from bigint default null)
 returns jsonb
 language sql stable
-set jit = off
-set enable_seqscan = off
-set enable_bitmapscan = off
-set enable_sort = off
-set enable_incremental_sort = off
-set plan_cache_mode = force_generic_plan
 as $$
   select to_jsonb(array(
     select jsonb_build_object('epoch', a.epoch, 'worker_id', a.worker_id, 'started_at', ripresa.iso(a.started_at),

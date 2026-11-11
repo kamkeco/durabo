@@ -32,7 +32,7 @@ test.describe('the history layout: tables', () => {
     expect(await e.query('select live::text, twin::text, order_key, size_column, kind from ripresa.history_members()')).toEqual([
       { live: 'ripresa.checkpoints', twin: 'ripresa.finished_checkpoints', order_key: ['seq'], size_column: 'stored_size', kind: 'rows' },
       { live: 'ripresa.messages', twin: 'ripresa.finished_messages', order_key: ['topic', 'position'], size_column: 'stored_size', kind: 'rows' },
-      { live: 'ripresa.wait_results', twin: 'ripresa.finished_wait_results', order_key: ['recorded'], size_column: 'stored_size', kind: 'rows' },
+      { live: 'ripresa.wait_results', twin: 'ripresa.finished_wait_results', order_key: ['seq', 'idx'], size_column: 'stored_size', kind: 'rows' },
       { live: 'ripresa.attempts', twin: 'ripresa.finished_attempts', order_key: ['epoch'], size_column: 'stored_size', kind: 'rows' },
     ]);
     // A head member comes before every row member, whatever its position.

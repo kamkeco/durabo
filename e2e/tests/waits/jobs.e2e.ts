@@ -241,14 +241,21 @@ test.describe("tick's wait and cascade jobs", () => {
     const t = await e.tick(60_000);
     expect(t.report.waits).toMatchObject({ resolved: 2, batches: 1 });
     // The cascade then queues and drains the 400 abandoned children, 33 queue entries per batch,
-    // within its share of the tick's scopes: since E17's history job (72) takes a share too, the
-    // last few may go in the next tick, which the cascade's report says (more).
+    // within its share of the tick's scopes. It did all 400 in this one tick until E17's history
+    // job (72, 445_tick_history.sql) joined ripresa.tick_jobs(): rule (a) reserves a minimum share
+    // (tick_min_share, 4) of the 48 scopes for every job still to come, so the cascade now did 398
+    // and said more. The contract promises the cascade no count a tick (coordinator, 2026-11-11):
+    // what it does promise is asserted here, each level cancelled, every tick within its bound
+    // (its scopes, its batches' entries) with no error, and the rest in the next tick, at most two.
     const total = { cancelled: 0, queued: 0, dequeued: 0, batches: 0 };
     let cascade = t.report.cascade!;
     for (let ticks = 0; ; ticks++) {
+      expect({ errors: cascade.errors, quarantined: cascade.quarantined }, JSON.stringify(cascade)).toEqual({ errors: 0, quarantined: 0 });
+      expect(cascade.subxacts as number, JSON.stringify(cascade)).toBeLessThanOrEqual(48);
+      expect(cascade.dequeued as number, JSON.stringify(cascade)).toBeLessThanOrEqual(33 * (cascade.batches as number));
       for (const k of Object.keys(total) as (keyof typeof total)[]) total[k] += cascade[k] as number;
       if (cascade.more !== true) break;
-      expect(ticks).toBeLessThan(2);
+      expect(ticks, 'the cascade drains the 400 within two ticks').toBeLessThan(1);
       cascade = (await e.tick(60_000)).report.cascade!;
     }
     expect(total).toMatchObject({ cancelled: 400, queued: 400, dequeued: 400 });

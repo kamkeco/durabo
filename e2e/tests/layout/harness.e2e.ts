@@ -84,13 +84,17 @@ test.describe('the teardown check over both places', () => {
 
   test('I5 counts a loss reaped after a cancel request as uncharged after the task is resumed, and still finds a counter off by one', async ({ db }) => {
     // The generative run's seed 475167406 (E17 B2c resume): a lease reaped after a cancel request
-    // isn't charged (contract section 2, expire), the task ends cancelled; once resumed and run
-    // again, the check can no longer see that, and its resume row records 0 cleared.
+    // isn't charged (contract section 2, expire), the task ends cancelled. Since main's revised
+    // OI-14 (merged in the B3 round) lost leases count in losses and a reset is reset_epoch, so the
+    // check reads the finished task's counters against its attempts above reset_epoch.
     const e = await Engine.open(db);
     await buckets(e);
     await e.putQueue('q', { default_max_attempts: 3, default_retry: { kind: 'fixed', delay_ms: 0 } });
     const id = await e.enqueue('q', 'job', {});
     const reap = async () => {
+      // Past any recovery retry's delay, and promoted (a retry after the first is scheduled).
+      await e.advance(600_000);
+      await e.tick(60_000);
       const c = await e.claimOne('q', { leaseMs: 1_000 });
       expect(c.task_id).toBe(id);
       await e.advance(2_000);
@@ -103,20 +107,22 @@ test.describe('the teardown check over both places', () => {
     expect(await place(e, id)).toMatchObject({ place: 'bucket', state: 'cancelled' });
     expect((await e.one<{ s: string }>('select ripresa_v1.resume($1) as s', [id])).s).toBe('resumed');
     for (let i = 0; i < 3; i++) await reap();
-    expect(await place(e, id)).toMatchObject({ place: 'bucket', state: 'failed' });
-    expect(await e.one('select failures, epoch from ripresa.finished where id = $1', [id])).toEqual({ failures: 3, epoch: '4' });
+    expect(await e.cancel(id)).toBe('cancelled');
+    expect(await place(e, id)).toMatchObject({ place: 'bucket', state: 'cancelled' });
+    expect(await e.one('select failures, losses, reset_epoch, epoch from ripresa.finished where id = $1', [id]))
+      .toEqual({ failures: 0, losses: 3, reset_epoch: '1', epoch: '4' });
     const client = await db.pool.connect();
     try {
       const check = async () => (await checkInvariants(client, INVARIANTS, { ...teardownCheckOptions(), only: ['I5'] })).results[0];
       expect((await check())?.status).toBe('holds');
       // Negative controls: one charge too few, or too many, is still a violation.
-      for (const failures of [2, 5]) {
-        await e.query('update ripresa.finished set failures = $2 where id = $1', [id, failures]);
+      for (const losses of [2, 4]) {
+        await e.query('update ripresa.finished set losses = $2 where id = $1', [id, losses]);
         const r = await check();
         expect(r?.status).toBe('violated');
         expect(r?.rows.map((row) => row.task_id)).toContain(id);
       }
-      await e.query('update ripresa.finished set failures = 3 where id = $1', [id]);
+      await e.query('update ripresa.finished set losses = 3 where id = $1', [id]);
       expect((await check())?.status).toBe('holds');
     } finally {
       client.release();

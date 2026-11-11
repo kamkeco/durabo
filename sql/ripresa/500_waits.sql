@@ -153,10 +153,14 @@ create table ripresa.wait_results (
     coalesce(octet_length(result::text), 0) + coalesce(octet_length(error::text), 0)) stored,
   primary key (task_id, seq, idx)
 );
--- History members (E17, 070_history.sql): messages by topic and position, wait results by
--- recording order, which job 72 and the move take oldest first.
+-- History members (E17, 070_history.sql): messages by topic and position, wait results by seq and
+-- idx, which job 72 and the move take in that order. For a task's rows that is also their recording
+-- order: a task has one open wait at a time, so its waits resolve in seq order, a resolution
+-- records its children in idx order (child_states' order), and continue_as_new deletes the old
+-- run's. Their primary key's order: the live table's own key, and the twin's one index, (task_id,
+-- seq, idx), which the reads by seq (wait_results, export_page) walk in order, without a sort.
 select ripresa.history_add_member('ripresa.messages', 'finished_messages', '{topic,position}', 'stored_size', 'rows', 30);
-select ripresa.history_add_member('ripresa.wait_results', 'finished_wait_results', '{recorded}', 'stored_size', 'rows', 40);
+select ripresa.history_add_member('ripresa.wait_results', 'finished_wait_results', '{seq,idx}', 'stored_size', 'rows', 40);
 -- Whether a parent recorded a child: retention's pin, and a later wait on a deleted child, which
 -- takes the most recent record.
 create index wait_results_child on ripresa.wait_results (child_id, task_id, recorded);
