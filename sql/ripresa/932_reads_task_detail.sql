@@ -119,6 +119,25 @@ as $$
   from (select 1 from ripresa.checkpoints as c where c.task_id = p_task_id limit 1001) as x
 $$;
 
+-- The patches the task's run took (E11, docs/design/versioning.md section 2.3), {"names", "count"}:
+-- the first 20 names in the order taken, and how many there are. Patch rows sit at seqs -1 to -1,000
+-- (850_patches.sql's CHECK), so at most 1,020 entries: 20 names and the count. The one place
+-- task_detail reads patches, so that E17's layout can read them from both places here.
+create function ripresa.cli_detail_patches(p_task_id uuid) returns jsonb
+language sql stable
+set jit = off
+set enable_seqscan = off
+set enable_bitmapscan = off
+set enable_sort = off
+set enable_incremental_sort = off
+set plan_cache_mode = force_generic_plan
+as $$
+  select jsonb_build_object(
+    'names', to_jsonb(array(select c.name from ripresa.checkpoints as c
+                            where c.task_id = p_task_id and c.seq < 0 order by c.seq desc limit 20)),
+    'count', (select count(*) from ripresa.checkpoints as c where c.task_id = p_task_id and c.seq < 0))
+$$;
+
 -- Up to 50 of the task's audit entries, in no particular order: 50 entries at most.
 create function ripresa.cli_detail_audit(p_task_id uuid) returns jsonb
 language sql stable
@@ -139,14 +158,15 @@ $$;
 -- NULL when the task is unknown (or retention deleted it): its row without payload or headers
 -- (the payload's size instead), result and error as ripresa_v1.task returns them, its lease, its
 -- wait, its last 20 attempts newest first, how many checkpoints it has ({"count", "capped"}, at
--- most 1,000 counted), and up to 50 audit entries (in no particular order). A held task's flow
+-- most 1,000 counted), its run's patches (the first 20 names and their count, E11), and up to 50
+-- audit entries (in no particular order). A held task's flow
 -- names the concurrency limit it waits for (E09, held_by): the queue's own or its key's, the limit,
 -- whether suspended tasks keep their slots, and the slots in use, owed by a lowered limit, and the
 -- tasks held for it, each counted to 1,000 ({"count", "capped"}), from that limit's own rows by
 -- their keys, never flow_status over every key. For a stuck task's other causes (E19's walkthrough):
 -- whether its lease expired on the database clock, its child wait's first 10 children, the sleep a
 -- scheduled task is in (its last checkpoint), and whether its queue is paused. Every part is read
--- by its index: at most 4,085 entries in all, well within ripresa.cli_scan_rows(). deleting says
+-- by its index: at most 5,105 entries in all, well within ripresa.cli_scan_rows(). deleting says
 -- retention has begun deleting the task (430_tick_retention.sql, B4-R3): resume and rerun treat it
 -- as gone, and its attempts and checkpoints may be partial.
 --
@@ -155,7 +175,8 @@ $$;
 -- (and the owner holds); a caller with only the administrator role gets its size, result_bytes, as
 -- payload_bytes, since operators act on tasks without reading the data in them. The error goes to
 -- both roles that may call this function, because SDK errors carry no values; so do the audit
--- entries. The caller is the session's user, as the audit's actor is.
+-- entries and the patches (ids from the code, not values). The caller is the session's user, as
+-- the audit's actor is.
 create function ripresa_v1.task_detail(p_task_id uuid)
 returns jsonb
 language sql stable security definer
@@ -189,6 +210,7 @@ as $$
       'wait', ripresa.cli_detail_wait(t.id),
     'attempts', ripresa.cli_detail_attempts(t.id),
     'checkpoints', ripresa.cli_detail_checkpoints(t.id),
+    'patches', ripresa.cli_detail_patches(t.id),
     'audit', ripresa.cli_detail_audit(t.id))
     || case when has_function_privilege(session_user, 'ripresa_v1.task(uuid)', 'execute')
               then jsonb_build_object('result', t.result) else '{}'::jsonb end

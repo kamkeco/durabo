@@ -5,7 +5,7 @@
 
 import { expect, test } from '../../fixtures/index.ts';
 import type { TestDb } from '../../fixtures/index.ts';
-import { claim, cli, enqueue, json, startCli, finished, stackTraceIn, WORKER_ID } from './helpers.ts';
+import { claim, cli, enqueue, json, startCli, finished, stackTraceIn, WORKER_ID, withLoginRoles } from './helpers.ts';
 
 interface Row {
   queue: string; task: string; version: number;
@@ -170,6 +170,16 @@ test.describe('cli: versions (E11)', () => {
     expect(shown.stdout).toMatch(/^patches:\s+cents, drop-audit \(taken by this run/m);
     expect(json<{ task: { patches: unknown; error: unknown } }>(await cli(procs, db, ['tasks', 'show', id as string, '--json'])).task).toMatchObject({ patches: { names: ['cents', 'drop-audit'], count: 2 }, error: reason });
     expect((await cli(procs, db, ['tasks', 'show', ret as string])).stdout).toMatch(/^diverged:\s+at seq 7 the handler returned; the history has step 'notify'$/m);
+    // From task_detail (versioning.md 2.3), so an administrator-only login, which can't read
+    // replay_outline (a worker's and observer's call), sees them too.
+    await withLoginRoles(db, { admin: ['administrator'] }, async (urls) => {
+      const asAdmin = await cli(procs, null, ['tasks', 'show', id as string], { url: urls.admin as string });
+      expect(asAdmin.code, asAdmin.stderr).toBe(0);
+      expect(asAdmin.stdout).toMatch(/^patches:\s+cents, drop-audit \(taken by this run/m);
+      const detail = json<{ task: { patches: unknown } }>(await cli(procs, null, ['tasks', 'show', id as string, '--json'], { url: urls.admin as string }));
+      expect(detail.task.patches).toEqual({ names: ['cents', 'drop-audit'], count: 2 });
+    });
+    expect(json<{ task: { patches: unknown } }>(await cli(procs, db, ['tasks', 'show', ret as string, '--json'])).task.patches).toEqual({ names: [], count: 0 });
 
     // Resuming a task of a drained version: done, with a warning.
     await db.query(`select ripresa_v1.drain_version('q', 'checkout', 1)`);
