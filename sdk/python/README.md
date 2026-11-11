@@ -539,7 +539,15 @@ Through the standard `logging` module, under `ripresa` (`ripresa.worker`, `ripre
 `ripresa.listener`). Lost
 leases, retries, permanent failures, quarantines and renewal reconnections are warnings or errors,
 so they reach stderr even when the application configures nothing. `ripresa.enable_logging()` adds
-a stderr handler at INFO. The connection pools log reconnections under `psycopg.pool`.
+a stderr handler at INFO; `ripresa.enable_logging(json=True)` writes one JSON object a line instead.
+The connection pools log reconnections under `psycopg.pool`.
+
+Every record carries attributes a formatter or a collector can index (identifiers only, never
+values): an attempt's records `ripresa_task_id`, `ripresa_epoch`, `ripresa_queue`, `ripresa_task`
+and `ripresa_version`; a worker's records, its attempts' included, `ripresa_worker_id`; and every
+record of a Ripresa logger `otelTraceID`, `otelSpanID` and `otelTraceSampled`, the current span's,
+named as OpenTelemetry's logging instrumentation names them (`"0"`, `"0"`, `False` outside a span),
+unless the record has them already.
 
 What the logs say, by default:
 
@@ -561,6 +569,47 @@ What the logs say, by default:
   `value_error`), because a custom validator's message can quote the rejected value.
 - `app.worker(..., debug_values=True)` shows what's otherwise held back: database errors in full
   and validators' messages. For debugging only: they may carry payload values.
+
+## OpenTelemetry
+
+`pip install ripresa[otel]` adds `opentelemetry-api`, and the SDK then makes spans through it.
+Without it nothing changes: no code path imports or calls OpenTelemetry. With it and no
+OpenTelemetry SDK configured, the API's tracer is a no-op, and Ripresa computes attributes only for
+spans that record. `App(..., tracer_provider=, meter_provider=)` and `app.worker(...,
+tracer_provider=, meter_provider=)` override the global providers. The tracer (scope `ripresa`)
+carries the schema URL of the semantic-conventions release Ripresa follows,
+`https://opentelemetry.io/schemas/1.45.0` (`ripresa._otel.SEMCONV_VERSION`).
+
+| Operation | Span | Kind | Parent |
+|---|---|---|---|
+| `enqueue`, `enqueue_many`, `ctx.spawn` | `send {queue}` (`send` for a batch over several queues) | PRODUCER | the current span |
+| an attempt | `process {queue}` | CONSUMER | the `send` span, through the task's headers; a root without one, or for a run after `continue_as_new` (linked to it) |
+| `ctx.step` | `step {name}` | INTERNAL | the attempt |
+| `ctx.sleep` | `sleep {name}` | INTERNAL | the attempt |
+| `ctx.receive`, `ctx.wait_all`, `ctx.wait_first` | `receive {name}`, `wait {name}` | INTERNAL | the attempt |
+| `ctx.transaction` | `transaction {name}` | INTERNAL | the attempt |
+| `ctx.send` | `message {name}` | INTERNAL | the attempt |
+
+A receive or a durable send named by its topic (the default) is `receive` or `message` alone: a topic
+can carry business identifiers, so it is an attribute, `ripresa.wait.topic`. Every span carries
+`messaging.system = "ripresa"`, `messaging.destination.name` (the queue), `ripresa.task.id`,
+`ripresa.task.name` and `ripresa.task.version`; the full list of attributes is in
+[observability](../../docs/design/observability.md) 2.6 and 2.8, and [versioning](../../docs/versioning.md)
+covers them. A replayed step, sleep, wait or transaction is still a span, with
+`ripresa.step.replayed = true`. One task's attempts are siblings under its producer's `send` span, and
+a child's attempts are under its parent's spawn: a workflow and its children are one trace.
+
+The trace context crosses processes in the task's headers, W3C's `traceparent` and `tracestate`,
+written with W3C's own propagator (never `baggage`). A producer that sets either header itself keeps
+its own. The context never fails an enqueue and is never cut: when it would take the headers over the
+engine's 16,384 bytes, `tracestate` is left out whole, then `traceparent`, with a warning on
+`ripresa.client` and a count in the metric `ripresa.client.trace_context.dropped`.
+
+No span holds a value: no payload, header value, result, checkpoint, message, error message or
+traceback, whatever `debug_values` says. A failed span has the status error with no description,
+`error.type` (the exception's class), `ripresa.error.code` for Ripresa's own errors (`lease_lost`,
+`nondeterminism`, `undecodable_checkpoint`, `value_profile`, `step_timeout`, `unknown_task`, a
+database error's SQLSTATE), and one `exception` event with `exception.type` alone.
 
 ## Encryption
 
