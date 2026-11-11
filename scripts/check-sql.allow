@@ -207,6 +207,13 @@ function lpad                 pads text on the left to a length (cli_uuid_at: tw
 function to_hex               an integer's hexadecimal text (cli_uuid_at: the milliseconds of a UUIDv7 prefix)
 function jsonb_strip_nulls    a JSON object without its null members (list_tasks: only the filters given go in the cursor)
 
+
+# Rate limits (E09, 780_flow_rates.sql, docs/design/rate-limits.md section 1): the bucket's exact
+# numeric arithmetic, each on numbers the engine computed, never on input text.
+function div                  numeric's exact integer quotient: the emission interval's ceiling, a debt's count of intervals, whole hours of a time
+function mod                  numeric's exact remainder beside div: whether the ceiling rounds up
+function ceil                 a next token time rounded up to the microsecond, never before the token
+
 # The fold in rounds and the reads of the counts (E18, 901_metrics_fold.sql, 905_metrics_read.sql).
 function pg_current_snapshot  the statement's snapshot (the round's seal, S_r); it takes no argument
 function pg_visible_in_snapshot whether a transaction id is visible in a stored snapshot: computes from its two arguments alone
