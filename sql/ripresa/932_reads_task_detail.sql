@@ -160,6 +160,47 @@ begin
   return ripresa.cli_bounded(v_n);
 end $$;
 
+-- The patches the task's run took (E11, docs/design/versioning.md section 2.3), {"names", "count"}:
+-- the first 20 names in the order taken, and how many there are. Patch rows sit at seqs -1 to -1,000
+-- (850_patches.sql's CHECK), so at most 1,020 entries: 20 names and the count. The one place
+-- task_detail reads patches. Over both places (E17, P1, Read), as cli_detail_checkpoints reads: for
+-- a live task, or one in the overflow table (p_bucket 0), the live table; for a moved one, the live
+-- table (what its move left pending), its bucket's partition of finished_checkpoints and, while a
+-- keep-move's batches are under way, history_from's (else the bucket's own again under a false
+-- filter), composed from the bucket ids, never the twin's parent. Each place holds a task's patch
+-- rows at distinct seqs and the STABLE snapshot sees each row in one place, so the count is the
+-- run's and still at most 1,000.
+create function ripresa.cli_detail_patches(p_task_id uuid, p_bucket bigint default 0, p_from bigint default null)
+returns jsonb
+language plpgsql stable
+set jit = off
+set enable_seqscan = off
+set enable_bitmapscan = off
+set enable_sort = off
+set enable_incremental_sort = off
+set plan_cache_mode = force_generic_plan
+as $$
+declare
+  v_names text[];
+  v_n bigint;
+  v_part text := 'finished_checkpoints_' || p_bucket;
+  v_from_part text := 'finished_checkpoints_' || coalesce(p_from, p_bucket);
+begin
+  if coalesce(p_bucket, 0) = 0 then
+    v_names := array(select c.name from ripresa.checkpoints as c
+                     where c.task_id = p_task_id and c.seq < 0 order by c.seq desc limit 20);
+    select count(*) into v_n from ripresa.checkpoints as c where c.task_id = p_task_id and c.seq < 0;
+  else
+    execute format('select array(select c.name from (select c.task_id, c.seq, c.name from ripresa.checkpoints as c union all select c.task_id, c.seq, c.name from ripresa.%I as c union all select c.task_id, c.seq, c.name from ripresa.%I as c where $2) as c where c.task_id = $1 and c.seq < 0 order by c.task_id desc, c.seq desc limit 20)',
+      v_part, v_from_part)
+      into v_names using p_task_id, p_from is not null;
+    execute format('select count(*) from (select c.task_id, c.seq from ripresa.checkpoints as c union all select c.task_id, c.seq from ripresa.%I as c union all select c.task_id, c.seq from ripresa.%I as c where $2) as c where c.task_id = $1 and c.seq < 0',
+      v_part, v_from_part)
+      into v_n using p_task_id, p_from is not null;
+  end if;
+  return jsonb_build_object('names', to_jsonb(v_names), 'count', v_n);
+end $$;
+
 -- Up to 50 of the task's audit entries, in no particular order: 50 entries at most.
 create function ripresa.cli_detail_audit(p_task_id uuid) returns jsonb
 language sql stable
@@ -180,14 +221,15 @@ $$;
 -- NULL when the task is unknown (or retention deleted it): its row without payload or headers
 -- (the payload's size instead), result and error as ripresa_v1.task returns them, its lease, its
 -- wait, its last 20 attempts newest first, how many checkpoints it has ({"count", "capped"}, at
--- most 1,000 counted), and up to 50 audit entries (in no particular order). A held task's flow
+-- most 1,000 counted), its run's patches (the first 20 names and their count, E11), and up to 50
+-- audit entries (in no particular order). A held task's flow
 -- names the concurrency limit it waits for (E09, held_by): the queue's own or its key's, the limit,
 -- whether suspended tasks keep their slots, and the slots in use, owed by a lowered limit, and the
 -- tasks held for it, each counted to 1,000 ({"count", "capped"}), from that limit's own rows by
 -- their keys, never flow_status over every key. For a stuck task's other causes (E19's walkthrough):
 -- whether its lease expired on the database clock, its child wait's first 10 children, the sleep a
 -- scheduled task is in (its last checkpoint), and whether its queue is paused. Every part is read
--- by its index: at most 4,085 entries in all, well within ripresa.cli_scan_rows(). deleting says
+-- by its index: at most 5,105 entries in all, well within ripresa.cli_scan_rows(). deleting says
 -- retention has begun deleting the task (430_tick_retention.sql, B4-R3): resume and rerun treat it
 -- as gone, and its attempts and checkpoints may be partial.
 --
@@ -196,7 +238,8 @@ $$;
 -- (and the owner holds); a caller with only the administrator role gets its size, result_bytes, as
 -- payload_bytes, since operators act on tasks without reading the data in them. The error goes to
 -- both roles that may call this function, because SDK errors carry no values; so do the audit
--- entries. The caller is the session's user, as the audit's actor is.
+-- entries and the patches (ids from the code, not values). The caller is the session's user, as
+-- the audit's actor is.
 --
 -- Over both places (E17, P1, Read; L2-B2r, item 2): the live row first, else the finished one
 -- (ripresa.history_read: the finished table, then the overflow table), all under the STABLE
@@ -205,7 +248,8 @@ $$;
 -- task's) and from the partitions of their twins its bucket and history_from name, in statements
 -- composed from the bucket ids (cli_detail_attempt_rows, cli_detail_checkpoints; B, "Partitions and
 -- reads", round 4), never the twins' parents: the path's lock footprint is 52 + 3P relations at
--- most. explain (910_explain.sql) reads a task the same way.
+-- most. The run's patches are read the same way (cli_detail_patches). explain (910_explain.sql)
+-- reads a task the same way.
 create function ripresa_v1.task_detail(p_task_id uuid)
 returns jsonb
 language plpgsql stable security definer
@@ -257,6 +301,7 @@ begin
     'wait', ripresa.cli_detail_wait(t.id),
     'attempts', ripresa.cli_detail_attempts(t.id, v_bucket, v_from),
     'checkpoints', ripresa.cli_detail_checkpoints(t.id, v_bucket, v_from),
+    'patches', ripresa.cli_detail_patches(t.id, v_bucket, v_from),
     'audit', ripresa.cli_detail_audit(t.id))
     || case when has_function_privilege(session_user, 'ripresa_v1.task(uuid)', 'execute')
             then jsonb_build_object('result', t.result) else '{}'::jsonb end;

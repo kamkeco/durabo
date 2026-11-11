@@ -30,7 +30,10 @@ const CONTROLS: Control[] = [
   {
     runner: 'typescript', mode: 'known-double', review: 'B2', scenario: 'codec/size-bound',
     what: 'completes a task a second time, in a scenario with a known discrepancy',
-    reads: /complete sent for t-at@1 after the runner was told the attempt had ended \(complete answered "ok"\)/,
+    // The runner is told the attempt ended either by its own first complete or by its renewer's next
+    // renew, whichever answer comes first; both catch the second complete (int/round s2-e11 on 16:
+    // renew first).
+    reads: /complete sent for t-at@1 after the runner was told the attempt had ended \((complete answered "ok"|renew answered lost)\)/,
   },
   // B1: the SDK logs each payload, in the message and as a structured field. Astra's scenario, whose
   // payload carries no marker (the field equals it), and the one that seeds every value.

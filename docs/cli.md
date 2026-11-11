@@ -377,14 +377,12 @@ JSON: `{"tasks": [{"task_id", "queue", "task", "state",
 
 One task: state, attempts used, times, idempotency key, its worker and lease, deadlines, its wait,
 parent, payload size (never the payload), result or error, its last 20 attempts, its checkpoints
-(counted to 1,000), the patches its run took (E11: their ids, up to 20, with a count, read through
-`ripresa_v1.replay_outline`, which an administrator alone can't call: then not shown) and its audit
-entries. A quarantined task's state names its error's type (`quarantined: nondeterminism`), and a
+(counted to 1,000), the patches its run took (E11: their ids, up to 20 in the order taken, with a
+count, from `task_detail`, so every role that may call it sees them) and its audit entries. A quarantined task's state names its error's type (`quarantined: nondeterminism`), and a
 nondeterminism quarantine is rendered from its reason (contract, "Changing workflow code (E11)"):
 `diverged: at seq 4 the code ran step 'charge-cents'; the history has step 'charge'` (or `the
 handler returned`), with what to do: deploy code that replays the history (`ctx.patched` around the
-change, or the old version's handler), then resume the task, or cancel it. JSON adds `patches`:
-`{"names", "count"}`. Exit 6 when it doesn't exist or retention deleted it.
+change, or the old version's handler), then resume the task, or cancel it. Exit 6 when it doesn't exist or retention deleted it.
 JSON: `{"task": {...}}`, as `ripresa_v1.task_detail` returns it. A task whose deletion retention
 has begun (a batch deleted part of its history and left its row for the next) shows `deleting:
 being deleted by retention; resume and rerun treat it as gone, and its attempts and checkpoints may

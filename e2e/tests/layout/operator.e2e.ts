@@ -143,4 +143,22 @@ test.describe('operator reads over both places', () => {
     const found = (await e.one<{ f: { tasks: Array<{ task: { state: string } | null }> } }>("select ripresa_v1.find_tasks_by_key('k', 'q', null) as f")).f;
     expect(found.tasks.map((t) => t.task?.state)).toEqual(['succeeded']);
   });
+
+  test("task_detail reads a moved task's patches (E11's cli_detail_patches) from its bucket: the first 20 names in the order taken, and the count", async ({ db }) => {
+    const e = await Engine.open(db);
+    await buckets(e);
+    await e.putQueue('q', {});
+    const id = await e.enqueue('q', 'job', {});
+    const lease = await e.claimOne('q', { caps: CAPS });
+    // 25 patches at seqs -1 to -25, taken in the order p1, p2, ..., and 2 checkpoints of the run's own.
+    await e.query(`insert into ripresa.checkpoints (task_id, seq, kind, name, value, epoch, created_at)
+                   select $1, -g, 'patch', 'p' || g, jsonb_build_object('seq', g), $2, ripresa.now() from generate_series(1, 25) as g
+                   union all select $1, g, 'step', 's', '{"outcome": "value", "value": 1}', $2, ripresa.now() from generate_series(0, 1) as g`, [id, lease.epoch]);
+    expect(await e.complete(lease, { r: 1 })).toBe('ok');
+    expect(await place(e, id)).toMatchObject({ place: 'bucket', pending: false });
+    expect(await e.one('select count(*)::int as n from ripresa.checkpoints where task_id = $1', [id])).toEqual({ n: 0 });
+    const detail = (await e.one<{ d: { patches: unknown; checkpoints: unknown } }>('select ripresa_v1.task_detail($1) as d', [id])).d;
+    expect(detail.patches).toEqual({ names: Array.from({ length: 20 }, (_, i) => `p${i + 1}`), count: 25 });
+    expect(detail.checkpoints).toEqual({ count: 27, capped: false });
+  });
 });

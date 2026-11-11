@@ -214,7 +214,30 @@ const ALLOW = {
     ],
   ],
 },
-// tick's buckets ahead (E17 B3, 440_tick_buckets.sql; B "Where the drop runs"): a bucket's
+// task_detail's read of a finished task's patches (E11's helper, merged with the layout): its first
+  // 20 patch names and their count, over the places cli_detail_checkpoints reads.
+  'ripresa.cli_detail_patches(uuid,bigint,bigint)': {
+    why: "a finished task's patches, from the partitions of finished_checkpoints its bucket and history_from name (sql/ripresa/932_reads_task_detail.sql)",
+    templates: [
+      [
+        'select array(select c.name from (select c.task_id, c.seq, c.name from ripresa.checkpoints as c' +
+          ' union all select c.task_id, c.seq, c.name from ripresa.%I as c' +
+          ' union all select c.task_id, c.seq, c.name from ripresa.%I as c where $2)' +
+          ' as c where c.task_id = $1 and c.seq < 0 order by c.task_id desc, c.seq desc limit 20)',
+        'v_part text',
+        'v_from_part text',
+      ],
+      [
+        'select count(*) from (select c.task_id, c.seq from ripresa.checkpoints as c' +
+          ' union all select c.task_id, c.seq from ripresa.%I as c' +
+          ' union all select c.task_id, c.seq from ripresa.%I as c where $2)' +
+          ' as c where c.task_id = $1 and c.seq < 0',
+        'v_part text',
+        'v_from_part text',
+      ],
+    ],
+  },
+  // tick's buckets ahead (E17 B3, 440_tick_buckets.sql; B "Where the drop runs"): a bucket's
 // partition, created empty like its twin and attached, from the bucket's id and the bounds the
 // engine computed, as history_create_partition's.
 'ripresa.history_attach_partition(regclass,bigint,timestamp with time zone,timestamp with time zone)': {
