@@ -23,9 +23,102 @@ create table ripresa.flow_sweep (
   after_key bigint not null default -1,
   paid_after bigint not null default -1,
   swept_after bigint not null default -1,
-  fold_after text not null default ''
+  fold_after text not null default '',
+  -- Round 10 of the rate build: where the fold's window of a queue's count rows stopped (the queue,
+  -- the last id examined; NULL to start from its first), and the establishing passes' round robin
+  -- (the last row examined, by flow_establish_started's order).
+  fold_row_queue text,
+  fold_row_after bigint,
+  establish_after_at timestamptz not null default '-infinity',
+  establish_after_queue text not null default ''
 );
 insert into ripresa.flow_sweep default values;
+
+-- Round 10 of the rate build: where a window over a limit's tokens (flow_free) or owed rows
+-- (flow_owed) stopped, by its scan: 1 the payment's tokens, 2 the payment's owed rows, 3 the
+-- removed limit's tokens, 4 its owed rows. A row is deleted when its window reaches the limit's
+-- last row, and with the removed limit when the sweep forgets it.
+create table ripresa.flow_windows (
+  key_id bigint not null,
+  scan smallint not null check (scan between 1 and 4),
+  after bigint not null,
+  primary key (key_id, scan)
+);
+
+-- A charged, resumable window over limit p_key's tokens (scans 1 and 3) or owed rows (2 and 4), in
+-- slot order from where the scan's last window stopped (flow_windows): each row read by its primary
+-- key entry without a lock, then locked by its key FOR UPDATE SKIP LOCKED, and charged 1 whether
+-- taken or held by another transaction (the old `limit n for update skip locked` read past every
+-- locked row, uncharged); at most p_want taken, at most p_work - 1 and 500 examined, the position's
+-- write or delete 1 (held back). A one-row look-ahead: a window that reaches the last row deletes
+-- the position, so the next starts from the first. o_capped: cut by p_work with a row after it.
+-- The caller deletes the rows it uses of those returned, locked by this transaction.
+create function ripresa.flow_slot_window(p_key bigint, p_scan smallint, p_want int, p_work int,
+  out o_slots bigint[], out o_work int, out o_capped boolean)
+language plpgsql
+as $$
+declare
+  v_max int := greatest(0, least(500, p_work - 1));
+  v_pos bigint;
+  v_from bigint;
+  v_last bigint;
+  v_read int := 0;
+  v_more boolean := false;
+  v_slot bigint;
+  c refcursor;
+begin
+  o_slots := '{}';
+  o_work := 0;
+  o_capped := false;
+  if p_want <= 0 then
+    return;
+  end if;
+  if v_max = 0 then
+    o_capped := true;
+    return;
+  end if;
+  select w.after into v_pos from ripresa.flow_windows as w where w.key_id = p_key and w.scan = p_scan;
+  v_from := coalesce(v_pos, -9223372036854775808);
+  if p_scan in (1, 3) then
+    open c for select f.slot from ripresa.flow_free as f where f.key_id = p_key and f.slot > v_from
+               order by f.slot limit v_max + 1;
+  else
+    open c for select o.slot from ripresa.flow_owed as o where o.key_id = p_key and o.slot > v_from
+               order by o.slot limit v_max + 1;
+  end if;
+  loop
+    fetch c into v_slot;
+    exit when not found;
+    if v_read >= v_max or cardinality(o_slots) >= p_want then
+      -- The look-ahead: a row after the last examined.
+      v_more := true;
+      o_capped := v_read >= v_max and cardinality(o_slots) < p_want;
+      exit;
+    end if;
+    v_read := v_read + 1;
+    o_work := o_work + 1;
+    v_last := v_slot;
+    if p_scan in (1, 3) then
+      perform 1 from ripresa.flow_free as f where f.key_id = p_key and f.slot = v_slot for update skip locked;
+    else
+      perform 1 from ripresa.flow_owed as o where o.key_id = p_key and o.slot = v_slot for update skip locked;
+    end if;
+    if found then
+      o_slots := o_slots || v_slot;
+    end if;
+  end loop;
+  close c;
+  if v_more then
+    if v_last is distinct from v_pos then
+      insert into ripresa.flow_windows as w (key_id, scan, after) values (p_key, p_scan, v_last)
+      on conflict (key_id, scan) do update set after = excluded.after;
+      o_work := o_work + 1;
+    end if;
+  elsif v_pos is not null then
+    delete from ripresa.flow_windows as w where w.key_id = p_key and w.scan = p_scan;
+    o_work := o_work + 1;
+  end if;
+end $$;
 
 -- flow's set-based statement for one slice: held tasks ready again (T21), at the fence time; those
 -- of a limit that no longer exists wait for nothing. Each task read by its id, its state in a scalar
@@ -54,10 +147,12 @@ end $$;
 -- and wait, so the sweep, which would hold that lock until tick commits, leaves those tasks alone;
 -- a claim drops a kept holder of a removed limit, and an end frees it. A removed limit is
 -- forgotten once none of its rows remain. A call visits at most 100 removed limits, from where the
--- last one stopped, and reads at most p_max of their rows (the tokens and owed rows it deletes, the
--- holders it looks at), so removed limits whose holders are live are each visited once a round of
--- calls, not every call (review N1); a limit the budget ran out in after deleting some of its rows
--- is visited first next time. Returns the rows deleted.
+-- last one stopped, and reads at most p_max of their rows (the tokens and owed rows it examines,
+-- locked or not, through flow_slot_window, round 10: before, `limit n for update skip locked` read
+-- past every locked one uncharged; the windows' positions; the holders it looks at), so removed
+-- limits whose holders are live are each visited once a round of calls, not every call (review
+-- N1); a limit the budget ran out in after deleting some of its rows is visited first next time.
+-- Returns the rows deleted.
 create function ripresa.flow_sweep_removed(p_max int) returns int
 language plpgsql
 as $$
@@ -69,6 +164,8 @@ declare
   v_k int;
   v_d int;
   v_tasks uuid[];
+  v_w record;
+  v_capped boolean;
 begin
   for i in 1 .. 100 loop
     select r.key_id into v_key from ripresa.flow_removed as r where r.key_id > v_after
@@ -77,20 +174,16 @@ begin
       v_after := -1;
       exit;
     end if;
-    with d as (
-      delete from ripresa.flow_free as f
-      where f.ctid = any (array(select f2.ctid from ripresa.flow_free as f2 where f2.key_id = v_key
-                                limit v_left for update skip locked))
-      returning 1)
-    select count(*) into v_d from d;
-    v_left := v_left - v_d;
-    with d as (
-      delete from ripresa.flow_owed as o
-      where o.ctid = any (array(select o2.ctid from ripresa.flow_owed as o2 where o2.key_id = v_key
-                                limit v_left for update skip locked))
-      returning 1)
-    select count(*) into v_k from d;
-    v_left := v_left - v_k;
+    select * into v_w from ripresa.flow_slot_window(v_key, 3::smallint, v_left, v_left);
+    v_left := v_left - v_w.o_work;
+    v_capped := v_w.o_capped;
+    delete from ripresa.flow_free as f where f.key_id = v_key and f.slot = any (v_w.o_slots);
+    v_d := cardinality(v_w.o_slots);
+    select * into v_w from ripresa.flow_slot_window(v_key, 4::smallint, v_left, v_left);
+    v_left := v_left - v_w.o_work;
+    v_capped := v_capped or v_w.o_capped;
+    delete from ripresa.flow_owed as o where o.key_id = v_key and o.slot = any (v_w.o_slots);
+    v_k := cardinality(v_w.o_slots);
     v_d := v_d + v_k;
     v_tasks := array(select h.task_id from ripresa.flow_slots as h where h.key_id = v_key limit v_left);
     v_left := v_left - cardinality(v_tasks);
@@ -108,8 +201,9 @@ begin
        and not exists (select 1 from ripresa.flow_owed as o where o.key_id = v_key)
        and not exists (select 1 from ripresa.flow_slots as s where s.key_id = v_key) then
       delete from ripresa.flow_removed as r where r.key_id = v_key;
+      delete from ripresa.flow_windows as w where w.key_id = v_key;
     end if;
-    if v_left <= 0 then
+    if v_left <= 0 or v_capped then
       if v_d = 0 then
         v_after := v_key;
       end if;
@@ -124,9 +218,13 @@ end $$;
 
 -- Pays what limits owe with their tokens, a token and an owed row deleted together, as a claim
 -- does (flow_claim): a claim pays at most 100 debts a transaction and leaves the rest here (review
--- N3). Visits at most 100 limits that owe a call, from where the last call stopped, and pays at
--- most p_max debts, locking no more tokens than a limit owes, all SKIP LOCKED, so it waits for
--- nothing. A limit owing with no token costs two index probes. Returns the debts paid.
+-- N3). Visits at most 100 limits that owe a call, from where the last call stopped, within p_max
+-- units: its tokens and then its owed rows, each through a charged, resumable window
+-- (flow_slot_window, round 10: before, `limit n for update skip locked` read past every row
+-- another transaction held, uncharged), every row examined 1 whether taken or locked, locking no
+-- more tokens than it counts debts (at most half what is left), so it waits for nothing and a
+-- locked prefix of either never keeps it from the rows behind it. A limit owing with no token
+-- costs two index probes; one a window cut is visited first next time. Returns the debts paid.
 create function ripresa.flow_pay_debts(p_max int) returns int
 language plpgsql
 as $$
@@ -134,11 +232,14 @@ declare
   v_after bigint := (select s.paid_after from ripresa.flow_sweep as s where s.one);
   v_key bigint;
   v_owed int;
-  v_free tid[];
   v_k int;
   v_n int := 0;
+  v_left int := p_max;
+  v_tok record;
+  v_own record;
 begin
   for i in 1 .. 100 loop
+    exit when v_left < 4;
     select o.key_id into v_key from ripresa.flow_owed as o where o.key_id > v_after
     order by o.key_id limit 1;
     if not found then
@@ -147,19 +248,17 @@ begin
     end if;
     if exists (select 1 from ripresa.flow_free as f where f.key_id = v_key) then
       select count(*) into v_owed from (
-        select 1 from ripresa.flow_owed as o where o.key_id = v_key limit p_max - v_n) as x;
-      v_free := array(select f.ctid from ripresa.flow_free as f where f.key_id = v_key
-                      limit v_owed for update skip locked);
-      with d as (
-        delete from ripresa.flow_owed as o
-        where o.ctid = any (array(select o2.ctid from ripresa.flow_owed as o2 where o2.key_id = v_key
-                                  limit cardinality(v_free) for update skip locked))
-        returning 1)
-      select count(*) into v_k from d;
-      delete from ripresa.flow_free as f where f.ctid = any (v_free[1:v_k]);
+        select 1 from ripresa.flow_owed as o where o.key_id = v_key limit v_left / 2) as x;
+      select * into v_tok from ripresa.flow_slot_window(v_key, 1::smallint, v_owed, v_left / 2);
+      v_left := v_left - v_tok.o_work;
+      select * into v_own from ripresa.flow_slot_window(v_key, 2::smallint, cardinality(v_tok.o_slots), v_left);
+      v_left := v_left - v_own.o_work;
+      v_k := cardinality(v_own.o_slots);
+      delete from ripresa.flow_owed as o where o.key_id = v_key and o.slot = any (v_own.o_slots);
+      delete from ripresa.flow_free as f where f.key_id = v_key and f.slot = any (v_tok.o_slots[1:v_k]);
       v_n := v_n + v_k;
-      -- A limit the budget ran out in is visited first next time.
-      exit when v_n >= p_max;
+      -- A limit a window the budget cut is visited first next time.
+      exit when v_tok.o_capped or v_own.o_capped or v_left < 4;
     end if;
     v_after := v_key;
   end loop;
@@ -168,12 +267,16 @@ begin
 end $$;
 
 -- Folds the outstanding-count rows of queues with several into one, taking only rows it can lock
--- at once: up to 100 queues a call, from where the last call stopped, and up to 1,000 rows a queue
--- (a producer under REPEATABLE READ or SERIALIZABLE adds a row a call: flow_count_add). A queue
--- whose batch was full may have more (review S1 of slice 4: producers can add rows faster than one
--- batch a tick): the next call starts at the first such queue, and o_more makes tick due again now
--- (rule e), so the fold keeps up with the producers and the rows admission sums stay about one
--- batch a queue. Returns the rows removed.
+-- at once: up to 100 queues a call, from where the last call stopped, and up to 1,000 rows a call
+-- (a producer under REPEATABLE READ or SERIALIZABLE adds a row a call: flow_count_add), each read
+-- by its primary key entry without a lock, then locked by its key FOR UPDATE SKIP LOCKED and
+-- counted toward the 1,000 whether folded or held by another transaction (round 10: before, `limit
+-- 1000 for update skip locked` read past every locked row). A call the 1,000 cut (a row after the
+-- last examined) leaves its position (flow_sweep.fold_row_queue/_after): the next call starts at
+-- that queue after that row, and o_more makes tick due again now (rule e), so the fold keeps up
+-- with the producers (review S1 of slice 4), and a locked prefix never keeps it from the rows
+-- behind it; the window that reaches the queue's last row starts over from its first next time.
+-- Returns the rows removed.
 create function ripresa.flow_fold_counts(out o_folded int, out o_more boolean)
 language plpgsql
 as $$
@@ -181,11 +284,24 @@ declare
   v_queue text := (select s.fold_after from ripresa.flow_sweep as s where s.one);
   v_prev text;
   v_resume text;
-  v_rows tid[];
+  v_rq text;
+  v_ra bigint;
+  v_rq0 text;
+  v_ra0 bigint;
+  v_from bigint;
+  v_last bigint;
+  v_cut boolean;
+  v_read int := 0;
+  v_ids bigint[];
   v_sum bigint;
+  v_n bigint;
+  t record;
 begin
   o_folded := 0;
   o_more := false;
+  select s.fold_row_queue, s.fold_row_after into v_rq, v_ra from ripresa.flow_sweep as s where s.one;
+  v_rq0 := v_rq;
+  v_ra0 := v_ra;
   for i in 1 .. 100 loop
     v_prev := v_queue;
     select c.queue into v_queue from ripresa.flow_counts as c where c.queue > v_queue
@@ -195,21 +311,55 @@ begin
       exit;
     end if;
     if (select count(*) from (select 1 from ripresa.flow_counts as c where c.queue = v_queue limit 2) as x) > 1 then
-      select array_agg(x.ctid), sum(x.n) into v_rows, v_sum from (
-        select c.ctid, c.n from ripresa.flow_counts as c where c.queue = v_queue
-        order by c.queue, c.id limit 1000 for update skip locked) as x;
-      if cardinality(v_rows) > 1 then
-        update ripresa.flow_counts as c set n = v_sum where c.ctid = v_rows[1];
-        delete from ripresa.flow_counts as c where c.ctid = any (v_rows[2:]);
-        o_folded := o_folded + cardinality(v_rows) - 1;
+      v_from := case when v_queue = v_rq then v_ra else -9223372036854775808 end;
+      v_ids := '{}';
+      v_sum := 0;
+      v_cut := false;
+      for t in
+        select c.id from ripresa.flow_counts as c where c.queue = v_queue and c.id > v_from
+        order by c.queue, c.id limit 1000 - v_read + 1
+      loop
+        if v_read >= 1000 then
+          -- The look-ahead: a row after the last examined.
+          v_cut := true;
+          exit;
+        end if;
+        v_read := v_read + 1;
+        v_last := t.id;
+        select c.n into v_n from ripresa.flow_counts as c where c.queue = v_queue and c.id = t.id
+        for update skip locked;
+        if found then
+          v_ids := v_ids || t.id;
+          v_sum := v_sum + v_n;
+        end if;
+      end loop;
+      if cardinality(v_ids) > 1 then
+        update ripresa.flow_counts as c set n = v_sum where c.queue = v_queue and c.id = v_ids[1];
+        delete from ripresa.flow_counts as c where c.queue = v_queue and c.id = any (v_ids[2:]);
+        o_folded := o_folded + cardinality(v_ids) - 1;
       end if;
-      if cardinality(v_rows) >= 1000 and not o_more then
+      if v_cut then
         o_more := true;
         v_resume := v_prev;
+        v_rq := v_queue;
+        v_ra := v_last;
+        exit;
+      elsif v_rq = v_queue then
+        -- A window that went on from the position reached the queue's last row: what it folded is a
+        -- row beside the earlier windows' one, so the next call starts over at this queue and folds
+        -- them together (o_more: tick due again now).
+        v_rq := null;
+        v_ra := null;
+        o_more := true;
+        v_resume := v_prev;
+        exit;
       end if;
     end if;
   end loop;
   v_queue := coalesce(v_resume, v_queue);
+  if v_rq is distinct from v_rq0 or v_ra is distinct from v_ra0 then
+    update ripresa.flow_sweep as s set fold_row_queue = v_rq, fold_row_after = v_ra where s.one;
+  end if;
   -- Written only when it moved, so an idle tick writes nothing here.
   update ripresa.flow_sweep as s set fold_after = v_queue where s.one and s.fold_after <> v_queue;
 end $$;
@@ -557,20 +707,24 @@ begin
   -- are positive, every held task has held_by): held tasks of a limit forgotten since keep the job
   -- running, and so does a release position until the sweep of them deletes it (round 7: a
   -- position whose id's last held task left another way stayed, the job idle). Either way with no
-  -- deferred row. Rate buckets holding nothing don't keep it running: nothing is due.
+  -- deferred row. Rate buckets holding nothing don't keep it running: nothing is due. The count and
+  -- pass probes read their primary key's head in order (round 10: the `exists … >= ''` forms were
+  -- planned as Seq Scans over 2,000 count rows, though reading one).
   if v_clear and (not v_active or (
          not exists (select 1 from ripresa.flow_keys as k where k.id > -1)
      and not exists (select 1 from ripresa.flow_removed as r where r.key_id > -1)
      and (select x.queue from ripresa.flow_rates_retire as x order by x.queue limit 1) is null
-     and not exists (select 1 from ripresa.flow_counts as c where c.queue >= '')
-     and not exists (select 1 from ripresa.flow_establish as f where f.queue >= '')
+     and (select c.queue from ripresa.flow_counts as c order by c.queue limit 1) is null
+     and (select f.queue from ripresa.flow_establish as f order by f.queue limit 1) is null
      and not exists (select 1 from ripresa.tasks as t where t.state = 'held' and t.held_by > -1)
      and (select p.held_by from ripresa.flow_rates_release as p order by p.held_by limit 1) is null)) then
     return ripresa.tick_report(v_run, null, jsonb_build_object('paid', 0, 'swept', 0, 'counted', 0,
       'established', 0, 'counts_folded', 0, 'rates_released', 0, 'rates_retired', 0));
   end if;
   -- Debts first, so the visit doesn't take a token beside one for room.
-  v_paid := ripresa.flow_pay_debts(500);
+  -- 1,000 units: each row examined 1, a debt paid 2 (its token and its owed row), so as before at
+  -- most 500 debts and 1,000 rows deleted a call (round 10).
+  v_paid := ripresa.flow_pay_debts(1000);
   -- The rate buckets due (path 1), before the visit, in the first batch, whose allowance the
   -- visit's first pass then has what is left of, less what is held back for the retirement and the
   -- sweep of the release positions.
