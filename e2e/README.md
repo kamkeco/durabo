@@ -153,6 +153,11 @@ Without the variable, `db.url` and `db.directUrl` are the same. The preflight ch
 A test that compares the two must allow for both kinds of run: `tests/harness/pooler.e2e.ts` reruns
 the harness's pooler test in a nested run behind a stand-in pooler.
 
+`db.keep(name)` keeps the database after the test for inspection, renamed to `name` (which the
+stale cleanup never takes: it drops only `t_...` and template names), after ending whatever is
+still connected to it; drop it yourself when done. The soak keeps the database of a run that
+found a violation.
+
 ### `procs`: processes and process groups
 
 ```ts
@@ -423,6 +428,34 @@ steps with their notes, and the command that replays it:
 `RIPRESA_E2E_SEED=<seed> scripts/e2e.sh --grep "<name>"`. Each step gets its own generator, so the
 choices replay exactly even when an operation draws a different number of values.
 
+### The randomised soak
+
+E15's soak (Done-when line 2, release gate 3), in `tests/soak/`: both SDKs' workers and producers
+run seeded programs over every 1.0 feature (`plan.ts`; each task's program is its payload, run by
+`workers/python/soak.py` and `workers/typescript/soak.ts`) while seeded faults strike (`faults.ts`:
+kills, stops, partitions and resets of workers' connections, the Python SDK's fault points,
+notification faults, sessions holding task rows, racing ticks, killed producers) and the checks run
+all along (`checks.ts`: the invariant catalog, the ledger, recounted metrics, the engine's bounds,
+table sizes and growth, errors in the logs), then a quiet period lets everything settle and every
+check runs once more. The soak itself is heavy:
+
+```sh
+RIPRESA_E2E_HEAVY=1 RIPRESA_SOAK_SECONDS=1800 scripts/e2e.sh --workers 1 tests/soak/soak.e2e.ts
+```
+
+`RIPRESA_SOAK_SECONDS` (default 300; the release gate's run is 86,400), `RIPRESA_E2E_SEED` (printed
+at the start and in the report) replays a run, `RIPRESA_SOAK_FAULT_SCALE` multiplies every fault's
+rate, `RIPRESA_SOAK_CLOCK_JUMPS=1` adds clock jumps (the catalog's I2 and I4 are left out then: they
+hold only on a clock that never runs backwards), `RIPRESA_SOAK_QUIET_SECONDS` bounds the quiet
+period (default 240) and `RIPRESA_SOAK_OUT` names the report's directory (default
+`e2e/.e2e/soak/<time>-<seed>/`). The report, `report.json` and `report.md`, has the seed and the
+command that replays it, the counts by feature, fault, kill point and outcome, every check's runs
+over time, the table sizes, and each violation with its evidence; it is rewritten every minute, so
+a killed run still leaves one. A violation stops the soak at once: the workers are killed where
+they stand, and the database is kept as `soak_<seed>_<yyyymmddhhmm>` on the test server, named in
+the report. The population stays bounded by the queues' retention (60 s), so the catalog's checks
+stay fast; the report says the most tasks the engine held at once.
+
 ## Adding a fixture
 
 Write `fixtures/<name>.ts` exporting its definitions (`FixtureDefinitions<TestFixtures & DbFixture,
@@ -433,8 +466,7 @@ failing test's error, its value implements `[Symbol.for('ripresa.e2e.evidence')]
 
 ## Not here yet
 
-- NOTIFY faults (dropping or duplicating notifications) wait for push wake-ups (E07).
-- Kill points inside the SDKs (crash before or after each commit and effect) come with the SDKs'
-  testing kits; until then, faults are signals, partitions and forced lock orders.
+- Kill points inside the TypeScript SDK wait for its testing kit; the Python SDK's are armed by the
+  soak (`testing.arm_from_env`).
 - Pooler restarts, connections lost mid-transaction at a chosen statement, serialisation failures
   and failover are E15's next slices.
