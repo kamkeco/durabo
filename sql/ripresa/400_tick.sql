@@ -213,12 +213,15 @@ begin
   -- A final task has left ripresa.tasks (E17, P1), but the cascade (job 11) may still have work
   -- keyed by it: its flag (its row in ripresa.final_parents), its queue entry, or the abandoned rows
   -- it owns. Such a task isn't gone, and its deferral keeps its streak (the backoff, rule d).
+  -- The history job (72, 445_tick_history.sql) works only on finished tasks: one is gone once its
+  -- row in ripresa.history_moves is.
   v_gone := array(select k.id from unnest(v_ids) as k(id)
-                  where (select t.id from ripresa.tasks as t where t.id = k.id) is null
+                  where (p_job = 72 or (select t.id from ripresa.tasks as t where t.id = k.id) is null)
                     and (p_job <> 11
                          or ((select p.task_id from ripresa.final_parents as p where p.task_id = k.id) is null
                              and (select q.task_id from ripresa.cancel_queue as q where q.task_id = k.id) is null
-                             and (select a.id from ripresa.abandoned as a where a.owner_id = k.id limit 1) is null)));
+                             and (select a.id from ripresa.abandoned as a where a.owner_id = k.id limit 1) is null))
+                    and (p_job <> 72 or (select m.task_id from ripresa.history_moves as m where m.task_id = k.id) is null));
   if cardinality(v_gone) = 0 then
     return v_ids;
   end if;

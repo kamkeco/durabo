@@ -240,9 +240,19 @@ test.describe("tick's wait and cascade jobs", () => {
     await e.advance(5_000);
     const t = await e.tick(60_000);
     expect(t.report.waits).toMatchObject({ resolved: 2, batches: 1 });
-    // The cascade then queues and drains the 400 abandoned children, 33 queue entries per batch.
-    expect(t.report.cascade).toMatchObject({ cancelled: 400, queued: 400, dequeued: 400 });
-    expect((t.report.cascade!.batches as number) >= 13).toBe(true);
+    // The cascade then queues and drains the 400 abandoned children, 33 queue entries per batch,
+    // within its share of the tick's scopes: since E17's history job (72) takes a share too, the
+    // last few may go in the next tick, which the cascade's report says (more).
+    const total = { cancelled: 0, queued: 0, dequeued: 0, batches: 0 };
+    let cascade = t.report.cascade!;
+    for (let ticks = 0; ; ticks++) {
+      for (const k of Object.keys(total) as (keyof typeof total)[]) total[k] += cascade[k] as number;
+      if (cascade.more !== true) break;
+      expect(ticks).toBeLessThan(2);
+      cascade = (await e.tick(60_000)).report.cascade!;
+    }
+    expect(total).toMatchObject({ cancelled: 400, queued: 400, dequeued: 400 });
+    expect(total.batches >= 13).toBe(true);
     await e.query("insert into ripresa.cancel_queue (task_id, reason, queued_at) select gen_random_uuid(), 'abandoned', now() from generate_series(1, 5000)");
     await e.query('analyze ripresa.cancel_queue');
     const plan = await e.query<{ 'QUERY PLAN': string }>('explain select min(queued_at) from ripresa.cancel_queue');

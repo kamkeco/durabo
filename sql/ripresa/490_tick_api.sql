@@ -15,7 +15,7 @@ $$;
 -- has its line only: its name would take a minimum share from every job before it.
 create function ripresa.tick_jobs() returns text[]
 language sql immutable
-as $$ select array['running', 'promote', 'schedules', 'deadlines', 'waits', 'cascade', 'flow', 'retention'] $$;
+as $$ select array['running', 'promote', 'schedules', 'deadlines', 'waits', 'cascade', 'flow', 'history', 'retention'] $$;
 
 -- Exception scopes every job is sure of in each tick, whatever the jobs before it used.
 create function ripresa.tick_min_share() returns int
@@ -83,6 +83,10 @@ begin
     ripresa.tick_cascade(v_now, v_end, ripresa.tick_subxacts_left(v_report)));
   v_report := ripresa.tick_add(v_report, 'flow',
     ripresa.tick_flow(v_now, v_end, ripresa.tick_subxacts_left(v_report)));
+  -- E17's history job (72, 445_tick_history.sql): the history final transitions left pending,
+  -- into their buckets, after every job that finishes tasks.
+  v_report := ripresa.tick_add(v_report, 'history',
+    ripresa.tick_history(v_now, v_end, ripresa.tick_subxacts_left(v_report)));
   v_report := ripresa.tick_add(v_report, 'retention',
     ripresa.tick_retention(v_now, v_end, ripresa.tick_subxacts_left(v_report)));
   -- E18's metrics job (901_metrics_fold.sql) opens no scope, so it isn't in tick_jobs().
