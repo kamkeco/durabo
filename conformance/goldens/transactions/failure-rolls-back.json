@@ -5,6 +5,7 @@
       "state": "succeeded",
       "epoch": 2,
       "failures": 1,
+      "losses": 0,
       "payload": null,
       "result": {"debit":{"balance":90}},
       "error": {"message":"card declined","type":"Declined"},

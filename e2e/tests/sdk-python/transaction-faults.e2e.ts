@@ -44,11 +44,11 @@ function killedAttempts(db: TestDb, pids: number[]): Promise<Killed[]> {
        select distinct on (task_id, epoch) task_id, epoch, step, phase
        from public.tx_trace where pid = any($1::int[]) order by task_id, epoch, id desc)
      select l.phase, a.outcome,
-       exists (select 1 from ripresa.checkpoints c where c.task_id = l.task_id and c.seq = l.step and c.epoch = l.epoch) as committed,
+       exists (select 1 from ripresa_test.checkpoints c where c.task_id = l.task_id and c.seq = l.step and c.epoch = l.epoch) as committed,
        exists (select 1 from public.tx_ledger w where w.task_id = l.task_id and w.n = l.step and w.epoch = l.epoch) as wrote,
-       exists (select 1 from ripresa.checkpoints c where c.task_id = l.task_id and c.seq = l.step) as stored,
+       exists (select 1 from ripresa_test.checkpoints c where c.task_id = l.task_id and c.seq = l.step) as stored,
        count(*)::int as n
-     from last l left join ripresa.attempts a on a.task_id = l.task_id and a.epoch = l.epoch
+     from last l left join ripresa_test.attempts a on a.task_id = l.task_id and a.epoch = l.epoch
      where a.outcome is distinct from 'succeeded'
      group by 1, 2, 3, 4, 5 order by 1, 2, 3, 4, 5`,
     [pids],
@@ -94,19 +94,19 @@ test.describe('python sdk: transactional steps under kills', () => {
     }
     // No more kills: every task finishes, its killed attempts reaped and retried.
     await expect
-      .poll(async () => (await db.one<{ n: number }>("select count(*)::int as n from ripresa.tasks where state <> 'succeeded'")).n, { timeout: 180_000, interval: 500 })
+      .poll(async () => (await db.one<{ n: number }>("select count(*)::int as n from ripresa_test.tasks where state <> 'succeeded'")).n, { timeout: 180_000, interval: 500 })
       .toBe(0);
     const rows = await killedAttempts(db, killed);
     console.log(`transactional steps under kills: ${killed.length} kills, ${ids.length} tasks, killed attempts ${JSON.stringify(rows)}`);
 
     // Exactly once: one row for each step of each task, from the attempt that committed its checkpoint.
-    expect(await db.query("select count(*)::int as n from ripresa.tasks where result <> '{\"steps\": [0, 1, 2]}'::jsonb")).toEqual([{ n: 0 }]);
+    expect(await db.query("select count(*)::int as n from ripresa_test.tasks where result <> '{\"steps\": [0, 1, 2]}'::jsonb")).toEqual([{ n: 0 }]);
     expect(await db.query('select task_id, n, count(*)::int as copies from public.tx_ledger group by 1, 2 having count(*) <> 1')).toEqual([]);
     expect(await db.one('select count(*)::int as n from public.tx_ledger')).toEqual({ n: ids.length * STEPS });
-    expect(await db.one("select count(*)::int as n from ripresa.checkpoints where kind = 'transaction'")).toEqual({ n: ids.length * STEPS });
+    expect(await db.one("select count(*)::int as n from ripresa_test.checkpoints where kind = 'transaction'")).toEqual({ n: ids.length * STEPS });
     expect(
       await db.one(
-        `select count(*)::int as n from public.tx_ledger l join ripresa.checkpoints c
+        `select count(*)::int as n from public.tx_ledger l join ripresa_test.checkpoints c
            on c.task_id = l.task_id and c.seq = l.n and c.kind = 'transaction' and c.name = 'write ' || l.n and c.epoch = l.epoch`,
       ),
     ).toEqual({ n: ids.length * STEPS });
@@ -126,7 +126,7 @@ test.describe('python sdk: transactional steps under kills', () => {
     expect(
       await db.query(
         `select t.id, count(a.*) filter (where a.outcome = 'succeeded')::int as succeeded, max(a.epoch) as last, t.epoch
-           from ripresa.tasks t left join ripresa.attempts a on a.task_id = t.id
+           from ripresa_test.tasks t left join ripresa_test.attempts a on a.task_id = t.id
           group by t.id, t.epoch
          having count(a.*) filter (where a.outcome = 'succeeded') <> 1
              or max(a.epoch) filter (where a.outcome = 'succeeded') is distinct from t.epoch`,

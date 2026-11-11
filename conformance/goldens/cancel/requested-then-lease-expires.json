@@ -4,6 +4,7 @@
     "t1": {
       "state": "cancelled",
       "epoch": 1,
+      "losses": 0,
       "cancel_requested": true,
       "payload": {"order":42},
       "result": null,

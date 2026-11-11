@@ -27,7 +27,8 @@ async function install(scratch: Scratch, files: readonly { name: string; text: s
 test('an install from before E17 is adopted as the base once 970 to 974 have run on it, and only if it is the install the base describes (review F11)', async () => {
   await withScratch(async (scratch) => {
     const files = engineSql().files;
-    await install(scratch, files.filter((f) => !/^97\d_/.test(f.name)));
+    // 970 to 974 are the migration machinery; 975 (E17's maintainer) is part of the install itself.
+    await install(scratch, files.filter((f) => !/^97[0-4]_/.test(f.name)));
     const bundle = JSON.stringify(releaseBundle());
     const client = { url: scratch.directUrl, role: scratch.owner, bundle };
 
@@ -38,7 +39,7 @@ test('an install from before E17 is adopted as the base once 970 to 974 have run
     ]);
 
     // 970 to 974 on their own: they record nothing, and lock down what they created.
-    await install(scratch, files.filter((f) => /^97\d_/.test(f.name)));
+    await install(scratch, files.filter((f) => /^97[0-4]_/.test(f.name)));
     const s = await scratch.session(true);
     expect((await s.query('select * from ripresa.migrations')).rows).toEqual([]);
     expect(

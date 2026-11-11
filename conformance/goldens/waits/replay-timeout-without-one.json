@@ -5,6 +5,7 @@
       "state": "quarantined",
       "epoch": 2,
       "failures": 0,
+      "losses": 0,
       "payload": null,
       "result": null,
       "error": {"type":"nondeterminism"},

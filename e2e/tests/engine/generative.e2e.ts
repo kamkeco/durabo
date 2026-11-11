@@ -8,6 +8,11 @@
 //
 // The seed is printed and in every failure; RIPRESA_E2E_SEED=<seed> replays a run, and
 // RIPRESA_E2E_STEPS sets its length (default 2000).
+//
+// E17's history layout: buckets exist for the run's first days, as tick's bucket job would make
+// them, so the transitions there move their task and history into a bucket (tick's within what
+// its batch reserved, rule f), and those after the clock passes them go to the overflow table.
+// The teardown's invariants read both places.
 
 import { expect, test } from '../../fixtures/index.ts';
 import {
@@ -193,6 +198,7 @@ const QUEUE_OPTIONS: Record<string, [string[], string[]]> = {
   paused: [['false', 'false', 'true'], ['"yes"', '1']],
   retention_ms: [['0', '1000', '604800000', '3153600000000'], ['-1', '3153600000001', '1e300']],
   default_max_attempts: [['1', '3', '1000'], ['0', '1001']],
+  default_max_losses: [['1', '10', '1000'], ['0', '1001', '2.5']],
   default_lease_ms: [['1000', '30000', '3600000'], ['999', '3600001']],
 };
 
@@ -207,6 +213,7 @@ test('seeded: whatever the engine accepts, claims, transitions and tick process'
   console.log(`generative engine run: RIPRESA_E2E_SEED=${seed} RIPRESA_E2E_STEPS=${steps}`);
   const rng = new Rng(seed);
   const e = await Engine.open(db);
+  await e.query('select ripresa.history_ensure_buckets(ripresa.now())');
   let step = 0;
   let where = '';
 
@@ -234,7 +241,7 @@ test('seeded: whatever the engine accepts, claims, transitions and tick process'
   };
   const counts = () =>
     e.one<{ c: string }>(
-      `select (select count(*) from ripresa.tasks) || '/' || (select count(*) from ripresa.queues)
+      `select (select count(*) from ripresa_test.tasks) || '/' || (select count(*) from ripresa.queues)
               || '/' || (select count(*) from ripresa.idempotency_keys) as c`,
     );
   /** An invalid write changes nothing. */
@@ -329,7 +336,7 @@ test('seeded: whatever the engine accepts, claims, transitions and tick process'
 
   /** The payload of a claimed task, as an SDK hands it back after decoding and encoding it. */
   const roundTripped = async (c: Claimed): Promise<string> => {
-    const rows = rng.chance(0.5) ? [] : await e.query<{ text: string }>('select payload::text as text from ripresa.tasks where id = $1', [c.task_id]);
+    const rows = rng.chance(0.5) ? [] : await e.query<{ text: string }>('select payload::text as text from ripresa_test.tasks where id = $1', [c.task_id]);
     // Python's rules need the exact text; once retention has deleted the task, JavaScript's do.
     return rows[0] ? pythonRoundTrip(rows[0].text) : javascriptRoundTrip(JSON.stringify(c.payload));
   };
@@ -343,7 +350,7 @@ test('seeded: whatever the engine accepts, claims, transitions and tick process'
       const outcome = await run(`repeat on ${c.task_id}`, c.ended.call);
       check(true, outcome);
       // Retention may have deleted the task and its attempts since: then the lease is just lost.
-      const gone = (await e.query('select 1 from ripresa.tasks where id = $1', [c.task_id])).length === 0;
+      const gone = (await e.query('select 1 from ripresa_test.tasks where id = $1', [c.task_id])).length === 0;
       const repeated = (outcome as { value: unknown }).value;
       if (gone) {
         expect({ seed, step, where, lost: JSON.stringify(repeated).includes('lease_lost') }).toEqual({ seed, step, where, lost: true });
@@ -411,7 +418,10 @@ test('seeded: whatever the engine accepts, claims, transitions and tick process'
       const call = () => e.one('select * from ripresa_v1.sleep($1, $2, $3, $4, $5, $6, $7)', [...lease, seq, 'nap', wakeAt, delayMs]);
       const outcome = await run(`sleep(${c.task_id}, ${seq}, ${wakeAt}, ${delayMs})`, call);
       check(valid, outcome);
-      if (outcome.ok && (outcome.value as { status: string }).status !== 'conflict') ending(call, outcome.value);
+      // 'elapsed' ends nothing: the attempt goes on and nothing is recorded (310_checkpoints.sql), so
+      // once the lease is lost a repeat answers lease_lost (seed 4060268856, at HEAD 1608c593 too).
+      const status = outcome.ok ? (outcome.value as { status: string }).status : null;
+      if (outcome.ok && status !== 'conflict' && status !== 'elapsed') ending(call, outcome.value);
     } else {
       const batch = live.filter(() => rng.chance(0.5)).slice(0, 20);
       const leaseMs = rng.chance(0.95) ? rng.pick([1000, 10_000, 3_600_000]) : rng.pick([999, null]);
@@ -513,23 +523,30 @@ test('seeded: whatever the engine accepts, claims, transitions and tick process'
   await e.setNow('2200-01-01T00:00:00Z');
   for (let round = 0; round < 20 && (await drainRound()); round++);
 
-  const left = await e.query<{ id: string; state: string; run_at: Date }>(
-    `select id, state, run_at from ripresa.tasks
+  // A task that kept losing its lease in the random phase is quarantined by its recovery budget
+  // (revised OI-14), as intended; those aren't stuck either.
+  const left = await e.query<{ id: string; state: string; run_at: Date; error_type: string | null }>(
+    `select id, state, run_at, error ->> 'type' as error_type from ripresa.tasks
      where state not in ('succeeded', 'failed', 'cancelled') and run_at <= '2200-01-01 00:00:00+00'`,
   );
-  const stuck = left.filter((t) => !(t.state === 'quarantined' && quarantinedByUs.has(t.id)));
+  const stuck = left
+    .filter((t) => !(t.state === 'quarantined' && (quarantinedByUs.has(t.id) || t.error_type === 'recovery_budget_exhausted')))
+    .map(({ error_type: _, ...t }) => t);
   expect({ seed, stuck }).toEqual({ seed, stuck: [] });
   const health = await e.one(
     `select (select count(*) from ripresa.maintenance_errors) as maintenance_errors,
             (select count(*) from ripresa.tasks t where (t.state = 'running') <> exists (select 1 from ripresa.leases l where l.task_id = t.id)) as lease_mismatches,
             (select count(*) from ripresa.leases l where not exists (select 1 from ripresa.tasks t where t.id = l.task_id and t.state = 'running')) as stray_leases,
-            (select count(*) from ripresa.tasks t where t.epoch <> (select count(*) from ripresa.attempts a where a.task_id = t.id)) as attempt_mismatches`,
+            (select count(*) from ripresa_test.tasks t
+              -- A task retention has begun deleting (deleting, B4-R3) lost part of its history: E17's
+              -- row-delete cursor deletes a long history over several ticks.
+              where not t.deleting and t.epoch <> (select count(*) from ripresa_test.attempts a where a.task_id = t.id)) as attempt_mismatches`,
   );
   expect({ seed, health }).toEqual({
     seed,
     health: { maintenance_errors: '0', lease_mismatches: '0', stray_leases: '0', attempt_mismatches: '0' },
   });
-  const states = await e.query<{ state: string; n: string }>('select state, count(*) as n from ripresa.tasks group by state order by state');
+  const states = await e.query<{ state: string; n: string }>('select state, count(*) as n from ripresa_test.tasks group by state order by state');
   console.log(`generative engine run ${seed}: calls ${JSON.stringify(tally)}; tasks ${JSON.stringify(states)}`);
   // Not vacuous: values were both accepted and rejected, and tasks were claimed and finished.
   for (const name of ['enqueue', 'claim', 'complete', 'fail', 'put_checkpoint', 'sleep', 'tick', 'drain']) {

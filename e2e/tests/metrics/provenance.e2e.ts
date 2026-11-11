@@ -22,7 +22,7 @@ async function provenance(e: Engine, id: string): Promise<Provenance> {
   return e.one<Provenance>(
     `select state, ripresa.entered_name(entered_by) as entered, entered_at, failures,
             error ->> 'type' as error_type, handler_version, run
-     from ripresa.tasks where id = $1`,
+     from ripresa_test.tasks where id = $1`,
     [id],
   );
 }
@@ -30,7 +30,7 @@ async function provenance(e: Engine, id: string): Promise<Provenance> {
 /** The attempt the claim of `l` started: its outcome and end. */
 async function attempt(e: Engine, l: Lease) {
   return e.one<{ outcome: string; ended_at: Date | null; started_at: Date }>(
-    'select outcome, ended_at, started_at from ripresa.attempts where task_id = $1 and epoch = $2',
+    'select outcome, ended_at, started_at from ripresa_test.attempts where task_id = $1 and epoch = $2',
     [l.task_id, l.epoch],
   );
 }
@@ -105,7 +105,21 @@ test.describe('provenance', () => {
     const l = await e.claimOne();
     await e.advance(10_001);
     await e.tick();
-    expect(await provenance(e, id)).toMatchObject({ entered: 'lost', entered_at: e.now, failures: 1, error_type: 'lease_expired' });
+    // Charged to the recovery budget, never to failures (revised OI-14).
+    expect(await provenance(e, id)).toMatchObject({ entered: 'lost', entered_at: e.now, failures: 0, error_type: 'lease_expired' });
+    expect(await attempt(e, l)).toMatchObject({ outcome: 'lost', ended_at: e.now });
+  });
+
+  test('a lost lease that exhausts the recovery budget is lost too, into quarantine', async ({ db }) => {
+    const e = await Engine.open(db);
+    await e.putQueue('q', { default_max_losses: 1 });
+    const id = await e.enqueue('q', 'job', {});
+    const l = await e.claimOne();
+    await e.advance(10_001);
+    await e.tick();
+    expect(await provenance(e, id)).toMatchObject({
+      state: 'quarantined', entered: 'lost', entered_at: e.now, failures: 0, error_type: 'recovery_budget_exhausted',
+    });
     expect(await attempt(e, l)).toMatchObject({ outcome: 'lost', ended_at: e.now });
   });
 
@@ -144,7 +158,7 @@ test.describe('provenance', () => {
     expect(await e.quarantine(g)).toBe('quarantined');
     const disagree = await e.query(
       `select t.id, t.state, ripresa.entered_name(t.entered_by) as entered, a.outcome, t.entered_at, a.ended_at
-       from ripresa.tasks as t join ripresa.attempts as a on a.task_id = t.id and a.epoch = t.epoch
+       from ripresa_test.tasks as t join ripresa_test.attempts as a on a.task_id = t.id and a.epoch = t.epoch
        where t.id = any ($1::uuid[])
          and (a.outcome is distinct from ripresa.entered_name(t.entered_by) or a.ended_at is distinct from t.entered_at)`,
       [ids],

@@ -32,7 +32,9 @@ smoke-tests all three without publishing anything. Until then, build them from a
 
 - **PyPI** (not yet published): a wheel per platform wrapping that platform's single executable, as
   ruff and uv ship theirs, for Linux x86_64 and aarch64 (glibc 2.28 or later, so no musl) and macOS
-  13 or later on arm64 and x86_64. It installs the executable as the environment's `ripresa`
+  13.5 or later on arm64 and x86_64 (Node 24's floor; the wheel's tag, `macosx_13_0`, names the
+  major version only, so pip also installs it on 13.0 to 13.4, where the executable won't start).
+  It installs the executable as the environment's `ripresa`
   script, and `python -m ripresa_cli` runs it too. It's `ripresa-cli`, not `ripresa`, which is the
   Python SDK: the two install side by side, sharing no file (the SDK installs no script, and its
   import package is `ripresa`, the CLI's `ripresa_cli`), so `python -m ripresa migrate` stays the
@@ -244,7 +246,7 @@ removes them; on a busy table, keep autovacuum keeping up.
 | 4 | no Ripresa engine, a partial one, or one of another protocol (RP002); `migrate` refusing: a partial install, one from before migrations, a bundle the engine refuses |
 | 5 | permission denied (42501): the role's Ripresa mapping; for `migrate`, a role that isn't the engine's owner, or `CREATE` on its schemas granted to another role |
 | 6 | the task or schedule doesn't exist; for `migrate`, the migration lock stayed held by another session |
-| 7 | refused in the current state: cancelling a finished task, resuming one that isn't quarantined, failed or cancelled; for `migrate`, a migration step failed |
+| 7 | refused in the current state: cancelling a finished task, resuming one that isn't quarantined, failed or cancelled, undraining a version that isn't draining, `versions status --wait` timing out; for `migrate`, a migration step failed; for `export`, a task left out (its history changed while it was read, three times) |
 | 70 | internal: anything unexpected, an engine error with its SQLSTATE included |
 | 130 | interrupted (SIGINT, Ctrl-C), once the command's sessions have ended; or after 5 s, naming those that haven't; or saying it couldn't confirm their end, when a second connection to look can't be opened |
 | 143 | stopped by SIGTERM, likewise |
@@ -269,9 +271,9 @@ fix. Exit 1 when a check found a problem.
 | `pooler` | transaction pooling, which breaks LISTEN and session advisory locks. How, on one connection: the server process (`pg_backend_pid()`) changes between transactions; a session setting is lost by the next transaction (a pooler handing out server connections in turn). Across doctor's two connections: one server process serves both; a session setting made on one is seen on the other (a pooler reusing the server connection released last, PgBouncer's default, which keeps the first two quiet). Weaker signs, a warning alone: the server listens on another port than the one connected to; port 6432 | yes, as for `listen`, with the stand-in pooler handing out connections in turn and LIFO |
 | `tick` | tick's jobs behind by more than 30 s: the oldest overdue scheduled task, expired lease, due schedule, passed deadline, timed-out wait or queued cancellation. The contract says to call `tick` at least once a second (section 6, item 4), so an install that calls it from a once-a-minute cron is unhealthy, and doctor says so whenever it runs more than 30 s after something fell due. A probe the call's budget stopped before it found anything due (a running set larger than the 2,500 tasks one call reads) is a warning: whether tick keeps up is unknown, never "nothing is overdue" | yes: a scheduled task 9 min overdue on the virtual clock, and 45 s, as a minute cron leaves it; 3,001 running tasks with only the last lease expired |
 | `quarantine` | quarantined tasks (up to 5 listed) and schedules, read by name in pages of 1,000 up to 10,000: with more schedules than that and none quarantined among them, a warning that it is unknown beyond 10,000, never "none" | yes: a quarantined schedule at position 1,001; 10,001 schedules |
-| `versions` | ready tasks whose (queue, task, version) no live worker (seen within 30 s, not draining) has registered | yes: version 2 ready, worker of version 1; the worker going quiet |
-| `workers` | on the database clock, through `ripresa_v1.worker_health` (warnings, up to 10 of each listed, each count to 1,000): silent workers, registered but not seen within 30 s (six missed heartbeats) though within an hour (check the process: it hangs, was stopped without draining, or can't reach the database; tick takes its tasks back when its leases run out); draining live workers (nothing to do unless one stays draining), counted among the 1,001 most recently seen: with more live and none of those draining, a warning that whether any is draining is unknown beyond them, never "none" (`ripresa workers --all` shows each one's state); stale registrations, not seen for an hour, which exited processes left (harmless; the owner may delete them, and a live worker registers again at its next heartbeat) | yes: a live, a draining, a silent and a stale worker; then the silent one back and the others silent; none; a draining worker behind 1,001 live ones, then seen again, then 1,002 draining |
-| `retention` | finished tasks outliving their queue's retention by more than an hour (a problem); `retention_ms` 0 or over 90 days (warnings); a probe that couldn't see, the 20 finished tasks that expire first all set aside by retention (a warning: whether retention keeps up is unknown, never "keeps up") | yes: 8 days after a finish with 7 days' retention; `retention_ms` 0; twenty heads set aside with an overdue task behind them |
+| `versions` | live tasks (ready, scheduled, sleeping, held, waiting or running: `ripresa_v1.version_inventory`, E11) whose (queue, task, version) no live worker (seen within 30 s, not draining) has registered, proven by reading every live worker; when more live workers exist than one call reads (2,500), a warning that it is unknown | yes: version 2 ready and version 3 scheduled, worker of version 1; the worker going quiet |
+| `workers` | on the database clock, through `ripresa_v1.worker_health` (warnings, up to 10 of each listed, each count to 1,000): silent workers, registered but not seen within 30 s (six missed heartbeats) though within an hour (check the process: it hangs, was stopped without draining, or can't reach the database; tick takes its tasks back when its leases run out); draining live workers (nothing to do unless one stays draining), counted among the 1,001 most recently seen: with more live and none of those draining, a warning that whether any is draining is unknown beyond them, never "none" (`ripresa workers --all` shows each one's state); stale registrations, not seen for an hour, which exited processes left (harmless, and nothing to do: tick's retention deletes each a week after it was last seen, at its first call after, and doctor says from when; a live worker registers again at its next heartbeat) | yes: a live, a draining, a silent and a stale worker; then the silent one back and the others silent; none; a draining worker behind 1,001 live ones, then seen again, then 1,002 draining |
+| `retention` | finished tasks outliving their queue's retention by more than an hour (a problem; when the oldest waits for the retention fence, the backend the fence waits for: its pid, type and transaction age, and the fix names it); `retention_ms` 0 or over 90 days (warnings); a probe that couldn't see, the 20 finished tasks that expire first all set aside by retention (a warning: whether retention keeps up is unknown, never "keeps up") | yes: 8 days after a finish with 7 days' retention; `retention_ms` 0; twenty heads set aside with an overdue task behind them |
 
 Checks that need the engine or the observer role say `skip` when they can't run. JSON:
 `{"target", "checks": [{"check", "status": "ok"|"warn"|"problem"|"skip", "summary", "details": [...], "fix"?}], "problems", "warnings"}`.
@@ -288,13 +290,21 @@ of live workers and of schedules (by state); and how far tick is behind. JSON: `
 found anything has `due_at` and `lag_ms` null; the text says what is unknown on a line of its own
 under `tick:`, never "nothing overdue"). With every task in a few states, `status` reads the
 budget's share of each: 6,000 ready, 6,000 scheduled and 5,100 running tasks show as `5,926+`,
-`2,963+` and `1,111+`; with every state over its share, each is counted to at least 1,111.
+`2,963+` and `1,111+`; with every state over its share, each live state is counted to at least
+1,111. Final tasks, which leave the live tables for the history layout's finished tables, are
+counted in one pass on their three shares: finished to at least 3,333, failed and cancelled as
+that pass finds them, exact when it isn't capped (`+`), otherwise each capped with no minimum of
+its own.
 
 ### `queues [--limit <n>] [--after <cursor>]`
 
 Queues by name, 50 a page (at most 100): paused, task counts per state up to 1,000, retention, flow
 control's limits (`LIMITS`: `running <n>`, `per key <n>`, either with `(keeps slots)`, and
-`outstanding <n>`; `-` for none), and when the oldest finished task finished. JSON: `{"queues":
+`outstanding <n>`; `-` for none), and when the oldest finished task finished: exact while that
+task is in the live tables, else, once the queue's final tasks have moved to the history buckets,
+estimated to a bucket (the oldest bucket still held, less the queue's retention: a day's
+granularity at the default width, earlier when the oldest buckets hold none of the queue's tasks);
+`-` only for a queue with no finished task. JSON: `{"queues":
 [{"queue", "paused", "retention_ms", "default_max_attempts", "default_lease_ms", "default_retry",
 "flow": {"max_running", "max_running_per_key", "keep_slots", "keep_slots_per_key",
 "max_outstanding"}, "created_at", "updated_at", "counts": {"<state>": {"count", "capped"}},
@@ -360,14 +370,23 @@ Each page's cursor carries its filters: a page goes on only with the same ones (
 
 JSON: `{"tasks": [{"task_id", "queue", "task", "state",
 "version", "priority", "run_at", "enqueued_at", "started_at", "finished_at", "epoch", "failures",
-"max_attempts", "cancel_requested", "parent_id", "error_type"}], "next", "scanned", "capped"}`.
+"max_attempts", "losses", "cancel_requested", "parent_id", "error_type"}], "next", "scanned", "capped"}`
+(`losses`: lost leases, the recovery budget, never counted in `failures`).
 
 ### `tasks show <task-id>`
 
 One task: state, attempts used, times, idempotency key, its worker and lease, deadlines, its wait,
 parent, payload size (never the payload), result or error, its last 20 attempts, its checkpoints
-(counted to 1,000) and its audit entries. Exit 6 when it doesn't exist or retention deleted it.
-JSON: `{"task": {...}}`, as `ripresa_v1.task_detail` returns it.
+(counted to 1,000), the patches its run took (E11: their ids, up to 20 in the order taken, with a
+count, from `task_detail`, so every role that may call it sees them) and its audit entries. A quarantined task's state names its error's type (`quarantined: nondeterminism`), and a
+nondeterminism quarantine is rendered from its reason (contract, "Changing workflow code (E11)"):
+`diverged: at seq 4 the code ran step 'charge-cents'; the history has step 'charge'` (or `the
+handler returned`), with what to do: deploy code that replays the history (`ctx.patched` around the
+change, or the old version's handler), then resume the task, or cancel it. Exit 6 when it doesn't exist or retention deleted it.
+JSON: `{"task": {...}}`, as `ripresa_v1.task_detail` returns it. A task whose deletion retention
+has begun (a batch deleted part of its history and left its row for the next) shows `deleting:
+being deleted by retention; resume and rerun treat it as gone, and its attempts and checkpoints may
+be partial` (JSON: `"deleting": true`).
 
 For a task that looks stuck, it says why (E19's walkthrough, each case a test in
 e2e/tests/cli/walkthrough.e2e.ts): a lease that expired on the database clock (its worker stopped
@@ -434,7 +453,9 @@ JSON: `{"action", "dry_run", "tasks": [{"task_id", "state", "status"?}], "counts
 
 Resumes a quarantined, failed or cancelled task: ready now, keeping its checkpoints, with a fresh
 attempt budget. Exit 0 resumed, 7 not resumable (its state is shown), 6 not found. JSON:
-`{"task_id", "status": "resumed"|"not_resumable", "state"?}`.
+`{"task_id", "status": "resumed"|"not_resumable", "state"?}`. Resuming a task of a drained
+version (E11) is allowed, since it creates no task, and warns: only a worker that still registers
+that version runs it, and the drain reports `draining` again until it is gone.
 
 ### `tasks rerun <task-id> [--reason <text>] [--on-behalf-of <who>]`
 
@@ -480,6 +501,67 @@ from now, a quarantined one from where it stopped). Exit 0 done or already so, 6
 
 The next fire times (10 by default, at most 1,000) of a stored schedule, or of a definition as
 `put_schedule` takes it, storing nothing. JSON: `{"fire_times": [{"fire_at", "local_time"}]}`.
+
+### `versions [--queue <q>] [--live-ms <ms>]`
+
+The version inventory (E11; contract, "Changing workflow code (E11)"; docs/design/versioning.md,
+section 2.5): for each (queue, task, version) with live tasks or a drain, its tasks by state (ready,
+scheduled, sleeping, held, waiting, running, quarantined), the oldest (the lowest id), the live
+workers that register it and its drain, through `ripresa_v1.version_inventory`, a page of keys at a
+time until the keys and the running set are both read. Every field says what it knows: a capped count
+prints with `+`, an unknown one as `?`, a running count met only in the running set's later pages as
+a lower bound (`1+`), and an oldest that isn't proven as `≥ <time>`, which authorizes nothing (to
+retire a patch, `ripresa export --live` and `python -m ripresa replay`). A `stranded:` line names
+each version with live tasks and, proven by reading every live worker, no worker that registers it;
+`unknown` when there are more live workers than one call reads. Observer or administrator. JSON:
+`{"versions": [{"queue", "task", "version", "ready", "scheduled", "sleeping", "held", "waiting",
+"running", "quarantined", "capped", "oldest", "ready_since", "workers", "stranded", "drain",
+"running_seen"?}], "running_exact", "workers_exact", "complete"}`.
+
+### `versions drain`, `versions undrain` `<queue> <task> <version> [--reason <text>] [--on-behalf-of <who>]`
+
+`drain` stops new tasks of a version (`ripresa_v1.drain_version`): every enqueue, `enqueue_many`,
+spawn, schedule occurrence and `continue_as_new` into it raises `RP004` (the SDKs' `VersionDrained`),
+while workers of the version go on claiming its live tasks. `undrain` undoes it. Administrator,
+audited. Exit 0 draining (or already draining) and undrained, 7 undrain of a version that isn't
+draining. JSON: `{"queue", "task", "version", "status"}`.
+
+### `versions status <queue> <task> <version> [--wait] [--interval <ms>] [--timeout <s>]`
+
+A drain's state (`ripresa_v1.drain_status`, at READ COMMITTED, each call its own transaction):
+`settling` while a transaction that may have missed the drain is open (it names the backend's pid and
+its snapshot or xid, or a prepared transaction), `draining` while live tasks of the version remain
+(each state's yes or no), `empty` once none is left and no enqueue that missed the drain can still
+commit one. A call during which the drain is undone or redone raises 40001 and is made again at once.
+`--wait` polls (every second by default) until `empty`, printing each change, and says when the
+drain's generation changes between two calls (an undrain and a new drain). Administrator, on a
+primary. Exit 0 (with `--wait`, once empty), 6 not draining, 7 `--wait` timed out or the version was
+undrained meanwhile. JSON: `{"queue", "task", "version", "status": {"state", "generation", "live",
+"waiting_for", "schedules", "drained_at", "settled_at"}, "changes"?}`.
+
+### `export [--queue <q>] [--task <name>] [--version <n>] [--live|--finished|--all] [--ids <file>] [--limit <n>] [--no-results] [--snapshot task|whole] [--out <file>]`
+
+Writes tasks' recorded histories as export format 1 (docs/design/versioning.md, section 2.4), for
+`python -m ripresa replay`: a header line (`{"type": "export", "format": 1, "protocol": 1,
+"exported_at", "source_hash", "snapshot", "filter"}`), then each task's lines together, its task,
+attempts, checkpoints (patches first), children's rows and its `end` line with their counts. Live
+tasks by default (every state but the final three; `--finished`, `--all`), up to `--limit` tasks
+(10,000). Observer: **the file holds production data** (payloads, step values, messages and, without
+`--no-results`, results), and the CLI says so.
+
+Each task's lines come under one snapshot. The CLI reads pages in `REPEATABLE READ READ ONLY`
+transactions, committed at task boundaries, so a snapshot lives for the pages of at most one task that
+runs across calls (more than 32 MiB of history); it holds a task's lines until their `end` line (in
+memory up to 64 MiB, then in a temporary file). When a continuation fails (25000, 40001 from a hot
+standby's recovery conflict, a terminated backend), it rolls back, drops the task's lines and exports
+it again from its first line, at most three times; then it leaves the task out, names it, and exits
+7. With `--snapshot task` (the default) the file isn't one point in time: a task moving between
+states between two pages can be missed or met twice (the replay keeps the first complete copy).
+`--snapshot whole` keeps one transaction for the whole export, one point in time, holding back
+vacuum on a primary for its whole run; on a hot standby a recovery conflict can cancel it, and it
+stops (exit 7). The summary (tasks, lines, bytes, tasks left out, whether a page was capped) goes to
+stderr; with `--json`, which needs `--out`, to stdout as `{"file", "tasks", "lines", "bytes",
+"left_out", "incomplete", "page_capped", "limit_reached", "snapshot", "point_in_time"}`.
 
 ### `migrate [--dry-run] [--role <owner>] [--takeover] [--lock-wait-ms <ms>]`
 

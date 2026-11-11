@@ -15,7 +15,7 @@ $$;
 -- has its line only: its name would take a minimum share from every job before it.
 create function ripresa.tick_jobs() returns text[]
 language sql immutable
-as $$ select array['running', 'promote', 'schedules', 'deadlines', 'waits', 'cascade', 'flow', 'retention'] $$;
+as $$ select array['running', 'promote', 'schedules', 'deadlines', 'waits', 'cascade', 'flow', 'history', 'retention', 'buckets'] $$;
 
 -- Exception scopes every job is sure of in each tick, whatever the jobs before it used.
 create function ripresa.tick_min_share() returns int
@@ -57,8 +57,16 @@ declare
   v_next timestamptz;
 begin
   perform ripresa.check_int('max_ms', p_max_ms, 1, 60000);
+  -- The move's settings (history_move_out, 070_history.sql) are the engine's inside tick: a
+  -- caller's own reach none of the jobs' moves, whose slices tick_next hands their reservation.
+  perform set_config('ripresa.move_allowance', '', true), set_config('ripresa.move_hold', '', true),
+    set_config('ripresa.move_nowait', '', true);
   -- The budget is real elapsed time: it bounds tick's own work, and no task logic depends on it.
   v_end := clock_timestamp() + p_max_ms * interval '1 millisecond';
+  -- E17's seal (P2, step 2; 440_tick_buckets.sql) first, before any job writes: xact_barrier
+  -- takes its horizon in a READ COMMITTED transaction holding no xid. In any other tick it seals
+  -- nothing and its report says why; the next autocommit tick does it.
+  v_report := v_report || jsonb_build_object('seal', ripresa.tick_seal(v_now));
 
   -- The jobs, one line each; a new job adds its line here (contract section 8). A job runs after
   -- every job that can give it work, so its report's next_due_at is final: running schedules
@@ -79,8 +87,16 @@ begin
     ripresa.tick_cascade(v_now, v_end, ripresa.tick_subxacts_left(v_report)));
   v_report := ripresa.tick_add(v_report, 'flow',
     ripresa.tick_flow(v_now, v_end, ripresa.tick_subxacts_left(v_report)));
+  -- E17's history job (72, 445_tick_history.sql): the history final transitions left pending,
+  -- into their buckets, after every job that finishes tasks.
+  v_report := ripresa.tick_add(v_report, 'history',
+    ripresa.tick_history(v_now, v_end, ripresa.tick_subxacts_left(v_report)));
   v_report := ripresa.tick_add(v_report, 'retention',
     ripresa.tick_retention(v_now, v_end, ripresa.tick_subxacts_left(v_report)));
+  -- E17's bucket job (73, 440_tick_buckets.sql): closes the buckets whose end has passed and creates
+  -- buckets ahead within the cap, each attach in a scope of its own (in tick_jobs(), rule a).
+  v_report := ripresa.tick_add(v_report, 'buckets',
+    ripresa.tick_buckets(v_now, v_end, ripresa.tick_subxacts_left(v_report)));
   -- E18's metrics job (901_metrics_fold.sql) opens no scope, so it isn't in tick_jobs().
   v_report := ripresa.tick_add(v_report, 'metrics',
     ripresa.tick_metrics(v_now, v_end, ripresa.tick_subxacts_left(v_report)));

@@ -149,6 +149,9 @@ export interface TaskRow {
   readonly failures: number;
   readonly max_attempts: number;
   readonly cancel_requested: boolean;
+  /** Lost leases, the recovery budget (revised OI-14): never counted in failures. */
+  readonly losses: number;
+  readonly max_losses: number;
 }
 
 /** Every effect a task recorded, in recording order, in every phase. */
@@ -211,7 +214,7 @@ export async function taskState(db: TestDb, taskId: string): Promise<string> {
 /** Attempts of a task in epoch order: outcome and epoch. */
 export async function attempts(db: TestDb, taskId: string): Promise<Array<{ epoch: number; outcome: string }>> {
   return db.query<{ epoch: number; outcome: string }>(
-    'select epoch::int as epoch, outcome from ripresa.attempts where task_id = $1 order by epoch',
+    'select epoch::int as epoch, outcome from ripresa_test.attempts where task_id = $1 order by epoch',
     [taskId],
   );
 }

@@ -58,6 +58,27 @@ test.describe('the schedules batch bound', () => {
     expect({ schedules, tasks, wrong }).toEqual({ schedules: 100, tasks: 1000, wrong: 0 });
   });
 
+  test("each occurrence's key row is written once: one insert, no update, so no dead version a fire", async ({ db }) => {
+    const s = await Scheduler.open(db, T0);
+    await hundredMissingTen(s, { missed: 'catch_up', catch_up_max: 10 });
+    await s.e.query('begin');
+    const report = (await s.e.tick(60_000)).report.schedules as unknown as Report;
+    // This transaction's own writes to the reservations, nothing else writes them here.
+    const writes = await s.e.one<{ ins: number; upd: number; del: number }>(
+      `select n_tup_ins::int as ins, n_tup_upd::int as upd, n_tup_del::int as del
+         from pg_stat_xact_all_tables where relid = 'ripresa.idempotency_keys'::regclass`,
+    );
+    await s.e.query('commit');
+    expect(report.fired).toBeGreaterThan(0);
+    expect(writes).toEqual({ ins: report.fired, upd: 0, del: 0 });
+    // Each reservation points to its occurrence.
+    const stray = await s.e.one<{ n: number }>(
+      `select count(*)::int as n from ripresa.idempotency_keys as k
+        where k.key like 'ripresa:schedule:%' and not exists (select 1 from ripresa.tasks as t where t.id = k.task_id and t.idempotency_key = k.key)`,
+    );
+    expect(stray.n).toBe(0);
+  });
+
   test('with every schedule on missed: latest, the same 100 fit in one batch of 400 rows', async ({ db }) => {
     const s = await Scheduler.open(db, T0);
     await hundredMissingTen(s, { missed: 'latest' });

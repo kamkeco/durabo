@@ -164,6 +164,12 @@ export function continueAsNew(r: Runner, l: Lease, payload: unknown, options: Re
  * The retention guard still decides whether the task row goes.
  */
 export async function deleteTask(r: Runner, taskId: string): Promise<void> {
+  // A finished task has moved to its bucket (E17's history layout): purge deletes it there with its
+  // history, under the same keep rule and guard.
+  if ((await r.query('select 1 from ripresa.tasks where id = $1', [taskId])).length === 0) {
+    await r.query("select * from ripresa_v1.purge(array[$1]::uuid[], 'test')", [taskId]);
+    return;
+  }
   for (const table of ['checkpoints', 'attempts', 'messages', 'wait_results']) {
     await r.query(`delete from ripresa.${table} where task_id = $1`, [taskId]);
   }
@@ -173,7 +179,7 @@ export async function deleteTask(r: Runner, taskId: string): Promise<void> {
 /** The checkpoint stored for seq, or undefined. */
 export async function checkpointAt(r: Runner, taskId: string, seq: number) {
   const rows = await r.query<{ kind: string; name: string; value: unknown }>(
-    'select kind, name, value from ripresa.checkpoints where task_id = $1 and seq = $2',
+    'select kind, name, value from ripresa_test.checkpoints where task_id = $1 and seq = $2',
     [taskId, seq],
   );
   return rows[0];
@@ -224,7 +230,7 @@ export async function waitRow(r: Runner, taskId: string) {
 /** Payloads still queued in a task's mailbox, oldest first. */
 export async function mailbox(r: Runner, taskId: string, topic?: string) {
   const rows = await r.query<{ payload: unknown }>(
-    'select payload from ripresa.messages where task_id = $1 and ($2::text is null or topic = $2) order by topic, position',
+    'select payload from ripresa_test.messages where task_id = $1 and ($2::text is null or topic = $2) order by topic, position',
     [taskId, topic ?? null],
   );
   return rows.map((row) => row.payload);

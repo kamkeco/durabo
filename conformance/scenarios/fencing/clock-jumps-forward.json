@@ -95,13 +95,6 @@
       "runner": "A"
     },
     {
-      "do": "advance_clock",
-      "ms": 600000
-    },
-    {
-      "do": "tick"
-    },
-    {
       "do": "await_state",
       "task": "t1",
       "state": "succeeded"

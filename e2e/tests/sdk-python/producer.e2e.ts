@@ -185,7 +185,7 @@ test.describe('python sdk: producers', () => {
     const rows = await db.query<{ id: string; start_ms: number | null; total_ms: number | null; run_ms: string | null; progress_ms: string | null }>(
       `select id, (extract(epoch from start_deadline_at - run_at) * 1000)::int as start_ms,
               (extract(epoch from total_deadline_at - enqueued_at) * 1000)::int as total_ms, run_ms, progress_ms
-         from ripresa.tasks where id = any($1::uuid[])`,
+         from ripresa_test.tasks where id = any($1::uuid[])`,
       [Object.values(ids)],
     );
     const by = Object.fromEntries(Object.entries(ids).map(([key, id]) => [key, rows.find((r) => r.id === id)]));
@@ -210,6 +210,8 @@ test.describe('python sdk: producers', () => {
       timeout: true,
       cancel: 'cancelled',
       cancelled_state: 'cancelled',
+      // TaskInfo reports the recovery budget beside the attempts (revised OI-14).
+      counters: { failures: 0, max_attempts: 5, losses: 0, max_losses: 10 },
       result_after_cancel: 'TaskCancelled',
     });
   });

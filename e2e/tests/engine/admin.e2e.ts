@@ -70,6 +70,8 @@ test.describe('idempotency keys', () => {
     expect(await enqueue('q', 'order-1', 4)).toEqual({ task_id: first.task_id, created: false });
   });
 
+  // E17 B3: finished tasks leave by the row-delete cursor once a retention fence covers them: the
+  // first tick past their expiry publishes the fence, the next one's seal settles it and deletes.
   test("the reservation outlives the task's history by the queue's retention", async ({ db }) => {
     const e = await Engine.open(db);
     await e.putQueue('q', { retention_ms: 10_000 });
@@ -81,6 +83,7 @@ test.describe('idempotency keys', () => {
     expect(await e.complete(await e.claimOne(), 'done')).toBe('ok');
 
     await e.advance(10_000);
+    expect((await e.tick()).report.retention).toMatchObject({ fence_published: true, deleted: 0 });
     expect((await e.tick()).report.retention).toMatchObject({ deleted: 1 });
     expect(await e.query('select * from ripresa_v1.task($1)', [first.task_id])).toHaveLength(0);
     // The history is gone, the key is still reserved.
@@ -106,6 +109,7 @@ test.describe('idempotency keys', () => {
     const first = await enqueue();
     expect(await e.complete(await e.claimOne(), 'done')).toBe('ok');
     await e.advance(1000);
+    expect((await e.tick()).report.retention).toMatchObject({ fence_published: true, deleted: 0 });
     expect((await e.tick()).report.retention).toMatchObject({ deleted: 1 });
     await e.advance(1000);
     const keyed = () =>
@@ -174,6 +178,7 @@ test.describe('idempotency keys', () => {
     const first = await enqueue();
     expect(await e.complete(await e.claimOne(), 'done')).toBe('ok');
     await e.advance(1000);
+    expect((await e.tick()).report.retention).toMatchObject({ fence_published: true, deleted: 0 });
     expect((await e.tick()).report.retention).toMatchObject({ deleted: 1 });
 
     // Then on the database's real clock, the reservation is still live, and a holder locks it.

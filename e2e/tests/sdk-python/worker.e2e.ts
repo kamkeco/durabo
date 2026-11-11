@@ -64,9 +64,10 @@ test.describe('python sdk: worker', () => {
     await workers.find((w) => w.pid === yStart.pid)?.kill();
     const killedAt = await dbNow(db);
     // The survivor is busy with X and never idles, so only its once-a-second tick can reap Y.
-    await expect.poll(async () => (await taskRow(db, y)).failures, { timeout: 6_000 }).toBe(1);
+    // The lost lease is charged to the recovery budget (revised OI-14), and retried at once.
+    await expect.poll(async () => (await taskRow(db, y)).losses, { timeout: 6_000 }).toBe(1);
     expect(seconds(killedAt, await dbNow(db))).toBeLessThanOrEqual(3.5);
-    expect(await taskRow(db, y)).toMatchObject({ state: 'ready', failures: 1 });
+    expect(await taskRow(db, y)).toMatchObject({ state: 'ready', failures: 0, losses: 1 });
     expect(await taskState(db, x)).toBe('running');
   });
 
@@ -78,7 +79,7 @@ test.describe('python sdk: worker', () => {
     expect(await first.terminate({ timeoutMs: 10_000 })).toMatchObject({ code: 0, forced: false });
     expect(first.output()).toMatch(/released for another worker/);
     expect(await taskRow(db, id)).toMatchObject({ state: 'ready', failures: 0 });
-    const attempts = await db.query<{ outcome: string }>('select outcome from ripresa.attempts where task_id = $1', [id]);
+    const attempts = await db.query<{ outcome: string }>('select outcome from ripresa_test.attempts where task_id = $1', [id]);
     expect(attempts).toEqual([{ outcome: 'released' }]);
 
     // max_attempts is 1: had the release counted as a failure, the task couldn't run again.

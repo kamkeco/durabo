@@ -157,6 +157,7 @@ function has_type_privilege   whether a role may use a type
 function pg_has_role          whether a role is a member of another (E19's role_map: is the caller mapped; migrate_lock: is the lock holder's login role a member of the owner, 971_migrate_lock.sql; migration_grants_touched: which roles the owner can become, 973_migrate_steps.sql)
 function has_parameter_privilege whether a role may set a server parameter (973_migrate_steps.sql: whether the owner, or a role it can become, could turn track_counts off)
 function pg_describe_object   an object's kind and qualified name, from its catalog's OID and its own (960_roles.sql's owner_check: names each object another role owns); it reads only that object's catalog rows
+function pg_get_expr          a column default's text, deparsed from the node tree pg_attrdef stores (070_history.sql's history_mirror: a finished twin's copy of its live table's columns); it runs nothing and reads no row
 
 # Which cluster, database and installation a connection reaches (700_transactions.sql's
 # engine_database, E08), so an SDK refuses a transactional step on a connection to another database.
@@ -167,11 +168,17 @@ function pg_control_system    the cluster's identity from its control file (syst
 # checkpoint is written only in the transaction the SDK began for the step's SQL.
 function pg_current_xact_id   the id of the session's top-level transaction, assigned if it has none yet; it takes no argument
 
-# The allocation barrier (855_drains.sql's xact_barrier, E11): which xids and snapshots the other
-# sessions of this database hold, from pg_stat_activity and pg_prepared_xacts, views any role reads.
+# The allocation barrier (855_drains.sql's xact_barrier, E11) and the metrics fold's seal (901's
+# metric_running_xids): which xids and snapshots the other sessions of this database hold, from the
+# functions under pg_stat_activity and pg_prepared_xacts (views any role reads), filtered by this
+# database's oid (ripresa.database_oid()) so that no plan reads pg_database.
+function pg_stat_get_activity the backends' status entries (pid, database oid, xid, xmin, type), all or the one of a given pid, as pg_stat_activity shows them to the caller; it runs no SQL and reads no relation
+function pg_prepared_xact     the prepared transactions (xid, gid, owner and database oids), as pg_prepared_xacts shows them; it takes no argument and reads no relation
 function age                  how many xids an xid is older than the current one (or the interval since a timestamp); it computes from its argument alone
 function xid                  the 32-bit xid of an xid8, compared through age() with the activity views' xids
 function pg_current_xact_id_if_assigned the id of the session's top-level transaction, or null when it has none; it takes no argument and assigns nothing
+
+function row_number           a row's position in its window (860_inventory.sql: which entry of a counted range is the one more that says it goes on; E18's demand: the ordinal of a row in its due walks); it computes from no other row's values
 function pg_is_in_recovery    whether the server is a hot standby, where drain_status refuses (25006): a standby assigns no xid for a horizon and sees its own sessions, not the primary's; it takes no argument
 
 # The drain signal (855_drains.sql, E11): the owner's own sequence, named by a constant, never by input.
@@ -191,6 +198,7 @@ writer ripresa.resolve_wait       a resolver: send_to locks the waiting task FOR
 writer ripresa.tasks_wait_trigger a cancellation's outcome, fired by the UPDATE of the task's state, which holds its row (500_waits.sql)
 writer ripresa.time_out_waits     tick's wait timeouts, on the batch tick_waits locked FOR NO KEY UPDATE SKIP LOCKED (530_wait_jobs.sql)
 writer ripresa_v1.patched         its own negative seqs only, under lock_lease (850_patches.sql)
+writer ripresa.history_members_back resume's move back of a finished task's checkpoints, under the finished row's FOR UPDATE that history_locate took first; the task isn't live until resume's update commits (070_history.sql, written by history_compile)
 
 # This transaction's own counts of the rows it wrote in a relation, by OID, from the backend's
 # pending statistics (973_migrate_steps.sql's migration_grants_touched, E17): whether a batch run may
@@ -205,9 +213,15 @@ function lpad                 pads text on the left to a length (cli_uuid_at: tw
 function to_hex               an integer's hexadecimal text (cli_uuid_at: the milliseconds of a UUIDv7 prefix)
 function jsonb_strip_nulls    a JSON object without its null members (list_tasks: only the filters given go in the cursor)
 
+
+# Rate limits (E09, 780_flow_rates.sql, docs/design/rate-limits.md section 1): the bucket's exact
+# numeric arithmetic, each on numbers the engine computed, never on input text.
+function div                  numeric's exact integer quotient: the emission interval's ceiling, a debt's count of intervals, whole hours of a time
+function mod                  numeric's exact remainder beside div: whether the ceiling rounds up
+function ceil                 a next token time rounded up to the microsecond, never before the token
+
 # The fold in rounds and the reads of the counts (E18, 901_metrics_fold.sql, 905_metrics_read.sql).
 function pg_current_snapshot  the statement's snapshot (the round's seal, S_r); it takes no argument
 function pg_visible_in_snapshot whether a transaction id is visible in a stored snapshot: computes from its two arguments alone
 function width_bucket         a latency's histogram bucket among the 16 fixed boundaries: computes from its arguments alone
 function split_part           a field of a totals key (e:<from>:<to>:<op>:<cause>), from its text alone
-function row_number           the ordinal of a row in demand's due walks, over no other row's values

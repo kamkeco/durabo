@@ -5,6 +5,7 @@
       "state": "succeeded",
       "epoch": 1,
       "failures": 0,
+      "losses": 0,
       "payload": null,
       "result": {"debit":{"balance":90}},
       "error": null,

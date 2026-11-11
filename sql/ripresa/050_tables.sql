@@ -10,6 +10,9 @@ create table ripresa.queues (
     check (retention_ms between 0 and 3153600000000),
   default_max_attempts int not null default 5
     check (default_max_attempts between 1 and 1000),
+  -- The recovery budget a task gets at enqueue (revised OI-14): how many lost leases it survives.
+  default_max_losses int not null default 10
+    check (default_max_losses between 1 and 1000),
   default_retry jsonb not null
     default '{"kind": "exponential", "base_ms": 1000, "factor": 2, "max_ms": 300000, "jitter": 0.1}',
   default_lease_ms int not null default 30000
@@ -72,8 +75,15 @@ create table ripresa.tasks (
   retry jsonb not null,
   -- Claims so far: the fencing token.
   epoch bigint not null default 0 check (epoch >= 0),
-  -- Failed attempts and lost leases: the only things that use up attempts.
+  -- Failed attempts since the last reset: the only thing that uses up attempts (max_attempts).
   failures int not null default 0 check (failures >= 0),
+  -- The recovery budget (revised OI-14): lost leases since the last reset, against max_losses,
+  -- snapshotted at enqueue from the queue's default_max_losses. A lost lease is never a failure.
+  losses int not null default 0 check (losses >= 0),
+  max_losses int not null default 10 check (max_losses between 1 and 1000),
+  -- The epoch at the last reset of both counters (resume, continue_as_new; 0 before any): failures
+  -- and losses count the failed and lost attempts above it (I5).
+  reset_epoch bigint not null default 0 check (reset_epoch >= 0),
   -- The run: 1 for a new task, one more at each continue_as_new, which starts a fresh history.
   -- Nothing else changes it (retries, lost leases and resume keep it). The claim returns it, so an
   -- SDK's idempotency keys tell the runs apart (contract section 6).
@@ -114,6 +124,14 @@ create table ripresa.tasks (
   -- lease holder hasn't (contract section 2, enforce cancel). Set once by cancel, cleared by a claim.
   cancel_requested_at timestamptz,
   cancel_lease_ms int,
+  -- E17 (P3): the task is final and some of its history is still in the live tables, left for
+  -- tick's job 72 by the final transition's bound. Set on the finished row, never on a live one.
+  history_pending boolean not null default false,
+  -- The task's current administrative event (E18, explain): the audit row of the last cancel or
+  -- resume of it, written by that call under the task's row lock in the same transaction as the
+  -- row, so the last one to take the lock is the current one whatever the audit's times, and a
+  -- rollback takes both back. NULL before any. No foreign key: audit rows outlive their task.
+  audit_id uuid,
   -- The claim order of a ready task. Every transition that sets run_at, enqueued_at or priority
   -- places the task, without knowing about the ready index.
   claim_rank timestamptz not null
@@ -133,7 +151,9 @@ create table ripresa.tasks (
 --   row moves to another page, so roughly F% of renewals stop being HOT.
 -- Hence a narrow row and the lowest fillfactor: 15 rows a page, a few pages for 1,000 leases.
 create table ripresa.leases (
-  task_id uuid primary key references ripresa.tasks (id) on delete cascade,
+  -- No foreign key to ripresa.tasks (E17, P1): a final task leaves that table with its history, and
+  -- every writer of a table that names a task locks the task's row first.
+  task_id uuid primary key,
   expires_at timestamptz not null,
   -- The length the last claim or renewal granted: "one lease" for tick's enforced cancellation
   -- (contract section 2).
@@ -161,7 +181,7 @@ create index tasks_quarantined on ripresa.tasks (queue, id) where state = 'quara
 
 -- One row per claim.
 create table ripresa.attempts (
-  task_id uuid not null references ripresa.tasks (id) on delete cascade,
+  task_id uuid not null,
   epoch bigint not null,
   worker_id uuid not null,
   started_at timestamptz not null,
@@ -170,12 +190,15 @@ create table ripresa.attempts (
     'running', 'succeeded', 'failed', 'lost', 'released', 'suspended', 'waiting',
     'cancelled', 'quarantined')),
   error jsonb,
+  -- The row's stored size as the value profile measures it (E17: the move's bounds), recorded when
+  -- the row is written.
+  stored_size int not null generated always as (coalesce(octet_length(error::text), 0)) stored,
   primary key (task_id, epoch)
 );
 
 -- Durable operations, by sequence number. The first write for a seq wins.
 create table ripresa.checkpoints (
-  task_id uuid not null references ripresa.tasks (id) on delete cascade,
+  task_id uuid not null,
   seq int not null check (seq >= 0),
   kind text not null check (kind in (
     'step', 'sleep', 'wait', 'spawn', 'send', 'receive', 'patch', 'transaction')),
@@ -183,6 +206,8 @@ create table ripresa.checkpoints (
   value jsonb not null,
   epoch bigint not null,
   created_at timestamptz not null,
+  -- The row's stored size as the value profile measures it (E17: the move's bounds).
+  stored_size int not null generated always as (octet_length(value::text)) stored,
   primary key (task_id, seq)
 );
 
@@ -194,6 +219,10 @@ create table ripresa.idempotency_keys (
   task_id uuid not null,
   created_at timestamptz not null,
   expires_at timestamptz,
+  -- E17 (C): the bucket the task went to at its final transition, which a keep-move updates; the
+  -- reservation lives until that bucket is dropped plus the key's retention. NULL while the task is
+  -- live.
+  bucket bigint,
   primary key (queue, key)
 );
 create index idempotency_keys_task on ripresa.idempotency_keys (task_id);

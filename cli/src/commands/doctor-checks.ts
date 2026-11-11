@@ -261,6 +261,8 @@ interface HealthWorker {
   readonly sdk: string | null;
   readonly last_seen_at: string;
   readonly seen_ms_ago: number;
+  /** A stale registration's: when retention deletes it (a week after last_seen_at, at its first call after). */
+  readonly deleted_at?: string;
 }
 interface HealthSet {
   readonly count: number;
@@ -277,7 +279,7 @@ export async function checkWorkers(db: Db, f: Facts): Promise<CheckResult> {
     'select ripresa_v1.worker_health($1, $2, 10) as h', [LIVE_MS, STALE_MS])).h;
   const n = (c: { count: number; capped: boolean }) => `${int(c.count)}${c.capped ? '+' : ''}`;
   const who = (w: HealthWorker) => `worker ${w.worker_id}${w.host ? ` on ${w.host}` : ''}${w.pid !== null ? ` (pid ${w.pid})` : ''}${w.sdk ? `, ${w.sdk}` : ''}, last seen ${duration(w.seen_ms_ago)} ago`;
-  const list = (s: HealthSet, kind: string) => [...s.workers.map((w) => `${kind}: ${who(w)}`), ...(s.count > s.workers.length ? [`${kind}: ${n({ count: s.count - s.workers.length, capped: s.capped })} more`] : [])];
+  const list = (s: HealthSet, kind: string) => [...s.workers.map((w) => `${kind}: ${who(w)}${w.deleted_at ? `; retention deletes it from ${time(w.deleted_at)}` : ''}`), ...(s.count > s.workers.length ? [`${kind}: ${n({ count: s.count - s.workers.length, capped: s.capped })} more`] : [])];
   // Draining is counted among the live workers read: with more live than that and none of them
   // draining, whether one beyond is draining is unknown, never "none" (CLI Astra review 3, S11).
   const unknown = h.draining.capped && h.draining.count === 0;
@@ -295,7 +297,9 @@ export async function checkWorkers(db: Db, f: Facts): Promise<CheckResult> {
     h.silent.count > 0 ? `a silent worker stopped heartbeating: it hangs, was stopped without draining, or can't reach the database; check its process on its host and restart it if it hangs. Its leases run out and tick takes its tasks back (see tick); after ${duration(STALE_MS)} it counts as stale` : '',
     h.draining.count > 0 ? 'a draining worker claims nothing more and exits once its running tasks finish: nothing to do unless it stays draining, when one of its tasks may not be ending (`ripresa tasks list --state running`)' : '',
     unknown ? 'more workers are live than one call reads: `ripresa workers --all` pages through every registration by worker id, and its STATE column shows the draining ones' : '',
-    h.stale.count > 0 ? `a stale registration is what an exited process left: claims never read it, so it costs only its row; to remove them, as the engine's owner: delete from ripresa.workers where last_seen_at < now() - interval '1 hour' (a worker still alive registers again at its next heartbeat)` : '',
+    // Retention deletes registrations a week after they were last seen (ws/tick-jobs rounds 4 to 6,
+    // 430_tick_retention.sql), so there's nothing for the owner to delete (CLI slice 8, item 4).
+    h.stale.count > 0 ? `a stale registration is what an exited process left: claims never read it, so it costs only its row, and tick's retention deletes it a week after it was last seen, at its first call after${h.stale.workers[0]?.deleted_at ? ` (the oldest from ${time(h.stale.workers[0].deleted_at)})` : ''}, while tick runs (see tick); nothing to do, and a worker still alive registers again at its next heartbeat` : '',
   ].filter(Boolean).join('; ');
   return result('workers', 'warn', `${n(h.live)} live; ${what.join(', ')}`, details, fixes);
 }
@@ -393,30 +397,48 @@ export async function checkQuarantine(db: Db, f: Facts): Promise<CheckResult> {
 export async function checkVersions(db: Db, f: Facts): Promise<CheckResult> {
   if (!f.engine) return result('versions', 'skip', SKIP_ENGINE);
   if (!f.reads) return result('versions', 'skip', SKIP_READS);
-  type Version = { queue: string; task: string; version: number; ready: number; capped: boolean; oldest_run_at: string; workers: number };
+  // E11: the version inventory, every live state (a version with only sleeping or waiting tasks needs
+  // its workers as much as one with ready tasks), with stranded proven or unknown (version_inventory).
+  type Version = {
+    queue: string; task: string; version: number; ready: number; scheduled: number; sleeping: number; held: number; waiting: number;
+    running: number | null; quarantined: number; capped: string[]; oldest: { enqueued_at: string | null; exact: boolean } | null;
+    workers: number; stranded: boolean | null;
+  };
+  type Page = { versions: Version[]; next: unknown; running_exact: boolean; workers_exact: boolean };
   // Pages of routing keys, each within the call's budget: ten at most.
   const rows: Version[] = [];
   let after: unknown = null;
-  let workersCapped = false;
+  let workersExact = true;
   for (let page = 0; page < 10; page++) {
-    const p: { versions: Version[]; next: unknown; workers_capped: boolean } = (await db.one<{ page: { versions: Version[]; next: unknown; workers_capped: boolean } }>(
-      'select ripresa_v1.ready_versions($1, 1000, $2::jsonb) as page', [LIVE_MS, after === null ? null : JSON.stringify(after)])).page;
+    const p: Page = (await db.one<{ page: Page }>('select ripresa_v1.version_inventory(null, $1, $2::jsonb, 100) as page', [
+      LIVE_MS, after === null ? null : JSON.stringify(after),
+    ])).page;
     rows.push(...p.versions);
-    workersCapped ||= p.workers_capped;
+    workersExact &&= p.workers_exact;
     after = p.next;
     if (after === null) break;
   }
   const keys = `${int(rows.length)}${after === null ? '' : '+'} routing key(s)`;
   const unread = after === null ? [] : [`checked the first ${int(rows.length)} routing keys (ten pages); more remain`];
-  const stranded = rows.filter((r) => r.workers === 0);
-  if (rows.length === 0) return result('versions', 'ok', 'no ready tasks');
-  if (stranded.length === 0) return result('versions', 'ok', `every version with ready tasks has a live worker (${keys})`, unread);
-  const details = [...stranded.slice(0, 10).map((r) => `queue ${r.queue}: ${r.task}@${r.version}, ${int(r.ready)}${r.capped ? '+' : ''} ready since ${time(r.oldest_run_at)}`), ...unread];
-  const fix = 'start workers that register these tasks at these versions on these queues (`ripresa workers` shows what each live worker serves), or resume the code that had them';
-  if (workersCapped) {
-    return result('versions', 'warn', `${stranded.length} version(s) have ready tasks and no live worker among the 5,000 one call reads; there are more live workers`, details, fix);
+  const live = (r: Version): string => {
+    const parts = (['ready', 'scheduled', 'sleeping', 'held', 'waiting'] as const).filter((s) => r[s] > 0).map((s) => `${int(r[s])}${r.capped.includes(s) ? '+' : ''} ${s}`);
+    if (r.running !== null && r.running > 0) parts.push(`${int(r.running)} running`);
+    return parts.join(', ') || 'live tasks';
+  };
+  const since = (r: Version): string => (r.oldest === null ? '' : `, the oldest enqueued ${r.oldest.exact ? '' : '≥ '}${time(r.oldest.enqueued_at)}`);
+  const stranded = rows.filter((r) => r.stranded === true);
+  const unknown = rows.filter((r) => r.stranded === null && r.workers === 0);
+  if (rows.length === 0) return result('versions', 'ok', 'no live tasks');
+  const fix = 'start workers that register these tasks at these versions on these queues (`ripresa workers` shows what each live worker serves), or deploy the code that had them; `ripresa versions` shows every version';
+  if (stranded.length > 0) {
+    const details = [...stranded.slice(0, 10).map((r) => `queue ${r.queue}: ${r.task}@${r.version}, ${live(r)}${since(r)}`), ...unread];
+    return result('versions', 'problem', `${stranded.length} version(s) have live tasks and no live worker to run them`, details, fix);
   }
-  return result('versions', 'problem', `${stranded.length} version(s) have ready tasks and no live worker to claim them`, details, fix);
+  if (unknown.length > 0 && !workersExact) {
+    const details = [...unknown.slice(0, 10).map((r) => `queue ${r.queue}: ${r.task}@${r.version}, ${live(r)}${since(r)}`), ...unread];
+    return result('versions', 'warn', `${unknown.length} version(s) have live tasks and no live worker among the 2,500 one call reads; there are more live workers`, details, fix);
+  }
+  return result('versions', 'ok', `every version with live tasks has a live worker (${keys})`, unread);
 }
 
 export async function checkRetention(db: Db, f: Facts): Promise<CheckResult> {
@@ -440,9 +462,15 @@ export async function checkRetention(db: Db, f: Facts): Promise<CheckResult> {
     ...queues.map((q) => `queue ${q.queue}: finished tasks kept ${q.retention_ms === 0 ? 'not at all' : duration(q.retention_ms)}`),
   ];
   if (behind.length > 0) {
+    // E17: a head past the settled retention fence waits for the backend maintenance_lag names
+    // (430_tick_retention.sql, retention_fence_text): a long transaction, or an old snapshot.
+    const fenced = behind.some((l) => l.item.includes('held by the retention fence'));
     return result('retention', 'problem', `retention is ${duration((behind[0] as (typeof behind)[number]).lag_ms)} behind: finished tasks outlive their queue's retention`,
       [...behind.map((l) => `oldest past retention: ${l.item}, due ${time(l.due_at)}`), ...details],
-      'tick runs retention: make sure it is called (see tick); with a huge backlog of finished tasks, call tick more often or with a larger p_max_ms');
+      [
+        fenced ? 'the retention fence deletes nothing until every transaction and snapshot older than its publication has ended: end the backend it names (its transaction, or the session holding the snapshot), as its owner or a superuser: select pg_terminate_backend(<pid>); without pg_read_all_stats the engine\'s owner can\'t tell autovacuum workers apart and waits for them too (a backend whose type isn\'t visible): grant it to the owner, as a superuser: GRANT pg_read_all_stats TO <owner>' : '',
+        'tick runs retention: make sure it is called (see tick); with a huge backlog of finished tasks, call tick more often or with a larger p_max_ms',
+      ].filter(Boolean).join('; '));
   }
   const none = queues.filter((q) => q.retention_ms === 0);
   const long = queues.filter((q) => q.retention_ms > 90 * 86_400_000);
@@ -453,7 +481,7 @@ export async function checkRetention(db: Db, f: Facts): Promise<CheckResult> {
       long.length ? `${long.map((q) => q.queue).join(', ')} keep${long.length === 1 ? 's' : ''} finished tasks over 90 days: the history grows with the workload` : '',
     ].filter(Boolean).join('; ');
     const fixes = [
-      blind.length ? 'see why retention sets them aside, as the engine\'s owner: select task_id, reason, until, streak, message from ripresa.tick_deferrals where job = 4 order by until limit 20 (a task whose history or reservation another transaction holds goes once it is released, tick retrying it at until)' : '',
+      blind.length ? 'see why retention sets them aside, as the engine\'s owner: select task_id, recheck_at, backoff_ms from ripresa.retention_deferred order by recheck_at, task_id limit 20 (a task whose history or reservation another transaction holds goes once it is released, tick retrying it at recheck_at; one the keep rule keeps is asked again after backoff_ms; a failing one is in ripresa.maintenance_errors)' : '',
       none.length || long.length ? 'set each queue\'s retention_ms to how long producers need results, as an administrator: ripresa queues set <queue> retention_ms=604800000 (7 days)' : '',
     ].filter(Boolean).join('; ');
     return result('retention', 'warn', what, details, fixes);

@@ -25,7 +25,7 @@ test.describe('python sdk: database errors are stored as DatabaseError (section 
       const worker = await python.worker(debug ? [...WORKER, '--debug-values'] : WORKER);
       const id = await enqueue(db, 'tx', 'tx_unique', { raise: true }, { max_attempts: 1 });
       await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toMatch(/^(succeeded|failed|cancelled|quarantined)$/);
-      expect(await db.query('select seq, kind, name, value from ripresa.checkpoints where task_id = $1 order by seq', [id])).toEqual([
+      expect(await db.query('select seq, kind, name, value from ripresa_test.checkpoints where task_id = $1 order by seq', [id])).toEqual([
         { seq: 0, kind: 'step', name: 'step', value: { error: STORED } },
         { seq: 1, kind: 'transaction', name: 'transaction', value: { error: STORED } },
         { seq: 2, kind: 'step', name: 'decode', value: { error: DECODED } },

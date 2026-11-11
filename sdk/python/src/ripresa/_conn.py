@@ -147,8 +147,36 @@ def connect_kwargs(dsn: str, limits: Limits, application_name: str) -> dict[str,
 _handler: logging.Handler | None = None
 
 
-def enable_logging(level: int | str = logging.INFO) -> None:
-    """Sends Ripresa's log records to stderr at ``level``, with timestamps.
+RECORD_FIELDS = (
+    "ripresa_task_id", "ripresa_epoch", "ripresa_queue", "ripresa_task", "ripresa_version", "ripresa_worker_id",
+    "otelTraceID", "otelSpanID", "otelTraceSampled",
+)  # fmt: skip
+"""The attributes Ripresa's records carry (docs/design/observability.md, 2.7), when they have them."""
+
+
+class JsonLines(logging.Formatter):
+    """One JSON object a line: time, level, logger, message, Ripresa's attributes (``RECORD_FIELDS``)
+    and the exception's text when the record has one."""
+
+    def format(self, record: logging.LogRecord) -> str:
+        out: dict[str, object] = {
+            "time": self.formatTime(record),
+            "level": record.levelname,
+            "logger": record.name,
+            "message": record.getMessage(),
+        }
+        for key in RECORD_FIELDS:
+            if hasattr(record, key):
+                out[key] = getattr(record, key)
+        if record.exc_info:
+            out["exception"] = self.formatException(record.exc_info)
+        return json.dumps(out, default=str)
+
+
+def enable_logging(level: int | str = logging.INFO, *, json: bool = False) -> None:
+    """Sends Ripresa's log records to stderr at ``level``, with timestamps; with ``json``, one JSON
+    object a line, with the task's and the worker's ids and the trace's (``JsonLines``), for a
+    deployment without a log library.
 
     Without it, warnings and errors (lost leases, retries, quarantines, reconnections) still reach
     stderr through Python's last-resort handler unless the application configures logging.
@@ -156,6 +184,6 @@ def enable_logging(level: int | str = logging.INFO) -> None:
     global _handler
     if _handler is None:
         _handler = logging.StreamHandler()
-        _handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
         log.addHandler(_handler)
+    _handler.setFormatter(JsonLines() if json else logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
     log.setLevel(level)

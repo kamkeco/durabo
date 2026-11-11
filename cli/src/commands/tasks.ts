@@ -3,6 +3,8 @@
 
 import type { CommandSpec, FlagSpec } from '../args.ts';
 import type { Ctx } from '../context.ts';
+import { warn } from '../warnings.ts';
+import { drainOf } from './versions.ts';
 
 /** A reservation of the key tasks find looks for, with its task (null once retention deleted it). */
 interface Found {
@@ -255,6 +257,8 @@ interface TaskDetail extends TaskItem {
   /** On the database clock; null without a lease. */
   readonly lease_expired: boolean | null;
   readonly queue_paused: boolean | null;
+  /** Retention has begun deleting the task (ws/tick-jobs round 4, B4-R3): resume and rerun treat it as gone. */
+  readonly deleting: boolean;
   /** A scheduled task's sleep: its last checkpoint. */
   readonly sleep: { name: string; seq: number; wake_at: string } | null;
   readonly cancel_requested_at: string | null;
@@ -270,7 +274,43 @@ interface TaskDetail extends TaskItem {
   readonly wait: { kind: string; name: string; topic: string | null; children: number | null; child_ids: string[] | null; mode: string | null; deadline_at: string | null; since: string } | null;
   readonly attempts: Attempt[];
   readonly checkpoints: { count: number; capped: boolean };
+  /** The patches the run took (E11): the first 20 ids in the order taken, and how many. */
+  readonly patches: { names: string[]; count: number };
   readonly audit: Array<{ at: string; actor: string; on_behalf_of: string | null; action: string; details: unknown }>;
+}
+
+/** A nondeterminism quarantine's reason (contract, "Changing workflow code (E11)"), when the error is one. */
+interface Divergence {
+  readonly type: 'nondeterminism';
+  readonly message: string;
+  readonly seq: number;
+  readonly replayed: { kind: string; name?: string };
+  readonly recorded: { kind: string; name?: string };
+}
+
+function divergence(error: unknown): Divergence | null {
+  const e = error as Partial<Divergence> | null;
+  if (e === null || typeof e !== 'object' || e.type !== 'nondeterminism' || typeof e.seq !== 'number') return null;
+  if (typeof e.replayed !== 'object' || e.replayed === null || typeof e.recorded !== 'object' || e.recorded === null) return null;
+  return e as Divergence;
+}
+
+const op = (o: { kind: string; name?: string }): string => `${o.kind} ${JSON.stringify(o.name ?? '')}`.replace(/"/g, '\'');
+
+/** `tasks show`'s lines for a nondeterminism quarantine: where the code and the history parted, and what to do. */
+export function diverged(id: string, d: Divergence): string[] {
+  const same = d.replayed.kind === d.recorded.kind && d.replayed.name === d.recorded.name;
+  const what = d.replayed.kind === 'return'
+    ? `at seq ${d.seq} the handler returned; the history has ${op(d.recorded)}`
+    : same
+      ? `at seq ${d.seq} the code's ${op(d.replayed)} doesn't match its record: ${d.message.replace(/^replay diverged at seq \d+ \([^)]*\): /, '')}`
+      : `at seq ${d.seq} the code ran ${op(d.replayed)}; the history has ${op(d.recorded)}`;
+  return [
+    what,
+    'The deployed code doesn\'t replay this task\'s history. Deploy code that does',
+    '(ctx.patched around the change, or the old version\'s handler), then',
+    `\`ripresa tasks resume ${id}\`, or cancel it with \`ripresa tasks cancel ${id}\`.`,
+  ];
 }
 
 export const tasksShow: CommandSpec<Ctx> = {
@@ -289,9 +329,14 @@ export const tasksShow: CommandSpec<Ctx> = {
     if (task === null) throw new CliError('not_found', `no task ${id}`, 'check the id; retention deletes finished tasks after their queue\'s retention period');
     if (task.audit.length > 1) task.audit.sort((a, b) => a.at.localeCompare(b.at));
     if (ctx.json) return ctx.emit({ task });
-    const lines: Array<[string, string]> = [
+      const reason = task.state === 'quarantined' ? divergence(task.error) : null;
+      const errorType = (task.error as { type?: unknown } | null)?.type;
+      const quarantine = task.state === 'quarantined' && typeof errorType === 'string' ? `: ${errorType}` : '';
+      const lines: Array<[string, string]> = [
       ['task', `${task.task_id}  ${task.task}@${task.version} in queue ${task.queue}`],
-      ['state', `${task.state}${task.cancel_requested ? ` (cancellation requested ${time(task.cancel_requested_at)})` : ''}`],
+      ['state', `${task.state}${quarantine}${task.cancel_requested ? ` (cancellation requested ${time(task.cancel_requested_at)})` : ''}`],
+      ...(reason === null ? [] : diverged(task.task_id, reason).map((line, i): [string, string] => [i === 0 ? 'diverged' : '', line])),
+      ...(task.deleting ? [['deleting', 'being deleted by retention; resume and rerun treat it as gone, and its attempts and checkpoints may be partial'] as [string, string]] : []),
       ['attempts', `${task.failures} failed of ${task.max_attempts}, epoch ${task.epoch}`],
       ['enqueued', time(task.enqueued_at)],
       ['run at', time(task.run_at)],
@@ -320,6 +365,10 @@ export const tasksShow: CommandSpec<Ctx> = {
     }
     if (task.parent_id !== null) lines.push(['parent', `${task.parent_id} (root ${task.root_id ?? '-'})`]);
     lines.push(['payload', `${int(task.payload_bytes)} bytes (not shown)`], ['checkpoints', `${int(task.checkpoints.count)}${task.checkpoints.capped ? '+' : ''}`]);
+    const { patches } = task;
+    if (patches.count > 0) {
+      lines.push(['patches', `${patches.names.join(', ')}${patches.count > patches.names.length ? `, and ${int(patches.count - patches.names.length)} more` : ''} (taken by this run: ctx.patched answers true for them)`]);
+    }
     if (!('result' in task)) {
       if (task.result_bytes !== null) lines.push(['result', `${int(task.result_bytes)} bytes (not shown: the observer or producer role shows results)`]);
     } else if (task.result !== null) {
@@ -478,6 +527,18 @@ export const tasksResume: CommandSpec<Ctx> = {
     const id = ctx.uuid(0);
     const db = await ctx.db();
     const { status } = await db.one<{ status: string }>('select ripresa_v1.resume($1, $2::jsonb) as status', [id, JSON.stringify(ctx.adminOptions())]);
+    if (status === 'resumed') {
+      // E11: resuming a task of a drained version is allowed (it creates no task), but only a worker of
+      // that version can run it, and its drain reports draining again until it is gone.
+      const key = await db.one<{ queue: string | null; task: string | null; version: number | null }>(
+        "select d ->> 'queue' as queue, d ->> 'task' as task, (d ->> 'version')::int as version from ripresa_v1.task_detail($1) as d", [id]);
+      if (key.queue !== null && key.task !== null && key.version !== null) {
+        const drain = await drainOf(db, key.queue, key.task, key.version);
+        if (drain !== null) {
+          warn(`task ${id} is of version ${key.version} of ${key.task} in queue ${key.queue}, which is ${drain.state} (since ${drain.since}): it runs only on a worker that still registers that version, and the drain reports draining until it is gone (\`ripresa versions status ${key.queue} ${key.task} ${key.version}\`)`);
+        }
+      }
+    }
     if (status !== 'not_resumable') return report(ctx, id, status, RESUME);
     const { state } = await db.one<{ state: string | null }>("select ripresa_v1.task_detail($1) ->> 'state' as state", [id]);
     return report(ctx, id, status, { not_resumable: { message: `not resumable: it is ${state ?? 'gone'}; only quarantined, failed and cancelled tasks resume`, exit: EXIT.refused } }, { state });

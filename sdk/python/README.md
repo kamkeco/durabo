@@ -6,7 +6,7 @@ supports the versions still supported upstream at its release (3.10's support en
 2026), and CI runs each, 3.11 to 3.14; 3.15 runs too while in beta, allowed to fail, and is required
 from 3.15.0. The engine contract is
 [`docs/design/core-contract.md`](../../docs/design/core-contract.md); the plan is
-[E12](../../epics/E12-python-sdk.md). This is the first slice of E12.
+[E12](../../epics/E12-python-sdk.md).
 
 ```python {data-test="overview"}
 import asyncio
@@ -33,16 +33,27 @@ async def charge(ctx: ripresa.Context, order: Order) -> int:
 
 
 async def main() -> None:
-    await app.migrate()  # installs the engine, or migrates it to this SDK's bundle
-    ref = await charge.enqueue(Order("o-1", 1250))  # checked against the handler's types
-    print(await ref.result(timeout=120))
+    async with app:  # closes the app's pool on the way out
+        await app.migrate()  # installs the engine, or migrates it to this SDK's bundle
+        ref = await charge.enqueue(Order("o-1", 1250))  # checked against the handler's types
+        print(await ref.result(timeout=120))
 
 
 # In a worker process:  asyncio.run(app.worker(concurrency=16).run())
 ```
 
 Synchronous handlers take a `ripresa.SyncContext` and run in the worker's thread pool; the
-producer API has a synchronous facade: `charge.sync.enqueue(...)`, `app.sync.result(...)`.
+producer API has a synchronous facade: `charge.sync.enqueue(...)`, `app.sync.result(...)`, on a
+pool of its own, which `with app.sync:` closes on the way out:
+
+```python {data-test="sync"}
+with app.sync:
+    ref = charge.sync.enqueue(Order("o-2", 990))
+    print(ref.result(timeout=120))
+```
+
+A script that never closes it still exits at once: the SDK closes open synchronous pools at
+interpreter exit.
 
 ## Migrations
 
@@ -259,7 +270,11 @@ the engine's answer) and `schema_version`.
     beyond the target's `max_task_messages` (`bound` says which, read from the error's CONSTRAINT
     field); no durable call may follow it in that attempt. `WaitCancelled` (`wait_cancelled`, not
     retried): a replayed wait that recorded a cancellation (the task was cancelled while it waited,
-    then resumed).
+    then resumed). `WaitDeadlock` (`wait_deadlock`, not retried; `RP005`): `wait_all`/`wait_first`
+    without a timeout by a task that keeps the only slot of a concurrency limit, for a child that
+    needs that slot, which could never end; the engine refuses it before storing anything, and no
+    durable call may follow it in that attempt. Give the wait a timeout, or the child a deadline or
+    another key.
 - `ctx.idempotency_key(step)`: `{task_id}:{seq}:{step}` in the task's first run,
   `{task_id}:r{run}:{seq}:{step}` from its second (`ctx.run`), for calls to external systems.
 - `ctx.fencing_token`: `FencingToken(task_id, epoch)` (`str()` gives `"<task_id>:<epoch>"`). An
@@ -524,7 +539,15 @@ Through the standard `logging` module, under `ripresa` (`ripresa.worker`, `ripre
 `ripresa.listener`). Lost
 leases, retries, permanent failures, quarantines and renewal reconnections are warnings or errors,
 so they reach stderr even when the application configures nothing. `ripresa.enable_logging()` adds
-a stderr handler at INFO. The connection pools log reconnections under `psycopg.pool`.
+a stderr handler at INFO; `ripresa.enable_logging(json=True)` writes one JSON object a line instead.
+The connection pools log reconnections under `psycopg.pool`.
+
+Every record carries attributes a formatter or a collector can index (identifiers only, never
+values): an attempt's records `ripresa_task_id`, `ripresa_epoch`, `ripresa_queue`, `ripresa_task`
+and `ripresa_version`; a worker's records, its attempts' included, `ripresa_worker_id`; and every
+record of a Ripresa logger `otelTraceID`, `otelSpanID` and `otelTraceSampled`, the current span's,
+named as OpenTelemetry's logging instrumentation names them (`"0"`, `"0"`, `False` outside a span),
+unless the record has them already.
 
 What the logs say, by default:
 
@@ -547,6 +570,47 @@ What the logs say, by default:
 - `app.worker(..., debug_values=True)` shows what's otherwise held back: database errors in full
   and validators' messages. For debugging only: they may carry payload values.
 
+## OpenTelemetry
+
+`pip install ripresa[otel]` adds `opentelemetry-api`, and the SDK then makes spans through it.
+Without it nothing changes: no code path imports or calls OpenTelemetry. With it and no
+OpenTelemetry SDK configured, the API's tracer is a no-op, and Ripresa computes attributes only for
+spans that record. `App(..., tracer_provider=, meter_provider=)` and `app.worker(...,
+tracer_provider=, meter_provider=)` override the global providers. The tracer (scope `ripresa`)
+carries the schema URL of the semantic-conventions release Ripresa follows,
+`https://opentelemetry.io/schemas/1.45.0` (`ripresa._otel.SEMCONV_VERSION`).
+
+| Operation | Span | Kind | Parent |
+|---|---|---|---|
+| `enqueue`, `enqueue_many`, `ctx.spawn` | `send {queue}` (`send` for a batch over several queues) | PRODUCER | the current span |
+| an attempt | `process {queue}` | CONSUMER | the `send` span, through the task's headers; a root without one, or for a run after `continue_as_new` (linked to it) |
+| `ctx.step` | `step {name}` | INTERNAL | the attempt |
+| `ctx.sleep` | `sleep {name}` | INTERNAL | the attempt |
+| `ctx.receive`, `ctx.wait_all`, `ctx.wait_first` | `receive {name}`, `wait {name}` | INTERNAL | the attempt |
+| `ctx.transaction` | `transaction {name}` | INTERNAL | the attempt |
+| `ctx.send` | `message {name}` | INTERNAL | the attempt |
+
+A receive or a durable send named by its topic (the default) is `receive` or `message` alone: a topic
+can carry business identifiers, so it is an attribute, `ripresa.wait.topic`. Every span carries
+`messaging.system = "ripresa"`, `messaging.destination.name` (the queue), `ripresa.task.id`,
+`ripresa.task.name` and `ripresa.task.version`; the full list of attributes is in
+[observability](../../docs/design/observability.md) 2.6 and 2.8, and [versioning](../../docs/versioning.md)
+covers them. A replayed step, sleep, wait or transaction is still a span, with
+`ripresa.step.replayed = true`. One task's attempts are siblings under its producer's `send` span, and
+a child's attempts are under its parent's spawn: a workflow and its children are one trace.
+
+The trace context crosses processes in the task's headers, W3C's `traceparent` and `tracestate`,
+written with W3C's own propagator (never `baggage`). A producer that sets either header itself keeps
+its own. The context never fails an enqueue and is never cut: when it would take the headers over the
+engine's 16,384 bytes, `tracestate` is left out whole, then `traceparent`, with a warning on
+`ripresa.client` and a count in the metric `ripresa.client.trace_context.dropped`.
+
+No span holds a value: no payload, header value, result, checkpoint, message, error message or
+traceback, whatever `debug_values` says. A failed span has the status error with no description,
+`error.type` (the exception's class), `ripresa.error.code` for Ripresa's own errors (`lease_lost`,
+`nondeterminism`, `undecodable_checkpoint`, `value_profile`, `step_timeout`, `unknown_task`, a
+database error's SQLSTATE), and one `exception` event with `exception.type` alone.
+
 ## Encryption
 
 `App(dsn, encryption=...)` encrypts values end to end (E20): the SDK encrypts each value once it
@@ -566,6 +630,9 @@ app = ripresa.App(dsn, encryption=AesGcmSiv(keys, current="2026-11"))
   other, so the engine's limits apply to it: with base64, a nonce and a tag, about three quarters of
   the 1 MiB is left for the value's JSON (a message's and a step's a little less, inside their
   envelopes). A value whose envelope doesn't fit is refused before the round trip, naming it.
+  The envelope is stored bare, under no codec envelope, and its plaintext is your value's JSON
+  exactly (a `$codec` member included, never escaped); a stored value with a top-level `$codec`
+  member is read as a codec envelope first and never decrypted ("Stored values" below).
   An App takes only its own handles, items and references ("Producers"), so another App's,
   encrypted differently or not at all, never stores a value under the wrong policy.
 - **Not encrypted, so visible to the engine, its operators and its backups:** queue, task, schedule,
@@ -608,7 +675,187 @@ app = ripresa.App(dsn, encryption=AesGcmSiv(keys, current="2026-11"))
 - **The format** is the core contract's section 6, item 22: a 1.0 promise, since encrypted data
   outlives a release. The TypeScript SDK adopts it in 1.1, to read and write the same values.
 
-## Testing observer
+## Changing workflow code
+
+Deployed code must replay the histories of the tasks it finds (docs/design/versioning.md; core
+contract, "Changing workflow code (E11)"). Every durable call takes the run's next sequence number in
+program order, and a replay checks each call's kind and name against its record: a reordered, renamed
+or removed step quarantines the task with exactly `{"type": "nondeterminism", "message", "seq",
+"replayed": {"kind", "name"}, "recorded": {"kind", "name"}}` (`{"kind": "return"}` for a handler that
+returned with recorded operations left), never running it down another path.
+
+- **`ctx.patched("change-id")`**, synchronous on both contexts, for a change made in place:
+  `if ctx.patched("charge-in-cents"): <new code> else: <old code>`. A task that had already passed
+  that point when the change was deployed answers `False` on every replay and keeps the old path; a
+  new one, or one that hadn't reached it, answers `True`, and the SDK records the change for the run
+  before its next durable call, so its replays answer `True` too. A patch takes no sequence number,
+  so patches can be added, nested and retired freely: retire one by deleting the call and the old
+  branch once no live task can still need the old path, and never reuse an id. The id follows the
+  queue-name rule (ids starting `ripresa:` are the SDK's); like every durable call it is refused inside
+  a step's function. A run holds at most 1,000 patches (`TaskBound`, bound `patches`).
+- **Versions.** `@app.task("checkout", version=2)` beside version 1's handler: one worker serves both,
+  each claim running the handler of the claimed task's version. A handle enqueues and spawns its own
+  version; `app.tasks[name]` is the handle of the highest version registered (so enqueuing through it
+  sends that version), `app.task_versions` every one. A spawn by a bare name (`ctx.spawn("checkout",
+  ...)`) sends version 1 unless `handler_version=` says otherwise, never the highest registered (the
+  contract's E06 SDK rule 4): a replay of the spawn then sends what the first run sent, whatever a
+  later deploy registers.
+- **Drains.** Once an administrator drains a version (`ripresa versions drain`), every enqueue,
+  `enqueue_many` (the whole batch), spawn and `continue_as_new` into it raises **`VersionDrained`**
+  (RP004), never retried; a repeated idempotency key still returns its task. A handler may catch it and
+  continue as new into another version. A spawn that raises it leaves its sequence number without a
+  record, so no durable call follows it in that attempt.
+- **Stored values** are plain JSON or a codec envelope at their top level, `{"$codec": "<name>/<version>",
+  "data": ...}`: the SDK writes plain JSON and escapes a value whose top level has a `$codec` member as
+  `{"$codec": "plain/1", "data": <value>}`, and reads `plain/1`; a value another codec wrote (or a
+  malformed envelope) quarantines its task as `undecodable_checkpoint`, naming the codec, never the
+  data (conformance/vectors/codec-envelopes.json). With encryption the codec envelope stays the
+  outer layer: a value with a top-level `$codec` member is read by this rule first, so a `plain/1`
+  envelope's data is never decrypted and an unknown codec is refused before any decryption; an
+  encryption envelope is read next, and its decrypted plaintext is returned exactly, never read for
+  a codec envelope (the vectors' `layers` section).
+- **The offline replay.** Before a deploy, replay production's histories against the new code, with
+  no database: `ripresa export --live --out histories.jsonl` (the CLI), then
+  `python -m ripresa replay --app myproject.tasks:app --histories histories.jsonl`. Each task is
+  `compatible`, `diverged` (the seq, and what the code did there against what the history has),
+  `undecodable`, `raised` (the handler raised before the end of its history), `unserved` (no handler
+  for its version) or `skipped` (its lines are cut or don't match their `end` line's counts). Exit 0
+  when nothing diverged or was undecodable (with `--fail-on raised,unserved`, those too), 1 otherwise,
+  2 for a usage error; `--json` writes a line per task and a summary, `--workers N` deals the tasks
+  over N processes, `--task NAME` keeps one task's.
+
+## Testing
+
+`ripresa.testing` is the testing kit: virtual time, an in-process worker, named fault points, a
+pytest plugin and history helpers. Everything in it is for tests; none of it costs a production
+process more than a `None` check.
+
+```python {data-test="testing"}
+import pytest
+from ripresa import testing
+from myproject.tasks import app, place_order
+
+
+@pytest.mark.asyncio
+async def test_an_order_ships_a_day_later(ripresa_app, ripresa_worker):
+    ref = await place_order.enqueue({"id": "A1"})
+    await ripresa_worker.drain(auto_advance=True)  # a day of ctx.sleep in milliseconds
+    await ripresa_worker.until(ref, "succeeded")
+    await testing.assert_once(ripresa_app, ref, "charge")
+```
+
+### Virtual time
+
+`testing.VirtualClock(start=None)` is **the engine's clock**, moved only by the test: `await
+clock.advance(seconds or timedelta)` and `await clock.set(when)`. Time skips only while nothing
+runs, as in Temporal's test server. `testing.install_clock(app, clock)` puts one app on it, never
+the process (two apps can differ), before the app opens a connection.
+
+What moves with it, on a test install: before an engine call, each of the app's own connections
+(its producer pools, the worker's pool and transaction pools, the renewal connection and the
+listener's session) sets `ripresa.fake_now` to the clock's instant if the clock moved since that
+connection last set it, so durable sleeps, receive and wait timeouts, start and total deadlines,
+schedules and `tick` see the clock's time. A connection you pass as `conn=` is yours: set it there
+yourself.
+
+What never moves with it: **the SDK's own timers are always real time** (monotonic): the lease
+renewal cadence, the local lease deadline and its abort, the stuck-handler exit (and
+`testing.StuckHandler`), the late-claim rule, a suspension's grace, step and transaction retry
+back-offs, `result()`'s `timeout`, claim polling and back-offs, the listener's reconnects, health,
+and step and transaction `timeout=`. A task's steps run in real time.
+
+It never moves while an attempt runs. `advance` and `set` hold back new claims of every worker of
+the clock's apps in this process, wait for claims in flight to come back (`timeout=30` real seconds),
+and raise `testing.AttemptRunning`, naming the attempts, if any holds a lease or still runs code
+(one that is just ending gets half a second); otherwise they move the engine's time and let claims
+go on. So no lease is ever held when the engine's time jumps, and an attempt's code always sees real
+time. `w.drain(auto_advance=True)` advances only when nothing is ready or running. The clock never
+moves backward either: a `set` to an earlier instant raises `ValueError` and moves nothing.
+
+The contract, plainly:
+
+- **One VirtualClock per database, and every worker on that database runs in this process under
+  that clock.** A worker in another process, or on an app with another clock, would see the
+  engine's time jump under its leases: the clock can't hold it back.
+- **A test may** move the clock between attempts: to wake a durable sleep, time a receive or wait
+  out, pass a start or total deadline, fire a schedule, or let `drain(auto_advance=True)` do all of
+  that. Moves while workers sit idle and poll are fine.
+- **A test may not** move the clock while a handler runs (it raises `AttemptRunning`), nor use
+  virtual time to expire or renew a lease: a worker under a stopped clock renews in real time
+  against an engine whose time stands still, so its leases never expire. Test lease expiry and
+  renewal with a short real lease on the real clock (`app.worker(lease=2.0)`), or with the fault
+  points (`renew.answer_lost` to lose every renewal, `claim.sent` to hold a claim).
+- **A test install only:** the engine ignores `ripresa.fake_now` anywhere else. An app on a virtual
+  clock asks on every connection of its own, in the same statement that sets `ripresa.fake_now` (so
+  a pooler can't route the two apart, and a reinstall is seen at that connection's next sync), and
+  once more before each worker start's first claim, before `migrate` and before a call on a
+  connection you pass as `conn=`; the answer is never cached. On a database that isn't a test
+  install (one installed with `ripresa.install_test=on`, as the pytest plugin's template is) it
+  raises `NotATestInstall` (a `RipresaError`) naming the reason, and a worker stops. This tells you
+  that a test points at a production database; it isn't what keeps a lease safe (the real-time
+  lease timers are). An app on the real clock never asks: no check, no setting, no cost per
+  statement.
+
+### The in-process worker
+
+`async with testing.worker(app, queues=..., clock=..., **settings) as w:` runs the production worker
+(`app.worker(..., handle_signals=False)`, a 0.05 s poll by default, `boundary=testing.fault_boundary`)
+on the test's own event loop.
+
+- `await w.drain(auto_advance=False, timeout=30)`: claims and ticks until no task of its queues is
+  due or running. With `auto_advance=True` (a virtual clock), it then moves the clock to the next
+  due moment of those queues (a task's `run_at`, a wait's timeout, a start or total deadline, a
+  schedule's next fire), only while nothing is ready or running, and goes on until nothing is due.
+  A step's retry back-off is real time: the drain waits for it.
+- `await w.until(ref, "succeeded", timeout=30)` and `w.stop()`; leaving the block stops the worker.
+- One difference from production: user code still running past a limit (the local lease deadline,
+  a suspension's grace) doesn't end the process with 70; the worker stops and the test gets
+  `testing.StuckHandler` from its next `drain`/`until` or at the block's exit.
+
+The helpers read as the test install's owner: `drain` reads `ripresa.tasks`, and
+`testing.history(app, ref)` returns a task's records (`Record(seq, kind, name, value)`, the `ok`
+value opened through the app's codec, decryption included); `testing.assert_once(app, ref, name)`
+asserts exactly one record of that name. Replaying a finished task's handler against its history
+isn't in the kit yet.
+
+### Fault points
+
+`testing.arm(point, action, at=1, times=1, seconds=0.0, error=None)` arms one point for the process;
+`testing.release(point)`, `testing.disarm(point=None)`, `testing.fired(point)`. The points
+(`testing.FAULT_POINTS`): `claim.sent` (a claim answered, before the SDK reads it),
+`checkpoint.before_write`, `checkpoint.committed_unanswered` (put_checkpoint committed, before its
+answer is read), `transaction.before_commit`, `transaction.commit_unanswered` (the step's COMMIT
+succeeded, before the SDK learns so), `renew.answer_lost`, `complete.before_send`, `listener.dropped`,
+and the ten boundary points below, which fire through `testing.fault_boundary` (a testing observer;
+`testing.worker` passes it). The actions: `hold` (until released, or until the attempt may no longer
+act at a boundary point), `raise` (`error`, by default a lost connection), `drop_answer` (a lost
+connection after the server did the work: the in-doubt paths), `delay` (real seconds) and `kill`
+(`os._exit(137)`, as a SIGKILL).
+
+Only `ripresa.testing` arms faults: the SDK never reads an environment variable for them, so a
+production process with a stray `RIPRESA_FAULTS` arms nothing. A runner script that wants it (E15's
+workbench) calls `testing.arm_from_env()` itself, which reads `point:action[@at][*times][=seconds]`
+entries separated by commas, `transaction.commit_unanswered:drop_answer@3` say.
+
+### The pytest plugin
+
+Opt-in, never a `pytest11` entry point, so installing ripresa changes no project's pytest run:
+`pip install 'ripresa[testing]'` (pytest, pytest-asyncio), then `pytest_plugins =
+["ripresa.testing.pytest"]` in a conftest or `pytest -p ripresa.testing.pytest`. Settings: ini
+`ripresa_app = myproject.tasks:app` (or `RIPRESA_APP`) and `ripresa_dsn` (or `RIPRESA_TEST_DSN`): a
+server and a login that may create databases. Fixtures:
+
+- `ripresa_template` (session): a template database installed by this SDK's own `migrate()` as a
+  test install, named by a hash of the engine it ships, made once and kept.
+- `ripresa_db`: a database copied from it for the test, dropped at teardown; its DSN.
+- `ripresa_app`: the app under test, on `ripresa_db`.
+- `ripresa_clock`: a `VirtualClock` installed on it.
+- `ripresa_worker`: `testing.worker(ripresa_app, clock=ripresa_clock)`.
+- `ripresa_faults`: `ripresa.testing`, every fault disarmed at teardown.
+
+The plugin never creates a role: roles are cluster-wide.
+
+### Testing observer
 
 `app.worker(..., boundary=observer)` awaits `observer(point, info, signal)` at fixed points of
 each attempt, on that attempt's own path, so a test can hold an attempt at a point (and let its
@@ -645,9 +892,10 @@ lists the points in order: `worker_ready`, `after_claim`, `after_checkpoint`, `b
   PgBouncer refuses unless told to ignore it, and psycopg prepares statements it reuses, which needs
   PgBouncer 1.21 or later with `max_prepared_statements`. Untested so far.
 - A worker runs at most 1,000 handlers at once and 1,000 task types: the engine's batch limits.
-- Not in this slice yet: send/receive, child workflows, patches, continue as
-  new, liveness endpoints (the listener's state and last ping aren't reported yet), OpenTelemetry,
-  the testing kit and packaged SQL files.
+- Not yet: patches (they come with E11's Python round), the listener's state and last ping in the
+  health endpoint, OpenTelemetry, replaying a task's handler against its history in tests, and
+  packaged SQL files. Send, receive, child workflows (`ctx.spawn`) and `ctx.continue_as_new` are
+  described above.
 
 ## Development
 

@@ -145,6 +145,29 @@ test.describe('schedule validation', () => {
     ]);
   });
 
+  test('a preview writes nothing: a time zone missing from the engine list is checked and used, not added; put_schedule adds it', async ({ db }) => {
+    const s = await Scheduler.open(db);
+    const listed = async () => (await s.e.one<{ n: number }>("select count(*)::int as n from ripresa.time_zones where name = 'Asia/Kolkata'")).n;
+    // As if the time-zone data gained the name after the install.
+    await s.e.query("delete from ripresa.time_zones where name = 'Asia/Kolkata'");
+    expect(await listed()).toBe(0);
+    const spec = { every_ms: 60_000, anchor: '2030-01-01T00:00:00Z', time_zone: 'asia/kolkata' };
+    await s.e.query('begin');
+    const rows = await s.e.query<{ local_time: string }>('select local_time from ripresa_v1.preview_schedule($1, 1, $2)', [
+      JSON.stringify(spec),
+      '2030-01-01T00:00:00Z',
+    ]);
+    const xid = await s.e.one<{ x: string | null }>('select pg_current_xact_id_if_assigned()::text as x');
+    await s.e.query('commit');
+    expect(rows.map((r) => r.local_time.endsWith('+05:30'))).toEqual([true]);
+    expect(xid.x).toBeNull();
+    expect(await listed()).toBe(0);
+    // A stored definition adds it, spelled as the time-zone data spells it.
+    await s.put('kolkata', { ...job, ...spec });
+    expect(await listed()).toBe(1);
+    expect(await s.e.one("select time_zone from ripresa.schedules where name = 'kolkata'")).toEqual({ time_zone: 'Asia/Kolkata' });
+  });
+
   test('reconcile_schedules names the item at fault', async ({ db }) => {
     const s = await Scheduler.open(db);
     const ok = { name: 'a', ...job, cron: '0 0 * * *' };

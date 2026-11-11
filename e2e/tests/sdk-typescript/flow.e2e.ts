@@ -51,6 +51,31 @@ test.describe('typescript sdk: control flow', () => {
     ]);
   });
 
+  // A16 (docs/spec/research-faults.md): Absurd's occurrence suffix names the second x "x#2", so a
+  // step really named x#2 gets the second x's value, [1, 2, 2] (research/astra-report.md:39).
+  test('steps named literally x, x and x#2 return 1, 2 and 3 across a replay, with three checkpoints of those names and three distinct idempotency keys', { timeout: 60_000 }, async ({ db, fx, typescript }) => {
+    await typescript.worker(WORKER);
+    const id = await enqueue(db, 'flow', 'suffix', { ms: 300 });
+    await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('succeeded');
+
+    expect(await taskRow(db, id)).toMatchObject({ result: [1, 2, 3] });
+    // x and x ran in attempt 1; after the sleep's replay, x#2 ran in attempt 2, and nothing ran twice.
+    expect(await fxSummary(fx, id)).toEqual({ 'x/done@1': 2, 'x#2/done@2': 1 });
+    expect(await attempts(db, id)).toEqual([{ epoch: 1, outcome: 'suspended' }, { epoch: 2, outcome: 'succeeded' }]);
+    const keys = (await taskEffects(fx, id)).map((e) => e.detail);
+    expect(keys).toEqual([`${id}:0:x`, `${id}:1:x`, `${id}:3:x#2`]);
+    expect(new Set(keys).size).toBe(3);
+    const checkpoints = await db.query<{ seq: number; kind: string; name: string; value: unknown }>(
+      'select seq, kind, name, value from ripresa_v1.checkpoints($1)', [id],
+    );
+    expect(checkpoints.filter((c) => c.kind === 'step').map((c) => [c.seq, c.name, c.value])).toEqual([
+      [0, 'x', { ok: 1 }],
+      [1, 'x', { ok: 2 }],
+      [3, 'x#2', { ok: 3 }],
+    ]);
+    expect(checkpoints.map((c) => `${c.seq}:${c.kind}:${c.name}`)).toEqual(['0:step:x', '1:step:x', '2:sleep:sleep', '3:step:x#2']);
+  });
+
   test('a replay that meets another step at a seq quarantines the task naming seq, kind and name, never values', { timeout: 60_000 }, async ({ db, typescript }) => {
     const worker = await typescript.worker(WORKER);
     const id = await enqueue(db, 'flow', 'diverge', { ms: 200, secret: 'RV_SECRET_123' });
@@ -245,7 +270,7 @@ test.describe('typescript sdk: control flow', () => {
     // The slow step ignores its signal, and nothing aborted it: the sleep waited for it to finish
     // and be recorded (STATUS, suspending calls drain), so the replay ran neither step again.
     expect(await fxSummary(fx, id)).toEqual({ 'slow/done@1': 1, 'fast/done@1': 1 });
-    const history = await db.query<{ seq: number; name: string; created_at: Date }>('select seq, name, created_at from ripresa.checkpoints where task_id = $1 order by seq', [id]);
+    const history = await db.query<{ seq: number; name: string; created_at: Date }>('select seq, name, created_at from ripresa_test.checkpoints where task_id = $1 order by seq', [id]);
     expect(history.map((c) => [c.seq, c.name])).toEqual([[0, 'slow'], [1, 'fast'], [2, 'sleep']]);
     expect((history[0]?.created_at as Date).getTime()).toBeLessThanOrEqual((history[2]?.created_at as Date).getTime());
   });
@@ -299,7 +324,7 @@ test.describe('typescript sdk: control flow', () => {
     expect((await db.one<{ s: string }>('select ripresa_v1.resume($1) as s', [id])).s).toBe('resumed');
     await expect.poll(async () => (await attempts(db, id)).map((a) => a.outcome), { timeout: 10_000 }).toEqual(['suspended', 'suspended']);
     // Asleep again until the recorded wake time, not for another 4 s from the replay.
-    const again = await db.one<{ state: string; run_at: Date }>('select state, run_at from ripresa.tasks where id = $1', [id]);
+    const again = await db.one<{ state: string; run_at: Date }>('select state, run_at from ripresa_test.tasks where id = $1', [id]);
     expect(again.state).toBe('scheduled');
     expect(again.run_at.getTime()).toBe(Date.parse(wakeAt));
     await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('succeeded');

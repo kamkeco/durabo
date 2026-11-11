@@ -7,6 +7,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 import { expect } from '../../fixtures/index.ts';
 import type { TestDb } from '../../fixtures/db.ts';
@@ -15,16 +16,21 @@ import { attempts, enqueue, fxSummary, taskRow, taskState, test, waitForEffect }
 const lastJson = (stdout: string): unknown => JSON.parse(stdout.trim().split('\n').at(-1) ?? 'null');
 const PARENTS = ['--queues', 'waits', '--concurrency', '4'];
 const KIDS = ['--queues', 'kids', '--concurrency', '8'];
+/** Holds the worker's lease thread back from starting for `ms` (see e2e/workers/typescript/slow-keeper.ts). */
+const slowKeeper = (ms: number): Record<string, string> => ({
+  NODE_OPTIONS: `--import=${fileURLToPath(new URL('../../workers/typescript/slow-keeper.ts', import.meta.url))}`,
+  SLOW_KEEPER_MS: String(ms),
+});
 
 async function children(db: TestDb, parent: string): Promise<Array<{ id: string; n: number; state: string }>> {
   return db.query<{ id: string; n: number; state: string }>(
-    "select id::text, (payload ->> 'n')::int as n, state from ripresa.tasks where parent_id = $1 order by (payload ->> 'n')::int, task",
+    "select id::text, (payload ->> 'n')::int as n, state from ripresa_test.tasks where parent_id = $1 order by (payload ->> 'n')::int, task",
     [parent],
   );
 }
 
 async function checkpoints(db: TestDb, task: string): Promise<Array<{ seq: number; kind: string; name: string; value: unknown }>> {
-  return db.query('select seq, kind, name, value from ripresa.checkpoints where task_id = $1 order by seq', [task]);
+  return db.query('select seq, kind, name, value from ripresa_test.checkpoints where task_id = $1 order by seq', [task]);
 }
 
 test.describe('typescript sdk: waits, mailboxes and child workflows (E06)', () => {
@@ -64,7 +70,7 @@ test.describe('typescript sdk: waits, mailboxes and child workflows (E06)', () =
     // "Waits, mailboxes and child workflows (E06)", Ownership); either way the winner stays recorded.
     writeFileSync(hold, 'go');
     await expect.poll(async () => (await children(db, id))[0]?.state, { timeout: 20_000 }).toMatch(/^(succeeded|cancelled)$/);
-    expect((await db.query('select idx, child_id::text as child from ripresa.wait_results where task_id = $1', [id]))).toEqual([{ idx: 1, child: kids[1]?.id }]);
+    expect((await db.query('select idx, child_id::text as child from ripresa_test.wait_results where task_id = $1', [id]))).toEqual([{ idx: 1, child: kids[1]?.id }]);
   });
 
   test('a child wait that times out: the outcome timeout, and its children cancelled unless cancelOnTimeout is false', { timeout: 90_000 }, async ({ db, typescript }) => {
@@ -99,7 +105,7 @@ test.describe('typescript sdk: waits, mailboxes and child workflows (E06)', () =
     await expect.poll(() => taskState(db, first), { timeout: 30_000 }).toBe('succeeded');
     // The undecodable child, spawned first, was quarantined before the other finished: it didn't win.
     expect((await taskRow(db, first)).result).toMatchObject({ outcome: 'value', index: 1, child: { state: 'succeeded', result: 4 } });
-    expect(['quarantined', 'cancelled']).toContain((await db.one<{ state: string }>("select state from ripresa.tasks where parent_id = $1 and task = 'bad_kid'", [first])).state);
+    expect(['quarantined', 'cancelled']).toContain((await db.one<{ state: string }>("select state from ripresa_test.tasks where parent_id = $1 and task = 'bad_kid'", [first])).state);
   });
 
   test("receive: a message queued before the receive is taken at once; a waiting receive is woken by the producer's send, and a rolled-back send changes nothing", { timeout: 90_000 }, async ({ db, fx, typescript }) => {
@@ -146,7 +152,7 @@ test.describe('typescript sdk: waits, mailboxes and child workflows (E06)', () =
     // Two attempts recorded what the send did; the second replayed it.
     const sends = (await fx.entries(`${id}/sent`, { phase: 'done' })).map((e) => [e.attempt, e.detail]);
     expect(sends).toEqual([[1, { taskId: target, delivery: 'delivered' }], [2, { taskId: target, delivery: 'delivered' }]]);
-    expect(await db.one('select count(*)::int as n from ripresa.messages where task_id = $1', [target])).toEqual({ n: 0 });
+    expect(await db.one('select count(*)::int as n from ripresa_test.messages where task_id = $1', [target])).toEqual({ n: 0 });
   });
 
   test('cancelling a waiting parent cancels it at once, and the cascade cancels its running children', { timeout: 90_000 }, async ({ db, typescript }) => {
@@ -275,7 +281,7 @@ test.describe('typescript sdk: waits, mailboxes and child workflows (E06)', () =
     await typescript.worker(['--queues', 'kids', '--concurrency', '32'], { name: 'ts-kids' });
     await expect.poll(() => taskState(db, id), { timeout: 150_000, interval: 500 }).toBe('succeeded');
     expect((await taskRow(db, id)).result).toEqual({ count: 1000, states: { succeeded: 1000 }, sum: 999 * 1000 });
-    expect(await db.one("select count(*)::int as n, count(distinct payload ->> 'n')::int as distinct_n from ripresa.tasks where parent_id = $1", [id])).toEqual({ n: 1000, distinct_n: 1000 });
+    expect(await db.one("select count(*)::int as n, count(distinct payload ->> 'n')::int as distinct_n from ripresa_test.tasks where parent_id = $1", [id])).toEqual({ n: 1000, distinct_n: 1000 });
     const pages = [...parents.output().matchAll(/loaded (\d+) results of the child wait at seq 1001 after idx (-?\d+)/g)].map((m) => [Number(m[1]), Number(m[2])]);
     expect(pages).toEqual([[250, -1], [250, 249], [250, 499], [250, 749]]);
   });
@@ -293,7 +299,7 @@ test.describe('typescript sdk: waits, mailboxes and child workflows (E06)', () =
     await typescript.worker(KIDS, { name: 'ts-kids' });
     await expect.poll(() => taskState(db, id), { timeout: 60_000 }).toBe('succeeded');
     expect((await taskRow(db, id)).result).toEqual({ count: 100, states: { succeeded: 100 }, sum: 99 * 100 });
-    expect(await db.one("select count(*)::int as n, count(distinct payload ->> 'n')::int as distinct_n from ripresa.tasks where parent_id = $1", [id])).toEqual({ n: 100, distinct_n: 100 });
+    expect(await db.one("select count(*)::int as n, count(distinct payload ->> 'n')::int as distinct_n from ripresa_test.tasks where parent_id = $1", [id])).toEqual({ n: 100, distinct_n: 100 });
     expect((await fxSummary(fx, id))['before/done@1']).toBe(1);
     expect((await attempts(db, id)).map((a) => a.outcome)).toEqual(['lost', 'waiting', 'succeeded']);
   });
@@ -312,6 +318,17 @@ test.describe('typescript sdk: waits, mailboxes and child workflows (E06)', () =
     expect((await taskRow(db, id)).result).toEqual({ count: 20, states: { succeeded: 20 }, sum: 19 * 20 });
     expect(await attempts(db, id)).toEqual([{ epoch: 1, outcome: 'waiting' }, { epoch: 2, outcome: 'succeeded' }]);
     expect(await fxSummary(fx, id)).toEqual({ 'before/done@1': 1, 'after/done@2': 1 });
-    expect(await db.one('select count(*)::int as n, count(distinct child_id)::int as distinct_n from ripresa.wait_results where task_id = $1', [id])).toEqual({ n: 20, distinct_n: 20 });
+    expect(await db.one('select count(*)::int as n, count(distinct child_id)::int as distinct_n from ripresa_test.wait_results where task_id = $1', [id])).toEqual({ n: 20, distinct_n: 20 });
+  });
+
+  // The stall behind the killed-worker test above (its 100 children stopped after exactly 24 = 8 * 2 + 8
+  // lease slots under load): handlers that finish before the lease thread confirms their slots leave the
+  // claim loop waiting with no free slot, and only a slot coming back may wake it. slow-keeper.ts holds
+  // the lease thread back so that every slot is pending at once, on any machine.
+  test('a lease thread slow to start: slots it returns later wake the claim loop, and every ready child runs', { timeout: 60_000 }, async ({ db, typescript }) => {
+    for (let n = 0; n < 40; n++) await enqueue(db, 'kids', 'kid', { n });
+    await typescript.worker(KIDS, { name: 'ts-kids-slow-keeper', env: slowKeeper(1500) });
+    const succeeded = async () => (await db.one<{ n: number }>("select count(*)::int as n from ripresa_test.tasks where queue = 'kids' and state = 'succeeded'")).n;
+    await expect.poll(succeeded, { timeout: 15_000, interval: 250 }).toBe(40);
   });
 });

@@ -19,7 +19,7 @@ test.describe('late claims', () => {
     const claimed = await db.query(LATE_CLAIM, [WORKER_A, CAPS, 30_000]);
     expect(claimed).toEqual([]);
     const task = await db.one<{ state: string; error: { deadline: string } }>(
-      'select state, error from ripresa.tasks where id = $1',
+      'select state, error from ripresa_test.tasks where id = $1',
       [task_id],
     );
     expect(task).toMatchObject({ state: 'failed', error: { type: 'deadline_exceeded', deadline: 'start' } });
@@ -45,7 +45,7 @@ test.describe('late claims', () => {
     const claimed = await s.query(LATE_CLAIM, [WORKER_A, CAPS, 30_000]);
     expect(claimed.rows).toEqual([]);
     const task = await db.one<{ state: string; error: { deadline: string } }>(
-      'select state, error from ripresa.tasks where id = $1',
+      'select state, error from ripresa_test.tasks where id = $1',
       [rows[0]?.task_id],
     );
     expect(task).toMatchObject({ state: 'failed', error: { type: 'deadline_exceeded' } });
@@ -59,14 +59,14 @@ test.describe('late claims', () => {
       1000,
     ]);
     expect(c).toBeDefined();
-    const { started } = await db.one<{ started: Date }>('select started_at as started from ripresa.attempts where task_id = $1', [
+    const { started } = await db.one<{ started: Date }>('select started_at as started from ripresa_test.attempts where task_id = $1', [
       c?.task_id,
     ]);
     // The lease runs 1 s from the attempt's start, which is after the statement's 1.5 s sleep, and
     // the claim returns that time as now.
     expect(c?.now.getTime()).toBe(started.getTime());
     expect((c?.lease_expires_at.getTime() ?? 0) - (c?.now.getTime() ?? 0)).toBe(1000);
-    const { stmt } = await db.one<{ stmt: Date }>('select enqueued_at as stmt from ripresa.tasks where id = $1', [c?.task_id]);
+    const { stmt } = await db.one<{ stmt: Date }>('select enqueued_at as stmt from ripresa_test.tasks where id = $1', [c?.task_id]);
     expect(started.getTime() - stmt.getTime()).toBeGreaterThanOrEqual(1500);
     // So it is still live after the statement: renewing it works, unless a loaded server took the
     // whole lease to get the renewal to the row, which only a database clock past the expiry shows.

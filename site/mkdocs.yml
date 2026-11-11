@@ -1,11 +1,13 @@
-# The Ripresa documentation site. Build it with scripts/build-docs.sh (offline, --strict); site/README.md
+# The Durabo documentation site. Build it with scripts/build-docs.sh (offline, --strict); site/README.md
 # says how pages, mounted files and samples work.
-site_name: Ripresa
+site_name: Durabo
+repo_name: kamkeco/durabo
+repo_url: https://github.com/kamkeco/durabo
 site_description: Durable execution on plain PostgreSQL
 docs_dir: docs
 site_dir: build
 strict: true
-# Nothing is published yet: no site_url, no repo_url, no analytics.
+# No documentation site has been published yet: no site_url or analytics.
 use_directory_urls: true
 
 theme:

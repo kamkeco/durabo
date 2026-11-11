@@ -12,11 +12,24 @@
 // ripresa_v1.hello is a stub that records pg_stat_ssl for the session calling it, so `ripresa
 // version --url` proves which connections were encrypted, with no engine installed. The binaries:
 // RIPRESA_E2E_PG_BIN, else pg_config's bindir, else the usual Homebrew and Debian places.
+//
+// Its port is its own (CLI slice 8, item 5): the tests reach it as localhost, which is ::1 and
+// 127.0.0.1, and PostgreSQL starts when it binds either. A free port was picked, released, and
+// bound seconds later, after initdb and openssl, so a run beside it (another branch's suite) could
+// take it in between: the server then listened on one address and the other run's on the other,
+// and a connection to localhost met the other run's certificate. Now the port is picked just
+// before the start, free on both addresses, and once started every address localhost resolves to
+// must answer as this server (its cluster_name), or it is stopped and started on another port.
+// Nobody answering on an address the machine has isn't enough (CLI Astra review 6, B2): a run that
+// held 127.0.0.1 while PostgreSQL started, and then let it go, left the server on ::1 alone, and
+// the next run to bind 127.0.0.1 at that port met this server's clients. Only an address family
+// the machine lacks may go unanswered.
 
 import { execFile, execFileSync } from 'node:child_process';
+import { lookup } from 'node:dns/promises';
 import { chmodSync, existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 
 import pg from 'pg';
 
@@ -98,6 +111,53 @@ async function freePort(): Promise<number> {
   });
 }
 
+/** Whether nothing listens on `port` at 127.0.0.1, nor at ::1 where the host has IPv6: localhost's addresses. */
+async function portFree(port: number): Promise<boolean> {
+  for (const host of ['127.0.0.1', '::1']) {
+    const free = await new Promise<boolean>((resolve) => {
+      const server = createServer();
+      server.once('error', (err: NodeJS.ErrnoException) => resolve(err.code === 'EADDRNOTAVAIL' || err.code === 'EAFNOSUPPORT'));
+      server.listen(port, host, () => server.close(() => resolve(true)));
+    });
+    if (!free) return false;
+  }
+  return true;
+}
+
+/**
+ * Who answers at host:port: the server whose cluster_name is `name`, another (anything else that
+ * accepts the connection or fails it otherwise), nobody (ECONNREFUSED: the address exists and
+ * anyone may bind it), or no address at all (an address family the machine lacks, or can't reach).
+ */
+async function answers(host: string, port: number, name: string): Promise<'ours' | 'other' | 'none' | 'unsupported'> {
+  const client = new pg.Client({ host, port, user: 'ripresa', database: 'postgres', ssl: false, connectionTimeoutMillis: 10_000 });
+  client.on('error', () => undefined);
+  try {
+    await client.connect();
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code ?? '';
+    if (code === 'ECONNREFUSED') return 'none';
+    return ['EADDRNOTAVAIL', 'EAFNOSUPPORT', 'ENETUNREACH'].includes(code) ? 'unsupported' : 'other';
+  }
+  try {
+    const { rows } = await client.query<{ name: string }>("select current_setting('cluster_name') as name");
+    return rows[0]?.name === name ? 'ours' : 'other';
+  } catch {
+    return 'other';
+  } finally {
+    await client.end().catch(() => undefined);
+  }
+}
+
+/**
+ * Whether the server named `name` answers at `port` on every address localhost resolves to that the
+ * machine has (CLI Astra review 6, B2), and on one at least.
+ */
+export async function ownsLocalhost(port: number, name: string): Promise<boolean> {
+  const seen = await Promise.all((await lookup('localhost', { all: true })).map((a) => answers(a.address, port, name)));
+  return seen.includes('ours') && seen.every((s) => s === 'ours' || s === 'unsupported');
+}
+
 const openssl = (dir: string, args: string[]): void => {
   execFileSync('openssl', args, { cwd: dir, stdio: 'pipe' });
 };
@@ -124,7 +184,11 @@ function signedByCa(dir: string): void {
   openssl(dir, [...ca, '-gencrl', '-out', 'revoked.crl']);
 }
 
-export async function startTlsServer(bin: string | undefined, options: { signedByCa?: boolean } = {}): Promise<TlsServer> {
+/**
+ * `port`: the port to try first, as if another run had taken it after it was picked (no check
+ * before the start), for the test of that race; the server moves to another port when it isn't its own.
+ */
+export async function startTlsServer(bin: string | undefined, options: { signedByCa?: boolean; port?: number } = {}): Promise<TlsServer> {
   if (bin === undefined) {
     const given = process.env.RIPRESA_E2E_PG_BIN;
     throw new Error(`no initdb and pg_ctl ${given ? `in RIPRESA_E2E_PG_BIN (${given})` : 'found'}, and CI is set, so this TLS test must run, not skip: point RIPRESA_E2E_PG_BIN at the directory of a PostgreSQL server's binaries`);
@@ -132,7 +196,8 @@ export async function startTlsServer(bin: string | undefined, options: { signedB
   // Under /tmp: the socket's path must stay short.
   const dir = mkdtempSync('/tmp/ripresa-tls-');
   const data = join(dir, 'data');
-  const port = await freePort();
+  const name = basename(dir);
+  let port = 0;
   let started = false;
   const stop = (): void => {
     if (started) {
@@ -157,11 +222,11 @@ export async function startTlsServer(bin: string | undefined, options: { signedB
     openssl(dir, ['pkey', '-in', 'client.key', '-out', 'client-encrypted.key', '-aes256', '-passout', `pass:${passphrase}`]);
     chmodSync(join(dir, 'client.key'), 0o600);
     chmodSync(join(dir, 'client-encrypted.key'), 0o600);
-    writeFileSync(join(data, 'postgresql.auto.conf'), [
-      `port = ${port}`, "listen_addresses = 'localhost'", `unix_socket_directories = '${dir}'`,
+    const conf = (p: number): string => [
+      `port = ${p}`, "listen_addresses = 'localhost'", `unix_socket_directories = '${dir}'`, `cluster_name = '${name}'`,
       'ssl = on', `ssl_cert_file = '${join(dir, 'server.crt')}'`, `ssl_key_file = '${join(dir, 'server.key')}'`, `ssl_ca_file = '${join(dir, 'clientca.crt')}'`,
       'fsync = off', 'shared_buffers = 16MB', 'max_connections = 20', '',
-    ].join('\n'));
+    ].join('\n');
     writeFileSync(join(data, 'pg_hba.conf'), [
       'local all all trust',
       'hostssl all certuser all cert',
@@ -172,8 +237,29 @@ export async function startTlsServer(bin: string | undefined, options: { signedB
       'host all md5user all md5',
       'host all all all trust', '',
     ].join('\n'));
-    execFileSync(join(bin, 'pg_ctl'), ['-D', data, '-l', join(dir, 'server.log'), '-w', '-t', '60', 'start'], { stdio: 'pipe' });
-    started = true;
+    // Picked just before the start, and kept only if every address of localhost answers as this server.
+    for (let attempt = 1; ; attempt++) {
+      port = attempt === 1 && options.port !== undefined ? options.port : await freePort();
+      if (attempt > 1 || options.port === undefined) {
+        if (!(await portFree(port))) {
+          if (attempt >= 10) throw new Error(`no free port for the TLS test server after ${attempt} tries`);
+          continue;
+        }
+      }
+      writeFileSync(join(data, 'postgresql.auto.conf'), conf(port));
+      try {
+        execFileSync(join(bin, 'pg_ctl'), ['-D', data, '-l', join(dir, 'server.log'), '-w', '-t', '60', 'start'], { stdio: 'pipe' });
+        started = true;
+      } catch (err) {
+        // Every address taken since the check: another port.
+        if (attempt >= 10) throw err;
+        continue;
+      }
+      if (await ownsLocalhost(port, name)) break;
+      execFileSync(join(bin, 'pg_ctl'), ['-D', data, '-m', 'immediate', '-w', 'stop'], { stdio: 'pipe' });
+      started = false;
+      if (attempt >= 10) throw new Error(`no port of its own for the TLS test server after ${attempt} tries (last ${port})`);
+    }
     const sql = async <R extends pg.QueryResultRow>(text: string, values: unknown[] = []): Promise<R[]> => {
       const client = new pg.Client({ host: dir, port, user: 'ripresa', database: 'postgres' });
       await client.connect();

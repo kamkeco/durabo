@@ -282,6 +282,13 @@ export function buildTraces(calls: readonly WireCall[], ctx: TraceContext): Map<
         if (genuine && (status === 'lease_lost' || (isObject(status) && status.status === 'lease_lost'))) continue;
         entry.push(['lease', genuine ? `${alias}@${epoch}` : `${alias}@${epoch} with a token no claim returned`]);
       }
+      if (fn === 'replay_outline') {
+        // E11 (contract, "Changing workflow code (E11)", SDK rule 2): an SDK reads the run's outline
+        // (its highest seq and its patches) with its first page of checkpoints at every attempt above
+        // epoch 1, a read of that run of reads (rule 4); the reference runner, which has no patches,
+        // makes none.
+        continue;
+      }
       if (fn === 'checkpoints') {
         // Rule 4: page size and prefetching vary; one entry per run of reads. A first attempt's
         // reads straight after its claim are left out: an SDK may skip them, since no checkpoint

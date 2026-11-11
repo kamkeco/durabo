@@ -61,10 +61,13 @@ function scansOf(node: PlanNode): string[] {
 
 /**
  * Tables whose size doesn't grow with the workload: one row each (the installation record of the
- * notifications-and-security stream, retention's sweep position, E11's drain_ack), or one a tick job
- * at most (the halving a job's budget cut short). Node-type checks skip them; the row bound still applies.
+ * notifications-and-security stream, retention's sweep position, E11's drain_ack, E17's bucket_ack and
+ * retention_cursor, each keyed by `one boolean check (one)`), or one a tick job at most (the halving a
+ * job's budget cut short). Node-type checks skip them; the row bound still applies.
  */
-const FIXED_SIZE = new Set(['installation', 'retention_sweep', 'tick_bisections', 'drain_ack']);
+const FIXED_SIZE = new Set([
+  'installation', 'retention_sweep', 'tick_bisections', 'drain_ack', 'bucket_ack', 'retention_cursor',
+]);
 
 /**
  * Indexes whose size worker concurrency bounds, not the backlog: the running set (contract section
@@ -219,17 +222,30 @@ async function insertBacklog(client: pg.Client, b: Backlog, from: number, to: nu
   const finishedAt = `${lit(T0)}::timestamptz - interval '1 hour'`;
   // A finished task's expire_at is its finish plus its queue's retention, as a final transition sets it (E17).
   const expireAt = `ripresa.add_ms(${finishedAt}, (select q.retention_ms from ripresa.queues as q where q.name = ${lit(b.queue)}))`;
-  await client.query(`
-    insert into ripresa.tasks (id, queue, task, state, priority, run_at, handler_version, payload,
-      max_attempts, retry, enqueued_at, root_id, epoch, finished_at, expire_at, result)
+  const rows = `
     select x.id, ${lit(b.queue)}, ${lit(b.task ?? 'job')}, ${lit(b.state)}, ${b.priority ?? 0}, x.run_at,
-      ${b.version}, '{}', 1, '{"kind": "none"}', least(x.run_at, ${lit(T0)}::timestamptz), x.id,
+      ${b.version}, '{}'::jsonb, 1, '{"kind": "none"}'::jsonb, least(x.run_at, ${lit(T0)}::timestamptz), x.id,
       ${finished ? 1 : 0}, ${finished ? finishedAt : 'null'}, ${finished ? expireAt : 'null'},
       ${finished ? "'{}'::jsonb" : 'null'}
     from generate_series(${from + 1}, ${to}) as g
     cross join lateral (select ('00000000-0000-7000-${b.series.toString(16).padStart(4, '0')}-'
                                  || lpad(to_hex(g), 12, '0'))::uuid as id,
-                               ${b.runAt} as run_at) as x`);
+                               ${b.runAt} as run_at) as x`;
+  const columns = `id, queue, task, state, priority, run_at, handler_version, payload,
+      max_attempts, retry, enqueued_at, root_id, epoch, finished_at, expire_at, result`;
+  if (!finished) {
+    await client.query(`insert into ripresa.tasks (${columns}) ${rows}`);
+    return;
+  }
+  // A finished task is in the finished tables (E17, L2): here the overflow table, where a final
+  // transition puts it when no bucket is open for its expire_at (as on the tests' clock), with its
+  // entry in the row-delete cursor's due list.
+  await client.query(`
+    with f as (
+      insert into ripresa.finished_overflow (${columns}, bucket_at, row_delete)
+      select r.*, r.expire_at, true from (${rows}) as r(${columns})
+      returning id, expire_at)
+    insert into ripresa.retention_due (expire_at, task_id) select f.expire_at, f.id from f`);
 }
 
 /**

@@ -16,7 +16,10 @@ async function watermark(s: Scheduler, name: string): Promise<Date | null> {
 /** Cancels the schedule's occurrences and ticks, so retention (retention_ms 0) deletes them and their keys. */
 async function forget(s: Scheduler, name: string): Promise<void> {
   for (const o of await s.occurrences(name)) expect(await s.e.cancel(o.task_id)).toBe('cancelled');
-  const { report } = await s.e.tick();
+  // E17: the row-delete cursor deletes them once a retention fence covers them, published by a tick
+  // and settled by the next one's seal.
+  let { report } = await s.e.tick();
+  if ((report.retention as Record<string, unknown>).fence_published === true) ({ report } = await s.e.tick());
   expect(report.retention).toMatchObject({ keys_expired: expect.any(Number) });
   expect(await s.occurrences(name)).toEqual([]);
   expect(await s.e.query('select key from ripresa.idempotency_keys')).toEqual([]);

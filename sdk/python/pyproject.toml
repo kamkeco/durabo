@@ -31,6 +31,18 @@ django = [
 encryption = [
     "cryptography>=42",
 ]
+# ripresa.testing.pytest, the opt-in pytest plugin (-p ripresa.testing.pytest): never a pytest11 entry
+# point, so installing ripresa changes no project's pytest run.
+testing = [
+    "pytest>=8",
+    "pytest-asyncio>=0.24",
+]
+# OpenTelemetry spans and metrics through the API only (docs/design/observability.md, 2.6): without
+# it the SDK imports and calls nothing of OpenTelemetry; with it and no SDK configured, the API's
+# tracer and meter are no-ops.
+otel = [
+    "opentelemetry-api>=1.27",
+]
 
 [dependency-groups]
 dev = [
@@ -42,6 +54,13 @@ dev = [
     "sqlalchemy[asyncio]>=2.0",
     "django>=4.2",
     "cryptography>=42",
+    "pytest>=8",
+    "pytest-asyncio>=0.24",
+    # The tests' exporters (e2e/workers/python/otel_export.py) and OpenTelemetry's logging
+    # instrumentation (otel_logs.py, logs.e2e.ts): test dependencies only.
+    "opentelemetry-api>=1.27",
+    "opentelemetry-sdk>=1.27",
+    "opentelemetry-instrumentation-logging>=0.48b0",
 ]
 
 [build-system]

@@ -22,7 +22,7 @@ import socket
 import threading
 import time
 import uuid
-from collections.abc import Coroutine, Sequence
+from collections.abc import Callable, Coroutine, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import timedelta
@@ -33,6 +33,8 @@ from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 from psycopg_pool import AsyncConnectionPool, ConnectionPool, PoolTimeout
 
+from . import _faults
+from ._clock import pool_check, pool_check_sync
 from ._codec import debug_values as codec_debug
 from ._codec import decode
 from ._conn import SDK_NAME, SDK_VERSION, Limits, connect_kwargs, log
@@ -47,6 +49,7 @@ from ._errors import (
     ControlFlow,
     LeaseLost,
     NonRetryable,
+    NotATestInstall,
     ProtocolMismatch,
     Quarantined,
     RipresaError,
@@ -62,6 +65,7 @@ from ._hello import greet
 from ._lease import EXIT_STUCK_HANDLER, Keeper, Lease, StuckHandler
 from ._listener import Listener
 from ._migrate import check_protocol
+from ._otel import WORKER_ID, Telemetry, task_attrs, timing
 from ._profile import MAX_BATCH, check_int, check_name, check_seconds, lease_ms
 from ._run import Returned, Run
 from ._schedules import items as schedule_items
@@ -73,6 +77,7 @@ from ._sql import (
     FAIL,
     HEARTBEAT_WORKER,
     PROTOCOL_RANGE,
+    PUT_CHECKPOINT,
     QUARANTINE,
     RECONCILE_SCHEDULES,
     REGISTER_WORKER,
@@ -82,10 +87,21 @@ from ._sql import (
     first,
 )  # fmt: skip
 from ._task import Task
+from ._test_install import require_test_install
 from ._transaction import EngineDatabase, engine_database
 from ._waits import profile_problem
 from ._work import CountingExecutor, begin, task_factory
 from .testing import Boundary, BoundaryInfo, BoundarySignal, hold
+
+# Named fault points on the pool's engine calls (``_faults.py``): before the call is sent, and after
+# it answered, before the SDK reads the answer.
+_FAULT_BEFORE: dict[str, str] = {PUT_CHECKPOINT: "checkpoint.before_write", COMPLETE: "complete.before_send"}
+_FAULT_AFTER: dict[str, str] = {PUT_CHECKPOINT: "checkpoint.committed_unanswered", CLAIM: "claim.sent"}
+
+
+def _fault_at(points: dict[str, str], sql: object) -> str | None:
+    return points.get(sql) if isinstance(sql, str) else None
+
 
 if TYPE_CHECKING:
     from ._app import App
@@ -94,6 +110,7 @@ wlog = log.getChild("worker")
 SETTLED = "its handler has settled"
 _ALL = "*"  # every queue, as one shard, while the engine's shards aren't known
 _RETRYABLE_DB = (psycopg.OperationalError, PoolTimeout)
+_DUE_NOW_FLOOR_S = 0.01  # the maintenance loop's pause between ticks while tick reports something due now
 P = ParamSpec("P")
 T = TypeVar("T")
 
@@ -152,7 +169,9 @@ class Worker:
       ``health_address``), on ``health_host`` (default 127.0.0.1), from the start of ``run()`` to its
       end: 200 or 503 with ``health()`` as JSON. None (the default) serves nothing;
     * ``liveness_bound``: the seconds one pass of the claim loop may take outside its waits before
-      the worker isn't live (default: 60, or twice the lease if longer).
+      the worker isn't live (default: 60, or twice the lease if longer);
+    * ``tracer_provider``, ``meter_provider``: OpenTelemetry's, for this worker's spans and metrics
+      (default: the app's, else the global ones), with the extra ``ripresa[otel]``.
     """
 
     def __init__(
@@ -178,8 +197,16 @@ class Worker:
         health_host: str = "127.0.0.1",
         liveness_bound: float | None = None,
         reconcile_schedules: bool = True,
+        tracer_provider: Any = None,
+        meter_provider: Any = None,
     ) -> None:
         self.app = app
+        given = app._providers  # pyright: ignore[reportPrivateUsage]
+        self.telemetry = (
+            app.telemetry
+            if tracer_provider is None and meter_provider is None
+            else Telemetry(tracer_provider or given[0], meter_provider or given[1])
+        )
         self.codec = app.codec  # every attempt's values sealed and opened with the app's encryption
         if not isinstance(reconcile_schedules, bool):  # pyright: ignore[reportUnnecessaryIsInstance]
             raise ValueProfileError("reconcile_schedules", "must be True or False")
@@ -187,7 +214,7 @@ class Worker:
         if boundary is not None and not callable(boundary):
             raise ValueProfileError("boundary", "must be a function: boundary(point, info, signal)")
         self.boundary = boundary
-        names = list(queues) if queues else sorted({task.queue for task in app.tasks.values()}) or ["default"]
+        names = list(queues) if queues else sorted({task.queue for task in app.task_versions.values()}) or ["default"]
         self.queues = [check_name("queue", q) for q in names]
         # The engine takes at most 1,000 leases per renew and 1,000 tasks per claim.
         self.concurrency = check_int("concurrency", concurrency, 1, MAX_BATCH)
@@ -211,7 +238,14 @@ class Worker:
         self.listener_dsn = listener_dsn or app.dsn
         self._listener: Listener | None = None
         self._kwargs = connect_kwargs(app.dsn, Limits.for_lease(self.lease_ms), "ripresa-worker")
-        self._caps = [{"task": t.name, "version": t.version} for t in app.tasks.values()]
+        # The app's clock (``_clock.py``): the engine's now() only. Leases, renewals and every cadence of
+        # the worker are real monotonic time (Python round 18).
+        self._clock = app.clock
+        # Set by ``ripresa.testing.worker`` only, before ``run()``: user code past a limit is reported
+        # to the test (``testing.StuckHandler``) instead of ending the process.
+        self.on_stuck: Callable[[str], None] | None = None
+        # Every registered version: one worker serves several versions of a task name (E11).
+        self._caps = [{"task": t.name, "version": t.version} for t in app.task_versions.values()]
         if not 1 <= len(self._caps) <= MAX_BATCH:
             raise ValueProfileError(
                 "capabilities", f"a worker runs 1 to {MAX_BATCH} tasks, this app has {len(self._caps)}"
@@ -219,7 +253,8 @@ class Worker:
         self._running: dict[uuid.UUID, _Slot] = {}
         self._stopping = False
         self._forced = False
-        self._refusal: ProtocolMismatch | None = None  # the protocol refusal that stopped the worker
+        # The refusal that stopped the worker: a protocol (RP002), or a virtual clock's test install (PY16-B2).
+        self._refusal: ProtocolMismatch | NotATestInstall | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._wake: asyncio.Event | None = None
         self._force: asyncio.Event | None = None
@@ -264,6 +299,9 @@ class Worker:
         self._loop = asyncio.get_running_loop()
         self._phase = "starting"
         server: asyncio.Server | None = None
+        self._clock.attach(self)  # a VirtualClock asks it before it moves (held_attempts)
+        named = WORKER_ID.set(str(self.worker_id))  # its records' ripresa_worker_id, its tasks' too (2.7)
+        self.telemetry.worker_started(self.concurrency, lambda: self.health().ready, str(self.worker_id))
         try:
             if self.health_port is not None:
                 server = await serve_health(self.health_host, self.health_port, self.health, str(self.worker_id))
@@ -273,10 +311,12 @@ class Worker:
             await self._run()
         finally:
             self._phase = "stopped"
+            self._clock.detach(self)
             if server is not None:
                 server.close()
                 with contextlib.suppress(Exception):
                     await asyncio.wait_for(server.wait_closed(), 1.0)
+            WORKER_ID.reset(named)
 
     def health(self) -> Health:
         """Whether the worker is live and whether it's ready, with the reasons (``Health``). Cheap
@@ -320,8 +360,12 @@ class Worker:
         return Health(not live, not live and not ready, tuple(live), tuple(live + ready))
 
     async def _run(self) -> None:
-        loop = asyncio.get_running_loop()
+        # The stop events first: a stop() after a start that fails below finds them (PY16-S1).
         self._wake, self._force = asyncio.Event(), asyncio.Event()
+        # A virtual clock against a database that isn't a test install raises here, before the pool,
+        # the keeper, the listener or any claim (PY15-B1), asked at every start (PY16-B2).
+        await require_test_install(self.app)
+        loop = asyncio.get_running_loop()
         self._executor = ThreadPoolExecutor(self.threads, thread_name_prefix="ripresa-handler")
         kwargs = {"autocommit": True, **self._kwargs}
         self._pool = AsyncConnectionPool(
@@ -332,6 +376,7 @@ class Worker:
             open=False,
             timeout=10.0,
             name="ripresa-worker",
+            check=pool_check(self._clock),
         )
         await self._pool.open(wait=True, timeout=30.0)
         signals: list[signal.Signals] = []
@@ -353,7 +398,8 @@ class Worker:
                 await self._reconcile(self.app.owner)
             self._keeper = Keeper(
                 self.app.dsn, self._kwargs, self.worker_id, self.lease_ms, self._abort_threadsafe, self.stuck_handler,
-                on_refused=lambda exc: self.refused(exc, "the renewal connection"),
+                on_refused=lambda exc: self.refused(exc, "the renewal connection"), clock=self._clock,
+                on_stuck=self.on_stuck,
             )  # fmt: skip
             self._keeper.start()
             if self.handle_signals and threading.current_thread() is threading.main_thread():
@@ -400,13 +446,14 @@ class Worker:
         database that refuses this SDK's protocol stops the worker, as at shutdown: no more claims."""
         try:
             await greet(conn)
-        except ProtocolMismatch as exc:
+        except (ProtocolMismatch, NotATestInstall) as exc:
             self.refused(exc, "the worker's pool")
             raise
 
-    def refused(self, exc: ProtocolMismatch, where: str) -> None:
-        """The database refused this SDK's protocol (``RP002``) on ``where``, a connection of the
-        worker's own: its pool's, the listener's, the renewal connection or a transaction pool's.
+    def refused(self, exc: ProtocolMismatch | NotATestInstall, where: str) -> None:
+        """The database refused this SDK's protocol (``RP002``), or a virtual clock found it isn't a
+        test install (``NotATestInstall``, PY16-B2), on ``where``, a connection of the worker's own:
+        its pool's, the listener's, the renewal connection or a transaction pool's.
         Whichever it was, the worker stops as at shutdown (PYA-B1; PY11-B2), and ``run()`` raises it.
         Thread-safe: the keeper's thread and sync handlers' steps call it too."""
         loop = self._loop
@@ -422,7 +469,7 @@ class Worker:
         with contextlib.suppress(RuntimeError):  # the loop is closed: the worker has stopped
             loop.call_soon_threadsafe(self._stop_refused, exc, where)
 
-    def _stop_refused(self, exc: ProtocolMismatch, where: str) -> None:
+    def _stop_refused(self, exc: ProtocolMismatch | NotATestInstall, where: str) -> None:
         if self._refusal is None:
             self._refusal = exc
         if self._wake is not None and not self._stopping:
@@ -449,7 +496,7 @@ class Worker:
         session stops the worker, as on any other connection of its own (PY11-B2)."""
         try:
             return await lst.connect()
-        except ProtocolMismatch as exc:
+        except (ProtocolMismatch, NotATestInstall) as exc:
             self.refused(exc, "the listener's connection")
             raise
 
@@ -461,7 +508,14 @@ class Worker:
         ``exists``. Claims pass ``retries=0``. A lease-owned call passes its attempt's ``lease``:
         its retries are that attempt's events, logged through ``Lease.log``, so the application's
         log handlers run for them as the attempt's user code (review 6, R6-2)."""
-        return (await self._fetch_timed(sql, params, retries, lease))[0]
+        return (await self._fetch_measured(sql, params, retries, lease))[0]
+
+    async def _fetch_measured(
+        self, sql: Any, params: tuple[Any, ...], retries: int, lease: Lease | None = None
+    ) -> tuple[list[dict[str, Any]], float]:
+        """``_fetch_timed``, timed into ``ripresa.client.operation.duration``, its retries included."""
+        with timing(self.telemetry, sql):
+            return await self._fetch_timed(sql, params, retries, lease)
 
     async def _fetch_timed(
         self, sql: Any, params: tuple[Any, ...], retries: int, lease: Lease | None = None
@@ -478,11 +532,15 @@ class Worker:
         async def once() -> tuple[list[dict[str, Any]], float]:
             async with pool.connection() as conn:
                 await self._greet(conn)
+                if _faults.ARMED is not None and (point := _fault_at(_FAULT_BEFORE, sql)) is not None:
+                    await _faults.fire(point)
                 cur = conn.cursor(row_factory=dict_row)
                 sent = time.monotonic()
                 await cur.execute(sql, params)
                 rows = await cur.fetchall()
                 self._answered = time.monotonic()  # health(): the pool answered
+                if _faults.ARMED is not None and (point := _fault_at(_FAULT_AFTER, sql)) is not None:
+                    await _faults.fire(point)
                 return rows, sent
 
         while True:
@@ -521,17 +579,17 @@ class Worker:
         attempt, they would be pieces of it, aborted when it ends (review 6, R6-1). The shutdown
         closes both. Neither connects before a step asks it for a connection."""
         kwargs = {"autocommit": True, **self._kwargs}
-        if any(task.is_async for task in self.app.tasks.values()):
+        if any(task.is_async for task in self.app.task_versions.values()):
             pool: AsyncConnectionPool[psycopg.AsyncConnection[Any]] = AsyncConnectionPool(
                 self.app.dsn, kwargs=kwargs, min_size=0, max_size=self.concurrency, open=False, timeout=10.0,
-                name="ripresa-transactions",
+                name="ripresa-transactions", check=pool_check(self._clock),
             )  # fmt: skip
             await pool.open()
             self._tx_pool = pool
-        if any(not task.is_async for task in self.app.tasks.values()):
+        if any(not task.is_async for task in self.app.task_versions.values()):
             sync_pool: ConnectionPool[psycopg.Connection[Any]] = ConnectionPool(
                 self.app.dsn, kwargs=kwargs, min_size=0, max_size=self.threads, open=False, timeout=10.0,
-                name="ripresa-transactions-sync",
+                name="ripresa-transactions-sync", check=pool_check_sync(self._clock),
             )  # fmt: skip
             sync_pool.open()  # starts its threads; nothing to wait for with no connection to make
             self._tx_sync_pool = sync_pool
@@ -559,7 +617,7 @@ class Worker:
         if self.wake_ups:
             lst = self._listener = Listener(
                 self.listener_dsn, [{"queue": q, "capabilities": self._caps} for q in self.queues], self.fetch,
-                self.worker_id,
+                self.worker_id, self._clock,
             )  # fmt: skip
             await self._wake_loop(lst)
         else:
@@ -852,7 +910,35 @@ class Worker:
         at = start % len(self.queues)
         return self.queues[at:] + self.queues[:at]
 
+    def held_attempts(self) -> list[str]:
+        """The attempts holding one of this worker's leases, and those whose user code still runs
+        after their slot ended, named (``VirtualClock.advance`` refuses to move while there are any)."""
+        slots = list(self._running.values())
+        out = [f"task {s.claimed.task} {s.claimed.task_id} (epoch {s.claimed.epoch}) holds a lease" for s in slots]
+        held = {s.claimed.task_id for s in slots}
+        if self._keeper is not None:
+            out += [
+                f"task {lease.task_id} (epoch {lease.epoch}) still runs code"
+                for lease in self._keeper.lingering()
+                if lease.task_id not in held
+            ]
+        return out
+
     async def _claim(self, free: int, queues: Sequence[str]) -> _Claimed:
+        """``_claim_round``, held back while the app's VirtualClock moves (``Clock.enter_claim``): a
+        claim starts before the move or after it, never across it, and a move waits for the claims
+        in flight, their leases recorded. Free on the real clock."""
+        clock = self._clock
+        while not clock.enter_claim():
+            if self._stopping:
+                return _Claimed()
+            await asyncio.sleep(0.005)
+        try:
+            return await self._claim_round(free, queues)
+        finally:
+            clock.leave_claim()
+
+    async def _claim_round(self, free: int, queues: Sequence[str]) -> _Claimed:
         """Claims up to ``free`` tasks from ``queues``, queue by queue. Each claimed task holds a slot
         and its lease is renewed from now on, but its handler starts only with ``_start``: a
         listener gives up its keys first (section 7, step 3). Stops at a claim that gave up with
@@ -865,7 +951,7 @@ class Worker:
         for queue in queues:
             params = (self.worker_id, queue, Jsonb(self._caps), free - len(got.slots), self.lease_ms)
             try:
-                rows, sent = await self._fetch_timed(CLAIM, params, retries=0)
+                rows, sent = await self._fetch_measured(CLAIM, params, retries=0)
             except Exception as exc:
                 if not got.slots:
                     raise
@@ -883,6 +969,10 @@ class Worker:
             for claimed in parsed:
                 got.more = got.more or claimed.more is True
                 lease = Lease(claimed.task_id, claimed.epoch, claimed.lease_token, self.lease_ms / 1000, sent)
+                lease.extra.update({
+                    "ripresa_queue": claimed.queue, "ripresa_task": claimed.task,
+                    "ripresa_version": claimed.handler_version, "ripresa_worker_id": str(self.worker_id),
+                })  # fmt: skip
                 slot = _Slot(claimed, lease)
                 self._running[claimed.task_id] = slot
                 self._keeper.add(lease)
@@ -941,6 +1031,7 @@ class Worker:
     async def _tick(self) -> float | None:
         self._last_tick = time.monotonic()
         rows = await self.fetch(TICK, (self.worker_id, 100), retries=0)
+        self.telemetry.timed("tick", time.monotonic() - self._last_tick, {"ripresa.worker.id": str(self.worker_id)})
         due_in = rows[0].get("due_in") if rows else None
         return None if due_in is None else float(due_in)
 
@@ -958,30 +1049,73 @@ class Worker:
         return interval if due_in is None else min(interval, max(0.01, due_in))
 
     async def _tick_loop(self) -> None:
-        """At least one tick a second even when every slot is busy, and a heartbeat every 5 s."""
+        """At least one tick a second even when every slot is busy, and a heartbeat every 5 s. A
+        tick whose report says something is due now (``due_in`` 0: a job stopped at its bound with
+        more to do) is followed by another at once, after a floor of 10 ms, while the reports say
+        so: each tick is bounded by its 100 ms, and the floor lets claims, handlers and other
+        workers' ticks in between (Python round 18, item 4)."""
         beat = 0.0
+        again = False
         while True:
-            await asyncio.sleep(max(0.05, self._last_tick + 1.0 - time.monotonic()))
+            pause = _DUE_NOW_FLOOR_S if again else max(0.05, self._last_tick + 1.0 - time.monotonic())
+            await asyncio.sleep(pause)
             try:
-                if time.monotonic() - self._last_tick >= 0.95:
-                    await self._tick()
+                if again or time.monotonic() - self._last_tick >= 0.95:
+                    due_in = await self._tick()
+                    again = due_in is not None and due_in <= 0.0
                 if time.monotonic() - beat >= 5.0:
                     beat = time.monotonic()
                     await self.fetch(HEARTBEAT_WORKER, (self.worker_id, self._stopping), retries=0)
             except Exception as exc:  # noqa: BLE001 - logged and retried next second
                 self._last_tick = time.monotonic()
+                again = False
                 wlog.warning("tick or heartbeat failed: %s", self._describe(exc))
 
     # -- running a handler ---------------------------------------------------------------------
 
     async def _execute(self, slot: _Slot) -> None:
+        """Runs one attempt in its ``process`` span (docs/design/observability.md, 2.6): a child of the
+        context in the task's ``traceparent``, a root without one or for a run after
+        ``continue_as_new`` (linked to it then); ended with the attempt's outcome. The handler, and
+        every durable call it makes, run in its context."""
+        claimed = slot.claimed
+        run = Run(self, claimed, slot.lease)
+        parent, root, links = self.telemetry.attempt_parent(claimed.headers, claimed.run)
+
+        def attributes() -> dict[str, str | bool | int | float]:
+            out = task_attrs(claimed.queue, claimed.task, claimed.handler_version, claimed.task_id)
+            out.update({
+                "messaging.operation.type": "process",
+                "messaging.operation.name": "process",
+                "messaging.message.id": str(claimed.task_id),
+                "ripresa.task.epoch": claimed.epoch,
+                "ripresa.task.run": claimed.run,
+                "ripresa.task.failures": claimed.failures,
+                "ripresa.worker.id": str(self.worker_id),
+            })  # fmt: skip
+            return out
+
+        name = f"process {claimed.queue}"
+        tel = self.telemetry
+        slots = {"ripresa.worker.id": str(self.worker_id)}
+        with tel.span(name, "consumer", attributes, parent=parent, root=root, links=links) as span:
+            run.span = span
+            if tel.meter is not None:
+                tel.slots_used.add(1, slots)
+            try:
+                await self._attempt(slot, run)
+            finally:
+                span.set("ripresa.attempt.outcome", run.outcome)
+                if tel.meter is not None:
+                    tel.slots_used.add(-1, slots)
+
+    async def _attempt(self, slot: _Slot, run: Run) -> None:
         claimed, lease = slot.claimed, slot.lease
         codec_debug.set(self.debug_values)  # this task's context, and the handler's
-        run = Run(self, claimed, lease)
         if self.boundary is not None:  # the testing observer: its signal also aborts once the worker stops
             run.observer = self.boundary
             run.signal = BoundarySignal(lambda: lease.state() or ("stopping" if self._stopping else None))
-        task = self.app.tasks.get(claimed.task)
+        task = self.app.task_versions.get((claimed.task, claimed.handler_version))  # the claimed version's handler
         loop = asyncio.get_running_loop()
         final = False  # the reported outcome ended the task: nobody can take it over
         try:
@@ -991,7 +1125,9 @@ class Worker:
                 if task is None:
                     await self._quarantine_unknown(claimed, lease)
                     run.outcome = "quarantined"
+                    run.span.failed(Quarantined("no handler for the task"), UNKNOWN_TASK)
                     return
+                await run.outline()  # what ctx.patched answers from (E11), with the first page
                 await run.load(0)
                 self._watch_hooks(loop)
                 lease.log(logging.DEBUG, "task %s (%s) started, epoch %d", claimed.task_id, claimed.task, claimed.epoch)
@@ -1124,6 +1260,7 @@ class Worker:
                 log(logging.INFO, "task %s cancelled while shutting down (a cancellation was pending)", tid)
         elif isinstance(flow, LeaseLost):
             run.outcome = "lease_lost"
+            run.span.failed(flow)
             log(
                 logging.WARNING,
                 "task %s: attempt %d abandoned after losing its lease: %s",
@@ -1136,6 +1273,8 @@ class Worker:
         elif isinstance(flow, Quarantined):
             # Decided by a durable call; recorded here, once none of the attempt's code runs (PYA-B4).
             run.outcome = "quarantined"
+            reason = run.pending_quarantine.get("type") if run.pending_quarantine else None
+            run.span.failed(flow, reason if isinstance(reason, str) else None)
             await run.record_quarantine()
         else:
             log(logging.ERROR, "task %s: unexpected control flow %r", tid, flow)
@@ -1161,6 +1300,7 @@ class Worker:
 
     async def _fail(self, run: Run, exc: Exception) -> bool:
         """Reports a handler's exception; True when that ended the task."""
+        run.span.failed(exc)  # its type and code only (B5): the message and traceback go to the logs alone
         if not await self._quiesced(run, exc):
             return False
         retryable = not isinstance(exc, (NonRetryable, CodecError, ValueProfileError))
@@ -1281,7 +1421,8 @@ class Worker:
             )  # fmt: skip
 
     def _request_stop(self) -> None:
-        assert self._wake is not None and self._force is not None
+        if self._wake is None or self._force is None:
+            return  # its start failed before it had anything to stop (PY16-S1)
         if self._stopping:
             if not self._forced:
                 self._forced = True
@@ -1347,7 +1488,8 @@ class Worker:
                 # at its lease's local deadline if it hasn't ended by then.
                 wlog.error("work a handler started is still running; waiting for it before stopping")
             while lingering:
-                if self.stuck_handler == "warn" and time.monotonic() >= max(lease.expires for lease in lingering):
+                warn = self.stuck_handler == "warn" or self.on_stuck is not None  # the testing worker's too
+                if warn and time.monotonic() >= max(lease.expires for lease in lingering):
                     wlog.critical(
                         "user code of %d attempts still runs at their local lease deadline; stopping without it"
                         " (stuck_handler='warn'): it runs on unguarded, and another worker may take its tasks over",

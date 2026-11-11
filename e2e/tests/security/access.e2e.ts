@@ -88,6 +88,7 @@ const MATRIX: Record<string, Role[]> = {
   'list_schedules(text,integer)': ['observer', 'administrator'],
   'ready_versions(integer,integer,jsonb)': ['observer', 'administrator'],
   'maintenance_lag()': ['observer', 'administrator'],
+  'history_status()': ['observer', 'administrator'],
   'schema_migrations(integer,integer)': ['observer', 'administrator'],
   'worker_health(integer,integer,integer)': ['observer', 'administrator'],
   'role_map()': ALL,
@@ -114,9 +115,16 @@ const MATRIX: Record<string, Role[]> = {
   'stream_channel(uuid)': ['producer', 'worker', 'observer'],
   'watch_stream(uuid,integer)': ['producer', 'worker', 'observer'],
   'decide(uuid,text,text,jsonb)': ['producer', 'administrator'],
+  // The version inventory is an operator read: counts and ids, no values.
+  'version_inventory(text,integer,jsonb,integer)': ['observer', 'administrator'],
+  // The export returns payloads, values and results: the observer's, never the administrator's alone.
+  'export_page(jsonb,jsonb,integer)': ['observer'],
+
   // E18 (observability): the scrape and the demand read (decided: observer and administrator).
   'metrics(text,boolean,boolean)': ['observer', 'administrator'],
   'demand(text,integer)': ['observer', 'administrator'],
+  // E18 round 2: explain, the verdict on one task, is an observer's read (design Part 4, Q1).
+  'explain(uuid)': ['observer', 'administrator'],
   // The repair of the counts is an administrator's (decided).
   'recount_metrics(text,jsonb)': ['administrator'],
 };
@@ -191,7 +199,9 @@ test('each role can call exactly the functions the matrix gives it; PUBLIC and u
     }
     expect(wrong).toEqual([]);
 
-    // Every public function runs as the owner with a fixed search_path; no internal one does.
+    // Every public function runs as the owner with a fixed search_path; no internal one does, but
+    // the history layout's deferred check (E17, 070_history.sql), which fires at the caller's commit
+    // as whoever the session is then, with search_path pg_catalog, pg_temp.
     const definers = await db.query<{ signature: string; schema: string; secdef: boolean; config: string[] | null }>(
       `select p.oid::regprocedure::text as signature, n.nspname as schema, p.prosecdef as secdef, p.proconfig as config
          from pg_proc p join pg_namespace n on n.oid = p.pronamespace where n.nspname in ('ripresa', 'ripresa_v1')`,
@@ -199,7 +209,8 @@ test('each role can call exactly the functions the matrix gives it; PUBLIC and u
     const bad = definers.filter((d) =>
       d.schema === 'ripresa_v1'
         ? !d.secdef || !(d.config ?? []).includes('search_path=pg_catalog, ripresa, pg_temp')
-        : d.secdef,
+        : d.secdef &&
+            !(d.signature === 'ripresa.tasks_final_moved()' && (d.config ?? []).includes('search_path=pg_catalog, pg_temp')),
     );
     expect(bad.map((d) => d.signature)).toEqual([]);
   });
@@ -261,7 +272,7 @@ test('roles reach the engine only through their functions, and the audit names w
       "select actor, on_behalf_of, action, details from ripresa.audit where action <> 'configure_grants' order by at, id",
     );
     expect(audit).toEqual([
-      { actor: roles.administrator, on_behalf_of: 'alice', action: 'resume', details: { from: 'failed', reason: 'rerun', failures: 1 } },
+      { actor: roles.administrator, on_behalf_of: 'alice', action: 'resume', details: { from: 'failed', reason: 'rerun', failures: 1, losses: 0, epoch: 1 } },
       { actor: roles.administrator, on_behalf_of: null, action: 'cancel', details: { from: 'ready', status: 'cancelled', reason: 'wrong order' } },
       { actor: roles.administrator, on_behalf_of: 'bob', action: 'put_queue', details: { queue: 'q', changes: { paused: { from: false, to: true } } } },
     ]);

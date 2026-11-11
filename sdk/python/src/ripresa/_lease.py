@@ -60,8 +60,10 @@ from typing import Any, Literal, NoReturn
 import psycopg
 from psycopg.rows import dict_row
 
+from . import _faults
+from ._clock import REAL, Clock, sync_fake_now_sync  # the engine's time on the renewal connection only
 from ._conn import log
-from ._errors import ProtocolMismatch
+from ._errors import NotATestInstall, ProtocolMismatch
 from ._failure import describe
 from ._hello import greet_sync
 from ._sql import RENEW
@@ -185,9 +187,14 @@ class Lease:
     """What this process knows about one lease. Shared between the event loop and the threads."""
 
     def __init__(self, task_id: uuid.UUID, epoch: int, token: Any, lease_s: float, sent_at: float) -> None:
+        # Every time of a lease is real monotonic time, whatever the app's clock (Python round 18):
+        # a VirtualClock moves only the engine's time, and never while a lease is held.
         self.task_id = task_id
         self.epoch = epoch
         self.token = token
+        # The attempt's attributes on every record ``log`` makes (docs/design/observability.md, 2.7):
+        # the worker adds the routing key and its id. Identifiers only, never a value.
+        self.extra: dict[str, Any] = {"ripresa_task_id": str(task_id), "ripresa_epoch": epoch}
         self.lease_s = lease_s
         self.renewed_at = sent_at
         self.reason: Reason | None = None
@@ -197,6 +204,7 @@ class Lease:
         self.suspended_at: float | None = None  # when the attempt suspended (monotonic)
         self.abort_queued = False  # an abort waits for the event loop
         self.stuck_logged = False
+
         self._abort_sent = False
         self._redeliver_at = 0.0
         self._lock = threading.Lock()
@@ -314,7 +322,7 @@ class Lease:
             return
         work = self._track()
         try:
-            wlog.log(level, message, *args, stacklevel=2)
+            wlog.log(level, message, *args, stacklevel=2, extra=self.extra)
         finally:
             if work is not None:
                 self.end(work)
@@ -332,8 +340,10 @@ class Lease:
             work = lease._track()
             if work is not None:
                 tracked.append((lease, work))
+        worker = leases[0].extra.get("ripresa_worker_id") if leases else None
+        extra = None if worker is None else {"ripresa_worker_id": worker}  # about several attempts: its id only
         try:
-            wlog.log(level, message, *args, stacklevel=2)
+            wlog.log(level, message, *args, stacklevel=2, extra=extra)
         finally:
             for lease, work in tracked:
                 lease.end(work)
@@ -389,8 +399,16 @@ class Keeper:
         lease_ms: int,
         on_abort: Callable[[Lease], None],
         stuck_handler: StuckHandler = "exit",
-        on_refused: Callable[[ProtocolMismatch], None] | None = None,
+        on_refused: Callable[[ProtocolMismatch | NotATestInstall], None] | None = None,
+        clock: Clock = REAL,
+        on_stuck: Callable[[str], None] | None = None,
     ) -> None:
+        # The app's clock, for the engine's time on the renewal connection only (``sync_fake_now``):
+        # the renewal cadence and every deadline here are real monotonic time (Python round 18).
+        self._clock = clock
+        # The in-process testing worker's (``ripresa.testing.worker``): user code still running past a
+        # limit goes to it instead of ending the process (``StuckHandler`` in the test).
+        self._on_stuck = on_stuck
         self._conninfo = conninfo
         self._kwargs = connect_kwargs
         self._worker_id = worker_id
@@ -489,7 +507,7 @@ class Keeper:
             try:
                 rows, sent = self._renew(leases)
             except Exception as exc:  # noqa: BLE001 - every failure is logged and retried
-                if isinstance(exc, ProtocolMismatch) and self._on_refused is not None:
+                if isinstance(exc, (ProtocolMismatch, NotATestInstall)) and self._on_refused is not None:
                     self._on_refused(exc)  # thread-safe: the worker stops, as at shutdown
                 failures += 1
                 Lease.log_all(
@@ -512,12 +530,16 @@ class Keeper:
         payload = json.dumps(
             [{"task_id": str(x.task_id), "epoch": x.epoch, "lease_token": _token(x.token)} for x in leases]
         )
+        sync_fake_now_sync(self._clock, conn)  # the engine's time on the app's clock (a virtual one only)
         cur = conn.cursor(row_factory=dict_row)
         sent = time.monotonic()
         self._in_flight_since = sent
         try:
             cur.execute(RENEW, (self._worker_id, payload, self._lease_ms))
-            return cur.fetchall(), sent
+            rows = cur.fetchall()
+            if _faults.ARMED is not None:
+                _faults.fire_sync("renew.answer_lost")  # renewed; the keeper never reads it
+            return rows, sent
         finally:
             self._in_flight_since = None
 
@@ -608,7 +630,7 @@ class Keeper:
                 cut_for = since
                 self._cut()
                 self._log(30, "lease renewal hung for %.1f s; closed its connection", time.monotonic() - since)
-            time.sleep(max(0.0, wake - time.monotonic()))
+            time.sleep(max(0.0, min(_TICK_S, wake - time.monotonic())))
 
     def _stuck(self, lease: Lease, when: str) -> None:
         """User code of the attempt still runs when it must not any more."""
@@ -620,6 +642,11 @@ class Keeper:
             else lease.ending or "its handler has settled"
         )
         what = f"task {lease.task_id} (epoch {lease.epoch}): user code of this attempt is still running {when} ({why})"
+        if self._on_stuck is not None:
+            if not lease.stuck_logged:
+                lease.stuck_logged = True
+                self._on_stuck(what)
+            return
         if self._stuck_handler == "exit":
             exit_now(
                 f"{what}; ending the process (exit status {EXIT_STUCK_HANDLER}) so that it can't act once another"
@@ -636,8 +663,8 @@ class Keeper:
         """When the backstop ends the process: half the margin after the earliest moment the
         watchdog would end it itself (the local deadline, the suspension grace, a given-up step
         body's deadline of an attempt whose user code runs); None when nothing would."""
-        if self._stuck_handler != "exit":
-            return None
+        if self._stuck_handler != "exit" or self._on_stuck is not None:
+            return None  # no backstop in a test's own process (``testing.worker``)
         out: float | None = None
         for lease in leases:
             if lease.running <= 0 or lease.final:

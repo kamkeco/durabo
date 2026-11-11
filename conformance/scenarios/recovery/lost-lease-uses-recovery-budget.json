@@ -8,10 +8,6 @@
     "T13",
     "T14"
   ],
-  "pending": {
-    "waits_for": "the recovery budget (STATUS, revised OI-14): losses and max_losses",
-    "reason": "the base engine charges a lost lease to failures, so with retry none the task fails"
-  },
   "queues": {
     "q": {
       "default_retry": {

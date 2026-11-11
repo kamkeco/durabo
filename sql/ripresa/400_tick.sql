@@ -194,7 +194,8 @@ end $$;
 -- first (tick_bisections), then the others, oldest first. Those of tasks gone are done with: their
 -- deferrals are deleted and they aren't returned, so a call writes at most p_limit rows whatever is
 -- due, the deletes of the deferrals its caller's batch would have deleted (rule f), and deferrals
--- of many tasks gone are cleared over as many calls as it takes. Each task probed by its id (rule g).
+-- of many tasks gone are cleared over as many calls as it takes. Each task probed by its id (rule g):
+-- in ripresa.tasks, and for the cascade (job 11) in final_parents, cancel_queue and abandoned too.
 create function ripresa.tick_deferred_due(p_job int, p_now timestamptz, p_limit int) returns uuid[]
 language plpgsql
 as $$
@@ -209,8 +210,18 @@ begin
   v_ids := v_ids || array(select d.task_id from ripresa.tick_deferrals as d
                           where d.job::int = p_job and d.until <= p_now and d.task_id <> all (v_ids)
                           order by d.until limit p_limit - cardinality(v_ids));
+  -- A final task has left ripresa.tasks (E17, P1), but the cascade (job 11) may still have work
+  -- keyed by it: its flag (its row in ripresa.final_parents), its queue entry, or the abandoned rows
+  -- it owns. Such a task isn't gone, and its deferral keeps its streak (the backoff, rule d).
+  -- The history job (72, 445_tick_history.sql) works only on finished tasks: one is gone once its
+  -- row in ripresa.history_moves is.
   v_gone := array(select k.id from unnest(v_ids) as k(id)
-                  where (select t.id from ripresa.tasks as t where t.id = k.id) is null);
+                  where (p_job = 72 or (select t.id from ripresa.tasks as t where t.id = k.id) is null)
+                    and (p_job <> 11
+                         or ((select p.task_id from ripresa.final_parents as p where p.task_id = k.id) is null
+                             and (select q.task_id from ripresa.cancel_queue as q where q.task_id = k.id) is null
+                             and (select a.id from ripresa.abandoned as a where a.owner_id = k.id limit 1) is null))
+                    and (p_job <> 72 or (select m.task_id from ripresa.history_moves as m where m.task_id = k.id) is null));
   if cardinality(v_gone) = 0 then
     return v_ids;
   end if;
@@ -248,6 +259,11 @@ end $$;
 -- waits are all held now, or don't exist, in p_ids' order; the others are left for a later pass.
 -- Each wait is probed by its key (rule g). Nothing else can make a wait for a task whose row the
 -- caller holds: registration holds it too.
+-- Then, the same way, each task's own idempotency key reservation, which its final transition's
+-- move writes (its bucket, E17, P1; 070_history.sql) and which a producer repeating the key holds
+-- while its enqueue's transaction lasts (110_enqueue.sql): every job whose transition may end
+-- final takes its rows here, so none waits on it. Only the reservation that names the task: one
+-- that names another task isn't written. Each probed by its key (rule g).
 create function ripresa.tick_lock_waits(p_ids uuid[], p_parents boolean) returns uuid[]
 language plpgsql
 as $$
@@ -269,6 +285,16 @@ begin
       where t.parent_id is null or h.task_id is not null
          or (select w.task_id from ripresa.waits as w where w.task_id = t.parent_id) is null);
   end if;
+  v_ids := array(
+    select k.id from unnest(v_ids) with ordinality as k(id, n)
+    left join lateral (select t.queue, t.idempotency_key from ripresa.tasks as t where t.id = k.id offset 0) as t on true
+    left join lateral (select r.task_id from ripresa.idempotency_keys as r
+                       where r.queue = t.queue and r.key = t.idempotency_key and r.task_id = k.id offset 0
+                       for update skip locked) as h on true
+    where t.idempotency_key is null or h.task_id is not null
+       or (select r.task_id from ripresa.idempotency_keys as r
+           where r.queue = t.queue and r.key = t.idempotency_key and r.task_id = k.id) is null
+    order by k.n);
   return v_ids;
 end $$;
 
@@ -328,13 +354,21 @@ end $$;
 --   held task the token admits), and its place in its queue's count;
 -- - and, since it may end final (a task leaving running may), its parent's row and, once per
 --   parent wait, for the unit that satisfies it, the resolution: the wait, its checkpoint, the
---   parent's row and the rows it records (every child for mode all, the winner for first).
--- When even the first doesn't fit, it's taken alone if p_alone: a unit can't be split, so it makes
--- a batch of its own, the one exception to the bound (contract section 8, rule f): a child's
--- transition with the resolution of its parent's wait of up to 1,000 children writes at most
--- 1,015 rows, its deferral, its two slots and its count included. o_rows: what the prefix writes.
+--   parent's row and the rows it records (every child for mode all, the winner for first);
+-- - and when it may end final, its move (E17, P1; history_move_writes, 070_history.sql): the
+--   finished row's insert and the live row's delete, its side rows, and its history, two rows a
+--   row moved. 'final' and 'cancel' (not running) always end final; 'running' may only when the
+--   task asked to cancel, has its last attempt, has a total deadline or a policy that never
+--   retries (running_rows, 410_tick_running.sql: any other leaves running for a retry).
+-- When even the first doesn't fit, it keeps its history pending (one row, history_moves; job 72
+-- moves it, P3), and when it still doesn't fit, it's taken alone if p_alone: a unit can't be
+-- split, so it makes a batch of its own, the one exception to the bound (contract section 8, rule
+-- f): a child's transition with the resolution of its parent's wait of up to 1,000 children
+-- writes at most 1,022 rows, its deferral, its two slots, its count and its move included.
+-- o_rows: what the prefix writes; o_moves: what each unit's move may write of its history
+-- (tick_run.moves, 401_tick_run.sql), which the runner hands to the moves of each slice.
 create function ripresa.tick_prefix(p_ids uuid[], p_kind text, p_budget int, p_extra int, p_alone boolean,
-  out o_ids uuid[], out o_rows int)
+  out o_ids uuid[], out o_rows int, out o_moves int[])
 language plpgsql
 as $$
 declare
@@ -343,6 +377,10 @@ declare
   -- A row of ripresa.waits (500_waits.sql, created after this file).
   v_wait record;
   v_cost int;
+  v_move record;
+  v_hist int;
+  -- The earliest fence time the batch's transitions can read: tick_batch reads it after this.
+  v_now timestamptz := ripresa.fence_now();
   -- Per parent wait met so far: the children it still waits for, those of the prefix not counted.
   v_parents uuid[] := '{}';
   v_left int[] := '{}';
@@ -350,14 +388,18 @@ declare
 begin
   o_ids := '{}';
   o_rows := 0;
+  o_moves := '{}';
   foreach v_id in array coalesce(p_ids, '{}') loop
     -- The task, its parent and its slots, each probed by its key (rule g).
     select t.state, t.cancel_requested, t.parent_id, t.counted, p.state as parent_state,
+           t.queue, t.idempotency_key is not null as idempotent, t.cascade_pending,
+           t.failures, t.max_attempts, t.total_deadline_at, t.retry ->> 'kind' as retry_kind,
            (select count(*)::int from ripresa.flow_slots as s where s.task_id = t.id) as slots
     into v_task
     from ripresa.tasks as t left join ripresa.tasks as p on p.id = t.parent_id
     where t.id = v_id;
     v_cost := p_extra;
+    v_hist := null;
     if not found or v_task.state in ('succeeded', 'failed', 'cancelled') then
       null;
     elsif p_kind = 'cancel' and v_task.state = 'running' then
@@ -388,12 +430,29 @@ begin
           end if;
         end if;
       end if;
+      if p_kind <> 'running' or v_task.cancel_requested or v_task.failures + 1 >= v_task.max_attempts
+         or v_task.total_deadline_at is not null
+         or coalesce(v_task.retry_kind, '') not in ('fixed', 'exponential') then
+        -- Its move: a cancelled wait's checkpoint moves with the rest of its history.
+        v_move := ripresa.history_move_writes(v_id, v_task.queue, v_task.idempotent, v_task.cascade_pending, v_now,
+          case when p_kind = 'cancel' and v_task.state = 'waiting' then 1 else 0 end);
+        v_cost := v_cost + v_move.o_fixed + v_move.o_history;
+        v_hist := v_move.o_history;
+      end if;
     end if;
-    if o_rows + v_cost > p_budget and (cardinality(o_ids) > 0 or not p_alone) then
-      exit;
+    if o_rows + v_cost > p_budget then
+      exit when cardinality(o_ids) > 0;
+      if v_hist is not null and v_move.o_held < v_hist then
+        -- The first unit, over the bound with its history: it keeps that pending (-n - 1: held,
+        -- n rows reserved).
+        v_cost := v_cost - v_hist + v_move.o_held;
+        v_hist := -v_move.o_held - 1;
+      end if;
+      exit when o_rows + v_cost > p_budget and not p_alone;
     end if;
     o_ids := o_ids || v_id;
     o_rows := o_rows + v_cost;
+    o_moves := o_moves || coalesce(v_hist, 0);
   end loop;
 end $$;
 
@@ -424,7 +483,8 @@ begin
       delete from ripresa.leases as l where l.task_id = p_task_id;
       update ripresa.tasks as t set
         state = 'quarantined', entered_by = ripresa.entered_code('quarantined'), entered_at = p_now,
-        error = v_error, worker_id = null, lease_token = null, attempt_deadline_at = null
+        error = v_error, worker_id = null, lease_token = null, attempt_deadline_at = null,
+        rate_admitted = false
       where t.id = p_task_id;
     end if;
   exception

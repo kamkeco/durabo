@@ -115,8 +115,12 @@ end $$;
 -- Enqueues a task that ripresa.check_enqueue validated: creates its queue on first use, reserves
 -- its idempotency key and inserts it. A queue with max_outstanding counts it, or refuses it with
 -- RP001 (contract: "Flow control (E09)"); a ready task a concurrency limit can't take now is held (T01).
+-- With p_reserved_for, the caller has itself inserted the key's reservation in this transaction,
+-- pointing to that id (schedules' create_occurrence, 820): the task takes that id and the
+-- reservation is written once, not inserted and then taken over.
 create function ripresa.enqueue_checked(
-  r ripresa.enqueue_request, p_now timestamptz, out o_task_id uuid, out o_created boolean)
+  r ripresa.enqueue_request, p_now timestamptz, p_reserved_for uuid default null,
+  out o_task_id uuid, out o_created boolean)
 language plpgsql
 as $$
 declare
@@ -124,32 +128,36 @@ declare
   v_id uuid;
   v_existing uuid;
   v_expires timestamptz;
+  v_bucket bigint;
   v_locked_at timestamptz;
   v_held_by bigint;
 begin
   -- Only valid requests create queues.
   v_queue := ripresa.ensure_queue(r.queue);
-  v_id := ripresa.uuidv7();
+  v_id := coalesce(p_reserved_for, ripresa.uuidv7());
 
   -- The task is inserted only once its key's reservation points to it, under the reservation's
   -- lock. A reservation can disappear while this waits for its lock (tick drops expired ones), so
   -- the protocol repeats until this enqueue holds the reservation or has found its live task.
   -- Whether a reservation has run out is decided with the fence clock read after its lock, since
   -- the wait for the lock can outlast it; the task's enqueued_at stays the statement's time.
-  if r.idempotency_key is not null then
+  if r.idempotency_key is not null and p_reserved_for is null then
     loop
       insert into ripresa.idempotency_keys (queue, key, task_id, created_at)
       values (r.queue, r.idempotency_key, v_id, p_now)
       on conflict (queue, key) do nothing;
       exit when found;
-      select k.task_id, k.expires_at into v_existing, v_expires
+      select k.task_id, k.expires_at, k.bucket into v_existing, v_expires, v_bucket
       from ripresa.idempotency_keys as k
       where k.queue = r.queue and k.key = r.idempotency_key
       for update;
       if found then
-        -- The reservation lives while its task exists, then until expires_at.
+        -- The reservation lives while its task exists, then until expires_at. Its bucket (E17, C)
+        -- says where: NULL live, else finished (0: the overflow table), found by one statement
+        -- over both places, so a task its move or a resume carried across is found either way.
         v_locked_at := ripresa.fence_now();
-        if exists (select 1 from ripresa.tasks as t where t.id = v_existing)
+        if (case when v_bucket is null then exists (select 1 from ripresa.tasks as t where t.id = v_existing)
+                 else ripresa.history_place(v_existing) is not null end)
            or v_expires > v_locked_at then
           o_task_id := v_existing;
           o_created := false;
@@ -179,7 +187,8 @@ begin
   insert into ripresa.tasks (
     id, queue, task, state, priority, run_at, handler_version, payload, headers,
     idempotency_key, max_attempts, retry, enqueued_at, start_deadline_at, total_deadline_at,
-    run_ms, progress_ms, root_id, notify_result, flow_key, held_by, counted, entered_by, entered_at)
+    run_ms, progress_ms, root_id, notify_result, flow_key, held_by, counted, entered_by, entered_at,
+    max_losses)
   values (
     v_id, r.queue, r.task,
     case when r.run_at > p_now then 'scheduled' when v_held_by is not null then 'held' else 'ready' end,
@@ -189,7 +198,9 @@ begin
     case when r.start_ms is not null then ripresa.add_ms(r.run_at, r.start_ms) end,
     case when r.total_ms is not null then ripresa.add_ms(p_now, r.total_ms) end,
     r.run_ms, r.progress_ms, v_id, coalesce(r.notify_result, false), r.concurrency_key, v_held_by,
-    v_queue.max_outstanding is not null, ripresa.entered_code('create'), p_now);
+    v_queue.max_outstanding is not null, ripresa.entered_code('create'), p_now,
+    -- The recovery budget, snapshotted from the queue (revised OI-14).
+    v_queue.default_max_losses);
   o_task_id := v_id;
   o_created := true;
 end $$;

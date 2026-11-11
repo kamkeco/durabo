@@ -28,8 +28,20 @@ test.describe('tick', () => {
     await injectFault(e, bad);
 
     await e.advance(2000);
-    const { report } = await e.tick();
-    expect(report.promote).toMatchObject({ promoted: 249, quarantined: 1, errors: 0, more: false });
+    // Promote's share is 16 scopes a tick since E17's history and bucket jobs joined tick_jobs()
+    // (rule a): the halving down to the bad row can take a second tick, which goes on where the
+    // first stopped (tick_bisections).
+    const total = { promoted: 0, quarantined: 0, errors: 0 };
+    let more = true;
+    for (let tick = 0; tick < 3 && more; tick++) {
+      const { report } = await e.tick();
+      const p = report.promote as { promoted: number; quarantined: number; errors: number; more: boolean };
+      total.promoted += p.promoted;
+      total.quarantined += p.quarantined;
+      total.errors += p.errors;
+      more = p.more;
+    }
+    expect({ ...total, more }).toEqual({ promoted: 249, quarantined: 1, errors: 0, more: false });
     const quarantined = await e.task(bad);
     expect(quarantined).toMatchObject({
       state: 'quarantined',
@@ -38,20 +50,24 @@ test.describe('tick', () => {
     expect(await e.claim('q', { limit: 1000 })).toHaveLength(249);
   });
 
-  test('a running row with a corrupt retry policy is quarantined while the other leases are reaped', async ({
+  test('a running row with a corrupt retry policy is quarantined while the other run deadlines fail', async ({
     db,
     invariants,
   }) => {
     invariants.optOut('writes a corrupt retry policy directly, to see the reaper quarantine its row', ['I8']);
     const e = await Engine.open(db);
-    for (let i = 0; i < 20; i++) await e.enqueue('q', 'job', i, { retry: { kind: 'fixed', delay_ms: 0 } });
-    const claimed = await e.claim('q', { limit: 20, leaseMs: 1000 });
+    // A run deadline, not a lost lease: a lost lease retries after the recovery backoff, which never
+    // reads the policy (revised OI-14).
+    for (let i = 0; i < 20; i++) {
+      await e.enqueue('q', 'job', i, { retry: { kind: 'fixed', delay_ms: 0 }, deadlines: { run_ms: 1000 } });
+    }
+    const claimed = await e.claim('q', { limit: 20, leaseMs: 60_000 });
     const bad = claimed[5]?.task_id as string;
     await e.query(`update ripresa.tasks set retry = '{"kind": "exponential", "base_ms": "soon"}' where id = $1`, [bad]);
 
     await e.advance(1000);
     const { report } = await e.tick();
-    expect(report.running).toMatchObject({ reaped: 19, quarantined: 1, errors: 0 });
+    expect(report.running).toMatchObject({ deadline_run: 19, quarantined: 1, errors: 0 });
     expect(await e.task(bad)).toMatchObject({ state: 'quarantined', error: { type: 'maintenance_error', job: 'running' } });
     expect((await e.attempts(bad)).map((a) => a.outcome)).toEqual(['quarantined']);
     expect(await e.claim('q', { limit: 100 })).toHaveLength(19);
@@ -126,10 +142,13 @@ test.describe('tick', () => {
 
   test('next_due_at is the earliest scheduled task, lease or deadline, and NULL when idle', async ({ db }) => {
     const e = await Engine.open(db);
+    // E17: on the test's clock every bucket the install made is past, so the first ticks close,
+    // seal, retire and (with no maintainer) empty them; then the tick is idle.
+    for (let i = 0; i < 4; i++) await e.tick();
     expect((await e.tick()).next_due_at).toBeNull();
     await e.enqueue('q', 'job', {}, { delay_ms: 30_000 });
     expect((await e.tick()).next_due_at?.getTime()).toBe(e.now.getTime() + 30_000);
-    await e.enqueue('q', 'job', {});
+    const leased = await e.enqueue('q', 'job', {});
     await e.claimOne('q', { leaseMs: 10_000 });
     expect((await e.tick()).next_due_at?.getTime()).toBe(e.now.getTime() + 10_000);
     await e.enqueue('q', 'job', {}, { deadlines: { total_ms: 4000 } });
@@ -139,10 +158,11 @@ test.describe('tick', () => {
     const after = await e.tick();
     expect(after.report.running).toMatchObject({ reaped: 1 });
     expect(after.report.deadlines).toMatchObject({ failed: 1 });
-    // The reaped lease retries after the queue's default backoff (1 s, less up to 10% jitter).
+    // The reaped lease's first recovery retry is at once (revised OI-14), so the next due time is
+    // the failed task's retention.
+    expect(await e.task(leased)).toMatchObject({ state: 'ready', failures: 0, losses: 1 });
     const next = after.next_due_at?.getTime() ?? 0;
-    expect(next).toBeGreaterThanOrEqual(e.now.getTime() + 900);
-    expect(next).toBeLessThanOrEqual(e.now.getTime() + 1000);
+    expect(next).toBeGreaterThan(e.now.getTime());
     const lost = await e.query<{ worker_id: string }>("select worker_id from ripresa.attempts where outcome = 'lost'");
     expect(lost).toEqual([{ worker_id: WORKER_A }]);
   });

@@ -35,7 +35,7 @@ import uuid
 import weakref
 from collections.abc import Coroutine, Generator, Mapping
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, NoReturn, Protocol, TypeVar, cast
 
 import psycopg
@@ -56,6 +56,7 @@ from ._errors import (
     ControlFlow,
     LeaseLost,
     Nondeterminism,
+    NotATestInstall,
     ProtocolMismatch,
     Quarantined,
     RipresaError,
@@ -63,15 +64,22 @@ from ._errors import (
     Suspended,
     TaskBound,
     ValueProfileError,
+    VersionDrained,
+    WaitDeadlock,
     WorkerStopping,
 )
 from ._failure import bounded, clean_json, describe, error_object, traceback_of
 from ._lease import SUSPEND_GRACE_S, Lease, Work
+from ._otel import NOSPAN, Span, Telemetry
+from ._otel import current as current_span
+from ._profile import check_name
 from ._sql import (
     CHECKPOINTS,
     CONTINUE_AS_NEW,
+    PATCHED,
     PUT_CHECKPOINT,
     QUARANTINE,
+    REPLAY_OUTLINE,
     SLEEP,
     TRANSACTION_CHECKPOINT,
     WAIT_RESULTS,
@@ -90,9 +98,15 @@ if TYPE_CHECKING:
 wlog = log.getChild("worker")
 T = TypeVar("T")
 # How an engine call fails past the worker's retries: a database error, no connection, or the
-# error call_async maps one to: the value profile's (22023, an input-decoding error), RP003's.
-_FAILED = (psycopg.Error, PoolTimeout, ValueProfileError, TaskBound)
+# error call_async maps one to: the value profile's (22023, an input-decoding error), RP003's, RP004's,
+# RP005's.
+_FAILED = (psycopg.Error, PoolTimeout, ValueProfileError, TaskBound, VersionDrained, WaitDeadlock)
 _POLL = 0.005  # how often a held or draining call looks again
+
+
+def _utc(value: object) -> str | None:
+    """A span's time attribute: ISO 8601 in UTC, whatever the session's time zone."""
+    return value.astimezone(UTC).isoformat() if isinstance(value, datetime) else None
 
 
 async def shielded(call: Coroutine[Any, Any, T]) -> tuple[T, asyncio.CancelledError | None]:
@@ -119,6 +133,7 @@ class Runtime(Protocol):
     checkpoint_page: int
     app: App  # whose tasks it runs: a child it spawns belongs to it
     codec: Codec  # how values are stored: the app's encryption, if it has one
+    telemetry: Telemetry  # its tracer and meter (``_otel``): none without the extra
 
     async def fetch(
         self, sql: Any, params: tuple[Any, ...], retries: int = 3, *, lease: Lease | None = None
@@ -130,9 +145,9 @@ class Runtime(Protocol):
 
     async def engine_database(self) -> EngineDatabase: ...
 
-    def refused(self, exc: ProtocolMismatch, where: str) -> None:
-        """The database refused this SDK's protocol on a connection of the worker's own: the worker
-        stops, as at shutdown. Thread-safe."""
+    def refused(self, exc: ProtocolMismatch | NotATestInstall, where: str) -> None:
+        """The database refused this SDK's protocol, or isn't the test install a virtual clock needs,
+        on a connection of the worker's own: the worker stops, as at shutdown. Thread-safe."""
 
 
 @dataclass(frozen=True)
@@ -202,6 +217,16 @@ class Run:
         self.observer: Boundary | None = None
         self.signal: BoundarySignal | None = None
         self.outcome = "aborted"
+        self.span: Span = NOSPAN  # the attempt's ``process`` span, set by the worker
+        self.replayed: set[int] = set()  # the seqs a checkpoint answered (``ripresa.step.duration``)
+        # Patches (core contract, "Changing workflow code (E11)"): the run's history as the attempt
+        # found it (``outline``: its highest seq of 0 or more, -1 for none, and its patches' ids),
+        # this attempt's answers by id, and the patches it took and hasn't recorded yet, each with
+        # the seq k it was taken at (the next durable call's).
+        self.last_seq = -1
+        self.patches: frozenset[str] = frozenset()
+        self._answers: dict[str, bool] = {}
+        self._taken: list[tuple[str, int]] = []
 
     @property
     def task_id(self) -> uuid.UUID:
@@ -315,6 +340,71 @@ class Run:
             if len(rows) < page:
                 self._more = False
             self.lease.log(logging.DEBUG, "task %s: loaded %d checkpoints after seq %d", self.task_id, len(rows), after)
+
+    async def outline(self) -> None:
+        """Reads the run's ``replay_outline`` before the handler runs, at every attempt above
+        epoch 1 (rule 2): an attempt at epoch 1 has no history, so ``last_seq`` stays -1 and there
+        are no patches. A run after ``continue_as_new`` reads it too: it is empty then."""
+        if not self._more:
+            return
+        rows = await self.read(REPLAY_OUTLINE, (self.task_id,), "replay_outline", "the attempt", None)
+        row: Mapping[str, Any] = rows[0] if rows else {}
+        last, patches = row.get("last_seq"), row.get("patches")
+        self.last_seq = int(last) if isinstance(last, int) else -1
+        names = cast("list[object]", patches) if isinstance(patches, list) else []
+        self.patches = frozenset(str(p) for p in names)
+
+    def patched(self, change_id: str) -> bool:
+        """``ctx.patched``'s answer (rule 3), with ``k`` the seqs reserved so far: this attempt's
+        earlier answer for the id; else True when the history records it; else False when the history
+        holds a checkpoint at ``k`` or later (the run passed this point without the patch); else True,
+        and the patch is taken: recorded with ``k`` by the next ``flush``, before any durable call
+        looks its seq up and before any outcome. Takes no seq. The id is checked first (the name rule,
+        the ``ripresa:`` prefix: the value profile's error). Safe from any thread."""
+        check_name("patch id", change_id)
+        if change_id.startswith("ripresa:"):
+            raise ValueProfileError("patch id", "ids starting with 'ripresa:' are reserved for the SDK")
+        self.check()
+        self._check_spent()
+        with self._seq_lock:
+            answer = self._answers.get(change_id)
+            if answer is not None:
+                return answer
+            k = self.seq
+            if change_id in self.patches:
+                answer = True
+            elif k <= self.last_seq:
+                answer = False
+            else:
+                answer = True
+                self._taken.append((change_id, k))
+            self._answers[change_id] = answer
+        self.lease.log(logging.DEBUG, "task %s: patch %r is %s at seq %d", self.task_id, change_id,
+                       "taken" if answer else "not taken", k)  # fmt: skip
+        return answer
+
+    async def _record_patch(self, change_id: str, k: int) -> None:
+        """Records a taken patch (``patched``, rule 4): ``stored`` and ``exists`` are success;
+        ``conflict`` (the run holds a checkpoint at ``k`` or later, which the SDK's own order rules
+        out) is nondeterminism, naming that checkpoint as recorded; ``quarantined`` (a corrupt record
+        of the id) stops the attempt as an engine-made quarantine; ``lease_lost`` as always. A
+        refusal (``RP003``: the run's 1,001st patch, ``TaskBound``) or no answer: see ``write``."""
+        what = f"patch {change_id!r}"
+        rows, cancelled = await self.write(PATCHED, (*self.claimed.fence, k, change_id), "patched", what, k)
+        row: Mapping[str, Any] = rows[0] if rows else {}
+        status = row.get("status")
+        if status in ("stored", "exists"):
+            self.deliver(cancelled, what, k)
+            return
+        if status == "conflict":
+            note = f"the patch was taken before seq {k}, and the history holds this operation at seq {row.get('seq')}"
+            recorded = {"kind": row.get("kind"), "name": row.get("name"), "note": note}
+            await self.diverged(int(row.get("seq") or k), "patch", change_id, recorded)
+        if status == "quarantined":
+            self._quarantined_by_engine(f"the record of patch {change_id!r}")
+        if status == "lease_lost":
+            self.lose("patched")
+        raise RipresaError(f"patched returned {status!r}")
 
     def reserve(self, count: int = 1) -> int:
         """Takes the next sequence number, synchronously, when a durable call is made: in program
@@ -437,6 +527,8 @@ class Run:
         if seq > self._loaded_through:
             await self.load(seq, f"{kind} {name!r}", seq)
         found = self._checkpoints.pop(seq, None)  # replayed once: keep only the unreplayed page
+        if found is not None:
+            self.replayed.add(seq)
         if found is not None and (found.kind != kind or found.name != name):
             await self.diverged(seq, kind, name, {"kind": found.kind, "name": found.name})
         # Read defensively before anything of it reaches user code: exactly the engine's form for its
@@ -494,6 +586,12 @@ class Run:
         task as nondeterministic (review 6, R6-4)."""
         ended = [propagated] if propagated is not None else []
         async with self._flushing:
+            # Taken patches first: every checkpoint at a seq of k or more comes after the patch
+            # taken at k (rule 4), a survived failure's included.
+            while self._taken:
+                with self._seq_lock:
+                    change_id, k = self._taken.pop(0)
+                await self._record_patch(change_id, k)
             while True:
                 pending = [seq for seq in sorted(self._failed) if not any(self._failed[seq][3] is e for e in ended)]
                 if not pending:
@@ -535,11 +633,11 @@ class Run:
         abort_at = 0.0
         waited = False
         while lease.others(keep) > 0:
-            now = time.monotonic()
-            if now >= lease.expires:
+            if time.monotonic() >= lease.expires:
                 # Only with stuck_handler='warn' (the watchdog ends the process otherwise): the
                 # outcome is given up, the lease expires and the task runs again elsewhere.
                 raise LeaseLost(f"task {self.task_id}: work its handler started still runs at the lease deadline")
+            now = time.monotonic()
             if now >= abort_at:
                 abort_at = now + 0.1
                 self._abort(keep)
@@ -659,6 +757,8 @@ class Run:
             status = row.get("status", first(row))
             if self.observer is not None:
                 await self.observe("after_sleep", **where, outcome=str(status), go_on=status == "elapsed")
+            woke = row.get("wake_at")
+            current_span().set("ripresa.sleep.wake_at", _utc(woke))
             if status == "suspended":
                 self._ended(Suspended(f"task {self.task_id} sleeps until {row.get('wake_at')}"), line)
             if status == "cancelled":
@@ -731,8 +831,9 @@ class Run:
             rows, cancelled = await self.write(sql, (*self.claimed.fence, seq, name, *args), kind, what, seq)
             row: Mapping[str, Any] = rows[0] if rows else {}
             status = row.get("status")
+            deadline = row.get("deadline_at")
+            current_span().set("ripresa.wait.deadline_at", _utc(deadline))
             if status == "waiting":
-                deadline = row.get("deadline_at")
                 until = f", until {deadline.isoformat()} at the latest" if isinstance(deadline, datetime) else ""
                 self._ended(Suspended(f"task {self.task_id} waits ({what} at seq {seq}{until})"), line)
             if status == "cancelled":
@@ -955,37 +1056,54 @@ class Run:
                 " can return or raise, and a retry of the task replays that call"
             )
 
-    async def diverged(self, seq: int, kind: str, name: str, recorded: dict[str, Any]) -> NoReturn:
-        """Nondeterminism: quarantine the task with the difference, then unwind. Diagnostics name
-        the seq, kinds and names only: no checkpoint value, payload or result reaches the task's
-        error or the logs."""
-        message = f"replay diverged at seq {seq}: the code ran {kind} {name!r}, the history has {recorded}"
+    async def diverged(self, seq: int, kind: str, name: str, recorded: Mapping[str, Any] | None = None) -> NoReturn:
+        """Nondeterminism: quarantine the task with the difference, then unwind. The reason is
+        exactly ``{"type", "message", "seq", "replayed": {"kind", "name"}, "recorded": {"kind",
+        "name"}}`` (core contract, "Changing workflow code (E11)", Nondeterminism's reason): what
+        else is known (``recorded``'s ``note``: which check of one kind and name failed) goes into
+        the message. ``recorded`` without a kind is an engine's ``conflict``, which names nothing:
+        the checkpoint at ``seq`` is read to name it. Diagnostics name seqs, kinds, names and
+        classes only: no checkpoint value, payload or result reaches the task's error or the logs."""
+        note = None if recorded is None else recorded.get("note")
+        if recorded is None or "kind" not in recorded:
+            recorded = await self._recorded_at(seq)
+        theirs = {"kind": str(recorded["kind"]), "name": str(recorded["name"])}
+        if theirs == {"kind": kind, "name": name}:
+            message = f"replay diverged at seq {seq} ({kind} {name!r})"
+        else:
+            message = (
+                f"replay diverged at seq {seq}: the code ran {kind} {name!r}, the history has {theirs['kind']}"
+                f" {theirs['name']!r} there"
+            )
+        if note is not None:
+            message = f"{message}: {note}"
         reason = {
             "type": NONDETERMINISM,
             "message": message[:4000],
             "seq": seq,
             "replayed": {"kind": kind, "name": name},
-            "recorded": recorded,
+            "recorded": theirs,
         }
         await self.quarantine(reason, Nondeterminism(message))
 
+    async def _recorded_at(self, seq: int) -> dict[str, str]:
+        """The kind and name of the checkpoint at ``seq``, read when an engine call answered
+        ``conflict`` (which names nothing): the history holds another operation there, written after
+        this attempt loaded it. A read that fails ends the attempt (``read``)."""
+        rows = await self.read(CHECKPOINTS, (self.task_id, seq - 1, 1), "checkpoints", "the conflict", seq)
+        row = rows[0] if rows and int(rows[0]["seq"]) == seq else None
+        if row is None:
+            return {"kind": "unknown", "name": ""}
+        return {"kind": str(row["kind"]), "name": str(row["name"])}
+
     async def unreplayable(self, seq: int, name: str, error: JSON, kind: str = "step") -> NoReturn:
         """A checkpointed step failure whose exception class can't be imported (or instantiated):
-        without it the replay can't take the branch the first run took, so this is nondeterminism."""
+        without it the replay can't take the branch the first run took, so this is nondeterminism,
+        within one kind and name: the class goes into the message, never the error's message."""
         err = cast("dict[str, Any]", error) if isinstance(error, dict) else {}
-        recorded = {key: str(err.get(key))[:500] for key in ("module", "type")}  # the class, never the message
-        message = (
-            f"replay diverged at seq {seq}: {kind} {name!r} failed with {recorded['module']}.{recorded['type']},"
-            " which this code can't raise again (the class can't be imported)"
-        )
-        reason = {
-            "type": NONDETERMINISM,
-            "message": message[:4000],
-            "seq": seq,
-            "replayed": {"kind": kind, "name": name},
-            "recorded": {"error": recorded},
-        }
-        await self.quarantine(reason, Nondeterminism(message))
+        cls = ".".join(str(err.get(key))[:500] for key in ("module", "type"))
+        note = f"it failed with {cls}, which this code can't raise again (the class can't be imported)"
+        await self.diverged(seq, kind, name, {"kind": kind, "name": name, "note": note})
 
     async def undecodable(self, what: str, exc: Exception) -> NoReturn:
         """A payload or checkpoint this code can't decode: quarantine this task alone (core
@@ -1032,14 +1150,14 @@ class Run:
         until = self.quarantined_at + SUSPEND_GRACE_S
         abort_at = 0.0
         while lease.running > 0 or time.monotonic() > until:
-            now = time.monotonic()
-            if now > until:
+            if time.monotonic() > until:
                 lease.log(
                     logging.ERROR, "task %s: its code still ran %g s after its quarantine was decided, so the quarantine"
                     " isn't recorded: its lease runs out, and the next attempt meets the same history (epoch %d)",
                     self.task_id, SUSPEND_GRACE_S, epoch,
                 )  # fmt: skip
                 return
+            now = time.monotonic()
             if now >= abort_at:
                 abort_at = now + 0.1
                 self._abort(frozenset())

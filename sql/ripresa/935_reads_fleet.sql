@@ -6,24 +6,47 @@
 -- update last_seen_at, so they are no longer HOT; a worker heartbeats every few seconds.
 create index workers_seen on ripresa.workers (last_seen_at, id);
 
+-- The history buckets still held (E17; neither retiring nor gone) by their start: the oldest is
+-- list_queues' estimate of when a queue's oldest moved task finished (ripresa.cli_queue_item).
+create index history_buckets_held on ripresa.history_buckets (lo) where state in ('open', 'closing', 'sealed');
+
 -- A queue as a page shows it: its settings, flow control's included (E09: null for no limit), its
 -- task counts per state (p_counts, as ripresa.cli_counts counted them for the page) and when its
--- oldest finished task finished.
+-- oldest finished task finished. That read repeats list_queues's planner settings, as
+-- ripresa.cli_counts does, since a cached plan doesn't see who calls (CLI Astra review 6, S1).
 create function ripresa.cli_queue_item(p_queue ripresa.queues, p_counts jsonb) returns jsonb
 language sql stable
+set jit = off
+set enable_seqscan = off
+set enable_bitmapscan = off
+set enable_sort = off
+set enable_incremental_sort = off
+set plan_cache_mode = force_generic_plan
 as $$
   select jsonb_build_object(
     'queue', p_queue.name, 'paused', p_queue.paused, 'retention_ms', p_queue.retention_ms,
-    'default_max_attempts', p_queue.default_max_attempts, 'default_lease_ms', p_queue.default_lease_ms,
+    'default_max_attempts', p_queue.default_max_attempts, 'default_max_losses', p_queue.default_max_losses,
+    'default_lease_ms', p_queue.default_lease_ms,
     'default_retry', p_queue.default_retry,
     'flow', jsonb_build_object('max_running', p_queue.max_running, 'max_running_per_key', p_queue.max_running_per_key,
                                'keep_slots', p_queue.keep_slots, 'keep_slots_per_key', p_queue.keep_slots_per_key,
                                'max_outstanding', p_queue.max_outstanding),
     'created_at', ripresa.iso(p_queue.created_at),
     'updated_at', ripresa.iso(p_queue.updated_at), 'counts', p_counts,
-    'oldest_finished_at', (select ripresa.iso(t.finished_at) from ripresa.tasks as t
-                           where t.state in ('succeeded', 'failed', 'cancelled') and t.queue = p_queue.name
-                           order by t.queue, t.finished_at, t.id limit 1))
+    -- The live final tasks' oldest, exact. Once they have moved (E17), no index finds a queue's
+    -- oldest moved task (the finished tables have no queue index: B, "Partitions and reads"), so
+    -- when the page's counts found a finished task of the queue (or stopped before finding out) it
+    -- is estimated to the bucket: the oldest held bucket's start less the queue's retention, the
+    -- earliest a task of the queue's retention whose expiry that bucket holds finished. One probe of
+    -- history_buckets_held; NULL only for a queue without finished tasks (or with no bucket held).
+    'oldest_finished_at', ripresa.iso(coalesce(
+      (select t.finished_at from ripresa.tasks as t
+       where t.state in ('succeeded', 'failed', 'cancelled') and t.queue = p_queue.name
+       order by t.queue, t.finished_at, t.id limit 1),
+      (select ripresa.add_ms(b.lo, -p_queue.retention_ms) from ripresa.history_buckets as b
+       where b.state in ('open', 'closing', 'sealed')
+         and ((p_counts -> 'finished' ->> 'count')::int > 0 or (p_counts -> 'finished' ->> 'capped')::boolean)
+       order by b.lo limit 1))))
 $$;
 
 -- A page of queues by name (ripresa.cli_queue_item). p_limit is 1 to 100, p_cap 1 to 10,000, and
@@ -45,6 +68,7 @@ set enable_seqscan = off
 set enable_bitmapscan = off
 set enable_sort = off
 set enable_incremental_sort = off
+set plan_cache_mode = force_generic_plan
 as $$
 declare
   q ripresa.queues;
@@ -93,8 +117,9 @@ begin
       v_capped := true;
       exit;
     end if;
-    -- Its oldest finished task's entry, then its counts.
-    v_left := v_left - 1;
+    -- Its oldest finished task's entries (a live one's, else the oldest held bucket's), then its
+    -- counts.
+    v_left := v_left - 2;
     select jsonb_object_agg(x.state, jsonb_build_object('count', x.count, 'capped', x.capped)),
            sum(x.read)::int, bool_or(x.capped and x.count < p_cap)
       into v_counts, v_read, v_short
@@ -123,7 +148,7 @@ returns table (
   name text, paused boolean, retention_ms bigint, default_max_attempts int,
   default_retry jsonb, default_lease_ms int, created_at timestamptz, updated_at timestamptz,
   max_running int, max_running_per_key int, keep_slots boolean, keep_slots_per_key boolean,
-  max_outstanding bigint)
+  max_outstanding bigint, default_max_losses int)
 language plpgsql stable security definer
 set search_path = pg_catalog, ripresa, pg_temp
 set jit = off
@@ -131,6 +156,7 @@ set enable_seqscan = off
 set enable_bitmapscan = off
 set enable_sort = off
 set enable_incremental_sort = off
+set plan_cache_mode = force_generic_plan
 as $$
 #variable_conflict use_column
 begin
@@ -138,7 +164,7 @@ begin
   return query
     select q.name, q.paused, q.retention_ms, q.default_max_attempts, q.default_retry,
            q.default_lease_ms, q.created_at, q.updated_at, q.max_running, q.max_running_per_key,
-           q.keep_slots, q.keep_slots_per_key, q.max_outstanding
+           q.keep_slots, q.keep_slots_per_key, q.max_outstanding, q.default_max_losses
     from ripresa.queues as q where q.name = p_name;
 end $$;
 
@@ -163,6 +189,7 @@ set enable_seqscan = off
 set enable_bitmapscan = off
 set enable_sort = off
 set enable_incremental_sort = off
+set plan_cache_mode = force_generic_plan
 as $$
 declare
   v_now timestamptz := ripresa.now();
@@ -258,6 +285,7 @@ set enable_seqscan = off
 set enable_bitmapscan = off
 set enable_sort = off
 set enable_incremental_sort = off
+set plan_cache_mode = force_generic_plan
 as $$
 declare
   v_items jsonb[];
@@ -304,6 +332,7 @@ set enable_seqscan = off
 set enable_bitmapscan = off
 set enable_sort = off
 set enable_incremental_sort = off
+set plan_cache_mode = force_generic_plan
 as $$
 declare
   v_since timestamptz;

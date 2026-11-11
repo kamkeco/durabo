@@ -52,9 +52,11 @@ test.describe('python sdk: control flow', () => {
     });
     // The difference by seq, kind and name: the recorded value stays out of the error.
     expect((await taskRow(db, id)).error).not.toHaveProperty('recorded.value');
-    expect((await taskRow(db, id)).error?.message).toBe("replay diverged at seq 0: the code ran step 'b', the history has {'kind': 'step', 'name': 'a'}");
+    expect((await taskRow(db, id)).error?.message).toBe("replay diverged at seq 0: the code ran step 'b', the history has step 'a' there");
+    // Exactly the contract's members ("Changing workflow code (E11)", Nondeterminism's reason).
+    expect(Object.keys((await taskRow(db, id)).error ?? {}).sort()).toEqual(['message', 'recorded', 'replayed', 'seq', 'type']);
     await worker.waitForLine(/ERROR ripresa\.worker: task \S+ quarantined: replay diverged at seq 0/);
-    const attempts = await db.query<{ outcome: string }>('select outcome from ripresa.attempts where task_id = $1 order by epoch', [id]);
+    const attempts = await db.query<{ outcome: string }>('select outcome from ripresa_test.attempts where task_id = $1 order by epoch', [id]);
     expect(attempts.map((a) => a.outcome)).toEqual(['suspended', 'quarantined']);
   });
 
@@ -182,5 +184,31 @@ test.describe('python sdk: control flow', () => {
       [id],
     );
     expect(checkpoints.map((c) => `${c.seq}:${c.kind}:${c.name}`)).toEqual(['0:step:x', '1:step:x', '2:sleep:sleep', '3:step:x']);
+  });
+
+  // A16 (docs/spec/research-faults.md): Absurd's occurrence suffix names the second x "x#2", so a
+  // step really named x#2 gets the second x's value, [1, 2, 2] (research/astra-report.md:39).
+  test('steps named literally x, x and x#2 return 1, 2 and 3 across a replay, with three checkpoints of those names and three distinct idempotency keys', { timeout: 60_000 }, async ({ db, fx, python }) => {
+    await python.worker(WORKER);
+    const id = await enqueue(db, 'flow', 'suffix', { secs: 0.3 });
+
+    await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('succeeded');
+
+    expect((await taskRow(db, id)).result).toEqual([1, 2, 3]);
+    // x and x ran in attempt 1; after the sleep's replay, x#2 ran in attempt 2, and nothing ran twice.
+    expect(await fxSummary(fx, id)).toEqual({ 'x/done@1': 2, 'x#2/done@2': 1 });
+    const keys = (await taskEffects(fx, id)).map((e) => e.detail);
+    expect(keys).toEqual([`${id}:0:x`, `${id}:1:x`, `${id}:3:x#2`]);
+    expect(new Set(keys).size).toBe(3);
+    const checkpoints = await db.query<{ seq: number; kind: string; name: string; value: unknown }>(
+      'select seq, kind, name, value from ripresa_v1.checkpoints($1)',
+      [id],
+    );
+    expect(checkpoints.filter((c) => c.kind === 'step').map((c) => [c.seq, c.name, c.value])).toEqual([
+      [0, 'x', { ok: 1 }],
+      [1, 'x', { ok: 2 }],
+      [3, 'x#2', { ok: 3 }],
+    ]);
+    expect(checkpoints.map((c) => `${c.seq}:${c.kind}:${c.name}`)).toEqual(['0:step:x', '1:step:x', '2:sleep:sleep', '3:step:x#2']);
   });
 });

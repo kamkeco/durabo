@@ -191,6 +191,7 @@ declare
   v_holder uuid;
   v_expires timestamptz;
   v_headers jsonb;
+  v_id uuid;
   r ripresa.enqueue_request;
   v_result record;
 begin
@@ -206,7 +207,14 @@ begin
   where k.queue = p_s.queue and k.key = v_key
   for update nowait;
   if found then
-    select t.headers into v_headers from ripresa.tasks as t where t.id = v_holder;
+    -- The holder live or finished (E17, P1: one statement over both places, live first).
+    select h.headers into v_headers
+    from (select t.headers from ripresa.tasks as t where t.id = v_holder
+          union all
+          select f.headers from ripresa.finished as f where f.id = v_holder
+          union all
+          select o.headers from ripresa.finished_overflow as o where o.id = v_holder
+          limit 1) as h;
     if found then
       if v_headers ->> 'ripresa-schedule' is not distinct from p_s.name
          and v_headers ->> 'ripresa-fire-at' is not distinct from v_fire then
@@ -228,16 +236,18 @@ begin
     end if;
     -- Run out: enqueue_checked takes it over, under the lock held here.
   else
-    -- A placeholder, which enqueue_checked takes over, under this transaction's own lock.
+    -- The reservation, made once: it points to the task enqueue_checked inserts with that id, under
+    -- this transaction's own lock (no placeholder that it would take over: one row version a key).
+    v_id := ripresa.uuidv7();
     insert into ripresa.idempotency_keys (queue, key, task_id, created_at)
-    values (p_s.queue, v_key, ripresa.uuidv7(), p_now)
+    values (p_s.queue, v_key, v_id, p_now)
     on conflict (queue, key) do nothing;
     if not found then
       raise exception 'ripresa: the key of occurrence % of schedule % was reserved meanwhile', v_fire, p_s.name
         using errcode = 'lock_not_available';
     end if;
   end if;
-  v_result := ripresa.enqueue_checked(r, p_now);
+  v_result := ripresa.enqueue_checked(r, p_now, v_id);
   o_task_id := v_result.o_task_id;
   o_status := case when v_result.o_created then 'created' else 'existed' end;
 end $$;
@@ -562,11 +572,22 @@ begin
         exit;
       end if;
       v_subxacts := v_subxacts + 1;
+      -- Over both places (E17, P1): a finished occurrence is in its bucket or the overflow table,
+      -- and a resume moves it back by deleting that row, so its finished row is the one locked: a
+      -- snapshot older than the resume raises 40001 on it, and a resume in progress holds it.
       begin
         v_prev := array(select t.id from ripresa.tasks as t
                         where t.id = any (array(select s.last_task_id from ripresa.schedules as s
                                                 where s.name = any (v_names) and s.overlap <> 'allow'))
-                        order by t.id for share skip locked);
+                        order by t.id for share skip locked)
+               || array(select f.id from ripresa.finished as f
+                        where f.id = any (array(select s.last_task_id from ripresa.schedules as s
+                                                where s.name = any (v_names) and s.overlap <> 'allow'))
+                        order by f.id for share skip locked)
+               || array(select f.id from ripresa.finished_overflow as f
+                        where f.id = any (array(select s.last_task_id from ripresa.schedules as s
+                                                where s.name = any (v_names) and s.overlap <> 'allow'))
+                        order by f.id for share skip locked);
         raise exception using errcode = 'RP9SG', message = 'ripresa: releasing the previous occurrences';
       exception
         when sqlstate 'RP9SG' then
@@ -574,7 +595,9 @@ begin
       end;
       v_skip := array(select s.name from ripresa.schedules as s
                       where s.name = any (v_names) and s.overlap <> 'allow' and s.last_task_id <> all (v_prev)
-                        and (select t.id from ripresa.tasks as t where t.id = s.last_task_id) is not null);
+                        and ((select t.id from ripresa.tasks as t where t.id = s.last_task_id) is not null
+                             or (select f.id from ripresa.finished as f where f.id = s.last_task_id) is not null
+                             or (select f.id from ripresa.finished_overflow as f where f.id = s.last_task_id) is not null));
       if cardinality(v_skip) > 0 then
         v_names := array(select d.name from unnest(v_names) with ordinality as d (name, i)
                          where d.name <> all (v_skip) order by d.i);

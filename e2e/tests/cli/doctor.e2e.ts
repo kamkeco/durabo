@@ -153,6 +153,9 @@ test('quarantined tasks, ready versions no live worker serves, and retention, ea
   await db.query(`select ripresa_v1.quarantine($1, $2, $3, '{"type": "undecodable_checkpoint", "message": "bad"}')`, [lease?.task_id, lease?.epoch, lease?.lease_token]);
   await db.query(`select ripresa_v1.register_worker($1, '{"queues": ["q"], "capabilities": [{"task": "job", "version": 1}]}')`, [WORKER_ID]);
   await enqueue(db, 'q', 'job', 2, { handler_version: 2 });
+  // E11: the check reads the version inventory, so a version with only scheduled (or sleeping, or
+  // waiting) tasks and no worker is stranded too, not only one with ready tasks.
+  await enqueue(db, 'q', 'job', 1, { handler_version: 3, delay_ms: 3_600_000 });
   await db.query(`select * from ripresa_v1.put_queue('fleeting', '{"retention_ms": 0}')`);
   const r = await doctor(procs, db.directUrl);
   expect(r.by.quarantine).toMatchObject({
@@ -160,15 +163,16 @@ test('quarantined tasks, ready versions no live worker serves, and retention, ea
     details: [`task ${poisoned} (job@1 in q): ripresa tasks show ${poisoned}`], fix: expect.stringContaining('ripresa tasks resume <id>'),
   });
   expect(r.by.versions).toMatchObject({
-    status: 'problem', summary: '1 version(s) have ready tasks and no live worker to claim them',
-    details: [expect.stringMatching(/^queue q: job@2, 2 ready since /)], fix: expect.stringContaining('ripresa workers'),
+    status: 'problem', summary: '2 version(s) have live tasks and no live worker to run them',
+    details: [expect.stringMatching(/^queue q: job@2, 2 ready, the oldest enqueued \d{4}-/), expect.stringMatching(/^queue q: job@3, 1 scheduled, the oldest enqueued \d{4}-/)],
+    fix: expect.stringContaining('ripresa workers'),
   });
   expect(r.by.retention).toMatchObject({ status: 'warn', summary: expect.stringContaining('fleeting deletes finished tasks at once') });
   // The worker serving version 1 goes quiet: then version 1 has no live worker either... once
   // there are ready tasks of it.
   await enqueue(db, 'q', 'job', 1);
   await db.query("update ripresa.workers set last_seen_at = now() - interval '5 minutes'");
-  expect((await doctor(procs, db.directUrl)).by.versions?.details).toEqual([expect.stringContaining('job@1'), expect.stringContaining('job@2')]);
+  expect((await doctor(procs, db.directUrl)).by.versions?.details).toEqual([expect.stringContaining('job@1'), expect.stringContaining('job@2'), expect.stringContaining('job@3')]);
 });
 
 test('retention falling behind: finished tasks outlive their queue\'s retention', async ({ db, procs }) => {
@@ -187,7 +191,8 @@ test('retention falling behind: finished tasks outlive their queue\'s retention'
 
 test('retention\'s probe, its twenty heads all set aside, says it can\'t see past them, and doctor warns instead of "retention keeps up" (CLI Astra review 1, S3)', async ({ db, procs }) => {
   // Astra's probe, on the virtual clock: 21 tasks finished with the default 7 days of retention, the
-  // first 20 in expiry order at T0 and set aside by retention (job 4's deferrals), the 21st an hour
+  // first 20 in expiry order at T0 and set aside by retention (the row-delete cursor's deferrals,
+  // E17), the 21st an hour
   // later and not set aside; eight days later all 21 are past their expiry.
   const s = await at(db, T0);
   const finished = async (n: number): Promise<string[]> => {
@@ -198,13 +203,13 @@ test('retention\'s probe, its twenty heads all set aside, says it can\'t see pas
   const heads = await finished(20);
   await s.query("select set_config('ripresa.fake_now', '2030-01-01T01:00:00Z', false)");
   await finished(1);
-  await s.query("insert into ripresa.tick_deferrals (job, task_id, reason, until) select 4, id, 'locked', '2030-02-01T00:00:00Z' from unnest($1::uuid[]) as id", [heads]);
+  await s.query("insert into ripresa.retention_deferred (task_id, recheck_at) select id, '2030-02-01T00:00:00Z' from unnest($1::uuid[]) as id", [heads]);
   const later = { PGOPTIONS: '-c ripresa.fake_now=2030-01-09T00:00:00Z' };
   await s.query("select set_config('ripresa.fake_now', '2030-01-09T00:00:00Z', false)");
   // At 1887f27: no row at all, and doctor said "retention keeps up in 1 queue(s)".
   expect((await s.query("select job, due_at, lag_ms, capped, item from ripresa_v1.maintenance_lag() where job = 'retention'")).rows).toEqual([{
     job: 'retention', due_at: null, lag_ms: null, capped: true,
-    item: 'the first 20 finished tasks in expiry order are all set aside by retention (tick_deferrals, until they can go); the probe reads no further, so whether a task behind them is overdue is unknown',
+    item: 'the first 20 finished tasks in expiry order are all set aside by retention (retention_deferred, until they can go); the probe reads no further, so whether a task behind them is overdue is unknown',
   }]);
   const blind = await doctor(procs, db.directUrl, later);
   expect({ code: blind.code, retention: blind.by.retention }).toMatchObject({
@@ -212,11 +217,11 @@ test('retention\'s probe, its twenty heads all set aside, says it can\'t see pas
     retention: {
       status: 'warn', summary: expect.stringMatching(/^whether retention keeps up is unknown: /),
       details: [expect.stringMatching(/^retention's probe: the first 20 finished tasks in expiry order are all set aside/), 'queue q: finished tasks kept 7 d'],
-      fix: expect.stringContaining('from ripresa.tick_deferrals where job = 4'),
+      fix: expect.stringContaining('from ripresa.retention_deferred order by recheck_at'),
     },
   });
   // One head no longer set aside: the probe finds it, a day past its expiry, and nothing is unknown.
-  await s.query('delete from ripresa.tick_deferrals where job = 4 and task_id = $1', [heads[19]]);
+  await s.query('delete from ripresa.retention_deferred where task_id = $1', [heads[19]]);
   const seen = await doctor(procs, db.directUrl, later);
   expect(seen.by.retention).toMatchObject({ status: 'problem', summary: "retention is 24 h behind: finished tasks outlive their queue's retention" });
   expect(seen.by.retention?.details.filter((d) => d.startsWith('retention\'s probe'))).toEqual([]);
@@ -269,16 +274,24 @@ test('CLI slice 5, item 9: doctor reports silent workers, draining ones and stal
     details: [
       `silent: worker ${id('51')} on host-silent (pid 13), last seen 5 min ago`,
       `draining: worker ${id('d1')} on host-drain (pid 12), ripresa-python 1.0, last seen 10 s ago`,
-      `stale: worker ${id('5e')} on host-gone (pid 14), last seen 4 h 10 min ago`,
+      `stale: worker ${id('5e')} on host-gone (pid 14), last seen 4 h 10 min ago; retention deletes it from 2030-01-07 20:00:00Z`,
     ],
   });
   expect(r.by.workers?.fix).toContain('a silent worker stopped heartbeating');
   expect(r.by.workers?.fix).toContain('a draining worker claims nothing more and exits once its running tasks finish');
-  expect(r.by.workers?.fix).toContain("as the engine's owner: delete from ripresa.workers where last_seen_at < now() - interval '1 hour'");
+  // CLI slice 8, item 4: retention deletes registrations a week after they were last seen (ws/tick-jobs
+  // rounds 4 to 6), so doctor says when, not how to delete them. At 80bb66e2 it gave the owner a DELETE.
+  expect(r.by.workers?.fix).toContain("tick's retention deletes it a week after it was last seen, at its first call after (the oldest from 2030-01-07 20:00:00Z), while tick runs (see tick); nothing to do");
+  expect(r.by.workers?.fix).not.toMatch(/delete from|owner/);
   // The silent one heartbeats again, the draining one exits and is silent, the stale one is still there.
   await seenAt(now, id('51'), { host: 'host-silent', pid: 13 });
   const later = await doctor(procs, db.directUrl, { PGOPTIONS: '-c ripresa.fake_now=2030-01-01T00:10:40Z' });
   expect(later.by.workers?.summary).toBe('0 live; 3 silent (registered, no heartbeat within 30 s), 1 stale registration(s) (not seen for 1 h)');
+  // Retention deletes it when doctor said, and only it: the others were seen a week ago less 4 h.
+  const ticker = await db.session();
+  await ticker.query("select set_config('ripresa.fake_now', '2030-01-07T20:00:00.001Z', false)");
+  for (let i = 0; i < 5; i++) await ticker.query('select * from ripresa_v1.tick(null, 60000)');
+  expect((await db.query<{ id: string }>('select id from ripresa.workers order by id')).map((w) => w.id)).toEqual([id('51'), id('d1'), id('e1')]);
   // Gone, the stale registration leaves only the others; with none at all, ok.
   await db.query('delete from ripresa.workers');
   expect((await doctor(procs, db.directUrl, at)).by.workers).toMatchObject({ status: 'ok', summary: 'no worker registered' });
@@ -379,6 +392,9 @@ test('3,001 running tasks, only the last one\'s lease expired: the running probe
                   where task_id = (select t.id from ripresa.tasks as t where t.state = 'running' order by t.id desc limit 1)`);
   const later = { PGOPTIONS: '-c ripresa.fake_now=2030-01-01T00:10:00Z' };
   await s.query("select set_config('ripresa.fake_now', '2030-01-01T00:10:00Z', false)");
+  // The worker heartbeats at the later time too: doctor's versions check reads the version inventory
+  // (E11), where 3,001 running tasks with no live worker would be stranded work.
+  await s.query('select ripresa_v1.heartbeat_worker($1, false)', [WORKER_ID]);
   const probe = (await s.query("select job, due_at, lag_ms, capped, item from ripresa_v1.maintenance_lag() where job = 'running'")).rows;
   expect(probe).toEqual([{ job: 'running', due_at: null, lag_ms: null, capped: true, item: "no expired lease among the first 2500 running tasks; the call's budget stopped it there" }]);
   // At 1887f27: doctor said "nothing is overdue", and status "tick: nothing overdue".

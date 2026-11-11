@@ -12,10 +12,13 @@ found so before a call is sent on it, without a round trip, and the call goes to
 from __future__ import annotations
 
 import asyncio
+import atexit
+import contextlib
 import os
 import select
 import time
 import uuid
+import weakref
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar, cast
@@ -25,16 +28,19 @@ from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 from psycopg_pool import AsyncConnectionPool, ConnectionPool
 
+from ._clock import REAL, Clock, pool_check, pool_check_sync
 from ._conn import Limits, connect_kwargs, log
 from ._dberrors import call_async, call_sync
 from ._encryption import Codec, Encryption
 from ._errors import ResultTimeout, RipresaError, ValueProfileError
 from ._hello import greet, greet_sync
 from ._migrate import LOCK_WAIT, MigrateResult, migrate_dsn, migrate_dsn_async
+from ._otel import Telemetry, send_attrs, send_name, sent, timing
 from ._profile import MAX_BATCH, RetryPolicy, check_int, check_seconds, check_text
 from ._schedules import Reconciled, Schedule, items, owner_name, reconciled
 from ._sql import CANCEL, ENQUEUE_MANY, RECONCILE_SCHEDULES, SEND, TASK, CancelOutcome, TaskInfo, first
 from ._task import EnqueueItem, SyncTaskRef, Task, TaskDecorator, TaskRef, outcome
+from ._test_install import require_test_install, require_test_install_sync
 from ._waits import Child, SendResult, message_json, target_json, task_uuid
 from ._work import untracked
 
@@ -63,6 +69,8 @@ class App:
         owner: str | None = None,
         encryption: Encryption | None = None,
         read_plaintext: bool = False,
+        tracer_provider: Any = None,
+        meter_provider: Any = None,
     ) -> None:
         """``owner`` names the application for the schedules it declares (``schedule``): the set
         ``reconcile_schedules`` makes the database's, which another application's never touches.
@@ -71,7 +79,11 @@ class App:
         stores, end to end (``ripresa.encryption.AesGcmSiv``, or your own ``ripresa.Encryption``),
         and decrypts what it reads. It then reads encrypted values only, unless ``read_plaintext``:
         set it while encryption is being turned on, for the values stored before. Every process of
-        the application needs the same keys."""
+        the application needs the same keys.
+
+        ``tracer_provider`` and ``meter_provider``: OpenTelemetry's, for this application's spans and
+        metrics and its workers' (the global ones by default), with the extra ``ripresa[otel]``;
+        without it they are ignored, and nothing of OpenTelemetry is imported or called."""
         resolved = dsn or os.environ.get("RIPRESA_DSN")
         if not resolved:
             raise RipresaError("no database: pass a DSN or set RIPRESA_DSN")
@@ -81,10 +93,29 @@ class App:
         self.codec = Codec(encryption, read_plaintext=read_plaintext)
         """How values are stored: encrypted or not (``ripresa._encryption``)."""
         self._sql_dir = Path(sql_dir) if sql_dir is not None else None
-        self._tasks: dict[str, Task[Any, Any]] = {}
+        self._tasks: dict[str, Task[Any, Any]] = {}  # by name: the highest version registered
+        self._versions: dict[tuple[str, int], Task[Any, Any]] = {}  # by (name, version): every one
         self._schedules: dict[str, Schedule] = {}
         self._pool: AsyncConnectionPool[psycopg.AsyncConnection[Any]] | None = None
         self._sync: SyncApp | None = None
+        # The app's clock (``_clock.py``): real unless ``ripresa.testing.install_clock`` put a
+        # virtual one here, for this app and its workers only.
+        self._clock: Clock = REAL
+        self._providers = (tracer_provider, meter_provider)
+        self.telemetry = Telemetry(tracer_provider, meter_provider)
+        """Its tracer and meter (``ripresa._otel``): none without the extra."""
+
+    @property
+    def clock(self) -> Clock:
+        """The app's clock: ``ripresa._clock.REAL`` unless a test installed a virtual one
+        (``ripresa.testing.install_clock``), which this app and its workers then follow."""
+        return self._clock
+
+    @clock.setter
+    def clock(self, clock: Clock) -> None:
+        if self._pool is not None or (self._sync is not None and self._sync.opened):
+            raise RuntimeError("the app's clock is set before it opens a connection")
+        self._clock = clock
 
     # -- registry ------------------------------------------------------------------------------
 
@@ -101,17 +132,32 @@ class App:
 
         Async handlers take a ``Context``; synchronous ones take a ``SyncContext`` and run in the
         worker's thread pool. ``max_attempts`` and ``retry`` are defaults for each enqueue.
+
+        ``version`` is the handler version (docs/design/versioning.md): register several versions of
+        one name, each with its own handler, and one worker serves them all, each claim running the
+        handler of the claimed task's version. A handle enqueues its own version; ``app.tasks[name]``
+        is the highest version registered.
         """
         return TaskDecorator(self, name, queue=queue, version=version, max_attempts=max_attempts, retry=retry)
 
     def register(self, task: Task[Any, Any]) -> None:
-        if task.name in self._tasks:
-            raise RipresaError(f"task {task.name!r} is already registered")
-        self._tasks[task.name] = task
+        key = (task.name, task.version)
+        if key in self._versions:
+            raise RipresaError(f"task {task.name!r} version {task.version} is already registered")
+        self._versions[key] = task
+        highest = self._tasks.get(task.name)
+        if highest is None or highest.version < task.version:
+            self._tasks[task.name] = task
 
     @property
     def tasks(self) -> Mapping[str, Task[Any, Any]]:
+        """The registered tasks by name: for a name registered at several versions, the highest."""
         return self._tasks
+
+    @property
+    def task_versions(self) -> Mapping[tuple[str, int], Task[Any, Any]]:
+        """Every registered task by ``(name, version)``: what a worker of this app serves."""
+        return self._versions
 
     def schedule(self, name: str, task: Task[Any, Any], **definition: Any) -> Schedule:
         """Declares schedule ``name``, which runs ``task`` on ``cron`` or ``every`` (see
@@ -123,7 +169,7 @@ class App:
             raise RipresaError("declaring schedules needs the application's name: App(owner=...)")
         if name in self._schedules:
             raise RipresaError(f"schedule {name!r} is already declared")
-        if task.name not in self._tasks or self._tasks[task.name] is not task:
+        if self._versions.get((task.name, task.version)) is not task:
             raise RipresaError(f"schedule {name!r}: its task must be one of this app's (@app.task)")
         declared = Schedule(name, task, **definition)
         declared.item(self.codec)  # refused now rather than at the next start
@@ -165,7 +211,13 @@ class App:
             kwargs = {"autocommit": True, **connect_kwargs(self.dsn, Limits.for_producer(), "ripresa-client")}
             with untracked():
                 pool: AsyncConnectionPool[psycopg.AsyncConnection[Any]] = AsyncConnectionPool(
-                    self.dsn, kwargs=kwargs, min_size=1, max_size=self.pool_size, open=False, name="ripresa-client"
+                    self.dsn,
+                    kwargs=kwargs,
+                    min_size=1,
+                    max_size=self.pool_size,
+                    open=False,
+                    name="ripresa-client",
+                    check=pool_check(self._clock),
                 )
                 self._pool = pool
                 await pool.open(wait=True, timeout=30)
@@ -184,7 +236,9 @@ class App:
                 await cur.execute(sql, params)
                 return await cur.fetchall()
 
-            return await call_async(on_caller, retry=False)
+            await require_test_install(self)  # a virtual clock: a test install only (PY15-B1)
+            with timing(self.telemetry, sql):
+                return await call_async(on_caller, retry=False)
 
         async def on_pool() -> list[dict[str, Any]]:
             pool = await self._get_pool()
@@ -200,7 +254,9 @@ class App:
                     await cur.execute(sql, params)
                     return await cur.fetchall()
 
-        return await call_async(on_pool)
+        # A virtual clock: each pooled connection's checkout asks the installation (PY16-B2).
+        with timing(self.telemetry, sql):
+            return await call_async(on_pool)
 
     async def migrate(
         self,
@@ -220,7 +276,9 @@ class App:
         ``MigrationLockHeld``, with the engine's advice; ``takeover`` ends a stuck session of the
         owner, or of this login role, instead. ``bundle``: another bundle file than the package's.
         Raises ``MigrationError`` naming the call or step that failed, ``ProtocolMismatch`` when the
-        result doesn't speak this SDK's protocol."""
+        result doesn't speak this SDK's protocol. On a virtual clock, a database that isn't (or isn't
+        being installed as) a test install raises ``RipresaError`` before anything is sent."""
+        await require_test_install(self, migrating=True)
         return await migrate_dsn_async(
             self.dsn, install_dir=self._sql_dir, bundle=bundle, takeover=takeover, lock_wait=lock_wait,
             role=role, dry_run=dry_run,
@@ -243,7 +301,10 @@ class App:
         if not items:
             return []
         _check_batch(items, self)
-        rows = await self._rows(ENQUEUE_MANY, (Jsonb([item.to_json() for item in items]),), conn)
+        keys = _keys(items)
+        with self.telemetry.span(send_name(keys), "producer", lambda: send_attrs(keys)) as span:
+            rows = await self._rows(ENQUEUE_MANY, (Jsonb(_traced(items, self.telemetry)),), conn)
+            sent(span, rows)
         return [
             TaskRef(row["task_id"], bool(row["created"]), self, items[i].task.result_type) for i, row in enumerate(rows)
         ]
@@ -304,6 +365,11 @@ class App:
 class SyncApp:
     """The synchronous producer API of an ``App``, on its own pool."""
 
+    @property
+    def opened(self) -> bool:
+        """Whether its pool is open."""
+        return self._pool is not None
+
     def __init__(self, app: App) -> None:
         self.app = app
         self._pool: ConnectionPool[psycopg.Connection[Any]] | None = None
@@ -318,9 +384,11 @@ class SyncApp:
                 max_size=self.app.pool_size,
                 open=False,
                 name="ripresa-client-sync",
+                check=pool_check_sync(self.app.clock),
             )
             pool.open(wait=True, timeout=30)
             self._pool = pool
+            _open_sync.add(self)  # closed at exit unless closed before (_close_at_exit)
         return self._pool
 
     def _rows(
@@ -335,7 +403,9 @@ class SyncApp:
                 cur.execute(sql, params)
                 return cur.fetchall()
 
-            return call_sync(on_caller, retry=False)
+            require_test_install_sync(self.app)  # a virtual clock: a test install only (PY15-B1)
+            with timing(self.app.telemetry, sql):
+                return call_sync(on_caller, retry=False)
 
         def on_pool() -> list[dict[str, Any]]:
             pool = self._get_pool()
@@ -351,7 +421,8 @@ class SyncApp:
                     cur.execute(sql, params)
                     return cur.fetchall()
 
-        return call_sync(on_pool)
+        with timing(self.app.telemetry, sql):
+            return call_sync(on_pool)  # as in App._rows: the pool's checkout asks (PY16-B2)
 
     def migrate(
         self,
@@ -363,6 +434,7 @@ class SyncApp:
         bundle: str | os.PathLike[str] | None = None,
     ) -> MigrateResult:
         """``App.migrate``, synchronously."""
+        require_test_install_sync(self.app, migrating=True)
         return migrate_dsn(
             self.app.dsn, install_dir=self.app._sql_dir, bundle=bundle, takeover=takeover,  # pyright: ignore[reportPrivateUsage]
             lock_wait=lock_wait, role=role, dry_run=dry_run,
@@ -375,7 +447,10 @@ class SyncApp:
         if not items:
             return []
         _check_batch(items, self.app)
-        rows = self._rows(ENQUEUE_MANY, (Jsonb([item.to_json() for item in items]),), conn)
+        keys = _keys(items)
+        with self.app.telemetry.span(send_name(keys), "producer", lambda: send_attrs(keys)) as span:
+            rows = self._rows(ENQUEUE_MANY, (Jsonb(_traced(items, self.app.telemetry)),), conn)
+            sent(span, rows)
         return [
             SyncTaskRef(row["task_id"], bool(row["created"]), self.app, items[i].task.result_type)
             for i, row in enumerate(rows)
@@ -413,6 +488,7 @@ class SyncApp:
             pause = min(pause * 1.5, 1.0)
 
     def close(self) -> None:
+        _open_sync.discard(self)
         pool, self._pool = self._pool, None
         if pool is not None:
             pool.close()
@@ -422,6 +498,23 @@ class SyncApp:
 
     def __exit__(self, *exc: object) -> None:
         self.close()
+
+
+# The synchronous facades whose pools are open, closed at interpreter exit (Python round 16, item 4).
+# A script that enqueues through ``task.sync.enqueue`` and exits without closing ``app.sync`` left
+# its pool to psycopg_pool's ``__del__`` at shutdown, which joins each of the pool's threads for 5 s
+# once they can no longer run: 20 s and four "couldn't stop thread" warnings. ``atexit`` runs while
+# the pool's (daemon) threads still run, so the close takes milliseconds.
+_open_sync: weakref.WeakSet[SyncApp] = weakref.WeakSet()
+
+
+def _close_at_exit() -> None:
+    for facade in list(_open_sync):
+        with contextlib.suppress(Exception):
+            facade.close()
+
+
+atexit.register(_close_at_exit)
 
 
 # Why an App takes only its own handles, items and references (PY13-B1): what it stores is sealed
@@ -514,14 +607,36 @@ def _check_batch(items: Sequence[object], app: App) -> None:
             )
 
 
+def _keys(items: Sequence[EnqueueItem[Any]]) -> list[tuple[str, str, int]]:
+    """Each item's queue, task and handler version: what its ``send`` span says of the batch."""
+    return [(item.queue, item.task.name, cast("int", item.options.get("handler_version", item.task.version))) for item in items]  # fmt: skip
+
+
+def _traced(items: Sequence[EnqueueItem[Any]], telemetry: Telemetry) -> list[dict[str, Any]]:
+    """The batch as ``enqueue_many`` takes it, each item's headers carrying the current trace context
+    (the batch's ``send`` span), unless the caller set its own (``Telemetry.inject``)."""
+    if telemetry.tracer is None:
+        return [item.to_json() for item in items]
+    out: list[dict[str, Any]] = []
+    for item in items:
+        body: dict[str, Any] = dict(item.to_json())
+        given = cast("Mapping[str, str] | None", item.options.get("headers"))
+        headers = telemetry.inject(given, item.queue, item.task.name)
+        if headers:
+            body["options"] = {**item.options, "headers": headers}
+        out.append(body)
+    return out
+
+
 def _uuid(value: uuid.UUID | str) -> uuid.UUID:
     """A task id: a ``uuid.UUID`` or its text; ``ValueProfileError`` otherwise (PY-3)."""
     return task_uuid("task_id", value)
 
 
 def _deadline(timeout: float | None) -> float | None:
-    """When ``result`` stops waiting: ``timeout`` seconds from now, a finite number, 0 or more, at
-    most 100 years; checked before it is converted, so a huge one is refused naming it (PY12-S2)."""
+    """When ``result`` stops waiting: ``timeout`` real seconds from now (whatever the app's clock), a
+    finite number, 0 or more, at most 100 years; checked before it is converted, so a huge one is
+    refused naming it (PY12-S2)."""
     if timeout is None:
         return None
     return time.monotonic() + check_seconds("timeout", timeout)

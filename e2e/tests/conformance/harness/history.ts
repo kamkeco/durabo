@@ -10,6 +10,7 @@
 
 import type pg from 'pg';
 
+import { overBothPlaces, testViews } from '../../../support/invariants.ts';
 import { isObject, type Json, type JsonObject, Num, obj, parseJson } from './json.ts';
 import { aliasIds, normalizeError, normalizeValue } from './trace.ts';
 
@@ -38,6 +39,12 @@ export async function installTransitionLog(sql: Sql): Promise<void> {
     create or replace function conformance.log_transition() returns trigger
     language plpgsql as $$
     begin
+      -- E17's history layout: the move of a finished task out of ripresa.tasks and back (resume) is
+      -- no transition; it runs with ripresa.moving naming the task (070_history.sql, history_moving).
+      if split_part(coalesce(current_setting('ripresa.moving', true), ''), '@', 1)
+         = (case when tg_op = 'DELETE' then old.id else new.id end)::text then
+        return null;
+      end if;
       if tg_op = 'INSERT' then
         insert into conformance.transitions (task_id, from_state, to_state, epoch, cancel_requested)
         values (new.id, null, new.state, new.epoch, new.cancel_requested);
@@ -58,6 +65,14 @@ export async function installTransitionLog(sql: Sql): Promise<void> {
       for each row when (old.state is distinct from new.state
                          or old.cancel_requested is distinct from new.cancel_requested)
       execute function conformance.log_transition();
+    -- E17 B3: retention deletes a finished task from the finished tables (the row-delete cursor), and
+    -- a resume or a keep-move leaves them with ripresa.moving set, which the function passes over.
+    drop trigger if exists conformance_log_finished on ripresa.finished;
+    create trigger conformance_log_finished after delete on ripresa.finished
+      for each row execute function conformance.log_transition();
+    drop trigger if exists conformance_log_overflow on ripresa.finished_overflow;
+    create trigger conformance_log_overflow after delete on ripresa.finished_overflow
+      for each row execute function conformance.log_transition();
 
     -- Every change of an attempt's outcome, for T12: an attempt's outcome is written once.
     create table if not exists conformance.attempt_outcomes (
@@ -71,6 +86,10 @@ export async function installTransitionLog(sql: Sql): Promise<void> {
     create or replace function conformance.log_attempt() returns trigger
     language plpgsql as $$
     begin
+      -- An attempt moved back with its task (resume, E17) is the same attempt, not a new one.
+      if split_part(coalesce(current_setting('ripresa.moving', true), ''), '@', 1) = new.task_id::text then
+        return null;
+      end if;
       insert into conformance.attempt_outcomes (task_id, epoch, from_outcome, to_outcome)
       values (new.task_id, new.epoch, case when tg_op = 'UPDATE' then old.outcome end, new.outcome);
       return null;
@@ -129,7 +148,10 @@ export async function readHistory(
   aliases: ReadonlyMap<string, string> = new Map(),
 ): Promise<JsonObject> {
   if (id === undefined) return obj([['state', 'never enqueued']]);
-  const task = await sql.query<{ row: string }>('select to_jsonb(t)::text as row from ripresa.tasks as t where t.id = $1', [id]);
+  // E17's history layout: a finished task and its history are read over both places (the test views).
+  const views = await testViews(sql);
+  const both = (text: string): string => overBothPlaces(text, views);
+  const task = await sql.query<{ row: string }>(both("select (to_jsonb(t) - 'place')::text as row from ripresa.tasks as t where t.id = $1"), [id]);
   const logged = await sql.query<{ from_state: string | null; to_state: string | null; epoch: string; cancel_requested: boolean; xact: string }>(
     'select from_state, to_state, epoch::text, cancel_requested, xact::text from conformance.transitions where task_id = $1 order by n', [id]);
   // One transaction, one transition: from its first state to its last.
@@ -141,15 +163,15 @@ export async function readHistory(
     } else transitions.rows.push({ ...t });
   }
   const attempts = await sql.query<{ epoch: string; outcome: string; error: string | null }>(
-    'select epoch::text, outcome, error::text from ripresa.attempts where task_id = $1 order by epoch', [id]);
+    both('select epoch::text, outcome, error::text from ripresa.attempts where task_id = $1 order by epoch'), [id]);
   const checkpoints = await sql.query<{ seq: number; kind: string; name: string; value: string; epoch: string; resolver: boolean }>(
-    "select seq, kind, name, value::text, epoch::text, to_jsonb(c) ->> 'written_by' = 'resolver' as resolver from ripresa.checkpoints as c where task_id = $1 order by seq", [id]);
+    both("select seq, kind, name, value::text, epoch::text, to_jsonb(c) ->> 'written_by' = 'resolver' as resolver from ripresa.checkpoints as c where task_id = $1 order by seq"), [id]);
   // E06: what each resolved child wait recorded, and the messages no receive has taken yet.
   const results = await sql.query<{ seq: number; idx: number; child: string; state: string; result: string | null; error: string | null }>(
-    `select seq, idx, child_id::text as child, state, result::text, error::text from ripresa.wait_results where task_id = $1 order by seq, idx`, [id])
+    both(`select seq, idx, child_id::text as child, state, result::text, error::text from ripresa.wait_results where task_id = $1 order by seq, idx`), [id])
     .catch(() => ({ rows: [] }));
   const mailbox = await sql.query<{ topic: string; payload: string }>(
-    'select topic, payload::text from ripresa.messages where task_id = $1 order by position', [id]).catch(() => ({ rows: [] }));
+    both('select topic, payload::text from ripresa.messages where task_id = $1 order by position'), [id]).catch(() => ({ rows: [] }));
   const ledger = await sql.query<{ name: string; epoch: string; value: string | null }>(
     'select name, epoch::text, value::text from conformance.ledger where task_id = $1 order by n', [id]).catch(() => ({ rows: [] }));
 

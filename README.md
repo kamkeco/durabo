@@ -1,12 +1,18 @@
-# Ripresa
+# Durabo
 
 Durable execution on plain PostgreSQL. Workflows survive crashes, wait for days without holding a worker, and recover on any worker, with no coordinator service to run. Everything correctness depends on stays free.
 
 > **Status: pre-alpha.** Nothing has been released. The engine and the SDKs are being written now, and every interface can still change, so don't run it in production yet.
 
-"Ripresa" is a working name. It's Italian for "resumption" or "recovery".
+**Durabo** is the project's name (formerly **Ripresa**). The canonical repository is
+[github.com/kamkeco/durabo](https://github.com/kamkeco/durabo).
 
-## What Ripresa will be
+The pre-alpha SDK imports, CLI command, SQL schemas and environment variables still use
+`ripresa` / `RIPRESA_*`. Their coordinated rename is separate from this branding change; do
+not replace persisted protocol names or rewrite migration checksums by hand. See
+`BACKUP_RESTORE.md` before restoring development work on another machine.
+
+## What Durabo will be
 
 - **Durable workflows as ordinary code.** Python and TypeScript functions whose steps are checkpointed in PostgreSQL. When a worker dies, any other worker resumes its workflows from the last completed step, and a worker that has lost its lease can't change anything.
 - **Waits that don't hold a worker.** A workflow can sleep for days while its worker gets on with other work.

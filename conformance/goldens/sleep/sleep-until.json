@@ -5,6 +5,7 @@
       "state": "succeeded",
       "epoch": 3,
       "failures": 0,
+      "losses": 0,
       "payload": null,
       "result": "woke",
       "error": null,

@@ -10,6 +10,7 @@ declare
 begin
   update ripresa.tasks as t set
     state = 'failed', finished_at = p_now, entered_by = ripresa.entered_code('deadline'), entered_at = p_now,
+    rate_admitted = false,
     expire_at = ripresa.add_ms(p_now, (select q.retention_ms from ripresa.queues as q where q.name = t.queue)),
     error = jsonb_build_object('type', 'deadline_exceeded',
       'deadline', case when t.total_deadline_at <= p_now then 'total' else 'start' end,
@@ -42,8 +43,9 @@ end $$;
 -- Job 3, deadlines (405_tick_promote.sql is the template). A batch selects at most 250 tasks, and
 -- admits them by the rows their failures will write (tick_prefix, 400_tick.sql, rule f): two for
 -- most (the task and its parent), more for a waiting task's wait, a parent's wait the failure
--- resolves with its records, or slots it frees; the rest, which this transaction holds, start the
--- next batch. One that alone writes more than a batch runs alone.
+-- resolves with its records, or slots it frees, and its move (E17: the finished row, the live
+-- row's delete, side rows and the history it moves); the rest, which this transaction holds, start
+-- the next batch. One that alone writes more than a batch runs alone.
 create function ripresa.tick_deadlines(p_now timestamptz, p_budget_end timestamptz, p_subxacts int)
 returns jsonb
 language plpgsql
@@ -107,6 +109,8 @@ begin
       v_after_id := (v_items[cardinality(v_items)]).id;
     end if;
     v_run := ripresa.tick_batch(v_run, v_prefix.o_ids, (select min(i.due) from unnest(v_items) as i), v_pass = 1);
+    -- What each failure's move may write of its history (rule f; history_move_out, 070_history.sql).
+    v_run.moves := v_prefix.o_moves;
     v_run.locked := v_run.locked + cardinality(v_items) - cardinality(v_run.ids);
     loop
       v_run := ripresa.tick_next(v_run);

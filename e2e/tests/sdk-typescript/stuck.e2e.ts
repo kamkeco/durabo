@@ -161,7 +161,7 @@ test.describe('typescript sdk: stuck handlers and late replies', () => {
     proxy.blackhole(); // the claim's reply can't get back...
     await holder.query('rollback'); // ...but the claim itself goes through
     await expect.poll(async () => (await attempts(db, id)).length, { timeout: 5_000 }).toBe(1);
-    expect((await db.one<{ worker_id: string }>('select worker_id from ripresa.attempts where task_id = $1', [id])).worker_id).toBe(aId);
+    expect((await db.one<{ worker_id: string }>('select worker_id from ripresa_test.attempts where task_id = $1', [id])).worker_id).toBe(aId);
 
     const b = await typescript.worker(['--queues', 'late', '--lease', String(HEALTHY_LEASE), '--concurrency', '1', '--poll', '100'], { name: 'ts-other' });
     await expect.poll(() => taskState(db, id), { timeout: 30_000 }).toBe('succeeded');
@@ -185,7 +185,7 @@ test.describe('typescript sdk: stuck handlers and late replies', () => {
     const renewals = await sessions.open('renewals');
     await renewals.query('begin');
     await renewals.query('select 1 from ripresa.tasks where id = $1 for update', [id]);
-    const { started_at: startedAt } = await db.one<{ started_at: Date }>('select started_at from ripresa.attempts where task_id = $1', [id]);
+    const { started_at: startedAt } = await db.one<{ started_at: Date }>('select started_at from ripresa_test.attempts where task_id = $1', [id]);
 
     // Past half the lease (3 s of 6), before the local deadline (4 s): let the prefetch through.
     await sleep(Math.max(0, startedAt.getTime() + 3_400 - (await db.one<{ now: Date }>('select clock_timestamp() as now')).now.getTime()));

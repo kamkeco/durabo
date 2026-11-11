@@ -50,10 +50,18 @@ declare
   v_wait ripresa.waits;
 begin
   -- 1. Lock the target's row, explicitly.
-  select t.state into v_state from ripresa.tasks as t where t.id = p_task_id for no key update;
-  if not found then
-    return 'not_found';
-  end if;
+  -- A final task has left ripresa.tasks (E17, P1, LeaseCall): answered from its finished row,
+  -- found by one statement over both places; nothing is stored, and its unreceived messages moved
+  -- with it. One that moved back meanwhile (resume) is locked again (review F13).
+  loop
+    select t.state into v_state from ripresa.tasks as t where t.id = p_task_id for no key update;
+    exit when found;
+    case ripresa.history_place(p_task_id)
+      when 'finished' then return 'finished';
+      when 'live' then null;
+      else return 'not_found';
+    end case;
+  end loop;
   if v_state in ('succeeded', 'failed', 'cancelled') then
     return 'finished';
   end if;

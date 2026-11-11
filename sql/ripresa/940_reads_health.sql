@@ -19,6 +19,7 @@ set enable_seqscan = off
 set enable_bitmapscan = off
 set enable_sort = off
 set enable_incremental_sort = off
+set plan_cache_mode = force_generic_plan
 as $$
 #variable_conflict use_column
 declare
@@ -99,6 +100,13 @@ begin
     v_best := r.at;
     v_item := format('children of task %s', r.id);
   end if;
+  -- A final parent that has moved is in E06's side table (E17, 070_history.sql), by its index.
+  select p.finished_at as at, p.task_id as id into r from ripresa.final_parents as p
+  order by p.finished_at, p.task_id limit 1;
+  if found and (v_best is null or r.at < v_best) then
+    v_best := r.at;
+    v_item := format('children of task %s', r.id);
+  end if;
   if v_best is not null and v_best <= v_now then
     job := 'cascade'; due_at := v_best; item := v_item;
     lag_ms := ripresa.ms_between(due_at, v_now);
@@ -111,15 +119,26 @@ begin
   v_best := null;
   v_read := 0;
   v_head := false;
-  for r in select t.id, t.queue, t.expire_at as at from ripresa.tasks as t
-           where t.state in ('succeeded', 'failed', 'cancelled') and t.expire_at < ripresa.max_ts()
-           order by t.expire_at, t.id limit 20 loop
+  -- E17: a finished task leaves with its bucket's partitions or, row_delete, by the row-delete
+  -- cursor (430_tick_retention.sql): the due list (ripresa.retention_due) from the cursor, by its
+  -- key, each task the cursor set aside in its deferrals passed over. A head past the settled fence
+  -- waits for the fence (B, "The horizon"): its item says what holds it (retention_fence_text, 430).
+  for r in select d.task_id as id, null::text as queue, d.expire_at as at, c.settled_fence as settled
+           from ripresa.retention_cursor as c
+           cross join lateral (
+             select d.task_id, d.expire_at from ripresa.retention_due as d
+             where (d.expire_at, d.task_id) > (coalesce(c.cursor_expire_at, '-infinity'),
+                                               coalesce(c.cursor_id, '00000000-0000-0000-0000-000000000000'))
+               and d.expire_at < ripresa.max_ts()
+             order by d.expire_at, d.task_id limit 20) as d loop
     v_read := v_read + 1;
-    continue when exists (select 1 from ripresa.tick_deferrals as d where d.job = 4 and d.task_id = r.id);
+    continue when exists (select 1 from ripresa.retention_deferred as d where d.task_id = r.id);
     v_head := true;
     if r.at <= v_now then
       v_best := r.at;
-      v_item := format('task %s of queue %s', r.id, r.queue);
+      v_item := format('task %s of queue %s', r.id,
+        coalesce(r.queue, (select f.queue from ripresa.cli_finished_rows as f where f.id = r.id limit 1)))
+        || case when r.at > coalesce(r.settled, '-infinity') then ripresa.retention_fence_text(v_now) else '' end;
     end if;
     exit;
   end loop;
@@ -129,7 +148,7 @@ begin
     return next;
   elsif not v_head and v_read = 20 then
     job := 'retention'; due_at := null; lag_ms := null; capped := true;
-    item := 'the first 20 finished tasks in expiry order are all set aside by retention (tick_deferrals, until they can go); the probe reads no further, so whether a task behind them is overdue is unknown';
+    item := 'the first 20 finished tasks in expiry order are all set aside by retention (retention_deferred, until they can go); the probe reads no further, so whether a task behind them is overdue is unknown';
     return next;
   end if;
 end $$;
@@ -172,6 +191,7 @@ set enable_seqscan = off
 set enable_bitmapscan = off
 set enable_sort = off
 set enable_incremental_sort = off
+set plan_cache_mode = force_generic_plan
 as $$
 declare
   -- Not ripresa.migrations[]: that type doesn't exist yet when this is created.
@@ -192,8 +212,9 @@ end $$;
 -- to 3,600,000), and of those the draining ones finish their tasks and claim no more; the silent
 -- ones are registered but weren't seen within p_live_ms, though within p_stale_ms (p_live_ms to
 -- 7 days), most recently seen first; the stale ones weren't seen for p_stale_ms, registrations
--- that processes since gone left behind (nothing deletes registrations; a live worker's next
--- heartbeat registers it again), oldest first. Each range is read to 1,001 entries at most, so
+-- that processes since gone left behind, oldest first, each with deleted_at: when retention
+-- deletes it, at its first call after retention_worker_ms() (a week) from last_seen_at
+-- (430_tick_retention.sql; a live worker's next heartbeat registers it again). Each range is read to 1,001 entries at most, so
 -- each count stops at 1,000 (capped), and each list holds p_limit (1 to 100) workers, as
 -- list_workers shows them but without running. Returns {"live": {"count", "capped"}, "draining",
 -- "silent", "stale": {"count", "capped", "workers"}}; draining counts among the live entries read,
@@ -207,6 +228,7 @@ set enable_seqscan = off
 set enable_bitmapscan = off
 set enable_sort = off
 set enable_incremental_sort = off
+set plan_cache_mode = force_generic_plan
 as $$
 declare
   v_now timestamptz := ripresa.now();
@@ -241,6 +263,7 @@ begin
     'draining', v_draining,
     'silent', v_silent,
     'stale', jsonb_build_object('count', least(cardinality(v_ws), v_cap), 'capped', cardinality(v_ws) > v_cap,
-      'workers', to_jsonb(array(select ripresa.cli_worker_item(w, v_now, p_live_ms, '{}') - 'running'
+      'workers', to_jsonb(array(select (ripresa.cli_worker_item(w, v_now, p_live_ms, '{}') - 'running')
+                                  || jsonb_build_object('deleted_at', ripresa.iso(ripresa.add_ms_saturating(w.last_seen_at, ripresa.retention_worker_ms())))
                                 from unnest(v_ws[1:p_limit]) as w))));
 end $$;
