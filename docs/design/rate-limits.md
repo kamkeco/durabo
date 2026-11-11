@@ -247,8 +247,9 @@ plain read, no lock: a producer's transaction never holds a bucket, which every 
 skip for as long as the application's transaction lasts), and leaves it `ready` otherwise, for the
 claim to take or park. A producer that holds a task while the job clears `held_due` (it saw no held
 task, the producer's being uncommitted) leaves it held with no due time: path 3 finds it within one
-round of the visit, the next `tick` while at most 100 limits hold tasks, the slots' existing
-`NeverStranded` bound.
+round of the visit, the slots' existing `NeverStranded` bound, now qualified by the work (round 10,
+*Live limits' frontier* in section 3): the next `tick` while at most 100 limits hold tasks and no
+limit holds more than a window of locked or deferred tasks ahead of it.
 
 **A million tasks behind an empty bucket cost claims nothing:** they are in `tasks_held`, not
 `tasks_ready`; a claim's probes never see them; the job reads one index head for the due time and,
@@ -412,6 +413,28 @@ from the text above or fills what it left open, with the reason:
   every row the batch writes and commits; rule (f)'s only exemption is the trigger's metric deltas.
   A slice that raises writes nothing that commits: its attempts roll back with its subtransaction
   (`pg_stat_xact` still counts them, so a ledger from it is at least what commits).
+- *Live limits' frontier* (round 10; the coordinator's decision of 2026-11-10, after Astra showed
+  that "the next tick while at most 100 limits hold tasks" can't hold beside rules d, f and g). The
+  visit of a live slot limit with room took its held tasks with `limit room … skip locked`, which
+  read past every locked one, uncharged (2,000 locked: 2,000 rows read for one admission). Now
+  `flow_limit_window` takes them: the limit's first 10 in claim order every visit (the head), then on
+  from the position the last visit saved in `flow_rates_release` (the limit's id; bucket ids come
+  from the same sequence, so the two never meet), at most the allowance left less one, and 500, in
+  all; each read by its `tasks_held` entry without a lock, locked by id `FOR NO KEY UPDATE SKIP
+  LOCKED`, its predicates tested on the version locked, and charged 1 whether taken, locked or
+  deferred, at most the room taken; the position's write or delete 1. A look-ahead deletes the
+  position when the frontier reaches the last task, and the release sweep deletes one whose limit
+  holds no task any more. A window the allowance cut with nothing taken, as its pass's first limit,
+  is passed over until the next round with its frontier kept, as the late-hold window is. What
+  weakens, and only this: the order, for a task behind the head and before the frontier that becomes
+  takeable after the frontier passed it (another transaction lets it go, or it is held with a claim
+  rank before the frontier): it waits at most one round of the frontier; and the stranded-task
+  bound, which is in visits of its limit, `⌈held / (window − 10)⌉`, not the next tick. The shared
+  500 a batch stays; `FlowSlots!NeverStranded` holds (every held task is examined within those
+  visits). `live-frontier.e2e.ts`: 2,000 locked ahead of a free one, at most 500 rows read a call
+  and the free one admitted within 10 calls; 601 with the oldest 500 locked, the oldest free one
+  admitted within 4; the head takes the oldest first once they are free; a task let go behind the
+  head after the frontier passed it is admitted within one round.
 - *Progress* (Astra6, contract section 8(d): with path 1 using the whole first batch call after
   call and every budget spent, a bucket with no due time, a late hold and a removed rate's tasks
   were never reached; and the retirement restarted at its first queue every call, so 59 queues
