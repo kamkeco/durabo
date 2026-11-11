@@ -630,6 +630,9 @@ app = ripresa.App(dsn, encryption=AesGcmSiv(keys, current="2026-11"))
   other, so the engine's limits apply to it: with base64, a nonce and a tag, about three quarters of
   the 1 MiB is left for the value's JSON (a message's and a step's a little less, inside their
   envelopes). A value whose envelope doesn't fit is refused before the round trip, naming it.
+  The envelope is stored bare, under no codec envelope, and its plaintext is your value's JSON
+  exactly (a `$codec` member included, never escaped); a stored value with a top-level `$codec`
+  member is read as a codec envelope first and never decrypted ("Stored values" below).
   An App takes only its own handles, items and references ("Producers"), so another App's,
   encrypted differently or not at all, never stores a value under the wrong policy.
 - **Not encrypted, so visible to the engine, its operators and its backups:** queue, task, schedule,
@@ -706,7 +709,11 @@ returned with recorded operations left), never running it down another path.
   "data": ...}`: the SDK writes plain JSON and escapes a value whose top level has a `$codec` member as
   `{"$codec": "plain/1", "data": <value>}`, and reads `plain/1`; a value another codec wrote (or a
   malformed envelope) quarantines its task as `undecodable_checkpoint`, naming the codec, never the
-  data (conformance/vectors/codec-envelopes.json).
+  data (conformance/vectors/codec-envelopes.json). With encryption the codec envelope stays the
+  outer layer: a value with a top-level `$codec` member is read by this rule first, so a `plain/1`
+  envelope's data is never decrypted and an unknown codec is refused before any decryption; an
+  encryption envelope is read next, and its decrypted plaintext is returned exactly, never read for
+  a codec envelope (the vectors' `layers` section).
 - **The offline replay.** Before a deploy, replay production's histories against the new code, with
   no database: `ripresa export --live --out histories.jsonl` (the CLI), then
   `python -m ripresa replay --app myproject.tasks:app --histories histories.jsonl`. Each task is
