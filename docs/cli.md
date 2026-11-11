@@ -309,13 +309,16 @@ first 1,111 of the running set, read once a page.
 An administrator's changes to a queue, each through `put_queue`, which audits every setting it
 changes, from and to; `--on-behalf-of` (default `RIPRESA_ON_BEHALF_OF`, else the OS user, 1 to 255
 bytes) is who the audit names, through the transaction's `ripresa.on_behalf_of` (`put_queue` takes
-no reason). `pause` stops claims from the queue until `resume`; `set` changes flow control's limits
-and retention: `max_running`, `max_running_per_key` and `max_outstanding` (a whole number, or `none`
-to remove the limit), `keep_slots` and `keep_slots_per_key` (`true` or `false`), and `retention_ms`
-(milliseconds), each once; the engine checks the ranges. Each shows what it changed, from and to
-(`queue q: changed` and a line a setting, or `already paused, nothing changed`); JSON: `{"queue",
-"changes": {"<setting>": {"from", "to"}}, "settings": {...}}`, the ten settings `put_queue` accepts
-as they are now. An unknown setting, a value of the wrong kind, a setting given twice or a value out
+no reason). `pause` stops claims from the queue until `resume`; `set` changes flow control's limits,
+retention and the per-task bounds: `max_running`, `max_running_per_key` and `max_outstanding` (a
+whole number, or `none` to remove the limit), `keep_slots` and `keep_slots_per_key` (`true` or
+`false`), `retention_ms` (milliseconds), and `max_task_messages` and `max_task_children` (a whole
+number: a task's unconsumed messages and its children that aren't final), each once; the engine
+checks the ranges. Each shows what it changed, from and to (`queue q: changed` and a line a
+setting, or `already paused, nothing changed`); JSON: `{"queue", "changes": {"<setting>": {"from",
+"to"}}, "settings": {...}}`, these twelve of the settings `put_queue` accepts as they are now:
+`paused`, `retention_ms`, `default_max_attempts`, `default_retry`, `default_lease_ms`, the five
+flow-control settings above and the two per-task bounds. An unknown setting, a value of the wrong kind, a setting given twice or a value out
 of the engine's range is refused with exit 2, changing nothing. `put_queue` creates a queue it
 doesn't find, so an unknown queue is refused with exit 6, read first with `ripresa_v1.queue(name)`.
 What changed is exact: in one READ COMMITTED transaction, a `put_queue` that changes nothing reads
