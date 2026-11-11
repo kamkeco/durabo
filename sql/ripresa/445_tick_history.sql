@@ -50,10 +50,9 @@ begin
   perform ripresa.history_moving(null, null), set_config('ripresa.move_nowait', '', true);
   if not v_pending then
     update ripresa.finished as f set history_pending = false where f.id = p_id;
-    -- A keep-move under way keeps the row (from_bucket, 440_tick_buckets.sql): only its pending
-    -- part is done.
+    -- A keep-move under way keeps the row (from_bucket, 440_tick_buckets.sql), which pins both of
+    -- its buckets: only its pending part is done.
     delete from ripresa.history_moves as m where m.task_id = p_id and m.from_bucket is null;
-    update ripresa.history_moves as m set bucket = null where m.task_id = p_id and m.from_bucket is not null;
   end if;
   return jsonb_build_object('moved', v_moved, 'done', case when v_pending then 0 else 1 end);
 end $$;

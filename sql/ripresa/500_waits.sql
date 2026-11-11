@@ -540,14 +540,27 @@ execute function ripresa.tasks_retention_guard();
 -- The same guard where removals of finished tasks happen (E17, P1: purge, the row-delete cursor):
 -- a delete of a finished row retention_keeps says to keep is skipped. Resume's move back passes by
 -- the marker, confirmed by the task's row already back in ripresa.tasks, which no caller can write
--- without the engine.
+-- without the engine; a keep-move (P2, step 3; 440_tick_buckets.sql) by the marker naming its
+-- destination's bucket_at, confirmed by the task's copy already there, in another partition.
 create function ripresa.finished_retention_guard() returns trigger
 language plpgsql
 as $$
+declare
+  v_marker text := coalesce(current_setting('ripresa.moving', true), '');
+  v_at text;
 begin
-  if split_part(coalesce(current_setting('ripresa.moving', true), ''), '@', 1) = old.id::text
-     and exists (select 1 from ripresa.tasks as t where t.id = old.id) then
-    return old;
+  if split_part(v_marker, '@', 1) = old.id::text then
+    if exists (select 1 from ripresa.tasks as t where t.id = old.id) then
+      return old;
+    end if;
+    v_at := split_part(v_marker, '@', 2);
+    if v_at ~ '^-?[0-9]{1,18}$' and exists (
+         select 1 from ripresa.finished as f
+         where f.id = old.id
+           and f.bucket_at = timestamptz '1970-01-01 00:00:00+00' + v_at::bigint * interval '1 microsecond'
+           and f.bucket_at <> old.bucket_at) then
+      return old;
+    end if;
   end if;
   if ripresa.retention_keeps(old.id) then
     return null;

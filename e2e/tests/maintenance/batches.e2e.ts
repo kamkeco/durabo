@@ -47,21 +47,39 @@ test.describe('tick batches', () => {
     const e = await Engine.open(db);
     await enqueueDue(e, 10_000);
     await e.advance(1000);
-    await e.query('begin');
-    const { report } = await e.tick(60_000);
-    const cache = await subxactCache(e.client);
-    await e.query('commit');
-    expect(report.promote).toMatchObject({
-      processed: 10_000,
-      promoted: 10_000,
-      quarantined: 0,
-      errors: 0,
-      batches: 20,
-      split: 0,
-      subxacts: 20,
-      more: false,
-    });
-    if (cache !== null) expect(cache).toEqual({ subxact_count: 20, subxact_overflowed: false });
+    // Promote's whole share of the tick's one budget (rule a): what every job of tick_jobs() after
+    // it is sure of left over (running has nothing to do). 16 batches of 500 since E17's history
+    // and bucket jobs joined the list, so the 10,000 rows take two ticks, each batch one scope.
+    const { share } = await e.one<{ share: number }>(
+      `select ripresa.tick_max_subxacts()
+                - ripresa.tick_min_share() * (cardinality(ripresa.tick_jobs()) - array_position(ripresa.tick_jobs(), 'promote')) as share`,
+    );
+    let done = 0;
+    for (let call = 1; done < 10_000; call++) {
+      expect(call).toBeLessThanOrEqual(Math.ceil(10_000 / (share * 500)));
+      await e.query('begin');
+      const { report } = await e.tick(60_000);
+      const cache = await subxactCache(e.client);
+      await e.query('commit');
+      const batches = Math.min(share, Math.ceil((10_000 - done) / 500));
+      expect(report.promote).toMatchObject({
+        processed: batches * 500,
+        promoted: batches * 500,
+        quarantined: 0,
+        errors: 0,
+        batches,
+        split: 0,
+        subxacts: batches,
+        more: done + batches * 500 < 10_000,
+      });
+      // Every scope the tick opened is in its report, and the cache never overflows.
+      const scopes = Object.values(report).reduce<number>(
+        (n, j) => n + (typeof j === 'object' && j !== null && !Array.isArray(j) ? Number((j as { subxacts?: number }).subxacts ?? 0) : 0),
+        0,
+      );
+      if (cache !== null) expect(cache).toEqual({ subxact_count: scopes, subxact_overflowed: false });
+      done += batches * 500;
+    }
     const { ready } = await e.one<{ ready: string }>("select count(*) as ready from ripresa.tasks where state = 'ready'");
     expect(ready).toBe('10000');
   });

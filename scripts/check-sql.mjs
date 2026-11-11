@@ -220,10 +220,37 @@ const ALLOW = {
 'ripresa.history_attach_partition(regclass,bigint,timestamp with time zone,timestamp with time zone)': {
   why:
     "a bucket's partition of a finished table, added ahead by tick: the name from the table's relname and the bucket's id with " +
-    '%I, the table its schema-qualified name from its OID, the bounds two timestamps as literals (%L)',
+    '%I, the table its schema-qualified name from its OID, the bounds two timestamps as literals (%L); ' +
+    "the parent's lock first, NOWAIT, by the same name",
   templates: [
+    ['lock table %s in share update exclusive mode nowait', 'v_twin text'],
     ['create table ripresa.%I (like %s including defaults including constraints)', 'v_name text', 'v_twin text'],
     ['alter table %s attach partition ripresa.%I for values from (%L) to (%L)', 'v_twin text', 'v_name text', 'v_lo text', 'v_hi text'],
+  ],
+},
+// tick's keep-moves (E17 B3, 440_tick_buckets.sql; P2 step 3): a batch of a kept task's history
+// from its source bucket's partitions to its destination's, each member's twin and columns from
+// the catalog, the values all parameters.
+'ripresa.history_keep_rows(uuid,timestamp with time zone,timestamp with time zone,timestamp with time zone,integer,bigint)': {
+  why:
+    "a keep-move's history batch: the twin its schema-qualified name from its OID, its size column quoted with %I and " +
+    'its ordering key each quoted with %I from ripresa.history_tables; the task, bounds and limits parameters',
+  templates: [
+    [
+      'with r as (select x.ctid as c, sum(x.%1$s) over w as s, row_number() over w as n from %2$s as x where x.task_id = $1 and x.bucket_at >= $2 and x.bucket_at < $3 window w as (order by %3$s) order by %3$s limit $5 + 1), u as (update %2$s as l set bucket_at = $4 from r where l.ctid = r.c and l.task_id = $1 and l.bucket_at >= $2 and l.bucket_at < $3 and r.n <= $5 and (r.s <= $6 or (r.n = 1 and $7)) returning l.%1$s as z) select (select count(*) from u)::int, (select coalesce(sum(u.z), 0) from u)::bigint, (select count(*) from r)::int',
+      'v_size text',
+      'v_twin text',
+      'v_keys text',
+    ],
+  ],
+},
+// tick's drop of a detached bucket's tables (E17 B3, 440_tick_buckets.sql; P2 step 5): the name
+// from the twin's relname and the bucket's id, as history_create_partition writes it.
+'ripresa.history_drop_detached(bigint)': {
+  why: "a detached bucket's table, by the name history_create_partition gave it (the twin's relname and the bucket's id, %I), its lock NOWAIT first",
+  templates: [
+    ['lock table ripresa.%I in access exclusive mode nowait', 'v_name text'],
+    ['drop table ripresa.%I', 'v_name text'],
   ],
 },
 };
