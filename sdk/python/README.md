@@ -691,8 +691,12 @@ returned with recorded operations left), never running it down another path.
   queue-name rule (ids starting `ripresa:` are the SDK's); like every durable call it is refused inside
   a step's function. A run holds at most 1,000 patches (`TaskBound`, bound `patches`).
 - **Versions.** `@app.task("checkout", version=2)` beside version 1's handler: one worker serves both,
-  each claim running the handler of the claimed task's version. A handle enqueues its own version;
-  `app.tasks[name]` is the highest version registered, `app.task_versions` every one.
+  each claim running the handler of the claimed task's version. A handle enqueues and spawns its own
+  version; `app.tasks[name]` is the handle of the highest version registered (so enqueuing through it
+  sends that version), `app.task_versions` every one. A spawn by a bare name (`ctx.spawn("checkout",
+  ...)`) sends version 1 unless `handler_version=` says otherwise, never the highest registered (the
+  contract's E06 SDK rule 4): a replay of the spawn then sends what the first run sent, whatever a
+  later deploy registers.
 - **Drains.** Once an administrator drains a version (`ripresa versions drain`), every enqueue,
   `enqueue_many` (the whole batch), spawn and `continue_as_new` into it raises **`VersionDrained`**
   (RP004), never retried; a repeated idempotency key still returns its task. A handler may catch it and
