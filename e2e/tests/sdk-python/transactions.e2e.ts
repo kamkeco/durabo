@@ -307,7 +307,11 @@ test.describe('python sdk: transactional steps', () => {
     );
     await db.query('insert into public.tx_signal values ($1)', [id]);
     await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('quarantined');
-    expect(await taskRow(db, id)).toMatchObject({ epoch: '1', error: { type: 'nondeterminism', message: expect.stringMatching(/^replay diverged at seq 0: the code ran transaction 'debit'/) } });
+    // The exact reason (contract, "Changing workflow code (E11)"): one kind and name, equal on both sides.
+    expect(await taskRow(db, id)).toMatchObject({ epoch: '1', error: {
+      type: 'nondeterminism', seq: 0, replayed: { kind: 'transaction', name: 'debit' }, recorded: { kind: 'transaction', name: 'debit' },
+      message: "replay diverged at seq 0 (transaction 'debit'): the step's record holds another outcome than the failure this run acted on",
+    } });
     expect(await rows(db, id)).toEqual([]);
   });
 
