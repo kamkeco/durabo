@@ -71,6 +71,10 @@ Some scenarios leave a history field out of the golden while a decision is pendi
 | `fencing/late-claim-reply-dropped` | failures, transitions | a lost lease is charged to the recovery budget (losses), not to failures, and recovers with its own backoff (STATUS: the recovery budget, revised OI-14) |
 | `recovery/stuck-handler-exits` | failures, transitions | a lost lease is charged to the recovery budget (losses), not to failures, and recovers with its own backoff (STATUS: the recovery budget, revised OI-14) |
 
+## Known gaps
+
+- The SQL runner's codec (`e2e/tests/conformance/runners/sql/`) unwraps `$codec` envelopes in payloads, step values, results and spawn, send and continue_as_new payloads only. A transactional step's value and E06's inner values (a received message, a child's result read by `wait_tasks`) are read plain, so no scenario puts a codec envelope there. The Python runner reads all of them through the SDK.
+
 ## Later slices
 
 - The Python SDK's runner (`e2e/workers/python/conformance.py`): a line in `runners.json`, beside the TypeScript SDK's, which maps every instruction, E06's included.
