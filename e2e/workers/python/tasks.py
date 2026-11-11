@@ -334,6 +334,23 @@ async def repeat(ctx: Context, p: dict[str, Any]) -> list[int]:
     return values
 
 
+def _named(ctx: Context, name: str, value: int) -> int:
+    """A step function: records ``<name>`` with the step's idempotency key, and returns ``value``."""
+    fx(ctx, name, "done", ctx.idempotency_key(name))
+    return value
+
+
+@app.task("suffix", queue="flow")
+async def suffix(ctx: Context, p: dict[str, Any]) -> list[int]:
+    """Absurd's occurrence-suffix collision (research/astra-report.md:39, A16): steps named literally
+    ``x``, ``x`` and ``x#2``, returning 1, 2 and 3, with a sleep (so a replay) before ``x#2``. A
+    scheme that names the second ``x`` ``x#2`` hands the third step the second one's 2."""
+    values = [await ctx.step("x", lambda: _named(ctx, "x", 1)), await ctx.step("x", lambda: _named(ctx, "x", 2))]
+    await ctx.sleep(float(p.get("secs", 0.3)))
+    values.append(await ctx.step("x#2", lambda: _named(ctx, "x#2", 3)))
+    return values
+
+
 @app.task("when", queue="basic")
 async def when(ctx: Context, at: datetime) -> dict[str, Any]:
     """A datetime payload, as another SDK or PostgreSQL writes it."""
