@@ -124,6 +124,11 @@ create table ripresa.tasks (
   -- lease holder hasn't (contract section 2, enforce cancel). Set once by cancel, cleared by a claim.
   cancel_requested_at timestamptz,
   cancel_lease_ms int,
+  -- The task's current administrative event (E18, explain): the audit row of the last cancel or
+  -- resume of it, written by that call under the task's row lock in the same transaction as the
+  -- row, so the last one to take the lock is the current one whatever the audit's times, and a
+  -- rollback takes both back. NULL before any. No foreign key: audit rows outlive their task.
+  audit_id uuid,
   -- The claim order of a ready task. Every transition that sets run_at, enqueued_at or priority
   -- places the task, without knowing about the ready index.
   claim_rank timestamptz not null

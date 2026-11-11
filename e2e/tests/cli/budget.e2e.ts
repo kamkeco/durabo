@@ -2,6 +2,44 @@
 // ripresa.cli_scan_rows() (10,000) index entries a call, shared by everything it lists and counts,
 // plus a few (the entry that tells a count it has more, a lookup or two). The review's shapes, 20
 // queues of ready and scheduled tasks beside a running set, at two backlog sizes, built through
+
+/**
+ * Autovacuum off for every one of ripresa's tables in the test's database, so the fixture's vacuum
+ * (vacuumTasks) is the only one and nothing of autovacuum's holds this database's horizon through it:
+ * an autovacuum worker's ANALYZE of ripresa.attempts, which the claims fill, left the last claim
+ * batch's 100 dead versions not yet removable (CLI budget round 7, vacuum-probe run 1, PostgreSQL 17).
+ */
+async function noAutovacuum(s: pg.Client): Promise<void> {
+  const { rows } = await s.query<{ t: string }>("select c.relname as t from pg_class as c where c.relnamespace = 'ripresa'::regnamespace and c.relkind = 'r'");
+  for (const { t } of rows) await s.query(`alter table ripresa.${t} set (autovacuum_enabled = false)`);
+}
+
+/**
+ * The fixture's vacuum of ripresa.tasks, which takes every removable dead version out of every index
+ * too: INDEX_CLEANUP ON. The default (AUTO) skips the indexes when dead versions are on fewer than 2%
+ * of the table's pages (PostgreSQL's index vacuuming bypass): with an autovacuum between claim batches
+ * leaving the last batch's 100 to this vacuum, list_tasks' scan of tasks_pkey read 10,101 entries
+ * and fetched 10,001 rows (bg-31, PostgreSQL 18; "index scan bypassed: 6 pages from table (0.47% of
+ * total) have 100 dead item identifiers" in the round-7 probe). Returns what the vacuum says it left
+ * and what held the horizon, for the budget's failure messages: a version still dead is in the
+ * entries a call reads, which the budget doesn't excuse.
+ */
+async function vacuumTasks(s: pg.Client): Promise<string> {
+  const notes: string[] = [];
+  const listen = (m: { message?: string | undefined }): void => { notes.push(String(m.message)); };
+  s.on('notice', listen);
+  try {
+    await s.query('vacuum (verbose, analyze, index_cleanup on) ripresa.tasks');
+  } finally {
+    s.off('notice', listen);
+  }
+  const done = notes.find((n) => /^finished vacuuming "[^"]*\.ripresa\.tasks"/.test(n)) ?? '';
+  const left = done.split('\n').filter((l) => /^(tuples|removable cutoff|index scan)/.test(l)).join('; ');
+  const holders = (await s.query(`select datname, backend_type, state, backend_xid::text as xid, backend_xmin::text as xmin, left(query, 80) as query
+                                    from pg_stat_activity where (backend_xid is not null or backend_xmin is not null) and pid <> pg_backend_pid()`)).rows;
+  return `vacuum: ${left || 'no verbose report'}; horizon holders then: ${JSON.stringify(holders)}`;
+}
+
 // the engine; the entries each call returns from ripresa's indexes are counted by PostgreSQL
 // (pg_stat_get_xact_tuples_returned). Where the budget stops a page, its cursor carries on, and the
 // pages together list every queue and routing key once. The larger backlog is the smallest that
@@ -90,6 +128,7 @@ async function pages<T>(s: pg.Client, sql: string, cursor: (next: unknown) => un
 test('task_counts counts each state to at least 1,111 when all nine are over the cap: the entry that tells a count it has more is on top of the budget (CLI review 2, N6)', { timeout: 120_000 }, async ({ db, invariants }) => {
   invariants.optOut('sets a queue\'s tasks waiting by UPDATE, without the open waits the engine would write behind them', ['I3']);
   const s = await db.session();
+  await noAutovacuum(s);
   const n = 1_200;
   await s.query(`select ripresa_v1.register_worker($1, '{"queues": ["n6"], "capabilities": [{"task": "job", "version": 1}]}')`, [WORKER_ID]);
   // Running, ready and scheduled tasks, and cancelled ones, through the engine.
@@ -113,16 +152,17 @@ test('task_counts counts each state to at least 1,111 when all nine are over the
     await enqueueMany(s, queue, n);
     await s.query(`update ripresa.tasks set ${set} where queue = $1`, [queue]);
   }
-  await s.query('vacuum analyze ripresa.tasks');
+  const vacuumed = await vacuumTasks(s);
   const counts = (await s.query<{ state: string; count: number; capped: boolean }>('select * from ripresa_v1.task_counts(null, 10000)')).rows;
   // The review's numbers: running and quarantined to 1,111, the other seven to 1,110.
   expect(counts.filter((c) => !c.capped || c.count < 1_111), JSON.stringify(counts)).toEqual([]);
   expect(counts.reduce((sum, c) => sum + c.count, 0)).toBeLessThanOrEqual(BUDGET);
-  expect(await entriesRead(s, 'select * from ripresa_v1.task_counts(null, 10000)')).toBeLessThanOrEqual(BUDGET + 9);
+  expect(await entriesRead(s, 'select * from ripresa_v1.task_counts(null, 10000)'), vacuumed).toBeLessThanOrEqual(BUDGET + 9);
 });
 
 test('every read function reads at most its budget of index entries a call, at two backlog sizes', { timeout: 240_000 }, async ({ db }) => {
   const s = await db.session();
+  await noAutovacuum(s);
   await s.query(`select ripresa_v1.register_worker($1, '{"queues": ["busy", "b1"], "capabilities": [{"task": "job", "version": 1}]}')`, [WORKER_ID]);
   const reads: Record<string, number[]> = {};
   // Each call's entries by index, so a call over its budget says which statement read them.
@@ -145,14 +185,14 @@ test('every read function reads at most its budget of index entries a call, at t
       running += Number(rows[0]?.n);
       expect(Number(rows[0]?.n)).toBeGreaterThan(0);
     }
-    await s.query('vacuum analyze ripresa.tasks');
+    const vacuumed = await vacuumTasks(s);
     for (const sql of CALLS) {
       const { total, by } = await indexReads(s, sql);
       (reads[sql] ??= []).push(total);
       (byIndex[sql] ??= []).push(by);
     }
     const over = Object.entries(reads).filter(([, n]) => n.some((x) => x > BUDGET + SLACK));
-    expect(over, `index entries read a call, at ${size} tasks a queue: ${JSON.stringify(reads, null, 1)}; by index: ${JSON.stringify(Object.fromEntries(over.map(([sql]) => [sql, byIndex[sql]])))}`).toEqual([]);
+    expect(over, `index entries read a call, at ${size} tasks a queue: ${JSON.stringify(reads, null, 1)}; by index: ${JSON.stringify(Object.fromEntries(over.map(([sql]) => [sql, byIndex[sql]])))}; ${vacuumed}`).toEqual([]);
 
     // Paged where the budget stops a page: every queue and every routing key once, in order.
     const queuePages = await pages<{ queues: Array<{ queue: string; counts: Record<string, { count: number; capped: boolean }> }> }>(
