@@ -1076,7 +1076,9 @@ begin
     limit 10
   loop
     exit when v_n >= p_limit;
-    perform 1 from ripresa.flow_rates as r where r.id = b.id and r.shard = 0 and r.held_due <= v_at
+    -- By its (id, shard) key; the due test as a filter on the version locked, kept from the index
+    -- choice (PostgreSQL 18's skip scan otherwise probed flow_rates_due by id).
+    perform 1 from ripresa.flow_rates as r where r.id = b.id and r.shard = 0 and (select r.held_due <= v_at)
     for no key update skip locked;
     continue when not found;
     select * into v_res from ripresa.flow_rate_admit_work(p_queue, b.key, v_at, p_limit - v_n, 500);

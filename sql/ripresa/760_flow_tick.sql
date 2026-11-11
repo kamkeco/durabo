@@ -166,6 +166,7 @@ declare
   v_tasks uuid[];
   v_w record;
   v_capped boolean;
+  v_s bigint;
 begin
   for i in 1 .. 100 loop
     select r.key_id into v_key from ripresa.flow_removed as r where r.key_id > v_after
@@ -177,12 +178,18 @@ begin
     select * into v_w from ripresa.flow_slot_window(v_key, 3::smallint, v_left, v_left);
     v_left := v_left - v_w.o_work;
     v_capped := v_w.o_capped;
-    delete from ripresa.flow_free as f where f.key_id = v_key and f.slot = any (v_w.o_slots);
+    -- Each by its primary key (a `slot = any (...)` delete was planned as a Bitmap Heap Scan over
+    -- every row of the limit on PostgreSQL 15 and 16).
+    foreach v_s in array coalesce(v_w.o_slots, '{}') loop
+      delete from ripresa.flow_free as f where f.key_id = v_key and f.slot = v_s;
+    end loop;
     v_d := cardinality(v_w.o_slots);
     select * into v_w from ripresa.flow_slot_window(v_key, 4::smallint, v_left, v_left);
     v_left := v_left - v_w.o_work;
     v_capped := v_capped or v_w.o_capped;
-    delete from ripresa.flow_owed as o where o.key_id = v_key and o.slot = any (v_w.o_slots);
+    foreach v_s in array coalesce(v_w.o_slots, '{}') loop
+      delete from ripresa.flow_owed as o where o.key_id = v_key and o.slot = v_s;
+    end loop;
     v_k := cardinality(v_w.o_slots);
     v_d := v_d + v_k;
     v_tasks := array(select h.task_id from ripresa.flow_slots as h where h.key_id = v_key limit v_left);
@@ -237,6 +244,7 @@ declare
   v_left int := p_max;
   v_tok record;
   v_own record;
+  v_s bigint;
 begin
   for i in 1 .. 100 loop
     exit when v_left < 4;
@@ -254,8 +262,14 @@ begin
       select * into v_own from ripresa.flow_slot_window(v_key, 2::smallint, cardinality(v_tok.o_slots), v_left);
       v_left := v_left - v_own.o_work;
       v_k := cardinality(v_own.o_slots);
-      delete from ripresa.flow_owed as o where o.key_id = v_key and o.slot = any (v_own.o_slots);
-      delete from ripresa.flow_free as f where f.key_id = v_key and f.slot = any (v_tok.o_slots[1:v_k]);
+      -- Each by its primary key (a `slot = any (...)` delete was planned as a Bitmap Heap Scan over
+      -- every row of the limit on PostgreSQL 15 and 16).
+      foreach v_s in array coalesce(v_own.o_slots, '{}') loop
+        delete from ripresa.flow_owed as o where o.key_id = v_key and o.slot = v_s;
+      end loop;
+      foreach v_s in array coalesce(v_tok.o_slots[1:v_k], '{}') loop
+        delete from ripresa.flow_free as f where f.key_id = v_key and f.slot = v_s;
+      end loop;
       v_n := v_n + v_k;
       -- A limit a window the budget cut is visited first next time.
       exit when v_tok.o_capped or v_own.o_capped or v_left < 4;
@@ -434,7 +448,9 @@ begin
     v_id := b.id;
     continue when b.id = any (v_seen);
     v_seen := v_seen || b.id;
-    perform 1 from ripresa.flow_rates as r where r.id = b.id and r.shard = 0 and r.held_due <= p_now
+    -- By its (id, shard) key; the due test as a filter on the version locked, kept from the index
+    -- choice (PostgreSQL 18's skip scan otherwise probed flow_rates_due by id, reading more).
+    perform 1 from ripresa.flow_rates as r where r.id = b.id and r.shard = 0 and (select r.held_due <= p_now)
     for no key update skip locked;
     if not found then
       -- Another transaction's (or no longer due): its probe.

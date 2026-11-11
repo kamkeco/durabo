@@ -96,7 +96,7 @@ test("the flow job plans every statement as index probes over grown tables, in e
   const ran = (f: string) => texts.some((q) => q.includes(f));
   expect({
     heldVisit: ran("where t.state = 'held' and t.held_by > v_after"),
-    pay: ran('delete from ripresa.flow_free as f where f.key_id = v_key and f.slot = any (v_tok.o_slots'),
+    pay: ran('delete from ripresa.flow_free as f where f.key_id = v_key and f.slot = v_s'),
     admit: ran('update ripresa.tasks as t set state = \'ready\', run_at = p_now'),
     sweep: ran('delete from ripresa.flow_slots as s where s.key_id = v_key'),
     fold: ran('update ripresa.flow_counts as c set n = v_sum'),
