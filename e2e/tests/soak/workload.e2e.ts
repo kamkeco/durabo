@@ -7,19 +7,7 @@ import { expect, test } from '../../fixtures/index.ts';
 import { Fleet } from './fleet.ts';
 import { Journal } from './journal.ts';
 import { PLAN_FEATURES, taskPlan } from './plan.ts';
-import { DEFAULT_WORKLOAD, setUp, Workload } from './workload.ts';
-
-/** Effects run again after their step committed, or twice by the committing epoch, or acks that disagree. */
-export const AT_MOST_ONCE = `
-  with acks as (
-    select effect, min((detail ->> 'by')::bigint) as lo, max((detail ->> 'by')::bigint) as hi
-      from e2e.fx where phase = 'ack' group by effect),
-  dones as (select effect, attempt, count(*) as n from e2e.fx where phase = 'done' group by effect, attempt)
-  select a.effect, a.lo, a.hi, (select jsonb_object_agg(d.attempt, d.n) from dones d where d.effect = a.effect) as dones
-    from acks a
-   where a.lo <> a.hi
-      or exists (select 1 from dones d where d.effect = a.effect and (d.attempt > a.hi or (d.attempt = a.hi and d.n <> 1)))
-      or not exists (select 1 from dones d where d.effect = a.effect and d.attempt = a.hi)`;
+import { AT_MOST_ONCE, DEFAULT_WORKLOAD, setUp, Workload } from './workload.ts';
 
 test('the soak plans its tasks from the seed alone, and its plans use every feature', () => {
   const plans = (seed: number) => Array.from({ length: 2_000 }, (_, n) => taskPlan(seed, n));

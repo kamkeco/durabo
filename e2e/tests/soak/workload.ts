@@ -62,6 +62,22 @@ export const DEFAULT_WORKLOAD: WorkloadOptions = {
   pollMs: 2_000,
 };
 
+/**
+ * The ledger's whole-table check: effects run again after their step committed (a done at an epoch
+ * above the one the step returned), twice by the committing epoch, missing at it, or acks that
+ * disagree on it. checks.ts runs it incrementally.
+ */
+export const AT_MOST_ONCE = `
+  with acks as (
+    select effect, min((detail ->> 'by')::bigint) as lo, max((detail ->> 'by')::bigint) as hi
+      from e2e.fx where phase = 'ack' group by effect),
+  dones as (select effect, attempt, count(*) as n from e2e.fx where phase = 'done' group by effect, attempt)
+  select a.effect, a.lo, a.hi, (select jsonb_object_agg(d.attempt, d.n) from dones d where d.effect = a.effect) as dones
+    from acks a
+   where a.lo <> a.hi
+      or exists (select 1 from dones d where d.effect = a.effect and (d.attempt > a.hi or (d.attempt = a.hi and d.n <> 1)))
+      or not exists (select 1 from dones d where d.effect = a.effect and d.attempt = a.hi)`;
+
 /** The soak's queues: limits on the plain ones, per-key limits on the keyed ones. */
 export function queueSettings(retentionMs: number): Record<string, Record<string, unknown>> {
   const common = {
