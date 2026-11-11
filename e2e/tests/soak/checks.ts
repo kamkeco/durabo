@@ -78,9 +78,16 @@ export const EXPECTED_ERRORS: readonly ExpectedError[] = [
   { pattern: /the program fails here/, why: "a program's `fail` operation (NonRetryable), or a kid planned to fail: the task fails for good, which both SDKs log at ERROR" },
   { pattern: /wait_cancelled|WaitCancelled/, why: 'a task resumed after a cancellation replays the wait that recorded it and fails for good (wait_cancelled), as the SDKs document' },
   {
-    pattern: /lease not renewed for [\d.]+ s \(2\/3 of the lease\); aborting its handler/,
+    // "(2/3 of the lease); aborting its handler", then "and its handler still runs after the abort;
+    // exiting the process with status 70" (sdk/typescript/src/lease.ts).
+    pattern: /lease not renewed for [\d.]+ s/,
     faults: RENEWAL_FAULTS,
-    why: "TypeScript's watchdog aborting a handler whose lease a fault kept from being renewed for 2/3 of the lease (a stop, a partition, a reset, rows held): the fencing working",
+    why: "TypeScript's watchdog aborting a handler whose lease a fault kept from being renewed for 2/3 of the lease (a stop, a partition, a reset, rows held), or ending the process (70) when the handler still runs: the fencing working",
+  },
+  {
+    pattern: /(could not report its outcome|and reporting it failed too|checkpointing its step failures failed).*(the|its) lease will (expire|run out)/s,
+    faults: RENEWAL_FAULTS,
+    why: "TypeScript's worker unable to write an attempt's outcome over connections a fault cut or held up: it lets the lease run out and the task is recovered (sdk/typescript/src/worker.ts)",
   },
   {
     pattern: /ending the process \(exit status 70\)/,
