@@ -63,6 +63,10 @@ begin
     set_config('ripresa.move_nowait', '', true);
   -- The budget is real elapsed time: it bounds tick's own work, and no task logic depends on it.
   v_end := clock_timestamp() + p_max_ms * interval '1 millisecond';
+  -- E17's seal (P2, step 2; 440_tick_buckets.sql) first, before any job writes: xact_barrier
+  -- takes its horizon in a READ COMMITTED transaction holding no xid. In any other tick it seals
+  -- nothing and its report says why; the next autocommit tick does it.
+  v_report := v_report || jsonb_build_object('seal', ripresa.tick_seal(v_now));
 
   -- The jobs, one line each; a new job adds its line here (contract section 8). A job runs after
   -- every job that can give it work, so its report's next_due_at is final: running schedules
@@ -89,6 +93,10 @@ begin
     ripresa.tick_history(v_now, v_end, ripresa.tick_subxacts_left(v_report)));
   v_report := ripresa.tick_add(v_report, 'retention',
     ripresa.tick_retention(v_now, v_end, ripresa.tick_subxacts_left(v_report)));
+  -- E17's bucket job (73, 440_tick_buckets.sql): closes the buckets whose end has passed and creates
+  -- buckets ahead within the cap. It opens no scope, so it isn't in tick_jobs().
+  v_report := ripresa.tick_add(v_report, 'buckets',
+    ripresa.tick_buckets(v_now, v_end, ripresa.tick_subxacts_left(v_report)));
   -- E18's metrics job (901_metrics_fold.sql) opens no scope, so it isn't in tick_jobs().
   v_report := ripresa.tick_add(v_report, 'metrics',
     ripresa.tick_metrics(v_now, v_end, ripresa.tick_subxacts_left(v_report)));

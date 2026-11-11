@@ -26,6 +26,10 @@ create table ripresa.history_buckets (
   close_mark xid8,
   moved_mark xid8,
   retire_mark xid8,
+  -- The seal's horizon (P2, step 2; "Every result belongs to its bucket's generation"): the xid
+  -- the barrier against close_mark took, recorded by the tick that took it when the barrier must
+  -- wait, so the next tick resumes at the xid step (440_tick_buckets.sql, tick_seal).
+  seal_horizon xid8,
   created_at timestamptz not null,
   -- Row zero: when the maintainer last ran (B4).
   maintained_at timestamptz,
