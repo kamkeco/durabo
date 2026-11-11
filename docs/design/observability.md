@@ -1068,10 +1068,15 @@ why:
   and filtered by id, 5,001 entries (review B2 round 3; the regression measures one row, 5,001 hot
   rows and 15,000 unrelated ones, stale then fresh statistics). B2's call bound (round 5) is read
   against the task row's own versions: in one REPEATABLE READ snapshot with these planner settings,
-  an exact-id read of the row (once to settle, then `V`, the `tasks_pkey` entries of its id), the
-  call, and the read again. The call reads no `audit_task` entry, at most one of `audit_pkey`, one
-  visible task row through `tasks_pkey` in at most `V` entries, and at most 9 others; vacuumed, `V`
-  is 1 and the original 10 holds. A same-database snapshot and another database's transaction id
+  an exact-id read of the row (once to settle, then `V`, the entries of its id), the call, and the
+  read again. Since the history layout (E17) a finished task's lookup follows the layout's read
+  formula (core contract, "Reads over both places"): the exact-id read is `task`'s, a `tasks_pkey`
+  probe and, on a miss, the finished table's id probe through its partitions, then the overflow
+  table's primary key, every partition's entries counted in `V`; `explain` reads a finished row,
+  its audit pointer (`audit_id`, which moves with it) and its attempts in either place by the same
+  path. The call reads no `audit_task` entry, at most one of `audit_pkey`, one visible task row
+  through those id indexes in at most `V` entries, and at most 9 others; vacuumed (the live table,
+  the partitions and the overflow table), `V` is 1 and the original 10 holds. A same-database snapshot and another database's transaction id
   are held on purpose (25 cycles, and 2,200), then released and vacuumed. `task_detail`'s 50 rows are any 50
   and `explain` no longer reads them. No order of
   the audit's rows decides, and `audit_task` stays on `(task_id)`. The cancellation request of

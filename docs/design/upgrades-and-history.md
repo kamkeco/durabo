@@ -708,6 +708,20 @@ twice L1's CPU a read (review F7). So:
   - **E22's reads name one member each:** `stream_read` reads the chunks (its `first_position` is
     their minimum), the log's read its entries; the head, the directory and the count are written
     and moved, not read by observers.
+  - **As built (round L2-B2r).** Naming partitions needs the bucket's id, so the finished row's
+    lookup (6 + 3P of the 22 + 3P), and pays only where a path reads that row anyway: OI-15's
+    repeat (10 + 3P, from 10 + 5P by the parent) and `task_detail` (48 + 3P) name theirs.
+    `checkpoints` and `wait_results` read no finished row, and reading the twin through its parent
+    costs them 2 + 2P (`checkpoints` 19 + 2P, `wait_results` 5 + 2P, measured) against 27 + 3P and
+    about 33 + 3P with the lookup and named partitions, so they keep the parent; every path stays
+    within the table above, and F0 = 29 stands. The `parent_id` index of the finished tables is
+    `(parent_id, id)`, still two indexes, so the operator reads list a parent's children by id over
+    both places. The finished tables have no state or queue index, so the operator reads check
+    those row by row within their budget, `task_counts` counts the three final states in one pass
+    (failed and cancelled exact when it isn't capped, with no minimum of their own otherwise), and
+    `oldest_finished_at`, once a queue's final tasks have moved, is estimated from the oldest bucket
+    still held (its start less the queue's retention, one probe of `history_buckets`; the
+    coordinator's decisions 2 and 3 on round L2-B2r; contract, "The history layout").
 
   So `F0 + 3P ≤ max_locks_per_transaction − 16` with F0 = 29 (`wait_results`, the widest hot
   path): the cap is **6** at the default 64 (29 + 18 = 47), **27** at 128 and **49** at 192, the
@@ -1343,8 +1357,15 @@ each, every one with its e2e tests:
    `tasks_final_moved` with its `SECURITY DEFINER` function (D; round 3, B2). `050_tables.sql` and
    `060_constraints.sql`: `history_pending`, the stored sizes, the reservation's bucket, the
    constraints the finished tables mirror. The six foreign keys go (`050`, `430`, `500`).
-2. **The move (P1).** Every final transition and every resume (the statements that set
-   `expire_at` today): `200_claim.sql` (a claim fails a task past its deadline, `200:221-232`),
+2. **The move (P1).** Built as triggers on the final `UPDATE` of `ripresa.tasks` (round B1,
+   `070_history.sql`): a `BEFORE` trigger sets `tasks_final_moved` deferred (step 0), and the move
+   (steps 2 to 6) is the `AFTER ROW UPDATE` trigger whose name sorts last (`tasks_zz_final_move`;
+   a catalog test keeps it last), not a call in each writer: it covers every final transition,
+   set-based ones and other branches' included, every other trigger on the update fires before the
+   row leaves, and the nine writers below needn't change for it. Its statements are static
+   functions `history_compile` writes at every install and upgrade (round B2), so a final
+   transition runs no `EXECUTE` and reads no catalog. The writers, read and confirmed by the
+   build's tests: `200_claim.sql` (a claim fails a task past its deadline, `200:221-232`),
    `300_leases.sql` (the lease-owned transitions; LeaseCall answers from the finished row),
    `410_tick_running.sql` and `420_tick_deadlines.sql` (`tick`'s), `500_waits.sql` (the guard's
    marker, the keep rule over both places), `530_wait_jobs.sql` (E06's cascades),
@@ -1593,7 +1614,10 @@ TaskMove`, `--module BucketRetire`; what each models and leaves out is in
 Variables: per task, its row's place (`active`, `finished(b)`, gone) and its history rows' places.
 
 - **Finish(T)**, one transaction under T's row lock (`FOR UPDATE` of its active row, taken first, so
-  the transaction holds an xid before anything below):
+  the transaction holds an xid before anything below). As built, step 0 is a `BEFORE` trigger and
+  steps 2 to 6 the last `AFTER ROW UPDATE` trigger on the final `UPDATE` of step 1 (the build's
+  item 2): every final transition moves its task, set-based and future ones included, and E06's,
+  E07's, flow control's and E18's triggers see the update on the active row before it leaves:
   0. `SET CONSTRAINTS ripresa.tasks_final_moved DEFERRED` (B2, round 3: below), so a caller's
      `SET CONSTRAINTS ALL IMMEDIATE` can't make the check fire between step 1 and step 6;
   1. set the final state, `expire_at` and E18's provenance (`entered_by`, `entered_at`) on the
@@ -1618,7 +1642,28 @@ Variables: per task, its row's place (`active`, `finished(b)`, gone) and its his
      rows, round 4), then its `rows` members' rows, oldest first, while the rows moved, heads
      included, total at most 1 MiB and 500 rows (each row's stored size is recorded when it is
      written, as the value profile already measures it; review F6), inserting into `b`'s history
-     tables and deleting from the live ones; mark the rest pending (P3); a head is never pending;
+     tables and deleting from the live ones; mark the rest pending (P3); a head is never pending.
+   In a `tick` job's batch the move also stays within what the job reserved for it before
+   writing (core-contract section 8, rule f; B2c's finishing round): the job admits each unit
+   by its move's rows too (`history_move_writes`: the finished row, the live row's delete, the
+   side rows and two rows a history row), the runner hands each slice its reservation
+   (`ripresa.move_allowance`, `ripresa.move_hold`), and a unit over the batch's bound alone
+   keeps all its history pending (one `history_moves` row), so the lone unit stays bounded
+   (1,022 rows). There, and in `claim`'s deadline transition (`ripresa.move_nowait`), the move
+   never waits either (rule c): it takes each member's rows it may move with `SKIP LOCKED` first
+   and, if another transaction holds one, leaves that member and the later ones pending, within
+   the same reservation (in `claim`, within the bound). The task's idempotency key reservation,
+   whose bucket the move records and which a producer repeating the key holds while its
+   enqueue's transaction lasts, can't be left behind that way: every tick job whose transition
+   may end final takes it with `SKIP LOCKED` with the task's other rows (`tick_lock_waits`,
+   `400_tick.sql`), and so does `claim` before its deadline transition, and a task whose
+   reservation is held stays as it is, due, for a later pass. These are ordinary custom settings any
+   role may set, and the guarantee doesn't rest on who can: the bound caps every move whatever
+   they hold (an allowance only lowers it and counts only when it is a plain count, never an
+   error; the hold counts only with an allowance), only the move of a task the caller's own
+   transaction finishes reads them, `tick` clears them on entry and when its slices end, and
+   `claim` restores its caller's value. A caller's own setting can only keep that task's history
+   pending (one `history_moves` row) or skip rows another transaction holds;
   6. delete T from `ripresa.tasks`, clear the marker; commit. E18 doesn't count the delete of a
      final task, so the move is one transition.
 - **`tasks_final_moved`, the check that no final row stays in `ripresa.tasks`** (B2, round 3;

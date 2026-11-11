@@ -92,7 +92,7 @@ async def scenario(name: str, arg: str | None) -> dict[str, Any]:
     out.update(
         charge_ran=ran["charge"],
         debit_ran=ran["debit"],
-        checkpoints=await rows(ref.task_id, "select count(*) from ripresa.checkpoints where task_id = %s"),
+        checkpoints=await rows(ref.task_id, "select count(*) from ripresa_test.checkpoints where task_id = %s"),
         ledger=await rows(ref.task_id, LEDGER_ROWS),
         logged=[line for line in lines.lines if "renewal" in line or "transactional step" in line],
     )

@@ -610,7 +610,7 @@ test.describe('explain: review fixes (E18 round 2 review: B1, B2, S1)', () => {
     const asRun = await pointRead(e.client, id, sql);
     console.log(`explain: B2 reads as run ${JSON.stringify(asRun)}`);
     expectPointBound(asRun, 'as run');
-    await e.query('vacuum (index_cleanup on) ripresa.tasks');
+    await e.query(VACUUM_BOTH);
     expect(await explain(e, id)).toMatchObject({ reason: 'cancelled.requested', facts: { on_behalf_of: 'actor-24' } });
     const vacuumed = await pointRead(e.client, id, sql);
     expectPointBound(vacuumed, 'vacuumed');
@@ -692,14 +692,18 @@ test.describe('explain: review fixes (E18 round 2 review: B1, B2, S1)', () => {
     const waiter = await Engine.openRealClock(db);
     const watcher = await Engine.openRealClock(db);
     await waiter.query('set session characteristics as transaction isolation level read committed');
+    // A quarantined task: resumable, and in the live table. (A cancelled one is finished, and since
+    // the history layout a cancel of a finished task answers from its finished row without a lock
+    // (E17, P1, LeaseCall), so nothing can queue behind its resume; the trap needs a live row.)
     const id = await holder.enqueue('q', 'job', {});
-    expect(await holder.cancel(id)).toBe('cancelled');
-    // The holder takes the row lock through the public API (a cancel of a finished task locks it and
-    // audits nothing), the waiter's cancel queues on it, then the holder resumes and commits.
+    expect(await holder.quarantine(await holder.claimOne(), { type: 'nondeterminism', message: 'diverged' })).toBe('quarantined');
+    // The holder takes the row lock through the public API (a producer's send to the quarantined task
+    // locks its row, queues the message and audits nothing), the waiter's cancel queues on it, then
+    // the holder resumes and commits.
     await holder.query('begin isolation level read committed');
     let pending: Promise<{ s: string }> | undefined;
     try {
-      expect(await holder.cancel(id)).toBe('already_finished');
+      expect(await holder.one<{ status: string }>('select status from ripresa_v1.send($1::jsonb, $2, $3::jsonb)', [JSON.stringify({ task_id: id }), 'hold', '1'])).toEqual({ status: 'queued' });
       const pid = await waiter.pid();
       pending = waiter.one<{ s: string }>('select ripresa_v1.cancel($1, $2) as s', [id, JSON.stringify({ on_behalf_of: 'queued-canceller' })]);
       let blocked = false;
@@ -716,11 +720,25 @@ test.describe('explain: review fixes (E18 round 2 review: B1, B2, S1)', () => {
     // The trap: by the audit's times the resume is the newer row.
     const audit = await watcher.query<{ action: string; on_behalf_of: string | null }>(
       'select action, on_behalf_of from ripresa.audit where task_id = $1 order by at, id', [id]);
-    expect(audit.map((a) => a.action)).toEqual(['cancel', 'cancel', 'resume']);
-    expect(audit[1]?.on_behalf_of).toBe('queued-canceller');
+    expect(audit.map((a) => a.action)).toEqual(['cancel', 'resume']);
+    expect(audit[0]?.on_behalf_of).toBe('queued-canceller');
     const v = await explain(watcher, id);
     expect(v, JSON.stringify(v)).toMatchObject({ state: 'cancelled', reason: 'cancelled.requested', facts: { on_behalf_of: 'queued-canceller' } });
     expect(v.facts).not.toHaveProperty('resumed');
+    // The other half (coordinator, E17 B3): the cancelled task is now finished, and P1's LeaseCall
+    // answers a cancel of a finished task from its finished row without a lock, so a cancel returns
+    // at once while a resume of it is in flight (any wait would last until the resume ends, past the
+    // lock_timeout).
+    expect((await watcher.one<{ place: string }>('select place from ripresa_test.tasks where id = $1', [id])).place).not.toBe('active');
+    await holder.query('begin isolation level read committed');
+    try {
+      expect((await holder.one<{ s: string }>('select ripresa_v1.resume($1) as s', [id])).s).toBe('resumed');
+      await waiter.query("set lock_timeout = '2s'");
+      expect((await waiter.one<{ s: string }>('select ripresa_v1.cancel($1, $2) as s', [id, JSON.stringify({ on_behalf_of: 'late-canceller' })])).s).toBe('already_finished');
+    } finally {
+      await holder.query('rollback').catch(() => undefined);
+      await waiter.query('reset lock_timeout').catch(() => undefined);
+    }
   });
 
   test('B2 round 2: cancels and resumes in one statement (equal audit times, ids within a millisecond) and rolled-back ones: the last applied is the current event, read as one entry', async ({ db }) => {
@@ -738,7 +756,7 @@ test.describe('explain: review fixes (E18 round 2 review: B1, B2, S1)', () => {
           end loop;
         end loop;
       end $$`);
-    const ids = (await e.query<{ id: string }>("select id from ripresa.tasks where queue = 'ties' order by id")).map((r) => r.id);
+    const ids = (await e.query<{ id: string }>("select id from ripresa_test.tasks where queue = 'ties' order by id")).map((r) => r.id);
     expect(ids).toHaveLength(60);
     const tied = await e.one<{ n: number }>("select count(distinct at)::int as n from ripresa.audit where task_id = any ($1::uuid[])", [ids]);
     expect(tied.n).toBe(1);
@@ -836,8 +854,9 @@ test.describe('explain: review fixes (E18 round 2 review: B1, B2, S1)', () => {
     expect(reads.filter((r) => r.audit !== 1 || r.full > 40 || r.full > limit), JSON.stringify(reads)).toEqual([]);
     // The ownership guard stays: another task's pointer read for the hot task is no event (still
     // one entry), and the hot task's own pointer is its last cancel.
-    const own = (await e.one<{ a: string }>('select audit_id as a from ripresa.tasks where id = $1', [hot])).a;
-    const foreign = (await e.one<{ a: string }>("select audit_id as a from ripresa.tasks where queue = 'other' and audit_id is not null limit 1")).a;
+    // Cancelled, both tasks are finished: their pointers moved with their rows (both places).
+    const own = (await e.one<{ a: string }>('select audit_id as a from ripresa_test.tasks where id = $1', [hot])).a;
+    const foreign = (await e.one<{ a: string }>("select audit_id as a from ripresa_test.tasks where queue = 'other' and audit_id is not null limit 1")).a;
     expect(await e.one('select ripresa.explain_audit($1, $2) as v', [foreign, hot])).toEqual({ v: null });
     expect(await e.one("select ripresa.explain_audit($1, $2) ->> 'on_behalf_of' as v", [own, hot])).toEqual({ v: 'last-2500' });
     expect(await auditRead('select ripresa.explain_audit($1, $2)', [foreign, hot])).toBe(1);
@@ -894,13 +913,13 @@ test.describe('explain: B2 under a held horizon (round 5)', () => {
         await holder.query('rollback').catch(() => undefined);
         if (kind === 'xid') await holder.end().catch(() => undefined);
       }
-      await e.query('vacuum (index_cleanup on) ripresa.tasks');
+      await e.query(VACUUM_BOTH);
       expect(await explain(e, id)).toMatchObject({ reason: 'cancelled.requested', facts: { on_behalf_of: `actor-${cycles - 1}` } });
       const vacuumed = await pointRead(e.client, id, sql);
       console.log(`explain: B2 vacuumed (${name}) ${JSON.stringify(vacuumed)}`);
       expectPointBound(vacuumed, 'vacuumed');
       expect(vacuumed.v, JSON.stringify(vacuumed)).toBe(1);
-      expect(vacuumed.by.tasks_pkey, JSON.stringify(vacuumed)).toBe(1);
+      expect(vacuumed.reach, JSON.stringify(vacuumed)).toBe(1);
       expect(await entriesRead(e.client, sql)).toBeLessThanOrEqual(10);
     });
   }
@@ -982,6 +1001,9 @@ test('resume then cancel: the enforced cancellation is read from the current att
   expect(await explain(e, id)).toMatchObject({ reason: 'cancelled.acknowledged' });
 });
 
+/** Vacuums the task's row over both places: the live table, the finished table's partitions and the overflow table. */
+const VACUUM_BOTH = 'vacuum (index_cleanup on) ripresa.tasks, ripresa.finished, ripresa.finished_overflow';
+
 const RETURNED = `select coalesce(sum(pg_stat_get_xact_tuples_returned(c.oid)), 0)::bigint as n
                     from pg_class as c where c.relnamespace = 'ripresa'::regnamespace and c.relkind = 'i'`;
 
@@ -1002,20 +1024,39 @@ const BY_INDEX = `select c.relname::text as index, pg_stat_get_xact_tuples_retur
                          pg_stat_get_xact_tuples_fetched(c.oid)::bigint as fetched
                     from pg_class as c where c.relnamespace = 'ripresa'::regnamespace and c.relkind = 'i'`;
 
-/** The exact-id read of a task's row: one lookup of tasks_pkey under the operator reads' planner settings (set by pointRead). */
-const OWN_ROW = 'select t.state from ripresa.tasks as t where t.id = $1';
+/**
+ * The exact-id read of a task's row over both places (E17, P1, Read), under the operator reads'
+ * planner settings (set by pointRead): ripresa_v1.task's own read path, a tasks_pkey probe, then on a
+ * miss the finished table's id probe through its partitions, then the overflow table's primary key
+ * (contract "The history layout": a finished task's lookup follows the layout's read formula).
+ */
+const OWN_ROW = 'select t.state from ripresa_v1.task($1) as t';
+
+/**
+ * The indexes that lookup may read: tasks_pkey, and every index of the finished partitions and the
+ * overflow table (their id and parent_id indexes: on a table of a few rows the planner can take the
+ * parent_id index, whose entries also hold the id, for the id probe; a call reading by the same
+ * path reads the same entries).
+ */
+const OWN_INDEXES = `select c.relname::text as index from pg_class as c
+                      where c.oid = 'ripresa.tasks_pkey'::regclass
+                         or c.oid in (select i.indexrelid from pg_index as i where i.indrelid = 'ripresa.finished_overflow'::regclass)
+                         or c.oid in (select x.indexrelid from pg_index as x join pg_inherits as h on h.inhrelid = x.indrelid
+                                      where h.inhparent = 'ripresa.finished'::regclass)`;
 
 interface PointRead {
-  /** The tasks_pkey entries an exact-id read of the task's row returns in the call's snapshot, just before the call. */
+  /** The entries the exact-id read of the task's row over both places returns from its id indexes in the call's snapshot, just before the call. */
   v: number;
   /** The same, just after the call. */
   vAfter: number;
   /** The entries the call returned, by index (those it read). */
   by: Record<string, number>;
-  /** The visible task rows the call fetched through tasks_pkey: one per lookup of the task's row. */
+  /** The entries the call returned from those id indexes: its reach of the task's row. */
+  reach: number;
+  /** The visible task rows the call fetched through those id indexes: one per lookup of the task's row. */
   taskRows: number;
   total: number;
-  /** total less tasks_pkey. */
+  /** total less reach. */
   other: number;
 }
 
@@ -1023,8 +1064,8 @@ interface PointRead {
  * One call's reads against its task's own row versions (B2 round 5), in one REPEATABLE READ
  * snapshot with the operator reads' planner settings: an exact-id read of the task's row (to mark
  * dead what can be, so that V isn't inflated by what the call would no longer read), then V (the
- * same read), the call, and the read again. Each exact-id read must be one tasks_pkey lookup that
- * finds the row, and nothing else.
+ * same read), the call, and the read again. Each exact-id read must be one lookup over both places
+ * that finds the row, reading the id indexes of OWN_INDEXES and nothing else.
  */
 async function pointRead(s: pg.Client, id: string, sql: string): Promise<PointRead> {
   type Counters = Map<string, { returned: number; fetched: number }>;
@@ -1043,12 +1084,14 @@ async function pointRead(s: pg.Client, id: string, sql: string): Promise<PointRe
     }
     return { rows, returned, fetched };
   };
+  const ownIndexes = new Set((await s.query<{ index: string }>(OWN_INDEXES)).rows.map((r) => r.index));
+  const ownSum = (by: Record<string, number>): number => Object.entries(by).reduce((a, [index, n]) => a + (ownIndexes.has(index) ? n : 0), 0);
   const own = async (): Promise<number> => {
     const r = await step(OWN_ROW, [id]);
-    if (r.rows !== 1 || r.fetched.tasks_pkey !== 1 || Object.keys(r.returned).some((index) => index !== 'tasks_pkey')) {
-      throw new Error(`the exact-id read of ${id} is not one tasks_pkey lookup: ${JSON.stringify(r)}`);
+    if (r.rows !== 1 || ownSum(r.fetched) !== 1 || Object.keys(r.returned).some((index) => !ownIndexes.has(index))) {
+      throw new Error(`the exact-id read of ${id} is not one lookup over both places by id: ${JSON.stringify(r)}`);
     }
-    return r.returned.tasks_pkey ?? 0;
+    return ownSum(r.returned);
   };
   await s.query('begin isolation level repeatable read');
   try {
@@ -1058,7 +1101,8 @@ async function pointRead(s: pg.Client, id: string, sql: string): Promise<PointRe
     const call = await step(sql);
     const vAfter = await own();
     const total = Object.values(call.returned).reduce((a, b) => a + b, 0);
-    return { v, vAfter, by: call.returned, taskRows: call.fetched.tasks_pkey ?? 0, total, other: total - (call.returned.tasks_pkey ?? 0) };
+    const reach = ownSum(call.returned);
+    return { v, vAfter, by: call.returned, reach, taskRows: ownSum(call.fetched), total, other: total - reach };
   } finally {
     await s.query('rollback');
   }
@@ -1070,7 +1114,9 @@ async function pointRead(s: pg.Client, id: string, sql: string): Promise<PointRe
  * a horizon held anywhere keeps the task row's from being marked dead ("Operator reads (E19)", and
  * the claims' MVCC and vacuum envelope). The defect's kill stays whatever is held: no audit_task
  * entry, at most one of audit_pkey. Of the task's row, one visible lookup (two would fetch it twice),
- * reading at most the V entries an exact-id read of it reads; of everything else, at most 9, the
+ * reading at most the V entries an exact-id read of it over both places reads in the same snapshot
+ * (a finished task: the tasks_pkey miss over the live row's dead versions, then its finished row's
+ * id probe, each partition's and the overflow's entries counted); of everything else, at most 9, the
  * original 10 less that lookup's one entry. Vacuumed, V is 1 and this is the original 10.
  */
 function expectPointBound(m: PointRead, stage: string): void {
@@ -1078,7 +1124,7 @@ function expectPointBound(m: PointRead, stage: string): void {
   expect(m.by.audit_task ?? 0, raw).toBe(0);
   expect(m.by.audit_pkey ?? 0, raw).toBeLessThanOrEqual(1);
   expect(m.taskRows, raw).toBe(1);
-  expect(m.by.tasks_pkey ?? 0, raw).toBeLessThanOrEqual(m.v);
+  expect(m.reach, raw).toBeLessThanOrEqual(m.v);
   expect(m.other, raw).toBeLessThanOrEqual(9);
   expect(m.total, raw).toBeLessThanOrEqual(9 + m.v);
 }

@@ -113,6 +113,179 @@ const ALLOW = {
       ['revoke grant option for %s on %s from %s cascade', 'p_privilege text', 'v_target text', 'v_role text'],
     ],
   },
+  // The history layout's DDL (E17, 070_history.sql): no role may call these (the lock-down revokes
+  // PUBLIC's EXECUTE and the role map grants them to none), and their callers are the install, an
+  // upgrade's steps and the owner's own functions, passing constants or what they read from the
+  // catalogs and ripresa.history_tables.
+  'ripresa.history_create_twin(text,boolean)': {
+    why:
+      "a finished twin's empty table, named by its caller's constant with %I (sql/ripresa/070_history.sql)",
+    templates: [
+      ['create table ripresa.%I (bucket_at timestamptz not null) partition by range (bucket_at)', 'p_twin text'],
+      ['create table ripresa.%I (bucket_at timestamptz not null)', 'p_twin text'],
+    ],
+  },
+  'ripresa.history_create_partition(regclass,bigint,timestamp with time zone,timestamp with time zone)': {
+    why:
+      "a bucket's partition of a finished table: the name from the table's relname and the bucket's id with " +
+      '%I, the table written by PostgreSQL from its OID, the bounds two timestamps as literals (%L)',
+    templates: [['create table ripresa.%I partition of %s for values from (%L) to (%L)', 'v_name text', 'p_twin regclass', 'v_lo text', 'v_hi text']],
+  },
+  'ripresa.history_add_member(regclass,text,text[],text,text,integer)': {
+    why:
+      "a member's twin index: its name and the twin's with %I, its columns the member's ordering key, each quoted with %I",
+    templates: [['create index %I on ripresa.%I (task_id, %s)', 'v_index text', 'p_twin text', 'v_keys text']],
+  },
+  'ripresa.history_mirror()': {
+    why:
+      "a twin's column copied from its live table's catalog row: the twin written from its OID, the name with %I, " +
+      'the type by format_type and the default by pg_get_expr from the live column, both PostgreSQL deparsing its own catalog',
+    templates: [['alter table %s add column %I %s%s', 'v_twin regclass', 'v_name text', 'v_type text', 'v_default text']],
+  },
+  // The move's statements (E17, P1; B2, item 1), built once: history_compile replaces five functions
+  // whose signatures the install file declares, each body a static PL/pgSQL text that names the
+  // members' tables with their schemas and their columns (from ripresa.history_tables and the
+  // catalog, each quoted with %I), passed whole as one literal (%L). Nothing in a body comes from a
+  // client, and this checker reads each installed body from pg_proc like any other function's, so
+  // what it writes is held to every rule here (history_members_back is on the writers' list). No role
+  // may call them; their callers are the install, an upgrade's steps and history_add_member.
+  'ripresa.history_compile()': {
+    why: "the move's six static functions rewritten for the members and columns there are (sql/ripresa/070_history.sql)",
+    templates: [
+      ['create or replace function ripresa.history_members_out(p_id uuid, p_bucket_at timestamptz, p_rows int, out o_moved int, out o_pending boolean) language plpgsql as %L', 'v_body text'],
+      ['create or replace function ripresa.history_members_count(p_id uuid, p_limit int) returns int language plpgsql as %L', 'v_body text'],
+      ['create or replace function ripresa.history_members_back(p_id uuid) returns void language plpgsql as %L', 'v_body text'],
+      ['create or replace function ripresa.history_task_out(p_task ripresa.tasks, p_bucket_at timestamptz, p_bucket bigint, p_row_delete boolean) returns void language plpgsql as %L', 'v_body text'],
+      ['create or replace function ripresa.history_task_back(p_id uuid, p_overflow boolean) returns void language plpgsql as %L', 'v_body text'],
+      ['create or replace function ripresa.history_locate(p_id uuid, p_share boolean, out o_task ripresa.tasks, out o_bucket bigint, out o_bucket_at timestamptz) language plpgsql as %L', 'v_body text'],
+      // The operator reads' lookup of a finished task (L2-B2r, item 2): a read, no lock.
+      ['create or replace function ripresa.history_read(p_id uuid, out o_task ripresa.tasks, out o_bucket bigint, out o_from bigint) language plpgsql stable as %L', 'v_body text'],
+    ],
+  },
+  'ripresa.history_reset_entries()': {
+    why: "SET ripresa.moving TO '' on a ripresa_v1 function, written by PostgreSQL from its OID (P1, S2)",
+    templates: [["alter function %s set ripresa.moving to ''", 'v_fn regprocedure']],
+  },
+  // History reads naming their partitions (E17, B "Partitions and reads", round 4; L2-B2r, item 1):
+  // a finished task's history rows are read from the partitions its bucket and history_from name,
+  // so the read locks those partitions and their index, never the twin's parent or its other
+  // partitions. The only things composed are two partition names, each a fixed twin name, '_' and
+  // a bigint bucket id read from the task's finished row (history_create_partition's naming), quoted
+  // with %I; every value is passed with USING.
+  'ripresa.recorded_response(uuid,bigint,uuid,text,bytea,jsonb,jsonb)': {
+    why: "OI-15's recorded response of a finished task, from finished_attempts' partitions of its bucket and history_from (sql/ripresa/070_history.sql)",
+    templates: [
+      [
+        'select x.response_status, x.response_at from (' +
+          'select a.response_status, a.response_at from ripresa.attempts as a where a.task_id = $1 and a.epoch = $2 and a.lease_token = $3 and a.operation = $4 and a.request_hash = $5 and ($6::jsonb is null or a.error = $6) and $7' +
+          ' union all select a.response_status, a.response_at from ripresa.%I as a where a.task_id = $1 and a.epoch = $2 and a.lease_token = $3 and a.operation = $4 and a.request_hash = $5 and ($6::jsonb is null or a.error = $6) and $7' +
+          ' union all select a.response_status, a.response_at from ripresa.%I as a where $8 and a.task_id = $1 and a.epoch = $2 and a.lease_token = $3 and a.operation = $4 and a.request_hash = $5 and ($6::jsonb is null or a.error = $6) and $7' +
+          ') as x limit 1',
+        'v_part text',
+        'v_from_part text',
+      ],
+    ],
+  },
+  // task_detail's and explain's reads of a finished task's history (E18 round 2's helpers, merged
+  // with the layout in B3): its newest attempts with their operation, and its checkpoints' count.
+  'ripresa.cli_detail_attempt_rows(uuid,bigint,bigint,integer)': {
+    why: "a finished task's newest attempts, from the partitions of finished_attempts its bucket and history_from name (sql/ripresa/932_reads_task_detail.sql)",
+    templates: [
+      [
+        'select a.epoch, a.worker_id, a.started_at, a.ended_at, a.outcome, a.error, a.operation' +
+          ' from (select a.task_id, a.epoch, a.worker_id, a.started_at, a.ended_at, a.outcome, a.error, a.operation from ripresa.attempts as a' +
+          ' union all select a.task_id, a.epoch, a.worker_id, a.started_at, a.ended_at, a.outcome, a.error, a.operation from ripresa.%I as a' +
+          ' union all select a.task_id, a.epoch, a.worker_id, a.started_at, a.ended_at, a.outcome, a.error, a.operation from ripresa.%I as a where $2)' +
+          ' as a where a.task_id = $1 order by a.task_id desc, a.epoch desc limit $3',
+        'v_part text',
+        'v_from_part text',
+      ],
+    ],
+  },
+  'ripresa.cli_detail_checkpoints(uuid,bigint,bigint)': {
+    why: "a finished task's checkpoints' count, from the partitions of finished_checkpoints its bucket and history_from name (sql/ripresa/932_reads_task_detail.sql)",
+  templates: [
+      [
+      'select count(*) from (select 1 from (select c.task_id from ripresa.checkpoints as c' +
+        ' union all select c.task_id from ripresa.%I as c' +
+        ' union all select c.task_id from ripresa.%I as c where $2) as c where c.task_id = $1 limit 1001) as x',
+      'v_part text',
+      'v_from_part text',
+    ],
+  ],
+},
+// task_detail's read of a finished task's patches (E11's helper, merged with the layout): its first
+  // 20 patch names and their count, over the places cli_detail_checkpoints reads.
+  'ripresa.cli_detail_patches(uuid,bigint,bigint)': {
+    why: "a finished task's patches, from the partitions of finished_checkpoints its bucket and history_from name (sql/ripresa/932_reads_task_detail.sql)",
+    templates: [
+      [
+        'select array(select c.name from (select c.task_id, c.seq, c.name from ripresa.checkpoints as c' +
+          ' union all select c.task_id, c.seq, c.name from ripresa.%I as c' +
+          ' union all select c.task_id, c.seq, c.name from ripresa.%I as c where $2)' +
+          ' as c where c.task_id = $1 and c.seq < 0 order by c.task_id desc, c.seq desc limit 20)',
+        'v_part text',
+        'v_from_part text',
+      ],
+      [
+        'select count(*) from (select c.task_id, c.seq from ripresa.checkpoints as c' +
+          ' union all select c.task_id, c.seq from ripresa.%I as c' +
+          ' union all select c.task_id, c.seq from ripresa.%I as c where $2)' +
+          ' as c where c.task_id = $1 and c.seq < 0',
+        'v_part text',
+        'v_from_part text',
+      ],
+    ],
+  },
+  // tick's buckets ahead (E17 B3, 440_tick_buckets.sql; B "Where the drop runs"): a bucket's
+// partition, created empty like its twin and attached, from the bucket's id and the bounds the
+// engine computed, as history_create_partition's.
+'ripresa.history_attach_partition(regclass,bigint,timestamp with time zone,timestamp with time zone)': {
+  why:
+    "a bucket's partition of a finished table, added ahead by tick: the name from the table's relname and the bucket's id with " +
+    '%I, the table its schema-qualified name from its OID, the bounds two timestamps as literals (%L); ' +
+    "the parent's lock first, NOWAIT, by the same name",
+  templates: [
+    ['lock table %s in share update exclusive mode nowait', 'v_twin text'],
+    ['create table ripresa.%I (like %s including defaults including constraints)', 'v_name text', 'v_twin text'],
+    ['alter table %s attach partition ripresa.%I for values from (%L) to (%L)', 'v_twin text', 'v_name text', 'v_lo text', 'v_hi text'],
+  ],
+},
+// tick's keep-moves (E17 B3, 440_tick_buckets.sql; P2 step 3): a batch of a kept task's history
+// from its source bucket's partitions to its destination's, each member's twin and columns from
+// the catalog, the values all parameters.
+'ripresa.history_keep_rows(uuid,timestamp with time zone,timestamp with time zone,timestamp with time zone,integer,bigint)': {
+  why:
+    "a keep-move's history batch: the twin its schema-qualified name from its OID, its size column quoted with %I and " +
+    'its ordering key each quoted with %I from ripresa.history_tables; the task, bounds and limits parameters',
+  templates: [
+    [
+      'with r as (select x.ctid as c, sum(x.%1$s) over w as s, row_number() over w as n from %2$s as x where x.task_id = $1 and x.bucket_at >= $2 and x.bucket_at < $3 window w as (order by %3$s) order by %3$s limit $5 + 1), u as (update %2$s as l set bucket_at = $4 from r where l.ctid = r.c and l.task_id = $1 and l.bucket_at >= $2 and l.bucket_at < $3 and r.n <= $5 and (r.s <= $6 or (r.n = 1 and $7)) returning l.%1$s as z) select (select count(*) from u)::int, (select coalesce(sum(u.z), 0) from u)::bigint, (select count(*) from r)::int',
+      'v_size text',
+      'v_twin text',
+      'v_keys text',
+    ],
+  ],
+},
+// tick's drop of a detached bucket's tables (E17 B3, 440_tick_buckets.sql; P2 step 5): the name
+// from the twin's relname and the bucket's id, as history_create_partition writes it.
+'ripresa.history_drop_detached(bigint)': {
+  why: "a detached bucket's table, by the name history_create_partition gave it (the twin's relname and the bucket's id, %I), its lock NOWAIT first",
+  templates: [
+    ['lock table ripresa.%I in access exclusive mode nowait', 'v_name text'],
+    ['drop table ripresa.%I', 'v_name text'],
+  ],
+},
+};
+
+/**
+ * ripresa functions that are SECURITY DEFINER, with why (every other must not be): the history
+ * layout's deferred check (E17, 070_history.sql), a constraint trigger that fires at the caller's
+ * commit, outside every engine call, as whatever role the session is then, and reads one row of
+ * ripresa.tasks by the id of the row that fired it.
+ */
+const DEFINERS = {
+  'ripresa.tasks_final_moved()': 'a deferred constraint trigger runs as the committing session, which needn\'t read ripresa.tasks',
 };
 
 /**
@@ -155,6 +328,8 @@ const DYNAMIC = { PLpgSQL_stmt_dynexecute: 'query', PLpgSQL_stmt_dynfors: 'query
 const EXECUTABLE = new Set([
   'SelectStmt', 'InsertStmt', 'UpdateStmt', 'DeleteStmt', 'MergeStmt', 'CallStmt', 'DoStmt', 'LockStmt', 'GrantStmt',
   'AlterDefaultPrivilegesStmt', 'TruncateStmt',
+  // SET CONSTRAINTS (E17, 070_history.sql's tasks_final_defer): it names constraints and runs nothing.
+  'ConstraintsSetStmt',
 ]);
 
 /**
@@ -864,7 +1039,7 @@ async function check(client, sqlDir) {
     if (fn.schema === 'ripresa_v1' && !(fn.secdef && (fn.config ?? []).includes(SEARCH_PATH))) {
       violations.push(`definer ${fn.signature}: must be SECURITY DEFINER with SET ${SEARCH_PATH.replace('=', ' = ')}`);
     }
-    if (fn.schema !== 'ripresa_v1' && fn.secdef) {
+    if (fn.schema !== 'ripresa_v1' && fn.secdef && !(fn.signature in DEFINERS && (fn.config ?? []).includes('search_path=pg_catalog, pg_temp'))) {
       violations.push(`definer ${fn.signature}: only ripresa_v1 functions may be SECURITY DEFINER`);
     }
   }

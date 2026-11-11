@@ -86,12 +86,12 @@ test('task lists carry no values: no payload, headers, result, error message or 
     await db.query(`select ripresa_v1.put_queue($1, '{"max_running_per_key": 1}')`, [queue]);
     await seed(db, queue);
   }
-  const counts = Object.fromEntries((await db.query<{ state: string; n: number }>('select state, count(*)::int as n from ripresa.tasks group by state')).map((r) => [r.state, r.n]));
+  const counts = Object.fromEntries((await db.query<{ state: string; n: number }>('select state, count(*)::int as n from ripresa_test.tasks group by state')).map((r) => [r.state, r.n]));
   for (const state of STATES) expect(counts[state] ?? 0, state).toBeGreaterThanOrEqual(2);
-  const ids = (await db.query<{ id: string }>('select id from ripresa.tasks order by id')).map((r) => r.id);
-  const stateOf = new Map((await db.query<{ id: string; state: string }>('select id, state from ripresa.tasks')).map((r) => [r.id, r.state]));
+  const ids = (await db.query<{ id: string }>('select id from ripresa_test.tasks order by id')).map((r) => r.id);
+  const stateOf = new Map((await db.query<{ id: string; state: string }>('select id, state from ripresa_test.tasks')).map((r) => [r.id, r.state]));
   // The markers are there to find: task_detail shows the error message, and the result to an observer.
-  const detail = (await db.query<{ t: unknown }>("select ripresa_v1.task_detail(id) as t from ripresa.tasks where state in ('succeeded', 'failed')")).map((r) => r.t);
+  const detail = (await db.query<{ t: unknown }>("select ripresa_v1.task_detail(id) as t from ripresa_test.tasks where state in ('succeeded', 'failed')")).map((r) => r.t);
   expect(leaks(detail)).toEqual(expect.arrayContaining(['rv-5a1e', 'em-5a1e', 'ik-5a1e']));
 
   await withLoginRoles(db, { watcher: ['observer'], admin: ['administrator'] }, async (urls) => {

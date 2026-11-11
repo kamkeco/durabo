@@ -62,7 +62,7 @@ async def until(
         await asyncio.sleep(0.01)
 
 
-STATE = "select state from ripresa.tasks where id = %s"
+STATE = "select state from ripresa_test.tasks where id = %s"
 
 
 async def parked_then(
@@ -93,7 +93,7 @@ async def main() -> None:
         ref = await vt_idle.enqueue({}, deadlines=ripresa.Deadlines(start=600))
         out["deadline"] = await parked_then(db, ref.task_id, "ready", 601, "failed")
 
-        count = "select count(*) from ripresa.tasks where task = 'vt_tick' and state = 'succeeded'"
+        count = "select count(*) from ripresa_test.tasks where task = 'vt_tick' and state = 'succeeded'"
         await asyncio.sleep(0.3)
         fired = await until(db, count, (), lambda n: True)
         start = time.perf_counter()

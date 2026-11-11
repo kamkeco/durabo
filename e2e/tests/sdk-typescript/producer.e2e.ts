@@ -17,7 +17,7 @@ test.describe('typescript sdk: producers', () => {
     expect(run.code).toBe(0);
     const out = lastJson(run.stdout) as { taskId: string; inside: string; outside: string | null; after: string | null };
     expect(out).toMatchObject({ inside: 'ready', outside: null, after: null });
-    expect(await db.query('select 1 from ripresa.tasks where id = $1', [out.taskId])).toEqual([]);
+    expect(await db.query('select 1 from ripresa_test.tasks where id = $1', [out.taskId])).toEqual([]);
   });
 
   test("enqueue inside the caller's transaction, then commit: the task runs", { timeout: 60_000 }, async ({ db, typescript }) => {

@@ -160,6 +160,28 @@ export interface CheckOptions {
   readonly controlUrl?: string;
 }
 
+/**
+ * `sql` with every `ripresa.<name>` that has a `ripresa_test.<name>` view (in `views`) read through
+ * it: ripresa.tasks and the history members (E17's history layout), so a check sees finished tasks
+ * and their history in ripresa.finished, the overflow table and the twins as well as the live rows.
+ * The views are the test install's (e2e/fixtures/db.ts, TEST_VIEWS); with none, `sql` unchanged.
+ */
+/** The ripresa_test views the database has (none on an engine without ripresa.finished). */
+export async function testViews(client: pg.ClientBase | pg.Pool): Promise<string[]> {
+  const { rows } = await client.query<{ relname: string }>(
+    `select c.relname from pg_catalog.pg_class as c join pg_catalog.pg_namespace as n on n.oid = c.relnamespace
+      where n.nspname = 'ripresa_test' and c.relkind = 'v'`,
+  );
+  return rows.map((row) => row.relname);
+}
+
+export function overBothPlaces(sql: string, views: readonly string[]): string {
+  if (views.length === 0) return sql;
+  const names = new Set(views);
+  return sql.replace(/(?<![\w.$])ripresa\.([a-z_][a-z0-9_]*)\b/g, (whole, name: string) =>
+    names.has(name) ? `ripresa_test.${name}` : whole);
+}
+
 /** Evaluates `invariants` against the database at `url`, on one snapshot. */
 export async function checkInvariants(
   client: pg.ClientBase,
@@ -213,7 +235,11 @@ export async function checkInvariants(
       inForce = ms;
     };
     await arm(deadline()?.ms);
-    const at = (await client.query<{ at: Date }>('select statement_timestamp() as at')).rows[0]?.at ?? new Date();
+          const at = (await client.query<{ at: Date }>('select statement_timestamp() as at')).rows[0]?.at ?? new Date();
+      // E17's history layout: a finished task and its history live in ripresa.finished and the
+      // members' twins, so every query reads ripresa.tasks and each history member through its
+      // ripresa_test view (both places), where the test install has them.
+      const views = await testViews(client);
     // Why the invariants left aren't checked, once a query waited on a lock or the budget ran out.
     let halted: string | undefined;
     // The first invariant left unchecked is 'error' whatever `unchecked` says, so the check fails.
@@ -248,7 +274,7 @@ export async function checkInvariants(
       let failure: { reason: string; query?: InvariantQuery } | undefined;
       for (const [index, violations] of queries.entries()) {
         signal?.throwIfAborted();
-        const named: InvariantQuery = { check: index + 1, of: queries.length, sql: violations };
+        const named: InvariantQuery = { check: index + 1, of: queries.length, sql: overBothPlaces(violations, views) };
         const due = deadline();
         if (due === undefined) {
           halted = outOfBudget;
@@ -257,7 +283,7 @@ export async function checkInvariants(
         }
         await arm(due.ms);
         // Newlines around the query, so a comment on its last line can't swallow the closing parenthesis.
-        const query = violations.trim().replace(/;+\s*$/, '');
+        const query = named.sql.trim().replace(/;+\s*$/, '');
         await client.query('savepoint invariant');
         try {
           const running = client.query(`select * from (\n${query}\n) as violations limit ${sampleRows + 1}`);

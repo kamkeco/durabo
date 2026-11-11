@@ -46,7 +46,10 @@ begin
   end if;
   return query
     select ripresa.result_channel(p_task_id),
-           ripresa.notify_enabled((select t.queue from ripresa.tasks as t where t.id = p_task_id), 'results');
+           ripresa.notify_enabled((select x.queue from (
+             select t.queue from ripresa.tasks as t where t.id = p_task_id
+             union all select t.queue from ripresa.finished as t where t.id = p_task_id
+             union all select t.queue from ripresa.finished_overflow as t where t.id = p_task_id) as x limit 1), 'results');
 end $$;
 
 -- Asks for a task's result notification (contract, "Notifications"): sets the task's notify_result
@@ -67,11 +70,25 @@ begin
   if p_task_id is null then
     perform ripresa.invalid('task_id', 'must not be null');
   end if;
-  select t.state, t.notify_result into v_state, v_watched
-  from ripresa.tasks as t where t.id = p_task_id for no key update;
-  if not found then
-    return 'not_found';
-  end if;
+  -- A finished task has left ripresa.tasks (E17, P1, LeaseCall): its state from its finished row,
+  -- nothing to wait for; one that moved back meanwhile is locked again (review F13). The finished
+  -- tables are read before history_place, which reads ripresa.tasks again (its relations under a
+  -- second lock mode: sixteen locks more), so a finished task's path is the lock and that read, 22
+  -- + 3P relations (B, "Partitions and reads"); only a miss in both asks where the task is.
+  loop
+    select t.state, t.notify_result into v_state, v_watched
+    from ripresa.tasks as t where t.id = p_task_id for no key update;
+    exit when found;
+    select x.state into v_state from (
+      select t.state from ripresa.finished as t where t.id = p_task_id
+      union all select t.state from ripresa.finished_overflow as t where t.id = p_task_id) as x limit 1;
+    if v_state is not null then
+      return v_state;
+    end if;
+    if ripresa.history_place(p_task_id) is null then
+      return 'not_found';
+    end if;
+  end loop;
   if not v_watched and v_state not in ('succeeded', 'failed', 'cancelled') then
     update ripresa.tasks as t set notify_result = true where t.id = p_task_id;
   end if;

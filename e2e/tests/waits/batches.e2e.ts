@@ -1,12 +1,15 @@
 // The batches of tick's E06 jobs: rows another transaction holds are passed over, so a held prefix
 // never starves the work after it; a batch writes at most 300 rows, counting what the triggers
-// write, however many children a wait names, but for the one cancellation that resolves a wait,
-// which runs in a batch of its own; and each batch takes the time it writes after its own locks.
+// write and each cancellation's move to the finished tables (E17, P1: the finished row, the live
+// row's delete and the history it moves), however many children a wait names, but for the one
+// cancellation that resolves a wait, which runs in a batch of its own, keeping its history pending;
+// and each batch takes the time it writes after its own locks.
 
 import { expect, test } from '../../fixtures/index.ts';
 import { type Claimed, Engine, T0 } from '../engine/helpers.ts';
 import { LEVELS, type Runner, continueAsNew, receive, sessionAt, spawn, waitTasks } from './helpers.ts';
 import { deltaWitness } from "../metrics/helpers.ts";
+import { buckets, place } from '../layout/helpers.ts';
 
 const CAPS = [
   { task: 'parent', version: 1 },
@@ -20,7 +23,7 @@ const WRITTEN_SQL = `select coalesce(sum(n_tup_ins + n_tup_upd + n_tup_del), 0):
 
 type Report = Record<string, Record<string, unknown>>;
 
-const stateOf = async (e: Engine, id: string) => (await e.one<{ state: string }>('select state from ripresa.tasks where id = $1', [id])).state;
+const stateOf = async (e: Engine, id: string) => (await e.one<{ state: string }>('select state from ripresa_test.tasks where id = $1', [id])).state;
 
 /** Spawns n children of the claimed parent from seq 0 in one statement; their ids, sorted. */
 async function spawnMany(e: Engine, p: Claimed, n: number): Promise<string[]> {
@@ -55,6 +58,8 @@ async function measured<R extends Record<string, unknown>>(e: Runner, sql: strin
  * parent that timed out; x sorts first, so the cascade's queue reaches it first.
  */
 async function resolvingUnit(e: Engine): Promise<{ parent: string; x: string; y: string }> {
+  // Buckets for the fake clock, so final transitions move their task and history there (E17).
+  await buckets(e);
   const parent = await e.enqueue('q', 'parent', {});
   const p = await e.claimOne('q', { caps: [CAPS[0]] });
   const others = await spawnMany(e, p, 999);
@@ -258,9 +263,11 @@ test.describe("a batch of tick's E06 jobs writes at most 300 rows", () => {
     expect(await e.query('select 1 from ripresa.tick_deferrals')).toEqual([]);
   });
 
-  test("a full batch of the cascade keeps its cursor's row within 300: 200 rows of cancellations, 50 parents' flags, 49 rows of abandoned children", async ({ db, invariants }) => {
-    invariants.optOut('grows its tables with direct inserts, without the attempts, waits and leases the engine would write behind them', ['I2r', 'I5']);
+  test("a full batch of the cascade keeps its cursor's row within 300: 196 rows of cancellations with their moves, 25 parents' flags of two rows, 49 rows of abandoned children", async ({ db, invariants }) => {
+    // I3 too: the 22 children the batch leaves waiting have no attempt row behind their wait.
+    invariants.optOut('grows its tables with direct inserts, without the attempts, waits and leases the engine would write behind them', ['I2r', 'I3', 'I5']);
     const e = await Engine.open(db);
+    await buckets(e);
     await e.putQueue('q', {});
     const id = (series: number, g: string) => `('00000000-0000-7000-${series.toString(16).padStart(4, '0')}-' || lpad(to_hex(${g}), 12, '0'))::uuid`;
     const task = (series: number, state: string, epoch: number, parent: string | null, pending: boolean, n: number) =>
@@ -268,16 +275,20 @@ test.describe("a batch of tick's E06 jobs writes at most 300 rows", () => {
               ${parent ?? 'null::uuid'}, ${parent ?? id(series, 'g')}, ${state === 'succeeded' ? '$1::timestamptz' : 'null::timestamptz'},
               ${state === 'succeeded' ? "$1::timestamptz + interval '7 days'" : 'null::timestamptz'}, ${pending}
        from generate_series(1, ${n}) as g`;
-    // A finished parent (series 1) with 50 children waiting on a message (series 2), four rows each
-    // to cancel (the child, its wait, its checkpoint, its parent's row): (A)'s 200. 49 more finished
-    // parents with nothing to cancel (series 3): with the first, (B)'s 50 flags. Two abandoned rows
-    // (series 5) of two owners (series 4), the older naming 49 open children (series 6), the other
-    // one (series 7): (C) queues as many of them as fit beside the cursor's row.
+    // A finished parent (series 1) with 50 children waiting on a message (series 2), seven rows each
+    // to cancel (the child, its wait, its checkpoint, and its move, E17: the finished row's insert,
+    // the live row's delete and the checkpoint moved; the parent has moved, so the trigger's write
+    // of its row writes nothing): (A) takes 28 of them, 196 rows. 49 more finished parents with
+    // nothing to cancel (series 3): (B) clears 25 flags, two rows each (the parent's row in
+    // final_parents and the flag on its finished row). Two abandoned rows (series 5) of two owners
+    // (series 4), the older naming 49 open children (series 6), the other one (series 7): (C) queues
+    // as many of them as fit beside the cursor's row. Before the move was counted, (A) took all 50
+    // (350 rows) and (B) wrote 100.
     await e.query(
       `insert into ripresa.tasks (id, queue, task, state, run_at, payload, max_attempts, retry, epoch, enqueued_at, parent_id, root_id, finished_at, expire_at, cascade_pending)
-       ${task(1, 'succeeded', 0, null, true, 1)}
+       ${task(1, 'ready', 0, null, true, 1)}
        union all ${task(2, 'waiting', 1, id(1, '1'), false, 50)}
-       union all ${task(3, 'succeeded', 0, null, true, 49)}
+       union all ${task(3, 'ready', 0, null, true, 49)}
        union all ${task(4, 'ready', 0, null, false, 2)}
        union all ${task(6, 'ready', 0, null, false, 49)}
        union all ${task(7, 'ready', 0, null, false, 1)}`,
@@ -295,10 +306,17 @@ test.describe("a batch of tick's E06 jobs writes at most 300 rows", () => {
        select ${id(5, '2')}, ${id(4, '2')}, array[${id(7, '1')}], $1::timestamptz + interval '1 millisecond'`,
       [T0],
     );
-    // One batch, its budget spent: 200 + 50 + 48 entries and the older row's update.
+    // The parents finish: each moves to its bucket with its ripresa.final_parents row (E17, P1).
+    await e.query(
+      `update ripresa.tasks set state = 'succeeded', finished_at = $1::timestamptz, expire_at = $1::timestamptz + interval '7 days'
+       where id = ${id(1, '1')} or id = any (array(select ${id(3, 'g')} from generate_series(1, 49) as g))`,
+      [T0],
+    );
+    expect(await e.one('select count(*)::int as n from ripresa.final_parents')).toEqual({ n: 50 });
+    // One batch, its budget spent: 196 + 50 + 48 entries and the older row's update.
     const call = await measured<Job>(e, SPENT_SQL);
-    expect(call.rows[0]!.r).toMatchObject({ cancelled: 50, parents_done: 50, queued: 48, errors: 0, quarantined: 0, more: true });
-    expect(call.written).toBe(200 + 50 + 48 + 1);
+    expect(call.rows[0]!.r).toMatchObject({ cancelled: 28, parents_done: 25, queued: 48, errors: 0, quarantined: 0, more: true });
+    expect(call.written).toBe(196 + 50 + 48 + 1);
   });
 
   test("a failing row's handling runs alone and writes at most 4 rows: a running child whose request can't be written", async ({ db }) => {
@@ -323,16 +341,23 @@ test.describe("a batch of tick's E06 jobs writes at most 300 rows", () => {
 
   test("a batch with a failing row writes the others' rows once and the failing row's handling on top", async ({ db }) => {
     const e = await Engine.open(db);
+    await buckets(e);
     await e.putQueue('q', {});
     const id = (series: number, g: string) => `('00000000-0000-7000-${series.toString(16).padStart(4, '0')}-' || lpad(to_hex(${g}), 12, '0'))::uuid`;
     // A finished parent with 50 open children; cancelling the first, whose id sorts first, raises.
     await e.query(
       `insert into ripresa.tasks (id, queue, task, state, run_at, payload, max_attempts, retry, epoch, enqueued_at, parent_id, root_id, finished_at, expire_at, cascade_pending)
-       select ${id(1, '1')}, 'q', 'job', 'succeeded', $1::timestamptz, '{}'::jsonb, 5, '{"kind": "none"}'::jsonb, 0, $1::timestamptz, null::uuid, ${id(1, '1')}, $1::timestamptz,
-              $1::timestamptz + interval '7 days', true
+       select ${id(1, '1')}, 'q', 'job', 'ready', $1::timestamptz, '{}'::jsonb, 5, '{"kind": "none"}'::jsonb, 0, $1::timestamptz, null::uuid, ${id(1, '1')}, null::timestamptz,
+              null::timestamptz, true
        union all
        select ${id(2, 'g')}, 'q', 'job', 'ready', $1::timestamptz, '{}'::jsonb, 5, '{"kind": "none"}'::jsonb, 0, $1::timestamptz, ${id(1, '1')}, ${id(1, '1')}, null, null, false
        from generate_series(1, 50) as g`,
+      [T0],
+    );
+    // The parent finishes: it moves to its bucket with its ripresa.final_parents row (E17, P1).
+    await e.query(
+      `update ripresa.tasks set state = 'succeeded', finished_at = $1::timestamptz, expire_at = $1::timestamptz + interval '7 days'
+       where id = ${id(1, '1')}`,
       [T0],
     );
     const bad = (await e.one<{ id: string }>(`select ${id(2, '1')} as id`)).id;
@@ -343,15 +368,18 @@ test.describe("a batch of tick's E06 jobs writes at most 300 rows", () => {
     const call = await measured<Job>(e, SPENT_SQL);
     expect(call.rows[0]!.r).toMatchObject({ cancelled: 49, quarantined: 1, deferred: 1, errors: 0 });
     // The batch is halved down to the failing child. Every attempt that raised did so at it, the
-    // first row its statement reached, before writing anything; the 49 others wrote their rows (the
-    // child and its parent's) once, and the failing child's handling its row and its deferral: at
-    // most 4 rows on top of the rolled-back attempts, which pg_stat_xact counts too.
-    expect(call.written - 49 * 2).toBe(2);
+    // first row its statement reached, before writing anything; the 49 others wrote their rows once
+    // (the child and its move, E17: the finished row's insert and the live row's delete; the parent
+    // has moved, so the trigger's write of its row writes nothing), and the failing child's handling
+    // its row and its deferral: at most 4 rows on top of the rolled-back attempts, which
+    // pg_stat_xact counts too.
+    expect(call.written - 49 * 3).toBe(2);
     expect(await stateOf(e, bad)).toBe('quarantined');
   });
 
   test('a timeout on 1,000 children, and the cancellations it leads to, stay within the bound', async ({ db }) => {
     const e = await Engine.open(db);
+    await buckets(e);
     const parent = await e.enqueue('q', 'parent', {});
     const p = await e.claimOne('q', { caps: [CAPS[0]] });
     const kids = await spawnMany(e, p, 1000);
@@ -382,13 +410,16 @@ test.describe("a batch of tick's E06 jobs writes at most 300 rows", () => {
     }
     expect(big).toHaveLength(1);
     expect(big[0]!.job).toMatchObject({ cancelled: 1, dequeued: 1, queued: 0, parents_done: 0 });
-    expect(big[0]!.written).toBeLessThanOrEqual(1006);
-    expect((await e.one<{ n: number }>("select count(*)::int as n from ripresa.tasks where parent_id = $1 and state = 'cancelled'", [parent])).n).toBe(1000);
+    // The child's row, its queue entry, the parent's row twice, its wait and checkpoint and the 1,000
+    // rows it records, and the child's move (E17): the finished row's insert and the live row's
+    // delete (it never ran, so it has no history to move or keep pending).
+    expect(big[0]!.written).toBeLessThanOrEqual(1006 + 2);
+    expect((await e.one<{ n: number }>("select count(*)::int as n from ripresa_test.tasks where parent_id = $1 and state = 'cancelled'", [parent])).n).toBe(1000);
     expect(await stateOf(e, parent)).toBe('ready');
-    expect((await e.one<{ n: number }>('select count(*)::int as n from ripresa.wait_results where task_id = $1 and seq = 1001', [parent])).n).toBe(1000);
+    expect((await e.one<{ n: number }>('select count(*)::int as n from ripresa_test.wait_results where task_id = $1 and seq = 1001', [parent])).n).toBe(1000);
   });
 
-  test('a cancellation that resolves a wait for 1,000 children runs alone, within 1,008 rows, and the job stops after it once its budget is spent', async ({ db }) => {
+  test('a cancellation that resolves a wait for 1,000 children runs alone, within 1,011 rows, keeping its history pending, and the job stops after it once its budget is spent', async ({ db }) => {
     const e = await Engine.open(db);
     const { parent, x, y } = await resolvingUnit(e);
     // The batch that queues x and y stops short of x's cancellation, which shares no batch.
@@ -398,15 +429,18 @@ test.describe("a batch of tick's E06 jobs writes at most 300 rows", () => {
     expect(first.written).toBeLessThanOrEqual(300);
     expect(await stateOf(e, x)).toBe('waiting');
     // The next batch is that cancellation alone: x, its wait and checkpoint, its queue entry, the
-    // parent's row twice, the parent's wait and checkpoint, and the 1,000 rows the wait records.
+    // parent's row twice, the parent's wait and checkpoint, and the 1,000 rows the wait records;
+    // and x's move (E17), whose history (its attempt and checkpoint) the batch keeps pending: the
+    // finished row's insert, the live row's delete and its history_moves row.
     const unit = await measured<Job>(e, SPENT_SQL);
     // Two statements, the cancellation and its dequeue; the batch does nothing else.
     expect(unit.rows[0]!.r).toMatchObject({ batches: 2, cancelled: 1, dequeued: 1, queued: 0, parents_done: 0, more: true });
     expect(unit.written).toBeGreaterThan(1000);
-    expect(unit.written).toBeLessThanOrEqual(1000 + 8);
+    expect(unit.written).toBeLessThanOrEqual(1000 + 8 + 3);
     expect(await stateOf(e, x)).toBe('cancelled');
+    expect(await place(e, x)).toEqual({ place: 'bucket', state: 'cancelled', pending: true });
     expect(await stateOf(e, parent)).toBe('ready');
-    expect((await e.one<{ n: number }>('select count(*)::int as n from ripresa.wait_results where task_id = $1 and seq = 1002', [parent])).n).toBe(1000);
+    expect((await e.one<{ n: number }>('select count(*)::int as n from ripresa_test.wait_results where task_id = $1 and seq = 1002', [parent])).n).toBe(1000);
     // Its budget spent, the job stopped there: y is still queued, and the job is due at once.
     expect(await stateOf(e, y)).toBe('waiting');
     expect(Date.parse(unit.rows[0]!.r.next_due_at as string)).toBe(e.now.getTime());
@@ -439,7 +473,7 @@ test.describe("the cascade's batches", () => {
     expect(t.report.cascade).toMatchObject({ cancelled: 2, queued: 1, dequeued: 1, errors: 0, quarantined: 0 });
     // What the statements after the slow one wrote is stamped after it: each read its own time.
     expect(
-      await real.one("select finished_at >= $2::timestamptz + interval '200 milliseconds' as late from ripresa.tasks where id = $1", [dropped, t.report.now]),
+      await real.one("select finished_at >= $2::timestamptz + interval '200 milliseconds' as late from ripresa_test.tasks where id = $1", [dropped, t.report.now]),
     ).toEqual({ late: true });
   });
 
@@ -465,8 +499,10 @@ test.describe("the cascade's batches", () => {
       const unit = await measured<Job>(ticker, SPENT_SQL);
       expect(unit.rows[0]!.r).toMatchObject({ cancelled: 1, dequeued: 1, queued: 0, errors: 0, quarantined: 0 });
       expect(unit.written).toBeGreaterThan(1000);
-      expect(unit.written).toBeLessThanOrEqual(1000 + 8);
+      // 1,008 and x's move with its history kept pending (E17), as above.
+      expect(unit.written).toBeLessThanOrEqual(1000 + 8 + 3);
       expect(await stateOf(e, x)).toBe('cancelled');
+      expect(await place(e, x)).toEqual({ place: 'bucket', state: 'cancelled', pending: true });
       expect(await e.query('select * from ripresa.maintenance_errors')).toEqual([]);
       // The next batch cancels y, and the expansion fails: reported and set aside by owner.
       const next = await measured<Job>(ticker, SPENT_SQL);

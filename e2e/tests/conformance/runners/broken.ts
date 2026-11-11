@@ -392,7 +392,10 @@ const defects: Record<string, new () => SqlRunner> = {
   'drop-failure-error': class extends SqlRunner {
     override async fail(...args: Parameters<SqlRunner['fail']>): Promise<HandlerOutcome> {
       const outcome = await super.fail(...args);
-      await this.call("update ripresa.tasks set error = null where id = $1 and state = 'failed'", [args[0].taskId]);
+      // A failed task has moved to the finished tables (E17's history layout).
+      // In its bucket's partition, or the overflow table when no bucket holds its expiry.
+      await this.call(`with o as (update ripresa.finished_overflow set error = null where id = $1 and state = 'failed' returning 1)
+        update ripresa.finished set error = null where id = $1 and state = 'failed'`, [args[0].taskId]);
       return outcome;
     }
   },

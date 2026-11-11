@@ -53,10 +53,11 @@ create index tasks_cascade on ripresa.tasks (finished_at, id)
   where cascade_pending and state in ('succeeded', 'failed', 'cancelled');
 
 -- The wait of a waiting task: at most one per task. Its outcome becomes the checkpoint for seq.
--- Like every table that names a task, its foreign key doesn't cascade: retention deletes what
--- names a task before the task (430_tick_retention.sql), and a row it missed fails the delete.
+-- Like every table that names a task, it has no foreign key (E17, P1: 070_history.sql): retention
+-- deletes what names a task before the task (430_tick_retention.sql), and every writer locks the
+-- task's row first.
 create table ripresa.waits (
-  task_id uuid primary key references ripresa.tasks (id),
+  task_id uuid primary key,
   seq int not null check (seq >= 0),
   -- The checkpoint kind: receive (a message on topic) or wait (children).
   kind text not null check (kind in ('receive', 'wait')),
@@ -85,13 +86,15 @@ create index waits_deadline on ripresa.waits (deadline_at, task_id) where deadli
 -- message it takes, whose payload lives on as the receive's checkpoint. Those a finished task
 -- leaves unreceived, up to max_task_messages, retention deletes in bounded chunks before the task.
 create table ripresa.messages (
-  task_id uuid not null references ripresa.tasks (id),
+  task_id uuid not null,
   topic text not null,
   position bigint not null,
   payload jsonb not null,
   sent_at timestamptz not null,
   -- The sending task, for a send from inside a workflow.
   sender_id uuid,
+  -- The row's stored size as the value profile measures it (E17: the move's bounds).
+  stored_size int not null generated always as (octet_length(payload::text)) stored,
   primary key (task_id, topic, position)
 );
 
@@ -130,7 +133,7 @@ create index abandoned_owner on ripresa.abandoned (owner_id);
 -- Deleted before the task, in retention's bounded chunks, or with its checkpoints by
 -- continue_as_new.
 create table ripresa.wait_results (
-  task_id uuid not null references ripresa.tasks (id),
+  task_id uuid not null,
   seq int not null,
   -- The child's position in the list the caller passed, from 0.
   idx int not null,
@@ -145,8 +148,19 @@ create table ripresa.wait_results (
   -- its row lock and the sequence isn't cached, so for one parent this is the order its waits
   -- resolved in, whichever session wrote them.
   recorded bigint generated always as identity,
+  -- The row's stored size as the value profile measures it (E17: the move's bounds).
+  stored_size int not null generated always as (
+    coalesce(octet_length(result::text), 0) + coalesce(octet_length(error::text), 0)) stored,
   primary key (task_id, seq, idx)
 );
+-- History members (E17, 070_history.sql): messages by topic and position, wait results by seq and
+-- idx, which job 72 and the move take in that order. For a task's rows that is also their recording
+-- order: a task has one open wait at a time, so its waits resolve in seq order, a resolution
+-- records its children in idx order (child_states' order), and continue_as_new deletes the old
+-- run's. Their primary key's order: the live table's own key, and the twin's one index, (task_id,
+-- seq, idx), which the reads by seq (wait_results, export_page) walk in order, without a sort.
+select ripresa.history_add_member('ripresa.messages', 'finished_messages', '{topic,position}', 'stored_size', 'rows', 30);
+select ripresa.history_add_member('ripresa.wait_results', 'finished_wait_results', '{seq,idx}', 'stored_size', 'rows', 40);
 -- Whether a parent recorded a child: retention's pin, and a later wait on a deleted child, which
 -- takes the most recent record.
 create index wait_results_child on ripresa.wait_results (child_id, task_id, recorded);
@@ -168,6 +182,23 @@ end $$;
 -- child retention deleted after its parent recorded it, from the parent's most recent record of
 -- it (a child resumed and finished again can have several), finished_at included. state is NULL
 -- for a child that is neither: missing.
+--
+-- The parent's record of a child, read only for a child found in neither place: PL/pgSQL, so the
+-- planner can't inline it into child_states and the read of ripresa.wait_results, with its two
+-- indexes, is planned (and locked) only when a child is missing, keeping the children's path at
+-- round 4's 22 + 3P relations (E17, B "Partitions and reads").
+create function ripresa.child_recorded(p_task_id uuid, p_child_id uuid)
+returns table (state text, result jsonb, error jsonb, finished_at timestamptz)
+language plpgsql stable
+as $$
+begin
+  return query
+    select r.state, r.result, r.error, r.finished_at from ripresa.wait_results as r
+    where r.child_id = p_child_id and r.task_id = p_task_id
+    order by r.recorded desc
+    limit 1;
+end $$;
+
 create function ripresa.child_states(p_task_id uuid, p_children uuid[])
 returns table (idx int, child_id uuid, state text, result jsonb, error jsonb, finished_at timestamptz)
 language sql stable
@@ -180,13 +211,21 @@ as $$
   from unnest(p_children) with ordinality as c(id, ord)
   -- A probe by id for each child, whatever the planner thinks of a join with the array: a lateral
   -- subquery it can't flatten into a join (offset 0), as 530_wait_jobs.sql's rule g says.
+  -- Over both places (E17, P1, Read): the live table first, then the finished table and the overflow
+  -- table, the first hit; a final child has moved there, one finishing in this transaction not yet.
   left join lateral (
-    select t.id, t.state, t.result, t.error, t.finished_at from ripresa.tasks as t where t.id = c.id offset 0) as t on true
+    select x.* from (
+      select t.id, t.state, t.result, t.error, t.finished_at from ripresa.tasks as t where t.id = c.id
+      union all
+      select t.id, t.state, t.result, t.error, t.finished_at from ripresa.finished as t where t.id = c.id
+      union all
+      select t.id, t.state, t.result, t.error, t.finished_at from ripresa.finished_overflow as t where t.id = c.id
+    ) as x limit 1) as t on true
+  -- Only for a child in neither place: a one-time filter on the outer row gates the call (offset 0
+  -- keeps the subquery from being pulled up into the join, where the filter would follow the call).
   left join lateral (
-    select r.state, r.result, r.error, r.finished_at from ripresa.wait_results as r
-    where r.child_id = c.id and r.task_id = p_task_id
-    order by r.recorded desc
-    limit 1) as r on t.id is null
+    select r.state, r.result, r.error, r.finished_at from ripresa.child_recorded(p_task_id, c.id) as r
+    where t.id is null offset 0) as r on true
   order by c.ord
 $$;
 
@@ -399,19 +438,30 @@ create index tasks_children on ripresa.tasks (parent_id, id) where parent_id is 
 -- of its own children); once the row is deleted, the parent's own record of it in wait_results,
 -- or, if it never recorded one, missing, as it would a child deleted whole. It never reads the
 -- child's partial history.
+-- Over both places (E17, L2; P2's keep rule): the task, its children and its parent are each in
+-- ripresa.tasks or, finished, in ripresa.finished or the overflow table. A finished parent's row
+-- is read FOR SHARE SKIP LOCKED there as a live one is here: resume takes it FOR UPDATE first.
 create or replace function ripresa.retention_keeps(p_task_id uuid) returns boolean
 language plpgsql volatile
 as $$
 declare
-  v_task ripresa.tasks;
+  v_task record;
   v_parent_state text;
 begin
-  select * into v_task from ripresa.tasks as t where t.id = p_task_id;
+  select t.deleting, t.cascade_pending, t.parent_id into v_task from ripresa.tasks as t where t.id = p_task_id;
+  if not found then
+    select f.deleting, f.cascade_pending, f.parent_id into v_task from ripresa.finished as f where f.id = p_task_id;
+    if not found then
+      select f.deleting, f.cascade_pending, f.parent_id into v_task from ripresa.finished_overflow as f where f.id = p_task_id;
+    end if;
+  end if;
   if not found or v_task.deleting then
     return false;
   end if;
   if v_task.cascade_pending
-     or exists (select 1 from ripresa.tasks as c where c.parent_id = p_task_id) then
+     or exists (select 1 from ripresa.tasks as c where c.parent_id = p_task_id)
+     or exists (select 1 from ripresa.finished as c where c.parent_id = p_task_id)
+     or exists (select 1 from ripresa.finished_overflow as c where c.parent_id = p_task_id) then
     return true;
   end if;
   if v_task.parent_id is null then
@@ -420,9 +470,24 @@ begin
   select p.state into v_parent_state from ripresa.tasks as p
   where p.id = v_task.parent_id
   for share skip locked;
-  if not found then
-    -- Held by another transaction (keep), or gone (nothing waits for this task any more).
-    return exists (select 1 from ripresa.tasks as p where p.id = v_task.parent_id);
+  if not found and not exists (select 1 from ripresa.tasks as p where p.id = v_task.parent_id) then
+    -- Finished: its row there, which a resume takes first.
+    select p.state into v_parent_state from ripresa.finished as p
+    where p.id = v_task.parent_id
+    for share skip locked;
+    if not found and not exists (select 1 from ripresa.finished as p where p.id = v_task.parent_id) then
+      select p.state into v_parent_state from ripresa.finished_overflow as p
+      where p.id = v_task.parent_id
+      for share skip locked;
+      if not found then
+        return exists (select 1 from ripresa.finished_overflow as p where p.id = v_task.parent_id);
+      end if;
+    elsif not found then
+      return true;
+    end if;
+  elsif not found then
+    -- Held by another transaction: keep.
+    return true;
   end if;
   return v_parent_state not in ('succeeded', 'failed', 'cancelled')
     and not exists (select 1 from ripresa.wait_results as r
@@ -431,11 +496,35 @@ end $$;
 
 -- The delete guard: any delete of a task retention_keeps says to keep is skipped, whoever
 -- issues it, so a caller that doesn't check first can't orphan a live descendant or drop a result
--- a parent still needs. Retention should check first, so kept tasks don't fill its batches.
+-- a parent still needs. Retention should check first, so kept tasks don't fill its batches. A
+-- move's delete (E17, P1) passes: the internal move code names the task it moves and its partition
+-- key in the transaction-local marker ripresa.moving ('<id>@<bucket_at in microseconds since the
+-- epoch>', or '<id>@overflow' for the overflow table), and the
+-- guard confirms it: the move has already copied the task there, which no caller can write, so a
+-- caller that sets the marker to a kept task's id changes nothing (an ordinary owner can't store
+-- SET ripresa.moving on the public entries on 15 and later: 070_history.sql's
+-- history_reset_entries). The partition key names the one partition to probe.
 create function ripresa.tasks_retention_guard() returns trigger
 language plpgsql
 as $$
+declare
+  v_marker text := coalesce(current_setting('ripresa.moving', true), '');
+  v_at text;
 begin
+  if split_part(v_marker, '@', 1) = old.id::text then
+    v_at := split_part(v_marker, '@', 2);
+    if v_at = 'overflow' then
+      if exists (select 1 from ripresa.finished_overflow as f where f.id = old.id) then
+        return old;
+      end if;
+    elsif v_at ~ '^-?[0-9]{1,18}$' then
+      if exists (select 1 from ripresa.finished as f
+                 where f.id = old.id
+                   and f.bucket_at = timestamptz '1970-01-01 00:00:00+00' + v_at::bigint * interval '1 microsecond') then
+        return old;
+      end if;
+    end if;
+  end if;
   if ripresa.retention_keeps(old.id) then
     return null;
   end if;
@@ -447,6 +536,42 @@ for each row
 when (old.cascade_pending or old.parent_id is not null
       or old.state in ('succeeded', 'failed', 'cancelled'))
 execute function ripresa.tasks_retention_guard();
+
+-- The same guard where removals of finished tasks happen (E17, P1: purge, the row-delete cursor):
+-- a delete of a finished row retention_keeps says to keep is skipped. Resume's move back passes by
+-- the marker, confirmed by the task's row already back in ripresa.tasks, which no caller can write
+-- without the engine; a keep-move (P2, step 3; 440_tick_buckets.sql) by the marker naming its
+-- destination's bucket_at, confirmed by the task's copy already there, in another partition.
+create function ripresa.finished_retention_guard() returns trigger
+language plpgsql
+as $$
+declare
+  v_marker text := coalesce(current_setting('ripresa.moving', true), '');
+  v_at text;
+begin
+  if split_part(v_marker, '@', 1) = old.id::text then
+    if exists (select 1 from ripresa.tasks as t where t.id = old.id) then
+      return old;
+    end if;
+    v_at := split_part(v_marker, '@', 2);
+    if v_at ~ '^-?[0-9]{1,18}$' and exists (
+         select 1 from ripresa.finished as f
+         where f.id = old.id
+           and f.bucket_at = timestamptz '1970-01-01 00:00:00+00' + v_at::bigint * interval '1 microsecond'
+           and f.bucket_at <> old.bucket_at) then
+      return old;
+    end if;
+  end if;
+  if ripresa.retention_keeps(old.id) then
+    return null;
+  end if;
+  return old;
+end $$;
+
+create trigger finished_retention_guard before delete on ripresa.finished
+for each row execute function ripresa.finished_retention_guard();
+create trigger finished_retention_guard before delete on ripresa.finished_overflow
+for each row execute function ripresa.finished_retention_guard();
 
 -- The wait outcomes, as checkpoints store them.
 create function ripresa.outcome_value(p_value jsonb) returns jsonb

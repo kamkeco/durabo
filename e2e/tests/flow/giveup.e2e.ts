@@ -64,8 +64,8 @@ test.describe("the claim's give-up row", () => {
     await enqueueMany(e, 101, { deadlines: { start_ms: 1000 } });
     await e.advance(2000);
     expectGiveUp(await e.claim('q', { limit: 1 }));
-    expect(await e.query("select count(*)::int as n from ripresa.tasks where state = 'failed'")).toEqual([{ n: 100 }]);
+    expect(await e.query("select count(*)::int as n from ripresa_test.tasks where state = 'failed'")).toEqual([{ n: 100 }]);
     expect(await e.claim('q', { limit: 1 })).toEqual([]);
-    expect(await e.query("select count(*)::int as n from ripresa.tasks where state = 'failed'")).toEqual([{ n: 101 }]);
+    expect(await e.query("select count(*)::int as n from ripresa_test.tasks where state = 'failed'")).toEqual([{ n: 101 }]);
   });
 });

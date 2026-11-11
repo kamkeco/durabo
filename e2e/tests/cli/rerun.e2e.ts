@@ -19,7 +19,7 @@ interface Row {
 
 const ROW = `select queue, task, handler_version, payload, headers, priority, max_attempts, retry, run_ms::text, progress_ms::text, flow_key,
                     idempotency_key, state, start_deadline_at::text, total_deadline_at::text, root_id = id as root, notify_result
-               from ripresa.tasks where id = $1`;
+               from ripresa_test.tasks where id = $1`;
 
 async function enqueue(db: TestDb, queue: string, options: Record<string, unknown> = {}): Promise<string> {
   const rows = await db.query<{ task_id: string }>("select task_id from ripresa_v1.enqueue($1, 'charge', '{\"order\": 1}', $2::jsonb)", [queue, JSON.stringify(options)]);
@@ -100,5 +100,5 @@ test('tasks rerun refuses an unfinished task (exit 7, its state shown), one purg
   });
   // Nothing was enqueued by any of them.
   expect(await db.query("select count(*)::int as n from ripresa.audit where action = 'rerun'")).toEqual([{ n: 0 }]);
-  expect(await db.query('select queue, count(*)::int as n from ripresa.tasks group by queue order by queue')).toEqual([{ queue: 'qf', n: 2 }, { queue: 'qq', n: 1 }, { queue: 'qr', n: 1 }]);
+  expect(await db.query('select queue, count(*)::int as n from ripresa_test.tasks group by queue order by queue')).toEqual([{ queue: 'qf', n: 2 }, { queue: 'qq', n: 1 }, { queue: 'qr', n: 1 }]);
 });

@@ -135,6 +135,9 @@ from (values
   -- E18 round 2: the verdict on one task is an observer's read (design Part 4, Q1).
   ('observer,administrator', 'explain(uuid)'),
   ('administrator', 'recount_metrics(text,jsonb)'),
+  -- E17 (B4): the history layout's status, the maintainer's due buckets and what its barriers wait
+  -- for, an operator's read (upgrades-and-history.md, B "The status function").
+  ('observer,administrator', 'history_status()'),
   -- doctor's check of the caller's own privileges against this map: every role that connects.
   ('producer,worker,observer,administrator', 'role_map()')
 ) as f (roles, signature)

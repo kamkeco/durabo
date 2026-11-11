@@ -276,8 +276,15 @@ declare
   v_x jsonb;
   v_n bigint;
   v_word text;
+  v_h record;
+  v_t ripresa.tasks;
+  v_bucket bigint := 0;
+  v_from bigint;
 begin
-  -- The row without its values: no payload, headers or result.
+  -- The row without its values: no payload, headers or result. Over both places (E17, P1, Read), as
+  -- task_detail reads it (932_reads_task_detail.sql): the live row first, else the finished one
+  -- (ripresa.history_read), whose audit pointer moved with it, and the bucket and history_from its
+  -- attempts are read through.
   select t.id, t.queue, t.task, t.state, t.handler_version, t.run_at, t.epoch, t.failures, t.max_attempts,
          t.losses, t.max_losses, t.run, t.entered_by, t.entered_at, t.worker_id, t.cancel_requested,
          t.cancel_requested_at, t.cancel_lease_ms, t.error, t.finished_at, t.expire_at, t.start_deadline_at,
@@ -285,7 +292,19 @@ begin
          t.flow_held, t.held_by, t.claim_rank, t.deleting, t.audit_id
   into r from ripresa.tasks as t where t.id = p_task_id;
   if not found then
-    return null;
+    select h.o_task, h.o_bucket, h.o_from into v_h from ripresa.history_read(p_task_id) as h;
+    if v_h.o_task is null then
+      return null;
+    end if;
+    v_t := v_h.o_task;
+    v_bucket := v_h.o_bucket;
+    v_from := v_h.o_from;
+    select t.id, t.queue, t.task, t.state, t.handler_version, t.run_at, t.epoch, t.failures, t.max_attempts,
+           t.losses, t.max_losses, t.run, t.entered_by, t.entered_at, t.worker_id, t.cancel_requested,
+           t.cancel_requested_at, t.cancel_lease_ms, t.error, t.finished_at, t.expire_at, t.start_deadline_at,
+           t.total_deadline_at, t.attempt_deadline_at, t.progress_at, t.progress_ms, t.parent_id, t.flow_key,
+           t.flow_held, t.held_by, t.claim_rank, t.deleting, t.audit_id
+    into r from (select (v_t).*) as t;
   end if;
   v_by := ripresa.entered_name(r.entered_by);
   v_paused := coalesce(ripresa.cli_detail_paused(r.queue), false);
@@ -299,7 +318,7 @@ begin
   end if;
   -- The current attempt, the one of tasks.epoch: the newest task_detail reads, when it is that one.
   if r.epoch > 0 then
-    v_att := ripresa.cli_detail_attempts(r.id) -> 0;
+    v_att := ripresa.cli_detail_attempts(r.id, v_bucket, v_from) -> 0;
     if (v_att ->> 'epoch')::bigint is distinct from r.epoch then
       v_att := null;
     end if;
@@ -600,7 +619,8 @@ begin
           when 'parent_finished' then 'its parent finished first' when 'abandoned' then 'the task that started it stopped waiting for it'
           else 'of a cascade whose reason is unknown' end);
       elsif v_by = 'cancelled' and v_att ->> 'outcome' = 'cancelled' and v_att ->> 'error_type' = 'cancel_enforced'
-            and (select a.operation from ripresa.attempts as a where a.task_id = r.id and a.epoch = r.epoch) is null then
+            and (select a.operation from ripresa.cli_detail_attempt_rows(r.id, v_bucket, v_from, 1) as a
+                 where a.epoch = r.epoch) is null then
         -- Enforced by tick: the current attempt's error and its operation (tick records none), never
         -- tasks.error, which resume keeps (950_admin.sql).
         v_reason := 'cancelled.enforced';

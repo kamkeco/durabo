@@ -188,7 +188,7 @@ test.describe('value profile', () => {
       expect({ label, message: err?.message }).toEqual({ label, message: expect.stringMatching(/^[a-z_.[\]0-9]+: /) });
     }
     const counts = await e.one<{ tasks: string; queues: string[]; workers: string }>(
-      `select (select count(*) from ripresa.tasks) as tasks,
+      `select (select count(*) from ripresa_test.tasks) as tasks,
               (select array_agg(name order by name) from ripresa.queues) as queues,
               (select count(*) from ripresa.workers) as workers`,
     );
@@ -214,7 +214,7 @@ test.describe('value profile', () => {
       const err = await sqlError(e.query(sql, params));
       expect({ label, code: err?.code }).toEqual({ label, code });
     }
-    const { tasks } = await e.one<{ tasks: string }>('select count(*) as tasks from ripresa.tasks');
+    const { tasks } = await e.one<{ tasks: string }>('select count(*) as tasks from ripresa_test.tasks');
     expect(tasks).toBe('0');
   });
 
@@ -339,7 +339,7 @@ test.describe('value profile', () => {
       const { errors, quarantined = 0 } = end.report[job] ?? {};
       expect({ job, errors, quarantined }).toEqual({ job, errors: 0, quarantined: 0 });
     }
-    const states = await e.query<{ state: string; n: string }>('select state, count(*) as n from ripresa.tasks group by state order by state');
+    const states = await e.query<{ state: string; n: string }>('select state, count(*) as n from ripresa_test.tasks group by state order by state');
     expect(states).toEqual([
       { state: 'failed', n: '1' },
       { state: 'ready', n: '5' },
