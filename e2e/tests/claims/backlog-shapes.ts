@@ -34,8 +34,8 @@ const at = (offset: string): string => `${lit(T0)}::timestamptz ${offset}`;
 // Buffers a claim may touch at any size (measured: 34-47 for one task, 324-454 for ten), and how
 // much more at 1M than at 10k: one more B-tree level on each of a claimed task's index descents
 // (measured: at most 8 and 59).
-const MAX_BUFFERS = { 1: 80, 10: 600 } as const;
-const MAX_GROWTH = { 1: 12, 10: 100 } as const;
+export const MAX_BUFFERS = { 1: 80, 10: 600 } as const;
+export const MAX_GROWTH = { 1: 12, 10: 100 } as const;
 
 interface Shape {
   name: string;

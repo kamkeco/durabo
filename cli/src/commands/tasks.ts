@@ -3,7 +3,6 @@
 
 import type { CommandSpec, FlagSpec } from '../args.ts';
 import type { Ctx } from '../context.ts';
-import type { Db } from '../db.ts';
 import { warn } from '../warnings.ts';
 import { drainOf } from './versions.ts';
 
@@ -275,6 +274,8 @@ interface TaskDetail extends TaskItem {
   readonly wait: { kind: string; name: string; topic: string | null; children: number | null; child_ids: string[] | null; mode: string | null; deadline_at: string | null; since: string } | null;
   readonly attempts: Attempt[];
   readonly checkpoints: { count: number; capped: boolean };
+  /** The patches the run took (E11): the first 20 ids in the order taken, and how many. */
+  readonly patches: { names: string[]; count: number };
   readonly audit: Array<{ at: string; actor: string; on_behalf_of: string | null; action: string; details: unknown }>;
 }
 
@@ -312,18 +313,6 @@ export function diverged(id: string, d: Divergence): string[] {
   ];
 }
 
-/** The run's patches (E11), through replay_outline: null for a role that can't read it (an administrator alone). */
-async function patchesOf(db: Db, id: string): Promise<{ names: string[]; count: number } | null> {
-  try {
-    const rows = await db.query<{ patches: string[] }>('select patches from ripresa_v1.replay_outline($1)', [id]);
-    const all = rows[0]?.patches ?? [];
-    return { names: all.slice(0, 20), count: all.length };
-  } catch (err) {
-    if (err instanceof CliError && err.kind === 'permission') return null;
-    throw err;
-  }
-}
-
 export const tasksShow: CommandSpec<Ctx> = {
   path: ['tasks', 'show'],
   summary: 'one task in detail: state, timing, lease, wait, the limit holding it, attempts, result or error, audit',
@@ -339,8 +328,7 @@ export const tasksShow: CommandSpec<Ctx> = {
     const { task } = await db.one<{ task: TaskDetail | null }>('select ripresa_v1.task_detail($1) as task', [id]);
     if (task === null) throw new CliError('not_found', `no task ${id}`, 'check the id; retention deletes finished tasks after their queue\'s retention period');
     if (task.audit.length > 1) task.audit.sort((a, b) => a.at.localeCompare(b.at));
-    const patches = await patchesOf(db, id);
-    if (ctx.json) return ctx.emit({ task: patches === null ? task : { ...task, patches } });
+    if (ctx.json) return ctx.emit({ task });
       const reason = task.state === 'quarantined' ? divergence(task.error) : null;
       const errorType = (task.error as { type?: unknown } | null)?.type;
       const quarantine = task.state === 'quarantined' && typeof errorType === 'string' ? `: ${errorType}` : '';
@@ -377,7 +365,8 @@ export const tasksShow: CommandSpec<Ctx> = {
     }
     if (task.parent_id !== null) lines.push(['parent', `${task.parent_id} (root ${task.root_id ?? '-'})`]);
     lines.push(['payload', `${int(task.payload_bytes)} bytes (not shown)`], ['checkpoints', `${int(task.checkpoints.count)}${task.checkpoints.capped ? '+' : ''}`]);
-    if (patches !== null && patches.count > 0) {
+    const { patches } = task;
+    if (patches.count > 0) {
       lines.push(['patches', `${patches.names.join(', ')}${patches.count > patches.names.length ? `, and ${int(patches.count - patches.names.length)} more` : ''} (taken by this run: ctx.patched answers true for them)`]);
     }
     if (!('result' in task)) {

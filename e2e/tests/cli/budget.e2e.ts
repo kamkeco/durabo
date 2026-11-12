@@ -225,6 +225,31 @@ test('every read function reads at most its budget of index entries a call, at t
   console.log(`index entries read a call, at 260 and 520 ready tasks a queue: ${JSON.stringify(reads)}`);
 });
 
+test("task_detail's patches (E11) count against its bound: a run with 1,000 patches and 1,001 checkpoints reads the first 20 names and the count, within 5,105 entries, by index", { timeout: 120_000 }, async ({ db }) => {
+  const s = await db.session();
+  await s.query(`select ripresa_v1.register_worker($1, '{"queues": ["pd"], "capabilities": [{"task": "job", "version": 1}]}')`, [WORKER_ID]);
+  await enqueueMany(s, 'pd', 1);
+  const { rows: [lease] } = await s.query<{ task_id: string }>(`select task_id from ripresa_v1.claim($1, 'pd', '[{"task": "job", "version": 1}]', 1, 3600000)`, [WORKER_ID]);
+  const id = lease?.task_id as string;
+  // The most a run can hold: patches at seqs -1 to -1,000 (850_patches.sql's CHECK), taken in the
+  // order p1, p2, ..., and 1,001 checkpoints of its own.
+  await s.query(`insert into ripresa.checkpoints (task_id, seq, kind, name, value, epoch, created_at)
+                 select $1, -g, 'patch', 'p' || g, jsonb_build_object('seq', 0), 1, now() from generate_series(1, 1000) as g`, [id]);
+  await s.query(`insert into ripresa.checkpoints (task_id, seq, kind, name, value, epoch, created_at)
+                 select $1, g, 'step', 's' || g, '{"ok": 1}', 1, now() from generate_series(0, 1000) as g`, [id]);
+  await s.query('analyze ripresa.checkpoints');
+  const sql = `select ripresa_v1.task_detail('${id}')`;
+  const detail = (await s.query<{ d: { patches: unknown; checkpoints: unknown } }>(`${sql} as d`)).rows[0]?.d;
+  expect(detail?.patches).toEqual({ names: Array.from({ length: 20 }, (_, i) => `p${i + 1}`), count: 1000 });
+  expect(detail?.checkpoints).toEqual({ count: 1000, capped: true });
+  const patches = await entriesRead(s, `select ripresa.cli_detail_patches('${id}')`);
+  const whole = await entriesRead(s, sql);
+  console.log(`task_detail: ${whole} index entries, its patches ${patches}`);
+  expect(patches).toBeLessThanOrEqual(1_020);
+  expect(whole).toBeLessThanOrEqual(5_105);
+  expect(planProblems(await statementPlans(s, sql), 1_001)).toEqual([]);
+});
+
 test('find_tasks_by_key charges every lookup to the budget, the task\'s too: 5,001 queues that each reserve the key for a live task take two pages within the budget, with stale and then fresh statistics, and list every task once (CLI Astra review 3, S10)', { timeout: 240_000 }, async ({ db }) => {
   const s = await db.session();
   const n = 5_001;
