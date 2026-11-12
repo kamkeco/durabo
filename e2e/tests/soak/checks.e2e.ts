@@ -207,10 +207,23 @@ test('the sizes check samples the engine\'s tables; growth in the steady phase i
   const deps = { invariants, network, python, typescript };
   await setUp(db, 60_000);
   const { checks: c } = checks({ db, ...deps });
+  // A finished task (E17's history layout) is in a bucket partition of ripresa.finished: the sample
+  // counts the partition toward ripresa.finished and names no partition, and reads the layout's status.
+  await db.query(`select task_id from ripresa_v1.enqueue('soak_py', 'job', '{}'::jsonb)`);
+  const [lease] = await db.query<{ task_id: string; epoch: string; lease_token: string }>(
+    `select task_id, epoch, lease_token from ripresa_v1.claim('00000000-0000-4000-8000-0000000000c2', 'soak_py', '[{"task": "job", "version": 1}]'::jsonb, 1, 10000)`,
+  );
+  await db.query('select ripresa_v1.complete($1, $2, $3, $4)', [lease?.task_id, lease?.epoch, lease?.lease_token, 'null']);
+  expect((await db.query<{ n: number }>('select count(*)::int as n from ripresa.finished'))[0]?.n).toBe(1);
   expect(await c.sizes()).toBe(true);
   const [sample] = c.samples;
   expect(sample?.bytes.tasks).toBeGreaterThan(0);
   expect(sample?.connections).toBeGreaterThan(0);
+  expect(sample?.bytes.finished).toBeGreaterThan(0);
+  expect(Object.keys(sample?.bytes ?? {}).filter((rel) => /_\d+$/.test(rel))).toEqual([]);
+  expect(sample?.history).toMatchObject({ overflowRows: 0, pendingMoves: 0 });
+  expect(sample?.history?.attached).toBeGreaterThan(0);
+  expect(sample?.history?.cap).toBeGreaterThan(0);
 
   const series = (f: (i: number) => number, rel = 'tasks'): SizeSample[] =>
     Array.from({ length: 12 }, (_, i) => ({

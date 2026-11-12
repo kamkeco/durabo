@@ -120,6 +120,19 @@ export interface SizeSample {
   readonly deferrals: number;
   readonly maintenanceErrors: number;
   readonly ledgerBytes: number;
+  /**
+   * E17's history layout (ripresa_v1.history_status() and the cursor's tables): buckets attached and
+   * the cap, the overflow table's rows (to 1,000), buckets due for a maintainer's detach, tasks the
+   * row-delete cursor set aside (retention_deferred) and finished tasks with history still to move.
+   */
+  readonly history?: {
+    readonly attached: number;
+    readonly cap: number;
+    readonly overflowRows: number;
+    readonly due: number;
+    readonly retentionDeferred: number;
+    readonly pendingMoves: number;
+  };
 }
 
 export interface CheckRun {
@@ -330,30 +343,48 @@ export class Checks {
   }
 
   async sizes(): Promise<boolean> {
-    const rows = await this.#db.query<{ relname: string; bytes: string; live: string | null; dead: string | null }>(
-      `select c.relname, pg_total_relation_size(c.oid) as bytes, s.n_live_tup as live, s.n_dead_tup as dead
-         from pg_class c join pg_namespace n on n.oid = c.relnamespace
-         left join pg_stat_user_tables s on s.relid = c.oid
-        where n.nspname = 'ripresa' and c.relkind in ('r', 'p')`,
-    );
-    const [extra] = await this.#db.query<{ connections: number; deferrals: number; errors: number; ledger: string }>(
-      `select (select count(*)::int from pg_stat_activity where datname = current_database()) as connections,
-              (select count(*)::int from ripresa.tick_deferrals) as deferrals,
-              (select count(*)::int from ripresa.maintenance_errors) as errors,
-              pg_total_relation_size('e2e.fx') as ledger`,
-    );
-    const sample: SizeSample = {
-      at: Date.now(),
-      bytes: Object.fromEntries(rows.map((r) => [r.relname, Number(r.bytes)])),
-      dead: Object.fromEntries(rows.map((r) => [r.relname, Number(r.dead ?? 0)])),
-      live: Object.fromEntries(rows.map((r) => [r.relname, Number(r.live ?? 0)])),
-      connections: extra?.connections ?? 0,
-      deferrals: extra?.deferrals ?? 0,
-      maintenanceErrors: extra?.errors ?? 0,
-      ledgerBytes: Number(extra?.ledger ?? 0),
-    };
-    this.samples.push(sample);
-    return true;
+      // E17's history layout: a finished task's row and history live in bucket partitions of
+      // ripresa.finished and of each member's twin, created and dropped with their buckets; each
+      // partition counts toward its tree's root, so the judgement sees ripresa.finished, not a bucket.
+      const rows = await this.#db.query<{ relname: string; bytes: string; live: string | null; dead: string | null }>(
+        `select coalesce(r.relname, c.relname) as relname, sum(pg_total_relation_size(c.oid))::bigint as bytes,
+          sum(s.n_live_tup)::bigint as live, sum(s.n_dead_tup)::bigint as dead
+     from pg_class c join pg_namespace n on n.oid = c.relnamespace
+     left join pg_stat_user_tables s on s.relid = c.oid
+     left join pg_class r on r.oid = pg_partition_root(c.oid)
+    where n.nspname = 'ripresa' and c.relkind in ('r', 'p')
+    group by 1`,
+      );
+      const [extra] = await this.#db.query<{ connections: number; deferrals: number; errors: number; ledger: string; status: Record<string, unknown>; deferred: number; moves: number }>(
+        `select (select count(*)::int from pg_stat_activity where datname = current_database()) as connections,
+          (select count(*)::int from ripresa.tick_deferrals) as deferrals,
+          (select count(*)::int from ripresa.maintenance_errors) as errors,
+          pg_total_relation_size('e2e.fx') as ledger,
+          ripresa_v1.history_status() as status,
+          (select count(*)::int from ripresa.retention_deferred) as deferred,
+          (select count(*)::int from ripresa.history_moves) as moves`,
+      );
+      const status = extra?.status ?? {};
+      const sample: SizeSample = {
+        at: Date.now(),
+        bytes: Object.fromEntries(rows.map((r) => [r.relname, Number(r.bytes)])),
+        dead: Object.fromEntries(rows.map((r) => [r.relname, Number(r.dead ?? 0)])),
+        live: Object.fromEntries(rows.map((r) => [r.relname, Number(r.live ?? 0)])),
+        connections: extra?.connections ?? 0,
+        deferrals: extra?.deferrals ?? 0,
+        maintenanceErrors: extra?.errors ?? 0,
+        ledgerBytes: Number(extra?.ledger ?? 0),
+        history: {
+          attached: Number(status.attached ?? 0),
+          cap: Number(status.cap ?? 0),
+          overflowRows: Number(status.overflow_rows ?? 0),
+          due: Number(status.due_count ?? 0),
+          retentionDeferred: extra?.deferred ?? 0,
+          pendingMoves: extra?.moves ?? 0,
+        },
+      };
+      this.samples.push(sample);
+      return true;
   }
 
   /** The growth judgement over the samples of the steady phase, at the end. */

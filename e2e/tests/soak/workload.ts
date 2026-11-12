@@ -152,14 +152,20 @@ export class Workload {
   readonly #seed: number;
   readonly #rng: Rng;
   readonly #tracked = new Map<string, Tracked>();
-  /** Tasks seen finished, oldest first: retention must delete each. */
-  readonly #finished: { id: string; at: number }[] = [];
+  /**
+   * Tasks seen finished, oldest first: retention must delete each. `cursor`: E17's history layout
+   * routed it to the row-delete cursor (in ripresa.retention_due), else it goes with its bucket.
+   */
+  readonly #finished: { id: string; at: number; cursor: boolean }[] = [];
+  /** The soak queues' own width (ripresa.history_queue_width): a task routed to its bucket goes within it. */
+  #queueWidthMs: number | undefined;
   readonly #drains: DrainWindow[] = [];
   #next = 0;
   #producing = false;
   readonly #loops: Promise<void>[] = [];
   #stop = new AbortController();
   #maxPopulation = 0;
+  #maxLive = 0;
 
   constructor(deps: { db: TestDb; fleet: Fleet; journal: Journal; seed: number }, options: WorkloadOptions) {
     this.#db = deps.db;
@@ -179,8 +185,14 @@ export class Workload {
     return this.#next;
   }
 
+  /** The most tasks the engine held at once, live and finished (both places). */
   get maxPopulation(): number {
     return this.#maxPopulation;
+  }
+
+  /** The most tasks ripresa.tasks (the live ones) held at once. */
+  get maxLive(): number {
+    return this.#maxLive;
   }
 
   /** Starts producing, tracking and the timed events (sends, drains, deploys). */
@@ -224,10 +236,12 @@ export class Workload {
   /**
    * Once every task has finished: their ends judged once more, and retention's deletions waited for,
    * up to `timeoutMs`; a finished task still there past its bound (retention + deleteSlackMs) is a
-   * violation. Returns how many finished tasks retention hasn't deleted yet, within their bound.
+   * violation. Returns how many finished tasks routed to the row-delete cursor it hasn't deleted
+   * yet, within their bound.
    */
   async finalCheck(timeoutMs: number): Promise<number> {
     await this.#pollTracked();
+    // Only the row-delete cursor's tasks are waited for: a task routed to its bucket goes with it.
     const end = Date.now() + timeoutMs;
     while (Date.now() < end && !this.#journal.signal.aborted) {
       if ((await this.#checkDeleted(true, true)) === 0) return 0;
@@ -434,9 +448,15 @@ export class Workload {
          from unnest($1::uuid[]) as u (id) left join lateral ripresa_v1.task(u.id) as t on true`,
       [[...this.#tracked.keys()]],
     );
-    const [{ n }] = (await this.#db.query<{ n: string }>('select count(*) as n from ripresa.tasks')) as [{ n: string }];
-    this.#maxPopulation = Math.max(this.#maxPopulation, Number(n));
+    // E17's history layout: ripresa.tasks holds the live tasks, a finished one is in ripresa.finished
+    // (or the overflow table) until retention's cursor deletes it; the test view reads both places.
+    const [{ live, all }] = (await this.#db.query<{ live: string; all: string }>(
+      'select (select count(*) from ripresa.tasks) as live, (select count(*) from ripresa_test.tasks) as all',
+    )) as [{ live: string; all: string }];
+    this.#maxPopulation = Math.max(this.#maxPopulation, Number(all));
+    this.#maxLive = Math.max(this.#maxLive, Number(live));
     const succeeded: { task: Tracked; keys: string[]; tx: string[] }[] = [];
+    const ended: string[] = [];
     for (const row of rows) {
       const task = this.#tracked.get(row.id);
       if (task === undefined) continue;
@@ -486,9 +506,11 @@ export class Workload {
       }
       this.#journal.count(`outcome:${row.state}`);
       this.#tracked.delete(task.id);
-      this.#finished.push({ id: task.id, at: Date.now() });
+      this.#finished.push({ id: task.id, at: Date.now(), cursor: true });
+      ended.push(task.id);
       if (row.state === 'succeeded') succeeded.push({ task, keys: row.result?.keys ?? [], tx: row.result?.tx ?? [] });
     }
+    if (ended.length > 0) await this.#route(ended);
     if (succeeded.length > 0) await this.#checkEffects(succeeded);
   }
 
@@ -512,31 +534,63 @@ export class Workload {
     }
   }
 
-  /**
-   * Retention deletes every finished task: one seen finished more than retention + deleteSlackMs
-   * ago and still there is a violation. With `quietly`, returns how many seen finished are still
-   * there, without judging; with `strict`, every task seen finished counts, not only those past
-   * their retention.
-   */
-  async #checkDeleted(quietly: boolean, strict = false): Promise<number> {
-    const due = Date.now() - this.#options.retentionMs;
-    const ripe = strict ? this.#finished : this.#finished.filter((f) => f.at <= due);
-    if (ripe.length === 0) return 0;
-    // Through the public read, which finds a finished task wherever the engine keeps it.
-    const rows = await this.#db.query<{ id: string }>(
-      'select u.id::text as id from unnest($1::uuid[]) as u (id) where exists (select 1 from ripresa_v1.task(u.id))',
-      [ripe.map((f) => f.id)],
-    );
-    const present = new Set(rows.map((r) => r.id));
-    const gone = ripe.filter((f) => !present.has(f.id));
-    this.#journal.count('feature:retention-deleted', gone.length);
-    const goneIds = new Set(gone.map((f) => f.id));
-    for (let i = this.#finished.length - 1; i >= 0; i -= 1) if (goneIds.has((this.#finished[i] as { id: string }).id)) this.#finished.splice(i, 1);
-    if (quietly) return present.size;
-    const late = this.#finished.filter((f) => present.has(f.id) && f.at <= due - this.#options.deleteSlackMs);
-    if (late.length > 0) {
-      this.#journal.violate('retention', `${late.length} finished task(s) not deleted ${Math.round((this.#options.retentionMs + this.#options.deleteSlackMs) / 1000)} s after they finished`, late.slice(0, 20));
-    }
-    return present.size;
-  }
+    /**
+       * Retention deletes every finished task (E17's history layout, contract section 8): one the final
+       * transition routed to the row-delete cursor within retention + deleteSlackMs of being seen
+       * finished, one routed to its bucket within its queue's own width more (it goes when its bucket
+       * does). One still there past its bound is a violation. With `quietly`, returns how many seen
+       * finished and routed to the cursor are still there, without judging; with `strict`, every task
+       * seen finished is looked at, not only those past their retention.
+       */
+      async #checkDeleted(quietly: boolean, strict = false): Promise<number> {
+        const now = Date.now();
+        const due = now - this.#options.retentionMs;
+        const ripe = strict ? this.#finished : this.#finished.filter((f) => f.at <= due);
+        if (ripe.length === 0) return 0;
+        // Through the public read, which finds a finished task wherever the engine keeps it.
+        const rows = await this.#db.query<{ id: string }>(
+          'select u.id::text as id from unnest($1::uuid[]) as u (id) where exists (select 1 from ripresa_v1.task(u.id))',
+          [ripe.map((f) => f.id)],
+        );
+        const present = new Set(rows.map((r) => r.id));
+        const gone = ripe.filter((f) => !present.has(f.id));
+        this.#journal.count('feature:retention-deleted', gone.length);
+        for (const f of gone) this.#journal.count(f.cursor ? 'retention:deleted-by-cursor' : 'retention:deleted-with-bucket');
+        const goneIds = new Set(gone.map((f) => f.id));
+        for (let i = this.#finished.length - 1; i >= 0; i -= 1) if (goneIds.has((this.#finished[i] as { id: string }).id)) this.#finished.splice(i, 1);
+        const waiting = this.#finished.filter((f) => f.cursor && present.has(f.id)).length;
+        if (quietly) return waiting;
+        this.#queueWidthMs ??= Number(
+          (await this.#db.query<{ ms: string }>('select (extract(epoch from ripresa.history_queue_width($1)) * 1000)::bigint as ms', [this.#options.retentionMs]))[0]?.ms,
+        );
+        const bound = (f: { cursor: boolean }): number => this.#options.retentionMs + this.#options.deleteSlackMs + (f.cursor ? 0 : this.#queueWidthMs ?? 0);
+        const late = this.#finished.filter((f) => present.has(f.id) && f.at + bound(f) <= now);
+        if (late.length > 0) {
+          this.#journal.violate(
+            'retention',
+            `${late.length} finished task(s) not deleted within their bound (by the cursor: retention + ${Math.round(this.#options.deleteSlackMs / 1000)} s; with their bucket: the queue's own width more)`,
+            late.slice(0, 20),
+          );
+        }
+        return waiting;
+      }
+
+      /**
+       * E17's history layout: a finished task leaves by the row-delete cursor (the final transition put
+       * it in ripresa.retention_due) when its bucket ends more than its queue's own width (a day) after
+       * its expiry, else with its bucket; which one depends on where the run falls in its bucket (two
+       * days wide at the default cap). A task already gone counts as the cursor's.
+       */
+      async #route(ids: string[]): Promise<void> {
+        const rows = await this.#db.query<{ id: string }>(
+          `select u.id::text as id from unnest($1::uuid[]) as u (id)
+        where not exists (select 1 from ripresa.retention_due as d where d.task_id = u.id)
+          and exists (select 1 from ripresa_v1.task(u.id))`,
+          [ids],
+        );
+        const withBucket = new Set(rows.map((r) => r.id));
+        for (const f of this.#finished) if (withBucket.has(f.id)) f.cursor = false;
+        this.#journal.count('retention:with-bucket', withBucket.size);
+        this.#journal.count('retention:by-cursor', ids.length - withBucket.size);
+      }
 }

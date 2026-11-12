@@ -65,6 +65,7 @@ test('a short soak workload without faults: both SDKs run every feature, each ta
       pollMs: 500,
     },
   );
+  let waiting = -1; // finished tasks routed to the cursor and not deleted yet, within their bound
   try {
     await fleet.start();
     workload.start();
@@ -72,7 +73,7 @@ test('a short soak workload without faults: both SDKs run every feature, each ta
     await workload.quiet();
     expect(await workload.settle(90_000), JSON.stringify(workload.unfinishedTasks())).toBe(0);
     await workload.stop();
-    await workload.finalCheck(10_000);
+    waiting = await workload.finalCheck(10_000);
   } finally {
     await workload.stop();
     await fleet.stop();
@@ -90,7 +91,14 @@ test('a short soak workload without faults: both SDKs run every feature, each ta
   expect(journal.get('feature:idempotent-repeat')).toBeGreaterThan(0);
   expect(journal.get('fleet:deploy')).toBeGreaterThan(0);
   expect(journal.get('drain:drained')).toBeGreaterThan(0);
-  expect(journal.get('feature:retention-deleted')).toBeGreaterThan(30);
+  // E17's history layout: each finished task is routed to the row-delete cursor or to its bucket
+  // (by where the run falls in its two-day bucket); every one the cursor has is deleted, or still
+  // within its bound (finalCheck); none of its bucket's goes before the bucket does.
+  const byCursor = journal.get('retention:by-cursor');
+  expect(byCursor + journal.get('retention:with-bucket')).toBeGreaterThan(30);
+  expect(journal.get('retention:deleted-by-cursor') + waiting).toBe(byCursor);
+  expect(journal.get('retention:deleted-with-bucket')).toBe(0);
+  expect(journal.get('feature:retention-deleted')).toBe(journal.get('retention:deleted-by-cursor'));
   expect(journal.get('effects:checked')).toBeGreaterThan(50);
   expect(journal.get('effects:tx-checked')).toBeGreaterThan(0);
 

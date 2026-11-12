@@ -65,8 +65,10 @@ export interface SoakReport {
   readonly engine: { readonly server: string; readonly database: string };
   readonly enqueued: number;
   readonly unfinished: number;
-  /** The most tasks the engine's tasks table held at once. */
+  /** The most tasks the engine held at once, live and finished (both places of E17's layout). */
   readonly maxPopulation: number;
+  /** The most live tasks (ripresa.tasks) at once. */
+  readonly maxLive: number;
   readonly counts: {
     readonly features: Record<string, number>;
     readonly faults: Record<string, number>;
@@ -157,6 +159,7 @@ export async function runSoak(deps: SoakDeps, options: SoakOptions): Promise<Soa
       enqueued: workload.enqueued,
       unfinished: workload.unfinished,
       maxPopulation: workload.maxPopulation,
+      maxLive: workload.maxLive,
       counts: { features: pick('feature:'), faults: pick('fault:'), killPoints: pick('killpoint:'), outcomes: pick('outcome:'), fleet: pick('fleet:'), other },
       expectedErrors: Object.fromEntries(checks.expected),
       checks: runs,
@@ -252,7 +255,7 @@ export function markdown(r: SoakReport): string {
     `- ${r.startedAt} to ${r.endedAt} (${Math.round(r.durationMs / 1000)} s; ${r.options.seconds} s of faults and work, then a quiet period of at most ${r.options.quietSeconds} s); phase ${r.phase}`,
     `- ${r.engine.server.split(' on ')[0]}, database ${r.engine.database}`,
     `- replay: \`${r.replay}\``,
-    `- ${r.enqueued} tasks enqueued by the soak (kids and schedule occurrences besides), ${r.unfinished} unfinished; at most ${r.maxPopulation} tasks in the engine's table at once`,
+    `- ${r.enqueued} tasks enqueued by the soak (kids and schedule occurrences besides), ${r.unfinished} unfinished; at most ${r.maxPopulation} tasks in the engine at once, live and finished (${r.maxLive} live in ripresa.tasks)`,
     ...(r.kept === undefined ? [] : [`- **database kept for inspection: ${r.kept.database}** (${r.kept.url}); drop it when done`]),
     '',
     '## Violations',
@@ -293,6 +296,7 @@ export function markdown(r: SoakReport): string {
       : [
           `${r.sizes.length} samples; connections ${first.connections} to ${last.connections} (most ${Math.max(...r.sizes.map((s) => s.connections))}), deferrals at most ${Math.max(...r.sizes.map((s) => s.deferrals))}, maintenance errors ${last.maintenanceErrors}, ledger ${mb(last.ledgerBytes)}.`,
           '',
+          ...history(r.sizes),
           '| table | first | last | largest | dead tuples, most |',
           '|---|---:|---:|---:|---:|',
           ...biggest.map(([rel, b]) => `| ${rel} | ${mb(first.bytes[rel] ?? 0)} | ${mb(b)} | ${mb(Math.max(...r.sizes.map((s) => s.bytes[rel] ?? 0)))} | ${Math.max(...r.sizes.map((s) => s.dead[rel] ?? 0))} |`),
@@ -314,3 +318,14 @@ export function markdown(r: SoakReport): string {
 }
 
 export { EXPECTED_ERRORS };
+/** The history layout's line of the sizes section (E17): buckets, the overflow table, the cursor's set-asides, moves. */
+function history(sizes: readonly SizeSample[]): string[] {
+  const h = sizes.flatMap((s) => (s.history === undefined ? [] : [s.history]));
+  const last = h.at(-1);
+  if (last === undefined) return [];
+  const most = (f: (x: NonNullable<SizeSample['history']>) => number): number => Math.max(...h.map(f));
+  return [
+    `History layout: buckets attached at most ${most((x) => x.attached)} (cap ${last.cap}), due for a detach at most ${most((x) => x.due)}, overflow rows at most ${most((x) => x.overflowRows)}, tasks the retention cursor set aside at most ${most((x) => x.retentionDeferred)} (${last.retentionDeferred} at the end), finished tasks with history to move at most ${most((x) => x.pendingMoves)}. Partitions count toward their table (ripresa.finished, the twins).`,
+    '',
+  ];
+}

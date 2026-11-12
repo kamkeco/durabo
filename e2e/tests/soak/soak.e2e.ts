@@ -88,6 +88,10 @@ test('a short soak writes its report: the seed, counts by feature, fault and out
   }
   expect(report.sizes.length).toBeGreaterThan(5);
   expect(report.maxPopulation).toBeGreaterThan(0);
+  // E17's layout: live and finished tasks over both places, the live ones among them.
+  expect(report.maxLive).toBeGreaterThan(0);
+  expect(report.maxPopulation).toBeGreaterThanOrEqual(report.maxLive);
+  expect(report.sizes.at(-1)?.history?.cap).toBeGreaterThan(0);
   const json = JSON.parse(readFileSync(join(outDir, 'report.json'), 'utf8')) as { seed: number; ok: boolean };
   expect(json).toMatchObject({ seed: 918273, ok: true });
   const md = readFileSync(join(outDir, 'report.md'), 'utf8');
