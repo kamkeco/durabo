@@ -23,7 +23,8 @@
         "transactions/lost-commit-answer": "E08: main's TypeScript SDK has no ctx.transaction (TypeScript round 10's, paused until 1.1)",
         "transactions/values-stay-out-of-logs": "E08: main's TypeScript SDK has no ctx.transaction (TypeScript round 10's, paused until 1.1)",
         "replay/no-seq-after-handler-cancel": "contract section 6, item 19(c): a TypeScript handler can't cancel a durable call while it runs (ctx.step takes no signal of the handler's own), so it has no cancellation of its own to make (round 10, item 4)",
-        "fencing/late-claim-reply-dropped": "contract section 6, item 5: the SDK's client-side query timeout (0.9 × lease / 3, conn.ts workerLimits) gives up on a claim held longer and claims again at once, so a held claim can't reach it more than half a lease after it was sent; its guard (worker.ts #late) is for a reply processed late, which a blocked event loop would make (round 10, item 4)"
+        "fencing/late-claim-reply-dropped": "contract section 6, item 5: the SDK's client-side query timeout (0.9 × lease / 3, conn.ts workerLimits) gives up on a claim held longer and claims again at once, so a held claim can't reach it more than half a lease after it was sent; its guard (worker.ts #late) is for a reply processed late, which a blocked event loop would make (round 10, item 4)",
+        "agents/budget-crash-charged": "E22: the SDK has no agent API with budgets yet (agents.md 2.10, Python P1; STATUS, E22's SDK side ships in 1.1)"
       },
       "known": [
         {
@@ -110,7 +111,9 @@
       "duration_unit": "s",
       "sdk": "sdk/python/pyproject.toml",
       "known": [],
-      "pending": {}
+      "pending": {
+        "agents/budget-crash-charged": "E22: the SDK has no agent API with budgets yet (agents.md 2.10, Python P1; STATUS, E22's SDK side ships in 1.1)"
+      }
     }
   ]
 }
