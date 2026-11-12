@@ -7,6 +7,32 @@
 // RIPRESA_E2E_KEEP_DB=1 keeps each test's database after the test, for inspection; the stale
 // cleanup drops it after STALE_AFTER_MS.
 //
+
+// Test-only views over both places of the history layout (E17, L2): ripresa_test.tasks (every task,
+// live or finished, with its place: active, bucket or overflow) and one view per history member
+// (ripresa_test.checkpoints, ...: live and finished rows), so tests and the invariant catalog read a
+// finished task as before. Never read by the engine. Nothing on an engine without ripresa.finished.
+export const TEST_VIEWS = `do $test_views$
+declare
+  v_cols text;
+  v_m record;
+begin
+  if to_regclass('ripresa.finished') is null then
+    return;
+  end if;
+  create schema if not exists ripresa_test;
+  v_cols := (select string_agg(format('%I', a.attname), ', ' order by a.attnum) from pg_catalog.pg_attribute as a
+             where a.attrelid = 'ripresa.tasks'::regclass and a.attnum > 0 and not a.attisdropped);
+  execute format('create or replace view ripresa_test.tasks as select %1$s, ''active''::text as place from ripresa.tasks '
+    || 'union all select %1$s, ''bucket'' from ripresa.finished union all select %1$s, ''overflow'' from ripresa.finished_overflow', v_cols);
+  for v_m in select h.live, h.twin, c.relname from ripresa.history_tables as h join pg_catalog.pg_class as c on c.oid = h.live loop
+    v_cols := (select string_agg(format('%I', a.attname), ', ' order by a.attnum) from pg_catalog.pg_attribute as a
+               where a.attrelid = v_m.live and a.attnum > 0 and not a.attisdropped);
+    execute format('create or replace view ripresa_test.%1$I as select %2$s, false as finished from %3$s union all select %2$s, true from %4$s',
+      v_m.relname, v_cols, v_m.live, v_m.twin);
+  end loop;
+end $test_views$`;
+
 // RIPRESA_E2E_ISOLATION='repeatable read' or 'serializable' sets each test database's
 // default_transaction_isolation, so every connection to it, SDK workers' and the test's own, runs
 // its transactions at that level unless it chooses one (contract section 3, "Snapshots": the
@@ -208,6 +234,7 @@ export async function installEngine(url: string, sql: EngineSql = engineSql()): 
         throw new Error(`sql/ripresa/${file.name}${at}: ${err.message}`);
       }
     }
+    await client.query(TEST_VIEWS);
     await client.query('commit');
   } catch (error) {
     await client.query('rollback').catch(() => {});
@@ -520,8 +547,13 @@ const TEST_DB = /^t_(\d{13})_[0-9a-f]+$/;
 const TEMPLATE_DB = /^ripresa_tpl_[0-9a-f]+$/;
 const CLEANUP_LOCK = 'ripresa-e2e-cleanup';
 
-export function templateName(sql: EngineSql = engineSql()): string {
-  return `ripresa_tpl_${sql.hash}`;
+/**
+ * The template's name: the engine's source hash (sql/ripresa) together with the test views' SQL
+ * (TEST_VIEWS, installed into every template), so a change to the views alone builds new templates.
+ */
+export function templateName(sql: EngineSql = engineSql(), views: string = TEST_VIEWS): string {
+  const digest = createHash('sha256').update(`${sql.hash}\0${views}\0`).digest('hex').slice(0, 16);
+  return `ripresa_tpl_${digest}`;
 }
 
 function lastUsed(note: string | null): number | undefined {

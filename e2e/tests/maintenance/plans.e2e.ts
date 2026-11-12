@@ -40,8 +40,24 @@ async function tasks(s: pg.Client, series: number, n: number, columns: Record<st
     root_id: id(series, 'g'),
     ...columns,
   };
-  await s.query(`insert into ripresa.tasks (${Object.keys(all).join(', ')})
-                 select ${Object.values(all).join(', ')} from generate_series(1, ${n}) as g`);
+  if (!/^'(succeeded|failed|cancelled)'$/.test(all.state ?? '')) {
+    await s.query(`insert into ripresa.tasks (${Object.keys(all).join(', ')})
+                   select ${Object.values(all).join(', ')} from generate_series(1, ${n}) as g`);
+    return;
+  }
+  // A finished task is in the finished tables (E17, L2): here the overflow table, where a final
+  // transition puts it when no bucket is open for its expire_at, with its row-delete cursor entry.
+  await s.query(`with f as (
+                   insert into ripresa.finished_overflow (${Object.keys(all).join(', ')}, bucket_at, row_delete)
+                   select ${Object.values(all).join(', ')}, ${all.expire_at ?? AT}, true from generate_series(1, ${n}) as g
+                   returning id, expire_at)
+                 insert into ripresa.retention_due (expire_at, task_id) select f.expire_at, f.id from f`);
+}
+
+/** The row-delete cursor's retention deferrals (E17, 430): rows from to to of a series, due at `at` (SQL). */
+async function deferRetention(s: pg.Client, series: number, from: number, to: number, at: string): Promise<void> {
+  await s.query(`insert into ripresa.retention_deferred (task_id, recheck_at)
+                 select ${id(series, 'g')}, ${at} from generate_series(${from}, ${to}) as g`);
 }
 
 /** Running tasks' columns, claimed ten minutes ago. */
@@ -90,8 +106,12 @@ async function growBase(s: pg.Client): Promise<void> {
                  select 'q', 'later-' || g, ${id(12, 'g')}, ${AT} - interval '1 day', ${AT} + interval '1 day'
                  from generate_series(1, 1000) as g`);
   // Every job has 1,500 rows set aside for an hour, so a statement that reads all of a job's
-  // deferrals reads more rows than the guard allows.
-  for (const job of [1, 2, 3, 4]) await defer(s, job, 1, 1, 1500, `${AT} + interval '1 hour'`);
+  // deferrals reads more rows than the guard allows; retention's are the row-delete cursor's (E17).
+  for (const job of [1, 2, 3]) await defer(s, job, 1, 1, 1500, `${AT} + interval '1 hour'`);
+  await deferRetention(s, 1, 1, 1500, `${AT} + interval '1 hour'`);
+  // A retention fence settled at the test's now (E17, 430: the publication and the seal's barrier
+  // are layout/cursor.e2e.ts's), so the cursor reaches every finished task already due.
+  await s.query(`update ripresa.retention_cursor set published_fence = ${AT}, settled_fence = ${AT}`);
 }
 
 /** Autovacuum off on every table of the engine, so their statistics stay as the test took them. */
@@ -174,6 +194,8 @@ async function growDue(s: pg.Client): Promise<void> {
                  from generate_series(1, 2050) as g`);
   // The cascade: a finished parent with 30 children, 20 queued cancellations, 10 abandoned rows.
   await tasks(s, 17, 1, { state: "'succeeded'", epoch: '1', finished_at: `${AT} - interval '1 minute'`, expire_at: `${AT} + interval '7 days'`, result: "'{}'", cascade_pending: 'true' });
+  // A finished parent with its cascade pending has its side row (E17, 070: final_parents).
+  await s.query(`insert into ripresa.final_parents (task_id, finished_at) values (${id(17, '1')}, ${AT} - interval '1 minute')`);
   await tasks(s, 18, 30, { parent_id: id(17, '1'), root_id: id(17, '1') });
   await tasks(s, 19, 20);
   await s.query(`insert into ripresa.cancel_queue (task_id, reason, owner_id, queued_at)
@@ -204,9 +226,10 @@ async function growDue(s: pg.Client): Promise<void> {
   for (const job of [10, 11]) await defer(s, job, 1, 1, 1500, `${AT} + interval '1 hour'`);
   // Deferred rows due again, so every job's batch of them runs: 10 of retention's candidates, 10
   // tasks the cascade has no work for, and for every job 10 tasks gone.
-  await defer(s, 4, 8, 41, 50, `${AT} - interval '1 second'`);
+  await deferRetention(s, 8, 41, 50, `${AT} - interval '1 second'`);
   await defer(s, 11, 1, 1501, 1510, `${AT} - interval '1 second'`);
-  for (const job of [1, 2, 3, 4, 10, 11]) await defer(s, job, 9, 1, 10, `${AT} - interval '1 second'`);
+  for (const job of [1, 2, 3, 10, 11]) await defer(s, job, 9, 1, 10, `${AT} - interval '1 second'`);
+  await deferRetention(s, 9, 1, 10, `${AT} - interval '1 second'`);
   // Schedules: 1,000, of which 5 are due, and 995 of the others parked until later.
   await s.query(`select * from ripresa_v1.put_schedule('template', '{"every_ms": 1000, "queue": "q", "task": "job"}')`);
   await s.query(
@@ -226,7 +249,7 @@ async function growDue(s: pg.Client): Promise<void> {
 
 async function vacuum(s: pg.Client): Promise<void> {
   await s.query(
-    'vacuum analyze ripresa.tasks, ripresa.leases, ripresa.attempts, ripresa.checkpoints, ripresa.idempotency_keys, ripresa.tick_deferrals',
+    'vacuum analyze ripresa.tasks, ripresa.leases, ripresa.attempts, ripresa.checkpoints, ripresa.idempotency_keys, ripresa.tick_deferrals, ripresa.finished_overflow, ripresa.retention_due, ripresa.retention_deferred',
   );
 }
 
@@ -337,9 +360,10 @@ test.describe("tick's jobs plan every statement as index probes over grown table
     await s.query(`update ripresa.idempotency_keys set expires_at = ${AT} - interval '1 hour' where key like 'gone-%'`);
     await defer(s, 1, 7, 591, 600, `${AT} - interval '1 second'`);
     await defer(s, 1, 7, 581, 590, `${AT} + interval '1 hour'`);
-    await defer(s, 4, 8, 141, 150, `${AT} - interval '1 second'`);
-    await defer(s, 4, 8, 131, 140, `${AT} + interval '1 hour'`);
-    for (const job of [1, 4]) await defer(s, job, 9, 1, 10, `${AT} - interval '1 second'`);
+    await deferRetention(s, 8, 141, 150, `${AT} - interval '1 second'`);
+    await deferRetention(s, 8, 131, 140, `${AT} + interval '1 hour'`);
+    await defer(s, 1, 9, 1, 10, `${AT} - interval '1 second'`);
+    await deferRetention(s, 9, 1, 10, `${AT} - interval '1 second'`);
     await vacuum(s);
 
     const { promote, retention } = await tickReport(db);
@@ -354,7 +378,7 @@ test.describe("tick's jobs plan every statement as index probes over grown table
       history: 760,
       keys_expired: 50,
     });
-    const statements = ['update ripresa.tasks as t set state = \'ready\'', 'delete from ripresa.checkpoints', 'delete from ripresa.idempotency_keys'];
+    const statements = ['update ripresa.tasks as t set state = \'ready\'', 'delete from ripresa.checkpoints', 'delete from ripresa.idempotency_keys', 'delete from ripresa.finished_overflow'];
     expect(ran(plans, statements)).toEqual(Object.fromEntries(statements.map((f) => [f, true])));
     expect(planProblems(plans)).toEqual([]);
   });
@@ -381,10 +405,13 @@ test.describe("tick's jobs plan every statement as index probes over grown table
         await growBase(s);
         await growDue(s);
         await tasks(s, 31, 20_000, { state: "'succeeded'", epoch: '1', finished_at: `${AT} - interval '8 days'`, expire_at: `${AT} - interval '1 day'`, result: "'{}'" });
-        for (const job of [1, 2, 3, 4, 10, 11]) await defer(s, job, 31, 1, 5000, `${AT} - interval '1 minute'`);
+        for (const job of [1, 2, 3, 10, 11]) await defer(s, job, 31, 1, 5000, `${AT} - interval '1 minute'`);
+        await deferRetention(s, 31, 1, 5000, `${AT} - interval '1 minute'`);
         await s.query('analyze');
         await s.query(`delete from ripresa.tick_deferrals where task_id = any (${ids(31, 1, 5000)})`);
-        await s.query(`delete from ripresa.tasks where id = any (${ids(31, 1, 20_000)})`);
+        await s.query(`delete from ripresa.retention_deferred where task_id = any (${ids(31, 1, 5000)})`);
+        await s.query(`delete from ripresa.retention_due where task_id = any (${ids(31, 1, 20_000)})`);
+        await s.query(`delete from ripresa.finished_overflow where id = any (${ids(31, 1, 20_000)})`);
       }
       const report = await tickReport(db);
       const plans = await tickPlans(db);

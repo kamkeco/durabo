@@ -4,10 +4,10 @@
 import pg from 'pg';
 
 import { expect, test } from '../../fixtures/index.ts';
-import { loadSignatures } from './harness/calls.ts';
+import { loadSignatures, parseCalls, type Signature, type Signatures } from './harness/calls.ts';
 import { canonical, type JsonObject } from './harness/json.ts';
 import { buildTraces } from './harness/trace.ts';
-import { RecordingProxy } from './harness/wire.ts';
+import { RecordingProxy, type WireCall } from './harness/wire.ts';
 
 const WORKER = '00000000-0000-4000-8000-0000000000b1';
 
@@ -61,5 +61,26 @@ test("conformance normalization: a replayed sleep's time is left out within a ru
   } finally {
     await client.end().catch(() => {});
     await recording.close();
+  }
+});
+
+test('conformance calls: a producer send is parsed against the producer overload whatever order the catalog lists the overloads in', () => {
+  // On PostgreSQL 18 the catalog listed the lease-owned send (eight parameters) before the producer's
+  // (three), and the parser named a producer send's arguments after the lease-owned one, so the
+  // trace saw a forged lease (the history layout's trial, PostgreSQL 18, five waits scenarios).
+  const producer: Signature = { fn: 'send', params: [{ name: 'p_target', type: 'jsonb' }, { name: 'p_topic', type: 'text' }, { name: 'p_payload', type: 'jsonb' }] };
+  const owned: Signature = {
+    fn: 'send',
+    params: ['p_task_id', 'p_epoch', 'p_lease_token', 'p_seq', 'p_name', 'p_target', 'p_topic', 'p_payload'].map((name) => ({ name, type: 'text' })),
+  };
+  const recorded = (sql: string, params: string[]): WireCall => ({ n: 0, conn: 0, app: '', sql, params, results: [], done: true });
+  for (const order of [[producer, owned], [owned, producer]]) {
+    const signatures: Signatures = new Map([['send', order]]);
+    const [byProducer] = parseCalls(recorded('select * from ripresa_v1.send($1, $2, $3)', ['{"task_id": "x"}', 'orders', '1']), signatures);
+    expect([...byProducer!.args.keys()]).toEqual(['p_target', 'p_topic', 'p_payload']);
+    const [lease] = parseCalls(recorded('select * from ripresa_v1.send($1, $2, $3, $4, $5, $6, $7, $8)', ['a', '1', 'b', '0', 'n', '{}', 't', '1']), signatures);
+    expect([...lease!.args.keys()]).toEqual(owned.params.map((p) => p.name));
+    const [named] = parseCalls(recorded('select * from ripresa_v1.send(p_target => $1, p_topic => $2, p_payload => $3)', ['{}', 't', '1']), signatures);
+    expect(named!.args.get('p_target')?.type).toBe('jsonb');
   }
 });

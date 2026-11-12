@@ -107,7 +107,7 @@ test.describe('python sdk: schedules declared in code (E10)', () => {
     };
     const owner = async (): Promise<number> => Number((await db.one<{ changes: string }>('select changes from ripresa.schedule_owners where owner = $1', [OWNER])).changes);
     expect(await declared(python, 'v2')).toEqual({ sch_a: 'created', sch_b: 'created', sch_d: 'created' });
-    const tasks = await db.query('select id from ripresa.tasks');
+    const tasks = await db.query('select id from ripresa_test.tasks order by id');
     for (const facade of [[], ['sync']]) {
       const [before, changes] = [await everyRow(), await owner()];
       expect(await declared(python, 'v2', ...facade)).toEqual({ sch_a: 'unchanged', sch_b: 'unchanged', sch_d: 'unchanged' });
@@ -115,7 +115,7 @@ test.describe('python sdk: schedules declared in code (E10)', () => {
       expect([...after.keys()].filter((t) => JSON.stringify(after.get(t)) !== JSON.stringify(before.get(t))), facade.join()).toEqual(['ripresa.schedule_owners']);
       expect(await owner()).toBe(changes + 1);
     }
-    expect(await db.query('select id from ripresa.tasks')).toEqual(tasks);
+    expect(await db.query('select id from ripresa_test.tasks order by id')).toEqual(tasks);
   });
 
   test('a worker reconciles before its first claim, and the occurrences tick creates run as its tasks', { timeout: 120_000 }, async ({ db, python }) => {
@@ -125,7 +125,7 @@ test.describe('python sdk: schedules declared in code (E10)', () => {
     const log = run.process.output();
     expect(log.indexOf("schedule 'sch_fast' created")).toBeGreaterThan(-1);
     expect(log.indexOf("schedule 'sch_fast' created")).toBeLessThan(log.search(/worker \S+ started/));
-    const fired = await db.query<{ n: string }>("select count(*) as n from ripresa.tasks where queue = 'sch' and headers ->> 'ripresa-schedule' = 'sch_fast'");
+    const fired = await db.query<{ n: string }>("select count(*) as n from ripresa_test.tasks where queue = 'sch' and headers ->> 'ripresa-schedule' = 'sch_fast'");
     expect(Number(fired[0]?.n)).toBeGreaterThanOrEqual(1);
   });
 

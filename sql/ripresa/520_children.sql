@@ -233,8 +233,15 @@ begin
   end if;
   -- Only the caller's own children wake it: their final transition looks at their parent. A child
   -- retention deleted after an earlier wait of this task recorded it still counts, as recorded.
+  -- Each child over both places (E17, P1, Read): live, else finished, else in the overflow table.
   select c.id into v_stranger
-  from unnest(p_children) as c(id) left join ripresa.tasks as t on t.id = c.id
+  from unnest(p_children) as c(id)
+  left join lateral (
+    select x.* from (
+      select t.id, t.parent_id from ripresa.tasks as t where t.id = c.id
+      union all select t.id, t.parent_id from ripresa.finished as t where t.id = c.id
+      union all select t.id, t.parent_id from ripresa.finished_overflow as t where t.id = c.id
+    ) as x limit 1) as t on true
   where t.parent_id is distinct from p_task_id
     and not (t.id is null and exists (select 1 from ripresa.wait_results as r
                                       where r.child_id = c.id and r.task_id = p_task_id))
@@ -300,10 +307,18 @@ as $$
 begin
   perform ripresa.check_seq(p_seq);
   perform ripresa.check_int('limit', p_limit, 1, 1000);
+  -- Over both places (E17, P1, Read): a finished task's rows are in its bucket's twin, or still
+  -- live while its move left them pending (or it is in the overflow table); a row is in one place.
   return query
-    select r.idx, r.child_id, r.state, r.result, r.error
-    from ripresa.wait_results as r
-    where r.task_id = p_task_id and r.seq = p_seq and r.idx > coalesce(p_after_idx, -1)
+    select r.idx, r.child_id, r.state, r.result, r.error from (
+      select r.idx, r.child_id, r.state, r.result, r.error
+      from ripresa.wait_results as r
+      where r.task_id = p_task_id and r.seq = p_seq and r.idx > coalesce(p_after_idx, -1)
+      union all
+      select r.idx, r.child_id, r.state, r.result, r.error
+      from ripresa.finished_wait_results as r
+      where r.task_id = p_task_id and r.seq = p_seq and r.idx > coalesce(p_after_idx, -1)
+    ) as r
     order by r.idx
     limit p_limit;
 end $$;

@@ -73,14 +73,14 @@ test.describe("tick's E06 jobs on the runner", () => {
     expect(t.report.cascade).toMatchObject({ cancel_requested: 1, cancelled: 1, errors: 0, quarantined: 0 });
     // The request is whole, so the CHECK holds: the cascade's time, read after its locks, and the
     // lease in force then.
-    expect(await e.one('select state, cancel_requested, cancel_requested_at, cancel_lease_ms from ripresa.tasks where id = $1', [running])).toEqual({
+    expect(await e.one('select state, cancel_requested, cancel_requested_at, cancel_lease_ms from ripresa_test.tasks where id = $1', [running])).toEqual({
       state: 'running',
       cancel_requested: true,
       cancel_requested_at: at(1_000),
       cancel_lease_ms: 30_000,
     });
     // The waiting one is cancelled at once, its wait resolved as cancelled.
-    expect(await e.one('select state from ripresa.tasks where id = $1', [waiting])).toEqual({ state: 'cancelled' });
+    expect(await e.one('select state from ripresa_test.tasks where id = $1', [waiting])).toEqual({ state: 'cancelled' });
     expect(await checkpointAt(e, waiting, 0)).toMatchObject({ value: { outcome: 'cancelled' } });
     // The running child hears of it at its next renewal; tick cancels it one lease after the
     // request, however far renewals moved the lease.
@@ -89,7 +89,7 @@ test.describe("tick's E06 jobs on the runner", () => {
     expect((await e.tick(60_000)).report.running).toMatchObject({ processed: 0 });
     await e.advance(1);
     expect((await e.tick(60_000)).report.running).toMatchObject({ cancelled: 1 });
-    expect(await e.one('select state from ripresa.tasks where id = $1', [running])).toEqual({ state: 'cancelled' });
+    expect(await e.one('select state from ripresa_test.tasks where id = $1', [running])).toEqual({ state: 'cancelled' });
   });
 
   test('a job another caller holds is skipped, and its report still says when its work falls due', async ({ db, sessions }) => {
@@ -225,7 +225,7 @@ test.describe("tick's E06 jobs on the runner", () => {
         `select count(*) filter (where state = 'scheduled')::int as scheduled,
                 count(*) filter (where state = 'waiting')::int as waiting,
                 count(*) filter (where parent_id = $1 and state <> 'cancelled')::int as open
-         from ripresa.tasks`,
+         from ripresa_test.tasks`,
         [parent],
       );
       if (left.scheduled + left.waiting + left.open === 0) break;
@@ -235,7 +235,7 @@ test.describe("tick's E06 jobs on the runner", () => {
         `select count(*) filter (where queue = 'q' and state = 'ready')::int as promoted,
                 count(*) filter (where queue = 'q' and state = 'quarantined')::int as bad,
                 count(*) filter (where queue = 'w' and state = 'quarantined')::int as timeouts
-         from ripresa.tasks`,
+         from ripresa_test.tasks`,
       ),
     ).toEqual({ promoted: 980, bad: 20, timeouts: 20 });
   });
@@ -441,7 +441,7 @@ test.describe("tick's E06 jobs on the runner", () => {
       const t = await e.tick(1);
       ticks++;
       expect(t.report.cascade).toMatchObject({ errors: 0, quarantined: 0 });
-      const done = await e.one<{ n: number }>("select count(*)::int as n from ripresa.tasks where id = any ($1::uuid[]) and state = 'cancelled'", [
+      const done = await e.one<{ n: number }>("select count(*)::int as n from ripresa_test.tasks where id = any ($1::uuid[]) and state = 'cancelled'", [
         [lastQueued, lastAbandoned],
       ]);
       if (done.n === 2) break;

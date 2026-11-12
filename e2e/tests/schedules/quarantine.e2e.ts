@@ -153,9 +153,9 @@ test.describe('a schedule that cannot be fired', () => {
     const { v } = await s.e.one<{ v: number }>("select current_setting('server_version_num')::int as v");
     let fired = 0;
     let parked = 0;
-    // With every job of tick_jobs() after it (deadlines, waits, cascade, flow, retention), the job
-    // gets 28 scopes a call and parks 6 schedules: 11 calls.
-    for (let call = 1; call <= 15 && fired < 40; call += 1) {
+    // With every job of tick_jobs() after it (deadlines, waits, cascade, flow, history, retention,
+    // buckets), the job gets 20 scopes a call and parks 4 schedules: 15 calls, and a 16th fires.
+    for (let call = 1; call <= 20 && fired < 40; call += 1) {
       await s.e.query('begin');
       const { report } = await s.e.tick(60_000);
       // Every block counted (48 a call here), and the backend's subtransaction cache never overflows.

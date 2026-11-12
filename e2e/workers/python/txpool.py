@@ -96,7 +96,7 @@ async def round_of(db: psycopg.AsyncConnection[Any], n: int) -> list[int]:
     deadline = time.monotonic() + 30.0
     while True:
         cur = await db.execute(
-            "select state, result, error->>'type' from ripresa.tasks where id = any(%s) order by id", (ids,)
+            "select state, result, error->>'type' from ripresa_test.tasks where id = any(%s) order by id", (ids,)
         )
         rows = await cur.fetchall()
         if all(r[0] in TERMINAL for r in rows) or time.monotonic() > deadline:

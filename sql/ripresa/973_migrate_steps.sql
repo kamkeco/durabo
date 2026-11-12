@@ -422,6 +422,14 @@ begin
     end if;
     perform set_config('ripresa.step', '', true);
   end if;
+  -- A column the statement added to a live table of the history layout reaches its finished twin
+  -- and the move's statements in the same commit (E17: a task finishing after the step moves whole),
+  -- and a ripresa_v1 function it created starts with the move's marker empty (P1, S2), as 990 does
+  -- for an install: each a no-op when nothing lacks it.
+  if ripresa.history_mirror_due() then
+    perform ripresa.history_mirror();
+  end if;
+  perform ripresa.history_reset_entries();
   -- Whatever the report says, a batch's again included, the privileges it commits with are the role
   -- map's (Astra's E17 B2); an again report checks first whether its transaction may have changed
   -- them (migration_grants_touched).

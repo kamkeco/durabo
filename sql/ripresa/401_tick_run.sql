@@ -44,7 +44,12 @@ create type ripresa.tick_run as (
   batches int,
   split int,
   oldest timestamptz,      -- the due time of the oldest due item found
-  more boolean             -- stopped on a budget with work left
+  more boolean,            -- stopped on a budget with work left
+  -- What the job reserved for the move of each of the batch's ids, should its transition end it
+  -- final (rule f; tick_prefix, 400_tick.sql): n >= 0, n rows to move its history; n < 0, its
+  -- history kept pending, -n - 1 rows (history_move_out, 070_history.sql). Null: none, so a move
+  -- in the batch keeps all its history pending.
+  moves int[]
 );
 
 create function ripresa.tick_start(
@@ -57,7 +62,7 @@ declare
 begin
   v_run := row(p_job, p_name, greatest(coalesce(p_budget, 0), 0), 0, p_quarantines, p_now,
     clock_timestamp(), null, '{}', '{}', null, null, null, null, false, false, p_counts, '{}', 0, 0, 0,
-    0, 0, 0, null, false);
+    0, 0, 0, null, false, null);
   return v_run;
 end $$;
 
@@ -79,6 +84,8 @@ declare
   v_found int;
 begin
   p_run.ids := coalesce(p_ids, '{}');
+  -- The caller sets the batch's reservations after this (tick_prefix's o_moves), when it has any.
+  p_run.moves := null;
   p_run.todo := case when v_n > 0 then array[1, v_n] else '{}' end;
   p_run.bad_lo := null;
   p_run.bad_hi := null;
@@ -157,6 +164,15 @@ begin
   p_run.todo := p_run.todo[1:v_n - 2];
   p_run.lo := v_lo;
   p_run.hi := v_hi;
+  -- The moves the slice's statement may make write no more than the job reserved for its rows
+  -- (rule f; history_move_out, 070_history.sql). Set outside the slice's scope, so a slice that
+  -- raises and is halved starts each half with that half's reservation again.
+  perform set_config('ripresa.move_allowance', coalesce((
+    select sum(case when p_run.moves[g] >= 0 then p_run.moves[g] else -p_run.moves[g] - 1 end)
+    from generate_series(v_lo, v_hi) as g), 0)::text, true);
+  perform set_config('ripresa.move_hold', coalesce((
+    select string_agg(p_run.ids[g]::text, ',') from generate_series(v_lo, v_hi) as g
+    where p_run.moves[g] < 0), ''), true);
   p_run.used := p_run.used + 1;
   p_run.batches := p_run.batches + 1;
   return p_run;
@@ -239,6 +255,9 @@ returns jsonb
 language plpgsql volatile
 as $$
 begin
+  -- The job's slices are over: a final transition later in the transaction moves under its bound alone.
+  perform set_config('ripresa.move_allowance', '', true);
+  perform set_config('ripresa.move_hold', '', true);
   return jsonb_build_object(
     'processed', (select coalesce(sum(c.value::int), 0) from jsonb_each_text(p_run.counts) as c),
     'quarantined', p_run.quarantined, 'errors', p_run.errors, 'locked', p_run.locked,

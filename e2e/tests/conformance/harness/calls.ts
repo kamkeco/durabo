@@ -20,7 +20,8 @@ export async function loadSignatures(client: pg.Client | pg.Pool): Promise<Signa
     select p.proname as fn, p.proargnames as names, p.proargmodes::text[] as modes,
            array(select format_type(t, null) from unnest(p.proargtypes::oid[]) as t) as types
     from pg_proc as p join pg_namespace as n on n.oid = p.pronamespace
-    where n.nspname = 'ripresa_v1'`);
+          where n.nspname = 'ripresa_v1'
+      order by p.proname, p.pronargs, p.oid`);
   const out: Signatures = new Map();
   for (const row of rows) {
     const names = (row.names ?? []).filter((_, k) => row.modes === null || ['i', 'b', 'v'].includes(row.modes[k]!));
@@ -173,7 +174,7 @@ export function parseCalls(call: WireCall, signatures: Signatures): ParsedCall[]
     const fn = m[1]!.toLowerCase();
     const { args, end } = splitArgs(sql, i + m[0].length);
     const candidates = signatures.get(fn) ?? [];
-    const signature = candidates.find((s) => s.params.length >= args.length) ?? candidates[0];
+    const signature = overload(candidates, args);
     const named = new Map<string, { type: string; value: ArgText }>();
     args.forEach((arg, k) => {
       const nm = /^([a-z_][a-z0-9_]*)\s*(=>|:=)\s*([\s\S]*)$/i.exec(arg);
@@ -185,4 +186,19 @@ export function parseCalls(call: WireCall, signatures: Signatures): ParsedCall[]
     i = end;
   }
   return out;
+}
+/**
+ * The overload a call means. A named argument picks the signature that has it; otherwise the one
+ * with the fewest parameters that take every argument given, as PostgreSQL resolves a call by arity
+ * before types here: `send($1, $2, $3)` is the producer's send, not the lease-owned send of eight,
+ * whatever order the catalog lists them in (it differs across PostgreSQL versions and plans).
+ */
+export function overload(candidates: readonly Signature[], args: readonly string[]): Signature | undefined {
+  const names = args
+    .map((arg) => /^([a-z_][a-z0-9_]*)\s*(=>|:=)/i.exec(arg)?.[1]?.toLowerCase())
+    .filter((name): name is string => name !== undefined);
+  const fitting = candidates
+    .filter((s) => s.params.length >= args.length && names.every((name) => s.params.some((p) => p.name === name)))
+    .sort((a, b) => a.params.length - b.params.length);
+  return fitting[0] ?? candidates.find((s) => s.params.length >= args.length) ?? candidates[0];
 }

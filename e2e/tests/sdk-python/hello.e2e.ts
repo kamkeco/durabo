@@ -91,7 +91,7 @@ test.describe('python sdk: hello', () => {
       caller_status: 'INERROR',
       info: 'ProtocolMismatch',
     });
-    expect((await db.query('select 1 from ripresa.tasks')).length).toBe(0);
+    expect((await db.query('select 1 from ripresa_test.tasks')).length).toBe(0);
   });
 });
 

@@ -21,10 +21,29 @@ begin
   end if;
   perform ripresa.check_int('after_seq', p_after_seq, -1, 2147483647);
   perform ripresa.check_int('limit', p_limit, 1, 1000);
+  -- A live task's are live (E17, P1, Read: a worker's replay never opens the finished tables); a
+  -- finished one's are in its bucket's twin and, while its move left some pending (or it is in the
+  -- overflow table), the live table, each row in one place. Both statements share the caller's
+  -- snapshot (STABLE).
+  if exists (select 1 from ripresa.tasks as t where t.id = p_task_id) then
+    return query
+      select c.seq, c.kind, c.name, c.value, c.created_at
+      from ripresa.checkpoints as c
+      where c.task_id = p_task_id and c.seq > p_after_seq
+      order by c.seq
+      limit p_limit;
+    return;
+  end if;
   return query
-    select c.seq, c.kind, c.name, c.value, c.created_at
-    from ripresa.checkpoints as c
-    where c.task_id = p_task_id and c.seq > p_after_seq
+    select c.seq, c.kind, c.name, c.value, c.created_at from (
+      select c.seq, c.kind, c.name, c.value, c.created_at
+      from ripresa.checkpoints as c
+      where c.task_id = p_task_id and c.seq > p_after_seq
+      union all
+      select c.seq, c.kind, c.name, c.value, c.created_at
+      from ripresa.finished_checkpoints as c
+      where c.task_id = p_task_id and c.seq > p_after_seq
+    ) as c
     order by c.seq
     limit p_limit;
 end $$;

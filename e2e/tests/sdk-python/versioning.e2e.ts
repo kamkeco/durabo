@@ -17,7 +17,7 @@ function go(db: TestDb, id: string): Promise<unknown> {
 }
 
 function patches(db: TestDb, id: string): Promise<Array<{ seq: number; name: string; value: unknown }>> {
-  return db.query(`select seq, name, value from ripresa.checkpoints where task_id = $1 and kind = 'patch' order by seq desc`, [id]);
+  return db.query(`select seq, name, value from ripresa_test.checkpoints where task_id = $1 and kind = 'patch' order by seq desc`, [id]);
 }
 
 async function waiting(db: TestDb, ...ids: string[]): Promise<void> {
@@ -184,7 +184,7 @@ test.describe('python sdk: changing workflow code (E11)', () => {
       repeat: { task_id: kept, created: false },
     });
     const made = await db.query<{ handler_version: number; n: number }>(
-      `select handler_version, count(*)::int as n from ripresa.tasks where queue = $1 and task = 'job' group by 1 order by 1`, [Q]);
+      `select handler_version, count(*)::int as n from ripresa_test.tasks where queue = $1 and task = 'job' group by 1 order by 1`, [Q]);
     expect(made).toEqual([{ handler_version: 1, n: 1 }, { handler_version: 2, n: 1 }]);
   });
 
