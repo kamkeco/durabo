@@ -7,6 +7,7 @@
 // the cursor with its budgets, its bucket pinned until then, Resume dropping the pin.
 
 import { expect, test } from '../../fixtures/index.ts';
+import { planProblems, statementPlans } from '../claims/helpers.ts';
 import { BOOM, CAPS, Engine, sqlError } from '../engine/helpers.ts';
 import type { Lease } from '../engine/helpers.ts';
 import { buckets, place } from '../layout/helpers.ts';
@@ -97,12 +98,19 @@ test.describe('budgets', () => {
     // A key no budget has is no budget; a call under none reserves nothing.
     expect(await reserve(e, c, 2, { tool_calls: 1 }, ['nobody'])).toMatchObject({ status: 'reserved' });
     expect(await holds(e, child)).toBe(0);
-    // task_detail shows a task's budgets and its root's tree budget.
-    const detail = (await e.one<{ d: { budgets: Array<Record<string, unknown>> } }>('select ripresa_v1.task_detail($1) as d', [child])).d;
-    expect(detail.budgets.map((b) => `${b.scope}:${b.unit}:${b.spent}`)).toEqual(['task:tokens:30', 'tree:tokens:30']);
+    // task_detail shows a task's budgets and its root's tree budget, a root its own, by scope and unit.
+    const detail = async (id: string) => (await e.one<{ d: { budgets: Array<Record<string, unknown>> } }>('select ripresa_v1.task_detail($1) as d', [id]))
+      .d.budgets.map((b) => `${b.scope}:${b.unit}:${b.spent}`);
+    expect(await detail(child)).toEqual(['task:tokens:30', 'tree:tokens:30']);
+    expect(await detail(root.task_id)).toEqual(['task:model_calls:0', 'tree:tokens:30']);
+    // In that order from budgets_owner, never sorted: the CLI's plan guard (tests/cli/plans.e2e.ts)
+    // over both details (it found "Sort over budgets" when the rows were aggregated in order).
+    for (const id of [child, root.task_id]) {
+      expect(planProblems(await statementPlans(e.client, `select ripresa_v1.task_detail('${id}')`))).toEqual([]);
+    }
   });
 
-  for (const ending of ['complete', 'fail', 'sleep', 'receive', 'continue_as_new', 'cancel', 'expired lease'] as const) {
+  for (const ending of ['complete', 'fail', 'sleep', 'receive', 'wait_tasks', 'release', 'quarantine', 'continue_as_new', 'cancel', 'expired lease'] as const) {
     test(`an attempt's end charges every hold in full, summed by budget: ${ending}`, async ({ db }) => {
       const e = await Engine.open(db);
       await e.putQueue('q', { default_lease_ms: 10_000 });
@@ -119,6 +127,19 @@ test.describe('budgets', () => {
         case 'fail': expect((await e.fail(l, BOOM, true)).status).not.toBe('lease_lost'); break;
         case 'sleep': expect((await call("select status from ripresa_v1.sleep($1, $2, $3, 3, 's', null, 60000)")).status).toBe('suspended'); break;
         case 'receive': expect((await call("select status from ripresa_v1.receive($1, $2, $3, 3, 'r', 't', 60000)")).status).toBe('waiting'); break;
+        case 'wait_tasks': {
+          // Suspended on a child it spawned, which hasn't run.
+          const c = (await e.one<{ child_id: string }>("select child_id from ripresa_v1.spawn($1, $2, $3, 3, 'c', 'job', '{}')", [l.task_id, l.epoch, l.lease_token])).child_id;
+          expect((await e.one<{ status: string }>("select status from ripresa_v1.wait_tasks($1, $2, $3, 4, 'w', array[$4]::uuid[])",
+            [l.task_id, l.epoch, l.lease_token, c])).status).toBe('waiting');
+          break;
+        }
+        case 'release': expect(await e.one<{ s: string }>('select ripresa_v1.release($1, $2, $3) as s', [l.task_id, l.epoch, l.lease_token])).toEqual({ s: 'ok' }); break;
+        case 'quarantine':
+          expect(await e.one<{ s: string }>(`select ripresa_v1.quarantine($1, $2, $3, '{"type": "nondeterminism", "message": "m"}') as s`,
+            [l.task_id, l.epoch, l.lease_token])).not.toEqual({ s: 'lease_lost' });
+          expect(await e.one<{ s: string }>('select state as s from ripresa_test.tasks where id = $1', [l.task_id])).toEqual({ s: 'quarantined' });
+          break;
         case 'continue_as_new': expect((await call("select status from ripresa_v1.continue_as_new($1, $2, $3, '{}')")).status).toBe('continued'); break;
         case 'cancel':
           expect(await e.one<{ s: string }>('select ripresa_v1.cancel($1) as s', [l.task_id])).toEqual({ s: 'cancel_requested' });

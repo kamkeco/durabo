@@ -417,16 +417,29 @@ end $$;
 
 -- A task's budgets for task_detail (932): its own (task, and tree for a root) and, for a
 -- descendant, its root's tree budgets, as {"scope", "unit", "limit", "spent", "reserved", "overrun",
--- "currency"}, by scope and unit: at most 8 rows, each a probe of budgets_owner.
-create function ripresa.task_budgets(p_id uuid, p_root uuid) returns jsonb
+-- "currency"}, by scope and unit: at most 8 rows, read in that order from budgets_owner (owner,
+-- scope, unit), never sorted (the plan guard: no sort over a growing table). Its own only when
+-- p_owner (the row's budget_owner, set by the enqueue or spawn that created them), its root's only
+-- for a descendant, so the detail of a root without budgets doesn't read or lock ripresa.budgets.
+-- A descendant's own are task budgets only (check_budgets_option), so its own, then its root's
+-- tree budgets, are in scope order.
+create function ripresa.task_budgets(p_id uuid, p_root uuid, p_owner boolean) returns jsonb
 language plpgsql stable
 as $$
+declare
+  v jsonb := '[]';
 begin
-  return coalesce((select jsonb_agg(jsonb_build_object('scope', b.scope, 'unit', b.unit, 'limit', b.budget_limit,
-                     'spent', b.spent, 'reserved', b.reserved, 'overrun', b.overrun, 'currency', b.currency)
-                     order by b.scope, b.unit)
+  if p_owner then
+    v := coalesce((select jsonb_agg(jsonb_build_object('scope', b.scope, 'unit', b.unit, 'limit', b.budget_limit,
+                     'spent', b.spent, 'reserved', b.reserved, 'overrun', b.overrun, 'currency', b.currency))
                    from (select x.* from ripresa.budgets as x where x.owner = p_id
-                         union all
-                         select x.* from ripresa.budgets as x
-                         where x.owner = p_root and p_root is distinct from p_id and x.scope = 'tree') as b), '[]');
+                         order by x.scope, x.unit) as b), '[]');
+  end if;
+  if p_root is not null and p_root <> p_id then
+    v := v || coalesce((select jsonb_agg(jsonb_build_object('scope', b.scope, 'unit', b.unit, 'limit', b.budget_limit,
+                          'spent', b.spent, 'reserved', b.reserved, 'overrun', b.overrun, 'currency', b.currency))
+                        from (select x.* from ripresa.budgets as x where x.owner = p_root and x.scope = 'tree'
+                              order by x.unit) as b), '[]');
+  end if;
+  return v;
 end $$;
