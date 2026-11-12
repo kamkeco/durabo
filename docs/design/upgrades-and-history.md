@@ -1159,9 +1159,11 @@ advisory lock and report: a whole idle `tick` reads 41 buffers on `main` today).
     an agent workload, where most tasks own a budget, would keep every log entry and stream chunk
     live for its whole retention, growing the live tables L2 exists to keep small, and the
     overflow table would carry those tasks' delete churn unpartitioned.
-  - *Not history.* `ripresa.stream_watches` is deleted by the final transition (a finished task
-    has nothing to stream) and by `tick` once `until` has passed; it never moves, and Resume
-    doesn't restore it (a reader watches again). `ripresa.budget_holds` has no row left at the
+  - *Not history.* `ripresa.stream_watches` is deleted only by `tick`'s job 100 once `until` has
+    passed; nothing runs at the final transition for it (STATUS, "E22's stream watches": a
+    finished task appends nothing, so a lingering watch notifies nothing and is gone within its
+    `until`, at most ten minutes, and a tick). It never moves, and Resume doesn't restore it (a
+    reader watches again). `ripresa.budget_holds` has no row left at the
     final transition: E22's trigger charges and deletes them when the row leaves `running`, on
     the final `UPDATE`, before the move (which is one more reason B2 keeps the triggers on that
     `UPDATE`).
