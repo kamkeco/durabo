@@ -217,11 +217,13 @@ test.describe('mailboxes', () => {
     }
     expect(await violations()).toEqual([]);
 
-    // Once the task finishes, its attempts move with it to the history layout's twins (E17): the
-    // moved attempt keeps its seq and name, and I2r, read over both places, still holds.
+    // Once the task finishes into a bucket, its attempts move with it to the history layout's twins
+    // (E17; without a bucket it goes to the overflow table with its history left live): the moved
+    // attempt keeps its seq and name, and I2r, read over both places, still holds.
+    await e.query('select ripresa.history_ensure_buckets(ripresa.now())');
     const again = await e.claimOne();
     expect(await e.complete(again, null)).toBe('ok');
-    expect(await e.query('select place from ripresa_test.tasks where id = $1', [id])).not.toEqual([{ place: 'active' }]);
+    expect(await e.query('select place from ripresa_test.tasks where id = $1', [id])).toEqual([{ place: 'bucket' }]);
     expect(await e.query('select finished, epoch::text, outcome, wait_seq, wait_name from ripresa_test.attempts where task_id = $1 order by epoch', [id])).toEqual([
       { finished: true, epoch: '1', outcome: 'waiting', wait_seq: 3, wait_name: 'approval' },
       { finished: true, epoch: '2', outcome: 'succeeded', wait_seq: null, wait_name: null },
