@@ -136,7 +136,7 @@ test.describe('rate limits: the models against the SQL', () => {
       const entered = await e.one<{ park: number; admit: number }>(
         `select count(*) filter (where entered_by = ripresa.entered_code('park'))::int as park,
                 count(*) filter (where entered_by = ripresa.entered_code('admit'))::int as admit
-         from ripresa.tasks where queue = 'q'`);
+         from ripresa_test.tasks where queue = 'q'`);
       expect(entered.park + entered.admit).toBeGreaterThan(0);
       // HeldEventuallyRuns: with the clock running and workers claiming, every task starts.
       for (let round = 0; round < 400; round++) {
@@ -152,7 +152,7 @@ test.describe('rate limits: the models against the SQL', () => {
       // StartsWithinRateQ and StartsWithinRateK, on every start's own time.
       const starts = await e.query<{ key: string | null; us: string }>(
         `select t.flow_key as key, ripresa.flow_rate_us(a.started_at)::bigint::text as us
-         from ripresa.attempts as a join ripresa.tasks as t on t.id = a.task_id
+         from ripresa_test.attempts as a join ripresa_test.tasks as t on t.id = a.task_id
          where t.queue = 'q' order by a.started_at`);
       expect(starts.length).toBeGreaterThan(seen.size * 0.5);
       expect(overRate(starts.map((s) => BigInt(s.us)), SETTINGS.rate_limit, 1000, SETTINGS.rate_burst)).toEqual([]);

@@ -121,7 +121,9 @@ create trigger queues_audit_settings
   execute function ripresa.audit_queue_settings();
 
 -- A task's status; no row when the task is unknown. losses and max_losses are the recovery budget
--- (revised OI-14): lost leases, which failures never counts.
+-- (revised OI-14): lost leases, which failures never counts. Over both places in one statement
+-- (E17, P1, Read): the live table first, then the finished table, then the overflow table, stopping
+-- at the first hit; the statement's one snapshot sees a moving task in exactly one of them.
 create function ripresa_v1.task(p_task_id uuid)
 returns table (
   task_id uuid, queue text, task text, state text, result jsonb, error jsonb, epoch bigint,
@@ -130,10 +132,23 @@ returns table (
 language sql stable security definer
 set search_path = pg_catalog, ripresa, pg_temp
 as $$
-  select t.id, t.queue, t.task, t.state, t.result, t.error, t.epoch, t.failures, t.max_attempts,
-         t.run_at, t.enqueued_at, t.finished_at, t.cancel_requested, t.losses, t.max_losses
-  from ripresa.tasks as t
-  where t.id = p_task_id
+  select * from (
+    select t.id, t.queue, t.task, t.state, t.result, t.error, t.epoch, t.failures, t.max_attempts,
+           t.run_at, t.enqueued_at, t.finished_at, t.cancel_requested, t.losses, t.max_losses
+    from ripresa.tasks as t
+    where t.id = p_task_id
+    union all
+    select t.id, t.queue, t.task, t.state, t.result, t.error, t.epoch, t.failures, t.max_attempts,
+           t.run_at, t.enqueued_at, t.finished_at, t.cancel_requested, t.losses, t.max_losses
+    from ripresa.finished as t
+    where t.id = p_task_id
+    union all
+    select t.id, t.queue, t.task, t.state, t.result, t.error, t.epoch, t.failures, t.max_attempts,
+           t.run_at, t.enqueued_at, t.finished_at, t.cancel_requested, t.losses, t.max_losses
+    from ripresa.finished_overflow as t
+    where t.id = p_task_id
+  ) as t
+  limit 1
 $$;
 
 -- Cancels a task: at once unless it's running, when its lease holder sees cancel_requested at its
@@ -168,10 +183,17 @@ begin
   if v is not null then
     v_reason := ripresa.json_text('options.reason', v, 1000);
   end if;
-  select * into v_task from ripresa.tasks as t where t.id = p_task_id for no key update;
-  if not found then
-    return 'not_found';
-  end if;
+  -- A finished task has left ripresa.tasks (E17, P1: LeaseCall answers from the finished row, found
+  -- by one statement over both places; one that moved back meanwhile is locked again, review F13).
+  loop
+    select * into v_task from ripresa.tasks as t where t.id = p_task_id for no key update;
+    exit when found;
+    case ripresa.history_place(p_task_id)
+      when 'finished' then return 'already_finished';
+      when 'live' then null;
+      else return 'not_found';
+    end case;
+  end loop;
   -- The time of the transition: the fence clock, read once the row is locked (section 1).
   v_now := ripresa.fence_now();
   if v_task.state in ('succeeded', 'failed', 'cancelled') then
@@ -232,8 +254,34 @@ begin
     v_reason := ripresa.json_text('options.reason', v, 1000);
   end if;
 
-  select * into v_task from ripresa.tasks as t where t.id = p_task_id for no key update;
-  if not found or v_task.deleting then
+  -- A finished task is in its bucket (E17, P1, Resume): its finished row's lock first, in a
+  -- statement of its own, then, in later ones, the move back of the task and its history. When both
+  -- lookups miss, it moved between them: looked for again until one statement over both places
+  -- answers (review F13).
+  loop
+    select * into v_task from ripresa.tasks as t where t.id = p_task_id for no key update;
+    exit when found;
+    v_task := (ripresa.history_locate(p_task_id, false)).o_task;
+    exit when v_task.id is not null;
+    exit when ripresa.history_place(p_task_id) is null;
+  end loop;
+  if v_task.id is null then
+    return 'not_found';
+  end if;
+  if v_task.state in ('succeeded', 'failed', 'cancelled') then
+    -- Its finished row, locked.
+    if v_task.deleting then
+      return 'not_found';
+    end if;
+    if v_task.state not in ('quarantined', 'failed', 'cancelled') then
+      return 'not_resumable';
+    end if;
+    if not ripresa.history_move_back(p_task_id) then
+      return 'not_found';
+    end if;
+    select * into v_task from ripresa.tasks as t where t.id = p_task_id for no key update;
+  end if;
+  if v_task.deleting then
     return 'not_found';
   end if;
   if v_task.state not in ('quarantined', 'failed', 'cancelled') then
@@ -300,7 +348,11 @@ begin
     v_reason := ripresa.json_text('options.reason', v, 1000);
   end if;
   select * into v_task from ripresa.tasks as t where t.id = p_task_id for share;
-  if not found or v_task.deleting then
+  if not found then
+    -- A finished task is in its bucket (E17, P1).
+    v_task := (ripresa.history_locate(p_task_id, true)).o_task;
+  end if;
+  if v_task.id is null or v_task.deleting then
     status := 'not_found';
     return next;
     return;

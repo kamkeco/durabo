@@ -189,4 +189,22 @@ test.describe('cli: versions (E11)', () => {
     expect(resumed.stderr).toMatch(/warning: task \S+ is of version 1 of checkout in queue q, which is (settling|draining)/);
     expect((await cli(procs, db, ['tasks', 'resume', ret as string])).stderr).toMatch(/which is (settling|draining)/);
   });
+
+  test('tasks show reads a finished task\'s patches from the history layout (E17): moved into its bucket at finish, as text and JSON', async ({ db, procs }) => {
+    const [id] = await enqueue(db, 'q', 'checkout', 1);
+    const [lease] = await claimMany(db, 'q', 'checkout', 1);
+    await db.query(`insert into ripresa.checkpoints (task_id, seq, kind, name, value, epoch, created_at) values ($1, -1, 'patch', 'cents', '{"seq": 1}', 1, now()), ($1, -2, 'patch', 'drop-audit', '{"seq": 2}', 1, now()), ($1, 0, 'step', 'charge', '{"outcome": "value", "value": 1}', 1, now())`, [id]);
+    await db.query(`select ripresa_v1.complete($1, $2, $3, '{}'::jsonb)`, [lease?.task_id, lease?.epoch, lease?.lease_token]);
+    // Moved at finish: the task and its checkpoints are in its bucket, none left in the live tables.
+    const [where] = await db.query<{ live: number; moved: number; left: number }>(
+      `select (select count(*) from ripresa.tasks where id = $1)::int as live, (select count(*) from ripresa.finished where id = $1 and not history_pending)::int as moved,
+              (select count(*) from ripresa.checkpoints where task_id = $1)::int as left`, [id]);
+    expect(where).toEqual({ live: 0, moved: 1, left: 0 });
+    const shown = await cli(procs, db, ['tasks', 'show', id as string]);
+    expect(shown.code, shown.stderr).toBe(0);
+    expect(shown.stdout).toMatch(/^patches:\s+cents, drop-audit \(taken by this run/m);
+    expect(json<{ task: { state: string; patches: unknown; checkpoints: unknown } }>(await cli(procs, db, ['tasks', 'show', id as string, '--json'])).task).toMatchObject({
+      state: 'succeeded', patches: { names: ['cents', 'drop-audit'], count: 2 }, checkpoints: { count: 3, capped: false },
+    });
+  });
 });

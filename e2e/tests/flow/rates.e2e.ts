@@ -47,7 +47,7 @@ async function admit(e: Engine, key = '', max = 100, queue = 'q'): Promise<numbe
 }
 
 async function row(e: Engine, id: string): Promise<{ state: string; held_by: string | null; rate_admitted: boolean; flow_held: boolean }> {
-  return e.one('select state, held_by::text, rate_admitted, flow_held from ripresa.tasks where id = $1', [id]);
+  return e.one('select state, held_by::text, rate_admitted, flow_held from ripresa_test.tasks where id = $1', [id]);
 }
 
 /** Starts by attempts.started_at, in ms after the first. */

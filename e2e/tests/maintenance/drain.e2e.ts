@@ -9,6 +9,7 @@ import { type PlanNode, statementPlans } from '../claims/helpers.ts';
 import { Engine, sqlError } from '../engine/helpers.ts';
 import { type TickReport, send, spawn, tickWatched, waitTasks } from '../waits/helpers.ts';
 import { deltaWitness } from "../metrics/helpers.ts";
+import { settlePublished } from '../layout/helpers.ts';
 
 const CAPS = [
   { task: 'parent', version: 1 },
@@ -44,10 +45,17 @@ async function measuredTick(e: Engine) {
     written += w.ins - b.ins + (w.upd - b.upd) + (w.del - b.del);
   }
   const batches = Object.values(report as TickReport).reduce((n, job) => n + (typeof job === 'object' && job !== null ? Number(job.batches ?? 0) : 0), 0);
-  return { report: report as TickReport, written, batches, history: HISTORY.reduce((n, t) => n + (del[t] ?? 0), 0), tasks: del.tasks ?? 0 };
+  // A finished task's row is in the finished tables (E17, L2): on this clock, the overflow table.
+  return {
+    report: report as TickReport,
+    written,
+    batches,
+    history: HISTORY.reduce((n, t) => n + (del[t] ?? 0), 0),
+    tasks: (del.tasks ?? 0) + (del.finished_overflow ?? 0),
+  };
 }
 
-const exists = async (e: Engine, id: string) => (await e.query('select 1 from ripresa.tasks where id = $1', [id])).length > 0;
+const exists = async (e: Engine, id: string) => (await e.query('select 1 from ripresa_test.tasks where id = $1', [id])).length > 0;
 
 /** Completes the claimed leases in one statement. */
 async function completeAll(e: Engine, leases: Array<{ task_id: string; epoch: string | number; lease_token: string }>) {
@@ -147,36 +155,46 @@ test.describe('retention drains what names a task before the task, within its bo
     expect((await waitTasks(e, p, 1, 'kid', [child])).status).toBe('waiting');
     expect(await e.complete(await e.claimOne('kids', { caps: CAPS }), 1)).toBe('ok');
     expect(await e.complete(await e.claimOne('q', { caps: CAPS }), null)).toBe('ok');
-    // The cascade clears the parent's flag and the child goes; the parent expires a minute later.
+    // The cascade clears the parent's flag and the child goes (E17: once the retention fence the
+    // first tick publishes is settled by the next); the parent expires a minute later.
+    expect((await e.tick(60_000)).report.retention).toMatchObject({ fence_published: true, deleted: 0 });
     expect((await e.tick(60_000)).report.retention).toMatchObject({ deleted: 1 });
     expect([await exists(e, child), await exists(e, parent)]).toEqual([false, true]);
-    const holder = await sessions.holding('holder', 'select 1 from ripresa.wait_results where task_id = $1 for update', [parent]);
+    // A minute on, the fence is published again and settled in a tick whose retention job another
+    // session holds off (its lock, 4, needs no xid), since a held row's xid would hold the seal's
+    // barrier: then the held row's tick reaches the parent.
     await e.advance(60_000);
+    expect((await e.tick(60_000)).report.retention).toMatchObject({ fence_published: true, deleted: 0 });
+    await settlePublished(db, e);
+    const holder = await sessions.holding('holder', 'select 1 from ripresa.wait_results where task_id = $1 for update', [parent]);
     const watched = await tickWatched(db, e);
     expect(watched.blocked).toBeNull();
     expect(watched.report!.retention).toMatchObject({ deleted: 0, locked: 1, errors: 0 });
     expect(await exists(e, parent)).toBe(true);
-    expect(await e.query('select reason from ripresa.tick_deferrals where job = 4 and task_id = $1', [parent])).toEqual([{ reason: 'locked' }]);
+    expect(await e.query('select backoff_ms from ripresa.retention_deferred where task_id = $1', [parent])).toEqual([{ backoff_ms: 0 }]);
     await holder.rollback();
     await e.advance(1_000);
     expect((await e.tick(60_000)).report.retention).toMatchObject({ deleted: 1, locked: 0 });
     expect(await exists(e, parent)).toBe(false);
   });
 
-  test("a delete of a task that names rows it didn't drain fails instead of cascading", async ({ db }) => {
+  // E17 (L2, P1): no table names a task by a foreign key, since a final transition moves the task
+  // and leaves the history its bound didn't fit behind. So a hand-written delete neither cascades
+  // nor fails: it leaves the rows it didn't drain, which is why operators use purge.
+  test("a delete of a task that names rows it didn't drain doesn't cascade", async ({ db }) => {
     const e = await Engine.open(db);
     const id = await e.enqueue('q', 'job', {});
     expect((await send(e, id, 't', 1)).status).toBe('queued');
-    expect(await e.complete(await e.claimOne('q', { caps: CAPS }), null)).toBe('ok');
-    expect((await sqlError(e.query('delete from ripresa.tasks where id = $1', [id])))?.code).toBe('23503');
-    expect(await exists(e, id)).toBe(true);
+    await e.query('delete from ripresa.tasks where id = $1', [id]);
+    expect(await exists(e, id)).toBe(false);
+    expect(await e.query('select topic from ripresa.messages where task_id = $1', [id])).toEqual([{ topic: 't' }]);
   });
 
   test('purge reads at most its 10,000 rows of history across 1,000 ids, and deletes a mailbox through retention', async ({ db }) => {
     const e = await Engine.open(db);
     await e.query(`select ripresa_v1.enqueue('q', 'job', '{}', '{}') from generate_series(1, 1000)`);
     await completeAll(e, await e.claim('q', { caps: CAPS, limit: 1000 }));
-    const ids = (await e.query<{ id: string }>("select id from ripresa.tasks where queue = 'q' order by id")).map((r) => r.id);
+    const ids = (await e.query<{ id: string }>("select id from ripresa_test.tasks where queue = 'q' order by id")).map((r) => r.id);
     expect(ids).toHaveLength(1000);
     // In id order: one attempt and 10,001 checkpoints, past the budget, then 999 of one attempt.
     await e.query(

@@ -23,7 +23,7 @@ async function counters(e: Engine, id: string): Promise<Counters> {
   return e.one<Counters>(
     `select state, failures, losses, max_losses, reset_epoch, entered_by, finished_at, expire_at,
             error ->> 'type' as error_type
-       from ripresa.tasks where id = $1`,
+       from ripresa_test.tasks where id = $1`,
     [id],
   );
 }
@@ -223,7 +223,8 @@ test.describe('the recovery budget', () => {
     const claimed = await e.claim('q', { worker: WORKER_B, limit: 100, leaseMs: 30_000 });
     expect(claimed).toHaveLength(40);
     for (const c of claimed) expect(await e.complete(c, 'done')).toBe('ok');
-    const done = await e.query<{ state: string; n: string }>('select state, count(*) as n from ripresa.tasks group by state');
+    // Finished tasks have moved (E17's history layout): read over both places.
+    const done = await e.query<{ state: string; n: string }>('select state, count(*) as n from ripresa_test.tasks group by state');
     expect(done).toEqual([{ state: 'succeeded', n: '40' }]);
     expect((await e.attempts(ids[0] as string)).map((a) => a.outcome)).toEqual(['lost', 'succeeded']);
   });

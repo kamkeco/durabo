@@ -1,12 +1,36 @@
 -- Reads for the CLI and the web UI (E19), part 2: pages of tasks (930_reads_tasks.sql explains
 -- the bounds).
 
--- A task as a page shows it: no payload, headers, result or error beyond the error's type.
+-- A task as a page shows it: no payload, headers, result or error beyond the error's type; moved
+-- says it is a finished table's (E17, P1).
 create view ripresa.cli_task_rows as
   select t.id, t.queue, t.task, t.state, t.handler_version, t.priority, t.run_at, t.claim_rank,
          t.enqueued_at, t.started_at, t.finished_at, t.epoch, t.failures, t.max_attempts,
-         t.cancel_requested, t.parent_id, t.error ->> 'type' as error_type, t.worker_id, t.losses
+         t.cancel_requested, t.parent_id, t.error ->> 'type' as error_type, t.worker_id, t.losses, false as moved
   from ripresa.tasks as t;
+
+-- Finished tasks as a page shows them, over both finished tables (E17, P1; L2-B2r, item 2). The
+-- finished tables have only their id and parent_id indexes (B, "Partitions and reads"), so a
+-- listing reads them by id, newest enqueued first, a merge of every partition's index, and checks
+-- state, queue and task row by row, within the budget.
+create view ripresa.cli_finished_rows as
+  select t.id, t.queue, t.task, t.state, t.handler_version, t.priority, t.run_at, t.claim_rank,
+         t.enqueued_at, t.started_at, t.finished_at, t.epoch, t.failures, t.max_attempts,
+         t.cancel_requested, t.parent_id, t.error ->> 'type' as error_type, t.worker_id, t.losses, true as moved
+  from ripresa.finished as t
+  union all
+  select t.id, t.queue, t.task, t.state, t.handler_version, t.priority, t.run_at, t.claim_rank,
+         t.enqueued_at, t.started_at, t.finished_at, t.epoch, t.failures, t.max_attempts,
+         t.cancel_requested, t.parent_id, t.error ->> 'type' as error_type, t.worker_id, t.losses, true as moved
+  from ripresa.finished_overflow as t;
+
+-- Every task, live and finished: listings by id and a parent's children by (parent_id, id) merge
+-- the places' indexes in one ordered scan, so a page boundary between live and finished rows, or
+-- a task that finishes between two pages (its id unchanged), keeps the keyset exact.
+create view ripresa.cli_all_rows as
+  select * from ripresa.cli_task_rows
+  union all
+  select * from ripresa.cli_finished_rows;
 
 -- The lowest UUIDv7 of the millisecond p_at falls in (ids are UUIDv7, their first 48 bits the
 -- enqueue's Unix time in ms): an enqueue-time bound as an id bound, clamped to 1970 and to 48 bits.
@@ -81,6 +105,8 @@ declare
   v_lo uuid := '00000000-0000-0000-0000-000000000000';
   v_hi uuid := 'ffffffff-ffff-ffff-ffff-ffffffffffff';
   v_from_at timestamptz := '-infinity';
+  -- The cursor is in a final state's finished rows (E17).
+  v_moved boolean := false;
 begin
   perform ripresa.check_int('limit', p_limit, 1, 1000);
   if p_queue is not null then
@@ -132,9 +158,16 @@ begin
                  when p_state is null then 'all' when p_state in ('ready', 'running', 'succeeded') then p_state else 'listed' end;
 
   if v_after is not null then
+    -- A final state's listing reads the live rows first, by their index, then the finished tables by
+    -- id: a cursor into the finished rows is their id alone.
     v_key := ripresa.cli_after(v_after, v_listing,
-      case v_kind when 'ready' then 6 when 'succeeded' then 3 when 'listed' then 2 else 1 end);
-    if v_kind in ('all', 'running', 'parent') then
+      case when v_kind in ('succeeded', 'listed') and p_state in ('succeeded', 'failed', 'cancelled')
+                and jsonb_typeof(v_after -> 'key') = 'array' and jsonb_array_length(v_after -> 'key') = 1 then 1
+           else case v_kind when 'ready' then 6 when 'succeeded' then 3 when 'listed' then 2 else 1 end end);
+    if v_kind in ('succeeded', 'listed') and jsonb_array_length(v_key) = 1 then
+      v_moved := true;
+      k_id := ripresa.json_uuid('after', v_key -> 0);
+    elsif v_kind in ('all', 'running', 'parent') then
       k_id := ripresa.json_uuid('after', v_key -> 0);
     elsif v_kind = 'listed' then
       k_queue := ripresa.json_name('after', v_key -> 0);
@@ -156,16 +189,21 @@ begin
   -- One static statement per listing, page and filter: every condition here is an index
   -- condition (no OR, no filter the scan would apply unseen); the rest is checked below. The id
   -- range is one wherever the listing's index has the id next (the whole id space without one).
+  -- Every task, and a parent's children, over both places (E17): one merge of the places' indexes.
   if v_kind = 'all' and v_after is null then
-    open c for select * from ripresa.cli_task_rows as t where t.id >= v_lo and t.id < v_hi order by t.id desc limit v_scan + 1;
+    open c for select * from ripresa.cli_all_rows as t where t.id >= v_lo and t.id < v_hi order by t.id desc limit v_scan + 1;
   elsif v_kind = 'all' then
-    open c for select * from ripresa.cli_task_rows as t where t.id < k_id and t.id >= v_lo and t.id < v_hi order by t.id desc limit v_scan + 1;
+    open c for select * from ripresa.cli_all_rows as t where t.id < k_id and t.id >= v_lo and t.id < v_hi order by t.id desc limit v_scan + 1;
   elsif v_kind = 'parent' and v_after is null then
-    open c for select * from ripresa.cli_task_rows as t where t.parent_id = f_parent and t.id >= v_lo and t.id < v_hi
+    open c for select * from ripresa.cli_all_rows as t where t.parent_id = f_parent and t.id >= v_lo and t.id < v_hi
       order by t.parent_id desc, t.id desc limit v_scan + 1;
   elsif v_kind = 'parent' then
-    open c for select * from ripresa.cli_task_rows as t where t.parent_id = f_parent and t.id < k_id and t.id >= v_lo and t.id < v_hi
+    open c for select * from ripresa.cli_all_rows as t where t.parent_id = f_parent and t.id < k_id and t.id >= v_lo and t.id < v_hi
       order by t.parent_id desc, t.id desc limit v_scan + 1;
+  -- A final state's listing past its live rows: the finished tables by id, after the cursor's.
+  elsif v_moved then
+    open c for select * from ripresa.cli_finished_rows as t where t.id < k_id and t.id >= v_lo and t.id < v_hi
+      order by t.id desc limit v_scan + 1;
   elsif v_kind = 'running' and v_after is null then
     open c for select * from ripresa.cli_task_rows as t where t.state = 'running' and t.id >= v_lo and t.id < v_hi order by t.id limit v_scan + 1;
   elsif v_kind = 'running' then
@@ -200,22 +238,57 @@ begin
     open c for select * from ripresa.cli_task_rows as t where t.state = 'ready' and t.queue = p_queue and t.task = p_task
       and (t.handler_version, t.claim_rank, t.run_at, t.id) > (k_version, k_rank, k_run, k_id)
       order by t.queue, t.task, t.handler_version, t.claim_rank, t.run_at, t.id limit v_scan + 1;
+  -- Final states over both places (E17, P1): the live rows by their index first (a final task
+  -- leaves ripresa.tasks in its final transaction, so they are few), then the finished tables by id,
+  -- newest enqueued first, each statement one Append in that order.
   elsif v_kind = 'succeeded' and p_queue is null and v_after is null then
-    open c for select * from ripresa.cli_task_rows as t where t.state in ('succeeded', 'failed', 'cancelled')
-      order by t.queue desc, t.finished_at desc, t.id desc limit v_scan + 1;
+    open c for (select * from ripresa.cli_task_rows as t where t.state in ('succeeded', 'failed', 'cancelled')
+      order by t.queue desc, t.finished_at desc, t.id desc)
+      union all (select * from ripresa.cli_finished_rows as t where t.id >= v_lo and t.id < v_hi order by t.id desc)
+      limit v_scan + 1;
   elsif v_kind = 'succeeded' and p_queue is null then
-    open c for select * from ripresa.cli_task_rows as t where t.state in ('succeeded', 'failed', 'cancelled')
+    open c for (select * from ripresa.cli_task_rows as t where t.state in ('succeeded', 'failed', 'cancelled')
       and (t.queue, t.finished_at, t.id) < (k_queue, k_at, k_id)
-      order by t.queue desc, t.finished_at desc, t.id desc limit v_scan + 1;
+      order by t.queue desc, t.finished_at desc, t.id desc)
+      union all (select * from ripresa.cli_finished_rows as t where t.id >= v_lo and t.id < v_hi order by t.id desc)
+      limit v_scan + 1;
   -- A task finishes after its enqueue: enqueued_after bounds finished_at from below, so the page
-  -- ends where finished_at passes it.
+  -- ends where finished_at passes it (and the finished tables' ids from below).
   elsif v_kind = 'succeeded' and v_after is null then
-    open c for select * from ripresa.cli_task_rows as t where t.state in ('succeeded', 'failed', 'cancelled')
-      and t.queue = p_queue and t.finished_at >= v_from_at order by t.queue desc, t.finished_at desc, t.id desc limit v_scan + 1;
+    open c for (select * from ripresa.cli_task_rows as t where t.state in ('succeeded', 'failed', 'cancelled')
+      and t.queue = p_queue and t.finished_at >= v_from_at order by t.queue desc, t.finished_at desc, t.id desc)
+      union all (select * from ripresa.cli_finished_rows as t where t.id >= v_lo and t.id < v_hi order by t.id desc)
+      limit v_scan + 1;
   elsif v_kind = 'succeeded' then
-    open c for select * from ripresa.cli_task_rows as t where t.state in ('succeeded', 'failed', 'cancelled')
+    open c for (select * from ripresa.cli_task_rows as t where t.state in ('succeeded', 'failed', 'cancelled')
       and t.queue = p_queue and (t.finished_at, t.id) < (k_at, k_id) and t.finished_at >= v_from_at
-      order by t.queue desc, t.finished_at desc, t.id desc limit v_scan + 1;
+      order by t.queue desc, t.finished_at desc, t.id desc)
+      union all (select * from ripresa.cli_finished_rows as t where t.id >= v_lo and t.id < v_hi order by t.id desc)
+      limit v_scan + 1;
+  elsif p_state in ('failed', 'cancelled') and p_queue is null and v_after is null then
+    open c for (select * from ripresa.cli_task_rows as t where t.state = p_state
+      and t.state in ('scheduled', 'waiting', 'held', 'quarantined', 'failed', 'cancelled')
+      order by t.state desc, t.queue desc, t.id desc)
+      union all (select * from ripresa.cli_finished_rows as t where t.id >= v_lo and t.id < v_hi order by t.id desc)
+      limit v_scan + 1;
+  elsif p_state in ('failed', 'cancelled') and p_queue is null then
+    open c for (select * from ripresa.cli_task_rows as t where t.state = p_state
+      and t.state in ('scheduled', 'waiting', 'held', 'quarantined', 'failed', 'cancelled')
+      and (t.queue, t.id) < (k_queue, k_id) order by t.state desc, t.queue desc, t.id desc)
+      union all (select * from ripresa.cli_finished_rows as t where t.id >= v_lo and t.id < v_hi order by t.id desc)
+      limit v_scan + 1;
+  elsif p_state in ('failed', 'cancelled') and v_after is null then
+    open c for (select * from ripresa.cli_task_rows as t where t.state = p_state and t.queue = p_queue
+      and t.state in ('scheduled', 'waiting', 'held', 'quarantined', 'failed', 'cancelled') and t.id >= v_lo and t.id < v_hi
+      order by t.state desc, t.queue desc, t.id desc)
+      union all (select * from ripresa.cli_finished_rows as t where t.id >= v_lo and t.id < v_hi order by t.id desc)
+      limit v_scan + 1;
+  elsif p_state in ('failed', 'cancelled') then
+    open c for (select * from ripresa.cli_task_rows as t where t.state = p_state and t.queue = p_queue
+      and t.state in ('scheduled', 'waiting', 'held', 'quarantined', 'failed', 'cancelled') and t.id >= v_lo and t.id < v_hi
+      and t.id < k_id order by t.state desc, t.queue desc, t.id desc)
+      union all (select * from ripresa.cli_finished_rows as t where t.id >= v_lo and t.id < v_hi order by t.id desc)
+      limit v_scan + 1;
   -- The other states are tasks_listed's; its literal list proves the index's predicate.
   elsif p_queue is null and v_after is null then
     open c for select * from ripresa.cli_task_rows as t where t.state = p_state
@@ -265,8 +338,8 @@ begin
   if not v_done then
     v_next := v_listing || jsonb_build_object('key', case v_kind
       when 'ready' then jsonb_build_array(r.queue, r.task, r.handler_version, ripresa.iso(r.claim_rank), ripresa.iso(r.run_at), r.id)
-      when 'succeeded' then jsonb_build_array(r.queue, ripresa.iso(r.finished_at), r.id)
-      when 'listed' then jsonb_build_array(r.queue, r.id)
+      when 'succeeded' then case when r.moved then jsonb_build_array(r.id) else jsonb_build_array(r.queue, ripresa.iso(r.finished_at), r.id) end
+      when 'listed' then case when r.moved then jsonb_build_array(r.id) else jsonb_build_array(r.queue, r.id) end
       else jsonb_build_array(r.id) end);
   end if;
   return jsonb_build_object('tasks', to_jsonb(v_items), 'next', v_next, 'scanned', v_scanned,

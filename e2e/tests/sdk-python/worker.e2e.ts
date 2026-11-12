@@ -79,7 +79,7 @@ test.describe('python sdk: worker', () => {
     expect(await first.terminate({ timeoutMs: 10_000 })).toMatchObject({ code: 0, forced: false });
     expect(first.output()).toMatch(/released for another worker/);
     expect(await taskRow(db, id)).toMatchObject({ state: 'ready', failures: 0 });
-    const attempts = await db.query<{ outcome: string }>('select outcome from ripresa.attempts where task_id = $1', [id]);
+    const attempts = await db.query<{ outcome: string }>('select outcome from ripresa_test.attempts where task_id = $1', [id]);
     expect(attempts).toEqual([{ outcome: 'released' }]);
 
     // max_attempts is 1: had the release counted as a failure, the task couldn't run again.

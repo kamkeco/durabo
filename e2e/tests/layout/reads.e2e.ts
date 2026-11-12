@@ -1,0 +1,170 @@
+// The reads over both places (E17, L2, the build's item 3; P1, Read): one statement, live first,
+// then the finished table, then the overflow table: OI-15's recorded response (with Astra's S1 on
+// B1: an exact repeat of complete while the task's history is still moving), the idempotency
+// lookup by the reservation's bucket, checkpoints() (a live task's read stays on the live tables),
+// a parent's recorded children (wait_results) and a child wait over finished children, watch_result
+// and result_channel; and each read path's relation locks, cold under a custom plan, against round
+// 4's formulas (B, "Partitions and reads": 22, 28 or 29 + 3P) at two values of P.
+
+import type { TestDb } from '../../fixtures/db.ts';
+import { expect, test } from '../../fixtures/index.ts';
+import { CAPS, Engine } from '../engine/helpers.ts';
+import { buckets, place, running } from './helpers.ts';
+
+/**
+ * The relation locks in ripresa one statement takes, run cold: a new session, under a custom plan
+ * (B, "Partitions and reads", round 4's method), and which partitioned twins' parents it locked.
+ */
+export async function coldLocks(db: TestDb, sql: string, params: unknown[]): Promise<{ n: number; twinParents: string[] }> {
+  const s = await db.session();
+  try {
+    await s.query("set plan_cache_mode = 'force_custom_plan'");
+    await s.query('begin');
+    await s.query(sql, params);
+    const r = (await s.query<{ n: number; parents: string[] }>(
+      `select count(*)::int as n,
+              coalesce(array_agg(c.relname::text order by c.relname) filter (
+                where c.relkind = 'p' and c.relname like 'finished\\_%'), '{}') as parents
+       from pg_locks as l join pg_class as c on c.oid = l.relation
+       where l.pid = pg_backend_pid() and l.locktype = 'relation' and c.relnamespace = 'ripresa'::regnamespace`,
+    )).rows[0]!;
+    await s.query('rollback');
+    return { n: r.n, twinParents: r.parents };
+  } finally {
+    await s.end();
+  }
+}
+
+/** Another bucket after the last one, with its partitions: one more P. */
+export async function addBucket(e: Engine): Promise<void> {
+  await e.query("select ripresa.history_create_bucket(max(hi), max(hi) + interval '1 day') from ripresa.history_buckets where id > 0");
+}
+
+/** How many partitions ripresa.finished has: the P of the lock formulas. */
+export async function partitions(e: Engine): Promise<number> {
+  return (await e.one<{ n: number }>("select count(*)::int as n from pg_inherits where inhparent = 'ripresa.finished'::regclass")).n;
+}
+
+test.describe('reads over both places', () => {
+  // Astra's reproduction (review of B1, S1), copied from her private reviewer.e2e.ts:107-116.
+  test('an exact repeat of complete answers ok while the bounded move left the attempt live', async ({ db }) => {
+    const e = await Engine.open(db);
+    await buckets(e);
+    await e.putQueue('q', {});
+    const { id, lease } = await running(e, 600);
+    expect(await e.complete(lease, { r: 1 })).toBe('ok');
+    expect((await place(e, id)).pending).toBe(true);
+    expect(await e.complete(lease, { r: 1 })).toBe('ok');
+    // A different result is no repeat.
+    expect(await e.complete(lease, { r: 2 })).toBe('lease_lost');
+  });
+
+  test('enqueue with a finished task\'s key returns it, checkpoints and wait_results read a finished task, watch_result answers its state', async ({ db }) => {
+    const e = await Engine.open(db);
+    await buckets(e);
+    await e.putQueue('q', {});
+    const parent = await e.enqueue('q', 'job', {}, { idempotency_key: 'k' });
+    const lease = await e.claimOne('q', { caps: CAPS });
+    const kids: string[] = [];
+    for (const seq of [0, 1]) {
+      kids.push((await e.one<{ child_id: string }>("select child_id from ripresa_v1.spawn($1, $2, $3, $4, 'c', 'job', '{}', '{}')", [parent, lease.epoch, lease.lease_token, seq])).child_id);
+    }
+    // Both children finish (and move) before the parent waits: the wait reads them finished.
+    for (let i = 0; i < 2; i++) expect(await e.complete(await e.claimOne('q', { caps: CAPS }), { i })).toBe('ok');
+    for (const k of kids) expect((await place(e, k)).place).toBe('bucket');
+    const w = await e.one<{ status: string }>("select status from ripresa_v1.wait_tasks($1, $2, $3, 2, 'w', $4, 'all')", [parent, lease.epoch, lease.lease_token, kids]);
+    expect(w.status).toBe('resolved');
+    expect(await e.complete(lease, { done: true })).toBe('ok');
+    expect((await place(e, parent)).place).toBe('bucket');
+
+    expect(await e.one('select task_id, created from ripresa_v1.enqueue($1, $2, $3, $4)', ['q', 'job', '{}', JSON.stringify({ idempotency_key: 'k' })])).toEqual({ task_id: parent, created: false });
+    expect((await e.checkpoints(parent)).map((c) => c.kind)).toEqual(['spawn', 'spawn', 'wait']);
+    expect((await e.query<{ task_id: string }>('select task_id from ripresa_v1.wait_results($1, 2)', [parent])).map((r) => r.task_id)).toEqual(kids);
+    expect(await e.one<{ s: string }>('select ripresa_v1.watch_result($1) as s', [parent])).toEqual({ s: 'succeeded' });
+    expect(await e.one<{ s: string }>('select ripresa_v1.watch_result(gen_random_uuid()) as s')).toEqual({ s: 'not_found' });
+    expect(await e.one('select enabled is not null as known from ripresa_v1.result_channel($1)', [parent])).toEqual({ known: true });
+  });
+
+  test('each read path of a finished task locks within its round-4 formula at two values of P, cold under a custom plan', async ({ db }) => {
+    const e = await Engine.open(db);
+    await buckets(e);
+    await e.putQueue('q', {});
+    const { id, lease } = await running(e, 2);
+    expect(await e.complete(lease, { ok: 1 })).toBe('ok');
+    expect((await place(e, id)).place).toBe('bucket');
+    // B, "Partitions and reads", round 4's table: F0 + 3P for each path.
+    const paths: Record<string, { sql: string; f0: number }> = {
+      // Round 4's 22 is 23 since the rate build's tasks_rate_admitted (780, from main): one more
+      // index of ripresa.tasks, which the planner locks with the table on these four paths' probe of
+      // it (measured 58 → 59 at P = 12, 67 → 68 at P = 15). Still below the cap's widest path
+      // (wait_results, 29 + 3P), so history_cap() is unchanged.
+      task: { sql: 'select * from ripresa_v1.task($1)', f0: 23 },
+      watch_result: { sql: 'select ripresa_v1.watch_result($1)', f0: 23 },
+      children: { sql: 'select * from ripresa.child_states($1, array[$1]::uuid[])', f0: 23 },
+      idempotency: { sql: 'select ripresa.history_place($1)', f0: 23 },
+      checkpoints: { sql: 'select * from ripresa_v1.checkpoints($1)', f0: 28 },
+      recorded_response: { sql: "select * from ripresa.recorded_response($1, 1, gen_random_uuid(), 'complete', '\\x00'::bytea, null, '{}'::jsonb)", f0: 28 },
+      wait_results: { sql: 'select * from ripresa_v1.wait_results($1, 0)', f0: 29 },
+      task_detail: { sql: 'select ripresa_v1.task_detail($1)', f0: 52 },
+    };
+    const measure = async () => {
+      const p = await partitions(e);
+      const counts: Record<string, number> = {};
+      const parents: Record<string, string[]> = {};
+      for (const [name, { sql }] of Object.entries(paths)) {
+        const r = await coldLocks(db, sql, [id]);
+        counts[name] = r.n;
+        parents[name] = r.twinParents;
+      }
+      return { p, counts, parents };
+    };
+    const a = await measure();
+    for (let i = 0; i < 3; i++) await addBucket(e);
+    const b = await measure();
+    console.log(`read paths' relation locks at P = ${a.p}: ${JSON.stringify(a.counts)}; at P = ${b.p}: ${JSON.stringify(b.counts)}`);
+    expect(b.p).toBe(a.p + 3);
+    for (const [name, { f0 }] of Object.entries(paths)) {
+      for (const m of [a, b]) {
+        const n = m.counts[name]!;
+        expect({ name, p: m.p, n, within: n <= f0 + 3 * m.p }).toEqual({ name, p: m.p, n, within: true });
+      }
+      // At most three locks a partition (the partition of ripresa.finished and its two indexes).
+      const slope = (b.counts[name]! - a.counts[name]!) / 3;
+      expect({ name, slope, ok: slope <= 3 }).toEqual({ name, slope, ok: true });
+    }
+    // OI-15's read names its partitions (round 4's third change): never finished_attempts' parent.
+    expect(a.parents.recorded_response).toEqual([]);
+    expect(a.parents.task_detail).toEqual([]);
+  });
+
+  test('a recorded response is found in the partition history_from names while a keep-move is under way', async ({ db }) => {
+    const e = await Engine.open(db);
+    await buckets(e);
+    await e.putQueue('q', {});
+    const { id, lease } = await running(e, 1);
+    expect(await e.complete(lease, { r: 1 })).toBe('ok');
+    expect((await place(e, id)).place).toBe('bucket');
+    expect(await e.complete(lease, { r: 1 })).toBe('ok');
+    // The attempt goes to another bucket's partition and the finished row's history_from names it,
+    // as a keep-move's batches leave a task's history behind (P2, step 3).
+    const s = await db.session();
+    await s.query('begin');
+    await s.query("set local session_replication_role = 'replica'");
+    const other = (await s.query<{ id: string; lo: string }>(
+      `select b.id::text, b.lo::text from ripresa.history_buckets as b
+       where b.state = 'open' and b.id <> (select f.bucket from ripresa.finished as f where f.id = $1)
+       order by b.lo desc limit 1`,
+      [id],
+    )).rows[0]!;
+    expect((await s.query('update ripresa.finished_attempts set bucket_at = $2::timestamptz where task_id = $1', [id, other.lo])).rowCount).toBe(1);
+    await s.query('update ripresa.finished set history_from = $2::bigint where id = $1', [id, other.id]);
+    await s.query('commit');
+    await s.end();
+    expect(await e.one<{ n: number }>(`select count(*)::int as n from ripresa.finished_attempts_${Number(other.id)} where task_id = $1`, [id])).toEqual({ n: 1 });
+    expect(await e.complete(lease, { r: 1 })).toBe('ok');
+    expect(await e.complete(lease, { r: 2 })).toBe('lease_lost');
+    // Without history_from the attempt isn't where the read looks: the read names partitions.
+    await e.query('update ripresa.finished set history_from = null where id = $1', [id]);
+    expect(await e.complete(lease, { r: 1 })).toBe('lease_lost');
+  });
+});

@@ -124,7 +124,7 @@ async def settle(db: psycopg.AsyncConnection[Any], ids: list[Any], within: float
     deadline = time.monotonic() + within
     while True:
         cur = await db.execute(
-            "select state, result, error->>'type' from ripresa.tasks where id = any(%s) order by id", (ids,)
+            "select state, result, error->>'type' from ripresa_test.tasks where id = any(%s) order by id", (ids,)
         )
         rows = await cur.fetchall()
         if all(r[0] in TERMINAL for r in rows) or time.monotonic() > deadline:

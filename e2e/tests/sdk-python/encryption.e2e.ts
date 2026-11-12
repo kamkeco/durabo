@@ -57,7 +57,7 @@ test.describe('python sdk: the encryption hook (E20)', () => {
     const again = await enqueue(python, KEYS, 'k1', 'enc', 'enc_again', MARKER);
     const control = await enqueue(python, KEYS, 'k1', 'enc', 'enc_control', MARKER);
     for (const id of [flow, again, control]) await expect.poll(() => taskState(db, id), { timeout: 90_000 }).toBe('succeeded');
-    await expect.poll(async () => (await db.query("select 1 from ripresa.tasks where task = 'enc_tick' and state = 'succeeded'")).length, { timeout: 30_000 }).toBeGreaterThan(0);
+    await expect.poll(async () => (await db.query("select 1 from ripresa_test.tasks where task = 'enc_tick' and state = 'succeeded'")).length, { timeout: 30_000 }).toBeGreaterThan(0);
 
     // The round trip: what the producer reads with its keys is what the handlers returned.
     expect(await script(python, KEYS, 'k1', 'result', flow)).toEqual({
@@ -77,7 +77,7 @@ test.describe('python sdk: the encryption hook (E20)', () => {
     expect(await taskRow(db, flow)).toMatchObject({ failures: 1 }); // its first attempt failed, and the retry replayed both steps
 
     // What the database holds: envelopes, in every place a value goes.
-    const tasks = await db.query<{ task: string; payload: unknown; result: unknown }>('select task, payload, result from ripresa.tasks order by task');
+    const tasks = await db.query<{ task: string; payload: unknown; result: unknown }>('select task, payload, result from ripresa_test.tasks order by task');
     expect(new Set(tasks.map((t) => t.task))).toEqual(new Set(['enc_flow', 'enc_child', 'enc_again', 'enc_control', 'enc_tick']));
     for (const t of tasks) {
       expect(t.payload, t.task).toEqual(ENVELOPE);
@@ -86,7 +86,7 @@ test.describe('python sdk: the encryption hook (E20)', () => {
     // Every checkpoint of every kind the SDK writes (Python round 14, Part 2 item 5): a value of the
     // application's is an envelope; all else is the SDK's control metadata, of the forms the README's
     // residue lists ("Encryption") and the contract's item 22.
-    const checkpoints = await db.query<{ kind: string; name: string; value: Record<string, unknown> }>('select kind, name, value from ripresa.checkpoints order by task_id, seq');
+    const checkpoints = await db.query<{ kind: string; name: string; value: Record<string, unknown> }>('select kind, name, value from ripresa_test.checkpoints order by task_id, seq');
     const kinds = new Set<string>();
     for (const c of checkpoints) {
       const what = `${c.kind} ${c.name}`;
@@ -125,9 +125,9 @@ test.describe('python sdk: the encryption hook (E20)', () => {
     expect(await script(python, ROTATED, 'k2', 'result', id)).toEqual({ value: expected });
 
     // Each value names the key that encrypted it.
-    const row = await db.one<{ payload: unknown; result: unknown }>('select payload, result from ripresa.tasks where id = $1', [id]);
+    const row = await db.one<{ payload: unknown; result: unknown }>('select payload, result from ripresa_test.tasks where id = $1', [id]);
     expect([keyOf(row.payload), keyOf(row.result)]).toEqual(['k1', 'k2']);
-    const checkpoints = await db.query<{ name: string; value: Record<string, unknown> }>('select name, value from ripresa.checkpoints where task_id = $1 order by seq', [id]);
+    const checkpoints = await db.query<{ name: string; value: Record<string, unknown> }>('select name, value from ripresa_test.checkpoints where task_id = $1 order by seq', [id]);
     expect(checkpoints.map((c) => `${c.name} ${keyOf(c.value.ok ?? c.value.value)}`)).toEqual(['before k1', 'go k2', 'after k2']);
     // k2's result reads with k2 alone; without k2 it can't be.
     expect(await script(python, 'k2=second', 'k2', 'result', id)).toEqual({ value: expected });
@@ -184,7 +184,7 @@ test.describe('python sdk: the encryption hook (E20)', () => {
     for (const id of [wrong, unknown, plain]) expect(await fxSummary(fx, id)).toEqual({}); // no handler ran
     // The resumed handler started again, and its first durable call read the changed step: nothing after it ran.
     expect(await fxSummary(fx, changed)).toEqual({ ...effects, 'run/done@2': 1 });
-    expect((await db.query<{ name: string }>('select name from ripresa.checkpoints where task_id = $1 order by seq', [changed])).map((c) => c.name)).toEqual(['before', 'go']);
+    expect((await db.query<{ name: string }>('select name from ripresa_test.checkpoints where task_id = $1 order by seq', [changed])).map((c) => c.name)).toEqual(['before', 'go']);
 
     // Without encryption an envelope is refused; with read_plaintext, both kinds are read.
     const sealed = await enqueue(python, KEYS, 'k1', 'enc_b', 'enc_simple', MARKER);
@@ -209,7 +209,7 @@ test.describe('python sdk: the encryption hook (E20)', () => {
     expect(refused).toMatchObject({ error: 'ValueProfileError', field: 'payload' });
     expect(String(refused.message)).toMatch(/encrypted, it takes 10[0-9]{5} bytes as JSON, more than the 1048576 allowed/);
     expect(await script(python, KEYS, 'k1', 'big', String(size / 2))).toMatchObject({ task_id: expect.any(String) });
-    expect((await db.query("select 1 from ripresa.tasks where queue = 'enc_big'")).length).toBe(2);
+    expect((await db.query("select 1 from ripresa_test.tasks where queue = 'enc_big'")).length).toBe(2);
   });
 
   // A step's checkpoint is {"ok": value}, 8 bytes more, and the engine checks the whole: a step's or a
@@ -245,11 +245,11 @@ test.describe('python sdk: the encryption hook (E20)', () => {
         'enc_big_result=800000': { failed: { type: 'value_profile', message: 'result: encrypted, it takes 1066759 bytes as JSON, more than the 1048576 allowed' } },
       },
     });
-    expect(await db.one("select failures, epoch from ripresa.tasks where task = 'enc_big_result'")).toEqual({ failures: 1, epoch: '1' });
+    expect(await db.one("select failures, epoch from ripresa_test.tasks where task = 'enc_big_result'")).toEqual({ failures: 1, epoch: '1' });
 
     // What was stored fills its checkpoint to the byte: 1,048,576 bytes plain, 1,048,575 encrypted.
     const rows = await db.query<{ task: string; kind: string; bytes: number }>(
-      "select t.task, c.kind, octet_length(c.value::text) as bytes from ripresa.checkpoints c join ripresa.tasks t on t.id = c.task_id where c.name = 'big' and c.value ? 'ok'",
+      "select t.task, c.kind, octet_length(c.value::text) as bytes from ripresa_test.checkpoints c join ripresa_test.tasks t on t.id = c.task_id where c.name = 'big' and c.value ? 'ok'",
     );
     expect(rows.map((r) => `${r.task} ${r.kind} ${r.bytes}`).sort()).toEqual(
       ['enc_big', 'enc_big_sync'].flatMap((t) => [`${t} step 1048575`, `${t} step 1048576`, `${t} transaction 1048575`, `${t} transaction 1048576`]).sort(),
@@ -296,7 +296,7 @@ test.describe('python sdk: the encryption hook (E20)', () => {
       expect(out.spawned, keys).toEqual({ child: expect.any(String), other: target, own: 'queued' });
 
       // What was written: the App's own four tasks, the other App's two, the parent and its child; nothing a refused call made.
-      const rows = await db.query<{ id: string; payload: unknown }>('select id, payload from ripresa.tasks where queue like $1', [`${queue}%`]);
+      const rows = await db.query<{ id: string; payload: unknown }>('select id, payload from ripresa_test.tasks where queue like $1', [`${queue}%`]);
       const ownWrites = [...out.own, out.parent, out.spawned.child];
       expect(rows.map((r) => r.id).sort(), keys).toEqual([...ownWrites, ...out.foreign].sort());
       const payload = (id: string) => rows.find((r) => r.id === id)?.payload;

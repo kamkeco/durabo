@@ -288,7 +288,7 @@ async def effect_main() -> dict[str, Any]:
             mark("lease", "expires", 1, {"expires_ms": float(row[0])})
             worker.stop()  # the signal aborts: the observer and its task are cancelled, and end
         for _ in range(400):
-            found = await (await db.execute("select state from ripresa.tasks where id = %s", (EFFECT_ID,))).fetchone()
+            found = await (await db.execute("select state from ripresa_test.tasks where id = %s", (EFFECT_ID,))).fetchone()
             state = str(found[0]) if found is not None else ""
             ended = any(e["point"] == "attempt_ended" and e.get("task_id") == EFFECT_ID for e in EVENTS)
             if (MODE == "polite" and ended) or state == "succeeded":
@@ -330,7 +330,7 @@ async def main() -> dict[str, Any]:
             worker.stop()  # a second stop skips the grace: the held attempt is stopped at once
         states: dict[str, str] = {}
         for _ in range(300):
-            query = "select id, state from ripresa.tasks where id = any(%s)"
+            query = "select id, state from ripresa_test.tasks where id = any(%s)"
             rows = await (await db.execute(query, ([ref.task_id for ref in refs],))).fetchall()
             states = {str(row[0]): str(row[1]) for row in rows}
             epoch = {"lost": 1, "raises": 1, "sync_raises": 1, "stop": 2}.get(MODE)

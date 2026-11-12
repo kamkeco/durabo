@@ -111,8 +111,9 @@ type JobReport = { subxacts?: number; more?: boolean; fired?: number; parked?: n
  * opens more scopes than the budget.
  *
  * `budget` below 48 is a test hook: this database's tick_max_subxacts() answers it instead, so
- * promote's share, and the rows that fill it, shrink (at 32: 8 batches, 4,000 rows a call, against
- * 24 batches at 48), while every job after promote keeps its minimum share as at 48.
+ * promote's share, and the rows that fill it, shrink (at 40: 8 batches, 4,500 rows a call, against
+ * 16 batches at 48, with the 8 jobs after promote since E17's history and bucket jobs joined
+ * tick_jobs()), while every job after promote keeps its minimum share as at 48.
  */
 async function sustainedLoad(db: TestDb, total: number, poisoned: number, budget = 48): Promise<void> {
   if (budget !== 48) {
@@ -172,11 +173,12 @@ async function sustainedLoad(db: TestDb, total: number, poisoned: number, budget
 }
 
 test.describe('the schedules job under sustained load', () => {
-  // The budget at 32 (a test hook): 18,000 rows in all, against 72,000 at 48, which ran 33 to 40 s.
+  // The budget at 40 (a test hook): 18,000 rows in all, against 34,000 at 48. At 32, the minimum
+  // shares of the 8 jobs after promote left it none.
   test('with promote taking its whole share every call, 3 poisoned schedules of 10 are parked one per call, then the 7 healthy fire, no call above the budget of scopes', { timeout: 120_000 }, async ({
     db,
   }) => {
-    await sustainedLoad(db, 10, 3, 32);
+    await sustainedLoad(db, 10, 3, 40);
   });
 
   test('the same at the real budget of 48 scopes, with 30 poisoned schedules of 100 (heavy)', { timeout: 600_000 }, async ({ db }) => {

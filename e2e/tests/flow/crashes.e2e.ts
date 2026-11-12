@@ -116,6 +116,6 @@ test('random claims, exits, sleeps and kills never over-allocate a slot or leak 
   expect(await monitor.query("select count(*)::int as n from ripresa.tasks where state not in ('succeeded', 'failed', 'cancelled')"), `seed ${seed}`).toEqual([{ n: 0 }]);
   expect(await monitor.query('select count(*)::int as n from ripresa.flow_slots'), `seed ${seed}`).toEqual([{ n: 0 }]);
   // The run waited on children.
-  expect((await monitor.query<{ n: number }>('select count(*)::int as n from ripresa.tasks where parent_id is not null'))[0]?.n, `seed ${seed}`).toBeGreaterThan(0);
+  expect((await monitor.query<{ n: number }>('select count(*)::int as n from ripresa_test.tasks where parent_id is not null'))[0]?.n, `seed ${seed}`).toBeGreaterThan(0);
   await check('the drain');
 });

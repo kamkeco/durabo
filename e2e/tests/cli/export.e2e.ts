@@ -162,7 +162,7 @@ test.describe('cli: export (E11)', () => {
           await db.query(`select ripresa_v1.complete($1, $2, $3, '{}'::jsonb)`, [big.id, big.epoch, big.token]);
           const purged = await db.one<{ status: string }>(`select status from ripresa_v1.purge(array[$1::uuid], 'e2e')`, [big.id]);
           expect(purged.status).toBe('purged');
-          expect(await db.query('select 1 from ripresa.tasks where id = $1', [big.id])).toEqual([]);
+          expect(await db.query('select 1 from ripresa_test.tasks where id = $1', [big.id])).toEqual([]);
         }
         await holder.query('select pg_advisory_unlock($1)', [HOLD]);
       });

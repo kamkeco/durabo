@@ -38,16 +38,16 @@ async function enqueueMany(e: Engine, task: string, n: number): Promise<string[]
 /** Every task succeeded with its own message as its result, and no message is left over. */
 async function expectEachGotItsOwn(db: TestDb, ids: string[]): Promise<void> {
   const rows = await db.query<{ state: string; n: number }>(
-    'select state, count(*)::int as n from ripresa.tasks where id = any($1::uuid[]) group by state',
+    'select state, count(*)::int as n from ripresa_test.tasks where id = any($1::uuid[]) group by state',
     [ids],
   );
   expect(rows).toEqual([{ state: 'succeeded', n: ids.length }]);
-  const wrong = await db.query('select id, result from ripresa.tasks where id = any($1::uuid[]) and result is distinct from jsonb_build_object($2::text, id)', [
+  const wrong = await db.query('select id, result from ripresa_test.tasks where id = any($1::uuid[]) and result is distinct from jsonb_build_object($2::text, id)', [
     ids,
     'v',
   ]);
   expect(wrong).toEqual([]);
-  expect(await db.query('select task_id from ripresa.messages')).toEqual([]);
+  expect(await db.query('select task_id from ripresa_test.messages')).toEqual([]);
   expect(await db.query('select task_id from ripresa.waits')).toEqual([]);
 }
 

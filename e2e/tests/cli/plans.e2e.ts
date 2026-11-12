@@ -23,23 +23,30 @@ test('every read function reaches growing tables by index and reads a bounded nu
   const s = await db.session();
   await s.query("select ripresa_v1.put_queue('q1', '{}'), ripresa_v1.put_queue('q2', '{}')");
   const runAt = (offset: string) => `${lit(T0)}::timestamptz ${offset} + g * interval '1 ms'`;
-  await growBacklog(s, { queue: 'q1', series: 1, state: 'succeeded', version: 1, runAt: runAt("- interval '2 days'") }, 0, HISTORY);
+  // The history is grown ready and finished by its final transition below, so it moves to the
+  // finished tables (E17, P1): the reads are checked over both places.
+  await growBacklog(s, { queue: 'q1', series: 1, state: 'ready', version: 1, runAt: runAt("- interval '2 days'") }, 0, HISTORY);
   await growBacklog(s, { queue: 'q1', series: 2, state: 'ready', version: 1, runAt: runAt("- interval '1 day'"), task: 'a' }, 0, 2_000);
   await growBacklog(s, { queue: 'q1', series: 3, state: 'ready', version: 2, runAt: runAt("- interval '1 day'"), task: 'b' }, 0, 2_000);
   await growBacklog(s, { queue: 'q2', series: 4, state: 'scheduled', version: 1, runAt: runAt("+ interval '1 day'") }, 0, 2_000);
   await growBacklog(s, { queue: 'q2', series: 5, state: 'waiting', version: 1, runAt: runAt("- interval '1 day'") }, 0, 2_000);
-  // Some of the history failed, was cancelled or sits in quarantine.
-  await s.query(`update ripresa.tasks set state = 'failed', error = '{"type": "Boom", "message": "x"}'
-                  where id in (select id from ripresa.tasks where queue = 'q1' and state = 'succeeded' order by id limit 300)`);
-  await s.query(`update ripresa.tasks set state = 'cancelled' where id in (select id from ripresa.tasks where queue = 'q1' and state = 'succeeded' order by id desc limit 300)`);
+  // Some of the history failed or was cancelled, the rest succeeded; some sits in quarantine.
+  await s.query('select ripresa.history_ensure_buckets(ripresa.now())');
+  const history = `select id from ripresa.tasks where queue = 'q1' and task = 'job' and state = 'ready'`;
+  const final = `finished_at = ripresa.now(), expire_at = ripresa.now() + interval '7 days'`;
+  await s.query(`update ripresa.tasks set state = 'failed', error = '{"type": "Boom", "message": "x"}', ${final}
+                  where id in (${history} order by id limit 300)`);
+  await s.query(`update ripresa.tasks set state = 'cancelled', ${final} where id in (${history} order by id desc limit 300)`);
+  await s.query(`update ripresa.tasks set state = 'succeeded', result = '{}', ${final} where id in (${history})`);
+  expect((await s.query<{ n: number }>("select count(*)::int as n from ripresa.cli_finished_rows where queue = 'q1'")).rows[0]?.n).toBe(HISTORY);
   await s.query(`update ripresa.tasks set state = 'quarantined', finished_at = null, result = null
                   where id in (select id from ripresa.tasks where queue = 'q2' and state = 'waiting' order by id limit 200)`);
   await db.query(`select ripresa_v1.register_worker($1, '{"queues": ["q1"], "capabilities": [{"task": "a", "version": 1}]}')`, [WORKER_ID]);
   await enqueue(db, 'q1', 'a', 3);
   await claim(db, 'q1', 'a', 3);
   await s.query("select * from ripresa_v1.put_schedule('nightly', '{\"cron\": \"0 3 * * *\", \"queue\": \"q1\", \"task\": \"a\"}')");
-  await s.query('analyze ripresa.tasks, ripresa.workers, ripresa.queues');
-  const [some] = (await s.query<{ id: string }>("select id from ripresa.tasks where state = 'failed' limit 1")).rows;
+  await s.query('analyze ripresa.tasks, ripresa.finished, ripresa.finished_overflow, ripresa.workers, ripresa.queues');
+  const [some] = (await s.query<{ id: string }>("select id from ripresa.cli_finished_rows where state = 'failed' limit 1")).rows;
 
   // Each listing, filtered every way, on its first page and after the cursor that page returned.
   const filters: Array<[string | null, string | null, string | null]> = [
@@ -148,7 +155,9 @@ test('the one rule\'s settings: every read function sets them but role_map, whic
     return { reads, config: reads.length > 0 ? [...planner].sort() : [] };
   };
   const actual = (r: { name: string; definer: boolean; config: string[]; src: string }): object => ({
-    ...(r.name.startsWith('ripresa_v1.') ? { definer: r.definer } : { reads: relationsRead(r.src, relations) }), config: [...r.config].sort(),
+    // Less E17's marker reset (070_history.sql, history_reset_entries: SET ripresa.moving TO '' on
+    // every public entry, where the installer may set it), which isn't the rule's.
+    ...(r.name.startsWith('ripresa_v1.') ? { definer: r.definer } : { reads: relationsRead(r.src, relations) }), config: r.config.filter((c) => c !== 'ripresa.moving=').sort(),
   });
   const wrong = rows.filter((r) => JSON.stringify(actual(r)) !== JSON.stringify(expected(r))).map((r) => ({ name: r.name, has: actual(r), wants: expected(r) }));
   expect(wrong).toEqual([]);

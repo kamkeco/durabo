@@ -14,7 +14,10 @@ test('cancel and resume that waited for the task row take their times from when 
   const stalled = async (id: string, call: () => Promise<unknown>) => {
     const { started } = await e.one<{ started: Date }>('select clock_timestamp() as started');
     await holder.query('begin');
-    await holder.query('select 1 from ripresa.tasks where id = $1 for update', [id]);
+    // The task's row where it is: live, or (E17's history layout) its finished row, which resume locks.
+    for (const place of ['ripresa.tasks', 'ripresa.finished', 'ripresa.finished_overflow']) {
+      await holder.query(`select 1 from ${place} where id = $1 for update`, [id]);
+    }
     const pending = call();
     await waitUntilBlocked(db, pid);
     await pause(300);

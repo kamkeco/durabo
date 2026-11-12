@@ -22,7 +22,7 @@ const NEW = 100_000;
 /** expire_at - finished_at of a task, in milliseconds, and its state. */
 async function retentionOf(e: Engine, id: string) {
   return e.one<{ state: string; ms: number }>(
-    'select state, (extract(epoch from expire_at - finished_at) * 1000)::int as ms from ripresa.tasks where id = $1',
+    'select state, (extract(epoch from expire_at - finished_at) * 1000)::int as ms from ripresa_test.tasks where id = $1',
     [id],
   );
 }

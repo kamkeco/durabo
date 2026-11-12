@@ -42,8 +42,16 @@ test.describe('the idle tick', () => {
     // At 742c615 merged with main, promote 6, cascade 9, retention 10 (15 with two probes of the
     // registrations); at 254044cd, with the registrations' bound cached, 6, 6 and 7; now, with one
     // probe of workers_seen every call (3 buffers among 500 registrations), 6, 6 and 10.
+    // E17's row-delete cursor (430) reads its row, one descent of the due list and of the deferrals,
+    // and one of the retiring buckets' index (the fallback without a maintainer, design B): 11, one
+    // buffer more than L1's sweep, which had no fallback to look for.
+    // The bound, promote + 5 (6 + 5 = 11): before E17 retention was promote + 4 (10 against 6: its
+    // probes of the deferrals, the reservations and workers_seen beyond what promote reads); the
+    // fallback adds one keyed probe of the retiring buckets (history_buckets' partial index on
+    // state = 'retiring', empty when idle: its root page, one buffer). Nothing in it grows with the
+    // backlog; idle.e2e.ts checks the whole idle tick against 1M ready and 1M finished tasks.
     expect(cost.cascade).toBeLessThanOrEqual(cost.promote! + 1);
-    expect(cost.retention).toBeLessThanOrEqual(cost.promote! + 4);
+    expect(cost.retention).toBeLessThanOrEqual(cost.promote! + 5);
   });
 
   test("an idle tick reports the oldest registration's due time, and a clock set back deletes one made then", async ({ db }) => {
@@ -84,25 +92,25 @@ test.describe('the idle tick', () => {
     expect(await e.query('select id from ripresa.workers')).toEqual([]);
   });
 
-  test('a clock set back with a cursor in use hides no registration that commits after a call (B1-R5)', async ({ db, invariants }) => {
-    invariants.optOut('forges a failed task with history by direct inserts, to leave a cursor in use', ['I2', 'S']);
+  // E17 B3: L1's sweep, whose restart a clock set back left days ahead, is gone; the row-delete
+  // cursor (430_tick_retention.sql) never restarts and caches no bound. A cursor in use, twenty days
+  // on: a finished task with more history than one batch deletes, partly deleted and due again.
+  test('a clock set back with a cursor in use hides no registration that commits after a call (B1-R5)', async ({ db }) => {
     const e = await Engine.open(db);
     const writer = await Engine.open(db);
     const late = '01a1b21d-0000-7000-8000-00000000000e';
     const live = '01a1b21d-0000-7000-8000-00000000000f';
     const t0 = e.now.getTime();
-    // A cursor in use, twenty days on: a finished task with more history than one batch deletes
-    // keeps it, and its restart a minute after that call.
-    await e.putQueue('q', {});
+    await e.putQueue('q', { retention_ms: 0 });
     await e.advance(20 * DAY);
     const { task_id } = await e.one<{ task_id: string }>("select task_id from ripresa_v1.enqueue('q', 'job', '{}')");
+    const lease = await e.claimOne('q');
     await e.query(`insert into ripresa.checkpoints (task_id, seq, kind, name, value, epoch, created_at)
-                   select $1, g, 'step', 's', '{}', 1, now() from generate_series(0, 999) as g`, [task_id]);
-    await e.query("update ripresa.tasks set state = 'failed', finished_at = $2, expire_at = $3 where id = $1",
-      [task_id, new Date(t0 + 18 * DAY), new Date(t0 + 19 * DAY)]);
-    expect(await retention(e)).toMatchObject({ deleted: 0, errors: 0 });
-    const sweep = await e.one<{ recheck_at: Date }>('select recheck_at from ripresa.retention_sweep');
-    expect(sweep.recheck_at.getTime()).toBe(t0 + 20 * DAY + 60_000);
+                   select $1, g, 'step', 's', '{}', 1, ripresa.now() from generate_series(0, 999) as g`, [task_id]);
+    await e.complete(lease);
+    expect((await e.tick()).report.retention).toMatchObject({ fence_published: true, deleted: 0 });
+    expect((await e.tick()).report.retention).toMatchObject({ deleted: 0, errors: 0 });
+    expect(await e.one('select cursor_id::text as id from ripresa.retention_cursor')).toEqual({ id: task_id });
 
     // A registration at T0 left uncommitted; the clock set back to a week and a millisecond after
     // it, the cursor's restart still days ahead; a call that can't see it; then the commit.

@@ -42,8 +42,17 @@ test.describe('tick faults', () => {
     expect(report.retention).toMatchObject({ errors: 0, deleted: 0 });
   });
 
+  // E17 B3: finished tasks leave by the row-delete cursor (430_tick_retention.sql), which deletes
+  // nothing past the settled retention fence: a pass that finds a due row past it publishes the next
+  // fence, and the next tick's seal settles it. A transaction holding an xid (a producer holding a
+  // reservation) holds the fence's barrier, so that test settles a fence first with a throwaway task.
   test('retention skips a finished task whose reservation a producer holds, without waiting', async ({ db }) => {
     const e = await Engine.open(db);
+    await e.putQueue('fence', { retention_ms: 0 });
+    await e.enqueue('fence', 'job', {});
+    await e.complete(await e.claimOne('fence'));
+    expect((await e.tick()).report.retention).toMatchObject({ fence_published: true, deleted: 0 });
+    expect((await e.tick()).report.retention).toMatchObject({ deleted: 1 });
     await e.putQueue('q', { retention_ms: 0 });
     const id = await e.enqueue('q', 'job', {}, { idempotency_key: 'k' });
     await e.complete(await e.claimOne());
@@ -69,7 +78,9 @@ test.describe('tick faults', () => {
     await e.enqueue('q', 'job', {}, { idempotency_key: 'b' });
     for (const c of await e.claim('q', { limit: 2 })) await e.complete(c);
     await e.advance(1000);
-    // Retention deletes both tasks; their reservations live one more retention period.
+    // Retention deletes both tasks, once its fence is published and settled; their reservations
+    // live one more retention period.
+    expect((await e.tick()).report.retention).toMatchObject({ fence_published: true, deleted: 0 });
     expect((await e.tick()).report.retention).toMatchObject({ deleted: 2 });
     const next = await e.tick();
     expect(next.next_due_at?.getTime()).toBe(e.now.getTime() + 1000);
@@ -92,7 +103,8 @@ test.describe('tick faults', () => {
     for (const c of await e.claim('q', { limit: 1000 })) await e.complete(c);
     expect((await e.tick()).next_due_at?.getTime()).toBe(e.now.getTime() + 1000);
     await e.advance(1000);
-    // Two batches, 500 and 1, in one pass, whatever the machine's speed: the budget is no limit.
+    expect((await e.tick(60_000)).report.retention).toMatchObject({ fence_published: true, deleted: 0 });
+    // Batches of 50 in one pass, whatever the machine's speed: the budget is no limit.
     const { report } = await e.tick(60_000);
     expect(report.retention).toMatchObject({ deleted: 501, more: false });
   });
@@ -108,6 +120,7 @@ test.describe('tick faults', () => {
     await e.enqueue('q', 'job', {}, { idempotency_key: 'k' });
     await e.complete(await e.claimOne());
     await e.advance(1000);
+    expect((await e.tick()).report.retention).toMatchObject({ fence_published: true, deleted: 0 });
     expect((await e.tick()).report.retention).toMatchObject({ deleted: 1 });
     await e.advance(1000);
     // The holder locks the expired reservation; an enqueue of the key waits for it; the holder's

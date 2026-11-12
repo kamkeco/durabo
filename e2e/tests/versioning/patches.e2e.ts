@@ -250,8 +250,10 @@ test.describe("a run's history, patches included", () => {
     await e.putCheckpoint(l, 0, 'step', 'a', { ok: 0 });
     expect(await e.complete(l, 'done')).toBe('ok');
     await e.advance(1_000);
+    // E17: the tick that publishes the retention fence, then the one whose seal settles it.
     await e.tick(10_000);
-    expect(await e.query('select id from ripresa.tasks where id = $1', [id])).toEqual([]);
+    await e.tick(10_000);
+    expect(await e.query('select id from ripresa_test.tasks where id = $1', [id])).toEqual([]);
     expect(await e.query('select seq from ripresa.checkpoints where task_id = $1', [id])).toEqual([]);
   });
 });
