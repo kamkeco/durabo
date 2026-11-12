@@ -1,0 +1,6 @@
+# The release the upgrade CI job (E17, design E) upgrades from: one line, a commit or a tag of this
+# repository; lines starting with # are comments. Until the first release candidate is tagged it
+# names a commit of main whose SDKs both answer renew's `busy` (main after ws/engine-s2 merged), and
+# the job crosses the test-only DEMO migration. The coordinator sets it; UNSET makes the job refuse
+# to run (RIPRESA_UPGRADE_FROM overrides it for a local run).
+UNSET
