@@ -79,7 +79,7 @@ export async function taskState(db: TestDb, taskId: string): Promise<string> {
 /** A task's attempts, in epoch order, with how each ended. */
 export function attempts(db: TestDb, taskId: string): Promise<Array<{ epoch: number; outcome: string }>> {
   return db.query<{ epoch: number; outcome: string }>(
-    'select epoch::int as epoch, outcome from ripresa.attempts where task_id = $1 order by epoch',
+    'select epoch::int as epoch, outcome from ripresa_test.attempts where task_id = $1 order by epoch',
     [taskId],
   );
 }

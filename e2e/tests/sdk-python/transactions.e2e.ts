@@ -430,7 +430,7 @@ test.describe('python sdk: idempotency keys and started markers', () => {
     const written = await enqueue(db, 'tx', 'reconciled', { how: 'none' });
     await python.worker(WORKER);
     for (const id of [written, foreign]) await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('succeeded');
-    const epochType = async (id: string) => (await db.one<{ type: string }>("select jsonb_typeof(value #> '{ok,epoch}') as type from ripresa.checkpoints where task_id = $1 and seq = 1", [id])).type;
+    const epochType = async (id: string) => (await db.one<{ type: string }>("select jsonb_typeof(value #> '{ok,epoch}') as type from ripresa_test.checkpoints where task_id = $1 and seq = 1", [id])).type;
     expect(await epochType(written)).toBe('number');
     expect(await epochType(foreign)).toBe('string');
     const key = `${foreign}:0:charge`;

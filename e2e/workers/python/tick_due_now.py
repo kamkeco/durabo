@@ -59,7 +59,7 @@ async def main() -> None:
         async with await psycopg.AsyncConnection.connect(app.dsn, autocommit=True) as db:
             give_up = time.monotonic() + 30.0
             while (
-                await (await db.execute("select state from ripresa.tasks where id = %s", (hold.task_id,))).fetchone()
+                await (await db.execute("select state from ripresa_test.tasks where id = %s", (hold.task_id,))).fetchone()
             ) != ("running",) and time.monotonic() < give_up:
                 await asyncio.sleep(0.05)
             first = len(ticks)

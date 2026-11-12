@@ -57,6 +57,7 @@ end $$;
 -- anyway: p_error with the attempt's error (fail, quarantine), p_result with the task's result
 -- (complete: a succeeded task never runs again, so its result is that attempt's). Always one row,
 -- of NULLs when there is no such response. Read under the task's row lock, which the caller holds.
+-- 070_history.sql replaces it with the read over both places (E17, P1, LeaseCall).
 create function ripresa.recorded_response(
   p_task_id uuid, p_epoch bigint, p_lease_token uuid, p_operation text, p_request_hash bytea,
   p_error jsonb default null, p_result jsonb default null,

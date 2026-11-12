@@ -214,7 +214,7 @@ export async function taskState(db: TestDb, taskId: string): Promise<string> {
 /** Attempts of a task in epoch order: outcome and epoch. */
 export async function attempts(db: TestDb, taskId: string): Promise<Array<{ epoch: number; outcome: string }>> {
   return db.query<{ epoch: number; outcome: string }>(
-    'select epoch::int as epoch, outcome from ripresa.attempts where task_id = $1 order by epoch',
+    'select epoch::int as epoch, outcome from ripresa_test.attempts where task_id = $1 order by epoch',
     [taskId],
   );
 }

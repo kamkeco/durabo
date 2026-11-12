@@ -156,7 +156,7 @@ test('a canary in every payload never reaches a notification, an engine error, a
   const audit = await db.query<{ row: string }>('select row_to_json(a)::text as row from ripresa.audit a order by at, id');
   const maintenance = await db.query<{ row: string }>('select row_to_json(m)::text as row from ripresa.maintenance_errors m');
   const occurrences = await db.query<{ row: string }>(
-    "select row_to_json(t)::text as row from ripresa.tasks t where t.idempotency_key like 'ripresa:schedule:%'",
+    "select row_to_json(t)::text as row from ripresa_test.tasks t where t.idempotency_key like 'ripresa:schedule:%'",
   );
   console.log(
     `canary workload: ${ids.length + again.length} tasks, ${occurrences.length} occurrences, ${notes.length} notifications, ` +
@@ -183,6 +183,6 @@ test('a canary in every payload never reaches a notification, an engine error, a
   ].filter((text) => text.includes(CANARY) || text.includes(CANARY.slice(7)));
   expect(leaks).toEqual([]);
   // The values themselves were stored: the canary is in the data, just nowhere else.
-  const stored = await db.one<{ n: number }>("select count(*)::int as n from ripresa.tasks where payload::text like '%' || $1 || '%'", [CANARY]);
+  const stored = await db.one<{ n: number }>("select count(*)::int as n from ripresa_test.tasks where payload::text like '%' || $1 || '%'", [CANARY]);
   expect(stored.n).toBeGreaterThan(10);
 });

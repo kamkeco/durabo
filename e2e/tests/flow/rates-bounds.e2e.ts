@@ -30,7 +30,7 @@ const DAY = 86_400_000;
 
 async function counts(e: Engine, queue = 'q'): Promise<Record<string, number>> {
   const rows = await e.query<{ state: string; n: number }>(
-    'select state, count(*)::int as n from ripresa.tasks where queue = $1 group by state order by state', [queue]);
+    'select state, count(*)::int as n from ripresa_test.tasks where queue = $1 group by state order by state', [queue]);
   return Object.fromEntries(rows.map((r) => [r.state, r.n]));
 }
 
@@ -45,7 +45,7 @@ async function heldByNothing(e: Engine): Promise<number> {
 async function startTimes(e: Engine): Promise<number[]> {
   const rows = await e.query<{ ms: number }>(
     `select (extract(epoch from a.started_at - min(a.started_at) over ()) * 1000)::int as ms
-     from ripresa.attempts as a order by a.started_at`);
+     from ripresa_test.attempts as a order by a.started_at`);
   return rows.map((r) => r.ms);
 }
 
@@ -1505,7 +1505,7 @@ test.describe('R7: a release position never outlives the tasks of its id (exact 
     await e.advance(61_000);
     for (let i = 0; i < 4 && (await heldUnder(e, id)); i++) await e.tick();
     expect(await heldUnder(e, id)).toBe(0);
-    expect((await e.one<{ n: number }>("select count(*)::int as n from ripresa.tasks where state = 'failed'")).n).toBeGreaterThanOrEqual(left);
+    expect((await e.one<{ n: number }>("select count(*)::int as n from ripresa_test.tasks where state = 'failed'")).n).toBeGreaterThanOrEqual(left);
     for (let i = 0; i < 2; i++) await e.tick();
     expect(await releaseAfter(e, id)).toBeNull();
     await expectQuiet(e);

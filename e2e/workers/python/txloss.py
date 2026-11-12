@@ -131,7 +131,7 @@ async def main() -> None:
         assert row is not None
         deadline = time.monotonic() + 40.0
         while True:
-            cur = await db.execute("select state, epoch, result from ripresa.tasks where id = %s", (row[0],))
+            cur = await db.execute("select state, epoch, result from ripresa_test.tasks where id = %s", (row[0],))
             found = await cur.fetchone()
             assert found is not None
             if found[0] in ("succeeded", "failed", "quarantined", "cancelled") or time.monotonic() > deadline:

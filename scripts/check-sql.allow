@@ -157,6 +157,7 @@ function has_type_privilege   whether a role may use a type
 function pg_has_role          whether a role is a member of another (E19's role_map: is the caller mapped; migrate_lock: is the lock holder's login role a member of the owner, 971_migrate_lock.sql; migration_grants_touched: which roles the owner can become, 973_migrate_steps.sql)
 function has_parameter_privilege whether a role may set a server parameter (973_migrate_steps.sql: whether the owner, or a role it can become, could turn track_counts off)
 function pg_describe_object   an object's kind and qualified name, from its catalog's OID and its own (960_roles.sql's owner_check: names each object another role owns); it reads only that object's catalog rows
+function pg_get_expr          a column default's text, deparsed from the node tree pg_attrdef stores (070_history.sql's history_mirror: a finished twin's copy of its live table's columns); it runs nothing and reads no row
 
 # Which cluster, database and installation a connection reaches (700_transactions.sql's
 # engine_database, E08), so an SDK refuses a transactional step on a connection to another database.
@@ -197,6 +198,7 @@ writer ripresa.resolve_wait       a resolver: send_to locks the waiting task FOR
 writer ripresa.tasks_wait_trigger a cancellation's outcome, fired by the UPDATE of the task's state, which holds its row (500_waits.sql)
 writer ripresa.time_out_waits     tick's wait timeouts, on the batch tick_waits locked FOR NO KEY UPDATE SKIP LOCKED (530_wait_jobs.sql)
 writer ripresa_v1.patched         its own negative seqs only, under lock_lease (850_patches.sql)
+writer ripresa.history_members_back resume's move back of a finished task's checkpoints, under the finished row's FOR UPDATE that history_locate took first; the task isn't live until resume's update commits (070_history.sql, written by history_compile)
 
 # This transaction's own counts of the rows it wrote in a relation, by OID, from the backend's
 # pending statistics (973_migrate_steps.sql's migration_grants_touched, E17): whether a batch run may

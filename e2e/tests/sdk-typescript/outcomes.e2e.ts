@@ -63,7 +63,7 @@ test.describe('typescript sdk: outcomes', () => {
 
     expect(await taskRow(db, id)).toMatchObject({ result: 'bg' });
     expect(await fxSummary(fx, id)).toEqual({ 'bg/start@1': 1 });
-    const rows = await db.query<{ seq: number; name: string; value: unknown; created_at: Date }>('select seq, name, value, created_at from ripresa.checkpoints where task_id = $1 order by seq', [id]);
+    const rows = await db.query<{ seq: number; name: string; value: unknown; created_at: Date }>('select seq, name, value, created_at from ripresa_test.checkpoints where task_id = $1 order by seq', [id]);
     expect(rows.map((c) => [c.seq, c.name, c.value])).toEqual([[0, 'bg', { ok: 'bg' }], [1, 'sleep', rows[1]?.value]]);
     expect((rows[0]?.created_at as Date).getTime()).toBeLessThanOrEqual((rows[1]?.created_at as Date).getTime());
     expect(await attempts(db, id)).toEqual([{ epoch: 1, outcome: 'suspended' }, { epoch: 2, outcome: 'succeeded' }]);

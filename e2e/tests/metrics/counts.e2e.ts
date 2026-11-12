@@ -129,8 +129,8 @@ test.describe('what the trigger counts', () => {
     const l = await e.claimOne();
     expect(await e.complete(l)).toBe('ok');
     mark = await lastDeltaId(e.client);
-    await e.query('delete from ripresa.attempts where task_id = $1', [l.task_id]);
-    await e.query('delete from ripresa.tasks where id = $1', [l.task_id]);
+    // E17's history layout: the finished task has moved; purge deletes it from its partition.
+    expect(await e.query("select status from ripresa_v1.purge(array[$1]::uuid[], 'test')", [l.task_id])).toEqual([{ status: 'purged' }]);
     expect(await deltasSince(e.client, mark)).toEqual([]);
     // A live task's delete keeps the gauges exact.
     const live = l.task_id === a ? b : a;
@@ -268,7 +268,7 @@ test('a randomized workload of every transition: every gauge equals the table an
     );
     await e.tick();
     const lost = new Set(
-      (await e.query<{ k: string }>("select task_id || '/' || epoch as k from ripresa.attempts where outcome = 'lost'")).map((r) => r.k),
+      (await e.query<{ k: string }>("select task_id || '/' || epoch as k from ripresa_test.attempts where outcome = 'lost'")).map((r) => r.k),
     );
     for (const r of before) {
       const k = `${r.id}/${r.epoch}`;
@@ -304,7 +304,7 @@ test('a randomized workload of every transition: every gauge equals the table an
       const ls = [...running.values()];
       if (ls.length > 0) await act(rng.pick(ls));
     } else if (r < 0.75) {
-      const t = await e.query<{ id: string }>('select id from ripresa.tasks order by random() limit 1');
+      const t = await e.query<{ id: string }>('select id from ripresa_test.tasks order by random() limit 1');
       if (t[0]) await e.cancel(t[0].id);
     } else if (r < 0.8) {
       const ws = [...waiting.entries()];
@@ -315,11 +315,11 @@ test('a randomized workload of every transition: every gauge equals the table an
       }
     } else if (r < 0.8 + 0.05 * 0.3) {
       // The CLI's rerun (950_admin.sql): a new task through enqueue_checked, entered by create.
-      const t = await e.query<{ id: string }>("select id from ripresa.tasks where state in ('succeeded', 'failed', 'cancelled') order by random() limit 1");
+      const t = await e.query<{ id: string }>("select id from ripresa_test.tasks where state in ('succeeded', 'failed', 'cancelled') order by random() limit 1");
       if (t[0]) expect((await e.one<{ status: string }>('select status from ripresa_v1.rerun($1)', [t[0].id])).status).toBe('rerun');
     } else if (r < 0.85) {
       const t = await e.query<{ id: string; state: string }>(
-        "select id, state from ripresa.tasks where state in ('quarantined', 'failed', 'cancelled') order by random() limit 1",
+        "select id, state from ripresa_test.tasks where state in ('quarantined', 'failed', 'cancelled') order by random() limit 1",
       );
       if (t[0] && (await e.one<{ s: string }>('select ripresa_v1.resume($1) as s', [t[0].id])).s === 'resumed') {
         resumes++;
@@ -340,7 +340,7 @@ test('a randomized workload of every transition: every gauge equals the table an
   expect(await events(e.client, "op_name = 'unknown'"), note).toEqual({});
   // Attempts by outcome, durations included: every transition out of running, as attempts.outcome.
   const ended = await e.query<{ outcome: string; n: string; ms: string }>(
-    `select outcome, count(*) as n, sum(ripresa.ms_between(started_at, ended_at)) as ms from ripresa.attempts
+    `select outcome, count(*) as n, sum(ripresa.ms_between(started_at, ended_at)) as ms from ripresa_test.attempts
      where outcome <> 'running' group by 1 order by 1`,
   );
   const OUT = "from_state = 'running' and kind in ('m', 'o')";
@@ -353,19 +353,19 @@ test('a randomized workload of every transition: every gauge equals the table an
   expect(byLabel(now, 'ripresa_attempts_total'), note).toEqual(byOutcome);
   expect(total(now, 'ripresa_attempt_duration_seconds_count'), note).toBe(ended.reduce((s, a) => s + Number(a.n), 0));
   expect(Math.round(total(now, 'ripresa_attempt_duration_seconds_sum') * 1000), note).toBe(ended.reduce((s, a) => s + Number(a.ms), 0));
-  expect(total(now, 'ripresa_schedule_to_start_seconds_count'), note).toBe(Number((await e.one<{ n: string }>('select count(*) as n from ripresa.attempts')).n));
+  expect(total(now, 'ripresa_schedule_to_start_seconds_count'), note).toBe(Number((await e.one<{ n: string }>('select count(*) as n from ripresa_test.attempts')).n));
   expect(Math.round(total(now, 'ripresa_schedule_to_start_seconds_sum') * 1000), note).toBe(claimWaitMs);
   for (const h of ['ripresa_attempt_duration_seconds', 'ripresa_schedule_to_start_seconds']) {
     const inf = now.filter((s) => s.name === `${h}_bucket` && s.le === Number.POSITIVE_INFINITY).reduce((a, s) => a + s.value, 0);
     expect(inf, `${note}, ${h}`).toBe(total(now, `${h}_count`));
   }
   // Enqueued: the tasks created, never a key move.
-  expect(await events(e.client, "op_name = 'create'"), note).toEqual({ '': Number((await e.one<{ n: string }>('select count(*) as n from ripresa.tasks')).n) });
+  expect(await events(e.client, "op_name = 'create'"), note).toEqual({ '': Number((await e.one<{ n: string }>('select count(*) as n from ripresa_test.tasks')).n) });
   // Retries by cause, as the calls answered and tick reaped.
   expect(await events(e.client, "op_name in ('failed', 'lost') and from_state = 'running' and to_state in ('scheduled', 'ready') and kind in ('m', 'o')", 'cause'), note).toEqual(retries);
   // Finished by state: what is final now, and what resume took out of it.
   const finals = await e.query<{ state: string; n: string }>(
-    "select state, count(*) as n from ripresa.tasks where state in ('succeeded', 'failed', 'cancelled') group by 1",
+    "select state, count(*) as n from ripresa_test.tasks where state in ('succeeded', 'failed', 'cancelled') group by 1",
   );
   const finished = Object.fromEntries(finals.map((f) => [f.state, Number(f.n) + (resumedFrom[f.state] ?? 0)]));
   for (const s of ['succeeded', 'failed', 'cancelled']) if (!(s in finished) && resumedFrom[s]) finished[s] = resumedFrom[s] as number;
@@ -373,14 +373,14 @@ test('a randomized workload of every transition: every gauge equals the table an
   expect(await events(e.client, "op_name = 'resume'"), note).toEqual(resumes > 0 ? { '': resumes } : {});
   // Quarantines by cause: every one in this workload ends an attempt, whose error has the type.
   const q = await e.query<{ cause: string; n: string }>(
-    "select ripresa.metric_cause(error ->> 'type') as cause, count(*) as n from ripresa.attempts where outcome = 'quarantined' group by 1",
+    "select ripresa.metric_cause(error ->> 'type') as cause, count(*) as n from ripresa_test.attempts where outcome = 'quarantined' group by 1",
   );
   expect(await events(e.client, "op_name = 'quarantined'", 'cause'), note).toEqual(Object.fromEntries(q.map((x) => [x.cause, Number(x.n)])));
 
   // Retention's and purge's deletes of finished tasks count nothing.
   const mark = await lastDeltaId(e.client);
   await e.query(
-    "select * from ripresa_v1.purge(array(select id from ripresa.tasks where state in ('succeeded', 'failed', 'cancelled')), 'test')",
+    "select * from ripresa_v1.purge(array(select id from ripresa_test.tasks where state in ('succeeded', 'failed', 'cancelled')), 'test')",
   );
   for (let i = 0; i < 5; i++) await tick();
   expect(await deltasSince(e.client, mark), note).toEqual(

@@ -45,7 +45,7 @@ async function abandoned(e: Engine) {
   return { parent, p, child };
 }
 
-const stateOf = async (e: Engine, id: string) => (await e.one<{ state: string }>('select state from ripresa.tasks where id = $1', [id])).state;
+const stateOf = async (e: Engine, id: string) => (await e.one<{ state: string }>('select state from ripresa_test.tasks where id = $1', [id])).state;
 
 /** The exception scopes every job of a tick opened together. */
 const subxactsOf = (report: Report) =>
@@ -55,10 +55,13 @@ test.describe("tick's wait and cascade jobs", () => {
   test('the cascade passes over a family whose parent a producer holds instead of waiting for it', async ({ db, sessions }) => {
     const e = await Engine.open(db);
     const [[parent, child]] = (await finishedFamilies(e, 1)) as [[string, string]];
-    // A producer's send to the finished parent, left uncommitted, holds the parent's row.
+    // Another transaction, left uncommitted, holds the finished parent's row the cascade locks: its
+    // ripresa.final_parents row (E17's history layout; a send to a finished task answers from the
+    // finished row and locks nothing now).
     const producer = await sessionAt(sessions, 'producer', 'read committed');
     await producer.begin();
     expect(await producer.query(SEND_SQL, [JSON.stringify({ task_id: parent }), 't', '1'])).toEqual([{ status: 'finished', task_id: parent }]);
+    expect(await producer.query('select task_id from ripresa.final_parents where task_id = $1 for no key update', [parent])).toEqual([{ task_id: parent }]);
     // A blocked tick would hold every job's advisory lock; a lock timeout turns a wait into an error.
     const ticker = await sessionAt(sessions, 'ticker', 'read committed');
     await ticker.query("select set_config('lock_timeout', '30s', false)");
@@ -89,7 +92,7 @@ test.describe("tick's wait and cascade jobs", () => {
     await producer.commit();
     const [done] = await ticker.query<{ report: Report }>(TICK_SQL);
     expect(done!.report.cascade).toMatchObject({ cancelled: 1, dequeued: 1 });
-    expect(await e.query('select state, error ->> $2 as reason from ripresa.tasks where id = $1', [child, 'reason'])).toEqual([
+    expect(await e.query('select state, error ->> $2 as reason from ripresa_test.tasks where id = $1', [child, 'reason'])).toEqual([
       { state: 'cancelled', reason: 'abandoned' },
     ]);
   });
@@ -121,7 +124,7 @@ test.describe("tick's wait and cascade jobs", () => {
     expect(t.next_due_at).toEqual(NOW);
     await holder.commit();
     expect((await e.tick(60_000)).report.cascade).toMatchObject({ cancelled: 100 });
-    expect((await e.query("select count(*)::int as n from ripresa.tasks where state = 'cancelled'"))[0]).toEqual({ n: 101 });
+    expect((await e.query("select count(*)::int as n from ripresa_test.tasks where state = 'cancelled'"))[0]).toEqual({ n: 101 });
   });
 
   test("a parent whose flag can't be cleared is reported, and the rest of the cascade commits", async ({ db }) => {
@@ -130,8 +133,11 @@ test.describe("tick's wait and cascade jobs", () => {
     // An injected fault: the first parent's cascade_pending can't be cleared.
     await db.query(`create function public.stuck_flag() returns trigger language plpgsql as $$
       begin raise exception 'injected flag fault'; end $$`);
-    await db.query(`create trigger stuck_flag before update of cascade_pending on ripresa.tasks for each row
-      when (old.id = '${bad}' and old.cascade_pending and not new.cascade_pending) execute function public.stuck_flag()`);
+    // The parent has moved (E17's history layout): its flag is cleared on its finished row.
+    for (const place of ['ripresa.tasks', 'ripresa.finished', 'ripresa.finished_overflow']) {
+      await db.query(`create trigger stuck_flag before update of cascade_pending on ${place} for each row
+        when (old.id = '${bad}' and old.cascade_pending and not new.cascade_pending) execute function public.stuck_flag()`);
+    }
     const t = await e.tick(60_000);
     // Reported and set aside with a backoff (rule d), never quarantined: it's a finished task.
     expect(t.report.cascade).toMatchObject({ cancelled: 2, parents_done: 1, errors: 1, deferred: 1, quarantined: 0, more: false });
@@ -207,7 +213,7 @@ test.describe("tick's wait and cascade jobs", () => {
       const later = await e.tick(60_000);
       expect(subxactsOf(later.report)).toBeLessThanOrEqual(48);
     }
-    expect((await e.query("select count(*)::int as n from ripresa.tasks where state = 'quarantined'"))[0]).toEqual({ n: 40 });
+    expect((await e.query("select count(*)::int as n from ripresa_test.tasks where state = 'quarantined'"))[0]).toEqual({ n: 40 });
   });
 
   test("a timed-out wait's abandoned children don't count in its batch, and the queue's head is indexed", async ({ db, invariants }) => {
@@ -227,16 +233,33 @@ test.describe("tick's wait and cascade jobs", () => {
       await e.query(
         `insert into ripresa.waits (task_id, seq, kind, name, epoch, children, mode, deadline_at, created_at)
          select $1, 0, 'wait', 'kids', 1, array_agg(id order by id), 'all', $2::timestamptz + interval '1 second', $2
-         from ripresa.tasks where parent_id = $1`,
+         from ripresa_test.tasks where parent_id = $1`,
         [parent, T0],
       );
     }
     await e.advance(5_000);
     const t = await e.tick(60_000);
     expect(t.report.waits).toMatchObject({ resolved: 2, batches: 1 });
-    // The cascade then queues and drains the 400 abandoned children, 33 queue entries per batch.
-    expect(t.report.cascade).toMatchObject({ cancelled: 400, queued: 400, dequeued: 400 });
-    expect((t.report.cascade!.batches as number) >= 13).toBe(true);
+    // The cascade then queues and drains the 400 abandoned children, 33 queue entries per batch,
+    // within its share of the tick's scopes. It did all 400 in this one tick until E17's history
+    // job (72, 445_tick_history.sql) joined ripresa.tick_jobs(): rule (a) reserves a minimum share
+    // (tick_min_share, 4) of the 48 scopes for every job still to come, so the cascade now did 398
+    // and said more. The contract promises the cascade no count a tick (coordinator, 2026-11-11):
+    // what it does promise is asserted here, each level cancelled, every tick within its bound
+    // (its scopes, its batches' entries) with no error, and the rest in the next tick, at most two.
+    const total = { cancelled: 0, queued: 0, dequeued: 0, batches: 0 };
+    let cascade = t.report.cascade!;
+    for (let ticks = 0; ; ticks++) {
+      expect({ errors: cascade.errors, quarantined: cascade.quarantined }, JSON.stringify(cascade)).toEqual({ errors: 0, quarantined: 0 });
+      expect(cascade.subxacts as number, JSON.stringify(cascade)).toBeLessThanOrEqual(48);
+      expect(cascade.dequeued as number, JSON.stringify(cascade)).toBeLessThanOrEqual(33 * (cascade.batches as number));
+      for (const k of Object.keys(total) as (keyof typeof total)[]) total[k] += cascade[k] as number;
+      if (cascade.more !== true) break;
+      expect(ticks, 'the cascade drains the 400 within two ticks').toBeLessThan(1);
+      cascade = (await e.tick(60_000)).report.cascade!;
+    }
+    expect(total).toMatchObject({ cancelled: 400, queued: 400, dequeued: 400 });
+    expect(total.batches >= 13).toBe(true);
     await e.query("insert into ripresa.cancel_queue (task_id, reason, queued_at) select gen_random_uuid(), 'abandoned', now() from generate_series(1, 5000)");
     await e.query('analyze ripresa.cancel_queue');
     const plan = await e.query<{ 'QUERY PLAN': string }>('explain select min(queued_at) from ripresa.cancel_queue');

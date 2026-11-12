@@ -105,9 +105,9 @@ export async function keyUse(e: Engine, key: string | null, queue = 'q'): Promis
   return { inUse: Number(r.in_use), held: Number(r.held), owed: Number(r.owed), max: Number(r.max_running) };
 }
 
-/** States of the given tasks, in order. */
+/** States of the given tasks, in order, live or finished (E17's history layout: ripresa_test.tasks). */
 export async function states(e: Engine, ids: string[]): Promise<string[]> {
-  const rows = await e.query<{ id: string; state: string }>('select id, state from ripresa.tasks where id = any ($1)', [ids]);
+  const rows = await e.query<{ id: string; state: string }>('select id, state from ripresa_test.tasks where id = any ($1)', [ids]);
   const by = new Map(rows.map((r) => [r.id, r.state]));
   return ids.map((id) => by.get(id) ?? 'missing');
 }

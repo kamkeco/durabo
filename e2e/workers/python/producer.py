@@ -222,7 +222,7 @@ async def mapping() -> dict[str, Any]:
     # measured the same by PostgreSQL. One more element is refused locally (the "profile" scenario).
     fits = await add_async.enqueue([-0.0] * (MAX_JSON_BYTES // 5), queue="nobody")  # type: ignore[arg-type]
     async with await psycopg.AsyncConnection.connect(dsn) as conn:
-        cur = await conn.execute("select octet_length(payload::text) from ripresa.tasks where id = %s", (fits.task_id,))
+        cur = await conn.execute("select octet_length(payload::text) from ripresa_test.tasks where id = %s", (fits.task_id,))
         out["minus_zeros"] = {"bytes": (await cur.fetchone() or [None])[0], "limit": MAX_JSON_BYTES}
     seconds = timezone(timedelta(hours=1, seconds=30))
     ref = await add_async.enqueue({"a": 1, "b": 1}, queue="nobody", run_at=datetime(2030, 1, 1, tzinfo=seconds))

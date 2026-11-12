@@ -28,6 +28,12 @@ begin
   perform ripresa.migration_owner_check();
   perform ripresa.migration_create_check();
   perform ripresa.owner_check('migration');
+  -- As 990 runs history_mirror and history_reset_entries: every twin holds every live column, and
+  -- every ripresa_v1 function empties the move's marker on entry (migrate_done does both each step).
+  if ripresa.history_mirror_due() then
+    perform ripresa.history_mirror();
+  end if;
+  perform ripresa.history_reset_entries();
   revoke all on schema ripresa from public;
   revoke all on schema ripresa_v1 from public;
   revoke all on all functions in schema ripresa from public;
