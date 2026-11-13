@@ -205,6 +205,30 @@ rate grow with the producers. This is the worst case, every commit notifying; wa
 notifies only while a worker of the shard is armed, so producers of a busy shard pay nothing
 (`bench/wake.py`). The reference environment's disks decide the published figure.
 
+**The same cost with workers, in the arming regime (2026-11-14, indicative).** A scratch script on
+the same server under the bench lock: the same 8 producers, at full speed, one enqueue per
+transaction, plus K Python SDK worker processes (the defaults: concurrency 10, `poll_interval` 1 s,
+wake-ups on) with a handler that returns at once, and no listener that arms. Wake-ups on against off
+in alternating order, six rounds of 3 s, the workers draining between rounds. NOTIFYs were counted at
+a plain listener; enqueue-to-start runs from the enqueue call's return to the handler's first line.
+
+| K workers | off, median tasks/s | on, median tasks/s | median cost (paired) | commits that notify | enqueue-to-start p50 / p99, off | on |
+|---|---|---|---|---|---|---|
+| 4 | 1,965 | 1,785 | 9.2% (6.4% to 15.0%) | 0.3% | 1,356 / 2,149 ms | 618 / 1,415 ms |
+| 16 | 1,225 | 1,225 | 0.0% (−23.7% to 9.3%) | 0.9% | 45 / 645 ms | 17 / 134 ms |
+
+Only about 1 commit in 100 to 300 notifies. That's because busy workers aren't armed, and a shard
+whose workers are all busy notifies nothing. The NOTIFY ceiling above doesn't apply in this regime.
+These numbers are bound by the machine, not by notifications. The laptop has 8 cores, and the
+workers' CPU takes most of it: the producers' rate with the switch off falls from 3,700 a second
+without workers to 1,965 with 4 and 1,225 with 16. At K = 4 the workers don't keep up (a backlog of
+up to 3,167 tasks when the producers stop, so the latencies are queueing). At K = 16 the backlog
+stays at 239 or under, but four leases were lost to CPU starvation. K = 4's 9.2% doesn't come from
+notifications either: 0.3% of commits notify. With wake-ups on, the workers drain more during the
+round (backlogs of 1,253 to 2,101 against 2,577 to 3,167), so they compete harder with the
+producers. Neither p99 meets E07's 20 ms on this machine. The reference environment, with workers
+on hosts of their own, decides the published figure.
+
 ## What runs out first
 
 In the order this machine hit them:
