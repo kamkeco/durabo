@@ -70,7 +70,8 @@ test('tasks show names the limit holding a held task, by its key or its queue, w
 // The rate build's settings (E09, rate limits) are read back where the others are: ripresa_v1.queue
 // returns put_queue's columns, the six rate settings included with their defaults resolved as
 // put_queue returns them, and `queues` shows them. Before, queue() stopped at default_max_losses
-// and `queues` said nothing of a rate limit.
+// and `queues` said nothing of a rate limit. It returns S2's task bounds too (max_task_messages and
+// max_task_children, which put_queue returns after the rate settings): the read equals the write.
 test('queue() returns the six rate settings as put_queue does, and queues shows each rate limit with its interval and burst', async ({ db, procs }) => {
   const put = await db.query(`select * from ripresa_v1.put_queue('metered', '{"rate_limit": 10, "rate_burst": 20, "rate_limit_per_key": 2, "rate_interval_ms_per_key": 1500}')`);
   await db.query(`select * from ripresa_v1.put_queue('plain', '{}')`);
