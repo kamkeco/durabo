@@ -7,7 +7,7 @@ import { join } from 'node:path';
 
 import pg from 'pg';
 
-import { ADMIN_URL, cleanupStaleDatabases, createTestDb, leaseDatabase, POOLER_URL, STALE_AFTER_MS } from '../../fixtures/db.ts';
+import { ADMIN_URL, cleanupStaleDatabases, createTestDb, leaseDatabase, POOLER_URL, STALE_AFTER_MS, urlFor } from '../../fixtures/db.ts';
 import { expect, test } from '../../fixtures/index.ts';
 import { runWithEvidence } from '../../support/evidence.ts';
 import { E2E_DIR, SCRIPTS_DIR } from '../../support/paths.ts';
@@ -183,6 +183,26 @@ test('a template a live run holds a lease on stays, however old its last-used ma
         await admin.query(`drop database if exists ${quote(name)} with (force)`);
       }
     });
+  }
+});
+
+test('db.keep(name) keeps the test database renamed out of the cleanup\'s reach, ending what is still connected to it', async ({ procs }) => {
+  const as = `kept_${Date.now()}`;
+  const run = await procs.node('keep-db', KEEP_DB, [as]);
+  try {
+    expect(await run.waitForExit({ timeoutMs: 30_000 })).toEqual({ code: 0, signal: null });
+    expect(run.output('out')).toMatch(new RegExp(`^kept test database t_\\d{13}_[0-9a-f]+ as ${as}: postgresql://\\S+$`, 'm'));
+    expect(await existing([as])).toEqual([as]);
+    // The test's database itself, with what the test left in it.
+    const kept = new pg.Client({ connectionString: urlFor(as) });
+    await kept.connect();
+    try {
+      expect((await kept.query("select to_regclass('public.kept_here') is not null as here")).rows).toEqual([{ here: true }]);
+    } finally {
+      await kept.end();
+    }
+  } finally {
+    await withAdmin((admin) => admin.query(`drop database if exists ${quote(as)} with (force)`));
   }
 });
 

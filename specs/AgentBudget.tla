@@ -1,7 +1,9 @@
 ----------------------------- MODULE AgentBudget -----------------------------
 (***************************************************************************)
-(* Budgets for model and tool calls (E22, docs/design/agents.md 2.4, a      *)
-(* design not built yet). A budget is one row: limit, spent, reserved.      *)
+(* Budgets for model and tool calls (E22, docs/design/agents.md 2.4; built *)
+(* in sql/ripresa/340_budgets.sql: Begin, Admit are budget_reserve, Settle *)
+(* budget_settle, EndAttempt tasks_budget_end, ChangeLimit put_budget).    *)
+(* A budget is one row: limit, spent, reserved.                            *)
 (* Before a call, budget_reserve locks the row (FOR NO KEY UPDATE, under    *)
 (* the task's lease) and adds the call's reservation to `reserved` only if  *)
 (* spent + reserved + it stays within the limit, writing a hold owned by    *)

@@ -1,0 +1,40 @@
+{
+  "scenario": "agents/budget-crash-charged",
+  "tasks": {
+    "t1": {
+      "state": "succeeded",
+      "epoch": 2,
+      "losses": 1,
+      "payload": {"prompt":1},
+      "result": {"answered":true},
+      "error": {"message":"the lease expired before the attempt finished","type":"lease_expired"},
+      "attempts": [
+        {"attempt":1,"outcome":"lost","error":{"message":"the lease expired before the attempt finished","type":"lease_expired"}},
+        {"attempt":2,"outcome":"succeeded"}
+      ],
+      "checkpoints": [
+        {"seq":0,"kind":"step","name":"model_call","value":{"ok":{"text":"hello"}},"attempt":2}
+      ],
+      "budgets": [
+        {"scope":"task","unit":"tokens","limit":1000,"spent":160,"reserved":0,"overrun":0}
+      ],
+      "effects": [
+        {"step":"model_call","op":0,"attempt":1},
+        {"step":"model_call","op":0,"attempt":2}
+      ],
+      "producer_calls": [
+        {"call":"enqueue","args":{"options":{"budgets":[{"limit":1000,"scope":"task","unit":"tokens"}]},"payload":{"prompt":1},"queue":"q","task":"agent"},"result":"created"}
+      ],
+      "worker_calls": [
+        {"call":"claim","args":{"queue":"q"},"result":"t1@1"},
+        {"call":"budget_reserve","lease":"t1@1","args":{"amounts":{"tokens":100},"seq":0},"result":"reserved"},
+        {"call":"claim","args":{"queue":"q"},"result":"t1@2"},
+        {"call":"checkpoints"},
+        {"call":"budget_reserve","lease":"t1@2","args":{"amounts":{"tokens":100},"seq":0},"result":"reserved"},
+        {"call":"budget_settle","lease":"t1@2","args":{"seq":0,"usage":{"tokens":60}},"result":"settled"},
+        {"call":"put_checkpoint","lease":"t1@2","args":{"kind":"step","name":"model_call","seq":0,"value":{"ok":{"text":"hello"}}},"result":"stored"},
+        {"call":"complete","lease":"t1@2","args":{"result":{"answered":true}},"result":"ok"}
+      ]
+    }
+  }
+}

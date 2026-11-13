@@ -68,13 +68,14 @@ export class TypeScriptScripts {
   }
 
   /** Starts `e2e/workers/typescript/<script>` with this Node as a managed process. */
-  spawn(script: string, args: readonly string[] = [], options: TypeScriptOptions & { ready?: RegExp } = {}): Promise<ManagedProcess> {
+  spawn(script: string, args: readonly string[] = [], options: TypeScriptOptions & { ready?: RegExp; stdin?: boolean } = {}): Promise<ManagedProcess> {
     ensureDeps();
     const name = options.name ?? script.replace(/\.ts$/, '');
     return this.#procs.spawn(name, [process.execPath, join(SCRIPTS_DIR, script), ...args], {
       cwd: SCRIPTS_DIR,
       env: this.env(options.env),
       ...(options.ready ? { ready: options.ready } : {}),
+      ...(options.stdin === true ? { stdin: true } : {}),
     });
   }
 

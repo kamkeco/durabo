@@ -844,9 +844,10 @@ begin
     topic = excluded.topic, children = excluded.children, mode = excluded.mode,
     cancel_on_timeout = excluded.cancel_on_timeout, deadline_at = excluded.deadline_at,
     created_at = excluded.created_at;
-  -- The response is recorded, so a repeat after a lost reply gets it again (OI-15).
+  -- The response is recorded, so a repeat after a lost reply gets it again (OI-15), and so are the
+  -- registration's seq and name, which outlive the wait row (catalog I2r).
   perform ripresa.end_running(p_task.id, p_task.epoch, 'waiting', 'waiting', null, p_now, null, null, null,
-    p_lease_token, p_operation, p_hash, 'waiting', p_deadline);
+    p_lease_token, p_operation, p_hash, 'waiting', p_deadline, p_wait_seq => p_seq, p_wait_name => p_name);
 end $$;
 
 -- A wait function called while cancellation is requested: the wait resolves as cancelled, its

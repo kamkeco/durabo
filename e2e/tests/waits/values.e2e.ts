@@ -115,6 +115,39 @@ test.describe('stored values of waits and child workflows', () => {
     expect((await spawn(e, p, 3, 's3', 'child', {})).status).toBe('stored');
   });
 
+  test('put_queue sets max_task_messages and max_task_children, returns and audits them, and send and spawn meet the new bounds at their next call', async ({ db }) => {
+    const e = await Engine.open(db);
+    const put = async (options: Record<string, unknown>) =>
+      e.one<{ max_task_messages: number; max_task_children: number }>(
+        'select max_task_messages, max_task_children from ripresa_v1.put_queue($1, $2::jsonb)', ['q', JSON.stringify(options)]);
+    // The defaults, then each set, then one changed alone: the other keeps its value.
+    expect(await put({})).toEqual({ max_task_messages: 10_000, max_task_children: 10_000 });
+    expect(await put({ max_task_messages: 1, max_task_children: 1 })).toEqual({ max_task_messages: 1, max_task_children: 1 });
+    expect(await put({ max_task_children: 2 })).toEqual({ max_task_messages: 1, max_task_children: 2 });
+    // Out of range, of the wrong kind or null: 22023 naming the option, nothing changed.
+    for (const bad of [{ max_task_messages: 0 }, { max_task_children: 1_000_001 }, { max_task_messages: null }, { max_task_children: 'many' }]) {
+      const err = await sqlError(put(bad));
+      expect({ bad, code: err?.code, names: err?.message?.startsWith(`options.${Object.keys(bad)[0]}`) }).toEqual({ bad, code: '22023', names: true });
+    }
+    expect(await put({})).toEqual({ max_task_messages: 1, max_task_children: 2 });
+    // Audited like put_queue's other settings.
+    const audited = await e.query<{ changes: unknown }>("select details -> 'changes' as changes from ripresa.audit where action = 'put_queue' order by at, id");
+    expect(audited).toEqual([
+      { changes: { max_task_messages: { from: 10_000, to: 1 }, max_task_children: { from: 10_000, to: 1 } } },
+      { changes: { max_task_children: { from: 1, to: 2 } } },
+    ]);
+    // The bounds as set: one unconsumed message, two children that aren't final.
+    const id = await e.enqueue('q', 'parent', {});
+    expect((await send(e, id, 't', 1)).status).toBe('queued');
+    expect(await sqlError(send(e, id, 't', 2))).toMatchObject({ code: 'RP003', constraint: 'max_task_messages' });
+    const p = await e.claimOne('q', { caps: CAPS });
+    for (const [seq, name] of [[0, 's0'], [1, 's1']] as const) expect((await spawn(e, p, seq, name, 'child', {})).status).toBe('stored');
+    expect(await sqlError(spawn(e, p, 2, 's2', 'child', {}))).toMatchObject({ code: 'RP003', constraint: 'max_task_children' });
+    // Raised: the next call is admitted.
+    await put({ max_task_children: 3 });
+    expect((await spawn(e, p, 2, 's2', 'child', {})).status).toBe('stored');
+  });
+
   test('a replay that finds a corrupt engine checkpoint quarantines the task instead of failing on a cast', async ({ db, invariants }) => {
     invariants.optOut('stores corrupt engine checkpoints directly, to see replays quarantine them', ['I2', 'I3']);
     const e = await Engine.open(db);

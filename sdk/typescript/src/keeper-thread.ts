@@ -50,6 +50,8 @@ if (port === null) throw new Error('keeper-thread.ts runs as a worker thread');
 const { words, running, renewed, grace, bodies } = sharedLeases(init.buffer, init.slots);
 const intervalMs = init.leaseMs / 3;
 const callTimeoutMs = intervalMs * 0.9;
+/** At most this long after a renew that answered `busy` for a lease, the thread asks again. */
+const BUSY_RETRY_MS = 500;
 const deadlineUs = BigInt(Math.floor((init.leaseMs * 2000) / 3));
 // A handler still running this long after the last renewal was sent could outlive the lease. The
 // margin left before the lease deadline, clamp(5% of the lease, 100 ms, 1 s), is what exitProcess
@@ -299,8 +301,10 @@ async function renew(leases: readonly Held[]): Promise<{ rows: Array<{ task_id: 
   }
 }
 
-function apply(leases: readonly Held[], rows: ReadonlyArray<{ task_id: string; status: string }>, sentUs: bigint): void {
+/** Applies a renew's answers; returns whether any was `busy`. */
+function apply(leases: readonly Held[], rows: ReadonlyArray<{ task_id: string; status: string }>, sentUs: bigint): boolean {
   const byId = new Map(leases.map((l) => [l.taskId, l]));
+  let busy = false;
   for (const row of rows) {
     const lease = byId.get(String(row.task_id));
     if (lease === undefined) continue;
@@ -308,6 +312,12 @@ function apply(leases: readonly Held[], rows: ReadonlyArray<{ task_id: string; s
     if (state === undefined) continue; // removed meanwhile: nothing of it may be touched
     if (row.status === 'ok') {
       if (renewable(state)) markRenewed(renewed, lease.slot, sentUs);
+    } else if (row.status === 'busy') {
+      // Another transaction holds the task's row (renew never waits for it): not renewed, nothing
+      // changed. The lease is kept and asked for again soon (renewLoop); the local deadline still
+      // counts from the last successful renewal.
+      busy = true;
+      log('info', `the lease of task ${lease.taskId} is busy (another transaction holds its row); renewing it again`, { taskId: lease.taskId, epoch: lease.epoch });
     } else if (row.status === 'cancel_requested') {
       if (renewable(state)) markRenewed(renewed, lease.slot, sentUs);
       if (transition(words, lease.slot, lease.gen, CANCEL_REQUESTED)) {
@@ -319,6 +329,7 @@ function apply(leases: readonly Held[], rows: ReadonlyArray<{ task_id: string; s
       post({ t: 'abort', slot: lease.slot, gen: lease.gen, reason: 'lost' });
     }
   }
+  return busy;
 }
 
 /**
@@ -352,8 +363,10 @@ async function renewLoop(): Promise<void> {
         log('warn', `lease renewal recovered after ${failures} failed attempts`);
         failures = 0;
       }
-      apply(leases, rows, sentUs);
-      nextUs = sentUs + BigInt(Math.floor(intervalMs * 1000));
+      // A busy lease is asked for again soon, within the cadence: the row's holder (a child's final
+      // transition, a send) usually commits within milliseconds.
+      const busy = apply(leases, rows, sentUs);
+      nextUs = sentUs + BigInt(Math.floor((busy ? Math.min(intervalMs / 4, BUSY_RETRY_MS) : intervalMs) * 1000));
     } catch (err) {
       failures += 1;
       if (isTransient(err)) {

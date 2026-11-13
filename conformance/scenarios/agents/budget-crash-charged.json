@@ -1,0 +1,151 @@
+{
+  "$schema": "../../schema/scenario.schema.json",
+  "format": 1,
+  "id": "agents/budget-crash-charged",
+  "title": "killed after a model call under a budget, before its settlement: the lost attempt's reservation is charged in full, and the retried call is reserved and settled at its usage",
+  "description": "E22's budgets (agents.md 2.4, \"When the attempt ends first\"): the call reserves 100 tokens on the task's own budget, the provider answers (its effect), and the worker dies before the settlement and the checkpoint commit together. tick reaps the expired lease, and the attempt's end charges the hold in full (100); the next attempt finds no checkpoint, reserves again, calls again and settles at the 60 the provider reported: 160 spent, nothing reserved, so a crash never spends for free.",
+  "guarantees": [
+    "recovery",
+    "T25"
+  ],
+  "queues": {
+    "q": {
+      "default_retry": {
+        "kind": "fixed",
+        "delay_ms": 1000
+      }
+    }
+  },
+  "handlers": {
+    "agent": [
+      {
+        "op": "step",
+        "name": "model_call",
+        "returns": {
+          "text": "hello"
+        },
+        "budget": {
+          "reserve": {
+            "tokens": 100
+          },
+          "usage": {
+            "tokens": 60
+          }
+        }
+      },
+      {
+        "op": "complete",
+        "result": {
+          "answered": true
+        }
+      }
+    ]
+  },
+  "tasks": {
+    "t1": {
+      "queue": "q",
+      "task": "agent",
+      "payload": {
+        "prompt": 1
+      },
+      "options": {
+        "budgets": [
+          {
+            "scope": "task",
+            "unit": "tokens",
+            "limit": 1000
+          }
+        ]
+      }
+    }
+  },
+  "script": [
+    {
+      "do": "start",
+      "runner": "A"
+    },
+    {
+      "do": "enqueue",
+      "task": "t1"
+    },
+    {
+      "do": "await_kill_point",
+      "runner": "A",
+      "task": "t1",
+      "point": "after_effect",
+      "op": 0,
+      "attempt": 1
+    },
+    {
+      "do": "kill",
+      "runner": "A"
+    },
+    {
+      "do": "advance_clock",
+      "ms": 30001
+    },
+    {
+      "do": "tick"
+    },
+    {
+      "do": "advance_clock",
+      "ms": 600000
+    },
+    {
+      "do": "tick"
+    },
+    {
+      "do": "start",
+      "runner": "B"
+    },
+    {
+      "do": "await_state",
+      "task": "t1",
+      "state": "succeeded"
+    }
+  ],
+  "expect": {
+    "t1": {
+      "state": "succeeded",
+      "result": {
+        "answered": true
+      },
+      "attempts": [
+        "lost",
+        "succeeded"
+      ],
+      "checkpoints": [
+        {
+          "seq": 0,
+          "kind": "step",
+          "name": "model_call",
+          "value": {
+            "ok": {
+              "text": "hello"
+            }
+          },
+          "attempt": 2
+        }
+      ],
+      "effects": {
+        "model_call": 2
+      },
+      "budgets": [
+        {
+          "scope": "task",
+          "unit": "tokens",
+          "limit": 1000,
+          "spent": 160,
+          "reserved": 0,
+          "overrun": 0
+        }
+      ]
+    }
+  },
+  "compare": {
+    "ignore": {
+      "failures": "a lost lease is charged to the recovery budget (losses), not to failures, and recovers with its own backoff (STATUS: the recovery budget, revised OI-14)",
+      "transitions": "a lost lease is charged to the recovery budget (losses), not to failures, and recovers with its own backoff (STATUS: the recovery budget, revised OI-14)"
+    }
+  }
+}

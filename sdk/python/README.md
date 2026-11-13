@@ -390,7 +390,9 @@ listener_dsn=None, reconcile_schedules=True)`:
   own connection, so neither a handler that blocks the event loop nor a CPU-bound one stops
   renewal. A watchdog thread aborts any handler whose lease hasn't been renewed for `2/3` of the
   lease, measured from when the last successful claim or renew was sent, even when `renew` hangs;
-  it also shuts down the renewal socket of a call that hangs longer than its timeout. A lost lease,
+  it also shuts down the renewal socket of a call that hangs longer than its timeout. A `busy`
+  answer (another transaction holds the task's row; `renew` never waits for it) keeps the lease
+  and asks again within 0.5 s, without counting as a renewal. A lost lease,
   a cancellation request and the local deadline all abort the handler (cancelled `cancel_requested`
   tasks are acknowledged). An async handler is cancelled again every 100 ms until it ends, so
   catching `CancelledError` once doesn't keep it running.

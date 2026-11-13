@@ -34,6 +34,8 @@ const KINDS: Record<string, Samples> = {
   // E11's kind: patched writes {"seq": <k>} at the run's negative seqs (850_patches.sql).
   patch: { valid: '{"seq": 3}', invalid: '{"seq": "three"}' },
   transaction: { valid: '{"ok": {"debited": 1}}', invalid: '{"error": {"type": "Boom"}}' },
+  // E22's kind: log_append writes {"from": <position>, "count": <1 to 100>} (320_logs.sql).
+  log: { valid: '{"from": 40, "count": 2}', invalid: '{"from": 0, "count": 101}' },
 };
 
 type Which = 'valid' | 'invalid' | 'outside';

@@ -100,6 +100,9 @@ begin
   -- E18's metrics job (901_metrics_fold.sql) opens no scope, so it isn't in tick_jobs().
   v_report := ripresa.tick_add(v_report, 'metrics',
     ripresa.tick_metrics(v_now, v_end, ripresa.tick_subxacts_left(v_report)));
+  -- E22's stream_watches job (job 100, 450_tick_agents.sql) opens none either.
+  v_report := ripresa.tick_add(v_report, 'stream_watches',
+    ripresa.tick_stream_watches(v_now, v_end, ripresa.tick_subxacts_left(v_report)));
   -- E11's drain signal (855_drains.sql), after the jobs: two reads, and no scope or wait.
   perform ripresa.catch_up_drain_signal();
 

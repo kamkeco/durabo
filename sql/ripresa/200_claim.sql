@@ -215,7 +215,11 @@ begin
       end if;
     end loop;
 
-    -- Rows another transaction holds are skipped, and so are rows no longer ready.
+    -- Rows another transaction holds are skipped, and so are rows no longer ready. A row another
+    -- claim took and committed after the probe is locked in its new version before the recheck
+    -- rejects it, and stays locked until this transaction ends: a decided limitation (contract,
+    -- "A head rejected on recheck stays locked"), since a subtransaction per head to release it
+    -- halved 32 claimers' throughput.
     select t.ctid, t.start_deadline_at, t.total_deadline_at, t.parent_id, t.epoch, t.flow_key, t.flow_held, t.counted,
            t.idempotency_key
     into v_ctid, v_start_deadline, v_total_deadline, v_parent_id, v_epoch, v_flow_key, v_flow_held, v_counted,
