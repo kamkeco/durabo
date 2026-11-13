@@ -1,0 +1,145 @@
+{
+  "schema": 1,
+  "benchmark": "reads",
+  "params": {
+    "finished": 200000,
+    "active": 20000,
+    "clients": [
+      16,
+      32
+    ],
+    "seconds": 20,
+    "max_locks_per_transaction": "64"
+  },
+  "environment": "dev",
+  "certified": false,
+  "note": "Indicative only unless environment is 'reference'; never certified.",
+  "started_at": "2026-11-13T15:53:00+00:00",
+  "machine": {
+    "os": "Linux 7.2.11-14-1-ARCH",
+    "arch": "aarch64",
+    "logical_cpus": 8,
+    "python": "3.13.18",
+    "psycopg": "3.3.6",
+    "libpq": 180006,
+    "cpu": null,
+    "memory_gib": 15.3
+  },
+  "git": {
+    "commit": "4310fe03261168fe14acdddd88e4c34d8019b767",
+    "branch": "ws/e17-upgrade",
+    "dirty": true,
+    "engine_sql_hash": "ef2458f2437285c2"
+  },
+  "load_avg": {
+    "start": [
+      12.54,
+      7.39,
+      4.91
+    ],
+    "end": [
+      16.05,
+      9.07,
+      5.72
+    ]
+  },
+  "results": [
+    {
+      "name": "read_locks",
+      "labels": {
+        "layout": "L1"
+      },
+      "value": 18,
+      "unit": "locks",
+      "cold": {
+        "relation_locks": 18,
+        "outside_fast_path": 2
+      },
+      "warm": {
+        "relation_locks": 18,
+        "outside_fast_path": 2
+      },
+      "place": {
+        "live_finished": 200000,
+        "ticks": 0,
+        "layout": "L1"
+      },
+      "load_avg_1m": 7.09
+    },
+    {
+      "name": "reads_by_id",
+      "labels": {
+        "layout": "L1",
+        "clients": 16
+      },
+      "value": 94122.8037,
+      "unit": "reads/s",
+      "tps": 94122.803702,
+      "latency_avg_ms": 0.17,
+      "transactions": 1880031,
+      "failed": 0,
+      "lockmanager_pct": 16.0,
+      "lock_wait_pct": 0.0,
+      "lock_manager_and_lock_pct": 16.0,
+      "cpu_pct": 79.3,
+      "samples": 12832,
+      "other_waits": {
+        "Client:ClientRead": 602,
+        "IO:DataFileRead": 1
+      },
+      "load_avg_1m": 10.47
+    },
+    {
+      "name": "reads_by_id",
+      "labels": {
+        "layout": "L1",
+        "clients": 32
+      },
+      "value": 80224.1571,
+      "unit": "reads/s",
+      "tps": 80224.157096,
+      "latency_avg_ms": 0.399,
+      "transactions": 1601197,
+      "failed": 0,
+      "lockmanager_pct": 52.4,
+      "lock_wait_pct": 0.0,
+      "lock_manager_and_lock_pct": 52.4,
+      "cpu_pct": 40.6,
+      "samples": 23214,
+      "other_waits": {
+        "Client:ClientRead": 1564,
+        "Timeout:SpinDelay": 63
+      },
+      "load_avg_1m": 16.05
+    }
+  ],
+  "postgres": {
+    "server": "127.0.0.1:55452",
+    "version": "PostgreSQL 17.11 on aarch64-unknown-linux-gnu, compiled by gcc (GCC) 16.1.1 20260430, 64-bit",
+    "version_num": 170011,
+    "settings": {
+      "autovacuum": "on",
+      "autovacuum_naptime": "1min",
+      "checkpoint_timeout": "15min",
+      "commit_delay": "0",
+      "effective_cache_size": "4GB",
+      "effective_io_concurrency": "1",
+      "fsync": "off",
+      "full_page_writes": "off",
+      "huge_pages": "try",
+      "jit": "on",
+      "maintenance_work_mem": "64MB",
+      "max_connections": "200",
+      "max_wal_size": "4GB",
+      "max_worker_processes": "8",
+      "random_page_cost": "4",
+      "shared_buffers": "256MB",
+      "synchronous_commit": "on",
+      "wal_buffers": "8MB",
+      "wal_level": "replica",
+      "wal_sync_method": "fdatasync",
+      "work_mem": "4MB"
+    }
+  },
+  "duration_s": 107.3
+}
