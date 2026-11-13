@@ -87,6 +87,7 @@ nav:
   - The failure model: failure-model.md
   - Guides:
       - Moving from Absurd: guides/from-absurd.md
+      - Moving from DBOS: guides/from-dbos.md
   # Operations goes here, with its first page: the upgrade guide (E17 Done-when 4), which the
   # generator on ws/e17-upgrade writes from migrate's dry run, as the page operations/upgrades.md
   # under the title "Upgrading". The rest of E21's Operations pages join it later.
