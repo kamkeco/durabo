@@ -1024,8 +1024,12 @@ select ripresa.history_ensure_buckets(clock_timestamp(), ripresa.history_cap());
 -- 'live' (at REPEATABLE READ or SERIALIZABLE, the snapshot the lock saw: never 'live').
 -- PL/pgSQL with a generic plan, as ripresa_v1.task (950_admin.sql, B6): the SDKs' cancel, send and
 -- enqueue with a finished task's key ask this, and a SQL function is planned on every call before 18.
+-- Every place probed by its key, as task()'s, so a plan made over an empty partition stays a probe.
 create function ripresa.history_place(p_id uuid) returns text
 language plpgsql stable
+set jit = off
+set enable_seqscan = off
+set enable_bitmapscan = off
 set plan_cache_mode = force_generic_plan
 as $$
 begin

@@ -128,6 +128,8 @@ create trigger queues_audit_settings
 -- PL/pgSQL with a generic plan, not language sql: before PostgreSQL 18 a SQL function is planned
 -- afresh on every call, and the SDKs' read then took its cold 59 relation locks at P = 12 each time;
 -- a session's cached generic plan takes the lookup's 5 + 2P (B6, docs/performance/history-reads.md).
+-- The plan outlives the statistics it was made with: one made while a bucket's partition was empty
+-- read it sequentially once it filled, so every place is probed by its key whatever they say.
 create function ripresa_v1.task(p_task_id uuid)
 returns table (
   task_id uuid, queue text, task text, state text, result jsonb, error jsonb, epoch bigint,
@@ -135,6 +137,9 @@ returns table (
   finished_at timestamptz, cancel_requested boolean, losses int, max_losses int)
 language plpgsql stable security definer
 set search_path = pg_catalog, ripresa, pg_temp
+set jit = off
+set enable_seqscan = off
+set enable_bitmapscan = off
 set plan_cache_mode = force_generic_plan
 as $$
 #variable_conflict use_column

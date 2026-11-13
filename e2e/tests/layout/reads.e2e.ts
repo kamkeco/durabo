@@ -197,6 +197,28 @@ test.describe('reads over both places', () => {
     }
   });
 
+  // The cached plan outlives the statistics it was made from: made while a bucket's partitions were
+  // empty and analyzed, it read them sequentially (B6's warm read took 12 locks at P = 6, no index
+  // of the empty partitions), and a partition that fills keeps that plan until something
+  // invalidates it. Probed by key whatever the statistics say, the read locks each partition's
+  // index: exactly 5 + 2P.
+  test('a session\'s tenth task() and history_place() probe every place by its key after the empty partitions are analyzed', async ({ db }) => {
+    const e = await Engine.open(db);
+    await buckets(e);
+    await e.putQueue('q', {});
+    const { id, lease } = await running(e, 1);
+    expect(await e.complete(lease, { ok: 1 })).toBe('ok');
+    expect((await place(e, id)).place).toBe('bucket');
+    await e.query('analyze ripresa.tasks, ripresa.finished, ripresa.finished_overflow');
+    const p = await partitions(e);
+    const counts: Record<string, number> = {
+      task: (await warmLocks(db, 'select * from ripresa_v1.task($1)', [id])).n,
+      history_place: (await warmLocks(db, 'select ripresa.history_place($1)', [id])).n,
+    };
+    console.log(`the tenth read's relation locks after analyze at P = ${p}: ${JSON.stringify(counts)}`);
+    expect(counts).toEqual({ task: 5 + 2 * p, history_place: 5 + 2 * p });
+  });
+
   test('task_detail of a task inside a budget tree locks within its formula plus the budgets table and its three indexes, at two values of P, cold under a custom plan', async ({ db }) => {
     const e = await Engine.open(db);
     await buckets(e);
