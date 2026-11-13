@@ -386,7 +386,7 @@ This is 0.1's layout. The beta's history layout (ADR 0010, designed, not built) 
 - **The reservation** of a deleted task's key runs out one retention period after the task is deleted, or after its `expire_at` if it goes earlier (`purge`), the period being the task's own (`expire_at` − `finished_at`), stored when the task goes, so no later change of the queue's retention moves it either, nor a `purge` that brought `expire_at` forward (`ripresa.purge_expiry` keeps the one it moved).
 - **The sweep** reads finished tasks in the order of their `expire_at` (the index `tasks_expire`), every queue at once, from a cursor (`ripresa.retention_sweep`) past what it deleted or set aside. One probe of the first expiry past the cursor says whether anything is due, so a pass with nothing expired reads that alone, however many queues hold finished tasks; it is also the job's next due time. The pass checks the time budget after every batch, one batch's worth always running, and the next resumes where the budget stopped it. A candidate is deleted only if the `expire_at` its lock returns has passed (§8, rule c), and so is a task the job set aside: one resumed and finished again since retention read it has a later `expire_at`, and waits for it.
 - **As built with the history layout (E17 B3, `430_tick_retention.sql`)** the sweep above is the row-delete cursor: finished tasks are in `ripresa.finished`'s partitions or the overflow table, a bucket's tasks go with its partitions (B4's maintainer detaches them, `tick`'s bucket job drops them), and the `row_delete` ones are read from the due list `ripresa.retention_due (expire_at, task_id)` from `ripresa.retention_cursor`, never restarting. The cursor deletes nothing past the **settled retention fence**: a pass that finds a due row past it publishes the next fence (its now; the mark its transaction's xid; `ripresa.retention_signal` advanced into the cursor's row), and the seal, first in the next autocommit `tick`, settles it once `xact_barrier` passes against the mark, so a deletion trails its expiry by a tick and any older snapshot or xid in the database. A final transition at or before the published fence registers itself in `ripresa.retention_deferred` (also, at REPEATABLE READ and SERIALIZABLE, when its snapshot's signal is stale), which the pass takes first. Set-aside tasks are in `ripresa.retention_deferred` (kept: a minute doubling to an hour, `backoff_ms`; held: a second; history left: at once), not in `tick_deferrals`. Without a maintainer (none ran within a bucket's width), the retention job empties retiring buckets row by row and marks them `emptied`. The report adds `fence_published`, `kept` and `emptied`; the seal's report `fence` (`settled`, `waiting_for`). An operator sees a held fence in `maintenance_lag()`'s retention item (section 6) and in `ripresa doctor`'s retention check, which names the backend to end. Autovacuum workers never create, finish or read a task, so the fence's wait (like the seal's and a drain's: `xact_barrier`) leaves them out, but only where it can tell them apart: `pg_stat_activity` shows another role's `backend_type` only to a superuser or a member of `pg_read_all_stats`. An owner without it waits for every autovacuum worker in the database as for any other snapshot: measured on 17 (E17 B3), autovacuum's `VACUUM ANALYZE` of a 361 MB table with 1.5 million dead rows held its snapshot 6.6 s at the default cost settings, and the hold grows with the table, so on large tables a deletion can trail its expiry by the length of a vacuum. Grant `pg_read_all_stats` to the owner (`GRANT pg_read_all_stats TO <owner>`) to take that lag away; a manual `VACUUM` or `ANALYZE`, a client backend like any other, is waited for either way (well under a second on the same table).
-- **History first.** A task's checkpoints, attempts, messages and recorded child results (E06's `wait_results`) are deleted in chunks, without waiting, within the batch's bound, before the task row, which goes only once nothing names it. The foreign keys that name a task don't cascade, so a table the drain missed fails the task's delete (`23503`) instead of deleting rows outside the bound, and `history` counts every row deleted. A task whose history doesn't fit is due again at once and continues on later batches or ticks (a mailbox of 1,000,000 messages takes about 2,000); one whose history another transaction holds is `locked` and waits a second. `purge` deletes through the same statement.
+- **History first.** A task's checkpoints, attempts, messages, recorded child results (E06's `wait_results`), log entries and stream chunks (section "Durable AI agents (E22)"; its log directory, log count and stream head, the `head` members, go only in the batch that deletes the task row) are deleted in chunks, without waiting, within the batch's bound, before the task row, which goes only once nothing names it. The foreign keys that name a task don't cascade, so a table the drain missed fails the task's delete (`23503`) instead of deleting rows outside the bound, and `history` counts every row deleted. A task whose history doesn't fit is due again at once and continues on later batches or ticks (a mailbox of 1,000,000 messages takes about 2,000); one whose history another transaction holds is `locked` and waits a second. `purge` deletes through the same statement.
 - **A deletion is one-way once it starts** (B4-R3). The transaction that deletes the first row of a task's history without deleting the task row (retention's statement, so `purge` too) sets `ripresa.tasks.deleting` to true on that row, and nothing clears it; a task deleted whole in one batch is never marked. From that commit on the task is gone for every action: `resume` and `rerun` answer `not_found`, the keep rule never keeps it again (E06's `retention_keeps` answers false for it), and `task_detail` shows `deleting: true` (its attempts and checkpoints may be partial). The mark is a column of the task row, so every call that locks the row reads it at every isolation level: under READ COMMITTED the lock waits for the deleting transaction and returns the marked row; under REPEATABLE READ or SERIALIZABLE a snapshot that predates the mark gets `40001` on the lock. Every other reader that must not hand out a partial task reads it the same way: `export_page` (E11) leaves a task with `deleting` out, as it leaves out a task already gone. Its cost falls only on tasks whose history spans batches: one HOT update of a row the job already holds. E18's state-entry trigger doesn't count it (its WHEN clause watches `state`, `queue`, `task` and `handler_version`).
 - **Keeping.** `ripresa.retention_keeps(task_id)` is asked for each candidate after its row is taken: a `VOLATILE` hook, false here, that E06 replaces with its rule (a finished task a live descendant or an unresolved wait of its parent still needs stays). It takes what it reads without waiting and keeps the task when it can't, and never raises. A kept task is deferred and asked again a minute later, doubling up to an hour. The cursor passes over what the job set aside, so kept tasks don't cost a rescan every tick; it restarts from the start every `ripresa.retention_recheck_ms()` (a minute), so nothing is passed over for good (a final transition that commits behind the cursor, say).
 
@@ -414,6 +414,7 @@ Every lock the engine takes is the two-key form `(1380536402, n)` (`ripresa.lock
 | 72 | `history` (job 72: the history final transitions left pending, moved into their buckets; `445_tick_history.sql`) | E17 |
 | 73 | `buckets` (closing the buckets whose end has passed and creating buckets ahead within the partition cap, each attach an exception scope that takes its parents' locks `NOWAIT` (`attach_locked` when one is held); `440_tick_buckets.sql`; the seal before the jobs takes no lock of its own) | E17 |
 | 60–99 | | E11, E17 (70–79), E18, E20, in that order of blocks |
+| 100–109 | 100 `stream_watches` (expired stream watches, `450_tick_agents.sql`; runs after `retention` and `metrics`, opens no exception scope, and isn't in `tick_jobs()`'s shares) | E22 |
 
 Collision risk: advisory locks are database-wide, so an application that takes a two-key lock with first key 1380536402 makes the job with that number skip while it holds it. Nothing breaks (the job runs on a later call) and nothing is silent (`skipped`), but the application should pick another first key. One-key (`bigint`) locks never collide with these: PostgreSQL keeps the two forms apart.
 
@@ -1033,7 +1034,7 @@ At most 1,000 ids a call, none null, and a reason of 1 to 1,000 bytes; otherwise
 
 **Status.** Being built; it merges into `main` with its last round. What is built (rounds B1 and B2): a final transition moves its task out of `ripresa.tasks` into `ripresa.finished`, partitioned by `bucket_at` (its bucket), or into the overflow table when no bucket is open at or after its `expire_at`, with as much of its history as fits 1 MiB and 500 rows into its bucket's twin of each history table; the rest stays in the live tables, pending, until `tick`'s history job (round B3) moves it. The move runs as triggers on the final `UPDATE` of `ripresa.tasks` (a `BEFORE` trigger defers `tasks_final_moved`; the move is the last `AFTER ROW UPDATE` trigger by name), so every final transition moves its task, set-based ones included, with every other trigger on the update firing first, as before. Nothing a caller sees changes meaning: `task`, `checkpoints`, `wait_results`, `watch_result`, `result_channel`, `send`, `cancel`, `resume`, an idempotent `enqueue` and the OI-15 repeat of a lease-owned call read a finished task over both places in one statement (a lease-owned call's lookup of its own running task stays on the live tables); `send` to a finished task answers `finished` and stores nothing (its unreceived messages moved with it); `resume` moves a finished task and its history back; `purge` deletes from both places; E06's keep rule and the cascade see finished parents and children wherever they are. Round B3 built retention over the layout (section 8, **Retention**: the row-delete cursor and its fence, buckets closed, sealed, keep-moved, retired and their detached tables dropped by `tick`). Round B4 built the owner's maintainer: `ripresa.maintenance_next()`, which the owner calls in autocommit and whose statement it runs, also in autocommit, until no row comes back, the migration client's loop: it finishes a detach the catalog shows pending (`DETACH ... FINALIZE`), then, for the oldest retiring or emptied bucket, read without a lock and only once it reads it retiring, waits for every snapshot at or before its last move out (`xact_barrier`'s snapshot step: phase `waiting`, naming the backend), hands out `DETACH PARTITION ... CONCURRENTLY` of its task table, then of each history table, and marks it detached for `tick` to drop; key 71 (session level) keeps it to one maintainer at a time, held across both phases of each detach and released when it only waits or is done, and a migration run (keys 70 and 71) makes it answer `busy`. `history_status()` (section 6) is its status. The CLI's `ripresa maintain` and the SDKs' maintainer warning follow in their own rounds.
 
-**Reads over both places, and what they lock** (round B2r). Every read of a task that may have finished reads both places under one snapshot, live first, then the finished table, then the overflow table, and a finished task's history in the live tables (what its move left pending, or all of an overflow task's) and its bucket's twins. Measured cold, in a new session, under `plan_cache_mode = force_custom_plan`, as locks on `ripresa` relations, with P the partitions of `ripresa.finished`: `task`, `watch_result`, children's outcomes (a child wait's read of each child) and an idempotent `enqueue`'s lookup take at most 22 + 3P; the OI-15 repeat at most 28 + 3P (10 + 3P: it reads the finished row, then the attempt from the live table and the partitions of `finished_attempts` its bucket and `history_from` name, never the twin's parent); `checkpoints` 28 + 3P (19 + 2P: it reads no finished row, so it reads the twin through its parent); `wait_results` 29 + 3P (5 + 2P, likewise); `task_detail` 52 + 3P (48 + 3P, named partitions as OI-15's). A read under a lease reads only the live tables. The operator reads (**Operator reads (E19)**) read both places too, within the same budget of 10,000 index entries a call, every entry read in either place counted: `list_tasks` lists every task, and a parent's children, by id over both places in one ordered merge of their indexes, so a page boundary between live and finished rows, or a task that finishes between two pages, lists each task once; a final state's listing (`succeeded`, `failed`, `cancelled`) gives the live rows first by their index and then the finished ones by id, newest enqueued first, checking state, queue and task row by row (the finished tables have only their id and `parent_id` indexes), its cursor into the finished rows their id alone. `task_counts` counts `failed`, `cancelled` and `finished` in one pass over both places on their three shares of the budget, so their sum, not each, is bounded below. `task_detail` and `find_tasks_by_key` show a moved task as a live one, `deleting` included; `task_detail` and `explain` look a task up by `task`'s read path (live, then the finished table's partitions, then the overflow table), and a finished task's audit pointer (`audit_id`) moves with its row; `maintenance_lag`'s cascade and retention probes read E06's side table of final parents and the row-delete list. `list_queues`' `oldest_finished_at` is exact while a queue's oldest final task is live; once its final tasks have moved, no index finds its oldest moved one (the finished tables have no queue index), so it is estimated to the bucket: the start of the oldest history bucket still held (neither retiring nor gone) less the queue's retention, one probe of `history_buckets`. That is the earliest a task of the queue's retention whose expiry the bucket holds can have finished, within a bucket's width (`history_width()`, a day at the default) when the queue has tasks there, and earlier when the oldest buckets hold none of its tasks; a task E06 keeps past its retention, or one finished under a longer retention since changed, may be older. It is null only for a queue whose counts found no finished task within their shares (or when no bucket is held).
+**Reads over both places, and what they lock** (round B2r). Every read of a task that may have finished reads both places under one snapshot, live first, then the finished table, then the overflow table, and a finished task's history in the live tables (what its move left pending, or all of an overflow task's) and its bucket's twins. Measured cold, in a new session, under `plan_cache_mode = force_custom_plan`, as locks on `ripresa` relations, with P the partitions of `ripresa.finished`: `task`, `watch_result`, children's outcomes (a child wait's read of each child) and an idempotent `enqueue`'s lookup take at most 22 + 3P; the OI-15 repeat at most 28 + 3P (10 + 3P: it reads the finished row, then the attempt from the live table and the partitions of `finished_attempts` its bucket and `history_from` name, never the twin's parent); `checkpoints` 28 + 3P (19 + 2P: it reads no finished row, so it reads the twin through its parent); `wait_results` 29 + 3P (5 + 2P, likewise); `task_detail` 52 + 3P (48 + 3P, named partitions as OI-15's), and 56 + 3P for a task inside a budget tree (an owner of budgets or any descendant: E22's budgets, read from `ripresa.budgets` and its three indexes). A read under a lease reads only the live tables. The operator reads (**Operator reads (E19)**) read both places too, within the same budget of 10,000 index entries a call, every entry read in either place counted: `list_tasks` lists every task, and a parent's children, by id over both places in one ordered merge of their indexes, so a page boundary between live and finished rows, or a task that finishes between two pages, lists each task once; a final state's listing (`succeeded`, `failed`, `cancelled`) gives the live rows first by their index and then the finished ones by id, newest enqueued first, checking state, queue and task row by row (the finished tables have only their id and `parent_id` indexes), its cursor into the finished rows their id alone. `task_counts` counts `failed`, `cancelled` and `finished` in one pass over both places on their three shares of the budget, so their sum, not each, is bounded below. `task_detail` and `find_tasks_by_key` show a moved task as a live one, `deleting` included; `task_detail` and `explain` look a task up by `task`'s read path (live, then the finished table's partitions, then the overflow table), and a finished task's audit pointer (`audit_id`) moves with its row; `maintenance_lag`'s cascade and retention probes read E06's side table of final parents and the row-delete list. `list_queues`' `oldest_finished_at` is exact while a queue's oldest final task is live; once its final tasks have moved, no index finds its oldest moved one (the finished tables have no queue index), so it is estimated to the bucket: the start of the oldest history bucket still held (neither retiring nor gone) less the queue's retention, one probe of `history_buckets`. That is the earliest a task of the queue's retention whose expiry the bucket holds can have finished, within a bucket's width (`history_width()`, a day at the default) when the queue has tasks there, and earlier when the oldest buckets hold none of its tasks; a task E06 keeps past its retention, or one finished under a longer retention since changed, may be older. It is null only for a queue whose counts found no finished task within their shares (or when no bucket is held).
 
 **A privileged bypass.** A superuser that sets `session_replication_role = replica` skips every trigger, the move and E18's metric triggers among them, as it skips any trigger: a task it finishes stays in `ripresa.tasks` with its final state and no final delta, and only the teardown check of invariant M1 (E18) sees it. An ordinary role can't set it (`42501`); the engine never does.
 
@@ -1207,13 +1208,22 @@ and `otelSpanID` (with `otelTraceSampled` false for a non-recording one), as [ob
 
 ## Durable AI agents (E22)
 
-> **Draft, from E22's design round 3 (2026-11-07), for Astra's review: nothing here is built.**
-> Design, alternatives and measurements: [agents](agents.md); decisions: ADR 0013; models:
-> `specs/AgentBudget.tla`, `specs/StreamCursor.tla`. Files `320`–`349` if the coordinator assigns
-> them (agents.md, Part 4, Q1). When built, `RP003` gains the constraints `max_log_entries` and
-> `max_task_logs`, section 5 the kind `log`, section 6 item 17 the stored types `budget_exhausted`,
-> `budget_unbounded`, `approval_rejected` and `approval_timed_out`, and "Roles, privileges and audit (E20)" the rows and
-> audit actions below.
+> **Built (Engines A, B and C): "Positions under the row lock", "Message logs", "Reserved topics",
+> "Streams", "Approvals" and "Budgets" (`340_budgets.sql`).** The SDK rules are still a **draft**,
+> from E22's design round 3 (2026-11-07), for the SDK rounds (1.1). Retention and `purge` delete a finished
+> task's logs and stream with the rest of its history (section 8, **Retention**), in every place
+> of the history layout (**In the history layout**, below). Design,
+> alternatives and measurements: [agents](agents.md); decisions: ADR 0013; models:
+> `specs/AgentBudget.tla`, `specs/StreamCursor.tla`. Files `320`–`349` (`320_logs.sql`,
+> `330_streams.sql`) and `450_tick_agents.sql` (E22's tick jobs, after the runner's types);
+> `decide` is in `510_mailboxes.sql`. Built: `RP003`'s CONSTRAINT field also
+> names `max_log_entries` and `max_task_logs`; section 5's engine kinds include `log` (`{"from",
+> "count"}`, written by `log_append` only; `put_checkpoint` still writes `step` only); section 8's
+> job 100, `stream_watches`; section "Notifications"'s `configure_notifications` takes and returns
+> a third switch, `streams` (default on, audited with the others); "Roles, privileges and audit
+> (E20)" gains the rows below and the audit actions `approve` and `reject`. When budgets are
+> built, section 6 item 17 gains the stored types `budget_exhausted`, `budget_unbounded`,
+> `approval_rejected` and `approval_timed_out`.
 
 **Positions under the row lock.** Message logs and streams number their rows 0, 1, 2, ... per log
 or per task. A writer takes the task row lock (`lock_lease`, section 3), then, in a later statement,
@@ -1228,31 +1238,107 @@ SERIALIZABLE writer whose snapshot predates another append raises `40001` on the
 first append creates its directory row and adds one to the task's `ripresa.log_counts` row, by
 which the 16-log bound holds at every isolation level.
 
-**Message logs.** `ripresa.log_entries (task_id, log, position, run, seq, value, created_at)`. A
-log name is 1 to 255 bytes of UTF-8 without NUL; a task holds at most 16 logs, each at most its
-queue's `max_log_entries` entries (default 100,000). `continue_as_new` and `resume` keep a task's
-logs; retention and `purge` delete them with its history. Entries never change once committed.
+**In the history layout** (section "Upgrades and history (E17)"; upgrades-and-history.md, B
+"History tables are a list"). E22's five tables are members of `ripresa.history_tables`, with
+no foreign key to `ripresa.tasks`: `log_entries` and `stream_chunks` of kind `rows`, `logs`,
+`log_counts` and `stream_heads` of kind `head`. A final transition moves the heads whole with the
+task row (never pending, inside its bound of 500 rows and 1 MiB), then the rows within the bound,
+the rest by `tick`'s job 72; a keep-move takes the heads in its first batch; Resume moves every
+member back before the task is `ready`, so positions continue and a seventeenth log is still
+refused. The row-delete cursor and `purge` delete the rows members in every place in their
+bounded batches, and the heads only in the batch that deletes the task row. Under the lease (the
+appends) only the live tables are read; an observer's `log_entries`, `log_tail`, `log_head` and
+`stream_read` of a finished task read both places under one snapshot (each naming one rows
+member: at most 28 + 3P relation locks), so they answer the same before and after its move;
+`stream_channel` reads a finished task's queue from its finished row, `watch_stream` answers its
+final state and records nothing, and `decide` answers `finished`.
+
+**Message logs.** `ripresa.log_entries (task_id, log, position, run, seq, value, created_at)`,
+`run` and `seq` the append that wrote the entry and `created_at` its fence time; the directory
+`ripresa.logs (task_id, log)` and the count's witness `ripresa.log_counts (task_id, logs)`. A log
+name is 1 to 255 bytes of UTF-8 without NUL (the step-name profile: any text, compared byte for
+byte). An entry is a JSON value of the profile (1 MiB). A task holds at most 16 logs, each at most
+its queue's `max_log_entries` entries (a column of `ripresa.queues`, default 100,000, 1 to
+10,000,000, set as `max_task_messages` is). Past either bound `log_append` raises `RP003`, the
+CONSTRAINT field `max_log_entries` or `max_task_logs`, and writes nothing; an append of 0 or more
+than 100 entries, more than 8 MiB of JSON text, or an entry outside the profile is `22023`.
+`continue_as_new` and `resume` keep a task's logs; retention and `purge` delete them with its
+history. Entries never change once committed, and positions are never reused: a rolled-back
+append leaves no row.
+
+- **Appending.** `lock_lease`; then, in later statements, the replay check of `p_seq` (`exists`
+  answers the checkpoint's positions, whatever entries a repeat sends, and the committed values
+  stay; a corrupt checkpoint quarantines as section 5 says), the log's greatest position plus one,
+  the bounds, for a log's first append its directory row (`ON CONFLICT DO NOTHING`) and, when that
+  inserted one, `log_counts` plus one `WHERE logs < 16`, the entries (`ON CONFLICT DO NOTHING`) and
+  the checkpoint, in one transaction. A stale attempt's append is `lease_lost` and writes nothing.
+- **Isolation.** At READ COMMITTED concurrent appends of one task (several connections of one
+  attempt) wait for each other's row lock and take dense positions in commit order. At REPEATABLE
+  READ and SERIALIZABLE an append whose snapshot predates another append of the same log raises
+  `40001` on the position, and one creating a log after another log's creation since its snapshot
+  raises `40001` on the directory row or the count; the retry, in a new transaction, gets the next
+  positions or `RP003`.
+- **Reading.** No lease, at any isolation level, by keyset on the primary key `(task_id, log,
+  position)`: every snapshot holds a prefix of each log, so a reader that asks for the positions
+  after its last neither skips nor repeats one. Their cost depends on the window, not the log's
+  length (`log_head` one index probe).
 
 | Function | Returns |
 |---|---|
 | `log_append(p_task_id, p_epoch, p_lease_token, p_seq int, p_log text, p_entries jsonb)` | `(status, first_position bigint, count int)`: `stored`, `exists` (the stored positions), `conflict`, `quarantined` or `lease_lost`; `RP003` past a bound. A durable operation of kind `log`, checkpoint `{"from", "count"}`. `p_entries`: a JSON array of 1 to 100 values of the profile, at most 8 MiB in all. Worker |
-| `log_entries(p_task_id uuid, p_log text, p_after bigint default -1, p_limit int default 100)` | `setof (position bigint, run int, seq int, value jsonb, created_at timestamptz)`, positions after `p_after` in order, `p_limit` 1 to 1,000. No lease. Worker, producer, observer |
+| `log_entries(p_task_id uuid, p_log text, p_after bigint default -1, p_limit int default 100)` | `setof (position bigint, run int, seq int, value jsonb, created_at timestamptz)`, positions after `p_after` (-1 to 2⁵³−1) in order, `p_limit` 1 to 1,000. No lease. Producer, worker, observer (a UI's backend, a parent agent, a dashboard; as `wait_results`) |
 | `log_tail(p_task_id uuid, p_log text, p_limit int default 100)` | the last `p_limit` entries, in position order. As `log_entries` |
 | `log_head(p_task_id uuid, p_log text)` | `bigint`: the next position (0 for an empty or unknown log). As `log_entries` |
 
-**Streams.** `ripresa.stream_chunks (task_id, position, epoch, run, seq, try, value, created_at)`, one stream
-per task, a ring of its queue's `stream_keep` newest chunks (default 10,000). An append is
-lease-owned but not a durable operation: it takes no `seq` (`p_seq` names the call the chunks belong
-to), writes no checkpoint and may be made inside a step's function. Notifications on
-`ripresa_stream_<task as 32 hex digits>`, empty, only while a watch's `until` is after the append's
-fence time and the switches allow (`configure_notifications` option `streams`, the queue limit).
+**Reserved topics.** Both forms of `send` (section "Waits, mailboxes and child workflows (E06)")
+refuse a topic starting `ripresa:` with `22023` (`topic: must not start with ripresa: ...`),
+before resolving the target or writing anything, and the durable form before locking the lease
+or taking its `seq`, which stays free. `receive` on such a topic is allowed: an approval waits on
+`ripresa:approval:<name>`, which only `decide` (below) sends to.
+
+**Streams.** `ripresa.stream_chunks (task_id, position, epoch, run, seq, try, value, created_at)`,
+one stream per task, positions from `ripresa.stream_heads (task_id, next_position, kept_from)` (one row per
+task that ever streamed, never trimmed), `created_at` the append's fence time. A ring of its
+queue's `stream_keep` newest chunks (a column of `ripresa.queues`, default 10,000, 1 to 1,000,000,
+set as `max_log_entries` is): an append deletes the older ones in its own transaction, at most
+1,000 beyond its own count, so after `stream_keep` is lowered the excess drains over the next
+appends instead of in one statement, `first_position` (below) the oldest chunk kept meanwhile. An append is lease-owned but
+not a durable operation: it takes no `seq` (`p_seq` names the call the chunks belong to), writes no
+checkpoint, isn't replayed and may be made inside a step's function; a stale attempt's is
+`lease_lost` and writes nothing. Its bounds are argument checks, `22023`. `continue_as_new` and
+`resume` keep a task's stream and its head, so positions continue.
+
+- **Appending.** `lock_lease`; then, in later statements, the head's upsert (`next_position + n`,
+  the first of its positions), the chunks with a plain `INSERT` (a conflict is an internal error),
+  the ring's trim (one range delete by key of the chunks before the head's `kept_from`, which the head's upsert moves by at most the append's count plus 1,000) and the watch probe, in one transaction. At READ
+  COMMITTED concurrent appends of one task wait for each other's row lock and take dense positions
+  in commit order; at REPEATABLE READ and SERIALIZABLE an append whose snapshot predates another
+  raises `40001` on the head, whether or not the ring has deleted that append's chunks, and the
+  retry gets the next positions.
+- **Reading.** No lease, at any isolation level, by keyset on `(task_id, position)`, the page and
+  `first_position` (the oldest chunk stored) from one statement's snapshot: a reader that asks for
+  the positions after its last neither skips nor repeats one, and one whose cursor fell behind
+  `first_position` reports the gap `cursor + 1 .. first_position − 1` that the ring trimmed. Its cost
+  depends on the page, not the stream's length.
+- **Notifications.** On `ripresa_stream_<task as 32 hex digits>`, payload empty, at most one per
+  notifying transaction, only while a watch's `until` is after the append's fence time, both scopes'
+  `streams` switches are on and PostgreSQL's notification queue is below half full (as for the
+  others). `ripresa.stream_watches (task_id, until)` holds one row per watched task, upserted with
+  the greater `until`; a hint with no foreign key to tasks and not history. `tick`'s job 100,
+  `stream_watches`, deletes watches whose `until` has passed, at most `tick_batch_size()` (500) per
+  batch, through an index on `until`; nothing deletes one at the final transition (a finished task
+  appends nothing). A reader LISTENs on `stream_channel` and commits that, calls `watch_stream`,
+  reads from its cursor, then reads again on every notification and on its poll, renewing the
+  watch every `p_ms / 2`: an append that committed before the watch is in that read, and a later
+  one at READ COMMITTED (the level SDKs append at) notifies; an appender whose REPEATABLE READ
+  snapshot predates the watch doesn't see it, and the poll bounds the delay.
 
 | Function | Returns |
 |---|---|
-| `stream_append(p_task_id, p_epoch, p_lease_token, p_seq int, p_try int, p_chunks jsonb)` | `(status, first_position bigint, last_position bigint)`: `stored` or `lease_lost`. 1 to 1,000 chunks, each a JSON value of at most 64 KiB, at most 1 MiB in all. `p_try` the try of the call at `p_seq` within the attempt, from 1. Worker |
-| `stream_read(p_task_id uuid, p_after bigint default -1, p_limit int default 100)` | `setof (position bigint, run int, seq int, epoch bigint, try int, value jsonb, created_at timestamptz, first_position bigint)`: positions after `p_after` in order, each chunk with its stream identity `(run, seq, epoch, try)`, and the oldest still stored, so a reader whose cursor is behind it knows the gap. No lease. Worker, producer, observer |
-| `stream_channel(p_task_id uuid)` | `(channel text, enabled boolean)`. Worker, producer, observer |
-| `watch_stream(p_task_id uuid, p_ms int)` | `text`: the task's state or `not_found`. Locks the task row `FOR SHARE`, then records a watch until `ripresa.fence_now()` plus `p_ms` (1,000 to 600,000). Subscribe, watch, read, as for results (**Notifications**). Worker, producer, observer |
+| `stream_append(p_task_id, p_epoch, p_lease_token, p_seq int, p_try int, p_chunks jsonb)` | `(status, first_position bigint, last_position bigint)`: `stored` or `lease_lost`. 1 to 1,000 chunks, each a JSON value of at most 64 KiB, at most 1 MiB in all. `p_try` the try of the call at `p_seq` within the attempt, from 1 (1 to 2³¹−1). Worker |
+| `stream_read(p_task_id uuid, p_after bigint default -1, p_limit int default 100)` | `setof (position bigint, run int, seq int, epoch bigint, try int, value jsonb, created_at timestamptz, first_position bigint)`: positions after `p_after` (-1 to 2⁵³−1) in order, `p_limit` 1 to 1,000, each chunk with its stream identity `(run, seq, epoch, try)`, and the oldest still stored (the same on every row), so a reader whose cursor is behind it knows the gap. An empty page for a task that never streamed or an unknown one. No lease. Producer, worker, observer |
+| `stream_channel(p_task_id uuid)` | `(channel text, enabled boolean)`: the channel, and whether stream notifications are on for the task's queue now (for an unknown task, for the installation). Producer, worker, observer |
+| `watch_stream(p_task_id uuid, p_ms int)` | `text`: the task's state or `not_found`. Locks the task row `FOR SHARE`, then records a watch until `ripresa.fence_now()` plus `p_ms` (1,000 to 600,000), or keeps a later one; a finished task's state records nothing. Producer, worker, observer |
 
 **Budgets.** `ripresa.budgets (id, scope, owner, key, unit, budget_limit, spent, reserved, overrun,
 currency, created_at, updated_at)`: `scope` `task`, `tree` (the root's: every descendant) or
@@ -1260,10 +1346,19 @@ currency, created_at, updated_at)`: `scope` `task`, `tree` (the root's: every de
 no reservation takes `spent + reserved` past `budget_limit`, and only a settled overrun or an
 administrator's lower limit leaves it past.
 `ripresa.budget_holds (task_id, seq, budget_id, epoch, amount)`. Enqueue and spawn take the option
-`budgets` (`[{"scope": "task" | "tree", "unit", "limit"}]`). Whatever ends an attempt charges
-every hold of its epoch in full, summed by budget, the budgets locked in id order, in that
-transaction (a trigger, `WHEN` the task's `budget_held` flag is set). A key budget is never
-deleted with a task.
+`budgets` (`[{"scope": "task" | "tree", "unit", "limit"}]`, at most one a scope and unit; `tree`
+only at enqueue, a child's tree budget being its root's), inserted with the task row the call
+creates and only then: a repeat answered by an idempotency key creates none, and nothing creates a
+task or tree budget later, so a final task never gains one (E17's handoff). Whatever ends an
+attempt (a completion, a failure, a release, a suspension, a cancellation, `continue_as_new`,
+`tick`'s reaping of an expired lease) charges every hold of its epoch in full, summed by budget,
+the budgets locked in id order, in that transaction (a `BEFORE` trigger, `WHEN` the task's
+`budget_held` flag is set). A task owning a task or tree budget (`ripresa.tasks.budget_owner`, set
+by that enqueue) leaves by the row-delete cursor (`row_delete`) and pins its bucket
+(`ripresa.budget_owners`) until the cursor's batch, or `purge`, deletes it with its budgets; a
+keep-move carries the pin and Resume deletes it. A key budget is never deleted with a task.
+`task_detail` shows a task's budgets and its root's tree budgets (`budgets`: scope, unit, limit,
+spent, reserved, overrun, currency).
 
 | Function | Returns |
 |---|---|
@@ -1273,13 +1368,23 @@ deleted with a task.
 | `budget_status(p_key text)` | `(unit, budget_limit, spent, reserved, overrun, currency)`. Observer, administrator |
 
 **Approvals.** `decide(p_task_id uuid, p_name text, p_decision text, p_options jsonb default '{}')`
-→ `status`: `delivered` (the task was waiting on `ripresa:approval:<p_name>`, and the wait is
+→ `text`: `delivered` (the task was waiting on `ripresa:approval:<p_name>`, and the wait is
 resolved with the message `{"decision": "approve" | "reject", "by", "on_behalf_of", "reason",
-"data", "decided_at"}` in this transaction, as `send` delivers to a waiting receiver),
-`not_waiting` (no such wait is open: nothing is queued), `finished` or `not_found`. `p_decision` `approve` or
-`reject`; options `on_behalf_of`, `reason`, `data` (at most 64 KiB). Producer, administrator;
-audited (`approve`, `reject`; never `data`). Both forms of `send` refuse a topic starting `ripresa:`
-with `22023`.
+"data", "decided_at"}` in this transaction, as `send` delivers to a waiting receiver: the receive's
+checkpoint `{"outcome": "value", "value": <the message>}`, the task woken), `not_waiting` (no such
+wait is open: before it began, after its timeout or a first decision resolved it, or another
+name; nothing is queued, so a late decision never answers a later wait of the same name),
+`finished` or `not_found`. It locks the task row, then reads the wait in a later statement, so a
+decision racing `tick`'s timeout or another decision finds the wait open or resolved. Like
+`send`, it delivers to a wait whose deadline has passed until `tick` resolves it. `by` is the
+authenticated role (`session_user`), `on_behalf_of` the option or else the session's
+`ripresa.on_behalf_of`, `decided_at` the fence time (ISO 8601, UTC). `p_name` 1 to 238 bytes (the
+topic at most 255), `p_decision` `approve` or `reject`; options `on_behalf_of` (1 to 255 bytes),
+`reason` (1 to 1,000), `data` (a JSON value of at most 64 KiB); `22023` otherwise, before the task
+is read. Producer, administrator; a delivered decision is audited in the same transaction (action
+`approve` or `reject`, the task, `on_behalf_of`, details `{"name", "reason"}`; never `data`). Both
+forms of `send` refuse a topic starting `ripresa:` with `22023`, so `decide`, which calls the
+delivery itself, is the only writer of an approval.
 
 **SDK rules.**
 

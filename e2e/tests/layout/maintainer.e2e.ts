@@ -19,10 +19,16 @@ async function tick(e: Engine): Promise<Report> {
 
 const NEXT = 'select bucket::text, phase, statement, waiting_for from ripresa.maintenance_next()';
 
-/** The maintainer's loop on e's session, in autocommit: each statement it hands out, until no row, a wait or busy. */
+/**
+ * The maintainer's loop on e's session, in autocommit: each statement it hands out, until no row, a
+ * wait or busy. A bucket takes a detach a finished table (ripresa.finished and every member's twin,
+ * ten since E22's five members): the guard, 50 steps when there were five, grows with them (ten a
+ * twin, so ten of clearOld's install buckets as before).
+ */
 async function maintain(e: Engine): Promise<Step[]> {
   const steps: Step[] = [];
-  for (let i = 0; i < 50; i++) {
+  const twins = (await e.one<{ n: number }>('select count(*)::int + 1 as n from ripresa.history_tables')).n;
+  for (let i = 0; i < 10 * twins; i++) {
     const rows = await e.query<Step>(NEXT);
     if (rows.length === 0) return steps;
     const s = rows[0]!;

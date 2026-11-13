@@ -174,6 +174,11 @@ export async function readHistory(
     both('select topic, payload::text from ripresa.messages where task_id = $1 order by position'), [id]).catch(() => ({ rows: [] }));
   const ledger = await sql.query<{ name: string; epoch: string; value: string | null }>(
     'select name, epoch::text, value::text from conformance.ledger where task_id = $1 order by n', [id]).catch(() => ({ rows: [] }));
+  // E22: the task's own budgets (its enqueue's budgets option), where its calls' reservations and
+  // settlements land. Not history: they stay in ripresa.budgets until the task is deleted.
+  const budgets = await sql.query<{ scope: string; unit: string; budget_limit: string; spent: string; reserved: string; overrun: string }>(
+    'select scope, unit, budget_limit::text, spent::text, reserved::text, overrun::text from ripresa.budgets where owner = $1 order by scope, unit', [id])
+    .catch(() => ({ rows: [] }));
 
   const entries: Array<[string, Json | undefined]> = [];
   const row = task.rows[0] === undefined ? undefined : parseJson(task.rows[0].row);
@@ -225,6 +230,10 @@ export async function readHistory(
   // E08: what the task's transactional steps committed of their own SQL, in commit order.
   if (ledger.rows.length > 0) {
     entries.push(['ledger', ledger.rows.map((l) => obj([['name', l.name], ['attempt', new Num(l.epoch)], ['value', l.value === null ? null : parseJson(l.value)]]))]);
+  }
+  if (budgets.rows.length > 0) {
+    entries.push(['budgets', budgets.rows.map((b) => obj([['scope', b.scope], ['unit', b.unit], ['limit', new Num(b.budget_limit)],
+      ['spent', new Num(b.spent)], ['reserved', new Num(b.reserved)], ['overrun', new Num(b.overrun)]]))]);
   }
   entries.push(['effects', effects
     .filter((e) => e.alias === alias)

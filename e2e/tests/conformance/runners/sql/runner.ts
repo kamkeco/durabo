@@ -21,6 +21,13 @@ pg.types.setTypeParser(3802, RAW);
 pg.types.setTypeParser(114, RAW);
 pg.types.setTypeParser(1184, RAW);
 
+/** A step's E22 budget (scenario-format.md, `step`'s `budget`): what it reserves, under which keys, and the usage it settles at. */
+interface Budgeted {
+  reserve: unknown;
+  keys?: string[];
+  usage?: unknown;
+}
+
 export interface Lease {
   taskId: string;
   epoch: string;
@@ -603,6 +610,16 @@ export class SqlRunner {
           return { ok: this.decodeStored(replay.ok ?? 'null')!, live: false };
         }
         await at('before_step', op, name);
+        // E22's budgets (agents.md 2.4; contract, "Budgets"): a call under budgets reserves its amounts
+        // at its seq before its body runs, all or nothing; exhausted fails the step, not retryable, with
+        // nothing run. A replayed call (above) reserves nothing: it was settled with its checkpoint.
+        const budget = ins.budget as Budgeted | undefined;
+        if (budget !== undefined) {
+          const r = await this.budgetReserve(lease, s, budget, own?.signal ?? abort.signal);
+          if (r.status === 'exhausted') {
+            return { error: { type: 'budget_exhausted', message: `step ${name}: its ${String(r.unit)} budget has no room` }, retryable: false, live: true };
+          }
+        }
         const timeout = ins.timeout_ms === undefined ? undefined : durationMs(ins.timeout_ms, 'timeout_ms');
         // A step's idempotency key (contract section 6, item 20), its task id written {task}: run 1's has no run.
         const key = `{task}:${run === 1 ? '' : `r${run}:`}${s}:${name}`;
@@ -626,7 +643,12 @@ export class SqlRunner {
           if (error instanceof ValueProfileError) throw profileError(error, op);
           throw error;
         }
-        const r = await this.putStep(lease, s, name, `{"ok":${text}}`, stopAfter === undefined ? abort.signal : new AbortController().signal, op);
+        const signal = stopAfter === undefined ? abort.signal : new AbortController().signal;
+        // Under budgets, the call's settlement and its checkpoint commit in one transaction (contract,
+        // budget_settle), so a recorded call is settled and an unrecorded one is charged in full when
+        // its attempt ends.
+        const r = budget === undefined ? await this.putStep(lease, s, name, `{"ok":${text}}`, signal, op)
+          : await this.putStepSettled(lease, s, name, `{"ok":${text}}`, budget, signal, op);
         if (stopAfter !== undefined) throw stopAfter;
         // The first write wins: on exists, the step's value is the stored one, decoded like a replay's.
         const ok = r.status === 'exists' ? this.decodeStored(r.ok ?? 'null') : text;
@@ -1518,4 +1540,55 @@ export class SqlRunner {
     this.protocol.emit({ event: 'stopped', id });
     process.exit(0);
   }
+
+      /**
+       * budget_reserve for the call at `seq` (E22): `reserved`, `exists` (a repeat after a lost reply)
+       * or `exhausted`, with the unit and key of the first budget without room; `lease_lost` stops the
+       * handler.
+       */
+      async budgetReserve(lease: Lease, seq: number, budget: Budgeted, signal: AbortSignal): Promise<{ status: string; unit: string | null; key: string | null }> {
+        if (signal.aborted) throw signal.reason as Error;
+    // Keys only when the call names some: p_keys' default is none, so the trace shows none either.
+    const keys = budget.keys ?? [];
+    const amounts = encodeTagged(budget.reserve, 'budget.reserve') ?? '{}';
+    const [row] = await this.call<{ status: string; unit: string | null; key: string | null }>(keys.length === 0
+      ? 'select status, unit, key from ripresa_v1.budget_reserve($1, $2, $3, $4, $5::jsonb)'
+      : 'select status, unit, key from ripresa_v1.budget_reserve($1, $2, $3, $4, $5::jsonb, $6::text[])',
+    keys.length === 0 ? [...this.leaseArgs(lease), seq, amounts] : [...this.leaseArgs(lease), seq, amounts, keys]);
+        if (row!.status === 'lease_lost') throw new Stop('lease_lost');
+        return row!;
+      }
+
+      /**
+       * putStep for a call under budgets: budget_settle at the usage the call reported (its reservation
+       * when the scenario gives none) and the step's put_checkpoint in one transaction (contract,
+       * budget_settle), on a connection of its own. `lease_lost` from either rolls back and stops the
+       * handler; `conflict` rolls back and is nondeterminism, as putStep's.
+       */
+      async putStepSettled(lease: Lease, seq: number, name: string, value: string, budget: Budgeted, signal: AbortSignal, op?: number): Promise<{ status: string; value: string; ok: string | null }> {
+        if (signal.aborted) throw signal.reason as Error;
+        const client = await this.pool.connect();
+        try {
+          await client.query('begin');
+          try {
+            const usage = encodeTagged(budget.usage ?? budget.reserve, 'budget.usage') ?? '{}';
+            const settled = (await client.query<{ s: string }>('select ripresa_v1.budget_settle($1, $2, $3, $4, $5::jsonb) as s',
+              [...this.leaseArgs(lease), seq, usage])).rows[0]!.s;
+            if (settled === 'lease_lost') throw new Stop('lease_lost');
+            const row = (await client.query<{ status: string; value: string; ok: string | null }>(
+              "select status, value, value -> 'ok' as ok from ripresa_v1.put_checkpoint($1, $2, $3, $4, $5, $6, $7::jsonb)",
+              [...this.leaseArgs(lease), seq, 'step', name, value])).rows[0]!;
+            if (row.status === 'lease_lost') throw new Stop('lease_lost');
+            if (row.status === 'conflict') throw new Conflict(seq, 'step', name);
+            await client.query('commit');
+            return row;
+          } catch (error) {
+            await client.query('rollback').catch(() => {});
+            if (sqlstate(error)?.startsWith('22')) throw profileError(error, op); // a step value the profile refuses
+            throw error;
+          }
+        } finally {
+          client.release();
+        }
+      }
 }

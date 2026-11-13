@@ -27,19 +27,27 @@ test.describe('the history layout: tables', () => {
     ).toEqual([]);
   });
 
-  test('ripresa.history_tables lists the four members, and the helper the move iterates reads it in order', async ({ db }) => {
+  test('ripresa.history_tables lists the nine members (the layout\'s four and E22\'s five), and the helper the move iterates reads it in order', async ({ db }) => {
     const e = await Engine.open(db);
+    // E22's five (320_logs.sql, 330_streams.sql; B, "History tables are a list": "two rows and three
+    // head"): the heads first, each by position, then the rows by position, attempts last.
     expect(await e.query('select live::text, twin::text, order_key, size_column, kind from ripresa.history_members()')).toEqual([
+      { live: 'ripresa.logs', twin: 'ripresa.finished_logs', order_key: ['log'], size_column: 'stored_size', kind: 'head' },
+      { live: 'ripresa.log_counts', twin: 'ripresa.finished_log_counts', order_key: ['logs'], size_column: 'stored_size', kind: 'head' },
+      { live: 'ripresa.stream_heads', twin: 'ripresa.finished_stream_heads', order_key: ['next_position'], size_column: 'stored_size', kind: 'head' },
       { live: 'ripresa.checkpoints', twin: 'ripresa.finished_checkpoints', order_key: ['seq'], size_column: 'stored_size', kind: 'rows' },
       { live: 'ripresa.messages', twin: 'ripresa.finished_messages', order_key: ['topic', 'position'], size_column: 'stored_size', kind: 'rows' },
       { live: 'ripresa.wait_results', twin: 'ripresa.finished_wait_results', order_key: ['seq', 'idx'], size_column: 'stored_size', kind: 'rows' },
+      { live: 'ripresa.log_entries', twin: 'ripresa.finished_log_entries', order_key: ['log', 'position'], size_column: 'stored_size', kind: 'rows' },
+      { live: 'ripresa.stream_chunks', twin: 'ripresa.finished_stream_chunks', order_key: ['position'], size_column: 'stored_size', kind: 'rows' },
       { live: 'ripresa.attempts', twin: 'ripresa.finished_attempts', order_key: ['epoch'], size_column: 'stored_size', kind: 'rows' },
     ]);
     // A head member comes before every row member, whatever its position.
     await e.query(`create table ripresa.test_heads (task_id uuid not null, n int not null, stored_size int not null default 0)`);
     await e.query(`select ripresa.history_add_member('ripresa.test_heads', 'finished_test_heads', '{n}', 'stored_size', 'head', 99)`);
     expect((await e.query<{ live: string }>('select live::text from ripresa.history_members()')).map((r) => r.live)).toEqual([
-      'ripresa.test_heads', 'ripresa.checkpoints', 'ripresa.messages', 'ripresa.wait_results', 'ripresa.attempts',
+      'ripresa.logs', 'ripresa.log_counts', 'ripresa.stream_heads', 'ripresa.test_heads',
+      'ripresa.checkpoints', 'ripresa.messages', 'ripresa.wait_results', 'ripresa.log_entries', 'ripresa.stream_chunks', 'ripresa.attempts',
     ]);
     // The new member's twin has a partition for every bucket that exists.
     expect(

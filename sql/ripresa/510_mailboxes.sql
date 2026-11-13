@@ -92,6 +92,18 @@ begin
   return 'queued';
 end $$;
 
+-- Topics starting ripresa: are reserved (E22: approvals receive on ripresa:approval:<name>, and only
+-- decide sends there), so both forms of send refuse them with 22023 before writing anything or, for
+-- the durable form, taking a seq. A receive on such a topic stays allowed.
+create function ripresa.check_send_topic(p_topic text) returns void
+language plpgsql stable parallel safe
+as $$
+begin
+  if p_topic like 'ripresa:%' then
+    perform ripresa.invalid('topic', 'must not start with ripresa: (reserved for the engine)');
+  end if;
+end $$;
+
 -- A producer's send, from outside any workflow: a webhook, an API handler, another service.
 -- Callable inside the caller's own transaction. Returns the status and the task it reached.
 create function ripresa_v1.send(p_target jsonb, p_topic text, p_payload jsonb)
@@ -107,6 +119,7 @@ declare
 begin
   v_target := ripresa.check_target('target', p_target);
   perform ripresa.check_text('topic', p_topic, 255);
+  perform ripresa.check_send_topic(p_topic);
   v_payload := ripresa.check_message('payload', p_payload);
   v_id := ripresa.resolve_target(v_target);
   task_id := v_id;
@@ -154,6 +167,7 @@ begin
   perform ripresa.check_text('name', p_name, 255);
   v_target := ripresa.check_target('target', p_target);
   perform ripresa.check_text('topic', p_topic, 255);
+  perform ripresa.check_send_topic(p_topic);
   v_payload := ripresa.check_message('payload', p_payload);
 
   v_id := ripresa.resolve_target(v_target);
@@ -195,6 +209,100 @@ begin
   status := 'stored';
   value := v_value;
   return next;
+end $$;
+
+-- An approval's decision (E22; contract section "Durable AI agents (E22)", agents.md 2.5): delivers
+-- {"decision": "approve" | "reject", "by", "on_behalf_of", "reason", "data", "decided_at"} to the
+-- task only while its one wait is a receive of ripresa:approval:<p_name>, exactly as send delivers
+-- to a waiting receiver (send_to: the wait resolved, its checkpoint written and the task woken, in
+-- this transaction), and audits it (action approve or reject, the name and the reason; never data).
+-- Otherwise it delivers and queues nothing: not_waiting (no such wait is open: before the wait,
+-- after its timeout or a first decision resolved it, or another name), finished or not_found. The
+-- task row is locked first, and the wait read in a later statement, as send does, so a decision
+-- racing tick's timeout or another decision finds the wait open or resolved, never both. The
+-- reserved topic's only writer: send refuses it (check_send_topic), and this calls send_to itself.
+-- by is the authenticated role (session_user), as the audit's actor is; on_behalf_of the option,
+-- else the session's ripresa.on_behalf_of, as for the audit row. Options: on_behalf_of (1 to 255
+-- bytes), reason (1 to 1,000), data (a JSON value of at most 64 KiB).
+create function ripresa_v1.decide(p_task_id uuid, p_name text, p_decision text, p_options jsonb default '{}')
+returns text
+language plpgsql security definer
+set search_path = pg_catalog, ripresa, pg_temp
+as $$
+declare
+  v_opts jsonb;
+  v jsonb;
+  v_on_behalf_of text;
+  v_reason text;
+  v_data jsonb;
+  v_topic text;
+  v_state text;
+  v_wait ripresa.waits;
+  v_now timestamptz;
+  v_message jsonb;
+  v_status text;
+begin
+  if p_task_id is null then
+    perform ripresa.invalid('task_id', 'must not be null');
+  end if;
+  -- The topic, ripresa:approval:<name>, is a topic of at most 255 bytes.
+  perform ripresa.check_text('name', p_name, 255 - octet_length('ripresa:approval:'));
+  if p_decision is null or p_decision not in ('approve', 'reject') then
+    perform ripresa.invalid('decision', 'must be approve or reject');
+  end if;
+  v_opts := ripresa.check_options('options', p_options, array['on_behalf_of', 'reason', 'data']);
+  v := ripresa.opt(v_opts, 'on_behalf_of');
+  if v is not null then
+    v_on_behalf_of := ripresa.json_text('options.on_behalf_of', v, 255);
+  else
+    v_on_behalf_of := nullif(current_setting('ripresa.on_behalf_of', true), '');
+    if v_on_behalf_of is not null then
+      perform ripresa.check_text('ripresa.on_behalf_of', v_on_behalf_of, 255);
+    end if;
+  end if;
+  v := ripresa.opt(v_opts, 'reason');
+  if v is not null then
+    v_reason := ripresa.json_text('options.reason', v, 1000);
+  end if;
+  v := ripresa.opt(v_opts, 'data');
+  if v is not null then
+    v_data := ripresa.check_json('options.data', v, 65536);
+  end if;
+  v_topic := 'ripresa:approval:' || p_name;
+
+  -- A finished task is in ripresa.finished or the overflow table (E17, L2): where it is, in one
+  -- statement, as send_to reads it; locked again when a Resume moved it back meanwhile.
+  loop
+    select t.state into v_state from ripresa.tasks as t where t.id = p_task_id for no key update;
+    exit when found;
+    case ripresa.history_place(p_task_id)
+      when 'finished' then return 'finished';
+      when 'live' then null;
+      else return 'not_found';
+    end case;
+  end loop;
+  if v_state in ('succeeded', 'failed', 'cancelled') then
+    return 'finished';
+  end if;
+  -- A new statement under the row lock: every wait committed or resolved before it was granted.
+  if v_state = 'waiting' then
+    select * into v_wait from ripresa.waits as w where w.task_id = p_task_id;
+  end if;
+  if v_wait.task_id is null or v_wait.kind <> 'receive' or v_wait.topic is distinct from v_topic then
+    return 'not_waiting';
+  end if;
+  v_now := ripresa.fence_now();
+  v_message := jsonb_build_object('decision', p_decision, 'by', session_user::text,
+    'on_behalf_of', v_on_behalf_of, 'reason', v_reason, 'data', v_data, 'decided_at', ripresa.iso(v_now));
+  -- What the receive stores must fit the value profile, data's depth included.
+  v_message := ripresa.check_message('options.data', v_message);
+  v_status := ripresa.send_to(p_task_id, v_topic, v_message, null, v_now);
+  if v_status is distinct from 'delivered' then
+    raise exception 'ripresa: internal error: decide found task % waiting on its approval, but send_to answered %', p_task_id, v_status;
+  end if;
+  perform ripresa.audit(p_decision, p_task_id, v_on_behalf_of,
+    jsonb_build_object('name', p_name, 'reason', v_reason));
+  return 'delivered';
 end $$;
 
 -- Takes the oldest message on p_topic as the outcome of durable operation p_seq (kind receive):

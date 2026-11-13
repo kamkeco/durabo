@@ -103,10 +103,29 @@ const MATRIX: Record<string, Role[]> = {
   'drain_version(text,text,integer,jsonb)': ['administrator'],
   'undrain_version(text,text,integer,jsonb)': ['administrator'],
   'drain_status(text,text,integer)': ['administrator'],
+  // E22 (durable AI agents): appends are lease-owned; logs and streams are read by a UI's backend,
+  // a dashboard and a parent agent; a decision is an application's approval endpoint's or an
+  // operator's.
+  'log_append(uuid,bigint,uuid,integer,text,jsonb)': ['worker'],
+  'log_entries(uuid,text,bigint,integer)': ['producer', 'worker', 'observer'],
+  'log_tail(uuid,text,integer)': ['producer', 'worker', 'observer'],
+  'log_head(uuid,text)': ['producer', 'worker', 'observer'],
+  'stream_append(uuid,bigint,uuid,integer,integer,jsonb)': ['worker'],
+  'stream_read(uuid,bigint,integer)': ['producer', 'worker', 'observer'],
+  'stream_channel(uuid)': ['producer', 'worker', 'observer'],
+  'watch_stream(uuid,integer)': ['producer', 'worker', 'observer'],
+  'decide(uuid,text,text,jsonb)': ['producer', 'administrator'],
+  // E22's budgets: a key budget an application's or an operator's; reserving and settling
+  // lease-owned; the status numbers, read by a dashboard and an operator.
+  'put_budget(text,text,jsonb)': ['producer', 'administrator'],
+  'budget_reserve(uuid,bigint,uuid,integer,jsonb,text[])': ['worker'],
+  'budget_settle(uuid,bigint,uuid,integer,jsonb)': ['worker'],
+  'budget_status(text)': ['observer', 'administrator'],
   // The version inventory is an operator read: counts and ids, no values.
   'version_inventory(text,integer,jsonb,integer)': ['observer', 'administrator'],
   // The export returns payloads, values and results: the observer's, never the administrator's alone.
   'export_page(jsonb,jsonb,integer)': ['observer'],
+
   // E18 (observability): the scrape and the demand read (decided: observer and administrator).
   'metrics(text,boolean,boolean)': ['observer', 'administrator'],
   'demand(text,integer)': ['observer', 'administrator'],
