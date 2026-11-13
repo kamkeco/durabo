@@ -474,6 +474,14 @@ create function ripresa.history_members_count(p_id uuid, p_limit int) returns in
 language plpgsql
 as $$ begin return 0; end $$;
 
+-- How many rows task p_id has in the head members (E22's stream head, log directory and count: at
+-- most 18), live: one probe of each head member by task_id. A tick job's admission reads it for a
+-- unit whose history it keeps pending, since a head is never pending (B, "History tables are a
+-- list": heads move whole with the task row), so the heads' writes are reserved even then.
+create function ripresa.history_heads_count(p_id uuid) returns int
+language plpgsql
+as $$ begin return 0; end $$;
+
 -- A resumed task's members back from its twins into the live tables, whatever the bound.
 create function ripresa.history_members_back(p_id uuid) returns void
 language plpgsql
@@ -515,7 +523,7 @@ as $$
   where c.oid = p_rel
 $$;
 
--- Writes the six functions above for the members and columns there are now.
+-- Writes the seven functions above for the members and columns there are now.
 create function ripresa.history_compile() returns void
 language plpgsql
 as $$
@@ -531,6 +539,7 @@ declare
   v_out text := '';
   v_back text := '';
   v_count text := '';
+  v_heads text := '';
   v_body text;
 begin
   for v_m in select m.live, m.twin, m.order_key, m.size_column, m.kind from ripresa.history_members() as m loop
@@ -586,6 +595,11 @@ begin
     v_count := v_count || format($b$
   v_n := v_n + (select count(*)::int from (select 1 from %1$s as x where x.task_id = p_id%2$s limit p_limit) as c);$b$,
         v_live, case when v_pk is not null then ' order by ' || v_pk else '' end);
+    if v_m.kind = 'head' then
+      v_heads := v_heads || format($b$
+    v_n := v_n + (select count(*)::int from (select 1 from %1$s as x where x.task_id = p_id%2$s) as c);$b$,
+          v_live, case when v_pk is not null then ' order by ' || v_pk else '' end);
+    end if;
   end loop;
 
   v_body := 'declare v_bytes bigint := ripresa.history_move_bytes(); v_rows int := p_rows; '
@@ -596,6 +610,8 @@ begin
   execute format('create or replace function ripresa.history_members_out(p_id uuid, p_bucket_at timestamptz, p_rows int, out o_moved int, out o_pending boolean) language plpgsql as %L', v_body);
   v_body := 'declare v_n int := 0; begin' || v_count || E'\n  return least(v_n, p_limit);\nend';
   execute format('create or replace function ripresa.history_members_count(p_id uuid, p_limit int) returns int language plpgsql as %L', v_body);
+  v_body := 'declare v_n int := 0; begin' || v_heads || E'\n  return v_n;\nend';
+  execute format('create or replace function ripresa.history_heads_count(p_id uuid) returns int language plpgsql as %L', v_body);
   v_body := 'begin' || v_back || E'\nend';
   execute format('create or replace function ripresa.history_members_back(p_id uuid) returns void language plpgsql as %L', v_body);
 
@@ -714,7 +730,8 @@ $$;
 --   much as the transition's bound takes (history_move_rows_max; the byte bound only moves fewer),
 --   and one for history_moves when rows stay pending.
 -- - o_held: the history's cost when the job keeps it all pending (job 72 moves it, P3): one row
---   for history_moves when it has any, none otherwise.
+--   for history_moves when it has rows, none otherwise, and two rows a head row (E22's heads move
+--   whole with the task row even then: a head is never pending).
 -- An overflow task moves no history (B, round 4): what was reserved for it isn't written.
 create function ripresa.history_move_writes(p_id uuid, p_queue text, p_idempotent boolean, p_cascade boolean,
   p_at timestamptz, p_extra int, out o_fixed int, out o_history int, out o_held int)
@@ -723,12 +740,17 @@ as $$
 declare
   v_max int := ripresa.history_move_rows_max();
   v_n int := ripresa.history_members_count(p_id, v_max + 1) + coalesce(p_extra, 0);
+  v_heads int := ripresa.history_heads_count(p_id);
   v_q record;
 begin
   select q.retention_ms, ripresa.add_ms(p_at, q.retention_ms) as e into v_q
   from ripresa.queues as q where q.name = p_queue;
   o_fixed := 2 + case when p_idempotent then 1 else 0 end + case when p_cascade then 1 else 0 end;
-  if v_q.e is null or not exists (
+  if ripresa.budget_owner(p_id) then
+    -- A budget owner (E22, 340_budgets.sql) is always row_delete: its due entry, the registration
+    -- and its pin (budget_owners).
+    o_fixed := o_fixed + 3;
+  elsif v_q.e is null or not exists (
        select 1 from (select x.lo, x.hi from ripresa.history_buckets as x
                       where x.state = 'open' and x.hi > v_q.e order by x.hi limit 1) as b
        where b.lo <= v_q.e and b.hi > v_q.e + interval '1 hour'
@@ -741,7 +763,7 @@ begin
     end if;
   end if;
   o_history := 2 * least(v_n, v_max) + case when v_n > v_max then 1 else 0 end;
-  o_held := case when v_n > 0 then 1 else 0 end;
+  o_held := 2 * v_heads + case when v_n > v_heads then 1 else 0 end;
 end $$;
 
 -- Moves final task p_id out of ripresa.tasks (P1, steps 2 to 6), in the transaction of its final
@@ -779,6 +801,7 @@ declare
   v_retention_ms bigint;
   v_route record;
   v_row_delete boolean;
+  v_owner boolean;
   v_fence timestamptz;
   v_signal bigint;
   v_pending boolean := false;
@@ -800,6 +823,12 @@ begin
   -- B, "Retention per queue inside a bucket": it leaves by the cursor when its bucket ends more
   -- than its queue's own width after its expiry; an overflow task always does.
   v_row_delete := v_route.o_bucket = 0 or v_route.o_hi - v_task.expire_at > ripresa.history_queue_width(v_retention_ms);
+  -- A task owning a task or tree budget (E22, 340_budgets.sql) leaves by the cursor too, whose batch
+  -- deletes its budgets with it (B, "History tables are a list": budgets; decision 11), and pins its
+  -- bucket until then (B, "The owner's pin": budget_owners). Its row says so (budget_owner, set by
+  -- the enqueue that created them), so no other task pays a probe.
+  v_owner := v_task.budget_owner;
+  v_row_delete := v_row_delete or v_owner;
   if v_row_delete then
     insert into ripresa.retention_due (expire_at, task_id) values (v_task.expire_at, p_id) on conflict do nothing;
     -- The registration (B, "The horizon").
@@ -811,7 +840,11 @@ begin
       on conflict (task_id) do update set recheck_at = least(ripresa.retention_deferred.recheck_at, excluded.recheck_at);
     end if;
   end if;
-  -- task and tree budgets' pins (budget_owners) come with E22's budgets, which don't exist yet.
+  -- The owner's pin, in the transaction that inserts it into its bucket; none for the overflow table,
+  -- which nothing drops.
+  if v_owner and v_route.o_bucket > 0 then
+    insert into ripresa.budget_owners (bucket, task_id) values (v_route.o_bucket, p_id) on conflict do nothing;
+  end if;
   perform ripresa.history_moving(p_id, case when v_route.o_bucket > 0 then v_route.o_bucket_at end);
   -- An overflow task's history stays in the live tables (B, round 4).
   if v_route.o_bucket > 0 then

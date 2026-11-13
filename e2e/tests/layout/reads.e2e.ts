@@ -15,21 +15,24 @@ import { buckets, place, running } from './helpers.ts';
  * The relation locks in ripresa one statement takes, run cold: a new session, under a custom plan
  * (B, "Partitions and reads", round 4's method), and which partitioned twins' parents it locked.
  */
-export async function coldLocks(db: TestDb, sql: string, params: unknown[]): Promise<{ n: number; twinParents: string[] }> {
+export async function coldLocks(db: TestDb, sql: string, params: unknown[]): Promise<{ n: number; twinParents: string[]; budgets: number }> {
   const s = await db.session();
   try {
     await s.query("set plan_cache_mode = 'force_custom_plan'");
     await s.query('begin');
     await s.query(sql, params);
-    const r = (await s.query<{ n: number; parents: string[] }>(
+    const r = (await s.query<{ n: number; parents: string[]; budgets: number }>(
       `select count(*)::int as n,
               coalesce(array_agg(c.relname::text order by c.relname) filter (
-                where c.relkind = 'p' and c.relname like 'finished\\_%'), '{}') as parents
+                where c.relkind = 'p' and c.relname like 'finished\\_%'), '{}') as parents,
+              (count(*) filter (where c.oid = 'ripresa.budgets'::regclass
+                or i.indrelid = 'ripresa.budgets'::regclass))::int as budgets
        from pg_locks as l join pg_class as c on c.oid = l.relation
+       left join pg_index as i on i.indexrelid = c.oid
        where l.pid = pg_backend_pid() and l.locktype = 'relation' and c.relnamespace = 'ripresa'::regnamespace`,
     )).rows[0]!;
     await s.query('rollback');
-    return { n: r.n, twinParents: r.parents };
+    return { n: r.n, twinParents: r.parents, budgets: r.budgets };
   } finally {
     await s.end();
   }
@@ -106,6 +109,12 @@ test.describe('reads over both places', () => {
       recorded_response: { sql: "select * from ripresa.recorded_response($1, 1, gen_random_uuid(), 'complete', '\\x00'::bytea, null, '{}'::jsonb)", f0: 28 },
       wait_results: { sql: 'select * from ripresa_v1.wait_results($1, 0)', f0: 29 },
       task_detail: { sql: 'select ripresa_v1.task_detail($1)', f0: 52 },
+      // E22's reads of a finished task (round 4's row "E22's stream_read, the log's read": 28 + 3P):
+      // each names one rows member, the twin through its parent, as checkpoints does.
+      log_entries: { sql: "select * from ripresa_v1.log_entries($1, 'chat')", f0: 28 },
+      log_tail: { sql: "select * from ripresa_v1.log_tail($1, 'chat')", f0: 28 },
+      log_head: { sql: "select ripresa_v1.log_head($1, 'chat')", f0: 28 },
+      stream_read: { sql: 'select * from ripresa_v1.stream_read($1)', f0: 28 },
     };
     const measure = async () => {
       const p = await partitions(e);
@@ -135,6 +144,58 @@ test.describe('reads over both places', () => {
     // OI-15's read names its partitions (round 4's third change): never finished_attempts' parent.
     expect(a.parents.recorded_response).toEqual([]);
     expect(a.parents.task_detail).toEqual([]);
+  });
+
+  test('task_detail of a task inside a budget tree locks within its formula plus the budgets table and its three indexes, at two values of P, cold under a custom plan', async ({ db }) => {
+    const e = await Engine.open(db);
+    await buckets(e);
+    await e.putQueue('q', {});
+    // A finished child of a root that owns a tree budget, the root itself (an owner, finished), a
+    // finished child of a root without budgets, and that root: task_budgets (340) reads
+    // ripresa.budgets for an owner or a descendant (its root's tree budgets), never for a root
+    // without budgets.
+    const tree = async (budgets: unknown[]) => {
+      const root = await e.enqueue('q', 'job', {}, { budgets });
+      const l = await e.claimOne('q', { caps: CAPS });
+      expect(l.task_id).toBe(root);
+      const child = (await e.one<{ child_id: string }>("select child_id from ripresa_v1.spawn($1, $2, $3, 0, 'c', 'job', '{}', '{}')", [root, l.epoch, l.lease_token])).child_id;
+      const c = await e.claimOne('q', { caps: CAPS });
+      expect(c.task_id).toBe(child);
+      expect(await e.complete(c, { child: true })).toBe('ok');
+      expect(await e.complete(l, { root: true })).toBe('ok');
+      for (const id of [root, child]) expect((await place(e, id)).place).toBe('bucket');
+      return { root, child };
+    };
+    const owning = await tree([{ scope: 'tree', unit: 'tokens', limit: 100 }]);
+    const plain = await tree([]);
+    const ids: Record<string, string> = {
+      budget_child: owning.child, budget_root: owning.root, plain_child: plain.child, plain_root: plain.root,
+    };
+    const measure = async () => {
+      const p = await partitions(e);
+      const r: Record<string, { n: number; budgets: number }> = {};
+      for (const [name, id] of Object.entries(ids)) {
+        const m = await coldLocks(db, 'select ripresa_v1.task_detail($1)', [id]);
+        r[name] = { n: m.n, budgets: m.budgets };
+      }
+      return { p, r };
+    };
+    const a = await measure();
+    for (let i = 0; i < 3; i++) await addBucket(e);
+    const b = await measure();
+    console.log(`task_detail's relation locks at P = ${a.p}: ${JSON.stringify(a.r)}; at P = ${b.p}: ${JSON.stringify(b.r)}`);
+    expect(b.p).toBe(a.p + 3);
+    // The bound (B, "Partitions and reads"; contract, "Reads over both places, and what they lock"):
+    // 52 + 3P, and 56 + 3P for a task that owns budgets or has a root.
+    for (const [name] of Object.entries(ids)) {
+      const extra = name === 'plain_root' ? 0 : 4;
+      for (const m of [a, b]) {
+        const { n, budgets } = m.r[name]!;
+        expect({ name, p: m.p, n, budgets, within: n <= 52 + extra + 3 * m.p }).toEqual({ name, p: m.p, n, budgets: extra, within: true });
+      }
+      const slope = (b.r[name]!.n - a.r[name]!.n) / 3;
+      expect({ name, slope, ok: slope <= 3 }).toEqual({ name, slope, ok: true });
+    }
   });
 
   test('a recorded response is found in the partition history_from names while a keep-move is under way', async ({ db }) => {

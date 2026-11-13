@@ -388,8 +388,10 @@ it read, which replay reads again from a worker-local cache or the table.**
   resumes one across batches and runs the orphan checks after) and in its relation-lock sizing:
   five tables and their primary keys add ten relation locks to a move's transaction, which
   matters most on PostgreSQL 15 to 17's 16 fast-path slots. Not history, with their own cleanup:
-  `stream_watches` (deleted at the final transition and by `tick` once `until` has passed; a
-  finished task has nothing to stream) and `budget_holds` (none left at the final transition: the
+  `stream_watches` (no foreign key to tasks, which would block E17's move of a finished task's
+  rows; deleted by `tick`'s bounded `stream_watches` job once `until` has passed, and nothing at
+  the final transition: a finished task can't append, so a lingering watch notifies nothing and
+  is gone within ten minutes and a tick) and `budget_holds` (none left at the final transition: the
   attempt's end charged them). Budgets: a task's own are deleted with it; a tree budget with its
   root, after the root's descendants (E17 orders the tree); **a key budget never leaves with a
   task**: it is shared, and only an administrator removes it.
@@ -518,7 +520,8 @@ B1 of Astra's review.)
 - **Notifications** follow E07's rules: hints with an empty payload on `ripresa_stream_<task as 32
   hex digits>` (`stream_channel(p_task_id)` names it), opt-in because NOTIFY serializes notifying
   commits in the cluster (`core-contract.md:488`). `watch_stream(p_task_id, p_ms int)` (1,000 to
-  600,000) records a watch in `ripresa.stream_watches (task_id, until)` after locking the task row
+  600,000) records a watch in `ripresa.stream_watches (task_id, until)` (one row per task, upserted
+  with the greater `until`; a hint, deleted as 2.2's E17 paragraph says) after locking the task row
   `FOR SHARE`, which waits for an append in flight: an append that committed before the watch is in
   the reader's next read, and any later append, whose lock waits for the watch's commit, reads the
   watch in its later statement and notifies, at READ COMMITTED, the level the SDK appends at. An

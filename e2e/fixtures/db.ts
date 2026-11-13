@@ -856,6 +856,13 @@ export interface TestDb {
    * LISTEN). Closed automatically at teardown.
    */
   session(): Promise<pg.Client>;
+  /**
+   * Keeps this database after the test for inspection, renamed to `as` (a name the stale cleanup
+   * never takes, so it stays until someone drops it): teardown renames it instead of dropping it,
+   * once every connection to it is gone, or keeps it under its own name, saying so, if it can't.
+   * The soak keeps the database of a run that found a violation.
+   */
+  keep(as: string): void;
 }
 
 /** Creates a fresh database from the engine template. Call `drop` when done. */
@@ -1023,12 +1030,17 @@ export async function createTestDb(): Promise<TestDb & { drop(): Promise<void> }
     return outcome.rows;
   };
 
+  let keepAs: string | undefined;
+
   return {
     name,
     url,
     directUrl,
     pool,
     query,
+    keep(as: string): void {
+      keepAs = as;
+    },
     async one<R extends pg.QueryResultRow>(text: string, params: unknown[] = [], options: QueryOptions = {}): Promise<R> {
       const rows = await query<R>(text, params, options);
       if (rows.length !== 1) throw new Error(`expected one row, got ${rows.length}: ${text}`);
@@ -1060,6 +1072,8 @@ export async function createTestDb(): Promise<TestDb & { drop(): Promise<void> }
         await ensureLeased(lease);
         if (KEEP) {
           console.log(`kept test database ${name} (RIPRESA_E2E_KEEP_DB=1): ${redactUrl(directUrl)}`);
+        } else if (keepAs !== undefined) {
+          await keepRenamed(name, keepAs);
         } else {
           await dropLeased(lease);
         }
@@ -1071,6 +1085,23 @@ export async function createTestDb(): Promise<TestDb & { drop(): Promise<void> }
       }
     },
   };
+}
+
+/**
+ * Renames a test database the test keeps (TestDb.keep), after ending what is still connected to it;
+ * keeps it under its own name when the rename fails. Says which, on stdout.
+ */
+async function keepRenamed(name: string, as: string): Promise<void> {
+  try {
+    await withAdmin(async (admin) => {
+      await admin.query('select pg_terminate_backend(pid) from pg_stat_activity where datname = $1 and pid <> pg_backend_pid()', [name]);
+      await admin.query(`alter database ${quoteIdent(name)} rename to ${quoteIdent(as)}`);
+      await admin.query(`comment on database ${quoteIdent(as)} is 'kept by the e2e test that made ${name}; drop it when done'`);
+    });
+    console.log(`kept test database ${name} as ${as}: ${redactUrl(urlFor(as))}`);
+  } catch (error) {
+    console.log(`kept test database ${name} under its own name (the rename to ${as} failed: ${(error as Error).message}): ${redactUrl(urlFor(name))}`);
+  }
 }
 
 export interface DbFixture {

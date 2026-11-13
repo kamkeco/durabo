@@ -9,6 +9,8 @@ import { claim, cli, enqueue, json, WORKER_ID } from './helpers.ts';
 
 interface Count { count: number; capped: boolean }
 
+const NO_RATES = { rate_limit: null, rate_interval_ms: null, rate_burst: null, rate_limit_per_key: null, rate_interval_ms_per_key: null, rate_burst_per_key: null };
+
 test('tasks show names the limit holding a held task, by its key or its queue, with the limit, in use, owed and held, and what to do; queues shows each queue\'s flow settings (CLI Astra review 1, S6)', async ({ db, procs }) => {
   // put_queue changes per-key settings at READ COMMITTED only, as the fixture's sessions run.
   await db.query(`select * from ripresa_v1.put_queue('limited', '{"max_running_per_key": 1}')`);
@@ -56,11 +58,37 @@ test('tasks show names the limit holding a held task, by its key or its queue, w
 
   const queues = json<{ queues: Array<{ queue: string; flow: unknown }> }>(await cli(procs, db, ['queues', '--json']));
   expect(queues.queues.map((q) => [q.queue, q.flow])).toEqual([
-    ['limited', { max_running: null, max_running_per_key: 1, keep_slots: false, keep_slots_per_key: false, max_outstanding: null }],
-    ['narrow', { max_running: 1, max_running_per_key: null, keep_slots: true, keep_slots_per_key: false, max_outstanding: 50 }],
+    ['limited', { max_running: null, max_running_per_key: 1, keep_slots: false, keep_slots_per_key: false, max_outstanding: null, ...NO_RATES }],
+    ['narrow', { max_running: 1, max_running_per_key: null, keep_slots: true, keep_slots_per_key: false, max_outstanding: 50, ...NO_RATES }],
   ]);
   const table = (await cli(procs, db, ['queues'])).stdout;
   expect(table).toMatch(/\bLIMITS\b/);
   expect(table).toMatch(/^limited .* per key 1 /m);
   expect(table).toMatch(/^narrow .* running 1 \(keeps slots\), outstanding 50 /m);
+});
+
+// The rate build's settings (E09, rate limits) are read back where the others are: ripresa_v1.queue
+// returns put_queue's columns, the six rate settings included with their defaults resolved as
+// put_queue returns them, and `queues` shows them. Before, queue() stopped at default_max_losses
+// and `queues` said nothing of a rate limit. It returns S2's task bounds too (max_task_messages and
+// max_task_children, which put_queue returns after the rate settings): the read equals the write.
+test('queue() returns the six rate settings as put_queue does, and queues shows each rate limit with its interval and burst', async ({ db, procs }) => {
+  const put = await db.query(`select * from ripresa_v1.put_queue('metered', '{"rate_limit": 10, "rate_burst": 20, "rate_limit_per_key": 2, "rate_interval_ms_per_key": 1500}')`);
+  await db.query(`select * from ripresa_v1.put_queue('plain', '{}')`);
+  const read = await db.query("select * from ripresa_v1.queue('metered')");
+  expect(read).toEqual(put);
+  expect(read[0]).toMatchObject({
+    rate_limit: 10, rate_interval_ms: 1000, rate_burst: 20, rate_limit_per_key: 2, rate_interval_ms_per_key: 1500, rate_burst_per_key: 2,
+  });
+  expect(await db.query("select rate_limit, rate_interval_ms, rate_burst, rate_limit_per_key, rate_interval_ms_per_key, rate_burst_per_key from ripresa_v1.queue('plain')")).toEqual([NO_RATES]);
+
+  const queues = json<{ queues: Array<{ queue: string; flow: Record<string, unknown> }> }>(await cli(procs, db, ['queues', '--json']));
+  expect(queues.queues.map((q) => [q.queue, q.flow])).toEqual([
+    ['metered', { max_running: null, max_running_per_key: null, keep_slots: false, keep_slots_per_key: false, max_outstanding: null,
+      rate_limit: 10, rate_interval_ms: 1000, rate_burst: 20, rate_limit_per_key: 2, rate_interval_ms_per_key: 1500, rate_burst_per_key: 2 }],
+    ['plain', { max_running: null, max_running_per_key: null, keep_slots: false, keep_slots_per_key: false, max_outstanding: null, ...NO_RATES }],
+  ]);
+  const table = (await cli(procs, db, ['queues'])).stdout;
+  expect(table).toMatch(/^metered .* rate 10 \/ 1 s burst 20, rate per key 2 \/ 1,?500 ms /m);
+  expect(table).toMatch(/^plain .* - /m);
 });

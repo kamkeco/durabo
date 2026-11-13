@@ -71,13 +71,14 @@ export class PythonScripts {
   }
 
   /** Starts `e2e/workers/python/<script>` as a managed process. */
-  spawn(script: string, args: readonly string[] = [], options: PythonOptions & { ready?: RegExp } = {}): Promise<ManagedProcess> {
+  spawn(script: string, args: readonly string[] = [], options: PythonOptions & { ready?: RegExp; stdin?: boolean } = {}): Promise<ManagedProcess> {
     const python = interpreter(options.python);
     const name = options.name ?? script.replace(/\.py$/, '');
     return this.#procs.spawn(name, [python, join(SCRIPTS_DIR, script), ...args], {
       cwd: SCRIPTS_DIR,
       env: this.env(options.env),
       ...(options.ready ? { ready: options.ready } : {}),
+      ...(options.stdin === true ? { stdin: true } : {}),
     });
   }
 

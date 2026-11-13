@@ -51,7 +51,32 @@ for (const m of src.matchAll(re)) {
 JS
 
 db=
+layout=
 sql() { "$PSQL" -X -q -At -v ON_ERROR_STOP=1 -d "$db" -c "$1"; }
+
+# E17's history layout moves a finished task to ripresa.finished (or its overflow table) and its
+# history to the members' twins. On an engine that has it, every query reads each relation with a
+# finished place over both places, as the e2e harness does (overBothPlaces): through the temp views
+# the invariants page creates first (its both-places sample), each created in the checking
+# transaction.
+awk '/^```sql \{data-test="both-places"\}/ { on = 1; next } on && /^```/ { exit } on' "$root/docs/spec/invariants.md" >"$work/views.sql"
+[[ -s $work/views.sql ]] || { echo "no both-places sample in docs/spec/invariants.md"; exit 2; }
+both_names=
+rewrite() { if [[ -z $both_names ]]; then cat; else BOTH=$both_names perl -pe 's/(?<![\w.\$])ripresa\.($ENV{BOTH})\b/pg_temp.$1/g'; fi; }
+# A read over both places on a layout engine, a plain read on any other.
+both() { if [[ -n $layout ]]; then sql "$(cat "$work/views.sql") $(rewrite <<<"$1")"; else sql "$1"; fi; }
+# Where the task's rows of a live table are now, for an injection to corrupt them in place: the live
+# table, or once the task finished into a bucket, ripresa.finished (overflow: finished_overflow) and
+# each member's twin.
+place() { # live-table task
+  local key=task_id; [[ $1 == tasks ]] && key=id
+  if [[ -z $layout || $(sql "select exists (select from ripresa.$1 where $key = '$2')") == t ]]; then echo "ripresa.$1"
+  elif [[ $1 == tasks ]]; then
+    sql "select case when exists (select from ripresa.finished where id = '$2') then 'ripresa.finished' else 'ripresa.finished_overflow' end"
+  else
+    sql "select 'ripresa.' || w.relname from ripresa.history_tables h join pg_class l on l.oid = h.live join pg_class w on w.oid = h.twin where l.relname = '$1'"
+  fi
+}
 
 # A database with ref's engine, and countall.sql: one count per query whose tables exist. Installed
 # as a test install (ripresa.install_test, as the e2e harness does), so ripresa.fake_now is honoured
@@ -69,7 +94,14 @@ install() { # name ref
   } >"$work/$1.sql"
   "$PSQL" -X -q -v ON_ERROR_STOP=1 -1 -d "$db" -f "$work/$1.sql" >/dev/null 2>"$work/$1.err" \
     || { echo "install of $2 failed:"; cat "$work/$1.err"; exit 2; }
-  : >"$work/$1.count.sql"
+  layout=; both_names=
+  if [[ $(sql "select to_regclass('ripresa.finished') is not null") == t ]]; then
+    layout=1
+    both_names=$(sql "select string_agg(n, '|') from (select 'tasks' as n union all select l.relname::text from ripresa.history_tables h join pg_class l on l.oid = h.live) as x")
+    cp "$work/views.sql" "$work/$1.count.sql"
+  else
+    : >"$work/$1.count.sql"
+  fi
   local q id t ok tables
   while IFS= read -r q; do
     id=$(basename "$q" .sql)
@@ -78,9 +110,9 @@ install() { # name ref
     for t in ${tables[@]+"${tables[@]}"}; do
       [[ $(sql "select to_regclass('$t') is not null") == t ]] || ok=0
     done
-    [[ $ok == 1 ]] && printf "select '%s=' || count(*) from (%s) q;\n" "$id" "$(cat "$q")" >>"$work/$1.count.sql"
+    [[ $ok == 1 ]] && printf "select '%s=' || count(*) from (%s) q;\n" "$id" "$(rewrite <"$q")" >>"$work/$1.count.sql"
   done < <(printf '%s\n' "$work/q"/*.sql | sort -V)
-  echo "== $2 ($(git -C "$root" rev-parse --short "$2")) as $db: $(grep -c "^select '" "$work/$1.count.sql") queries apply"
+  echo "== $2 ($(git -C "$root" rev-parse --short "$2")) as $db: $(grep -c "^select '" "$work/$1.count.sql") queries apply${layout:+, over both places (${both_names//|/, })}"
   count="$work/$1.count.sql"
 }
 
@@ -130,19 +162,20 @@ core_workload() {
   sql "select ripresa_v1.complete($(lease "$t" "$e" "$k"), '1')" >/dev/null
   legal 'sleep, reclaim, complete'
   if has_expire_at; then
-    inject 'final task without expire_at' I9.1 "update ripresa.tasks set expire_at = null where id = '$t'"
-    inject 'expire_at before finished_at' I9.1 "update ripresa.tasks set expire_at = finished_at - interval '1 millisecond' where id = '$t'"
+    inject 'final task without expire_at' I9.1 "update $(place tasks "$t") set expire_at = null where id = '$t'"
+    inject 'expire_at before finished_at' I9.1 "update $(place tasks "$t") set expire_at = finished_at - interval '1 millisecond' where id = '$t'"
   fi
   if has_metric_deltas; then
     inject 'a delta lost' M1.1 "delete from ripresa.metric_deltas where id = (select max(id) from ripresa.metric_deltas where op = 'c')"
-    inject 'a state changed without the trigger' M1.1 "set session_replication_role = replica; update ripresa.tasks set state = 'quarantined', error = '{}' where id = '$t'"
+    inject 'a state changed without the trigger' M1.1 "set session_replication_role = replica; update $(place tasks "$t") set state = 'quarantined', error = '{}' where id = '$t'"
   fi
   # F11: a corrupt stored wake time is a violation row, and no query raises.
-  inject 'sleep wake_at not a timestamp' I4.4 "update ripresa.checkpoints set value = '{\"wake_at\": \"not-a-timestamp\"}' where task_id = '$t' and kind = 'sleep'"
-  inject 'sleep wake_at without a zone' I4.4 "update ripresa.checkpoints set value = '{\"wake_at\": \"2026-10-29\"}' where task_id = '$t' and kind = 'sleep'"
-  inject 'sleep value with another key' I4.4 "update ripresa.checkpoints set value = value || '{\"x\": 1}' where task_id = '$t' and kind = 'sleep'"
-  inject 'checkpoint of a later attempt before the wake' I4.2 "update ripresa.checkpoints set value = jsonb_build_object('wake_at', ripresa.iso(clock_timestamp() + interval '1 hour')) where task_id = '$t' and kind = 'sleep'"
-  inject 'success before the wake' I4.3 "update ripresa.tasks set finished_at = clock_timestamp() - interval '1 day' where id = '$t'"
+  local cp tk; cp=$(place checkpoints "$t"); tk=$(place tasks "$t")
+  inject 'sleep wake_at not a timestamp' I4.4 "update $cp set value = '{\"wake_at\": \"not-a-timestamp\"}' where task_id = '$t' and kind = 'sleep'"
+  inject 'sleep wake_at without a zone' I4.4 "update $cp set value = '{\"wake_at\": \"2026-10-29\"}' where task_id = '$t' and kind = 'sleep'"
+  inject 'sleep value with another key' I4.4 "update $cp set value = value || '{\"x\": 1}' where task_id = '$t' and kind = 'sleep'"
+  inject 'checkpoint of a later attempt before the wake' I4.2 "update $cp set value = jsonb_build_object('wake_at', ripresa.iso(clock_timestamp() + interval '1 hour')) where task_id = '$t' and kind = 'sleep'"
+  inject 'success before the wake' I4.3 "update $tk set finished_at = clock_timestamp() - interval '1 day' where id = '$t'"
   enq r >/dev/null; read -r t e k <<<"$(claim r)"
   sql "select status from ripresa_v1.fail($(lease "$t" "$e" "$k"), '{\"type\": \"x\", \"message\": \"x\"}', false)" >/dev/null
   sql "select ripresa_v1.resume('$t')" >/dev/null
@@ -169,12 +202,12 @@ core_workload() {
   export PGOPTIONS="-c ripresa.fake_now=$t31"
   sql "select next_due_at from ripresa_v1.tick()" >/dev/null
   unset PGOPTIONS
-  if [[ $(sql "select t.state || ' ' || t.failures || ' ' || t.losses || ' ' || a.outcome from ripresa.tasks t join ripresa.attempts a on a.task_id = t.id where t.id = '$t'") != 'cancelled 0 0 lost' ]]; then
+  if [[ $(both "select t.state || ' ' || t.failures || ' ' || t.losses || ' ' || a.outcome from ripresa.tasks t join ripresa.attempts a on a.task_id = t.id where t.id = '$t'") != 'cancelled 0 0 lost' ]]; then
     bad=$((bad + 1)); echo "  FAIL lease reaped after a cancel request: the task isn't cancelled, uncharged, its attempt lost"
   fi
   legal 'lease reaped after a cancel request'
-  inject 'a reap after a cancel request charged' I5.2 "update ripresa.tasks set failures = 1 where id = '$t'"
-  inject 'a reap after a cancel request charged a loss' I5.2 "update ripresa.tasks set losses = 1 where id = '$t'"
+  inject 'a reap after a cancel request charged' I5.2 "update $(place tasks "$t") set failures = 1 where id = '$t'"
+  inject 'a reap after a cancel request charged a loss' I5.2 "update $(place tasks "$t") set losses = 1 where id = '$t'"
   # A plain lost lease (the recovery budget, revised OI-14): one loss, no failure, retried at once.
   export PGOPTIONS="-c ripresa.fake_now=$t0"
   enq lose '{"max_attempts": 1, "retry": {"kind": "none"}}' >/dev/null; read -r t e k <<<"$(claim lose)"
@@ -249,6 +282,8 @@ e06_workload() {
   inject 'resolver row made a step at another seq' I2r.1 "update ripresa.checkpoints set kind = 'step', seq = 999 where task_id = '$w'"
   inject 'resolver kind not the registering operation' I2r.1 "update ripresa.checkpoints set kind = 'wait' where task_id = '$w'"
   inject 'resolver row of another epoch' I2r.1 "update ripresa.checkpoints set epoch = 99 where task_id = '$w'"
+  inject 'resolver row at a seq the registration did not name' I2r.1 "update ripresa.checkpoints set seq = 5 where task_id = '$w'"
+  inject 'resolver row under a name the registration did not give' I2r.1 "update ripresa.checkpoints set name = 'other' where task_id = '$w'"
   inject 'null wait outcome' I3.3 "update ripresa.checkpoints set value = '{\"outcome\": null}' where task_id = '$w'"
   inject 'resolver row deleted' I3.4 "delete from ripresa.checkpoints where task_id = '$w'"
   # F6, B: the step at seq 1 commits before the receive at seq 0 registers.
@@ -275,7 +310,10 @@ e06_workload() {
   c=$(sql "select child_id from ripresa_v1.spawn($(lease "$t" "$e" "$k"), 0, 'spawn', 'test', '{}', '{\"queue\": \"child\"}')")
   sql "select status from ripresa_v1.wait_tasks($(lease "$t" "$e" "$k"), 1, 'kids', array['$c']::uuid[])" >/dev/null
   legal 'open child wait'
-  inject 'child finished, parent still waiting' I3.2 "alter table ripresa.tasks disable trigger tasks_wait; update ripresa.tasks set state = 'succeeded', finished_at = clock_timestamp() where id = '$c'"
+  # With E17's expire_at, the final update carries it, so the layout's move (a trigger of its own)
+  # takes the child out as a final transition does; only E06's wake is lost.
+  local fin="finished_at = clock_timestamp()"; has_expire_at && fin="$fin, expire_at = clock_timestamp() + interval '1 day'"
+  inject 'child finished, parent still waiting' I3.2 "alter table ripresa.tasks disable trigger tasks_wait; update ripresa.tasks set state = 'succeeded', $fin where id = '$c'"
   read -r t e k <<<"$(claim child)"
   sql "select ripresa_v1.complete($(lease "$t" "$e" "$k"), '\"done\"')" >/dev/null
   legal 'child wait resolved'

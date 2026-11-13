@@ -15,7 +15,11 @@ declare
 begin
   v_opts := ripresa.check_options('options', p_options, array[
     'queue', 'run_at', 'delay_ms', 'priority', 'max_attempts', 'retry', 'handler_version',
-    'idempotency_key', 'headers', 'deadlines', 'concurrency_key']);
+    'idempotency_key', 'headers', 'deadlines', 'concurrency_key', 'budgets']);
+  -- A child's own budgets (E22, 340_budgets.sql); its tree's are its root's.
+  if ripresa.opt(v_opts, 'budgets') is not null then
+    perform ripresa.check_budgets_option('options.budgets', v_opts -> 'budgets', false);
+  end if;
   if ripresa.opt(v_opts, 'queue') is not null then
     perform ripresa.json_name('options.queue', v_opts -> 'queue');
   end if;

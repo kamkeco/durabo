@@ -132,7 +132,8 @@ ASSUME LeaseLen \in Nat /\ LeaseLen >= 2
 ASSUME MaxDelay \in Nat \ {0}
 ASSUME Jumps \in BOOLEAN
 ASSUME Variant \in {"correct", "nolock", "nofence", "noexpiry", "staleclock", "noforce",
-                    "stalecall", "replayloose", "replaywrites", "snapshots", "snapshotread"}
+                    "stalecall", "replayloose", "replaywrites", "snapshots", "snapshotread",
+                    "chargeloss"}
 ASSUME Variant \in {"snapshots", "snapshotread"} => ~Jumps
 
 VARIABLES
@@ -362,7 +363,9 @@ Claim(t) ==                 \* T03: epoch + 1, a new attempt, lease fence_now + 
 \* nothing; otherwise one loss, then a recovery retry (at once or after the
 \* recovery backoff, whatever the handler's policy) while losses remain,
 \* else quarantined (recovery_budget_exhausted). The model has no total
-\* deadline, the precedence's middle branch.
+\* deadline, the precedence's middle branch. Broken variant "chargeloss": the
+\* reaper also charges the lost lease to failures, as before OI-14 (S1), so
+\* FailuresCountOnlyFailures (I5) must be violated.
 Reap(t) ==
     /\ state[t] = "running" /\ lease[t] = 0 /\ lock[t] = Free
     /\ attempt' = [attempt EXCEPT ![t][epoch[t]] = "lost"]
@@ -376,8 +379,10 @@ Reap(t) ==
                THEN \E sd \in {<<"ready", 0>>} \union {<<"scheduled", d>> : d \in 1..MaxDelay} :
                       Leave(t, sd[1], sd[2])
                ELSE Leave(t, "quarantined", 0)
+    /\ failures' = IF Variant = "chargeloss" /\ ~cancelReq[t] /\ failures[t] < MaxAttempts
+                   THEN [failures EXCEPT ![t] = @ + 1] ELSE failures
     /\ pc' = Touch(pc, t)
-    /\ UNCHANGED <<epoch, failures, lock, ckpt, suspends, renews, badCkpt, staleWrite,
+    /\ UNCHANGED <<epoch, lock, ckpt, suspends, renews, badCkpt, staleWrite,
                    lateCommit, expiredSeen, resp, expiredCommit, badReply>>
 
 ForceCancel(t) ==           \* T23: one lease after the request, renewed or not

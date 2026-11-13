@@ -25,7 +25,7 @@ alter table ripresa.attempts
       ('wait_tasks', 'waiting'), ('wait_tasks', 'cancelled'), ('wait_tasks', 'quarantined'),
       ('send', 'quarantined'), ('spawn', 'quarantined'),
       ('continue_as_new', 'continued'), ('continue_as_new', 'cancelled'),
-      ('patched', 'quarantined')));
+      ('patched', 'quarantined'), ('log_append', 'quarantined')));
 
 -- A patch's value, {"seq": <integer from 0 to 2147483647>} and nothing else: returns the seq, or
 -- raises 22023.
@@ -60,6 +60,8 @@ begin
       perform ripresa.check_step_value(p_field, p_value);
     when 'patch' then
       perform ripresa.patch_seq(p_field, p_value);
+    when 'log' then
+      perform ripresa.check_log_checkpoint(p_field, p_value);                            -- E22
     else
       perform ripresa.check_json(p_field, p_value);
   end case;

@@ -684,6 +684,10 @@ function throwLoudly(secret: string): never {
   throw new RangeError(`loud failure ${'x'.repeat(5_000)} end`, { cause: new Error(`cause ${secret}`) });
 }
 
+/** Returns at once: a start and nothing else, for the rate limits' utilization (tests/sdk-typescript/rates.e2e.ts). */
+export const quick = app.task<Record<string, never>, string>('quick', { queue: 'rated' }, async () => 'ok');
+
+
 /**
  * Fails for good with a 5,000-character message from a named function, or with a database error
  * whose DETAIL, HINT and statement quote the payload's secret; succeeds otherwise, returning it.

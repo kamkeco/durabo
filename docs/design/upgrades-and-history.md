@@ -722,6 +722,14 @@ twice L1's CPU a read (review F7). So:
     `oldest_finished_at`, once a queue's final tasks have moved, is estimated from the oldest bucket
     still held (its start less the queue's retention, one probe of `history_buckets`; the
     coordinator's decisions 2 and 3 on round L2-B2r; contract, "The history layout").
+- **E22's budgets in `task_detail`.** A task inside a budget tree, an owner of budgets or a
+    descendant (whose detail shows its root's tree budgets), also reads `ripresa.budgets` by
+    `budgets_owner`: 4 more locks, the table and its three indexes, so **56 + 3P**; a root without
+    budgets reads nothing of it and stays at 52 + 3P. A descendant reads it whether or not its root
+    owns budgets (the detail reads no root row to find out). Measured cold at P = 12 and 15 (PG17 and
+    18): 86 and 95 for a root without budgets, 90 and 99 for a budget-owning root, its child and a
+    child of a root without budgets (`tests/layout/reads.e2e.ts`, the budget tree's case). An
+    operator read, so the cap below is unchanged.
 
   So `F0 + 3P ≤ max_locks_per_transaction − 16` with F0 = 29 (`wait_results`, the widest hot
   path): the cap is **6** at the default 64 (29 + 18 = 47), **27** at 128 and **49** at 192, the
@@ -1159,9 +1167,11 @@ advisory lock and report: a whole idle `tick` reads 41 buffers on `main` today).
     an agent workload, where most tasks own a budget, would keep every log entry and stream chunk
     live for its whole retention, growing the live tables L2 exists to keep small, and the
     overflow table would carry those tasks' delete churn unpartitioned.
-  - *Not history.* `ripresa.stream_watches` is deleted by the final transition (a finished task
-    has nothing to stream) and by `tick` once `until` has passed; it never moves, and Resume
-    doesn't restore it (a reader watches again). `ripresa.budget_holds` has no row left at the
+  - *Not history.* `ripresa.stream_watches` is deleted only by `tick`'s job 100 once `until` has
+    passed; nothing runs at the final transition for it (STATUS, "E22's stream watches": a
+    finished task appends nothing, so a lingering watch notifies nothing and is gone within its
+    `until`, at most ten minutes, and a tick). It never moves, and Resume doesn't restore it (a
+    reader watches again). `ripresa.budget_holds` has no row left at the
     final transition: E22's trigger charges and deletes them when the row leaves `running`, on
     the final `UPDATE`, before the move (which is one more reason B2 keeps the triggers on that
     `UPDATE`).
