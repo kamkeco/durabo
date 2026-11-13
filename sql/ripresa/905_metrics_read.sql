@@ -286,10 +286,12 @@ begin
     return next;
   end loop;
 
-  -- Install-wide.
+  -- Install-wide. The tick lag reads the running set to 100 tasks (maintenance_lag's bound, E05),
+  -- not to its default 2,500, so the scrape's whole call is bounded whatever the running set; with
+  -- more running and no expired lease among the first 100, running's lag is unknown and left out.
   return query
     select 'ripresa_tick_lag_seconds', null::text, l.job, null::float8, (l.lag_ms / 1000.0)::float8
-    from ripresa_v1.maintenance_lag() as l where l.lag_ms is not null;
+    from ripresa_v1.maintenance_lag(100) as l where l.lag_ms is not null;
   return query
     select 'ripresa_maintenance_errors_total', null::text, e.job, null::float8, e.n::float8
     from ripresa.metric_job_errors as e order by e.job;

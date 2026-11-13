@@ -290,8 +290,9 @@ test.describe('python sdk: the lease keeper', () => {
     const a = await python.worker(['--queues', 'stuck', '--lease', '2', '--concurrency', '1', '--poll', '0.1', '--hostile-log', 'lease not renewed'], { name: 'worker-a' });
     const id = await enqueue(db, 'stuck', 'stuck_swallow', { secs: 30 });
     await waitForEffect(fx, id, 'work', { phase: 'start', attempt: 1 });
-    // Every renew blocks on the task's row: the watchdog must abort the handler, which swallows
-    // every cancellation, and end the process at the local deadline, logging or not.
+    // Another transaction holds the task's row, so every renew answers busy and none renews: the
+    // watchdog must abort the handler, which swallows every cancellation, and end the process at
+    // the local deadline, logging or not.
     const blocker = await db.session();
     await blocker.query('begin');
     await blocker.query('select 1 from ripresa.tasks where id = $1 for update', [id]);

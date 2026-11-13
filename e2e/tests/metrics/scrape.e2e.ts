@@ -5,7 +5,7 @@
 // metrics job cost a READ COMMITTED reader nothing (B3, R3-B1), and exact-now declines past K.
 import { expect, test } from '../../fixtures/index.ts';
 import { callBuffers, HEAVY, planProblems, statementPlans } from '../claims/helpers.ts';
-import { Engine } from '../engine/helpers.ts';
+import { Engine, sqlError } from '../engine/helpers.ts';
 import { published, scrape, settle, total } from './helpers.ts';
 
 const READS = {
@@ -262,4 +262,34 @@ test(`S5: a one-queue read doesn't grow with the other queues' routing keys (0, 
     expect({ sql, problems: await plan(e, sql) }).toEqual({ sql, problems: [] });
   }
   expect(await readyOf(e, { queue: 'q' })).toBe(10);
+});
+
+test("the scrape's tick lag, maintenance_lag(100), reads the same buffers with 750 running tasks as with 150, and the scrape's call reads nothing per running task (E05)", async ({ db }) => {
+  const e = await Engine.open(db);
+  const run = async (n: number) => {
+    await e.query(`select count(*) from generate_series(1, $1::int) as g, lateral ripresa_v1.enqueue('q', 'job', jsonb_build_object('g', g), '{}') as x`, [n]);
+    expect(await e.claim('q', { limit: n, leaseMs: 3_600_000 })).toHaveLength(n);
+    await settle(e.client);
+  };
+  const call = async (sql: string) => {
+    await callBuffers(e.client, sql); // warm the plans
+    return callBuffers(e.client, sql);
+  };
+  const LAG = 'select * from ripresa_v1.maintenance_lag(100)';
+  await run(150);
+  const few = { lag: await call(LAG), scrape: await call(READS.all) };
+  await run(600);
+  await e.query('vacuum ripresa.tasks');
+  const many = { lag: await call(LAG), scrape: await call(READS.all) };
+  // The tick lag reads 101 running tasks and their leases, at most about 5 buffers each with the
+  // heads, however many run (their heap pages lie further apart among 750 tasks than among 150, so
+  // the count moves within that bound: 227 and 314 on PG17). Before the bound the scrape's call read
+  // every running task and its lease (361 and 2,430 buffers on PG17).
+  expect({ few, many, lagBounded: many.lag <= 600 && few.lag <= 600, scrapeBounded: many.scrape - few.scrape <= 200 }).toEqual({
+    few, many, lagBounded: true, scrapeBounded: true,
+  });
+  // The probe still answers, capped, and the CLI's default still reads to 2,500 tasks.
+  expect(await e.query("select capped from ripresa_v1.maintenance_lag(100) where job = 'running'")).toEqual([{ capped: true }]);
+  expect(await e.query("select job from ripresa_v1.maintenance_lag() where job = 'running'")).toEqual([]);
+  expect((await sqlError(e.query('select * from ripresa_v1.maintenance_lag(0)')))?.code).toBe('22023');
 });

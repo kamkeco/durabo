@@ -2,7 +2,7 @@
 // was already waiting when another worker took over.
 
 import { expect, test } from '../../fixtures/index.ts';
-import { type Claimed, Engine, LEASE_OWNED, WORKER_A, WORKER_B, lost, snapshot, sqlError, waitUntilBlocked } from './helpers.ts';
+import { type Claimed, Engine, LEASE_OWNED, WORKER_A, WORKER_B, lost, snapshot, waitUntilBlocked } from './helpers.ts';
 
 /** A task claimed by worker A with a 1 s lease, on a queue that retries at once. */
 async function claimedByA(e: Engine) {
@@ -28,6 +28,8 @@ test.describe('fencing', () => {
       expect(await e.complete(b, 'b')).toBe('ok');
     });
 
+    // renew never waits for a held row (E03): "renew never waits ..." below.
+    if (name === 'renew') continue;
     test(`${name} stalled behind a row lock across a takeover changes nothing`, async ({ db }) => {
       const e = await Engine.open(db);
       const holder = await Engine.open(db);
@@ -140,36 +142,39 @@ test.describe('fencing', () => {
     expect(await e.attempts(id)).toEqual([{ epoch: '1', outcome: 'lost', worker_id: WORKER_A }]);
   });
 
-  test('renew locks its batch in descending task_id order, as a transition that locks a child before its parent does', async ({ db }) => {
+  test('renew never waits: a task row another transaction holds is busy and keeps its lease, the rest are renewed, in descending task_id order', async ({ db }) => {
     const e = await Engine.open(db);
     const other = await Engine.open(db);
-    const probe = await Engine.open(db);
     await e.enqueue('q', 'job', 'first');
     await e.enqueue('q', 'job', 'second');
     const claimed = await e.claim('q', { limit: 2, leaseMs: 60_000 });
     // UUIDv7 ids sort by creation time: the lower stands for a parent, the higher for its child.
     const [low, high] = [...claimed].sort((x, y) => (x.task_id < y.task_id ? -1 : 1)) as [Claimed, Claimed];
+    const expiry = async (id: string) =>
+      (await other.query<{ at: Date }>('select expires_at as at from ripresa.leases where task_id = $1', [id]))[0]?.at.getTime();
+    const before = await expiry(high.task_id);
 
-    // Another transaction locks the child first, as E06's final transition of a child does.
+    // Another transaction holds the child, as E06's final transition of a child does before it
+    // locks the parent. A renew that waited for it would fail on the lock timeout (55P03).
     await other.query('begin');
     await other.query('select 1 from ripresa.tasks where id = $1 for no key update', [high.task_id]);
-    // A renewal of both, asked in ascending order, waits for the child before touching the parent.
-    const pid = await e.pid();
-    const pending = e.renew([low, high]);
-    await waitUntilBlocked(db, pid);
-    await probe.query('begin');
-    const parentFree = await sqlError(probe.query('select 1 from ripresa.tasks where id = $1 for no key update nowait', [low.task_id]));
-    await probe.query('rollback');
-    expect(parentFree).toBeNull();
-    // So the other transaction goes on to lock the parent without a deadlock, and both finish.
-    await other.query('select 1 from ripresa.tasks where id = $1 for no key update', [low.task_id]);
-    await other.query('commit');
-    const renewed = await pending;
-    // Rows come back in the order they were locked.
-    expect(renewed.map((r) => [r.task_id, r.status])).toEqual([
-      [high.task_id, 'ok'],
-      [low.task_id, 'ok'],
+    await e.query("set lock_timeout = '3s'");
+    const renewed = await e.renew([low, high], 30_000);
+    await e.query('reset lock_timeout');
+    expect(renewed.map((r) => [r.task_id, r.status, r.lease_expires_at === null])).toEqual([
+      [high.task_id, 'busy', true],
+      [low.task_id, 'ok', false],
     ]);
+    // The parent's row is free, so the other transaction goes on to lock it, and nothing deadlocks.
+    await other.query('select 1 from ripresa.tasks where id = $1 for no key update', [low.task_id]);
+    expect(await expiry(high.task_id)).toBe(before);
+    await other.query('rollback');
+
+    // Busy changed nothing: the next renewal renews it.
+    expect((await e.renew([high], 30_000)).map((r) => r.status)).toEqual(['ok']);
+    expect(await expiry(high.task_id)).not.toBe(before);
+    // A task that doesn't exist is still lost, not busy.
+    expect((await e.renew([{ ...high, task_id: '00000000-0000-4000-8000-000000000001' }]))[0]?.status).toBe('lost');
   });
 
   test('a wrong token or epoch is a lost lease even while the lease is valid', async ({ db }) => {

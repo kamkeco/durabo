@@ -146,7 +146,7 @@ begin
   perform ripresa.check_seq(p_seq);
   if p_kind is distinct from 'step' then
     perform ripresa.invalid('kind', 'must be step: the engine writes sleep, wait, spawn, send, '
-      || 'receive, patch and transaction checkpoints itself');
+      || 'receive, patch, transaction and log checkpoints itself');
   end if;
   perform ripresa.check_text('name', p_name, 255);
   v_value := ripresa.check_step_value('value', p_value);
