@@ -103,3 +103,18 @@ test("ci.yml, called as a release, runs the suites a release needs: the e2e suit
     expect(required.has(name) || skipped.includes(name) || mayFail, `${name} is required, skipped for a release, or allowed to fail`).toBe(true);
   }
 });
+
+test('the pgbouncer job blocks merges: required by CI passed, never allowed to fail, and it runs the conformance suite through PgBouncer as a role that carries the session settings (E07 Done-when 5, E01 Done-when 2)', () => {
+  const ci = jobsOf('ci.yml');
+  const job = ci.get('pgbouncer')!;
+  expect(job, 'ci.yml has a pgbouncer job').toBeDefined();
+  expect(ci.get('ci-passed')!.needs).toContain('pgbouncer');
+  expect(job.keys.has('continue-on-error'), 'pgbouncer has no continue-on-error').toBe(false);
+  const text = job.lines.join('\n');
+  // PgBouncer drops the SDK's startup options, so the pooled role carries the settings (core
+  // contract, section 6, item 2), set for the scenarios' shortest lease, and processes connect as it.
+  expect(text).toMatch(/\.github\/scripts\/pgbouncer-role\.sh "\$RIPRESA_TEST_ADMIN_URL" ripresa_pooled \S+ 3000/);
+  expect(text).toMatch(/\.github\/scripts\/start-pgbouncer\.sh 5432 ripresa_pooled /);
+  expect(text).toMatch(/RIPRESA_TEST_POOLER_URL: postgres:\/\/ripresa_pooled:[^@]+@127\.0\.0\.1:6432\/postgres/);
+  expect(text).toMatch(/run: scripts\/e2e\.sh tests\/conformance\b/);
+});

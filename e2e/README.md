@@ -153,6 +153,19 @@ Without the variable, `db.url` and `db.directUrl` are the same. The preflight ch
 A test that compares the two must allow for both kinds of run: `tests/harness/pooler.e2e.ts` reruns
 the harness's pooler test in a nested run behind a stand-in pooler.
 
+Behind PgBouncer in transaction mode (CI's required `pgbouncer` job: `tests/conformance` and
+`tests/harness/suite.e2e.ts`), three things differ. PgBouncer drops the startup options the SDKs
+send their session settings in, so the processes connect as a role that carries them
+(`.github/scripts/pgbouncer-role.sh <admin-url> <role> <password> <shortest-lease-ms>`, then
+`.github/scripts/start-pgbouncer.sh <postgres-port> <role> <password>`; `PGBOUNCER_BIN`,
+`PGBOUNCER_PORT` and `PGBOUNCER_DIR` run it on a machine of your own), and the Python SDK refuses to
+start without them (core contract, section 6, item 2). The conformance harness's recording proxy
+carries the virtual clock at the head of each transaction instead of once per connection
+(`pooled`, `tests/conformance/harness/wire.ts`). And the TypeScript runner is left out
+(`transaction_pooler` in `conformance/runners.json`): its SDK's route through a pooler is 1.1. The
+rest of the suite isn't run behind a pooler: its TypeScript workers send startup parameters PgBouncer
+refuses, and many tests share session state with the processes they watch through `db.url`.
+
 ### `procs`: processes and process groups
 
 ```ts
