@@ -204,4 +204,32 @@ test.describe("tick's buckets: closing, sealing, creating ahead (P2)", () => {
     expect(r.buckets!.subxacts).toBe(r.buckets!.created);
     expect((await bucketRows(e)).length).toBe(before.buckets + (r.buckets!.created as number));
   });
+
+  // Counted from now, the horizon (the longest retention plus two buckets) takes one bucket more than
+  // the cap when now falls late in its bucket: main's PostgreSQL 15 run of 2026-11-12, 17:20 UTC, 1.72
+  // days into a 2-day bucket, installed 7 buckets for a cap of 6, and the test above found no room.
+  // The install passes the cap to history_ensure_buckets, which stops there.
+  test('the buckets the install makes stay within the partition cap, wherever now falls in a bucket', async ({ db }) => {
+    const e = await Engine.open(db);
+    const cap = (await e.one<{ cap: number }>('select ripresa.history_cap() as cap')).cap;
+    const attached = async () => (await e.one<{ n: number }>(
+      "select count(*)::int as n from ripresa.history_buckets where id > 0 and state <> 'detached'")).n;
+    expect(await attached()).toBeLessThanOrEqual(cap);
+    const { secs, longest } = await e.one<{ secs: string; longest: string }>(
+      'select extract(epoch from ripresa.history_width())::text as secs, (ripresa.history_longest_ms() / 1000)::text as longest');
+    // As the install would place them early and late in a bucket: past every bucket (a jump of the
+    // clock), so they start over at that bucket's boundary, with a cap counted on top of the buckets
+    // already here.
+    for (const late of [0.1, 0.9]) {
+      const held = await attached();
+      const made = (await e.one<{ n: number }>(
+        `select ripresa.history_ensure_buckets(
+           timestamptz '1970-01-01 00:00:00+00' + make_interval(secs =>
+             (floor(extract(epoch from (select max(hi) from ripresa.history_buckets where id > 0)) / $1::float8) + 2 + $2::float8) * $1::float8),
+           $3::int) as n`, [secs, late, held + cap])).n;
+      const horizon = Math.ceil(late + Number(longest) / Number(secs) + 2);
+      expect(made, `${late} of the way into a bucket: ${horizon} buckets to the horizon, cap ${cap}`).toBe(Math.min(horizon, cap));
+      expect(await attached()).toBe(held + made);
+    }
+  });
 });
