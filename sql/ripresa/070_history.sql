@@ -260,7 +260,13 @@ end $$;
 -- ahead from then on. A new bucket starts where the last one ends, or, after a jump of the clock
 -- past every bucket, at p_now's bucket boundary (counted from the epoch in widths). Returns how
 -- many it created.
-create function ripresa.history_ensure_buckets(p_now timestamptz) returns int
+-- p_cap, when given, stops it once that many buckets are attached. The install passes the partition
+-- cap: counted from now, the horizon takes one bucket more than the width allows for when now falls
+-- late in its bucket (7 at the default's cap of 6, past the middle of a 2-day bucket), and the
+-- widest read path's locks would pass their bound; the buckets the cap leaves out are made by tick's
+-- bucket job as the oldest retire, before they are reached ((cap - 1) widths exceed the longest
+-- retention). Tests that move the clock past every bucket call it without a cap.
+create function ripresa.history_ensure_buckets(p_now timestamptz, p_cap int default null) returns int
 language plpgsql
 as $$
 declare
@@ -275,7 +281,9 @@ begin
   v_start := greatest(
     (select max(b.hi) from ripresa.history_buckets as b where b.id > 0),
     timestamptz '1970-01-01 00:00:00+00' + make_interval(secs => floor(extract(epoch from p_now) / v_secs) * v_secs));
-  while v_start < v_until loop
+  while v_start < v_until
+        and (p_cap is null
+             or (select count(*) from ripresa.history_buckets as b where b.id > 0 and b.state <> 'detached') < p_cap) loop
     perform ripresa.history_create_bucket(v_start, v_start + v_width);
     v_start := v_start + v_width;
     v_made := v_made + 1;
@@ -971,8 +979,8 @@ create index finished_overflow_parent on ripresa.finished_overflow (parent_id, i
 select ripresa.history_add_member('ripresa.checkpoints', 'finished_checkpoints', '{seq}', 'stored_size', 'rows', 20);
 select ripresa.history_add_member('ripresa.attempts', 'finished_attempts', '{epoch}', 'stored_size', 'rows', 90);
 
--- The install's buckets, from today to the horizon.
-select ripresa.history_ensure_buckets(clock_timestamp());
+-- The install's buckets, from today to the horizon, within the partition cap.
+select ripresa.history_ensure_buckets(clock_timestamp(), ripresa.history_cap());
 
 -- Where task p_id is, in one statement, so one snapshot (P1, LeaseCall, review F13): 'live',
 -- 'finished' (ripresa.finished or the overflow table) or NULL (unknown). A LeaseCall whose lock of
