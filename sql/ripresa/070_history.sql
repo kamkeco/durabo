@@ -1022,16 +1022,20 @@ select ripresa.history_ensure_buckets(clock_timestamp(), ripresa.history_cap());
 -- Finish, Resume and Finish again can each move it between the caller's statements, but this one
 -- statement sees it in exactly one place, so the caller's loop ends at the first answer that isn't
 -- 'live' (at REPEATABLE READ or SERIALIZABLE, the snapshot the lock saw: never 'live').
+-- PL/pgSQL with a generic plan, as ripresa_v1.task (950_admin.sql, B6): the SDKs' cancel, send and
+-- enqueue with a finished task's key ask this, and a SQL function is planned on every call before 18.
 create function ripresa.history_place(p_id uuid) returns text
-language sql stable
+language plpgsql stable
+set plan_cache_mode = force_generic_plan
 as $$
-  select p.place from (
+begin
+  return (select p.place from (
     select 'live' as place from ripresa.tasks as t where t.id = p_id
     union all select 'finished' from ripresa.finished as f where f.id = p_id
     union all select 'finished' from ripresa.finished_overflow as f where f.id = p_id
   ) as p
-  limit 1
-$$;
+  limit 1);
+end $$;
 
 -- LeaseCall (P1): a lease-owned call that finds no active row because a final transition moved the
 -- task answers an exact repeat of the call that finished it from the finished row and its

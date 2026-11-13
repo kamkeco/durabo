@@ -125,14 +125,21 @@ create trigger queues_audit_settings
 -- (revised OI-14): lost leases, which failures never counts. Over both places in one statement
 -- (E17, P1, Read): the live table first, then the finished table, then the overflow table, stopping
 -- at the first hit; the statement's one snapshot sees a moving task in exactly one of them.
+-- PL/pgSQL with a generic plan, not language sql: before PostgreSQL 18 a SQL function is planned
+-- afresh on every call, and the SDKs' read then took its cold 59 relation locks at P = 12 each time;
+-- a session's cached generic plan takes the lookup's 5 + 2P (B6, docs/performance/history-reads.md).
 create function ripresa_v1.task(p_task_id uuid)
 returns table (
   task_id uuid, queue text, task text, state text, result jsonb, error jsonb, epoch bigint,
   failures int, max_attempts int, run_at timestamptz, enqueued_at timestamptz,
   finished_at timestamptz, cancel_requested boolean, losses int, max_losses int)
-language sql stable security definer
+language plpgsql stable security definer
 set search_path = pg_catalog, ripresa, pg_temp
+set plan_cache_mode = force_generic_plan
 as $$
+#variable_conflict use_column
+begin
+  return query
   select * from (
     select t.id, t.queue, t.task, t.state, t.result, t.error, t.epoch, t.failures, t.max_attempts,
            t.run_at, t.enqueued_at, t.finished_at, t.cancel_requested, t.losses, t.max_losses
@@ -149,8 +156,8 @@ as $$
     from ripresa.finished_overflow as t
     where t.id = p_task_id
   ) as t
-  limit 1
-$$;
+  limit 1;
+end $$;
 
 -- Cancels a task: at once unless it's running, when its lease holder sees cancel_requested at its
 -- next renewal. Quarantined tasks cancel at once too. Audited, the row the task's current
