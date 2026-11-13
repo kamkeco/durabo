@@ -10,7 +10,8 @@ create index workers_seen on ripresa.workers (last_seen_at, id);
 -- list_queues' estimate of when a queue's oldest moved task finished (ripresa.cli_queue_item).
 create index history_buckets_held on ripresa.history_buckets (lo) where state in ('open', 'closing', 'sealed');
 
--- A queue as a page shows it: its settings, flow control's included (E09: null for no limit), its
+-- A queue as a page shows it: its settings, flow control's included (E09: null for no limit; the
+-- rate limits' interval and burst as put_queue returns them, their defaults resolved), its
 -- task counts per state (p_counts, as ripresa.cli_counts counted them for the page) and when its
 -- oldest finished task finished. That read repeats list_queues's planner settings, as
 -- ripresa.cli_counts does, since a cached plan doesn't see who calls (CLI Astra review 6, S1).
@@ -30,7 +31,13 @@ as $$
     'default_retry', p_queue.default_retry,
     'flow', jsonb_build_object('max_running', p_queue.max_running, 'max_running_per_key', p_queue.max_running_per_key,
                                'keep_slots', p_queue.keep_slots, 'keep_slots_per_key', p_queue.keep_slots_per_key,
-                               'max_outstanding', p_queue.max_outstanding),
+                               'max_outstanding', p_queue.max_outstanding,
+                               'rate_limit', p_queue.rate_limit,
+                               'rate_interval_ms', coalesce(p_queue.rate_interval_ms, case when p_queue.rate_limit is not null then 1000 end),
+                               'rate_burst', coalesce(p_queue.rate_burst, p_queue.rate_limit),
+                               'rate_limit_per_key', p_queue.rate_limit_per_key,
+                               'rate_interval_ms_per_key', coalesce(p_queue.rate_interval_ms_per_key, case when p_queue.rate_limit_per_key is not null then 1000 end),
+                               'rate_burst_per_key', coalesce(p_queue.rate_burst_per_key, p_queue.rate_limit_per_key)),
     'created_at', ripresa.iso(p_queue.created_at),
     'updated_at', ripresa.iso(p_queue.updated_at), 'counts', p_counts,
     -- The live final tasks' oldest, exact. Once they have moved (E17), no index finds a queue's
@@ -140,7 +147,8 @@ begin
     'next', case when v_more then v_items[v_n] ->> 'queue' end, 'capped', v_capped);
 end $$;
 
--- One queue's settings, the columns put_queue returns; no row for a queue that doesn't exist
+-- One queue's settings, the columns put_queue returns (the rate limits' defaults resolved as it
+-- resolves them); no row for a queue that doesn't exist
 -- (nothing deletes queues). put_queue creates the queue it's given, so the CLI's queue commands
 -- (pause, resume, set) refuse an unknown name with this read first. One lookup of the queue's key.
 create function ripresa_v1.queue(p_name text)
@@ -148,7 +156,8 @@ returns table (
   name text, paused boolean, retention_ms bigint, default_max_attempts int,
   default_retry jsonb, default_lease_ms int, created_at timestamptz, updated_at timestamptz,
   max_running int, max_running_per_key int, keep_slots boolean, keep_slots_per_key boolean,
-  max_outstanding bigint, default_max_losses int)
+  max_outstanding bigint, default_max_losses int, rate_limit int, rate_interval_ms int, rate_burst int,
+  rate_limit_per_key int, rate_interval_ms_per_key int, rate_burst_per_key int)
 language plpgsql stable security definer
 set search_path = pg_catalog, ripresa, pg_temp
 set jit = off
@@ -164,7 +173,11 @@ begin
   return query
     select q.name, q.paused, q.retention_ms, q.default_max_attempts, q.default_retry,
            q.default_lease_ms, q.created_at, q.updated_at, q.max_running, q.max_running_per_key,
-           q.keep_slots, q.keep_slots_per_key, q.max_outstanding, q.default_max_losses
+           q.keep_slots, q.keep_slots_per_key, q.max_outstanding, q.default_max_losses,
+           q.rate_limit, coalesce(q.rate_interval_ms, case when q.rate_limit is not null then 1000 end),
+         coalesce(q.rate_burst, q.rate_limit), q.rate_limit_per_key,
+         coalesce(q.rate_interval_ms_per_key, case when q.rate_limit_per_key is not null then 1000 end),
+         coalesce(q.rate_burst_per_key, q.rate_limit_per_key)
     from ripresa.queues as q where q.name = p_name;
 end $$;
 

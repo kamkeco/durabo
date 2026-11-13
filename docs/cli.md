@@ -299,16 +299,20 @@ its own.
 ### `queues [--limit <n>] [--after <cursor>]`
 
 Queues by name, 50 a page (at most 100): paused, task counts per state up to 1,000, retention, flow
-control's limits (`LIMITS`: `running <n>`, `per key <n>`, either with `(keeps slots)`, and
-`outstanding <n>`; `-` for none), and when the oldest finished task finished: exact while that
-task is in the live tables, else, once the queue's final tasks have moved to the history buckets,
-estimated to a bucket (the oldest bucket still held, less the queue's retention: a day's
-granularity at the default width, earlier when the oldest buckets hold none of the queue's tasks);
-`-` only for a queue with no finished task. JSON: `{"queues":
-[{"queue", "paused", "retention_ms", "default_max_attempts", "default_lease_ms", "default_retry",
-"flow": {"max_running", "max_running_per_key", "keep_slots", "keep_slots_per_key",
-"max_outstanding"}, "created_at", "updated_at", "counts": {"<state>": {"count", "capped"}},
-"oldest_finished_at"}], "next", "capped", "count_cap"}` (a limit is null when the queue has none). A queue whose
+control's limits (`LIMITS`: `running <n>`, `per key <n>`, either with `(keeps slots)`,
+`outstanding <n>`, and the rate limits, `rate <n> / <interval>` and `rate per key <n> / <interval>`,
+each with `burst <n>` when its burst isn't its limit; `-` for none), and when the oldest finished
+task finished: exact while that task is in the live tables, else, once the queue's final tasks
+have moved to the history buckets, estimated to a bucket (the oldest bucket still held, less the
+queue's retention: a day's granularity at the default width, earlier when the oldest buckets hold
+none of the queue's tasks); `-` only for a queue with no finished task. JSON: `{"queues":
+[{"queue", "paused", "retention_ms", "default_max_attempts", "default_max_losses",
+"default_lease_ms", "default_retry", "flow": {"max_running", "max_running_per_key", "keep_slots",
+"keep_slots_per_key", "max_outstanding", "rate_limit", "rate_interval_ms", "rate_burst",
+"rate_limit_per_key", "rate_interval_ms_per_key", "rate_burst_per_key"}, "created_at",
+"updated_at", "counts": {"<state>": {"count", "capped"}}, "oldest_finished_at"}], "next",
+"capped", "count_cap"}` (a limit is null when the queue has none; a rate limit's interval and
+burst are its defaults, 1,000 ms and the limit, when not set). A queue whose
 counts the page's budget can't finish goes to the next page; running tasks are counted among the
 first 1,111 of the running set, read once a page.
 
