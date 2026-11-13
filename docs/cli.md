@@ -299,16 +299,20 @@ its own.
 ### `queues [--limit <n>] [--after <cursor>]`
 
 Queues by name, 50 a page (at most 100): paused, task counts per state up to 1,000, retention, flow
-control's limits (`LIMITS`: `running <n>`, `per key <n>`, either with `(keeps slots)`, and
-`outstanding <n>`; `-` for none), and when the oldest finished task finished: exact while that
-task is in the live tables, else, once the queue's final tasks have moved to the history buckets,
-estimated to a bucket (the oldest bucket still held, less the queue's retention: a day's
-granularity at the default width, earlier when the oldest buckets hold none of the queue's tasks);
-`-` only for a queue with no finished task. JSON: `{"queues":
-[{"queue", "paused", "retention_ms", "default_max_attempts", "default_lease_ms", "default_retry",
-"flow": {"max_running", "max_running_per_key", "keep_slots", "keep_slots_per_key",
-"max_outstanding"}, "created_at", "updated_at", "counts": {"<state>": {"count", "capped"}},
-"oldest_finished_at"}], "next", "capped", "count_cap"}` (a limit is null when the queue has none). A queue whose
+control's limits (`LIMITS`: `running <n>`, `per key <n>`, either with `(keeps slots)`,
+`outstanding <n>`, and the rate limits, `rate <n> / <interval>` and `rate per key <n> / <interval>`,
+each with `burst <n>` when its burst isn't its limit; `-` for none), and when the oldest finished
+task finished: exact while that task is in the live tables, else, once the queue's final tasks
+have moved to the history buckets, estimated to a bucket (the oldest bucket still held, less the
+queue's retention: a day's granularity at the default width, earlier when the oldest buckets hold
+none of the queue's tasks); `-` only for a queue with no finished task. JSON: `{"queues":
+[{"queue", "paused", "retention_ms", "default_max_attempts", "default_max_losses",
+"default_lease_ms", "default_retry", "flow": {"max_running", "max_running_per_key", "keep_slots",
+"keep_slots_per_key", "max_outstanding", "rate_limit", "rate_interval_ms", "rate_burst",
+"rate_limit_per_key", "rate_interval_ms_per_key", "rate_burst_per_key"}, "created_at",
+"updated_at", "counts": {"<state>": {"count", "capped"}}, "oldest_finished_at"}], "next",
+"capped", "count_cap"}` (a limit is null when the queue has none; a rate limit's interval and
+burst are its defaults, 1,000 ms and the limit, when not set). A queue whose
 counts the page's budget can't finish goes to the next page; running tasks are counted among the
 first 1,111 of the running set, read once a page.
 
@@ -317,13 +321,16 @@ first 1,111 of the running set, read once a page.
 An administrator's changes to a queue, each through `put_queue`, which audits every setting it
 changes, from and to; `--on-behalf-of` (default `RIPRESA_ON_BEHALF_OF`, else the OS user, 1 to 255
 bytes) is who the audit names, through the transaction's `ripresa.on_behalf_of` (`put_queue` takes
-no reason). `pause` stops claims from the queue until `resume`; `set` changes flow control's limits
-and retention: `max_running`, `max_running_per_key` and `max_outstanding` (a whole number, or `none`
-to remove the limit), `keep_slots` and `keep_slots_per_key` (`true` or `false`), and `retention_ms`
-(milliseconds), each once; the engine checks the ranges. Each shows what it changed, from and to
-(`queue q: changed` and a line a setting, or `already paused, nothing changed`); JSON: `{"queue",
-"changes": {"<setting>": {"from", "to"}}, "settings": {...}}`, the ten settings `put_queue` accepts
-as they are now. An unknown setting, a value of the wrong kind, a setting given twice or a value out
+no reason). `pause` stops claims from the queue until `resume`; `set` changes flow control's limits,
+retention and the per-task bounds: `max_running`, `max_running_per_key` and `max_outstanding` (a
+whole number, or `none` to remove the limit), `keep_slots` and `keep_slots_per_key` (`true` or
+`false`), `retention_ms` (milliseconds), and `max_task_messages` and `max_task_children` (a whole
+number: a task's unconsumed messages and its children that aren't final), each once; the engine
+checks the ranges. Each shows what it changed, from and to (`queue q: changed` and a line a
+setting, or `already paused, nothing changed`); JSON: `{"queue", "changes": {"<setting>": {"from",
+"to"}}, "settings": {...}}`, these twelve of the settings `put_queue` accepts as they are now:
+`paused`, `retention_ms`, `default_max_attempts`, `default_retry`, `default_lease_ms`, the five
+flow-control settings above and the two per-task bounds. An unknown setting, a value of the wrong kind, a setting given twice or a value out
 of the engine's range is refused with exit 2, changing nothing. `put_queue` creates a queue it
 doesn't find, so an unknown queue is refused with exit 6, read first with `ripresa_v1.queue(name)`.
 What changed is exact: in one READ COMMITTED transaction, a `put_queue` that changes nothing reads
@@ -732,7 +739,7 @@ roles, bounds, cursors, orderings and caps are public interface, stated in the c
 | `list_workers(p_all boolean default false, p_live_ms int default 30000, p_after jsonb, p_limit int default 50)` | `{"workers", "next", "running_capped"}` |
 | `list_schedules(p_after text, p_limit int default 50)` | `{"schedules", "next"}` |
 | `ready_versions(p_live_ms int default 30000, p_limit int default 100, p_after jsonb default null)` | `{"versions": [{"queue", "task", "version", "ready", "capped", "oldest_run_at", "workers"}], "next", "capped", "workers_capped"}`: a page of ready routing keys |
-| `maintenance_lag()` | `(job, due_at, lag_ms, item, capped)` per tick job with something due, or whose probe the budget stopped |
+| `maintenance_lag(p_running_tasks)` | `(job, due_at, lag_ms, item, capped)` per tick job with something due, or whose probe the budget stopped; the running probe reads to `p_running_tasks` tasks (default 2,500, the CLI's) |
 | `role_map()` | `(role, signature, installed, mapped)`: the role map as it applies to the caller |
 
 Two indexes back them: `tasks_listed (state, queue, id)` over scheduled, waiting, held,

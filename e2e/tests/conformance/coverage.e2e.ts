@@ -197,6 +197,7 @@ const CHANNELS: Readonly<Record<string, string>> = {
 const NOT_CHANNELS: Readonly<Record<string, string>> = {
   'task.options': 'the enqueue options (a delay, a priority, attempts, a retry policy, a key, headers, deadlines): no payload, checkpoint value or result (contract section 6, item 18)',
   'spawn.options': "a child's enqueue options, as task.options",
+  'step.budget': "E22: a call's budget amounts, usage and key names (numbers and budget keys, which budget_status and task_detail show operators): no payload, checkpoint value or result",
   'step.timeout_ms': "a step's local timeout, never stored: the SDK's step_timeout error names it (Python: \"step timed out after 0.05 s\"), and an error's message may be logged",
   'group.timeout_ms': "a grouped step's local timeout, as step.timeout_ms",
   'sleep.until': 'an instant: timestamps are metadata a log may carry, which the audit never looks for',

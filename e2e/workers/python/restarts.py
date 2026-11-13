@@ -42,7 +42,9 @@ async def main(rounds: int) -> None:
             row = await cur.fetchone()
             assert row is not None
             for _ in range(600):
-                state = await (await db.execute("select state from ripresa_test.tasks where id = %s", (row[0],))).fetchone()
+                state = await (
+                    await db.execute("select state from ripresa_test.tasks where id = %s", (row[0],))
+                ).fetchone()
                 if state is not None and state[0] == "succeeded":
                     break
                 await asyncio.sleep(0.05)

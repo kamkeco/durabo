@@ -117,12 +117,16 @@ begin
   return next;
 end $$;
 
+-- E22's third switch: stream notifications (330_streams.sql, streams_enabled), on unless turned off,
+-- like the others.
+alter table ripresa.notify_settings add column streams boolean not null default true;
+
 -- Turns notifications on or off for the installation (p_queue NULL) or for one queue, which
--- needn't exist yet. Options: wake and results (booleans; an absent key keeps the current
+-- needn't exist yet. Options: wake, results and streams (booleans; an absent key keeps the current
 -- value), on_behalf_of (1–255 bytes) and reason (1–1,000 bytes). Audited when it sets a switch.
 -- Returns the scope's own switches after the call (queue NULL for the installation).
 create function ripresa_v1.configure_notifications(p_queue text, p_options jsonb default '{}')
-returns table (queue text, wake boolean, results boolean)
+returns table (queue text, wake boolean, results boolean, streams boolean)
 language plpgsql security definer
 set search_path = pg_catalog, ripresa, pg_temp
 as $$
@@ -134,6 +138,7 @@ declare
   v jsonb;
   v_wake boolean;
   v_results boolean;
+  v_streams boolean;
   v_on_behalf_of text;
   v_reason text;
   v_before ripresa.notify_settings;
@@ -142,7 +147,7 @@ begin
   if p_queue is not null then
     perform ripresa.check_name('queue', p_queue);
   end if;
-  v_opts := ripresa.check_options('options', p_options, array['wake', 'results', 'on_behalf_of', 'reason']);
+  v_opts := ripresa.check_options('options', p_options, array['wake', 'results', 'streams', 'on_behalf_of', 'reason']);
   v := ripresa.opt(v_opts, 'wake');
   if v is not null then
     v_wake := ripresa.json_bool('options.wake', v);
@@ -150,6 +155,10 @@ begin
   v := ripresa.opt(v_opts, 'results');
   if v is not null then
     v_results := ripresa.json_bool('options.results', v);
+  end if;
+  v := ripresa.opt(v_opts, 'streams');
+  if v is not null then
+    v_streams := ripresa.json_bool('options.streams', v);
   end if;
   v := ripresa.opt(v_opts, 'on_behalf_of');
   if v is not null then
@@ -160,22 +169,24 @@ begin
     v_reason := ripresa.json_text('options.reason', v, 1000);
   end if;
 
-  if v_wake is not null or v_results is not null then
+  if v_wake is not null or v_results is not null or v_streams is not null then
     -- The scope's row exists (with the defaults a missing row means) and is locked before this
     -- call reads the state it replaces: a call racing another call's first configuration of the
     -- same scope waits for it, and audits what it committed, not the defaults.
-    insert into ripresa.notify_settings as s (scope, wake, results, updated_at)
-    values (v_scope, true, true, v_now)
+    insert into ripresa.notify_settings as s (scope, wake, results, streams, updated_at)
+    values (v_scope, true, true, true, v_now)
     on conflict (scope) do nothing;
     select * into v_before from ripresa.notify_settings as s where s.scope = v_scope for update;
     update ripresa.notify_settings as s
-    set wake = coalesce(v_wake, s.wake), results = coalesce(v_results, s.results), updated_at = v_now
+    set wake = coalesce(v_wake, s.wake), results = coalesce(v_results, s.results),
+        streams = coalesce(v_streams, s.streams), updated_at = v_now
     where s.scope = v_scope
     returning s.* into v_after;
     perform ripresa.audit('configure_notifications', null, v_on_behalf_of, jsonb_build_object(
       'queue', p_queue,
-      'from', jsonb_build_object('wake', coalesce(v_before.wake, true), 'results', coalesce(v_before.results, true)),
-      'to', jsonb_build_object('wake', v_after.wake, 'results', v_after.results),
+      'from', jsonb_build_object('wake', coalesce(v_before.wake, true), 'results', coalesce(v_before.results, true),
+                                 'streams', coalesce(v_before.streams, true)),
+      'to', jsonb_build_object('wake', v_after.wake, 'results', v_after.results, 'streams', v_after.streams),
       'reason', v_reason));
   else
     select * into v_after from ripresa.notify_settings as s where s.scope = v_scope;
@@ -183,5 +194,6 @@ begin
   queue := p_queue;
   wake := coalesce(v_after.wake, true);
   results := coalesce(v_after.results, true);
+  streams := coalesce(v_after.streams, true);
   return next;
 end $$;

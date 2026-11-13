@@ -435,6 +435,30 @@ from the text above or fills what it left open, with the reason:
   and the free one admitted within 10 calls; 601 with the oldest 500 locked, the oldest free one
   admitted within 4; the head takes the oldest first once they are free; a task let go behind the
   head after the frontier passed it is admitted within one round.
+- *The flow job's other windows* (round 10, the same decision). Four more of the flow job's reads
+  took rows with `limit n … for update skip locked`, which read past every row another transaction
+  held, uncharged. Each is now a charged, resumable window: a row is read by its primary key or
+  index entry without a lock, then locked by its key `FOR UPDATE SKIP LOCKED`, and charged 1 whether
+  taken or held; a window keeps its position, and one that reaches the last row starts over from
+  the first next time, so a locked prefix never keeps the rows behind it.
+  - *Paying debts* (`flow_pay_debts`): a limit's tokens, then its owed rows, through
+    `flow_slot_window` (scans 1 and 2 in `ripresa.flow_windows`, by limit), within 1,000 units a
+    call (a row examined 1, so at most 500 debts paid), locking no more tokens than it counts debts.
+  - *Sweeping removed limits* (`flow_sweep_removed`): their tokens and owed rows through the same
+    window (scans 3 and 4), at most 500 rows a call with the holders it looks at; a window cut with
+    nothing deleted is passed over until the next round, and the windows' rows go with the removed
+    limit.
+  - *Folding admission counts* (`flow_fold_counts`): at most 1,000 count rows examined a call,
+    locked or not; a call the 1,000 cut saves its queue and last row
+    (`flow_sweep.fold_row_queue`/`fold_row_after`), the next goes on after it, and `o_more` makes
+    `tick` due again at once (rule e).
+  - *Establishing admission counts* (`flow_establish_run`): a step of at most 10 passes a call, round
+    robin from the last pass row examined (`flow_sweep.establish_after_at`/`_queue`), at most 100
+    examined, locked or not.
+  Every window is within the job's budget (rules d and f) and plans as key probes (rule g); the
+  idle job's probes of `flow_counts` and `flow_establish` read the head of their primary key. `flow-windows.e2e.ts`: for each window, a
+  locked prefix larger than a call's bound ahead of free rows, the rows read a call within the bound
+  and the free rows reached within a few calls; and the position resumed, then reset at the end.
 - *Progress* (Astra6, contract section 8(d): with path 1 using the whole first batch call after
   call and every budget spent, a bucket with no due time, a late hold and a removed rate's tasks
   were never reached; and the retirement restarted at its first queue every call, so 59 queues

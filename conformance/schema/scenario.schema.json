@@ -228,6 +228,17 @@
               "stuck": { "description": "Round 10: the body never returns and ignores its abort (on these attempts, or all when true): aborted (a lost lease, a cancellation), it still runs at the local lease deadline, so the SDK ends the process with status 70 (contract section 6, item 8), as the reference runner does too.", "anyOf": [{ "type": "boolean" }, { "$ref": "#/$defs/attempts" }] },
               "handler_timeout_ms": { "description": "Round 10: the handler cancels the call itself once it has run this long on the worker's own clock (Python: asyncio.timeout around ctx.step), catches the cancellation and goes on; the attempt takes no further seq (contract section 6, item 19(c)).", "type": "integer", "minimum": 1 },
               "awaited": { "description": "Round 10, escaped work: false makes the handler start the step without awaiting it; it goes on once the body has started, and the SDK aborts the body when the handler settles and waits for it before it writes the outcome (contract section 6, item 8).", "const": false },
+              "budget": {
+                "description": "E22: the step is a call under budgets (agents.md 2.4): before its body it reserves `reserve` ({\"<unit>\": n}) on the task's own, its root's tree and the `keys`' budgets; exhausted fails it with budget_exhausted, not retryable; its checkpoint commits with its settlement at `usage` (its reservation when absent). A replayed step reserves nothing.",
+                "type": "object",
+                "required": ["reserve"],
+                "additionalProperties": false,
+                "properties": {
+                  "reserve": { "$ref": "#/$defs/budget_amounts" },
+                  "usage": { "$ref": "#/$defs/budget_amounts" },
+                  "keys": { "type": "array", "maxItems": 16, "items": { "type": "string", "minLength": 1 } }
+                }
+              },
               "on_attempts": { "$ref": "#/$defs/attempts" }, "on_runs": { "$ref": "#/$defs/runs" }
             }
           }
@@ -464,6 +475,13 @@
         "timeout_ms": { "type": "integer", "minimum": 1 }
       }
     },
+    "budget_amounts": {
+      "description": "E22: an amount or a usage by unit, each an integer 0 to 2^53 - 1.",
+      "type": "object",
+      "minProperties": 1,
+      "propertyNames": { "enum": ["tokens", "cost", "model_calls", "tool_calls"] },
+      "additionalProperties": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 }
+    },
     "expectation": {
       "type": "object",
       "additionalProperties": false,
@@ -477,6 +495,7 @@
         "checkpoints": { "type": "array", "items": { "type": "object" } },
         "effects": { "type": "object", "additionalProperties": { "type": "integer", "minimum": 0 } },
         "ledger": { "description": "E08: the rows the task's transactional steps committed, each matching the fields given (name, attempt, value).", "type": "array", "items": { "type": "object" } },
+        "budgets": { "description": "E22: the task's own budgets by scope and unit, each matching the fields given (scope, unit, limit, spent, reserved, overrun).", "type": "array", "items": { "type": "object" } },
         "payload": { "$ref": "#/$defs/value" }
       }
     }

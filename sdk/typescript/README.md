@@ -235,7 +235,9 @@ anyway: `catch (err) { rethrowControlFlow(err); ... }`, or test with `isControlF
   `renew` call every `lease / 3`, so a handler that blocks the event loop with synchronous CPU work
   doesn't stop renewal. Its watchdog aborts a handler whose lease hasn't been renewed for `2/3` of
   the lease (measured from when the last renew or the claim was *sent*), even while `renew` hangs; a
-  renew without an answer after `0.9 × lease / 3` has its socket destroyed. Lease states live in a
+  renew without an answer after `0.9 × lease / 3` has its socket destroyed. A `busy` answer (another
+transaction holds the task's row; `renew` never waits for it) keeps the lease and asks again within
+0.5 s, without counting as a renewal. Lease states live in a
   `SharedArrayBuffer`, so the main thread checks them synchronously before every durable call, even
   when the thread's messages wait behind a blocked event loop. The thread failing (an uncaught
   exception, an exit nobody asked for) ends the process at once with status 71, from the thread

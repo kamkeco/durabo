@@ -39,7 +39,8 @@
         "codec/unknown-codec-quarantines": "E11: main's TypeScript SDK has no codec envelopes, so it hands {\"$codec\": ...} to the handler as a plain object (its E11 round is 1.1's, from conformance/vectors/codec-envelopes.json)",
         "codec/malformed-id-quarantines": "E11: main's TypeScript SDK has no codec envelopes, so it hands {\"$codec\": ...} to the handler as a plain object (its E11 round is 1.1's, from conformance/vectors/codec-envelopes.json)",
         "codec/codec-member-round-trips": "E11: main's TypeScript SDK has no codec envelopes, so it stores a top-level $codec member unescaped (its E11 round is 1.1's, from conformance/vectors/codec-envelopes.json)",
-        "codec/escaped-envelope-unwrapped-once": "E11: main's TypeScript SDK has no codec envelopes, so it hands a plain/1 envelope to the handler as it is stored (its E11 round is 1.1's, from conformance/vectors/codec-envelopes.json)"
+        "codec/escaped-envelope-unwrapped-once": "E11: main's TypeScript SDK has no codec envelopes, so it hands a plain/1 envelope to the handler as it is stored (its E11 round is 1.1's, from conformance/vectors/codec-envelopes.json)",
+        "agents/budget-crash-charged": "E22: the SDK has no agent API with budgets yet (agents.md 2.10, Python P1; STATUS, E22's SDK side ships in 1.1)"
       },
       "known": [
         {
@@ -171,7 +172,9 @@
       "duration_unit": "s",
       "sdk": "sdk/python/pyproject.toml",
       "known": [],
-      "pending": {}
+      "pending": {
+        "agents/budget-crash-charged": "E22: the SDK has no agent API with budgets yet (agents.md 2.10, Python P1; STATUS, E22's SDK side ships in 1.1)"
+      }
     }
   ]
 }

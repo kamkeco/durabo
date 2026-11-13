@@ -57,7 +57,8 @@ async def main() -> None:
                 out[name] = {"failed": str(exc)}
             with psycopg.connect(app.dsn, autocommit=True) as db:
                 row = db.execute(
-                    "select state, epoch, failures, error->>'type' from ripresa_test.tasks where id = %s", (ref.task_id,)
+                    "select state, epoch, failures, error->>'type' from ripresa_test.tasks where id = %s",
+                    (ref.task_id,),
                 ).fetchone()
             out[name]["row"] = list(row) if row else None
     finally:

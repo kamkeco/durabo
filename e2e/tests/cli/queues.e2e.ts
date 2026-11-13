@@ -37,6 +37,9 @@ test('CLI slice 5, item 5: queues pause, resume and set change a queue through p
     // refuses a per-key change at SERIALIZABLE).
     const removed = await as(['queues', 'set', 'q', 'max_outstanding=none', 'max_running_per_key=2'], { PGOPTIONS: '-c default_transaction_isolation=serializable' });
     expect({ code: removed.code, stdout: removed.stdout.trim() }).toEqual({ code: 0, stdout: 'queue q: changed\n  max_running_per_key: none -> 2\n  max_outstanding: 50 -> none' });
+    // E06's per-task bounds, set through put_queue's options.
+    const bounds = await as(['queues', 'set', 'q', 'max_task_messages=500', 'max_task_children=20']);
+    expect({ code: bounds.code, stdout: bounds.stdout.trim() }).toEqual({ code: 0, stdout: 'queue q: changed\n  max_task_messages: 10,000 -> 500\n  max_task_children: 10,000 -> 20' });
     const resumed = await as(['queues', 'resume', 'q']);
     expect(resumed.stdout.trim()).toBe('queue q: resumed: its tasks are claimed again\n  paused: true -> false');
     expect((await as(['queues', 'resume', 'q'])).stdout.trim()).toBe('queue q: not paused, nothing changed');
@@ -47,6 +50,7 @@ test('CLI slice 5, item 5: queues pause, resume and set change a queue through p
       { actor: roles.admin, on_behalf_of: 'alice', details: { queue: 'q', changes: { paused: { from: false, to: true } } } },
       { actor: roles.admin, on_behalf_of: 'bob', details: { queue: 'q', changes: { retention_ms: { from: 604800000, to: 86400000 }, max_running: { from: 1, to: 3 }, keep_slots: { from: false, to: true }, max_outstanding: { from: null, to: 50 } } } },
       { actor: roles.admin, on_behalf_of: me, details: { queue: 'q', changes: { max_running_per_key: { from: null, to: 2 }, max_outstanding: { from: 50, to: null } } } },
+      { actor: roles.admin, on_behalf_of: me, details: { queue: 'q', changes: { max_task_messages: { from: 10000, to: 500 }, max_task_children: { from: 10000, to: 20 } } } },
       { actor: roles.admin, on_behalf_of: me, details: { queue: 'q', changes: { paused: { from: true, to: false } } } },
     ]);
 
@@ -58,12 +62,14 @@ test('CLI slice 5, item 5: queues pause, resume and set change a queue through p
     expect((await as(['queues', 'set', 'nosuch', 'max_running=1'])).code).toBe(6);
     expect(await db.query("select name from ripresa.queues where name = 'nosuch'")).toEqual([]);
     const refusals: Array<[string[], string]> = [
-      [['bogus=1'], 'unknown setting "bogus": `queues set` changes max_running, max_running_per_key, keep_slots, keep_slots_per_key, max_outstanding, retention_ms'],
+      [['bogus=1'], 'unknown setting "bogus": `queues set` changes max_running, max_running_per_key, keep_slots, keep_slots_per_key, max_outstanding, retention_ms, max_task_messages, max_task_children'],
       [['paused=true'], 'unknown setting "paused": `ripresa queues pause` and `queues resume` pause and resume a queue'],
       [['default_lease_ms=5000'], 'unknown setting "default_lease_ms"'],
       [['max_running=lots'], 'max_running takes a whole number, or none to remove the limit, not "lots"'],
       [['retention_ms=none'], 'retention_ms takes a whole number of milliseconds, not "none"'],
       [['keep_slots=yes'], 'keep_slots takes true or false, not "yes"'],
+      [['max_task_children=none'], 'max_task_children takes a whole number, not "none"'],
+      [['max_task_messages=0'], 'max_task_messages'],
       [['max_running=2', 'max_running=4'], 'max_running given twice'],
       [['max_running'], '"max_running" isn\'t <setting>=<value>'],
       [['=4'], '"=4" isn\'t <setting>=<value>'],

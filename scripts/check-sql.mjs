@@ -150,10 +150,12 @@ const ALLOW = {
   // what it writes is held to every rule here (history_members_back is on the writers' list). No role
   // may call them; their callers are the install, an upgrade's steps and history_add_member.
   'ripresa.history_compile()': {
-    why: "the move's six static functions rewritten for the members and columns there are (sql/ripresa/070_history.sql)",
+    why: "the move's seven static functions rewritten for the members and columns there are (sql/ripresa/070_history.sql)",
     templates: [
       ['create or replace function ripresa.history_members_out(p_id uuid, p_bucket_at timestamptz, p_rows int, out o_moved int, out o_pending boolean) language plpgsql as %L', 'v_body text'],
       ['create or replace function ripresa.history_members_count(p_id uuid, p_limit int) returns int language plpgsql as %L', 'v_body text'],
+      // E22's heads (a tick job's admission of a held unit: history_move_writes), one probe each.
+      ['create or replace function ripresa.history_heads_count(p_id uuid) returns int language plpgsql as %L', 'v_body text'],
       ['create or replace function ripresa.history_members_back(p_id uuid) returns void language plpgsql as %L', 'v_body text'],
       ['create or replace function ripresa.history_task_out(p_task ripresa.tasks, p_bucket_at timestamptz, p_bucket bigint, p_row_delete boolean) returns void language plpgsql as %L', 'v_body text'],
       ['create or replace function ripresa.history_task_back(p_id uuid, p_overflow boolean) returns void language plpgsql as %L', 'v_body text'],

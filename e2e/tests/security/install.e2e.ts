@@ -71,8 +71,9 @@ test('both clocks read fake_now(): a fake time equal to the real one holds, malf
   expect(real.rows[0]).toEqual({ fake: null, now_real: true, fence_real: true });
   if (counted) expect({ unset, set: set > 0 }).toEqual({ unset: 0, set: true });
 
-  // On the real clock, the fence clock is read once the call holds the row: a renew that waited
-  // for the task row takes its new expiry from a time after the holder let go.
+  // On the real clock, the fence clock is read once the call holds the row: a sleep that waited for
+  // the task row takes its wake time from a time after the holder let go. (renew never waits for the
+  // row, E03: it answers busy, tests/engine/fence-clock.e2e.ts; so the lease-owned call here is a sleep.)
   const e = await Engine.openRealClock(db);
   const holder = await db.session();
   await e.enqueue('q', 'job', {});
@@ -80,13 +81,13 @@ test('both clocks read fake_now(): a fake time equal to the real one holds, malf
   const pid = await e.pid();
   await holder.query('begin');
   await holder.query('select 1 from ripresa.tasks where id = $1 for update', [lease.task_id]);
-  const renewing = e.renew([lease], 60_000);
+  const sleeping = e.sleep(lease, 0, 'nap', { delayMs: 60_000 });
   await waitUntilBlocked(db, pid);
   const released = (await holder.query<{ at: Date }>('select clock_timestamp() as at')).rows[0]?.at;
   await holder.query('commit');
-  const [renewed] = await renewing;
-  expect(renewed?.status).toBe('ok');
-  expect((renewed?.lease_expires_at?.getTime() ?? 0) - 60_000).toBeGreaterThanOrEqual(released?.getTime() ?? Number.POSITIVE_INFINITY);
+  const slept = await sleeping;
+  expect(slept.status).toBe('suspended');
+  expect((slept.wake_at?.getTime() ?? 0) - 60_000).toBeGreaterThanOrEqual(released?.getTime() ?? Number.POSITIVE_INFINITY);
 
   // A disabled installation ignores the setting, well-formed or not.
   await db.query('update ripresa.installation set test_install = false');

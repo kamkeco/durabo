@@ -4,8 +4,9 @@
 -- (430_tick_retention.sql): until greatest(deletion, expire_at) plus the task's retention.
 -- Contract: "Upgrades and history (E17)", "Purging finished tasks".
 
--- The rows of history (checkpoints, attempts, messages and recorded child results) that one purge
--- call reads and deletes at most, each row counting once. A task whose history doesn't fit what is
+-- The rows of history (checkpoints, attempts, messages, recorded child results, and E22's log
+-- entries, log directory rows, log counts, stream chunks and stream heads, in every place) that one
+-- purge call reads and deletes at most, each row counting once. A task whose history doesn't fit what is
 -- left of it, or whose fit only a read past it would tell, isn't deleted by the call: its expire_at
 -- becomes now, and the retention job deletes it in batches.
 create function ripresa.purge_row_budget() returns int
@@ -53,6 +54,53 @@ begin
     v_n := v_n + (select count(*) from (select 1 from ripresa.finished_wait_results as r where r.task_id = p_task_id
                                         limit p_limit - v_n) as x);
   end if;
+  if v_n < p_limit then
+    v_n := v_n + (select count(*) from (select 1 from ripresa.log_entries as e where e.task_id = p_task_id
+                                        limit p_limit - v_n) as x);
+  end if;
+  if v_n < p_limit then
+    v_n := v_n + (select count(*) from (select 1 from ripresa.logs as g where g.task_id = p_task_id
+                                        limit p_limit - v_n) as x);
+  end if;
+  if v_n < p_limit then
+    v_n := v_n + (select count(*) from (select 1 from ripresa.log_counts as n where n.task_id = p_task_id
+                                        limit p_limit - v_n) as x);
+  end if;
+  if v_n < p_limit then
+    v_n := v_n + (select count(*) from (select 1 from ripresa.stream_chunks as s where s.task_id = p_task_id
+                                        limit p_limit - v_n) as x);
+  end if;
+  if v_n < p_limit then
+    v_n := v_n + (select count(*) from (select 1 from ripresa.stream_heads as h where h.task_id = p_task_id
+                                        limit p_limit - v_n) as x);
+  end if;
+  -- E22's budgets the task owns (at most 8) and their pin, which purge_finished deletes with it
+  -- (340_budgets.sql), so a batch's rows count them (rule f).
+  if v_n < p_limit then
+    v_n := v_n + (select count(*) + case when count(*) > 0 then 1 else 0 end
+                  from (select 1 from ripresa.budgets as b where b.owner = p_task_id limit 8) as x);
+  end if;
+  -- E22's members' finished twins (E17's layout): the rows, then the heads, moved whole.
+  if v_n < p_limit then
+    v_n := v_n + (select count(*) from (select 1 from ripresa.finished_log_entries as e where e.task_id = p_task_id
+                                        limit p_limit - v_n) as x);
+  end if;
+  if v_n < p_limit then
+    v_n := v_n + (select count(*) from (select 1 from ripresa.finished_stream_chunks as s where s.task_id = p_task_id
+                                        limit p_limit - v_n) as x);
+  end if;
+  if v_n < p_limit then
+    v_n := v_n + (select count(*) from (select 1 from ripresa.finished_logs as g where g.task_id = p_task_id
+                                        limit p_limit - v_n) as x);
+  end if;
+  if v_n < p_limit then
+    v_n := v_n + (select count(*) from (select 1 from ripresa.finished_log_counts as n where n.task_id = p_task_id
+                                        limit p_limit - v_n) as x);
+  end if;
+  if v_n < p_limit then
+    v_n := v_n + (select count(*) from (select 1 from ripresa.finished_stream_heads as h where h.task_id = p_task_id
+                                        limit p_limit - v_n) as x);
+  end if;
   return v_n;
 end $$;
 
@@ -76,11 +124,15 @@ $$;
 -- (430_tick_retention.sql) and deleting its rows in the side tables. Returns the ids deleted. A
 -- task whose history another transaction holds a row of stays, marked (deleting, B4-R3) once any
 -- of its history is gone, and the caller schedules it. A finished twin's rows are taken by
--- (tableoid, ctid): a ctid alone names a row in each partition.
+-- (tableoid, ctid): a ctid alone names a row in each partition. E22's heads (stream_heads, logs,
+-- log_counts, live or finished) go only for a task none of whose rows members has a row left, wait
+-- or lease, in the statements before its row's (E17's B, "History tables are a list": deletion
+-- with the task only), so a task that stays keeps its heads.
 create function ripresa.purge_finished(p_ids uuid[], p_now timestamptz) returns uuid[]
 language plpgsql
 as $$
 declare
+  v_clear uuid[];
   v_gone uuid[];
   v_hit uuid[] := '{}';
   v_more uuid[];
@@ -138,12 +190,34 @@ begin
              where c.tableoid = k.o and c.ctid = k.r returning c.task_id)
   select array(select distinct d.task_id from d) into v_more;
   v_hit := v_hit || v_more;
-  -- The tasks with nothing left that names them; the side tables follow the rows the deletes
-  -- returned, so a row the guard (finished_retention_guard, 500_waits.sql) keeps keeps them too.
-  -- Each of p_ids probed by its id in either finished table (rule g): purge_rows' `id = any
-  -- (p_ids)`, inlined here where only the id is read, was planned on 15 and 16 as a full index-only
-  -- scan of every partition's parent_id index, filtering on id (maintenance/plans, grown and shrunk).
-  with gone as (
+  -- E22's rows members (a log's entries, a stream's chunks), live and finished.
+  with d as (delete from ripresa.log_entries as c where c.ctid = any (array(
+               select x.ctid from ripresa.log_entries as x where x.task_id = any (p_ids) for update skip locked))
+             returning c.task_id)
+  select array(select distinct d.task_id from d) into v_more;
+  v_hit := v_hit || v_more;
+  with d as (delete from ripresa.stream_chunks as c where c.ctid = any (array(
+               select x.ctid from ripresa.stream_chunks as x where x.task_id = any (p_ids) for update skip locked))
+             returning c.task_id)
+  select array(select distinct d.task_id from d) into v_more;
+  v_hit := v_hit || v_more;
+  with d as (delete from ripresa.finished_log_entries as c using (
+               select x.tableoid as o, x.ctid as r from ripresa.finished_log_entries as x
+               where x.task_id = any (p_ids) for update skip locked) as k
+             where c.tableoid = k.o and c.ctid = k.r returning c.task_id)
+  select array(select distinct d.task_id from d) into v_more;
+  v_hit := v_hit || v_more;
+  with d as (delete from ripresa.finished_stream_chunks as c using (
+               select x.tableoid as o, x.ctid as r from ripresa.finished_stream_chunks as x
+               where x.task_id = any (p_ids) for update skip locked) as k
+             where c.tableoid = k.o and c.ctid = k.r returning c.task_id)
+  select array(select distinct d.task_id from d) into v_more;
+  v_hit := v_hit || v_more;
+  -- The tasks with no rows member's row, wait or lease left. Each of p_ids probed by its id in
+  -- either finished table (rule g): purge_rows' `id = any (p_ids)`, inlined here where only the id is
+  -- read, was planned on 15 and 16 as a full index-only scan of every partition's parent_id index,
+  -- filtering on id (maintenance/plans, grown and shrunk).
+  v_clear := array(
     select f.id from unnest(p_ids) as f(id)
     where ((select 1 from ripresa.finished as y where y.id = f.id limit 1) is not null
            or (select 1 from ripresa.finished_overflow as y where y.id = f.id limit 1) is not null)
@@ -151,12 +225,63 @@ begin
       and (select 1 from ripresa.attempts as a where a.task_id = f.id limit 1) is null
       and (select 1 from ripresa.messages as m where m.task_id = f.id limit 1) is null
       and (select 1 from ripresa.wait_results as r where r.task_id = f.id order by r.seq, r.idx limit 1) is null
+      and (select 1 from ripresa.log_entries as e where e.task_id = f.id limit 1) is null
+      and (select 1 from ripresa.stream_chunks as s where s.task_id = f.id limit 1) is null
       and (select 1 from ripresa.finished_checkpoints as c where c.task_id = f.id limit 1) is null
       and (select 1 from ripresa.finished_attempts as a where a.task_id = f.id limit 1) is null
       and (select 1 from ripresa.finished_messages as m where m.task_id = f.id limit 1) is null
       and (select 1 from ripresa.finished_wait_results as r where r.task_id = f.id limit 1) is null
+      and (select 1 from ripresa.finished_log_entries as e where e.task_id = f.id limit 1) is null
+      and (select 1 from ripresa.finished_stream_chunks as s where s.task_id = f.id limit 1) is null
       and (select 1 from ripresa.waits as w where w.task_id = f.id) is null
-      and (select 1 from ripresa.leases as l where l.task_id = f.id) is null
+      and (select 1 from ripresa.leases as l where l.task_id = f.id) is null);
+  -- Their heads, in every place: a bucketed task's are in its bucket's twins, an overflow (or
+  -- resumed and refinished) task's live.
+  if cardinality(v_clear) > 0 then
+    with d as (delete from ripresa.stream_heads as c where c.ctid = any (array(
+                 select x.ctid from ripresa.stream_heads as x where x.task_id = any (v_clear) for update skip locked))
+               returning c.task_id)
+    select array(select distinct d.task_id from d) into v_more;
+    v_hit := v_hit || v_more;
+    with d as (delete from ripresa.logs as c where c.ctid = any (array(
+                 select x.ctid from ripresa.logs as x where x.task_id = any (v_clear) for update skip locked))
+               returning c.task_id)
+    select array(select distinct d.task_id from d) into v_more;
+    v_hit := v_hit || v_more;
+    with d as (delete from ripresa.log_counts as c where c.ctid = any (array(
+                 select x.ctid from ripresa.log_counts as x where x.task_id = any (v_clear) for update skip locked))
+               returning c.task_id)
+    select array(select distinct d.task_id from d) into v_more;
+    v_hit := v_hit || v_more;
+    with d as (delete from ripresa.finished_stream_heads as c using (
+                 select x.tableoid as o, x.ctid as r from ripresa.finished_stream_heads as x
+                 where x.task_id = any (v_clear) for update skip locked) as k
+               where c.tableoid = k.o and c.ctid = k.r returning c.task_id)
+    select array(select distinct d.task_id from d) into v_more;
+    v_hit := v_hit || v_more;
+    with d as (delete from ripresa.finished_logs as c using (
+                 select x.tableoid as o, x.ctid as r from ripresa.finished_logs as x
+                 where x.task_id = any (v_clear) for update skip locked) as k
+               where c.tableoid = k.o and c.ctid = k.r returning c.task_id)
+    select array(select distinct d.task_id from d) into v_more;
+    v_hit := v_hit || v_more;
+    with d as (delete from ripresa.finished_log_counts as c using (
+                 select x.tableoid as o, x.ctid as r from ripresa.finished_log_counts as x
+                 where x.task_id = any (v_clear) for update skip locked) as k
+               where c.tableoid = k.o and c.ctid = k.r returning c.task_id)
+    select array(select distinct d.task_id from d) into v_more;
+    v_hit := v_hit || v_more;
+  end if;
+  -- The tasks with nothing left that names them; the side tables follow the rows the deletes
+  -- returned, so a row the guard (finished_retention_guard, 500_waits.sql) keeps keeps them too.
+  with gone as (
+    select f.id from unnest(v_clear) as f(id)
+    where (select 1 from ripresa.stream_heads as h where h.task_id = f.id) is null
+      and (select 1 from ripresa.logs as g where g.task_id = f.id limit 1) is null
+      and (select 1 from ripresa.log_counts as n where n.task_id = f.id) is null
+      and (select 1 from ripresa.finished_stream_heads as h where h.task_id = f.id limit 1) is null
+      and (select 1 from ripresa.finished_logs as g where g.task_id = f.id limit 1) is null
+      and (select 1 from ripresa.finished_log_counts as n where n.task_id = f.id limit 1) is null
   ), bucketed as (
     delete from ripresa.finished as f where f.id = any (array(select g.id from gone as g))
     returning f.id, f.queue, f.idempotency_key, f.finished_at, f.expire_at, f.bucket
@@ -202,6 +327,12 @@ begin
   where o.ctid = any (array(
     select x.ctid from unnest(v_buckets, v_gone) as u(b, i)
     cross join lateral (select o2.ctid from ripresa.budget_owners as o2 where o2.bucket = u.b and o2.task_id = u.i offset 0) as x));
+  -- E22's budgets the deleted tasks owned (task, and tree for a root: 340_budgets.sql), with their
+  -- pins above, each a probe of budgets_owner; key budgets are shared and stay. A root goes only
+  -- after its descendants (the keep rule), so no hold names a tree budget deleted here.
+  delete from ripresa.budgets as b
+  where b.id = any (array(select x.id from unnest(v_gone) as g(id)
+                          cross join lateral (select x.id from ripresa.budgets as x where x.owner = g.id offset 0) as x));
   -- The mark (B4-R3): a task whose history went in part and whose row stays.
   v_hit := array(select distinct h from unnest(v_hit) as h where h <> all (v_gone));
   if cardinality(v_hit) > 0 then

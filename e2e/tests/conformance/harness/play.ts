@@ -872,6 +872,13 @@ export function checkExpectations(scenario: Scenario, actual: JsonObject): strin
         Object.entries(want as JsonObject).every(([k, v]) => canonical(untag(v)) === canonical(got[i]![k] ?? null)));
       if (!ok) say('ledger', expected.ledger, got);
     }
+    if (Array.isArray(expected.budgets)) {
+      // E22: the task's own budgets, by scope and unit, each matching the fields given.
+      const got = (h.budgets as JsonObject[] | undefined) ?? [];
+      const ok = got.length === expected.budgets.length && expected.budgets.every((want, i) =>
+        Object.entries(want as JsonObject).every(([k, v]) => canonical(untag(v)) === canonical(got[i]![k] ?? null)));
+      if (!ok) say('budgets', expected.budgets, got);
+    }
     if (isObject(expected.effects ?? null)) {
       const got = (h.effects as JsonObject[] | undefined) ?? [];
       for (const [step, count] of Object.entries(expected.effects as JsonObject)) {

@@ -372,7 +372,10 @@ function scratchDb(host: string, port: number, name: string): TestDb & { quiet()
       clients.push(client);
       return client;
     },
-    quiet: () => {
+    keep: () => {
+      throw new Error("a scratch server's database goes with its server: it can't be kept");
+      },
+      quiet: () => {
       if (quieted) return;
       quieted = true;
       for (const client of pooled) silence(client);
