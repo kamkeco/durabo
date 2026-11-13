@@ -140,11 +140,12 @@ test.describe('python sdk: leases', () => {
     const id = await enqueue(db, 'fencing', 'slow', { step_secs: 4, body: 'async', record_cancel: true });
     await waitForEffect(fx, id, 's2', { phase: 'start', attempt: 1 });
 
-    // Hold the task row: every renew blocks on it (and times out), the way it would hang on a
-    // partitioned network. Reads aren't blocked, so the last lease the engine granted is visible.
+    // Hold the lease row: every renew blocks on it (and times out), the way it would hang on a
+    // partitioned network. (A held task row no longer would: renew answers busy for it, below.)
+    // Reads aren't blocked, so the last lease the engine granted is visible.
     const blocker = await db.session();
     await blocker.query('begin');
-    await blocker.query('select 1 from ripresa.tasks where id = $1 for update', [id]);
+    await blocker.query('select 1 from ripresa.leases where task_id = $1 for update', [id]);
     const { rows } = await blocker.query<{ expires_at: Date }>('select expires_at from ripresa.leases where task_id = $1', [id]);
     const expiresAt = rows[0]?.expires_at;
     if (!expiresAt) throw new Error('no lease row');
@@ -159,6 +160,26 @@ test.describe('python sdk: leases', () => {
     await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('succeeded');
     expect(await fxSummary(fx, id)).toEqual({ ...RESUMED, 's2/cancelled@1': 1 });
     expect(await taskRow(db, id)).toMatchObject({ failures: 0, losses: 1, result: { ok: true, epoch: 2 } });
+  });
+
+  test('a task row another transaction holds: renew answers busy, the worker keeps its lease, asks again and the step runs on (E03)', { timeout: 90_000 }, async ({ db, fx, python }) => {
+    // A 6 s lease: renewals every 2 s, the local deadline 4 s after the last successful one, and
+    // a busy lease asked for again within 0.5 s.
+    const worker = await python.worker(['--queues', 'fencing', '--lease', '6', '--concurrency', '1', '--poll', '0.2']);
+    const id = await enqueue(db, 'fencing', 'slow', { step_secs: 6, body: 'async', record_cancel: true });
+    await waitForEffect(fx, id, 's2', { phase: 'start', attempt: 1 });
+
+    // Hold the task row (as a child's final transition or a send does) until a renewal meets it.
+    const blocker = await db.session();
+    await blocker.query('begin');
+    await blocker.query('select 1 from ripresa.tasks where id = $1 for no key update', [id]);
+    await worker.waitForLine(new RegExp(`the lease of task ${id} is busy`), { timeoutMs: 10_000 });
+    await blocker.query('rollback');
+
+    await expect.poll(() => taskState(db, id), { timeout: 30_000 }).toBe('succeeded');
+    expect(await fxSummary(fx, id)).toEqual({ 's1/done@1': 1, 's2/start@1': 1, 's2/end@1': 1, 's3/done@1': 1 });
+    expect(await taskRow(db, id)).toMatchObject({ failures: 0, losses: 0, result: { ok: true, epoch: 1 } });
+    expect(worker.output()).not.toMatch(/lost the lease|lease not renewed|lease renewal failed/);
   });
 
   test('SIGSTOP past the lease, then SIGCONT: the paused worker writes nothing after the takeover', { timeout: 90_000 }, async ({ db, fx, python }) => {

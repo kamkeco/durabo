@@ -91,6 +91,7 @@ checks=(
   "LeaseFencingSnapshots   LeaseFencing pass"
   "LeaseFencingSnapshots   LeaseFencing reach:NeverStaleSnapshotLocked"
   "LeaseFencingSnapshotRead LeaseFencing ExpiredCallsFail"
+  "LeaseFencingChargeLoss  LeaseFencing FailuresCountOnlyFailures"
   "WaitMailbox             WaitMailbox  pass"
   "WaitMailbox             WaitMailbox  reach:NeverWokenByMessage"
   "WaitMailbox             WaitMailbox  reach:NeverReceivedAtOnce"

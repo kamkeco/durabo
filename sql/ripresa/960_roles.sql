@@ -144,7 +144,7 @@ from (values
   ('observer,administrator', 'list_workers(boolean,integer,jsonb,integer)'),
   ('observer,administrator', 'list_schedules(text,integer)'),
   ('observer,administrator', 'ready_versions(integer,integer,jsonb)'),
-  ('observer,administrator', 'maintenance_lag()'),
+  ('observer,administrator', 'maintenance_lag(integer)'),
   ('observer,administrator', 'schema_migrations(integer,integer)'),
   ('observer,administrator', 'worker_health(integer,integer,integer)'),
   -- E18 (observability): the scrape and the demand read are an observer's (decided).

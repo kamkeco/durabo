@@ -192,7 +192,8 @@ returns table (
   default_retry jsonb, default_lease_ms int, created_at timestamptz, updated_at timestamptz,
   max_running int, max_running_per_key int, keep_slots boolean, keep_slots_per_key boolean,
   max_outstanding bigint, default_max_losses int, rate_limit int, rate_interval_ms int, rate_burst int,
-  rate_limit_per_key int, rate_interval_ms_per_key int, rate_burst_per_key int)
+  rate_limit_per_key int, rate_interval_ms_per_key int, rate_burst_per_key int,
+  max_task_messages int, max_task_children int)
 language plpgsql security definer
 set search_path = pg_catalog, ripresa, pg_temp
 as $$
@@ -209,6 +210,8 @@ declare
   v_lease int;
   v_keep boolean;
   v_keep_key boolean;
+  v_task_messages int;
+  v_task_children int;
   v_old ripresa.queues;
   v_new ripresa.queues;
   v_changes text[];
@@ -218,7 +221,8 @@ begin
     array['paused', 'retention_ms', 'default_max_attempts', 'default_retry', 'default_lease_ms',
           'max_running', 'max_running_per_key', 'keep_slots', 'keep_slots_per_key', 'max_outstanding',
           'default_max_losses', 'rate_limit', 'rate_interval_ms', 'rate_burst',
-          'rate_limit_per_key', 'rate_interval_ms_per_key', 'rate_burst_per_key']);
+          'rate_limit_per_key', 'rate_interval_ms_per_key', 'rate_burst_per_key',
+          'max_task_messages', 'max_task_children']);
   perform ripresa.flow_rate_options(v_opts, '');
   perform ripresa.flow_rate_options(v_opts, '_per_key');
   v := ripresa.opt(v_opts, 'keep_slots');
@@ -256,6 +260,22 @@ begin
   v := ripresa.opt(v_opts, 'default_lease_ms');
   if v is not null then
     v_lease := ripresa.json_int('options.default_lease_ms', v, 1000, 3600000);
+  end if;
+  -- E06's per-task bounds (500_waits.sql): unconsumed messages and children that aren't final.
+  -- send and spawn read them without a lock, so a change applies from their next call.
+  -- Never removed: JSON null is refused, as a value out of range is.
+  if jsonb_typeof(v_opts -> 'max_task_messages') = 'null' or jsonb_typeof(v_opts -> 'max_task_children') = 'null' then
+    perform ripresa.invalid(case when jsonb_typeof(v_opts -> 'max_task_messages') = 'null'
+                                 then 'options.max_task_messages' else 'options.max_task_children' end,
+      'must be an integer from 1 to 1000000 (a per-task bound can''t be removed)');
+  end if;
+  v := ripresa.opt(v_opts, 'max_task_messages');
+  if v is not null then
+    v_task_messages := ripresa.json_int('options.max_task_messages', v, 1, 1000000);
+  end if;
+  v := ripresa.opt(v_opts, 'max_task_children');
+  if v is not null then
+    v_task_children := ripresa.json_int('options.max_task_children', v, 1, 1000000);
   end if;
   -- The per-key settings change from the queue as this transaction sees it (none: the defaults).
   -- Seen from a snapshot another put_queue has changed since, the call raises 40001 at the row's
@@ -297,6 +317,8 @@ begin
     keep_slots = coalesce(v_keep, q.keep_slots),
     keep_slots_per_key = coalesce(v_keep_key, q.keep_slots_per_key),
     max_outstanding = ripresa.limit_option(v_opts, 'max_outstanding', q.max_outstanding, 1, 1000000000),
+    max_task_messages = coalesce(v_task_messages, q.max_task_messages),
+    max_task_children = coalesce(v_task_children, q.max_task_children),
     updated_at = v_now
   where q.name = p_name
   returning q.* into v_new;
@@ -310,6 +332,6 @@ begin
            q.rate_limit, coalesce(q.rate_interval_ms, case when q.rate_limit is not null then 1000 end),
            coalesce(q.rate_burst, q.rate_limit), q.rate_limit_per_key,
            coalesce(q.rate_interval_ms_per_key, case when q.rate_limit_per_key is not null then 1000 end),
-           coalesce(q.rate_burst_per_key, q.rate_limit_per_key)
+           coalesce(q.rate_burst_per_key, q.rate_limit_per_key), q.max_task_messages, q.max_task_children
     from ripresa.queues as q where q.name = p_name;
 end $$;

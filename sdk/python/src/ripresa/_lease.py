@@ -83,6 +83,8 @@ SUSPEND_GRACE_S = 1.0
 
 _TICK_S = 0.05
 _REDELIVER_S = 0.1
+BUSY_RETRY_S = 0.5
+"""At most this long after a renew that answered ``busy`` for a lease, the renewer asks again."""
 
 wlog = log.getChild("worker")
 
@@ -520,9 +522,11 @@ class Keeper:
             if failures:
                 Lease.log_all(leases, logging.WARNING, "lease renewal recovered after %d failed attempts", failures)
                 failures = 0
-            self._apply(leases, rows, sent)
+            busy = self._apply(leases, rows, sent)
             self._rearm(wait=False)  # the backstop moves on with the deadlines
-            next_at = sent + self._interval
+            # A busy lease is asked for again soon, within the cadence: the row's holder (a child's
+            # final transition, a send) usually commits within milliseconds.
+            next_at = sent + (min(self._interval / 4, BUSY_RETRY_S) if busy else self._interval)
 
     def _renew(self, leases: list[Lease]) -> tuple[list[dict[str, Any]], float]:
         """One renew call; also returns when it was sent, after any reconnection."""
@@ -543,8 +547,10 @@ class Keeper:
         finally:
             self._in_flight_since = None
 
-    def _apply(self, leases: list[Lease], rows: list[dict[str, Any]], sent: float) -> None:
+    def _apply(self, leases: list[Lease], rows: list[dict[str, Any]], sent: float) -> bool:
+        """Applies a renew's answers; returns whether any was ``busy``."""
         by_id = {lease.task_id: lease for lease in leases}
+        busy = False
         for row in rows:
             task_id = _uuid(row["task_id"])
             lease = by_id.get(task_id) if task_id is not None else None
@@ -553,6 +559,15 @@ class Keeper:
             status = row["status"]
             if status == "ok":
                 lease.renewed(sent)
+            elif status == "busy":
+                # Another transaction holds the task's row (renew never waits for it): not renewed,
+                # nothing changed. The lease is kept and asked for again soon (_renew_loop); the
+                # local deadline still counts from the last successful renewal.
+                busy = True
+                lease.log(
+                    20, "the lease of task %s is busy (another transaction holds its row); renewing it again",
+                    lease.task_id,
+                )  # fmt: skip
             elif status == "cancel_requested":
                 lease.renewed(sent)
                 if lease.mark("cancel_requested") and lease.take_abort():
@@ -561,6 +576,7 @@ class Keeper:
             elif (lease.mark("lost") or lease.reason == "lost") and lease.take_abort():
                 self._on_abort(lease)
                 lease.log(30, "lost the lease of task %s (epoch %d); aborting its handler", lease.task_id, lease.epoch)
+        return busy
 
     def _connection(self, leases: list[Lease]) -> psycopg.Connection[Any]:
         """The renewal connection, opened at the first renewal and after a failure. Each opening
