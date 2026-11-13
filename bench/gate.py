@@ -597,9 +597,7 @@ def budget_buffers(conn) -> tuple[float, float]:
         "select task_id, epoch, lease_token from ripresa_v1.claim(%s, 'other', %s::jsonb, 1, 600000)",
         (claims.WORKER, claims.CAPS),
     ).fetchone()
-    reserve = (
-        "select status from ripresa_v1.budget_reserve(%s, %s, %s, %s, '{\"tokens\": 100}'::jsonb, array['gate'])"
-    )
+    reserve = "select status from ripresa_v1.budget_reserve(%s, %s, %s, %s, '{\"tokens\": 100}'::jsonb, array['gate'])"
     reserved = call_buffers(conn, reserve, (*claimed, 0))
     assert conn.execute(reserve, (*claimed, 1)).fetchone()[0] == "reserved"
     settle = "select ripresa_v1.budget_settle(%s, %s, %s, 1, '{\"tokens\": 60}'::jsonb)"
