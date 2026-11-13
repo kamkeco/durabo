@@ -71,40 +71,39 @@ test('conformance audit: the exact repeat of a call whose reply was lost is allo
   };
   const clients: pg.Client[] = [];
   try {
-    await db.query("select ripresa_v1.enqueue('audit', 'job', '{}', '{}') from generate_series(1, 3)");
+    await db.query("select ripresa_v1.enqueue('audit', 'job', '{}', '{}') from generate_series(1, 2)");
     const first = await connect();
     clients.push(first);
-    const claim = await first.query<Claimed>(`select * from ripresa_v1.claim($1, 'audit', '[{"task": "job", "version": 1}]', 3, 30000)`, [WORKER]);
-    // renew locks its leases' tasks in descending id order (contract section 5): the highest one,
-    // which another session holds, keeps it waiting before it reaches the other two.
-    const [blocker, repeated, other] = claim.rows.filter((r) => r.task_id !== null).sort((a, b) => (a.task_id < b.task_id ? 1 : -1));
-    if (blocker === undefined || repeated === undefined || other === undefined) throw new Error(`expected 3 claims, got ${JSON.stringify(claim.rows)}`);
+    const claim = await first.query<Claimed>(`select * from ripresa_v1.claim($1, 'audit', '[{"task": "job", "version": 1}]', 2, 30000)`, [WORKER]);
+    const [repeated, other] = claim.rows.filter((r) => r.task_id !== null);
+    if (repeated === undefined || other === undefined) throw new Error(`expected 2 claims, got ${JSON.stringify(claim.rows)}`);
     const complete = (c: pg.Client, t: Claimed, result: string): Promise<{ rows: Array<{ status: string }> }> =>
       c.query<{ status: string }>('select ripresa_v1.complete($1, $2, $3, $4::jsonb) as status', [t.task_id, t.epoch, t.lease_token, result]);
-    const holder = await db.session();
-    await holder.query('begin');
-    await holder.query('select 1 from ripresa.tasks where id = $1 for update', [blocker.task_id]);
-    // A renewal of all three, sent first: it waits on the held row, as one in flight does.
+    // A renewal of both, sent first and held at the proxy, unsent: it reaches the engine after both
+    // completes commit, as one delayed in flight does. (A task row another transaction holds no longer
+    // keeps a renewal waiting: renew answers busy for it, S2.) Its lost tells the runner, though the
+    // call that ended each lease had its reply lost.
+    recording.holdCall('conformance-A', 'renew');
     const renewer = await connect();
     clients.push(renewer);
-    const leases = [blocker, repeated, other].map((t) => ({ task_id: t.task_id, epoch: Number(t.epoch), lease_token: t.lease_token }));
+    const leases = [repeated, other].map((t) => ({ task_id: t.task_id, epoch: Number(t.epoch), lease_token: t.lease_token }));
     const renewing = renewer.query<{ task_id: string; status: string }>('select * from ripresa_v1.renew($1, $2::jsonb, 30000)', [WORKER, JSON.stringify(leases)]);
     renewing.catch(() => undefined); // awaited below; a failure before then isn't unhandled
-    for (let i = 0; (await db.query("select 1 from pg_stat_activity where application_name = 'conformance-A' and wait_event_type = 'Lock'")).length === 0; i++) {
-      if (i > 500) throw new Error('the renewal never waited on the held row');
+    for (let i = 0; !recording.holding('conformance-A'); i++) {
+      if (i > 500) throw new Error('the renewal never reached the proxy');
       await new Promise((r) => setTimeout(r, 10));
     }
-    // Each other task's complete commits meanwhile, and its reply is lost with the connection.
+    // Each task's complete commits meanwhile, and its reply is lost with the connection.
     for (const t of [repeated, other]) {
       const c = await connect();
       clients.push(c);
       recording.loseReply('conformance-A', 'complete');
       await complete(c, t, '{"done": true}').catch(() => undefined);
     }
-    // The held row goes; the renewal is answered lost for the two completed leases: the runner is told.
-    await holder.query('commit');
+    // The renewal goes on, and is answered lost for the two completed leases: the runner is told.
+    expect(recording.releaseCalls('conformance-A', 'renew')).toBe(1);
     const renewed = new Map((await renewing).rows.map((r) => [r.task_id, r.status]));
-    expect([renewed.get(blocker.task_id), renewed.get(repeated.task_id), renewed.get(other.task_id)]).toEqual(['ok', 'lost', 'lost']);
+    expect([renewed.get(repeated.task_id), renewed.get(other.task_id)]).toEqual(['lost', 'lost']);
     // Then the exact repeat for one (its recorded answer, ok), and, past TS-4's grace, another call for the other.
     const again = await connect();
     clients.push(again);
@@ -113,7 +112,7 @@ test('conformance audit: the exact repeat of a call whose reply was lost is allo
     expect((await complete(again, other, '{"done": false}')).rows[0]!.status).toBe('lease_lost');
 
     const signatures = await loadSignatures(await db.session());
-    const problems = auditCalls(recording.calls, signatures, new Map([[blocker.task_id, 'blocker'], [repeated.task_id, 'repeated'], [other.task_id, 'other']]));
+    const problems = auditCalls(recording.calls, signatures, new Map([[repeated.task_id, 'repeated'], [other.task_id, 'other']]));
     expect(problems).toEqual([expect.stringMatching(/^complete sent for other@1 after the runner was told the attempt had ended \(renew answered lost\), \d+ ms after it was told, past the 1000 ms grace/)]);
   } finally {
     for (const c of clients) await c.end().catch(() => {});

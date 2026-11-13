@@ -461,12 +461,13 @@ export function auditCalls(
           if (tokens.get(String(l.lease_token)) !== lease) out.push(`renew sent ${lease} with a token no claim returned for it`);
           sent.set(String(l.task_id), lease);
         }
-        // A lease the renewal answered lost has ended, and the runner was told so (review F6).
+        // A lease the renewal answered lost has ended, and the runner was told so (review F6), also
+        // when the call that ended it had its reply lost: the renewal's answer is what tells it then.
         if (call.done && call.rolledBack !== true && result !== undefined) {
           const [id, st] = ['task_id', 'status'].map((c) => result.columns.indexOf(c));
           for (const row of result.rows) {
             const lease = sent.get(row[id!] ?? '');
-            if (lease !== undefined && row[st!] === 'lost' && !ended.has(lease)) ended.set(lease, call);
+            if (lease !== undefined && row[st!] === 'lost' && (!ended.has(lease) || ended.get(lease)!.replyLost === true)) ended.set(lease, call);
           }
         }
         continue;
