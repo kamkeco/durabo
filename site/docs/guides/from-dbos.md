@@ -1,28 +1,30 @@
 # Moving from DBOS
 
-[DBOS Transact](https://github.com/dbos-inc/dbos-transact-py) and Ripresa both make Python durable
+[DBOS Transact](https://github.com/dbos-inc/dbos-transact-py) and Durabo both make Python durable
 on PostgreSQL alone: workflows made of steps, whose results are recorded, with queues, messages,
 sleeps and transactions that commit with their step. The decorated functions move nearly as they
 are. What changes is where they run: a DBOS workflow runs in the process that calls it, and a
-Ripresa task runs on whichever worker claims it, so a crashed process's work is taken over by any
+Durabo task runs on whichever worker claims it, so a crashed process's work is taken over by any
 other worker once its lease runs out, with nothing to configure.
 
-This page maps DBOS's concepts and API to Ripresa's, says what's stricter, and then moves one real
-DBOS application, the starter app `dbos init` makes from DBOS's repository, to Ripresa. The moved
+This page maps DBOS's concepts and API to Durabo's, says what's stricter, and then moves one real
+DBOS application, the starter app `dbos init` makes from DBOS's repository, to Durabo. The moved
 application is tested: its test kills its process in both halves of a transaction and checks each
 greeting was counted once ([`migrate-dbos.e2e.ts`](../../../e2e/tests/docs/migrate-dbos.e2e.ts)).
+Durabo's Python package, environment variables, CLI and SQL schemas still carry its former name,
+`ripresa`.
 
 ## Move new work, not live workflows
 
-Don't convert workflows in flight: Ripresa can't read DBOS's system database. Install Ripresa's
+Don't convert workflows in flight: Durabo can't read DBOS's system database. Install Durabo's
 engine (its own schemas, `ripresa` and `ripresa_v1`, in your application's database or another),
-port one workflow, start Ripresa workers for it, and send new work there. Keep the DBOS process
+port one workflow, start Durabo workers for it, and send new work there. Keep the DBOS process
 running, or launching on restart, until its last workflow of that kind is final: DBOS recovers a
 process's pending workflows when it launches. Then remove the DBOS code.
 
 ## What maps to what
 
-| DBOS | Ripresa | Notes |
+| DBOS | Durabo | Notes |
 |---|---|---|
 | `DBOS(config=...)`, `DBOS.launch()`, `system_database_url` | `ripresa.App()`, `RIPRESA_DSN`, `app.worker(...).run()` | The worker claims and runs tasks; producers only need the App |
 | `@DBOS.workflow()` | `@app.task("name", queue=...)` | A task has a name and a queue; its handler takes the context first |
@@ -45,20 +47,20 @@ process's pending workflows when it launches. Then remove the DBOS code.
 ## What's stricter
 
 **Any worker recovers.** A DBOS workflow is recovered when a process with its executor ID launches
-again. A Ripresa task's lease expires 30 seconds (the worker's `lease=`) after its worker stopped
+again. A Durabo task's lease expires 30 seconds (the worker's `lease=`) after its worker stopped
 renewing it, and the next `tick` makes it ready for any worker. While the lease holds, nobody else
 can run the task, and once it's gone, the old attempt can't write: every checkpoint and transition
 is checked against the attempt's epoch and lease under the task's row lock (`LeaseLost`).
 
 **Effects outside the database.** A step that calls an API can run twice: the worker can die after
-the call, before the step's result is recorded. DBOS's advice and Ripresa's are the same, an
-idempotency key; Ripresa gives each step one that's stable across attempts,
+the call, before the step's result is recorded. DBOS's advice and Durabo's are the same, an
+idempotency key; Durabo gives each step one that's stable across attempts,
 `ctx.idempotency_key(name)`, and a fencing token, `ctx.fencing_token`, for an API that keeps the
 highest epoch it has seen.
 
 **Transactions share the engine's database.** A transactional step commits its SQL with the step's
 record, so it runs on the database the engine is installed in. DBOS keeps the application's tables
-(the datasource) and its system database apart; in Ripresa, keep your tables in a schema of their
+(the datasource) and its system database apart; in Durabo, keep your tables in a schema of their
 own in the engine's database, or use a plain step and an idempotency key for another database.
 
 **Replay determinism.** Every durable call (step, transaction, sleep, receive, spawn, wait) is
@@ -72,7 +74,7 @@ queue's `retention_ms` has passed (7 days by default): plan reads of old results
 ## Running it
 
 - **The engine** is SQL in the database: `python -m ripresa migrate` installs it, or migrates it to
-  the bundle the SDK ships, as the owner of Ripresa's schemas. Running it again does nothing.
+  the bundle the SDK ships, as the owner of Durabo's schemas. Running it again does nothing.
 - **The tick** promotes due tasks, reaps lost leases, wakes timed-out waits and runs retention. Idle
   workers call it; nothing else needs to run.
 - **Workers** run your tasks, in your process or in processes of their own: as many as you like, on
@@ -113,11 +115,11 @@ def insert_greeting(name: str) -> str:
     return greeting
 ```
 
-Moved to Ripresa, as `main.py`. One process serves the routes and runs the worker, as DBOS's does;
+Moved to Durabo, as `main.py`. One process serves the routes and runs the worker, as DBOS's does;
 the routes use the standard library's HTTP server here, and FastAPI's would call the same two lines.
 
 ```{.python title="main.py" data-test="main"}
-"""DBOS's starter app (dbos init's dbos-db-starter template), moved to Ripresa.
+"""DBOS's starter app (dbos init's dbos-db-starter template), moved to Durabo.
 
 It displays greetings to visitors and keeps track of how many times visitors have been greeted.
 """
@@ -153,9 +155,9 @@ def insert_greeting(conn: psycopg.Connection, name: str) -> str:
 
 README = """<!DOCTYPE html>
 <html lang="en">
-<head><title>Welcome to Ripresa!</title></head>
+<head><title>Welcome to Durabo!</title></head>
 <body>
-<h1>Welcome to Ripresa!</h1>
+<h1>Welcome to Durabo!</h1>
 <p>Visit the route <code>/greeting/{name}</code> to be greeted!<br>
 For example, visit <a href="/greeting/ripresa">/greeting/ripresa</a>.<br>
 The counter increments with each page visit.</p>
@@ -204,7 +206,7 @@ What changed:
 also installs the engine:
 
 ```{.python title="migrate.py" data-test="migrate"}
-"""dbos migrate's job, moved to Ripresa: the engine, then the template's dbos_hello table."""
+"""dbos migrate's job, moved to Durabo: the engine, then the template's dbos_hello table."""
 
 import os
 
@@ -255,12 +257,12 @@ def process_tasks(tasks):
     return [handle.get_result() for handle in task_handles]
 ```
 
-In Ripresa, each piece of work is a child task on the queue, and the parent waits for them all
+In Durabo, each piece of work is a child task on the queue, and the parent waits for them all
 without holding a worker. Saved as `fanout.py` and run as `python fanout.py a b c`, it runs a worker
 in its own process, as DBOS does, and prints the results:
 
 ```{.python title="fanout.py" data-test="fanout"}
-"""DBOS's durable queue example, moved to Ripresa: fan out to a queue, then fan in."""
+"""DBOS's durable queue example, moved to Durabo: fan out to a queue, then fan in."""
 
 import asyncio
 import sys

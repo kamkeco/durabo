@@ -1,32 +1,33 @@
 # Moving from Absurd
 
-[Absurd](https://github.com/earendil-works/absurd) is Ripresa's closest relative: durable tasks on
+[Absurd](https://github.com/earendil-works/absurd) is Durabo's closest relative: durable tasks on
 plain PostgreSQL, made of steps whose results are checkpoints, with sleeps and events, and nothing to
 run beside the database but your workers. Most of a task moves line for line. What changes is what
 the engine guarantees around it: a worker that lost its lease can't write anymore, a replay must
 make the same calls in the same order, and a message goes to a task rather than to a name.
 
-This page maps Absurd's concepts to Ripresa's, says what's stricter, and then moves one real Absurd
-application, the Python quickstart from Absurd's repository, to Ripresa. The moved application is
+This page maps Absurd's concepts to Durabo's, says what's stricter, and then moves one real Absurd
+application, the Python quickstart from Absurd's repository, to Durabo. The moved application is
 tested: its test runs it end to end and kills its worker in the middle of the task
-([`migrate-absurd.e2e.ts`](../../../e2e/tests/docs/migrate-absurd.e2e.ts)).
+([`migrate-absurd.e2e.ts`](../../../e2e/tests/docs/migrate-absurd.e2e.ts)). Durabo's Python
+package, environment variables, CLI and SQL schemas still carry its former name, `ripresa`.
 
 ## Move new work, not live tasks
 
-Don't convert tasks in flight. Ripresa can't read Absurd's checkpoints, and a half-run task is
+Don't convert tasks in flight. Durabo can't read Absurd's checkpoints, and a half-run task is
 safest finished by the code that started it. Instead:
 
-1. Install Ripresa's engine beside Absurd's, in the same database or another one: it lives in its
+1. Install Durabo's engine beside Absurd's, in the same database or another one: it lives in its
    own schemas (`ripresa`, `ripresa_v1`), so the two don't meet.
-2. Port one task type, and deploy Ripresa workers for it.
-3. Point the producers of that task type at Ripresa: from then on, new tasks start there.
+2. Port one task type, and deploy Durabo workers for it.
+3. Point the producers of that task type at Durabo: from then on, new tasks start there.
 4. Keep Absurd's workers running until that task type's last Absurd task is final, then stop them.
 
 One task type at a time, the two systems run side by side for as long as the longest task lasts.
 
 ## What maps to what
 
-| Absurd | Ripresa | Notes |
+| Absurd | Durabo | Notes |
 |---|---|---|
 | `Absurd(queue_name=...)`, `ABSURD_DATABASE_URL` | `ripresa.App()`, `RIPRESA_DSN` | A task names its queue when it's defined (`@app.task(..., queue=...)`) |
 | `@app.register_task("name")`, `handler(params, ctx)` | `@app.task("name")`, `handler(ctx, payload)` | The context comes first; the payload is decoded into the handler's type |
@@ -58,7 +59,7 @@ give it `ctx.idempotency_key(name)`, the key to pass to an API that deduplicates
 `ctx.fencing_token` for one that keeps the highest epoch it has seen.
 
 **Replay determinism.** Absurd looks a checkpoint up by its step's name (a repeated name gets a
-counter), so a replay may call steps in another order. Ripresa numbers every durable call in program
+counter), so a replay may call steps in another order. Durabo numbers every durable call in program
 order: a step, a sleep, a receive, a spawn. A replay that meets another call at a number, or that
 returns while the history holds calls it didn't make, has diverged, and the task is quarantined for
 an operator instead of running on with the wrong checkpoints. Code outside steps runs on every
@@ -66,7 +67,7 @@ replay, as in Absurd, and must make the same calls each time: read the clock, ra
 outside world inside steps.
 
 **Messages, not events.** An Absurd event is a latch on its queue: the first emit of a name wins,
-and every task that awaits that name, now or later, gets its payload. A Ripresa message is sent to
+and every task that awaits that name, now or later, gets its payload. A Durabo message is sent to
 one task, by its id or by the idempotency key it was enqueued with, and taken by one `receive`:
 messages queue in the task's mailbox, and each is taken once, in order. A message sent before the
 task receives waits for it, as an event emitted early does. To tell several tasks, send to each.
@@ -82,7 +83,7 @@ cleanup to schedule. The history of a finished task, its checkpoints included, g
 
 - **The engine** is SQL in the database, like Absurd's. `python -m ripresa migrate` installs it in a
   database that doesn't have it, or migrates it to the bundle the SDK ships; run it as the owner of
-  Ripresa's schemas, before the workers start. Running it again does nothing.
+  Durabo's schemas, before the workers start. Running it again does nothing.
 - **The tick.** Promoting due tasks, reaping lost leases, waking timed-out waits, retention: one
   call, `ripresa_v1.tick()`, which idle workers make on their own. Nothing else needs to run.
 - **Workers** claim in batches, are woken by the enqueue that gives them work (PostgreSQL's
@@ -121,10 +122,10 @@ def provision_user(params, ctx):
         raise RuntimeError("temporary email provider outage")
 ```
 
-Moved to Ripresa, as `worker.py`:
+Moved to Durabo, as `worker.py`:
 
 ```{.python title="worker.py" data-test="worker"}
-"""Absurd's quickstart worker (sdks/python/examples/quickstart/worker.py), moved to Ripresa."""
+"""Absurd's quickstart worker (sdks/python/examples/quickstart/worker.py), moved to Durabo."""
 
 import asyncio
 from datetime import datetime, timezone
@@ -200,7 +201,7 @@ twice for one user, it finds the task the first run made instead of making anoth
 `client.py`:
 
 ```{.python title="client.py" data-test="client"}
-"""Absurd's quickstart client (sdks/python/examples/quickstart/client.py), moved to Ripresa."""
+"""Absurd's quickstart client (sdks/python/examples/quickstart/client.py), moved to Durabo."""
 
 import sys
 
@@ -231,10 +232,10 @@ absurdctl emit-event --queue default user-activated:alice \
   -P activated_at=2026-04-02T12:00:00Z
 ```
 
-Ripresa sends the message to the task that holds the user's key. Save this as `activate.py`:
+Durabo sends the message to the task that holds the user's key. Save this as `activate.py`:
 
 ```{.python title="activate.py" data-test="activate"}
-"""Wakes the provisioning task: absurdctl emit-event's job, moved to Ripresa."""
+"""Wakes the provisioning task: absurdctl emit-event's job, moved to Durabo."""
 
 import sys
 from datetime import datetime, timezone

@@ -13,6 +13,8 @@ guarantee and every exception, each guarantee with the test that proves it.
 
 - **[Python quickstart](get-started/quickstart.md):** from nothing to a killed worker's workflow
   finishing on another worker, in about ten minutes.
+- **Guides:** [moving from Absurd](guides/from-absurd.md) and [moving from DBOS](guides/from-dbos.md),
+  each tested by moving one of that library's own example applications.
 - **Reference:** the [Python API](reference/python.md), generated from the SDK's docstrings; the
   [command-line interface](reference/cli.md); the [SQL protocol](reference/spec/sql-protocol.md)
   every SDK speaks; and the specification it rests on.
