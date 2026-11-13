@@ -37,7 +37,7 @@ from . import _faults
 from ._clock import pool_check, pool_check_sync
 from ._codec import debug_values as codec_debug
 from ._codec import decode
-from ._conn import SDK_NAME, SDK_VERSION, Limits, connect_kwargs, log
+from ._conn import SDK_NAME, SDK_VERSION, SESSION_SETTINGS, Limits, check_session, connect_kwargs, log
 from ._context import Context, SyncContext
 from ._dberrors import answerless, call_async, unanswered
 from ._errors import (
@@ -390,6 +390,14 @@ class Worker:
         previous_signals: dict[signal.Signals, Any] = {}
         try:
             check_protocol((await self.fetch(PROTOCOL_RANGE, ()))[0])
+            # What the sessions run with, whatever dropped the startup options (a transaction
+            # pooler): READ COMMITTED and timeouts within a third of the lease, or no start.
+            check_session(
+                (await self.fetch(SESSION_SETTINGS, ()))[0],
+                Limits.for_lease(self.lease_ms),
+                self.lease_ms // 3,
+                "worker",
+            )
             info = {"queues": self.queues, "capabilities": self._caps, "sdk": f"{SDK_NAME}/{SDK_VERSION}",
                     "host": socket.gethostname(), "pid": os.getpid()}  # fmt: skip
             await self.fetch(REGISTER_WORKER, (self.worker_id, Jsonb(info)))
