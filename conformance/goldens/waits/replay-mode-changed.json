@@ -8,7 +8,7 @@
       "losses": 0,
       "payload": null,
       "result": null,
-      "error": {"type":"nondeterminism"},
+      "error": {"recorded":{"kind":"wait","name":"wait"},"replayed":{"kind":"wait","name":"wait"},"seq":1,"type":"nondeterminism"},
       "transitions": [
         "enqueued ready",
         "ready → running (attempt 1)",
@@ -19,7 +19,7 @@
       ],
       "attempts": [
         {"attempt":1,"outcome":"waiting"},
-        {"attempt":2,"outcome":"quarantined","error":{"type":"nondeterminism"}}
+        {"attempt":2,"outcome":"quarantined","error":{"recorded":{"kind":"wait","name":"wait"},"replayed":{"kind":"wait","name":"wait"},"seq":1,"type":"nondeterminism"}}
       ],
       "checkpoints": [
         {"seq":0,"kind":"spawn","name":"c1","value":{"created":true,"task_id":"t1/c1"},"attempt":1},
@@ -38,7 +38,7 @@
         {"call":"wait_tasks","lease":"t1@1","args":{"children":["t1/c1"],"mode":"all","name":"wait","options":{},"seq":1},"result":"waiting"},
         {"call":"claim","args":{"queue":"q"},"result":"t1@2"},
         {"call":"checkpoints"},
-        {"call":"quarantine","lease":"t1@2","args":{"reason":{"type":"nondeterminism"}},"result":"quarantined"}
+        {"call":"quarantine","lease":"t1@2","args":{"reason":{"recorded":{"kind":"wait","name":"wait"},"replayed":{"kind":"wait","name":"wait"},"seq":1,"type":"nondeterminism"}},"result":"quarantined"}
       ]
     },
     "t1/c1": {

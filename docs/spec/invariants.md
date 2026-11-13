@@ -340,7 +340,7 @@ The catalog inlines `sleeps` into each query. A malformed stored sleep is a viol
 
 **Kind.** State; step for monotonicity.
 
-**SQL check**, assuming the task's audit rows are retained (as every check assumes of retention):
+**SQL check** (it reads no audit row: every reset is on the task, `reset_epoch`):
 
 ```sql {data-test="i5"}
 -- Attempt epochs are not exactly 1..epoch.

@@ -8,7 +8,7 @@
       "losses": 0,
       "payload": null,
       "result": null,
-      "error": {"type":"nondeterminism"},
+      "error": {"recorded":{"kind":"receive","name":"news"},"replayed":{"kind":"receive","name":"news"},"seq":0,"type":"nondeterminism"},
       "transitions": [
         "enqueued ready",
         "ready → running (attempt 1)",
@@ -19,7 +19,7 @@
       ],
       "attempts": [
         {"attempt":1,"outcome":"waiting"},
-        {"attempt":2,"outcome":"quarantined","error":{"type":"nondeterminism"}}
+        {"attempt":2,"outcome":"quarantined","error":{"recorded":{"kind":"receive","name":"news"},"replayed":{"kind":"receive","name":"news"},"seq":0,"type":"nondeterminism"}}
       ],
       "checkpoints": [
         {"seq":0,"kind":"receive","name":"news","value":{"outcome":"timeout"},"attempt":1,"written_by":"resolver"}
@@ -33,7 +33,7 @@
         {"call":"receive","lease":"t1@1","args":{"name":"news","seq":0,"timeout_ms":1000,"topic":"news"},"result":"waiting"},
         {"call":"claim","args":{"queue":"q"},"result":"t1@2"},
         {"call":"checkpoints"},
-        {"call":"quarantine","lease":"t1@2","args":{"reason":{"type":"nondeterminism"}},"result":"quarantined"}
+        {"call":"quarantine","lease":"t1@2","args":{"reason":{"recorded":{"kind":"receive","name":"news"},"replayed":{"kind":"receive","name":"news"},"seq":0,"type":"nondeterminism"}},"result":"quarantined"}
       ]
     }
   }

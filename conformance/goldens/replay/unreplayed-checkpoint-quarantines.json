@@ -8,7 +8,7 @@
       "losses": 0,
       "payload": null,
       "result": null,
-      "error": {"type":"nondeterminism"},
+      "error": {"recorded":{"kind":"step","name":"reserve"},"replayed":{"kind":"return"},"seq":0,"type":"nondeterminism"},
       "transitions": [
         "enqueued ready",
         "ready → running (attempt 1)",
@@ -18,7 +18,7 @@
       ],
       "attempts": [
         {"attempt":1,"outcome":"failed","error":{"message":"try again","type":"Flaky"}},
-        {"attempt":2,"outcome":"quarantined","error":{"type":"nondeterminism"}}
+        {"attempt":2,"outcome":"quarantined","error":{"recorded":{"kind":"step","name":"reserve"},"replayed":{"kind":"return"},"seq":0,"type":"nondeterminism"}}
       ],
       "checkpoints": [
         {"seq":0,"kind":"step","name":"reserve","value":{"ok":"s3cr3t-reserve"},"attempt":1}
@@ -35,7 +35,7 @@
         {"call":"fail","lease":"t1@1","args":{"error":{"message":"try again","type":"Flaky"},"retryable":true},"result":"retry_scheduled"},
         {"call":"claim","args":{"queue":"q"},"result":"t1@2"},
         {"call":"checkpoints"},
-        {"call":"quarantine","lease":"t1@2","args":{"reason":{"type":"nondeterminism"}},"result":"quarantined"}
+        {"call":"quarantine","lease":"t1@2","args":{"reason":{"recorded":{"kind":"step","name":"reserve"},"replayed":{"kind":"return"},"seq":0,"type":"nondeterminism"}},"result":"quarantined"}
       ]
     }
   }

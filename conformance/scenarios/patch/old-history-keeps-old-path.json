@@ -1,0 +1,37 @@
+{
+  "$schema": "../../schema/scenario.schema.json",
+  "format": 1,
+  "id": "patch/old-history-keeps-old-path",
+  "title": "a history recorded before a patch keeps the old path: the patch answers false where the history goes past it, and the old step replays from its record",
+  "description": "E11's SDK rule 3: attempt 1, the code before the deploy, records a and b and fails. Attempt 2's code has patched(\"p\") around b: at k = 1 the history holds a checkpoint (last_seq 1), so the answer is false, b replays without running (effect once), and nothing is recorded. A patch that took a seq would meet b's record at seq 2.",
+  "guarantees": ["versioning", "T2"],
+  "error_types": ["Flaky"],
+  "queues": { "q": {} },
+  "handlers": {
+    "job": [
+      { "op": "step", "name": "a", "returns": "a" },
+      { "op": "step", "name": "b", "returns": "b", "on_attempts": [1] },
+      { "op": "patch", "id": "p", "on_attempts": [2], "new": [{ "op": "step", "name": "b-new", "returns": "new" }], "old": [{ "op": "step", "name": "b", "returns": "b" }] },
+      { "op": "fail", "error": { "type": "Flaky", "message": "deployed meanwhile" }, "on_attempts": [1] },
+      { "op": "complete", "echo": "steps" }
+    ]
+  },
+  "tasks": { "t1": { "queue": "q", "task": "job", "payload": null, "options": { "retry": { "kind": "fixed", "delay_ms": 0 } } } },
+  "script": [
+    { "do": "start", "runner": "A" },
+    { "do": "enqueue", "task": "t1" },
+    { "do": "await_state", "task": "t1", "state": "succeeded" }
+  ],
+  "expect": {
+    "t1": {
+      "state": "succeeded",
+      "result": { "a": "a", "b": "b" },
+      "attempts": ["failed", "succeeded"],
+      "checkpoints": [
+        { "seq": 0, "kind": "step", "name": "a", "attempt": 1 },
+        { "seq": 1, "kind": "step", "name": "b", "attempt": 1 }
+      ],
+      "effects": { "a": 1, "b": 1, "b-new": 0 }
+    }
+  }
+}

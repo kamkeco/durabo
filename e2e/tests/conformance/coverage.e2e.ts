@@ -10,17 +10,17 @@ import { goldenPath } from './harness/golden.ts';
 import { canonical, isObject, type Json, type JsonObject, Num, parseJson } from './harness/json.ts';
 import { entryProblems } from './harness/known.ts';
 import { scenarioValues, SECRET_DIGITS } from './harness/logs.ts';
-import { CONFORMANCE, loadRunners, loadScenarios, plays, ROOT, type RunnerSpec, type Scenario, validate } from './harness/scenario.ts';
+import { API_NAMES, CONFORMANCE, flatInstructions, loadRunners, loadScenarios, missingApis, plays, ROOT, type RunnerSpec, type Scenario, validate } from './harness/scenario.ts';
 import { SDK_ERROR_TYPES, SECRET_MARKER } from './harness/trace.ts';
 
 /**
  * Guarantees this slice covers: the engine core's rows of the traceability table
  * (docs/spec/traceability.md, whose numbers coverage.md uses), and E14's topics.
  */
-const IN_SCOPE = ['T1', 'T2', 'T3', 'T4', 'T5', 'T6', 'T7', 'T8', 'T9', 'T10', 'T11', 'T12', 'T13', 'T14', 'T15', 'T16', 'T21', 'T22', 'T23', 'T25', 'T27', 'T28',
-  'codec', 'timeouts', 'retries', 'cancellation', 'shutdown', 'recovery'];
+const IN_SCOPE = ['T1', 'T2', 'T3', 'T4', 'T5', 'T6', 'T7', 'T8', 'T9', 'T10', 'T11', 'T12', 'T13', 'T14', 'T15', 'T16', 'T17', 'T18', 'T19', 'T20', 'T21', 'T22', 'T23', 'T25', 'T27', 'T28',
+  'codec', 'timeouts', 'retries', 'cancellation', 'shutdown', 'recovery', 'versioning'];
 /** Rows that wait for another epic or round, or have no runner behaviour at all. */
-const LATER = ['T17', 'T18', 'T19', 'T20', 'T24', 'T26'];
+const LATER = ['T24', 'T26'];
 
 interface Row {
   running: string[];
@@ -32,6 +32,7 @@ function coverageTable(): Map<string, Row> {
   const rows = new Map<string, Row>();
   const text = readFileSync(join(CONFORMANCE, 'coverage.md'), 'utf8');
   for (const line of text.split('\n')) {
+    if (line.startsWith('## ')) break; // the guarantees' table ends where the first section begins
     const m = /^\| (T[0-9]+|[a-z]+) \| [^|]+ \| (.*) \|$/.exec(line);
     if (m === null) continue;
     const [running, pending] = m[2]!.split('pending:');
@@ -45,8 +46,9 @@ test('conformance: the scenarios match the schema and the coverage table covers 
   // The schema checker isn't vacuous: it refuses a scenario with a missing field, an unknown key, a
   // bad kill point, and an error type from the SDK vocabulary, whose message no scenario chooses.
   const broken = validate(parseJson(`{"format": 1, "id": "x/y", "title": "t", "guarantees": ["T1"], "handlers": {}, "tasks": {},
-    "script": [{"do": "await_kill_point", "point": "somewhere"}], "surprise": true, "error_types": ["card_declined", "value_profile"]}`));
+    "script": [{"do": "await_kill_point", "point": "somewhere"}], "surprise": true, "error_types": ["card_declined", "value_profile"], "needs": ["telepathy"]}`));
   expect(broken.join('\n')).toMatch(/expect is required/);
+  expect(broken.join('\n')).toMatch(/needs\[0\]: must be one of "agents"/);
   expect(broken.join('\n')).toMatch(/unknown key surprise/);
   expect(broken.join('\n')).toMatch(/point: must be one of/);
   expect(broken.join('\n')).toMatch(/error_types\[1\]: must match/);
@@ -112,7 +114,7 @@ test('conformance: in a scenario that reaches an SDK diagnostic, every value a d
   for (const s of loadScenarios()) {
     const reached = diagnosticsReached(s);
     for (const [handler, list] of Object.entries(s.handlers)) {
-      for (const ins of list.filter(isObject)) {
+      for (const ins of flatInstructions(list)) {
         for (const m of Array.isArray(ins.steps) ? ins.steps.filter(isObject) : [ins]) {
           // A diagnostic may carry an operation's name and repeat an error's text: neither may look like a quoted value.
           if (typeof m.name === 'string' && m.name.includes(SECRET_MARKER)) problems.push(`${s.id}: ${handler}'s operation ${m.name} has the marker in its name`);
@@ -211,8 +213,12 @@ const NOT_CHANNELS: Readonly<Record<string, string>> = {
  * (NOT_CHANNELS), so a field added to the format, whatever its type, is classified before it is used.
  */
 const STRUCTURE: Readonly<Record<'instruction' | 'script', ReadonlySet<string>>> = {
-  instruction: new Set(['op', 'name', 'task', 'queue', 'topic', 'to', 'children', 'mode', 'cancel_on_timeout', 'steps', 'raises', 'error', 'retryable', 'hangs', 'caught', 'key', 'echo', 'then', 'child', 'ends', 'rejected', 'bound', 'on_attempts', 'on_runs', 'stuck', 'awaited']),
-  script: new Set(['do', 'runner', 'worker', 'grace_ms', 'mode', 'task', 'via', 'rollback', 'wait', 'every', 'blocked', 'transaction', 'topic', 'target', 'delete_wait_result', 'expect', 'point', 'call', 'op', 'name', 'attempt', 'state', 'outcome', 'ms', 'after_ms', 'at', 'timeout_ms', 'code']),
+  // E11: a patch's id and its branches (instruction lists), a new run's handler version.
+  instruction: new Set(['op', 'name', 'task', 'queue', 'topic', 'to', 'children', 'mode', 'cancel_on_timeout', 'steps', 'raises', 'error', 'retryable', 'hangs', 'caught', 'key', 'echo', 'then', 'child', 'ends', 'rejected', 'bound', 'on_attempts', 'on_runs', 'stuck', 'awaited',
+    'id', 'new', 'old', 'handler_version']),
+  // E11: a drain's (queue, handler, version).
+  script: new Set(['do', 'runner', 'worker', 'grace_ms', 'mode', 'task', 'via', 'rollback', 'wait', 'every', 'blocked', 'transaction', 'topic', 'target', 'delete_wait_result', 'expect', 'point', 'call', 'op', 'name', 'attempt', 'state', 'outcome', 'ms', 'after_ms', 'at', 'timeout_ms', 'code',
+    'queue', 'handler', 'version', 'count']),
 };
 
 /** Every field of the format (`task.payload`, `sleep.delay_ms`, `script.message`), from its schema. */
@@ -243,7 +249,7 @@ function fieldsOf(s: Scenario): Map<string, Json[]> {
     put('task.payload', t.payload);
     if (t.options !== null) put('task.options', t.options);
   }
-  for (const ins of Object.values(s.handlers).flat().filter(isObject)) {
+  for (const ins of Object.values(s.handlers).flatMap(flatInstructions)) {
     for (const [k, v] of Object.entries(ins)) put(`${String(ins.op)}.${k}`, v);
     for (const m of Array.isArray(ins.steps) ? ins.steps.filter(isObject) : []) for (const [k, v] of Object.entries(m)) put(`group.${k}`, v);
   }
@@ -346,19 +352,47 @@ function sdkVersion(file: string): string {
   return version;
 }
 
-test("conformance: an SDK runner's known discrepancies and pending scenarios name scenarios that run, and are gone by the SDK's 1.0", async () => {
-  // E14's Done-when: both SDKs pass every scenario with the reference runner's goldens. Until then
-  // runners.json lists, per SDK, the discrepancies reported against it (known) and the scenarios it
-  // has no API for yet (pending); neither list may outlive the SDK's 0.x versions.
-  const byId = new Map(loadScenarios().map((s) => [s.id, s]));
+/** A runner's scenarios outside its suite, by API: those needing an API its SDK doesn't ship. */
+function outsideSuite(runner: RunnerSpec, scenarios: readonly Scenario[]): Map<string, string[]> {
+  const out = new Map<string, string[]>();
+  for (const s of scenarios) for (const api of missingApis(runner, s)) out.set(api, [...(out.get(api) ?? []), s.id]);
+  return out;
+}
+
+/** coverage.md's "Outside a runner's suite" table: `<runner> <api>` → the version it names and the scenarios. */
+function outsideTable(coverage: string): Map<string, { version: string; ids: string[] }> {
+  const rows = new Map<string, { version: string; ids: string[] }>();
+  const section = coverage.split("\n## Outside a runner's suite\n")[1]?.split('\n## ')[0] ?? '';
+  for (const line of section.split('\n')) {
+    const m = /^\| `([a-z0-9-]+)` \| `([a-z0-9-]+)` \| ([^|]+) \| (.*) \|$/.exec(line);
+    if (m !== null) rows.set(`${m[1]!} ${m[2]!}`, { version: m[3]!.trim(), ids: [...m[4]!.matchAll(/`([a-z0-9-]+\/[a-z0-9-]+)`/g)].map((x) => x[1]!).sort() });
+  }
+  return rows;
+}
+
+/**
+ * runners.json against the scenarios and coverage.md. E14's Done-when: both SDKs pass every scenario
+ * with the reference runner's goldens. Until then runners.json lists, per SDK, the discrepancies
+ * reported against it (known) and the scenarios it has no API for yet (pending); neither list may
+ * outlive the SDK's 0.x versions. Release gate 4 counts the APIs an SDK ships (STATUS, 2026-11-13):
+ * a scenario needing an API the SDK doesn't ship (`needs`, runners.json `ships`) is outside its
+ * suite, so it is neither pending nor known, and runners.json and coverage.md name the version that
+ * brings the API, so the next version's work stays visible.
+ */
+function runnerProblems(runners: readonly RunnerSpec[], scenarios: readonly Scenario[], versionOf: (runner: RunnerSpec) => string, coverage: string): string[] {
+  const byId = new Map(scenarios.map((s) => [s.id, s]));
+  const table = outsideTable(coverage);
   const problems: string[] = [];
-  for (const runner of loadRunners()) {
+  const listed = new Set<string>();
+  for (const runner of runners) {
     const entries = [...new Set([...(runner.known ?? []).map((k) => k.scenario), ...Object.keys(runner.pending ?? {})])];
     if (runner.reference && entries.length > 0) problems.push(`the reference runner ${runner.name} lists known or pending scenarios: the goldens are its own`);
     for (const id of entries) {
       const s = byId.get(id);
+      const missing = s === undefined ? [] : missingApis(runner, s);
       if (s === undefined) problems.push(`runners.json: ${runner.name} lists ${id}, but there is no such scenario`);
       else if (s.pending !== undefined) problems.push(`runners.json: ${runner.name} lists ${id}, which is pending for every runner (${s.pending.waits_for})`);
+      else if (missing.length > 0) problems.push(`runners.json: ${runner.name} lists ${id}, which needs the ${missing.join(', ')} API its SDK doesn't ship: outside its suite, neither pending nor known (ships_later names the version that brings it)`);
       else if (!plays(runner, s)) problems.push(`runners.json: ${runner.name} lists ${id}, which is for a ${String(s.durationUnit)} API, and it doesn't play it (its duration_unit is ${runner.duration_unit ?? 'ms'})`);
     }
     // Round 9, item 4: every runner declares the unit its SDK's duration API takes.
@@ -367,15 +401,80 @@ test("conformance: an SDK runner's known discrepancies and pending scenarios nam
     for (const k of runner.known ?? []) problems.push(...entryProblems(k).map((p) => `runners.json: ${runner.name}'s known ${p}`));
     for (const id of Object.keys(runner.pending ?? {})) if ((runner.known ?? []).some((k) => k.scenario === id)) problems.push(`runners.json: ${runner.name} lists ${id} as both known and pending`);
     for (const [id, why] of Object.entries(runner.pending ?? {})) if (why === '') problems.push(`runners.json: ${runner.name}'s pending ${id} needs its reason`);
-    if (runner.reference) continue;
+    // The APIs: each one the scenario format names, shipped or due in a named version, never both.
+    for (const api of [...(runner.ships ?? []), ...Object.keys(runner.ships_later ?? {})]) {
+      if (!API_NAMES.includes(api)) problems.push(`runners.json: ${runner.name} names the ${api} API, which the scenario format doesn't (needs: ${API_NAMES.join(', ')})`);
+    }
+    for (const api of Object.keys(runner.ships_later ?? {})) if ((runner.ships ?? []).includes(api)) problems.push(`runners.json: ${runner.name} both ships ${api} and names a later version for it`);
+    const outside = outsideSuite(runner, scenarios);
+    if (runner.reference) {
+      if (outside.size > 0) problems.push(`the reference runner ${runner.name} doesn't ship the ${[...outside.keys()].join(', ')} API: the goldens need every scenario played`);
+      continue;
+    }
+    for (const [api, ids] of outside) {
+      const later = runner.ships_later?.[api];
+      if (later === undefined || later.trim() === '') {
+        problems.push(`${runner.name} leaves ${ids.join(', ')} outside its suite (the ${api} API), but runners.json's ships_later doesn't name the version that brings it`);
+        continue;
+      }
+      const version = later.split(':')[0]!.trim();
+      const row = table.get(`${runner.name} ${api}`);
+      listed.add(`${runner.name} ${api}`);
+      if (row === undefined || row.version !== version || canonical(row.ids) !== canonical([...ids].sort())) {
+        problems.push(`coverage.md's "Outside a runner's suite" must list \`${runner.name}\`, \`${api}\`, ${version}: ${ids.map((id) => `\`${id}\``).join(', ')}`);
+      }
+    }
     if (runner.sdk === undefined) {
       problems.push(`runners.json: ${runner.name} names no sdk package file, so its version can't be checked`);
       continue;
     }
-    const major = Number(sdkVersion(runner.sdk).split('.')[0]);
-    if (major >= 1 && entries.length > 0) problems.push(`${runner.name}'s SDK is ${sdkVersion(runner.sdk)}, yet runners.json still lists ${entries.join(', ')} as known or pending for it`);
+    const version = versionOf(runner);
+    if (Number(version.split('.')[0]) >= 1 && entries.length > 0) problems.push(`${runner.name}'s SDK is ${version}, yet runners.json still lists ${entries.join(', ')} as known or pending for it`);
   }
-  expect(problems).toEqual([]);
+  const names = new Set(runners.map((r) => r.name));
+  for (const key of table.keys()) {
+    if (names.has(key.split(' ')[0]!) && !listed.has(key)) problems.push(`coverage.md lists ${key} outside a runner's suite, but that runner's SDK ships it, or no scenario needs it`);
+  }
+  return problems;
+}
+
+const coverageText = (): string => readFileSync(join(CONFORMANCE, 'coverage.md'), 'utf8');
+const packageVersion = (runner: RunnerSpec): string => sdkVersion(runner.sdk!);
+
+test("conformance: an SDK runner's known discrepancies and pending scenarios name scenarios that run, and are gone by the SDK's 1.0", async () => {
+  const scenarios = loadScenarios();
+  expect(runnerProblems(loadRunners(), scenarios, packageVersion, coverageText())).toEqual([]);
+  // Each runner's scenarios outside its suite, by API and the version that brings it: the next version's work.
+  const report = loadRunners().map((r) => `${r.name}: ${[...outsideSuite(r, scenarios)].map(([api, ids]) => `${api} (${String(r.ships_later?.[api]).split(':')[0]!}): ${ids.join(', ')}`).join('; ') || 'every scenario in its suite'}`);
+  console.log(`conformance: outside each runner's suite (release gate 4):\n  ${report.join('\n  ')}`);
+});
+
+test("conformance: release gate 4 counts the APIs an SDK ships: a 1.x SDK without E22's agent API lists nothing pending or known (STATUS, 2026-11-13)", async () => {
+  const scenarios = loadScenarios();
+  const runners = loadRunners();
+  const python = runners.find((r) => r.name === 'python')!;
+  const sql = runners.find((r) => r.reference)!;
+  const agents = scenarios.find((s) => s.id === 'agents/budget-crash-charged')!;
+  expect(agents.needs).toEqual(['agents']);
+  // Outside Python's suite (its SDK doesn't ship the agent API until 1.1), in the reference runner's.
+  expect([plays(python, agents), missingApis(python, agents)]).toEqual([false, ['agents']]);
+  expect([plays(sql, agents), missingApis(sql, agents)]).toEqual([true, []]);
+  // Python at 1.0.0: main's check refused it, as E22's scenario was listed pending; it is outside the suite now.
+  const at1 = (): string => '1.0.0';
+  expect(runnerProblems([python], scenarios, at1, coverageText())).toEqual([]);
+  // Not vacuous: the 1.x rule stays (a pending entry for a scenario it plays), a scenario outside the
+  // suite can't be listed pending, the version that brings an API must be named, coverage.md must show
+  // it, and the reference runner ships every API.
+  const pendingPlayed = runnerProblems([{ ...python, pending: { 'lifecycle/two-steps': 'an API it lacks' } }], scenarios, at1, coverageText()).join('\n');
+  expect(pendingPlayed).toMatch(/python's SDK is 1\.0\.0, yet runners\.json still lists lifecycle\/two-steps as known or pending for it/);
+  const pendingOutside = runnerProblems([{ ...python, pending: { 'agents/budget-crash-charged': 'no agent API' } }], scenarios, at1, coverageText()).join('\n');
+  expect(pendingOutside).toMatch(/python lists agents\/budget-crash-charged, which needs the agents API its SDK doesn't ship: outside its suite, neither pending nor known/);
+  expect(runnerProblems([{ ...python, ships_later: {} }], scenarios, at1, coverageText()).join('\n')).toMatch(/python leaves agents\/budget-crash-charged outside its suite \(the agents API\), but runners\.json's ships_later doesn't name the version that brings it/);
+  expect(runnerProblems([python], scenarios, at1, coverageText().replace("\n## Outside a runner's suite\n", '\n## Elsewhere\n')).join('\n')).toMatch(/coverage\.md's "Outside a runner's suite" must list `python`, `agents`, 1\.1: `agents\/budget-crash-charged`/);
+  // An SDK that ships the API plays its scenarios: coverage.md may no longer list it outside.
+  expect(runnerProblems([{ ...python, ships: ['agents'], ships_later: {} }], scenarios, at1, coverageText()).join('\n')).toMatch(/coverage\.md lists python agents outside a runner's suite, but that runner's SDK ships it/);
+  expect(runnerProblems([{ ...sql, ships: [] }], scenarios, at1, coverageText()).join('\n')).toMatch(/the reference runner sql doesn't ship the agents API/);
+  expect(runnerProblems([{ ...python, ships: ['telepathy'] }], scenarios, at1, coverageText()).join('\n')).toMatch(/python names the telepathy API, which the scenario format doesn't/);
 });
 
 test('conformance: goldens exist exactly for the scenarios that run', async () => {

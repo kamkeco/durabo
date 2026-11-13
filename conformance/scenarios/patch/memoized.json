@@ -1,0 +1,35 @@
+{
+  "$schema": "../../schema/scenario.schema.json",
+  "format": 1,
+  "id": "patch/memoized",
+  "title": "a patch called twice in one run is decided once: one record, the same answer both times",
+  "description": "E11's SDK rule 3: the first call of an id decides for the run. The second patched(\"p\") answers true from this attempt's earlier answer, at k = 2, records nothing, and runs its own new branch.",
+  "guarantees": ["versioning"],
+  "queues": { "q": {} },
+  "handlers": {
+    "job": [
+      { "op": "step", "name": "a", "returns": "a" },
+      { "op": "patch", "id": "p", "new": [{ "op": "step", "name": "b-new", "returns": "new" }], "old": [{ "op": "step", "name": "b", "returns": "old" }] },
+      { "op": "patch", "id": "p", "new": [{ "op": "step", "name": "c-new", "returns": "new" }], "old": [{ "op": "step", "name": "c", "returns": "old" }] },
+      { "op": "complete", "echo": "steps" }
+    ]
+  },
+  "tasks": { "t1": { "queue": "q", "task": "job", "payload": null } },
+  "script": [
+    { "do": "start", "runner": "A" },
+    { "do": "enqueue", "task": "t1" },
+    { "do": "await_state", "task": "t1", "state": "succeeded" }
+  ],
+  "expect": {
+    "t1": {
+      "state": "succeeded",
+      "result": { "a": "a", "b-new": "new", "c-new": "new" },
+      "checkpoints": [
+        { "seq": -1, "kind": "patch", "name": "p", "value": { "seq": 1 } },
+        { "seq": 0, "kind": "step", "name": "a" },
+        { "seq": 1, "kind": "step", "name": "b-new" },
+        { "seq": 2, "kind": "step", "name": "c-new" }
+      ]
+    }
+  }
+}

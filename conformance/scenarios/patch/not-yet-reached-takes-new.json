@@ -1,0 +1,41 @@
+{
+  "$schema": "../../schema/scenario.schema.json",
+  "format": 1,
+  "id": "patch/not-yet-reached-takes-new",
+  "title": "a run that hadn't reached a patch's site when the code changed takes the new branch: the patch is recorded with k past the history",
+  "description": "E11's SDK rule 3: attempt 1, the old code, records a and sleeps before the site where its code had b. The code deployed meanwhile has patched(\"p\") there: after the sleep, k = 2 is past the history (last_seq 1), so the answer is true and p is recorded with {\"seq\": 2}, and the new branch's step takes seq 2.",
+  "guarantees": ["versioning", "T2", "T11"],
+  "queues": { "q": {} },
+  "handlers": {
+    "job": [
+      { "op": "step", "name": "a", "returns": "a" },
+      { "op": "sleep", "name": "nap", "delay_ms": 60000 },
+      { "op": "step", "name": "b", "returns": "b", "on_attempts": [1] },
+      { "op": "patch", "id": "p", "on_attempts": [2], "new": [{ "op": "step", "name": "b-new", "returns": "new" }], "old": [{ "op": "step", "name": "b", "returns": "b" }] },
+      { "op": "complete", "echo": "steps" }
+    ]
+  },
+  "tasks": { "t1": { "queue": "q", "task": "job", "payload": null } },
+  "script": [
+    { "do": "start", "runner": "A" },
+    { "do": "enqueue", "task": "t1" },
+    { "do": "await_state", "task": "t1", "state": "scheduled" },
+    { "do": "advance_clock", "ms": 60000 },
+    { "do": "tick" },
+    { "do": "await_state", "task": "t1", "state": "succeeded" }
+  ],
+  "expect": {
+    "t1": {
+      "state": "succeeded",
+      "result": { "a": "a", "b-new": "new" },
+      "attempts": ["suspended", "succeeded"],
+      "checkpoints": [
+        { "seq": -1, "kind": "patch", "name": "p", "value": { "seq": 2 }, "attempt": 2 },
+        { "seq": 0, "kind": "step", "name": "a", "attempt": 1 },
+        { "seq": 1, "kind": "sleep", "name": "nap", "attempt": 1 },
+        { "seq": 2, "kind": "step", "name": "b-new", "attempt": 2 }
+      ],
+      "effects": { "a": 1, "b": 0, "b-new": 1 }
+    }
+  }
+}

@@ -1,0 +1,35 @@
+{
+  "$schema": "../../schema/scenario.schema.json",
+  "format": 1,
+  "id": "patch/new-task-takes-patch",
+  "title": "a first run takes a patch: it records the change id at seq -1 with the seq it was taken at, and runs the new branch",
+  "description": "E11 (contract, \"Changing workflow code (E11)\", Patches; versioning.md 2.8): at epoch 1 the run has no history, so patched(\"p\") is true, taken at k = 1 (the seq the next durable call takes), recorded as {\"seq\": 1} before that call looks its seq up. The patch takes no seq: the new branch's step is seq 1.",
+  "guarantees": ["versioning", "T2"],
+  "queues": { "q": {} },
+  "handlers": {
+    "job": [
+      { "op": "step", "name": "a", "returns": "a" },
+      { "op": "patch", "id": "p", "new": [{ "op": "step", "name": "b-new", "returns": "new" }], "old": [{ "op": "step", "name": "b", "returns": "old" }] },
+      { "op": "complete", "echo": "steps" }
+    ]
+  },
+  "tasks": { "t1": { "queue": "q", "task": "job", "payload": null } },
+  "script": [
+    { "do": "start", "runner": "A" },
+    { "do": "enqueue", "task": "t1" },
+    { "do": "await_state", "task": "t1", "state": "succeeded" }
+  ],
+  "expect": {
+    "t1": {
+      "state": "succeeded",
+      "result": { "a": "a", "b-new": "new" },
+      "attempts": ["succeeded"],
+      "checkpoints": [
+        { "seq": -1, "kind": "patch", "name": "p", "value": { "seq": 1 }, "attempt": 1 },
+        { "seq": 0, "kind": "step", "name": "a" },
+        { "seq": 1, "kind": "step", "name": "b-new" }
+      ],
+      "effects": { "a": 1, "b-new": 1, "b": 0 }
+    }
+  }
+}
