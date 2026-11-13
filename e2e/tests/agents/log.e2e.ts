@@ -142,6 +142,47 @@ test.describe('the message log', () => {
     expect((await e.one<{ d: string }>("select column_default as d from information_schema.columns where table_schema = 'ripresa' and table_name = 'queues' and column_name = 'max_log_entries'")).d).toBe('100000');
   });
 
+  test('put_queue sets max_log_entries, returns and audits it, queue() reads it back, and log_append meets the new bound at its next call (S5)', async ({ db }) => {
+    const e = await Engine.open(db);
+    const put = async (options: Record<string, unknown>) =>
+      e.one<{ max_task_children: number; max_log_entries: number }>(
+        'select max_task_children, max_log_entries from ripresa_v1.put_queue($1, $2::jsonb)', ['q', JSON.stringify(options)]);
+    // The default, then set, then another setting changed alone: it keeps its value.
+    expect(await put({})).toEqual({ max_task_children: 10_000, max_log_entries: 100_000 });
+    expect(await put({ max_log_entries: 3 })).toEqual({ max_task_children: 10_000, max_log_entries: 3 });
+    expect(await put({ max_task_children: 7 })).toEqual({ max_task_children: 7, max_log_entries: 3 });
+    // Out of range, of the wrong kind or null: 22023 naming the option, nothing changed.
+    for (const bad of [{ max_log_entries: 0 }, { max_log_entries: 10_000_001 }, { max_log_entries: null }, { max_log_entries: 'many' }, { max_log_entries: 2.5 }]) {
+      const err = await sqlError(put(bad));
+      expect({ bad, code: err?.code, names: err?.message?.startsWith('options.max_log_entries') }).toEqual({ bad, code: '22023', names: true });
+    }
+    expect(await put({ max_log_entries: 10_000_000 })).toMatchObject({ max_log_entries: 10_000_000 });
+    expect(await put({ max_log_entries: 3 })).toMatchObject({ max_log_entries: 3 });
+    // put_queue's last column, and queue() returns what put_queue does.
+    const written = await e.query('select * from ripresa_v1.put_queue($1)', ['q']);
+    expect(Object.keys(written[0] as object).slice(-3)).toEqual(['max_task_messages', 'max_task_children', 'max_log_entries']);
+    expect(await e.query('select * from ripresa_v1.queue($1)', ['q'])).toEqual(written);
+    // Audited like put_queue's other settings.
+    const audited = await e.query<{ changes: unknown }>("select details -> 'changes' as changes from ripresa.audit where action = 'put_queue' order by at, id");
+    expect(audited).toEqual([
+      { changes: { max_log_entries: { from: 100_000, to: 3 } } },
+      { changes: { max_task_children: { from: 10_000, to: 7 } } },
+      { changes: { max_log_entries: { from: 3, to: 10_000_000 } } },
+      { changes: { max_log_entries: { from: 10_000_000, to: 3 } } },
+    ]);
+    // The bound as set: three entries a log, then raised, and the next append is admitted.
+    const id = await e.enqueue('q', 'job', {});
+    const c = await e.claimOne();
+    expect(await append(e, c, 0, 'chat', [1, 2, 3])).toEqual({ status: 'stored', ...at(0, 3) });
+    expect(await sqlError(append(e, c, 1, 'chat', [4]))).toMatchObject({ code: 'RP003', constraint: 'max_log_entries' });
+    await put({ max_log_entries: 4 });
+    expect(await append(e, c, 1, 'chat', [4])).toEqual({ status: 'stored', ...at(3, 1) });
+    // Lowered below what the log holds: its entries stay, and it takes no more.
+    await put({ max_log_entries: 2 });
+    expect(await sqlError(append(e, c, 2, 'chat', [5]))).toMatchObject({ code: 'RP003', constraint: 'max_log_entries' });
+    expect(await head(e, id, 'chat')).toBe(4);
+  });
+
   test('continue_as_new and resume keep the logs: positions continue, and the new run appends after them', async ({ db }) => {
     const e = await Engine.open(db);
     const id = await e.enqueue('q', 'job', {});

@@ -193,7 +193,7 @@ returns table (
   max_running int, max_running_per_key int, keep_slots boolean, keep_slots_per_key boolean,
   max_outstanding bigint, default_max_losses int, rate_limit int, rate_interval_ms int, rate_burst int,
   rate_limit_per_key int, rate_interval_ms_per_key int, rate_burst_per_key int,
-  max_task_messages int, max_task_children int)
+  max_task_messages int, max_task_children int, max_log_entries int)
 language plpgsql security definer
 set search_path = pg_catalog, ripresa, pg_temp
 as $$
@@ -212,6 +212,7 @@ declare
   v_keep_key boolean;
   v_task_messages int;
   v_task_children int;
+  v_log_entries int;
   v_old ripresa.queues;
   v_new ripresa.queues;
   v_changes text[];
@@ -222,7 +223,7 @@ begin
           'max_running', 'max_running_per_key', 'keep_slots', 'keep_slots_per_key', 'max_outstanding',
           'default_max_losses', 'rate_limit', 'rate_interval_ms', 'rate_burst',
           'rate_limit_per_key', 'rate_interval_ms_per_key', 'rate_burst_per_key',
-          'max_task_messages', 'max_task_children']);
+          'max_task_messages', 'max_task_children', 'max_log_entries']);
   perform ripresa.flow_rate_options(v_opts, '');
   perform ripresa.flow_rate_options(v_opts, '_per_key');
   v := ripresa.opt(v_opts, 'keep_slots');
@@ -277,6 +278,16 @@ begin
   if v is not null then
     v_task_children := ripresa.json_int('options.max_task_children', v, 1, 1000000);
   end if;
+  -- E22's bound on a log's entries (320_logs.sql, the column): log_append reads it at each call, so
+  -- a change applies from the next append; a log already past a lowered bound keeps its entries and
+  -- takes no more. Never removed, as the per-task bounds above.
+  if jsonb_typeof(v_opts -> 'max_log_entries') = 'null' then
+    perform ripresa.invalid('options.max_log_entries', 'must be an integer from 1 to 10000000 (a per-log bound can''t be removed)');
+  end if;
+  v := ripresa.opt(v_opts, 'max_log_entries');
+  if v is not null then
+    v_log_entries := ripresa.json_int('options.max_log_entries', v, 1, 10000000);
+  end if;
   -- The per-key settings change from the queue as this transaction sees it (none: the defaults).
   -- Seen from a snapshot another put_queue has changed since, the call raises 40001 at the row's
   -- lock below whatever this decides, so the comparison is with the queue as committed.
@@ -319,6 +330,7 @@ begin
     max_outstanding = ripresa.limit_option(v_opts, 'max_outstanding', q.max_outstanding, 1, 1000000000),
     max_task_messages = coalesce(v_task_messages, q.max_task_messages),
     max_task_children = coalesce(v_task_children, q.max_task_children),
+    max_log_entries = coalesce(v_log_entries, q.max_log_entries),
     updated_at = v_now
   where q.name = p_name
   returning q.* into v_new;
@@ -332,6 +344,7 @@ begin
            q.rate_limit, coalesce(q.rate_interval_ms, case when q.rate_limit is not null then 1000 end),
            coalesce(q.rate_burst, q.rate_limit), q.rate_limit_per_key,
            coalesce(q.rate_interval_ms_per_key, case when q.rate_limit_per_key is not null then 1000 end),
-           coalesce(q.rate_burst_per_key, q.rate_limit_per_key), q.max_task_messages, q.max_task_children
+           coalesce(q.rate_burst_per_key, q.rate_limit_per_key), q.max_task_messages, q.max_task_children,
+           q.max_log_entries
     from ripresa.queues as q where q.name = p_name;
 end $$;
