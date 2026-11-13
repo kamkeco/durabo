@@ -1,14 +1,6 @@
 // The SQL reference runner: a complete Ripresa worker that calls the ripresa_v1 functions
 // directly, with no SDK, following the SDK steps of docs/design/core-contract.md section 6. It is
 // the example SDK authors read (conformance/README.md walks through it), and the runner every
-
-/** A step's E22 budget (scenario-format.md, `step`'s `budget`): what it reserves, under which keys, and the usage it settles at. */
-interface Budgeted {
-  reserve: unknown;
-  keys?: string[];
-  usage?: unknown;
-}
-
 // scenario's golden was first generated with. Comments cite the contract's step numbers.
 //
 // JSON stays text end to end: the runner never decodes a payload, checkpoint or result into
@@ -28,6 +20,13 @@ const RAW = (text: string): string => text;
 pg.types.setTypeParser(3802, RAW);
 pg.types.setTypeParser(114, RAW);
 pg.types.setTypeParser(1184, RAW);
+
+/** A step's E22 budget (scenario-format.md, `step`'s `budget`): what it reserves, under which keys, and the usage it settles at. */
+interface Budgeted {
+  reserve: unknown;
+  keys?: string[];
+  usage?: unknown;
+}
 
 export interface Lease {
   taskId: string;
