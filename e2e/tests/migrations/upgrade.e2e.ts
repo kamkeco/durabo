@@ -49,9 +49,13 @@ test.describe('E17: the upgrade CI job', () => {
       'a bundle step was added since that commit: the check then lets the upgrade run',
     );
     const refused = await runUpgradeJob({ procs, from: before });
+    // The coordinator's message (epics/STATUS.md, Decisions), then the objects that differ between the
+    // two engines' installs, then the files: not a catalog diff after a whole run.
+    expect(refused.failures).toHaveLength(3);
     expect(refused.failures[0]).toBe(engineChanged(before));
-    expect(refused.failures[0]).toBe(`the engine's SQL changed since ${before} without a bundle step (allowed only before the first release candidate)`);
-    expect(refused.failures[1]).toMatch(/^changed: .*sql\/ripresa\//);
+    expect(refused.failures[0]).toBe(`the base was edited since ${before}; before the first release candidate the base bundle is edited in place, set ci/upgrade-from to HEAD`);
+    expect(refused.failures[1]).toMatch(/^objects that differ between an install of the two engines \(\d+\): (relation|column|index|constraint|trigger|policy|sequence|type|function|view|event trigger|role function|schema) ripresa/);
+    expect(refused.failures[2]).toMatch(/^changed: .*sql\/ripresa\//);
     expect(procs.list()).toEqual([]);
     expect(upgradeRefusal('HEAD')).toBeUndefined();
     // The last commit that changed the engine has this tree's engine SQL (unless the tree is edited).

@@ -65,7 +65,7 @@ export function upgradeFrom(): string {
 
 /** The message of a from-version whose engine SQL HEAD changed without a bundle step. */
 export const engineChanged = (from: string): string =>
-  `the engine's SQL changed since ${from} without a bundle step (allowed only before the first release candidate)`;
+  `the base was edited since ${from}; before the first release candidate the base bundle is edited in place, set ci/upgrade-from to HEAD`;
 
 /**
  * Why the job can't upgrade from `from`, or undefined when it can: HEAD always can; a commit or tag
@@ -229,6 +229,55 @@ export async function catalog(url: string): Promise<string[]> {
   }
 }
 
+/** The object a CATALOG line describes: its kind and name, without its definition. */
+export function objectOf(line: string): string {
+  const m =
+    /^(relation|sequence|type) (\S+)/.exec(line) ??
+    /^(column) (\S+) #\d+ (\S+)/.exec(line) ??
+    /^(index) CREATE (?:UNIQUE )?INDEX (\S+) ON (?:ONLY )?(\S+)/.exec(line) ??
+    /^(constraint|policy) (\S+) on (\S+?):?(?: |$)/.exec(line) ??
+    /^(trigger) CREATE (?:CONSTRAINT )?TRIGGER (\S+) .* ON (\S+)/.exec(line) ??
+    /^(function) (.+?) security definer/.exec(line) ??
+    /^(view) (\S+):/.exec(line) ??
+    /^(event trigger) (\S+)/.exec(line) ??
+    /^(role function) (\S+ \S+)/.exec(line) ??
+    /^(schema) (\S+)/.exec(line);
+  if (m === null) return line.slice(0, 80);
+  const [, kind, name, owner] = m;
+  return kind === 'column' ? `column ${name}.${owner}` : owner === undefined ? `${kind} ${name}` : `${kind} ${name} on ${owner}`;
+}
+
+/**
+ * The objects of ripresa and ripresa_v1 in which an install of `from`'s engine SQL and one of this
+ * tree's differ (CATALOG's lines, by kind and name), the refusal's second line: both installed into
+ * scratch databases, before any fleet runs.
+ */
+async function differingObjects(from: string): Promise<string> {
+  const sha = git('rev-parse', '--verify', `${from}^{commit}`);
+  const names = git('ls-tree', '--name-only', `${sha}:sql/ripresa`)
+    .split('\n')
+    .filter((n) => n.endsWith('.sql'))
+    .sort();
+  // git() trims; each file ends in one newline, as in the tree.
+  const files = names.map((name) => ({ name, text: `${git('show', `${sha}:sql/ripresa/${name}`)}\n` }));
+  const digest = createHash('sha256');
+  for (const f of files) digest.update(`${f.name}\0${f.text}\0`);
+  const old: EngineSql = { files, hash: digest.digest('hex').slice(0, 16) };
+  const [before, now] = await withScratch((a) =>
+    withScratch(async (b) => {
+      await installEngine(a.directUrl, old);
+      await installEngine(b.directUrl, engineSql());
+      return [await catalog(a.directUrl), await catalog(b.directUrl)] as const;
+    }),
+  );
+  const inBefore = new Set(before);
+  const inNow = new Set(now);
+  const objects = [...new Set([...before.filter((l) => !inNow.has(l)), ...now.filter((l) => !inBefore.has(l))].map(objectOf))].sort();
+  if (objects.length === 0) return 'no object of ripresa or ripresa_v1 differs between an install of the two engines: the edit is in data, comments or layout';
+  const shown = objects.slice(0, 20).join(', ');
+  return `objects that differ between an install of the two engines (${objects.length}): ${shown}${objects.length > 20 ? `, and ${objects.length - 20} more` : ''}`;
+}
+
 /** The job's settings: the defaults are the short run of the default suite. */
 export interface JobOptions {
   readonly procs: Processes;
@@ -321,7 +370,10 @@ export async function runUpgradeJob(o: JobOptions): Promise<JobResult> {
   const failures: string[] = [];
   const stats: Record<string, unknown> = { from: o.from };
   const refusal = upgradeRefusal(o.from);
-  if (refusal !== undefined) return { failures: [refusal.message, `changed: ${refusal.changed.join(', ')}`], stats };
+  if (refusal !== undefined) {
+    const objects = refusal.message === engineChanged(o.from) ? [await differingObjects(o.from)] : [];
+    return { failures: [refusal.message, ...objects, `changed: ${refusal.changed.join(', ')}`], stats };
+  }
   const tree = fromTree(o.from);
   const head: Tree = { from: 'HEAD', root: REPO_ROOT };
   return withScratch((job) =>
