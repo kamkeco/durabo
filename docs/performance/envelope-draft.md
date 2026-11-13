@@ -162,6 +162,49 @@ The overshoot is the survivor's timer firing late, one tick and one claim. It de
 ticker following `next_due_at`: a ticker on a fixed period adds up to that period. The gate's
 worst of three trials was 98 ms at a load of 30 [gate].
 
+### Later measurements (2026-11-13, indicative: another machine)
+
+> **Indicative only.** Measured on 2026-11-13 by the S5 round on the dev laptop under Linux: Apple
+> M2 (8 cores, aarch64), 15 GiB, shared with the desktop and other builders' suites, PostgreSQL
+> 17.11 built locally, each test under `run_serial.py --lane all` (nothing else of the agents ran).
+> Commits flush for real here (`wal_sync_method` `fdatasync`; `pg_test_fsync`: one 8 kB write and
+> `fdatasync` 346 µs, two 491 µs), unlike the macOS numbers above. Branch `ws/engine-s5` at b89638f3.
+
+**A million waiting tasks (E06, Done-when 6).** `RIPRESA_E2E_HEAVY=1`
+`tests/waits/scale.e2e.ts` on the test server (127.0.0.1:55455, `fsync` off), 1,000,000 tasks
+waiting on a message, shared buffers from `EXPLAIN (ANALYZE, BUFFERS)`:
+
+| | claim | idle `tick` |
+|---|---|---|
+| empty install | 35 | 98 |
+| the same tasks finished | 42 | 98 |
+| 1,000,000 waiting | 40 | 103 |
+
+Passed (1 test, 61 s; built in 55 s): waiting tasks hold no lease, and a claim or an idle tick reads
+what the larger indexes' levels add and nothing per waiting task (the test's bounds: 10 buffers on
+the tick, the B-tree levels on a claim).
+
+**What wake-ups cost enqueue throughput (E07, Done-when 4).** `RIPRESA_E2E_HEAVY=1`
+`tests/notify/throughput.e2e.ts` on the durable server (127.0.0.1:55442, `fsync` and
+`synchronous_commit` on), holding the bench lock: one enqueue per transaction, an armed listener on
+the shard so that every commit notifies, wake-ups on against the switch off, six rounds in
+alternating order.
+
+| producers | off, tasks/s per round | on, tasks/s per round | median cost | paired per-round costs |
+|---|---|---|---|---|
+| 8 | 3489, 4157, 2863, 2954, 5716, 3910 | 1106, 991, 1133, 959, 1282, 1263 | 69.7% | 60.4% to 77.6% |
+| 32 | 9100, 9372, 9049, 8044, 9267, 7509 | 992, 1078, 1565, 1307, 1302, 1827 | 85.6% | 75.7% to 89.1% |
+
+E07's target, under 10% at 8 producers, doesn't hold here, and the test's own smoke bound (60%) failed.
+The rate with notifications on is flat in the number of producers (about 1,100 to 1,300 tasks/s at
+both 8 and 32): the signature of a serialized section, NOTIFY's cluster-wide lock held until the
+commit ends (contract, "Notifications (E07)", **Cost**), so notifying commits can't share a WAL
+flush, and at about 0.8 ms each (the flush and the commit's work under the lock) the ceiling is
+about 1,200 a second whatever the producer count; without notifications group commit lets the
+rate grow with the producers. This is the worst case, every commit notifying; wake arming
+notifies only while a worker of the shard is armed, so producers of a busy shard pay nothing
+(`bench/wake.py`). The reference environment's disks decide the published figure.
+
 ## What runs out first
 
 In the order this machine hit them:
