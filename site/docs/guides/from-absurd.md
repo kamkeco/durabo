@@ -8,9 +8,8 @@ make the same calls in the same order, and a message goes to a task rather than 
 
 This page maps Absurd's concepts to Durabo's, says what's stricter, and then moves one real Absurd
 application, the Python quickstart from Absurd's repository, to Durabo. The moved application is
-tested: its test runs it end to end and kills its worker in the middle of the task
-([`migrate-absurd.e2e.ts`](../../../e2e/tests/docs/migrate-absurd.e2e.ts)). Durabo's Python
-package, environment variables, CLI and SQL schemas still carry its former name, `ripresa`.
+tested end to end, its worker killed in the middle of the task (below). Durabo's Python package,
+environment variables, CLI and SQL schemas still carry its former name, `ripresa`.
 
 ## Move new work, not live tasks
 
@@ -260,8 +259,8 @@ final result.
 
 ## What the test shows
 
-The [test](../../../e2e/tests/docs/migrate-absurd.e2e.ts) takes the three files from this page as
-they are and runs them on a real database:
+The test, [Absurd's quickstart, moved: retried once, its worker SIGKILLed while it waits, activated with no worker, finished by another worker with each step once](../../../e2e/tests/docs/migrate-absurd.e2e.ts),
+takes the three files from this page as they are and runs them on a real database:
 
 - the first attempt creates the record and fails; the retry replays the record and sends the email;
 - while the task waits for the activation, the worker is killed with `SIGKILL`;

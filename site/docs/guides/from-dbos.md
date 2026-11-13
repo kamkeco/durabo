@@ -9,10 +9,9 @@ other worker once its lease runs out, with nothing to configure.
 
 This page maps DBOS's concepts and API to Durabo's, says what's stricter, and then moves one real
 DBOS application, the starter app `dbos init` makes from DBOS's repository, to Durabo. The moved
-application is tested: its test kills its process in both halves of a transaction and checks each
-greeting was counted once ([`migrate-dbos.e2e.ts`](../../../e2e/tests/docs/migrate-dbos.e2e.ts)).
-Durabo's Python package, environment variables, CLI and SQL schemas still carry its former name,
-`ripresa`.
+application is tested: its test kills its process in both halves of a transaction and checks the
+greeting was counted once (below). Durabo's Python package, environment variables, CLI and SQL
+schemas still carry its former name, `ripresa`.
 
 ## Move new work, not live workflows
 
@@ -311,8 +310,10 @@ and `rate_limit` with `rate_interval_ms` its `limiter`.
 
 ## What the test shows
 
-The [test](../../../e2e/tests/docs/migrate-dbos.e2e.ts) takes `main.py`, `migrate.py` and
-`fanout.py` from this page as they are and runs them on a real database:
+The tests, [DBOS's starter app, moved: its process dies before and after the greeting's commit, and the greeting is counted once](../../../e2e/tests/docs/migrate-dbos.e2e.ts)
+and [DBOS's queue example, moved: fanned out to child tasks and fanned in, its results in order](../../../e2e/tests/docs/migrate-dbos.e2e.ts),
+take `main.py`, `migrate.py` and `fanout.py` from this page as they are and run them on a real
+database:
 
 - `migrate.py` finds the engine installed and makes the table;
 - a visit to `/greeting/dbos` starts the workflow, and the process dies inside the transaction,
