@@ -17,10 +17,10 @@ import { SDK_ERROR_TYPES, SECRET_MARKER } from './harness/trace.ts';
  * Guarantees this slice covers: the engine core's rows of the traceability table
  * (docs/spec/traceability.md, whose numbers coverage.md uses), and E14's topics.
  */
-const IN_SCOPE = ['T1', 'T2', 'T3', 'T4', 'T5', 'T6', 'T7', 'T8', 'T9', 'T10', 'T11', 'T12', 'T13', 'T14', 'T15', 'T16', 'T17', 'T18', 'T19', 'T20', 'T21', 'T22', 'T23', 'T25', 'T27', 'T28',
+const IN_SCOPE = ['T1', 'T2', 'T3', 'T4', 'T5', 'T6', 'T7', 'T8', 'T9', 'T10', 'T11', 'T12', 'T13', 'T14', 'T15', 'T16', 'T17', 'T18', 'T19', 'T20', 'T21', 'T22', 'T23', 'T24', 'T25', 'T26', 'T27', 'T28',
   'codec', 'timeouts', 'retries', 'cancellation', 'shutdown', 'recovery', 'versioning'];
-/** Rows that wait for another epic or round, or have no runner behaviour at all. */
-const LATER = ['T24', 'T26'];
+/** Rows that wait for another epic or round, or have no runner behaviour at all: none since T24 and T26 (S3). */
+const LATER: string[] = [];
 
 interface Row {
   running: string[];
@@ -129,7 +129,7 @@ test('conformance: in a scenario that reaches an SDK diagnostic, every value a d
     if (reached.length === 0) continue;
     for (const [k, action] of s.script.entries()) {
       if (action.do !== 'corrupt') continue;
-      if (action.payload === undefined && action.checkpoint === undefined && action.delete_wait_result !== undefined) continue; // deletes a row, stores no value
+      if (action.payload === undefined && action.checkpoint === undefined && (action.delete_wait_result !== undefined || action.retry !== undefined)) continue; // deletes a row, or stores what only the engine reads
       const raw = action.payload ?? (isObject(action.checkpoint) ? action.checkpoint.value : undefined);
       if (typeof raw !== 'string' || !raw.includes(SECRET_MARKER)) problems.push(`${s.id} reaches ${reached.join(', ')}, but script[${k}] stores a value without the marker ${SECRET_MARKER}`);
     }
@@ -204,6 +204,7 @@ const NOT_CHANNELS: Readonly<Record<string, string>> = {
   'group.timeout_ms': "a grouped step's local timeout, as step.timeout_ms",
   'sleep.until': 'an instant: timestamps are metadata a log may carry, which the audit never looks for',
   'step.handler_timeout_ms': "the handler's own timer around the call (Python's asyncio.timeout), never handed to the SDK",
+  'script.retry': "corrupt: a task's stored retry policy, which only the engine reads (T24: tick's jobs), never handed to the SDK",
 };
 
 /**
@@ -364,7 +365,7 @@ function outsideTable(coverage: string): Map<string, { version: string; ids: str
   const rows = new Map<string, { version: string; ids: string[] }>();
   const section = coverage.split("\n## Outside a runner's suite\n")[1]?.split('\n## ')[0] ?? '';
   for (const line of section.split('\n')) {
-    const m = /^\| `([a-z0-9-]+)` \| `([a-z0-9-]+)` \| ([^|]+) \| (.*) \|$/.exec(line);
+    const m = /^\| `([a-z0-9_-]+)` \| `([a-z0-9_-]+)` \| ([^|]+) \| (.*) \|$/.exec(line);
     if (m !== null) rows.set(`${m[1]!} ${m[2]!}`, { version: m[3]!.trim(), ids: [...m[4]!.matchAll(/`([a-z0-9-]+\/[a-z0-9-]+)`/g)].map((x) => x[1]!).sort() });
   }
   return rows;
@@ -473,7 +474,7 @@ test("conformance: release gate 4 counts the APIs an SDK ships: a 1.x SDK withou
   expect(runnerProblems([python], scenarios, at1, coverageText().replace("\n## Outside a runner's suite\n", '\n## Elsewhere\n')).join('\n')).toMatch(/coverage\.md's "Outside a runner's suite" must list `python`, `agents`, 1\.1: `agents\/budget-crash-charged`/);
   // An SDK that ships the API plays its scenarios: coverage.md may no longer list it outside.
   expect(runnerProblems([{ ...python, ships: ['agents'], ships_later: {} }], scenarios, at1, coverageText()).join('\n')).toMatch(/coverage\.md lists python agents outside a runner's suite, but that runner's SDK ships it/);
-  expect(runnerProblems([{ ...sql, ships: [] }], scenarios, at1, coverageText()).join('\n')).toMatch(/the reference runner sql doesn't ship the agents API/);
+  expect(runnerProblems([{ ...sql, ships: [] }], scenarios, at1, coverageText()).join('\n')).toMatch(/the reference runner sql doesn't ship the agents(, [a-z_]+)* API/);
   expect(runnerProblems([{ ...python, ships: ['telepathy'] }], scenarios, at1, coverageText()).join('\n')).toMatch(/python names the telepathy API, which the scenario format doesn't/);
 });
 

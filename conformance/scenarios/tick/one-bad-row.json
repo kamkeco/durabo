@@ -1,0 +1,48 @@
+{
+  "$schema": "../../schema/scenario.schema.json",
+  "format": 1,
+  "id": "tick/one-bad-row",
+  "title": "a running task whose stored retry policy tick can't read is quarantined at its run deadline, while the same worker's other task is retried and finishes",
+  "description": "T24, one bad row never blocks another. Both tasks run on one worker, blocked, with a run deadline of 1 s and an immediate retry. The suite corrupts t-bad's stored retry policy behind the engine (a row no engine function writes), then passes the deadline: tick's running job fails t-good's attempt and retries it, and quarantines t-bad as a maintenance_error instead of stopping at it. The worker is told both leases are lost, stops both handlers, claims t-good again and completes it; t-bad stays quarantined.",
+  "guarantees": ["T24"],
+  "queues": { "q": {} },
+  "worker": { "concurrency": 2, "lease_ms": 6000 },
+  "handlers": {
+    "job": [
+      { "op": "step", "name": "prepare", "returns": { "ready": true } },
+      { "op": "block", "on_attempts": [1] },
+      { "op": "complete", "echo": "steps" }
+    ]
+  },
+  "tasks": {
+    "t-bad": { "queue": "q", "task": "job", "payload": { "n": 1 }, "options": { "retry": { "kind": "fixed", "delay_ms": 0 }, "deadlines": { "run_ms": 1000 } } },
+    "t-good": { "queue": "q", "task": "job", "payload": { "n": 2 }, "options": { "retry": { "kind": "fixed", "delay_ms": 0 }, "deadlines": { "run_ms": 1000 } } }
+  },
+  "script": [
+    { "do": "start", "runner": "A" },
+    { "do": "enqueue", "task": "t-bad" },
+    { "do": "enqueue", "task": "t-good" },
+    { "do": "await_state", "task": "t-bad", "state": "running" },
+    { "do": "await_state", "task": "t-good", "state": "running" },
+    { "do": "corrupt", "task": "t-bad", "retry": "{\"kind\": \"exponential\", \"base_ms\": \"soon\"}" },
+    { "do": "advance_clock", "ms": 1001 },
+    { "do": "tick" },
+    { "do": "await_state", "task": "t-bad", "state": "quarantined" },
+    { "do": "tick" },
+    { "do": "await_state", "task": "t-good", "state": "succeeded" }
+  ],
+  "expect": {
+    "t-bad": {
+      "state": "quarantined",
+      "epoch": 1,
+      "error": { "type": "maintenance_error", "job": "running" },
+      "attempts": ["quarantined"]
+    },
+    "t-good": {
+      "state": "succeeded",
+      "epoch": 2,
+      "result": { "prepare": { "ready": true } },
+      "effects": { "prepare": 1 }
+    }
+  }
+}

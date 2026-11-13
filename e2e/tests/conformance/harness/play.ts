@@ -134,8 +134,8 @@ export function declaredCatch(scenario: Scenario, alias: string, op: number): Js
  * handler_done, so such a call reaches the record instead of dying with the runner.
  */
 export const QUIET_MS = 1_500;
-/** A runner's polling: claims, lease renewals and ticks, which it sends however idle it is. */
-const POLLING_CALL = /ripresa_v1"?\s*\.\s*"?(claim|renew|tick)\b/i;
+/** A runner's polling: claims, lease renewals and ticks, and E07's listener's calls, which it sends however idle it is. */
+const POLLING_CALL = /ripresa_v1"?\s*\.\s*"?(claim|renew|tick|wake_arm|wake_check|wake_release|wake_handover|ping_listener)\b/i;
 
 /**
  * T22: each state has its predicate (the specification's S1 to S6, docs/spec/invariants.md, and the
@@ -358,10 +358,13 @@ export async function play(scenario: Scenario, fx: PlayFixtures, options: PlayOp
   const actions: Record<string, (a: JsonObject) => Promise<void>> = {
     start: async (a) => {
       const label = String(a.runner ?? 'A');
-      const proxy = await network.proxy({ name: `runner-${label}`, url: recording.route(db.url) });
+      const worker = { ...scenario.worker, ...(isObject(a.worker ?? null) ? (toPlain(a.worker!) as object) : {}) };
+      // E07 (T26): a runner with wake-ups on gets a fault proxy that reads the protocol, so the script
+      // can drop its notifications (drop_notifications); it shapes nothing until then.
+      const notifications = (worker as { wake_ups?: boolean }).wake_ups === true ? { notifications: {} } : {};
+      const proxy = await network.proxy({ name: `runner-${label}`, url: recording.route(db.url), ...notifications });
       const url = new URL(proxy.url);
       url.searchParams.set('application_name', `conformance-${label}`);
-      const worker = { ...scenario.worker, ...(isObject(a.worker ?? null) ? (toPlain(a.worker!) as object) : {}) };
       const runner = await RunnerProcess.start({
         procs, label, spec: options.runner, policy, ...(options.args ? { args: options.args } : {}),
         start: {
@@ -406,6 +409,23 @@ export async function play(scenario: Scenario, fx: PlayFixtures, options: PlayOp
       if (a.mode === 'blackhole') proxy.blackhole();
       else if (a.mode === 'reset') proxy.reset();
       else proxy.pass();
+    },
+    // E07 (T26): from now on every notification on a wake channel (wake-ups and handovers) is
+    // dropped on its way to the runner; health pings pass. await_dropped waits until some were.
+    drop_notifications: async (a) => {
+      const proxy = runners.get(String(a.runner ?? 'A'))?.proxy;
+      if (proxy === undefined) throw new Error(`no runner ${String(a.runner)}`);
+      proxy.setNotificationFaults({ drop: 1, channels: /^ripresa_wake_/ });
+    },
+    await_dropped: async (a) => {
+      const proxy = runners.get(String(a.runner ?? 'A'))?.proxy;
+      if (proxy === undefined) throw new Error(`no runner ${String(a.runner)}`);
+      const count = num(a.count) ?? 1;
+      const deadline = Date.now() + waitMs(a);
+      while (proxy.notificationStats.dropped < count) {
+        if (Date.now() > deadline) throw new Error(`runner ${String(a.runner ?? 'A')}'s proxy dropped ${proxy.notificationStats.dropped} wake notification(s) within ${waitMs(a)} ms, not ${count}`);
+        await new Promise((r) => setTimeout(r, 25));
+      }
     },
     enqueue: async (a) => {
       const alias = String(a.task);
@@ -647,6 +667,11 @@ export async function play(scenario: Scenario, fx: PlayFixtures, options: PlayOp
       if (typeof a.payload === 'string') {
         await unchecked('ripresa.tasks', 'payload');
         await session.query('update ripresa.tasks set payload = $2::jsonb where id = $1', [id, a.payload]);
+      }
+      // A retry policy tick can't read (T24): only the engine reads it, when a deadline or the reaper ends the attempt.
+      if (typeof a.retry === 'string') {
+        await unchecked('ripresa.tasks', 'retry');
+        await session.query('update ripresa.tasks set retry = $2::jsonb where id = $1', [id, a.retry]);
       }
       if (isObject(a.checkpoint ?? null)) {
         const c = a.checkpoint as JsonObject;

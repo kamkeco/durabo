@@ -15,6 +15,7 @@ const BROKEN: RunnerSpec = {
   description: 'the SQL reference runner with one defect, named by its argument',
   command: ['node', 'e2e/tests/conformance/runners/broken.ts'],
   reference: false,
+  ships: ['agents', 'wake_ups'], // the SQL reference runner's
 };
 /**
  * The TypeScript SDK's runner, misconfigured by its argument (CONFIG_DEFECTS in its conformance.ts):
@@ -36,6 +37,7 @@ const cases: Array<{ defect: string; what: string; scenario: string; reads?: Reg
   { defect: 'rerun-step', what: 'runs a step again after its checkpoint', scenario: 'recovery/kill-after-checkpoint', reads: /step reserve ran 2 time\(s\), expected 1/ },
   { defect: 'reorder-steps', what: 'reorders steps', scenario: 'lifecycle/two-steps', reads: /t1: checkpoints is/ },
   { defect: 'always-retryable', what: 'reports non-retryable errors as retryable', scenario: 'retries/non-retryable', reads: /is scheduled, not failed/, timesOut: true },
+  { defect: 'no-safety-poll', what: 'waits for a wake-up notification alone, with no safety poll (T26)', scenario: 'notify/lost-wake-up', reads: /is ready, not succeeded/, timesOut: true },
   { defect: 'no-release', what: 'keeps running tasks claimed on shutdown', scenario: 'shutdown/release-running-task', reads: /is running, not ready/, timesOut: true },
   { defect: 'double-complete', what: 'completes an attempt twice', scenario: 'lifecycle/two-steps', reads: /complete sent for t1@1 after the runner was told the attempt had ended/ },
   {

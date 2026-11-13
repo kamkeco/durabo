@@ -24,6 +24,7 @@ export const CATALOG_OPT_OUTS: Readonly<Record<string, { readonly ids: readonly 
     why: 'the scenario stores values outside the profile behind the engine, with no attempt behind them, to see each runner quarantine them',
   },
   'fencing/clock-back-after-takeover': { ids: ['I2'], why: CLOCK_BACK },
+  'tick/one-bad-row': { ids: ['I8'], why: "the scenario writes a retry policy tick can't read behind the engine, to see tick quarantine that row and carry on (T24)" },
   'fencing/clock-jumps-back': { ids: ['I2'], why: CLOCK_BACK },
   'waits/replay-result-row-missing': {
     ids: ['I3'],
@@ -37,6 +38,8 @@ export interface Worker {
   lease_ms: number;
   poll_ms: number;
   shutdown_grace_ms: number;
+  /** E07 (T26): the SDK's listener on, poll_ms its safety poll; absent: poll-only. */
+  wake_ups?: boolean;
 }
 
 export interface Scenario {
@@ -282,6 +285,7 @@ export function loadScenario(file: string): Scenario {
       lease_ms: int(worker.lease_ms, 30_000),
       poll_ms: int(worker.poll_ms, 20),
       shutdown_grace_ms: int(worker.shutdown_grace_ms, 0),
+      ...(worker.wake_ups === true ? { wake_ups: true } : {}),
     },
     handlers: raw.handlers as Record<string, Json[]>,
     tasks,

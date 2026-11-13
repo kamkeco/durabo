@@ -6,7 +6,7 @@
       "command": ["node", "e2e/tests/conformance/runners/sql/main.ts"],
       "reference": true,
       "duration_unit": "ms",
-    "ships": ["agents"]
+    "ships": ["agents", "wake_ups"]
     },
     {
       "name": "typescript",
@@ -18,7 +18,8 @@
       "sdk": "sdk/typescript/package.json",
       "ships": [],
       "ships_later": {
-        "agents": "1.1: E22's SDK side, the agent API with budgets (agents.md 2.10; STATUS, E22 ships its engine in 1.0 and its SDK side in 1.1)"
+        "agents": "1.1: E22's SDK side, the agent API with budgets (agents.md 2.10; STATUS, E22 ships its engine in 1.0 and its SDK side in 1.1)",
+        "wake_ups": "1.1: main's TypeScript SDK polls only, with no E07 listener (STATUS, 1.0.0 ships with the Python SDK only; the TypeScript SDK, E13, moves to 1.1)"
       },
       "pending": {
         "transactions/cancelled-during-step": "E08: main's TypeScript SDK has no ctx.transaction (TypeScript round 10's, paused until 1.1)",
@@ -175,7 +176,7 @@
       "reference": false,
       "duration_unit": "s",
       "sdk": "sdk/python/pyproject.toml",
-      "ships": [],
+      "ships": ["wake_ups"],
       "ships_later": {
         "agents": "1.1: E22's SDK side, the agent API with budgets (agents.md 2.10, Python P1; STATUS, E22 ships its engine in 1.0 and its SDK side in 1.1)"
       },
