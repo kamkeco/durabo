@@ -1,6 +1,8 @@
 # Lint and build, check the DCO sign-offs, and run the e2e suite on every supported PostgreSQL
 # major version.
 # Branch protection should require the "CI passed" job, which fails when any required job fails.
+# The release workflow runs all of it on the commit it releases, before it signs or publishes
+# anything (release.yml, the "suites" job, with `release: true`).
 # Nothing here needs secrets or external services.
 name: CI
 
@@ -10,12 +12,20 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      release:
+        description: Called by the release workflow, which needs every required job and nothing else.
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
+# A called run's github.workflow is its caller's, so a release's run never queues behind, or
+# replaces, a CI run of the same branch.
 concurrency:
-  group: ci-${{ github.event.pull_request.number || github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -451,6 +461,9 @@ jobs:
   # killed worker, checked against bench/gate-baseline.json, which was measured on PostgreSQL 17.
   bench-gate:
     name: Bench gate (PostgreSQL 17)
+    # Not required (see ci-passed), so a release, which needs the whole called run to succeed,
+    # doesn't run it.
+    if: ${{ !inputs.release }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     services:
