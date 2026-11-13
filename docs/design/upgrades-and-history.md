@@ -722,6 +722,14 @@ twice L1's CPU a read (review F7). So:
     `oldest_finished_at`, once a queue's final tasks have moved, is estimated from the oldest bucket
     still held (its start less the queue's retention, one probe of `history_buckets`; the
     coordinator's decisions 2 and 3 on round L2-B2r; contract, "The history layout").
+- **E22's budgets in `task_detail`.** A task inside a budget tree, an owner of budgets or a
+    descendant (whose detail shows its root's tree budgets), also reads `ripresa.budgets` by
+    `budgets_owner`: 4 more locks, the table and its three indexes, so **56 + 3P**; a root without
+    budgets reads nothing of it and stays at 52 + 3P. A descendant reads it whether or not its root
+    owns budgets (the detail reads no root row to find out). Measured cold at P = 12 and 15 (PG17 and
+    18): 86 and 95 for a root without budgets, 90 and 99 for a budget-owning root, its child and a
+    child of a root without budgets (`tests/layout/reads.e2e.ts`, the budget tree's case). An
+    operator read, so the cap below is unchanged.
 
   So `F0 + 3P ≤ max_locks_per_transaction − 16` with F0 = 29 (`wait_results`, the widest hot
   path): the cap is **6** at the default 64 (29 + 18 = 47), **27** at 128 and **49** at 192, the
