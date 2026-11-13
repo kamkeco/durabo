@@ -45,6 +45,13 @@
       "items": { "type": "string" },
       "uniqueItems": true
     },
+    "needs": {
+      "description": "The SDK APIs beyond the core the scenario needs (agents: E22's budgets, approvals and streams). A runner whose SDK doesn't ship one (runners.json, ships) doesn't play the scenario: it is outside that SDK version's suite, neither pending nor known (release gate 4 counts the APIs an SDK ships).",
+      "type": "array",
+      "items": { "enum": ["agents"] },
+      "minItems": 1,
+      "uniqueItems": true
+    },
     "duration_unit": {
       "description": "The unit of the SDK duration API the scenario is for, when a fraction of a millisecond decides the outcome: ms (the API refuses it) or s (the API rounds it up to whole milliseconds on the wire). Played by the runners whose duration_unit (runners.json) is the same, and by the reference runner, told the unit in its start command.",
       "enum": ["ms", "s"]

@@ -48,6 +48,8 @@ export interface Scenario {
   errorTypes: string[];
   pending?: { waits_for: string; reason?: string };
   requires: string[];
+  /** The SDK APIs beyond the core the scenario needs (`needs`, API_NAMES): a runner whose SDK doesn't ship one doesn't play it. */
+  needs: string[];
   /** The unit of the SDK duration API the scenario is for (a fraction of a millisecond), when it matters: see plays(). */
   durationUnit?: DurationUnit;
   clock: string;
@@ -82,6 +84,13 @@ export interface RunnerSpec {
   pending?: Record<string, string>;
   /** The unit the SDK's duration API takes: `ms` (refuses a fraction) or `s` (rounds it up to whole milliseconds). */
   duration_unit?: DurationUnit;
+  /**
+   * The APIs beyond the core its SDK ships (API_NAMES; STATUS, "Release gate 4 counts the APIs an
+   * SDK ships"): a scenario that needs another is outside its suite, neither run, pending nor known.
+   */
+  ships?: string[];
+  /** For each API a scenario needs that the SDK doesn't ship yet: the version that brings it, and why. */
+  ships_later?: Record<string, string>;
 }
 
 export type DurationUnit = 'ms' | 's';
@@ -89,13 +98,27 @@ export type DurationUnit = 'ms' | 's';
 /**
  * Whether a runner plays a scenario at all: a scenario written for one duration unit is played by
  * the runners whose SDK API takes it, and by the reference runner, which emulates both (it is told
- * the unit in its start command). Not pending for the others: it doesn't apply to their API.
+ * the unit in its start command). Not pending for the others: it doesn't apply to their API. And a
+ * scenario that needs an API the runner's SDK doesn't ship (missingApis) is outside its suite.
  */
 export function plays(runner: RunnerSpec, scenario: Scenario): boolean {
-  return scenario.durationUnit === undefined || runner.reference || (runner.duration_unit ?? 'ms') === scenario.durationUnit;
+  return missingApis(runner, scenario).length === 0
+    && (scenario.durationUnit === undefined || runner.reference || (runner.duration_unit ?? 'ms') === scenario.durationUnit);
+}
+
+/**
+ * The APIs a scenario needs that the runner's SDK doesn't ship (runners.json `ships`): the scenario is
+ * outside that runner's suite, as release gate 4 counts the APIs an SDK's version has. The reference
+ * runner declares them too, and must ship every one (coverage.e2e.ts).
+ */
+export function missingApis(runner: RunnerSpec, scenario: Scenario): string[] {
+  return scenario.needs.filter((api) => !(runner.ships ?? []).includes(api));
 }
 
 const schema = parseJson(readFileSync(join(CONFORMANCE, 'schema', 'scenario.schema.json'), 'utf8')) as JsonObject;
+
+/** The APIs a scenario may need (the schema's `needs`): beyond the core instructions every SDK maps. */
+export const API_NAMES: readonly string[] = (((schema.properties as JsonObject).needs as JsonObject).items as JsonObject).enum as string[];
 
 function resolveRef(ref: string): JsonObject {
   let node: Json = schema;
@@ -249,6 +272,7 @@ export function loadScenario(file: string): Scenario {
     errorTypes,
     ...(pending === undefined ? {} : { pending: { waits_for: str(pending.waits_for, ''), ...(typeof pending.reason === 'string' ? { reason: pending.reason } : {}) } }),
     requires: (raw.requires ?? []) as string[],
+    needs: (raw.needs ?? []) as string[],
     ...(raw.duration_unit === 'ms' || raw.duration_unit === 's' ? { durationUnit: raw.duration_unit } : {}),
     clock: str(raw.clock, '2030-01-01T00:00:00.000Z'),
     queues: (raw.queues ?? {}) as Record<string, JsonObject>,

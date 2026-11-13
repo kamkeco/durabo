@@ -47,6 +47,15 @@ Written to the coordinator's decisions, which the engine on this branch doesn't 
 | Scenario | Waits for |
 |---|---|
 
+## Outside a runner's suite
+
+Release gate 4 counts the APIs an SDK ships (`epics/STATUS.md`, Decisions, 2026-11-13): an SDK's version passes every scenario for the APIs it has. A scenario that needs an API beyond the core (`needs`, scenario-format.md) is outside the suite of each runner whose SDK doesn't ship it (`ships` in `runners.json`): that runner never plays it, and it is neither pending nor known for it, so an SDK at 1.x still lists nothing pending or known. Each such runner names the version that brings the API (`ships_later`), and this table shows it, so that version's work stays visible. `coverage.e2e.ts` checks the table against `runners.json` and the scenarios, and the reference runner ships every API.
+
+| Runner | API | Ships in | Scenarios |
+|---|---|---|---|
+| `python` | `agents` | 1.1 | `agents/budget-crash-charged` |
+| `typescript` | `agents` | 1.1 | `agents/budget-crash-charged` |
+
 ## Fields left out of goldens
 
 Some scenarios leave a history field out of the golden while a decision is pending (the scenario's `compare.ignore` gives the reason). The scenario's own `expect` still checks what the decision doesn't change.

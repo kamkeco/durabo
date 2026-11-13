@@ -14,7 +14,9 @@ import {
   type Command, durationMs, encodeTagged, type HandlerOutcome, instant, type Instruction, type KillPoint, operationName, optionsInUnit, PROTOCOL,
   Protocol, setDurationUnit, type StartCommand, ValueProfileError, type WorkerOptions, untilContinuedOrAborted } from '../protocol.ts';
 
-const SUPPORTS = ['step', 'group', 'sleep', 'complete', 'fail', 'block', 'keep_going', 'transaction', 'spawn', 'send', 'receive', 'wait', 'continue_as_new', 'patch'];
+const SUPPORTS = ['step', 'group', 'sleep', 'complete', 'fail', 'block', 'keep_going', 'transaction', 'spawn', 'send', 'receive', 'wait', 'continue_as_new', 'patch',
+          // The APIs beyond the core it ships (runners.json `ships`): E22's budgets.
+          'agents'];
 const RAW = (text: string): string => text;
 // jsonb, json and timestamptz arrive as the text PostgreSQL sent; bigints as decimal text.
 pg.types.setTypeParser(3802, RAW);

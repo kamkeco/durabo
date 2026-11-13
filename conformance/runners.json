@@ -5,7 +5,8 @@
       "description": "The SQL reference runner: a worker calling the ripresa_v1 functions directly, with no SDK",
       "command": ["node", "e2e/tests/conformance/runners/sql/main.ts"],
       "reference": true,
-      "duration_unit": "ms"
+      "duration_unit": "ms",
+    "ships": ["agents"]
     },
     {
       "name": "typescript",
@@ -15,6 +16,10 @@
       "duration_unit": "ms",
       "requires": "sdk/typescript/node_modules/pg/package.json",
       "sdk": "sdk/typescript/package.json",
+      "ships": [],
+      "ships_later": {
+        "agents": "1.1: E22's SDK side, the agent API with budgets (agents.md 2.10; STATUS, E22 ships its engine in 1.0 and its SDK side in 1.1)"
+      },
       "pending": {
         "transactions/cancelled-during-step": "E08: main's TypeScript SDK has no ctx.transaction (TypeScript round 10's, paused until 1.1)",
         "transactions/commit-together": "E08: main's TypeScript SDK has no ctx.transaction (TypeScript round 10's, paused until 1.1)",
@@ -39,8 +44,7 @@
         "codec/unknown-codec-quarantines": "E11: main's TypeScript SDK has no codec envelopes, so it hands {\"$codec\": ...} to the handler as a plain object (its E11 round is 1.1's, from conformance/vectors/codec-envelopes.json)",
         "codec/malformed-id-quarantines": "E11: main's TypeScript SDK has no codec envelopes, so it hands {\"$codec\": ...} to the handler as a plain object (its E11 round is 1.1's, from conformance/vectors/codec-envelopes.json)",
         "codec/codec-member-round-trips": "E11: main's TypeScript SDK has no codec envelopes, so it stores a top-level $codec member unescaped (its E11 round is 1.1's, from conformance/vectors/codec-envelopes.json)",
-        "codec/escaped-envelope-unwrapped-once": "E11: main's TypeScript SDK has no codec envelopes, so it hands a plain/1 envelope to the handler as it is stored (its E11 round is 1.1's, from conformance/vectors/codec-envelopes.json)",
-        "agents/budget-crash-charged": "E22: the SDK has no agent API with budgets yet (agents.md 2.10, Python P1; STATUS, E22's SDK side ships in 1.1)"
+        "codec/escaped-envelope-unwrapped-once": "E11: main's TypeScript SDK has no codec envelopes, so it hands a plain/1 envelope to the handler as it is stored (its E11 round is 1.1's, from conformance/vectors/codec-envelopes.json)"
       },
       "known": [
         {
@@ -171,10 +175,12 @@
       "reference": false,
       "duration_unit": "s",
       "sdk": "sdk/python/pyproject.toml",
+      "ships": [],
+      "ships_later": {
+        "agents": "1.1: E22's SDK side, the agent API with budgets (agents.md 2.10, Python P1; STATUS, E22 ships its engine in 1.0 and its SDK side in 1.1)"
+      },
       "known": [],
-      "pending": {
-        "agents/budget-crash-charged": "E22: the SDK has no agent API with budgets yet (agents.md 2.10, Python P1; STATUS, E22's SDK side ships in 1.1)"
-      }
+      "pending": {}
     }
   ]
 }

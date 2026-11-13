@@ -13,7 +13,7 @@ import { type HoldPolicy, RunnerProcess, type RunnerEvent } from './driver.ts';
 import { attemptRewrites, type Effect, installTransitionLog, readHistory } from './history.ts';
 import { auditLogs, type LogRecord, logRecords } from './logs.ts';
 import { canonical, fromPlain, isObject, type Json, type JsonObject, Num, obj, summarizeLong, toPlain } from './json.ts';
-import { flatInstructions, handlerKey, type RunnerSpec, type Scenario } from './scenario.ts';
+import { flatInstructions, handlerKey, missingApis, type RunnerSpec, type Scenario } from './scenario.ts';
 import { auditCalls, buildTraces, ENGINE_ERROR_TYPES, toldLost } from './trace.ts';
 import { RecordingProxy } from './wire.ts';
 
@@ -172,6 +172,12 @@ const STATE_PREDICATES = `
 
 export async function play(scenario: Scenario, fx: PlayFixtures, options: PlayOptions): Promise<PlayResult> {
   const { db, procs, network, clock } = fx;
+  // Release gate 4 counts the APIs an SDK ships (STATUS): a scenario needing one the runner's SDK
+  // doesn't ship (runners.json `ships`) is outside its suite, so the runner is never asked to play it.
+  const outside = missingApis(options.runner, scenario);
+  if (outside.length > 0) {
+    throw new Error(`${scenario.id} needs the ${outside.join(', ')} API, which runner ${options.runner.name}'s SDK doesn't ship (runners.json): outside its suite, not played`);
+  }
   const awaitMs = options.awaitTimeoutMs ?? 30_000;
   const waitMs = (a: JsonObject): number => Math.min(num(a.timeout_ms) ?? awaitMs, options.waitCapMs ?? Number.POSITIVE_INFINITY);
   const problems: string[] = []; // the safety list (PlayResult.safety)
@@ -368,6 +374,10 @@ export async function play(scenario: Scenario, fx: PlayFixtures, options: PlayOp
       events.set(label, runner.events);
       const missing = [...new Set(Object.values(scenario.handlers).flatMap(flatInstructions).map((i) => String(i.op)))].filter((op) => !runner.supports.includes(op));
       if (missing.length > 0) throw new Error(`runner ${options.runner.name} doesn't support ${missing.join(', ')}`);
+      // An API runners.json says the SDK ships, the runner reports in `supports` too: declaring it
+      // means playing its scenarios, and passing them.
+      const unreported = scenario.needs.filter((api) => !runner.supports.includes(api));
+      if (unreported.length > 0) throw new Error(`runner ${options.runner.name} ships the ${unreported.join(', ')} API (runners.json), but its ready event doesn't report it in supports`);
     },
     stop: async (a) => {
       await stopGracefully(runnerFor(a.runner)).catch((error: Error) => {
