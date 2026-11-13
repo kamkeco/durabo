@@ -2,7 +2,7 @@
 // conformance/schema/scenario.schema.json by the small JSON Schema checker below (the subset of
 // draft 2020-12 the schema uses), with the defaults filled in.
 
-import { readdirSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -80,6 +80,11 @@ export interface RunnerSpec {
   known?: KnownEntry[];
   /** Scenarios the SDK can't run yet, each with the reason (an API it doesn't have): not run. */
   pending?: Record<string, string>;
+  /**
+   * Why the runner doesn't run behind a transaction pooler (RIPRESA_TEST_POOLER_URL), when it
+   * doesn't: then such a run leaves it out, as `available` says.
+   */
+  transaction_pooler?: string;
   /** The unit the SDK's duration API takes: `ms` (refuses a fraction) or `s` (rounds it up to whole milliseconds). */
   duration_unit?: DurationUnit;
 }
@@ -268,4 +273,19 @@ export function loadRunners(): RunnerSpec[] {
     }));
     return spec;
   });
+}
+/**
+ * Why `runner` can't run here, or undefined when it can: its SDK isn't installed (`requires`), or the
+ * run goes through a transaction pooler (RIPRESA_TEST_POOLER_URL) and the runner doesn't
+ * (`transaction_pooler`: the TypeScript SDK's route through one is 1.1).
+ */
+export function unavailable(runner: RunnerSpec): string | undefined {
+  if (runner.requires !== undefined && !existsSync(join(ROOT, runner.requires))) return `${runner.requires} is missing`;
+  if (process.env.RIPRESA_TEST_POOLER_URL && runner.transaction_pooler !== undefined) return `not behind a transaction pooler: ${runner.transaction_pooler}`;
+  return undefined;
+}
+
+/** The runners that can run here (`unavailable`). */
+export function availableRunners(): RunnerSpec[] {
+  return loadRunners().filter((r) => unavailable(r) === undefined);
 }

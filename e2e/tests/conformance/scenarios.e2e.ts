@@ -8,7 +8,7 @@
 //   RIPRESA_CONFORMANCE_PENDING=1 scripts/e2e.sh tests/conformance    also run pending scenarios, to see whether
 //                                                                     their decision has landed (they fail until it has)
 
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 
 import { expect, test } from '../../fixtures/index.ts';
@@ -16,13 +16,13 @@ import { UPDATE } from './harness/golden.ts';
 import { formatGolden } from './harness/json.ts';
 import { judge } from './harness/known.ts';
 import { play } from './harness/play.ts';
-import { CATALOG_OPT_OUTS, loadRunners, loadScenarios, plays, ROOT } from './harness/scenario.ts';
+import { availableRunners, CATALOG_OPT_OUTS, loadRunners, loadScenarios, plays, unavailable } from './harness/scenario.ts';
 
 const scenarios = loadScenarios();
 const PENDING = process.env.RIPRESA_CONFORMANCE_PENDING === '1';
 /** RIPRESA_CONFORMANCE_DUMP=<dir>: each run's normalized history goes to <dir>/<runner>/<scenario id>.json. */
 const DUMP = process.env.RIPRESA_CONFORMANCE_DUMP;
-const runners = loadRunners().filter((r) => r.requires === undefined || existsSync(join(ROOT, r.requires)));
+const runners = availableRunners();
 
 // What each runner plays (item 8), so nothing is left out quietly: how many scenarios run, how many
 // of those carry known discrepancies, and how many are pending, for everyone or for its SDK alone.
@@ -31,7 +31,7 @@ test('conformance: what each runner plays', async () => {
   for (const listed of loadRunners()) {
     const runner = runners.find((r) => r.name === listed.name);
     if (runner === undefined) {
-      lines.push(`${listed.name}: not available here (${String(listed.requires)} is missing): no scenario runs`);
+      lines.push(`${listed.name}: not available here (${String(unavailable(listed))}): no scenario runs`);
       continue;
     }
     const unit = scenarios.filter((s) => !plays(runner, s)).length;
