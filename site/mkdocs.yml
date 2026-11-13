@@ -72,7 +72,8 @@ validation:
   anchors: warn
 
 # The 1.0 nav. Sections a later slice of E21 writes (Guides, Operations) join it with their first
-# page: neither has a page yet, so neither is listed.
+# page. Operations has one so far, the upgrade guide (E17 Done-when 4, docs/upgrading.md, whose plan
+# scripts/upgrade-guide.mjs writes from migrate's dry run); the rest of E21's pages join it later.
 nav:
   - Home: index.md
   - Get started:
@@ -85,6 +86,8 @@ nav:
       - Waits and child workflows: concepts/waits.md
       - Time: concepts/time.md
   - The failure model: failure-model.md
+  - Operations:
+      - Upgrading: operations/upgrades.md
   - Reference:
       - Python SDK: reference/python-sdk.md
       - Python API: reference/python.md

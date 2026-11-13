@@ -439,9 +439,12 @@ jobs:
     env:
       RIPRESA_TEST_ADMIN_URL: postgres://ripresa:ripresa@127.0.0.1:5432/postgres
     steps:
+      # The history: the upgrade guide's test (tests/docs/upgrading.e2e.ts) installs the engine of
+      # the version ci/upgrade-from names, once it names a commit or tag.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0
       - name: Configure PostgreSQL like the dev database
         env:
           CONTAINER: ${{ job.services.postgres.id }}
