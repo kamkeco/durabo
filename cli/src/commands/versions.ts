@@ -343,7 +343,7 @@ export const versionsStatus: CommandSpec<Ctx> = {
     const started = Date.now();
     const changes: Array<{ at: string; state: string; generation: string | null; note?: string }> = [];
     const say = (note: string | undefined): void => {
-      changes.push({ at: new Date().toISOString(), state: s.state, generation: s.generation, ...(note === undefined ? {} : { note }) });
+      changes.push({ at: new Date().toISOString().replace(/(\.\d{3})Z$/, '$1000Z'), state: s.state, generation: s.generation, ...(note === undefined ? {} : { note }) });
       if (!ctx.json) {
         if (note !== undefined) ctx.out(note);
         ctx.out(statusLines(q, t, v, s).join('\n'));

@@ -31,11 +31,13 @@ export interface Lag {
 
 /** What tick's jobs have overdue (ripresa_v1.maintenance_lag), most overdue first. */
 export async function maintenanceLag(db: Db): Promise<Lag[]> {
-  const rows = await db.query<{ job: string; due_at: Date | null; lag_ms: number | null; item: string; capped: boolean }>(
-    'select job, due_at, lag_ms::float8 as lag_ms, item, capped from ripresa_v1.maintenance_lag()');
-  return rows
-    .map((r) => ({ job: r.job, due_at: r.due_at === null ? null : r.due_at.toISOString(), lag_ms: r.lag_ms, item: r.item, capped: r.capped }))
-    .sort((a, b) => (b.lag_ms ?? -1) - (a.lag_ms ?? -1));
+      // due_at as the engine's JSON reads write times (UTC, microseconds), like every time in --json.
+      const rows = await db.query<{ job: string; due_at: string | null; lag_ms: number | null; item: string; capped: boolean }>(
+        `select job, to_char(due_at at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') as due_at, lag_ms::float8 as lag_ms, item, capped
+       from ripresa_v1.maintenance_lag()`);
+      return rows
+        .map((r) => ({ job: r.job, due_at: r.due_at, lag_ms: r.lag_ms, item: r.item, capped: r.capped }))
+        .sort((a, b) => (b.lag_ms ?? -1) - (a.lag_ms ?? -1));
 }
 
 /** The rows of maintenanceLag that found something due. */

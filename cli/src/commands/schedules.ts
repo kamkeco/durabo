@@ -79,12 +79,12 @@ export const schedulesListAlias: CommandSpec<Ctx> = {
 };
 
 interface FireTime {
-  readonly fire_at: Date;
+  readonly fire_at: string;
   readonly local_time: string;
 }
 
 function fireTimes(rows: readonly FireTime[]): Array<{ fire_at: string; local_time: string }> {
-  return rows.map((r) => ({ fire_at: r.fire_at.toISOString(), local_time: r.local_time }));
+  return rows.map((r) => ({ fire_at: r.fire_at, local_time: r.local_time }));
 }
 
 export const schedulesShow: CommandSpec<Ctx> = {
@@ -94,13 +94,13 @@ export const schedulesShow: CommandSpec<Ctx> = {
   async run(ctx) {
     const name = ctx.arg(0);
     const db = await ctx.db();
-    const rows = await db.query<Record<string, unknown>>('select * from ripresa_v1.schedule($1)', [name]);
+    const rows = await db.query<Record<string, unknown>>(SHOW, [name]);
     const s = rows[0];
     if (s === undefined) throw new CliError('not_found', `no schedule ${JSON.stringify(name)}`, '`ripresa schedules` lists them');
-    const next = fireTimes(await db.query<FireTime>('select fire_at, local_time from ripresa_v1.next_fire_times($1, 5)', [name]));
+    const next = fireTimes(await db.query<FireTime>(`select ${FIRE} from ripresa_v1.next_fire_times($1, 5)`, [name]));
     if (ctx.json) return ctx.emit({ schedule: s, next_fire_times: next });
     const spec = s.spec as Record<string, unknown>;
-    const at = (v: unknown) => (v instanceof Date ? time(v.toISOString()) : text(v));
+    const at = (v: unknown) => (typeof v === 'string' ? time(v) : text(v));
     ctx.out([
       `schedule:  ${String(s.name)}${s.owner ? ` (owner ${String(s.owner)})` : ''}`,
       `state:     ${String(s.state)}`,
@@ -144,6 +144,22 @@ function adminCommand(verb: 'pause' | 'resume', outcomes: typeof PAUSE): Command
 }
 
 export const schedulesPause = adminCommand('pause', PAUSE);
+/** A timestamptz column as the engine's JSON reads write times (ripresa.iso: UTC, microseconds). */
+const iso = (c: string, from = 's.'): string => `to_char(${from}${c} at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') as ${c}`;
+
+/** A fire time's columns, its time as iso writes it. */
+const FIRE = `${iso('fire_at', '')}, local_time`;
+
+/**
+ * One schedule, its columns as `schedules list --json` has them (S10, F4): times as the engine's
+ * ISO text, counters as numbers. Read as schedule(name) returns them, times came out as JavaScript
+ * dates (milliseconds) and the bigint counters as strings.
+ */
+const SHOW = `select s.name, s.owner, s.state, s.spec, ${iso('next_fire_at')}, ${iso('pending_fire_at')}, ${iso('last_fire_at')},
+  s.last_task_id, s.fired::float8 as fired, s.overlapped::float8 as overlapped, s.dropped::float8 as dropped,
+  ${iso('missed_through')}, ${iso('handled_through')}, s.error, ${iso('created_at')}, ${iso('updated_at')}
+  from ripresa_v1.schedule($1) as s`;
+
 export const schedulesResume = adminCommand('resume', RESUME);
 
 export const schedulesPreview: CommandSpec<Ctx> = {
@@ -169,8 +185,8 @@ export const schedulesPreview: CommandSpec<Ctx> = {
     }
     const db = await ctx.db();
     const rows = name !== undefined
-      ? await db.query<FireTime>('select fire_at, local_time from ripresa_v1.next_fire_times($1, $2)', [name, count])
-      : await db.query<FireTime>('select fire_at, local_time from ripresa_v1.preview_schedule($1::jsonb, $2)', [JSON.stringify(parsed), count]);
+      ? await db.query<FireTime>(`select ${FIRE} from ripresa_v1.next_fire_times($1, $2)`, [name, count])
+      : await db.query<FireTime>(`select ${FIRE} from ripresa_v1.preview_schedule($1::jsonb, $2)`, [JSON.stringify(parsed), count]);
     if (name !== undefined && rows.length === 0) {
       const exists = await db.query('select 1 from ripresa_v1.schedule($1)', [name]);
       if (exists.length === 0) throw new CliError('not_found', `no schedule ${JSON.stringify(name)}`, '`ripresa schedules` lists them');
