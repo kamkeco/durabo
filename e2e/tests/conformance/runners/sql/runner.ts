@@ -469,7 +469,10 @@ export class SqlRunner {
     setDurationUnit(command.duration_unit); // the SDK API unit the scenario is for: a fraction refused (ms) or rounded up (s)
     // Step 5: every connection gets a statement timeout well under lease_ms / 3.
     const timeout = Math.max(500, Math.floor(this.options.lease_ms / 4));
-    const config = { connectionString: command.database_url, statement_timeout: timeout, keepAlive: true };
+    // In the startup packet's `options`, as the Python SDK sends it: a transaction pooler refuses a
+    // statement_timeout startup parameter, and drops `options` (PgBouncer with ignore_startup_parameters
+    // = options), when the pooled role carries the setting instead (core contract, section 6, item 2).
+    const config = { connectionString: command.database_url, options: `-c statement_timeout=${timeout}`, keepAlive: true };
     this.pool = new pg.Pool({ ...config, max: this.options.concurrency + 2 });
     this.pool.on('error', (error) => process.stderr.write(`idle connection lost: ${error.message}\n`));
     this.config = config;

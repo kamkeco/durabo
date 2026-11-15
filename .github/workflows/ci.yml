@@ -1,6 +1,8 @@
 # Lint and build, check the DCO sign-offs, and run the e2e suite on every supported PostgreSQL
 # major version.
 # Branch protection should require the "CI passed" job, which fails when any required job fails.
+# The release workflow runs all of it on the commit it releases, before it signs or publishes
+# anything (release.yml, the "suites" job, with `release: true`).
 # Nothing here needs secrets or external services.
 name: CI
 
@@ -10,12 +12,20 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      release:
+        description: Called by the release workflow, which needs every required job and nothing else.
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
+# A called run's github.workflow is its caller's, so a release's run never queues behind, or
+# replaces, a CI run of the same branch.
 concurrency:
-  group: ci-${{ github.event.pull_request.number || github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -160,12 +170,14 @@ jobs:
           retention-days: 7
 
   pgbouncer:
-    name: e2e behind PgBouncer (transaction mode, allowed to fail)
+    name: conformance behind PgBouncer (transaction mode, poll-only)
     # The processes under test reach PostgreSQL through PgBouncer, while the harness's admin work
     # (the engine template and its lock, CREATE and DROP DATABASE) and the tests' own connections
-    # go to it directly, as e2e/fixtures/db.ts describes. Allowed to fail until poll-only mode,
-    # which works behind a transaction-mode pooler, arrives with E07.
-    continue-on-error: true
+    # go to it directly, as e2e/fixtures/db.ts describes. Required (E07 Done-when 5, E01 Done-when
+    # 2): the conformance suite, its Python runner in poll-only mode and the SQL reference, through
+    # PgBouncer as a role that carries the session settings PgBouncer drops from the startup options
+    # (core contract, section 6, item 2). The TypeScript runner's route through a pooler is 1.1
+    # (conformance/runners.json, transaction_pooler); what else can't run there: e2e/README.md.
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     services:
@@ -186,8 +198,9 @@ jobs:
     env:
       # Admin work and the tests' own connections: PostgreSQL itself.
       RIPRESA_TEST_ADMIN_URL: postgres://ripresa:ripresa@127.0.0.1:5432/postgres
-      # db.url, which the SDK workers and other processes under test get: PgBouncer.
-      RIPRESA_TEST_POOLER_URL: postgres://ripresa:ripresa@127.0.0.1:6432/postgres
+      # db.url, which the SDK workers and other processes under test get: PgBouncer, as the pooled
+      # role (pgbouncer-role.sh, below).
+      RIPRESA_TEST_POOLER_URL: postgres://ripresa_pooled:ripresa@127.0.0.1:6432/postgres
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -196,8 +209,12 @@ jobs:
         env:
           CONTAINER: ${{ job.services.postgres.id }}
         run: .github/scripts/tune-postgres.sh "$CONTAINER"
+      # The role processes connect as: read committed and the timeouts for the scenarios' shortest
+      # lease, 3 s (conformance/scenarios), since PgBouncer drops the SDK's startup options.
+      - name: Create the pooled role with the session settings
+        run: .github/scripts/pgbouncer-role.sh "$RIPRESA_TEST_ADMIN_URL" ripresa_pooled ripresa 3000
       - name: Start PgBouncer in transaction mode
-        run: .github/scripts/start-pgbouncer.sh 5432
+        run: .github/scripts/start-pgbouncer.sh 5432 ripresa_pooled ripresa
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 24
@@ -207,18 +224,8 @@ jobs:
         if: hashFiles('sdk/python/pyproject.toml') != ''
         with:
           python-version: '3.13'
-      # As in the e2e job: the TLS tests' own server (CLI slice 6, item 14).
-      - name: Provide initdb and pg_ctl for the TLS tests
-        run: |
-          if [ ! -x /usr/lib/postgresql/16/bin/initdb ] || [ ! -x /usr/lib/postgresql/16/bin/pg_ctl ]; then
-            sudo mkdir -p /etc/postgresql-common/createcluster.d
-            echo 'create_main_cluster = false' | sudo tee /etc/postgresql-common/createcluster.d/ripresa-e2e.conf >/dev/null
-            sudo apt-get update -qq
-            sudo apt-get install -y -qq --no-install-recommends postgresql-16
-          fi
-          echo "RIPRESA_E2E_PG_BIN=/usr/lib/postgresql/16/bin" >> "$GITHUB_ENV"
-      - name: Run the e2e suite through PgBouncer
-        run: scripts/e2e.sh
+      - name: Run the conformance suite through PgBouncer
+        run: scripts/e2e.sh tests/conformance tests/harness/suite.e2e.ts
       - name: Show the PgBouncer log
         if: always()
         run: cat "$RUNNER_TEMP/pgbouncer/pgbouncer.log" || true
@@ -451,6 +458,9 @@ jobs:
   # killed worker, checked against bench/gate-baseline.json, which was measured on PostgreSQL 17.
   bench-gate:
     name: Bench gate (PostgreSQL 17)
+    # Not required (see ci-passed), so a release, which needs the whole called run to succeed,
+    # doesn't run it.
+    if: ${{ !inputs.release }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     services:
@@ -498,7 +508,7 @@ jobs:
     if: always()
     # bench-gate isn't required until it has run green on GitHub once: its baseline was measured on
     # the dev machine's PostgreSQL 17 build (epics/STATUS.md, decisions).
-    needs: [lint, dco, e2e, cli, replay, docs, tla-models, tla]
+    needs: [lint, dco, e2e, pgbouncer, cli, replay, docs, tla-models, tla]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:

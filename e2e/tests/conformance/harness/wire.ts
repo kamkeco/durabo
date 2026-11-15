@@ -8,7 +8,10 @@
 // sends `set ripresa.fake_now = '<instant>'` on each connection the next time that connection is
 // idle (no transaction, nothing in flight), before forwarding the client's next message, and
 // swallows the replies. An SDK can't tell, so any SDK runs on virtual time unchanged. setClock()
-// resolves once every idle connection has confirmed the new time (review F3).
+// resolves once every idle connection has confirmed the new time (review F3). Behind a transaction
+// pooler (`pooled`), where a session SET reaches only the server connection it ran on, the SET
+// travels instead at the head of each cycle that starts outside a transaction, in that cycle's own
+// transaction (Connection's #carry).
 
 import net from 'node:net';
 
@@ -164,6 +167,8 @@ class Connection {
   /** The clock the server confirmed for this session: the injected SET's ReadyForQuery arrived without an error. */
   #acked: string | null | undefined = undefined;
   #injectFailed = false;
+  /** Replies of a clock SET carried in the client's own cycle (#carry) still to swallow. */
+  #swallow = 0;
   /** A call held by a script's hold_call: the message that starts it waits, unsent, at the head of the outbox. */
   #holding = false;
   #status = 'I';
@@ -250,6 +255,8 @@ class Connection {
    * is idle, before anything it sends next.
    */
   caughtUp(target: string | null): boolean {
+    // Behind a pooler every cycle carries the clock it starts on, so whatever is sent next has it.
+    if (this.#proxy.pooled) return true;
     return this.#acked === target || (!this.#injecting && !this.#idle());
   }
 
@@ -317,7 +324,7 @@ class Connection {
   #pump(): void {
     while (!this.#injecting) {
       const target = this.#proxy.clock;
-      if (this.#idle() && this.#clock !== target) {
+      if (!this.#proxy.pooled && this.#idle() && this.#clock !== target) {
         this.#injecting = true;
         this.#injectFailed = false;
         this.#clock = target;
@@ -326,6 +333,11 @@ class Connection {
       }
       const msg = this.#outbox[0];
       if (msg === undefined || this.#holding) return;
+      // Behind a transaction pooler, a message that opens a cycle outside a transaction carries the
+      // clock (#carry); one sent before the last cycle's answers are in waits for them, since only
+      // they say whether that cycle left a transaction open.
+      const carries = this.#carries(msg);
+      if (carries && this.#expect.length > 0) return;
       // A held call waits before its first message, so the connection stays idle and on the clock.
       if (this.#ready && this.#proxy.takeHold(this, this.#sqlOf(msg))) {
         this.#holding = true;
@@ -333,7 +345,7 @@ class Connection {
       }
       this.#outbox.shift();
       this.#track(msg);
-      this.#server.write(msg);
+      this.#server.write(carries && this.#status === 'I' ? this.#carry(msg, target) : msg);
     }
   }
 
@@ -442,6 +454,16 @@ class Connection {
       const msg = this.#sbuf.subarray(0, len + 1);
       this.#sbuf = this.#sbuf.subarray(len + 1);
       const type = String.fromCharCode(msg[0]!);
+      if (this.#swallow > 0 && !'NSA'.includes(type)) {
+        // A carried clock SET's reply (#carry). Should it fail, the client hears the error, since the
+        // server skips its own statements after it, and the clock step reports it.
+        if (type !== 'E') {
+          this.#swallow -= 1;
+          continue;
+        }
+        this.#swallow = 0;
+        this.#proxy.clockError = `connection ${this.#id}: ${msg.subarray(5).toString('utf8').replace(/\0/g, ' ')}`;
+      }
       if (this.#injecting) {
         if (type === 'A') this.#client.write(msg); // a notification belongs to the client
         if (type === 'E') {
@@ -675,6 +697,47 @@ class Connection {
       portal.params[k] = text ?? `\\x${raw.toString('hex')}`;
     }
   }
+
+      /**
+       * Behind a transaction pooler (RecordingProxy's `pooled`), whether `msg` opens a cycle outside a
+       * transaction once the clock has been set: a Query, or the first extended-protocol message after a
+       * Sync. Its server connection is whichever the pooler hands out for that transaction, so a SET sent
+       * on its own at idle (the direct mode above) would land on one server connection and miss the next.
+       */
+      #carries(msg: Buffer): boolean {
+        if (!this.#proxy.pooled || !this.#ready || !this.#proxy.clockMoved || this.#cycleOpen || this.#block) return false;
+        const type = String.fromCharCode(msg[0]!);
+        if (!'QPBDECH'.includes(type)) return false;
+        return this.#expect.length > 0 || this.#status === 'I';
+      }
+
+      /**
+       * `msg` with the clock's SET in front of it, in the same transaction, so the pooler runs both on one
+       * server connection: a Query's text gets the SET as its first statement; an extended-protocol cycle
+       * gets Parse, Bind and Execute of it, unnamed, before its first message (an unnamed statement or
+       * portal lasts only until the Sync behind a pooler anyway). A SET runs without a snapshot, so a
+       * BEGIN with an isolation level may follow it. Its replies are swallowed (#fromServer).
+       */
+      #carry(msg: Buffer, target: string | null): Buffer {
+        const set = target === null ? 'reset ripresa.fake_now' : `set ripresa.fake_now = '${target}'`;
+        if (msg[0] === 0x51) {
+          const [sql] = cstring(msg.subarray(5), 0);
+          if (sql.trim() === '') return msg;
+          this.#swallow = 1; // CommandComplete
+          return message('Q', `${set}; ${sql}`);
+        }
+        const frame = (type: string, body: Buffer): Buffer => {
+          const head = Buffer.alloc(5);
+          head.write(type, 0);
+          head.writeInt32BE(body.length + 4, 1);
+          return Buffer.concat([head, body]);
+        };
+        const parse = frame('P', Buffer.concat([Buffer.from(`\0${set}\0`, 'utf8'), Buffer.alloc(2)]));
+        const bind = frame('B', Buffer.concat([Buffer.from('\0\0', 'utf8'), Buffer.alloc(6)]));
+        const execute = frame('E', Buffer.concat([Buffer.from('\0', 'utf8'), Buffer.alloc(4)]));
+        this.#swallow = 3; // ParseComplete, BindComplete, CommandComplete
+        return Buffer.concat([parse, bind, execute, msg]);
+      }
 }
 
 export class RecordingProxy {
@@ -684,6 +747,14 @@ export class RecordingProxy {
   /** The instant every runner session should see, or null for the real clock. */
   clock: string | null = null;
   clockError: string | undefined;
+  /** The clock was set to an instant once: from then on, behind a pooler, every cycle carries it. */
+  clockMoved = false;
+  /**
+   * The target is a transaction pooler (RIPRESA_TEST_POOLER_URL; e2e/README.md): a session SET lasts
+   * only for the server connection it ran on, so the clock travels in each cycle that starts outside
+   * a transaction (Connection's #carry), instead of once per client connection when it moves.
+   */
+  readonly pooled: boolean;
   readonly #server: net.Server;
   readonly #connections = new Set<Connection>();
   readonly #lostReplies: Array<{ app: string; fn: string }> = [];
@@ -691,7 +762,8 @@ export class RecordingProxy {
   #next = 0;
   #port = 0;
 
-  constructor(readonly target: { host: string; port: number }) {
+  constructor(readonly target: { host: string; port: number }, options: { pooled?: boolean } = {}) {
+    this.pooled = options.pooled === true;
     this.#server = net.createServer((client) => {
       client.setNoDelay(true);
       const server = net.connect({ host: target.host, port: target.port });
@@ -773,6 +845,7 @@ export class RecordingProxy {
    */
   async setClock(instant: string | null, timeoutMs = 10_000, inFlightMs = 3_000): Promise<void> {
     this.clock = instant;
+    if (instant !== null) this.clockMoved = true;
     for (const c of this.#connections) c.poke();
     const start = Date.now();
     const deadline = start + timeoutMs;

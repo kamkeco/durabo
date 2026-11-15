@@ -8,9 +8,16 @@
 # per platform (linux x86_64 in packages, the others in cli-wheels), each smoke-tested as a user
 # installs it (cli/packaging/smoke.sh). The checksums job lists every artifact's checksum.
 #
+# Nothing is signed or listed until the suites have passed on the commit: the "suites" job runs CI's
+# whole workflow (ci.yml: lint, the e2e suite on PostgreSQL 15 to 18 with the conformance suite in
+# it, the suite behind PgBouncer, the CLI's, replay's and the docs' jobs, and the TLA+ models), and
+# checksums and sign need it, so a release can't be cut on a tree that fails one. The builds run
+# alongside it.
+#
 # A real release will add PyPI trusted publishing (with its PEP 740 attestations), npm publish
-# --provenance and an image push. Those wait for the project lead: they need the package names
-# and accounts. Nothing here needs secrets.
+# --provenance and an image push, each needing "suites" too (e2e/tests/harness/workflows.e2e.ts
+# checks that every job after the builds does). Those wait for the project lead: they need the
+# package names and accounts. Nothing here needs secrets.
 name: Release dry run
 
 on:
@@ -32,6 +39,13 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # CI on this commit, every required job of it (E15: the suites run before every release).
+  suites:
+    name: The suites (CI)
+    uses: ./.github/workflows/ci.yml
+    with:
+      release: true
+
   packages:
     name: Build the packages
     runs-on: ubuntu-24.04
@@ -385,7 +399,7 @@ jobs:
   # Every artifact's checksum in one list, in the run's summary and as an artifact of its own.
   checksums:
     name: List every artifact's checksum
-    needs: [packages, image, cli-image, cli-wheels]
+    needs: [suites, packages, image, cli-image, cli-wheels]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -417,7 +431,7 @@ jobs:
 
   sign:
     name: Sign and attest the packages and the images
-    needs: [packages, image, cli-image, cli-wheels]
+    needs: [suites, packages, image, cli-image, cli-wheels]
     if: inputs.sign
     runs-on: ubuntu-24.04
     timeout-minutes: 15

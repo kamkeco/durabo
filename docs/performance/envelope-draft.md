@@ -162,6 +162,118 @@ The overshoot is the survivor's timer firing late, one tick and one claim. It de
 ticker following `next_due_at`: a ticker on a fixed period adds up to that period. The gate's
 worst of three trials was 98 ms at a load of 30 [gate].
 
+### Later measurements (2026-11-13, indicative: another machine)
+
+> **Indicative only.** Measured on 2026-11-13 by the S5 round on the dev laptop under Linux: Apple
+> M2 (8 cores, aarch64), 15 GiB, shared with the desktop and other builders' suites, PostgreSQL
+> 17.11 built locally, each test under `run_serial.py --lane all` (nothing else of the agents ran).
+> Commits flush for real here (`wal_sync_method` `fdatasync`; `pg_test_fsync`: one 8 kB write and
+> `fdatasync` 346 µs, two 491 µs), unlike the macOS numbers above. Branch `ws/engine-s5` at b89638f3.
+
+**A million waiting tasks (E06, Done-when 6).** `RIPRESA_E2E_HEAVY=1`
+`tests/waits/scale.e2e.ts` on the test server (127.0.0.1:55455, `fsync` off), 1,000,000 tasks
+waiting on a message, shared buffers from `EXPLAIN (ANALYZE, BUFFERS)`:
+
+| | claim | idle `tick` |
+|---|---|---|
+| empty install | 35 | 98 |
+| the same tasks finished | 42 | 98 |
+| 1,000,000 waiting | 40 | 103 |
+
+Passed (1 test, 61 s; built in 55 s): waiting tasks hold no lease, and a claim or an idle tick reads
+what the larger indexes' levels add and nothing per waiting task (the test's bounds: 10 buffers on
+the tick, the B-tree levels on a claim).
+
+**What wake-ups cost enqueue throughput (E07, Done-when 4).** `RIPRESA_E2E_HEAVY=1`
+`tests/notify/throughput.e2e.ts` on the durable server (127.0.0.1:55442, `fsync` and
+`synchronous_commit` on), holding the bench lock: one enqueue per transaction, an armed listener on
+the shard so that every commit notifies, wake-ups on against the switch off, six rounds in
+alternating order.
+
+| producers | off, tasks/s per round | on, tasks/s per round | median cost | paired per-round costs |
+|---|---|---|---|---|
+| 8 | 3489, 4157, 2863, 2954, 5716, 3910 | 1106, 991, 1133, 959, 1282, 1263 | 69.7% | 60.4% to 77.6% |
+| 32 | 9100, 9372, 9049, 8044, 9267, 7509 | 992, 1078, 1565, 1307, 1302, 1827 | 85.6% | 75.7% to 89.1% |
+
+E07's target, under 10% at 8 producers, doesn't hold here, and the test's own smoke bound (60%) failed.
+The rate with notifications on is flat in the number of producers (about 1,100 to 1,300 tasks/s at
+both 8 and 32): the signature of a serialized section, NOTIFY's cluster-wide lock held until the
+commit ends (contract, "Notifications (E07)", **Cost**), so notifying commits can't share a WAL
+flush, and at about 0.8 ms each (the flush and the commit's work under the lock) the ceiling is
+about 1,200 a second whatever the producer count; without notifications group commit lets the
+rate grow with the producers. This is the worst case, every commit notifying; wake arming
+notifies only while a worker of the shard is armed, so producers of a busy shard pay nothing
+(`bench/wake.py`). The reference environment's disks decide the published figure.
+
+**The same cost with workers, in the arming regime (2026-11-14, indicative).** A scratch script on
+the same server under the bench lock: the same 8 producers, at full speed, one enqueue per
+transaction, plus K Python SDK worker processes (the defaults: concurrency 10, `poll_interval` 1 s,
+wake-ups on) with a handler that returns at once, and no listener that arms. Wake-ups on against off
+in alternating order, six rounds of 3 s, the workers draining between rounds. NOTIFYs were counted at
+a plain listener; enqueue-to-start runs from the enqueue call's return to the handler's first line.
+
+| K workers | off, median tasks/s | on, median tasks/s | median cost (paired) | commits that notify | enqueue-to-start p50 / p99, off | on |
+|---|---|---|---|---|---|---|
+| 4 | 1,965 | 1,785 | 9.2% (6.4% to 15.0%) | 0.3% | 1,356 / 2,149 ms | 618 / 1,415 ms |
+| 16 | 1,225 | 1,225 | 0.0% (−23.7% to 9.3%) | 0.9% | 45 / 645 ms | 17 / 134 ms |
+
+Only about 1 commit in 100 to 300 notifies. That's because busy workers aren't armed, and a shard
+whose workers are all busy notifies nothing. The NOTIFY ceiling above doesn't apply in this regime.
+These numbers are bound by the machine, not by notifications. The laptop has 8 cores, and the
+workers' CPU takes most of it: the producers' rate with the switch off falls from 3,700 a second
+without workers to 1,965 with 4 and 1,225 with 16. At K = 4 the workers don't keep up (a backlog of
+up to 3,167 tasks when the producers stop, so the latencies are queueing). At K = 16 the backlog
+stays at 239 or under, but four leases were lost to CPU starvation. K = 4's 9.2% doesn't come from
+notifications either: 0.3% of commits notify. With wake-ups on, the workers drain more during the
+round (backlogs of 1,253 to 2,101 against 2,577 to 3,167), so they compete harder with the
+producers. Neither p99 meets E07's 20 ms on this machine. The reference environment, with workers
+on hosts of their own, decides the published figure.
+
+A second run (2026-11-16, the same script, server and settings) repeated full speed with eight
+rounds, K = 4, 8 and 16:
+
+| K workers | off, median tasks/s | on, median tasks/s | median cost (paired) | commits that notify | enqueue-to-start p50 / p99, off | on |
+|---|---|---|---|---|---|---|
+| 4 | 1,793 | 1,414 | 21.1% (−1.1% to 31.6%) | 0.3% | 2,119 / 3,688 ms | 827 / 2,370 ms |
+| 8 | 1,376 | 1,037 | 24.6% (10.4% to 39.4%) | 0.5% | 992 / 1,947 ms | 103 / 643 ms |
+| 16 | 1,135 | 1,010 | 11.0% (1.0% to 26.4%) | 1.3% | 23 / 414 ms | 18 / 154 ms |
+
+Run 1's 9.2% and 0.0% became 21.1% and 11.0%. At full speed the workers can't keep up, so this is
+still the CPU contention described above, not NOTIFY: at most 1.3% of commits notify.
+
+The regime E07's Done-when 4 is judged in (coordinator, 2026-11-13) is different. There the workers
+outpace the producers and arm between tasks. To get it, the same 8 producers ran **paced**, at 50 or
+125 enqueues a second each (400 or 1,000 a second in all), evenly spaced. Six rounds of 3 s each,
+in alternating order. At a fixed pace the throughput mostly holds. The cost shows up instead in the
+producers' **enqueue call time** (the service time, from the call to its return). The tables give
+the median of the per-round means, the cost as 1 − off/on, and in parentheses the paired per-round
+costs:
+
+| K workers | per producer | commits that notify, on | tasks/s off / on | enqueue call, off | on | call-time cost (paired) | call p50 / p99, off | on |
+|---|---|---|---|---|---|---|---|---|
+| 4 | 50/s | 17.6% | 400 / 400 | 3.77 ms | 4.17 ms | 9.5% (−1.3% to 51.6%) | 3.11 / 11.98 ms | 3.27 / 15.54 ms |
+| 16 | 50/s | 56.7% | 400 / 400 | 4.24 ms | 5.38 ms | 21.3% (−25.9% to 55.6%) | 3.11 / 12.78 ms | 3.94 / 34.52 ms |
+| 4 | 125/s | 1.2% | 999 / 999 | 4.22 ms | 3.48 ms | −21.4% (−63.3% to 28.4%) | 3.25 / 13.59 ms | 3.06 / 13.62 ms |
+| 16 | 125/s | 1.5% | 999 / 927 (7.2%, paired 0.3% to 27.2%) | 4.88 ms | 6.79 ms | 28.1% (−5.5% to 64.6%) | 3.50 / 22.16 ms | 4.80 / 33.03 ms |
+
+The paced half was run twice. The earlier attempt played K = 4 and 16 at 50/s in full before one of
+the script's producers died at 125/s, and it agrees with the table above. At K = 16 and 50/s, 34% to
+58% of commits notified. The per-round call means were 2.4 to 4.2 ms with the switch off and 6.0 to
+10.3 ms with it on, about 48% (`wake_cost2.log`). At K = 4 and 50/s the earlier attempt measured
+about 21%.
+
+**Verdict for E07's Done-when 4 at 8 producers: the cost is 10% or more on this machine.** Its
+realistic worst case is K = 16 at 400 tasks/s. There every worker idles and arms between tasks, and
+about half the commits notify. That case costs 21% (this run) to 48% (the earlier attempt) of the
+producers' mean enqueue call time, measured as 1 − off/on: each call takes 1.3 to 1.9 times as long.
+It also nearly triples the call's p99 (12.8 to 34.5 ms), though the throughput holds at the pace. At
+1,000/s, 16 workers on 8 busy cores also lose 7.2% of throughput. The paired spreads are wide (single
+3 s rounds on a shared laptop), and some cross zero. Still, the case where the most commits notify
+(K = 16 at 50/s) lands above 10% in both attempts. K = 4 at 50/s, where 18% notify, measured 9.5%
+and 21%. K = 4 at 125/s, where 1.2% notify, measured −21%.
+The fix is on the worker's side: a worker that lingers before it arms notifies only when it has
+really gone idle. That's S5b, together with a re-anchored smoke bound.
+
 ## What runs out first
 
 In the order this machine hit them:

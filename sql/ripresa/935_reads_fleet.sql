@@ -158,7 +158,7 @@ returns table (
   max_running int, max_running_per_key int, keep_slots boolean, keep_slots_per_key boolean,
   max_outstanding bigint, default_max_losses int, rate_limit int, rate_interval_ms int, rate_burst int,
   rate_limit_per_key int, rate_interval_ms_per_key int, rate_burst_per_key int,
-  max_task_messages int, max_task_children int)
+  max_task_messages int, max_task_children int, max_log_entries int)
 language plpgsql stable security definer
 set search_path = pg_catalog, ripresa, pg_temp
 set jit = off
@@ -178,7 +178,8 @@ begin
            q.rate_limit, coalesce(q.rate_interval_ms, case when q.rate_limit is not null then 1000 end),
          coalesce(q.rate_burst, q.rate_limit), q.rate_limit_per_key,
          coalesce(q.rate_interval_ms_per_key, case when q.rate_limit_per_key is not null then 1000 end),
-         coalesce(q.rate_burst_per_key, q.rate_limit_per_key), q.max_task_messages, q.max_task_children
+         coalesce(q.rate_burst_per_key, q.rate_limit_per_key), q.max_task_messages, q.max_task_children,
+         q.max_log_entries
     from ripresa.queues as q where q.name = p_name;
 end $$;
 

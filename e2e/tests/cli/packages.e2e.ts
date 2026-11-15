@@ -103,7 +103,8 @@ test('CLI slice 7, item 4: the release dry run builds every CLI package (a wheel
   for (const tag of tags.filter((t) => t !== 'manylinux_2_28_x86_64')) expect(wheels).toContain(`- platform: ${tag}\n`);
   expect(wheels).toContain('cli/packaging/build.sh --wheel-only dist');
   expect(wheels).toContain('smoke.sh wheel');
-  for (const name of ['checksums', 'sign']) expect(job(name)).toContain('needs: [packages, image, cli-image, cli-wheels]');
+  // Every build, and the suites CI runs on the release's commit first (E15; harness/workflows.e2e.ts).
+  for (const name of ['checksums', 'sign']) expect(job(name)).toContain('needs: [suites, packages, image, cli-image, cli-wheels]');
   expect(job('sign')).toContain('if: inputs.sign');
   const code = workflow.split('\n').filter((line) => !line.trimStart().startsWith('#')).join('\n');
   expect(code).not.toMatch(/npm publish|twine upload|gh-action-pypi-publish|push: true/);

@@ -59,18 +59,20 @@ async function slowLink(target: { host: string; port: number }): Promise<{ port:
   return link;
 }
 
+// The direct mode's clock steps (one SET per session when the clock moves) go to the server itself,
+// pooler or not: they read each session's backend, and the pooled mode is the last test's.
 test('conformance wire: a clock step returns once every idle connection confirmed the time, and busy ones take it when they are idle (review F3)', async ({ db }) => {
-  const u = new URL(db.url);
+  const u = new URL(db.directUrl);
   // The proxy reaches the server over a link that can be slowed, so a confirmation takes time.
   const link = await slowLink({ host: u.hostname, port: Number(u.port || 5432) });
   const recording = new RecordingProxy({ host: '127.0.0.1', port: link.port });
   await recording.start();
   const routed = (app: string): string => {
-    const url = new URL(recording.route(db.url));
+    const url = new URL(recording.route(db.directUrl));
     url.searchParams.set('application_name', app);
     return url.toString();
   };
-  const direct = new pg.Client({ connectionString: db.url });
+  const direct = new pg.Client({ connectionString: db.directUrl });
   const idle = new pg.Client({ connectionString: routed('wire-idle') });
   const parsed = new pg.Client({ connectionString: routed('wire-parsed') });
   const bound = new pg.Client({ connectionString: routed('wire-bound') });
@@ -144,12 +146,12 @@ test('conformance wire: a clock step waits for a statement the server is still r
   // on the old time after the step's tick had promoted the task, so its lease was already expired on
   // the new time. A statement in flight now finishes, and its connection takes the new time, before
   // the step returns.
-  const recording = new RecordingProxy({ host: new URL(db.url).hostname, port: Number(new URL(db.url).port || 5432) });
+  const recording = new RecordingProxy({ host: new URL(db.directUrl).hostname, port: Number(new URL(db.directUrl).port || 5432) });
   await recording.start();
-  const url = new URL(recording.route(db.url));
+  const url = new URL(recording.route(db.directUrl));
   url.searchParams.set('application_name', 'wire-in-flight');
   const client = new pg.Client({ connectionString: url.toString() });
-  const direct = new pg.Client({ connectionString: db.url });
+  const direct = new pg.Client({ connectionString: db.directUrl });
   client.on('error', () => {});
   await client.connect();
   await direct.connect();
@@ -176,12 +178,12 @@ test('conformance wire: a clock step waits for a statement the server is still r
 test("conformance wire: a statement still running past the clock step's wait fails the step, naming the statement (review 3 N3)", async ({ db }) => {
   // The wait for a statement in flight has a bound (3 s; 300 ms here): one that outlasts it runs on
   // the old time, and the scenario must not go on as if the step had completed.
-  const recording = new RecordingProxy({ host: new URL(db.url).hostname, port: Number(new URL(db.url).port || 5432) });
+  const recording = new RecordingProxy({ host: new URL(db.directUrl).hostname, port: Number(new URL(db.directUrl).port || 5432) });
   await recording.start();
-  const url = new URL(recording.route(db.url));
+  const url = new URL(recording.route(db.directUrl));
   url.searchParams.set('application_name', 'wire-outlasts');
   const client = new pg.Client({ connectionString: url.toString() });
-  const direct = new pg.Client({ connectionString: db.url });
+  const direct = new pg.Client({ connectionString: db.directUrl });
   client.on('error', () => {});
   await client.connect();
   await direct.connect();
@@ -412,4 +414,48 @@ test('conformance wire: a cancel request passes through the recording proxy with
   const probe = spawnSync(process.execPath, ['--experimental-transform-types', '--no-warnings', join(HERE, 'harness', 'cancel-probe.ts'), u.hostname, u.port || '5432'],
     { timeout: 15_000, encoding: 'utf8' });
   expect({ status: probe.status, signal: probe.signal, stderr: probe.stderr.slice(0, 500) }).toEqual({ status: 0, signal: null, stderr: '' });
+});
+
+test('conformance wire: in pooled mode every cycle that starts outside a transaction carries the clock, so each server connection a transaction pooler hands out runs on it (S5)', async ({ db }) => {
+  // Through RIPRESA_TEST_POOLER_URL's PgBouncer when it is set (CI's pgbouncer job), else directly,
+  // where the pooled mode is just as right. Behind PgBouncer, a client whose transaction holds one
+  // server connection sends the other client's statements to another: a SET sent once per client
+  // connection (the direct mode) lands on one of them and misses the next.
+  const u = new URL(db.url);
+  const recording = new RecordingProxy({ host: u.hostname, port: Number(u.port || 5432) }, { pooled: true });
+  await recording.start();
+  const a = new pg.Client({ connectionString: recording.route(db.url) });
+  const b = new pg.Client({ connectionString: recording.route(db.url) });
+  for (const c of [a, b]) {
+    c.on('error', () => {});
+    await c.connect();
+  }
+  const at = (s: number): string => `2030-01-01T00:00:0${s}.000Z`;
+  const simple = async (c: pg.Client): Promise<unknown> => (await c.query("select current_setting('ripresa.fake_now', true) as v")).rows[0].v;
+  const extended = async (c: pg.Client): Promise<unknown> =>
+    (await c.query({ text: "select current_setting('ripresa.fake_now', true) as v, $1::text as k", values: ['k'] })).rows[0].v;
+  try {
+    await recording.setClock(at(1));
+    await a.query('begin'); // holds a server connection until it ends
+    expect(await simple(a)).toBe(at(1));
+    expect({ simple: await simple(b), extended: await extended(b) }).toEqual({ simple: at(1), extended: at(1) });
+    await recording.setClock(at(2));
+    // A transaction keeps its time until it ends; the next cycle takes the new one.
+    expect(await extended(a)).toBe(at(1));
+    await a.query('commit');
+    expect({ simple: await simple(a), extended: await extended(a) }).toEqual({ simple: at(2), extended: at(2) });
+    expect({ simple: await simple(b), extended: await extended(b) }).toEqual({ simple: at(2), extended: at(2) });
+    // The SET takes no snapshot, so a BEGIN with its isolation level may follow it in one Query.
+    await b.query('begin isolation level repeatable read');
+    expect({ at: await simple(b), level: (await b.query('show transaction_isolation')).rows[0].transaction_isolation }).toEqual({ at: at(2), level: 'repeatable read' });
+    await b.query('commit');
+    // The record holds the clients' own statements and answers, never the carried SET.
+    expect(recording.calls.filter((c) => /fake_now\s*=/i.test(c.sql))).toEqual([]);
+    const reads = recording.calls.filter((c) => c.sql.startsWith("select current_setting('ripresa.fake_now', true) as v"));
+    expect(reads.map((c) => c.results[0]?.rows[0]?.[0])).toEqual([at(1), at(1), at(1), at(1), at(2), at(2), at(2), at(2), at(2)]);
+    expect(recording.clockError).toBeUndefined();
+  } finally {
+    for (const c of [a, b]) await c.end().catch(() => {});
+    await recording.close();
+  }
 });

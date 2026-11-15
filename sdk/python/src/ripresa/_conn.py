@@ -144,6 +144,61 @@ def connect_kwargs(dsn: str, limits: Limits, application_name: str) -> dict[str,
     return kwargs
 
 
+SESSION_SETTINGS = (
+    "select current_setting('default_transaction_isolation') as isolation,"
+    " (select setting::bigint from pg_settings where name = 'statement_timeout') as statement_timeout_ms,"
+    " (select setting::bigint from pg_settings where name = 'idle_in_transaction_session_timeout')"
+    " as idle_in_transaction_ms, session_user::text as role"
+)
+"""What a session actually runs with (core contract, section 6, item 2): ``check_session``'s input."""
+
+
+def idle_bound_ms(statement_bound_ms: int) -> int:
+    """The longest idle-in-transaction timeout the SDK accepts: what it sets itself, at most."""
+    return max(statement_bound_ms * 4, 10_000)
+
+
+def check_session(row: dict[str, Any] | None, limits: Limits, statement_bound_ms: int, who: str) -> None:
+    """Refuses to go on unless the session runs at READ COMMITTED with a statement timeout above 0
+    and at most ``statement_bound_ms`` (a worker's: a third of its lease) and an idle-in-transaction
+    timeout above 0 and at most ``idle_bound_ms`` (core contract, section 6, items 2 and 21).
+
+    The SDK asks for all three in its startup options, but a transaction pooler drops those
+    (PgBouncer refuses them unless it ignores ``options``, and can't pass these on), and then the
+    role or the database has to carry them. Whatever the route, this checks what is in effect, once
+    per pool: role and database settings apply to every server connection a pooler opens for that
+    role, so one session shows what all of them run with. ``who`` names the pool in the message."""
+    from ._errors import SessionSettingsError
+
+    found = dict(row or {})
+    isolation = str(found.get("isolation") or "")
+    statement = int(found.get("statement_timeout_ms") or 0)
+    idle = int(found.get("idle_in_transaction_ms") or 0)
+    idle_bound = idle_bound_ms(statement_bound_ms)
+    wrong: list[str] = []
+    if isolation != "read committed":
+        wrong.append(f"default_transaction_isolation is {isolation!r}, not 'read committed'")
+    if not 0 < statement <= statement_bound_ms:
+        wrong.append(f"statement_timeout is {statement} ms, not 1 to {statement_bound_ms} ms")
+    if not 0 < idle <= idle_bound:
+        wrong.append(f"idle_in_transaction_session_timeout is {idle} ms, not 1 to {idle_bound} ms")
+    if not wrong:
+        return
+    role = str(found.get("role") or "<role>")
+    ident = '"' + role.replace('"', '""') + '"'
+    want_idle = max(limits.statement_ms * 4, 10_000)
+    raise SessionSettingsError(
+        f"the {who}'s sessions don't run with the settings Ripresa needs: {'; '.join(wrong)}. The SDK sends"
+        " them as startup options, so something dropped them on the way (a transaction pooler such as"
+        " PgBouncer with ignore_startup_parameters = options), and the role or the database doesn't set"
+        f" them instead. Fix it with: ALTER ROLE {ident} SET default_transaction_isolation = 'read committed';"
+        f" ALTER ROLE {ident} SET statement_timeout = '{limits.statement_ms}ms';"
+        f" ALTER ROLE {ident} SET idle_in_transaction_session_timeout = '{want_idle}ms'"
+        " (for the shortest lease of the workers on this role; new sessions pick them up)",
+        found,
+    )
+
+
 _handler: logging.Handler | None = None
 
 
