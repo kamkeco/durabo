@@ -229,6 +229,51 @@ round (backlogs of 1,253 to 2,101 against 2,577 to 3,167), so they compete harde
 producers. Neither p99 meets E07's 20 ms on this machine. The reference environment, with workers
 on hosts of their own, decides the published figure.
 
+A second run (2026-11-16, the same script, server and settings) repeated full speed with eight
+rounds, K = 4, 8 and 16:
+
+| K workers | off, median tasks/s | on, median tasks/s | median cost (paired) | commits that notify | enqueue-to-start p50 / p99, off | on |
+|---|---|---|---|---|---|---|
+| 4 | 1,793 | 1,414 | 21.1% (−1.1% to 31.6%) | 0.3% | 2,119 / 3,688 ms | 827 / 2,370 ms |
+| 8 | 1,376 | 1,037 | 24.6% (10.4% to 39.4%) | 0.5% | 992 / 1,947 ms | 103 / 643 ms |
+| 16 | 1,135 | 1,010 | 11.0% (1.0% to 26.4%) | 1.3% | 23 / 414 ms | 18 / 154 ms |
+
+Run 1's 9.2% and 0.0% became 21.1% and 11.0%. At full speed the workers can't keep up, so this is
+still the CPU contention described above, not NOTIFY: at most 1.3% of commits notify.
+
+The regime E07's Done-when 4 is judged in (coordinator, 2026-11-13) is different. There the workers
+outpace the producers and arm between tasks. To get it, the same 8 producers ran **paced**, at 50 or
+125 enqueues a second each (400 or 1,000 a second in all), evenly spaced. Six rounds of 3 s each,
+in alternating order. At a fixed pace the throughput mostly holds. The cost shows up instead in the
+producers' **enqueue call time** (the service time, from the call to its return). The tables give
+the median of the per-round means, the cost as 1 − off/on, and in parentheses the paired per-round
+costs:
+
+| K workers | per producer | commits that notify, on | tasks/s off / on | enqueue call, off | on | call-time cost (paired) | call p50 / p99, off | on |
+|---|---|---|---|---|---|---|---|---|
+| 4 | 50/s | 17.6% | 400 / 400 | 3.77 ms | 4.17 ms | 9.5% (−1.3% to 51.6%) | 3.11 / 11.98 ms | 3.27 / 15.54 ms |
+| 16 | 50/s | 56.7% | 400 / 400 | 4.24 ms | 5.38 ms | 21.3% (−25.9% to 55.6%) | 3.11 / 12.78 ms | 3.94 / 34.52 ms |
+| 4 | 125/s | 1.2% | 999 / 999 | 4.22 ms | 3.48 ms | −21.4% (−63.3% to 28.4%) | 3.25 / 13.59 ms | 3.06 / 13.62 ms |
+| 16 | 125/s | 1.5% | 999 / 927 (7.2%, paired 0.3% to 27.2%) | 4.88 ms | 6.79 ms | 28.1% (−5.5% to 64.6%) | 3.50 / 22.16 ms | 4.80 / 33.03 ms |
+
+The paced half was run twice. The earlier attempt played K = 4 and 16 at 50/s in full before one of
+the script's producers died at 125/s, and it agrees with the table above. At K = 16 and 50/s, 34% to
+58% of commits notified. The per-round call means were 2.4 to 4.2 ms with the switch off and 6.0 to
+10.3 ms with it on, about 48% (`wake_cost2.log`). At K = 4 and 50/s the earlier attempt measured
+about 21%.
+
+**Verdict for E07's Done-when 4 at 8 producers: the cost is 10% or more on this machine.** Its
+realistic worst case is K = 16 at 400 tasks/s. There every worker idles and arms between tasks, and
+about half the commits notify. That case costs 21% (this run) to 48% (the earlier attempt) of the
+producers' mean enqueue call time, measured as 1 − off/on: each call takes 1.3 to 1.9 times as long.
+It also nearly triples the call's p99 (12.8 to 34.5 ms), though the throughput holds at the pace. At
+1,000/s, 16 workers on 8 busy cores also lose 7.2% of throughput. The paired spreads are wide (single
+3 s rounds on a shared laptop), and some cross zero. Still, the case where the most commits notify
+(K = 16 at 50/s) lands above 10% in both attempts. K = 4 at 50/s, where 18% notify, measured 9.5%
+and 21%. K = 4 at 125/s, where 1.2% notify, measured −21%.
+The fix is on the worker's side: a worker that lingers before it arms notifies only when it has
+really gone idle. That's S5b, together with a re-anchored smoke bound.
+
 ## What runs out first
 
 In the order this machine hit them:
