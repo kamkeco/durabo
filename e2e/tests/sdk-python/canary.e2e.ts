@@ -18,6 +18,7 @@ import { expect, test } from '../../fixtures/index.ts';
 import type { ManagedProcess } from '../../support/processes.ts';
 import { ALL_WAKE_CHANNELS, Listener, resultChannel } from '../notify/helpers.ts';
 import { taskState } from './support.ts';
+import { REPO_ROOT } from "../../fixtures/db.ts";
 
 function last(stdout: string): Record<string, unknown> {
   return JSON.parse(stdout.trim().split('\n').at(-1) ?? '{}') as Record<string, unknown>;
@@ -80,6 +81,18 @@ test.describe('python sdk: the canary (E20)', () => {
     console.log(`canary spans: ${spanLines.length}`);
     const spanNames = new Set(spanLines.map((l) => (JSON.parse(l) as { name: string }).name));
     for (const name of ['send enc', 'process enc', 'step remember', 'transaction record', 'sleep sleep', 'send enc', 'wait wait', 'receive', 'message']) expect(spanNames.has(name), name).toBe(true);
+    // S10: every span the workload ends is named, and keyed, as the stable inventory lists them
+    // (docs/stable/observability.md, from observability.md 2.8): nothing emitted that 1.x doesn't promise.
+    const inventory = readFileSync(join(REPO_ROOT, 'docs', 'stable', 'observability.md'), 'utf8');
+    const listed = (label: string) => new Set([...(new RegExp(`^${label}: (.*)$`, 'm').exec(inventory)?.[1] ?? '').matchAll(/`([^`]+)`/g)].map((m) => m[1] as string));
+    const words = new Set([...listed('Span names')].map((n) => n.split(' ')[0]));
+    const keys = listed('Attribute keys');
+    const ours = spanLines.map((l) => JSON.parse(l) as { name: string; scope: string; attributes: Record<string, unknown>; events: Array<{ attributes: Record<string, unknown> }> }).filter((s) => s.scope === 'ripresa');
+    expect(ours.length).toBeGreaterThan(0);
+    expect({
+      names: [...new Set(ours.map((s) => s.name.split(' ')[0]))].filter((w) => !words.has(w)),
+      keys: [...new Set(ours.flatMap((s) => [...Object.keys(s.attributes), ...s.events.flatMap((e) => Object.keys(e.attributes))]))].filter((k) => !keys.has(k)),
+    }).toEqual({ names: [], keys: [] });
     const leaks = [
       ...notes.map((n) => `notification ${JSON.stringify(n)}`),
       ...logs.map((l) => `log ${l}`),
