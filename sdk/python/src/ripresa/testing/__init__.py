@@ -169,7 +169,7 @@ class Boundary(Protocol):
     def __call__(self, point: BoundaryPoint, info: BoundaryInfo, signal: BoundarySignal) -> Awaitable[None]: ...
 
 
-async def hold(
+async def _hold(
     observer: Boundary,
     point: BoundaryPoint,
     info: BoundaryInfo,

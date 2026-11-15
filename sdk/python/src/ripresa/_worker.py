@@ -91,7 +91,7 @@ from ._test_install import require_test_install
 from ._transaction import EngineDatabase, engine_database
 from ._waits import profile_problem
 from ._work import CountingExecutor, begin, task_factory
-from .testing import Boundary, BoundaryInfo, BoundarySignal, hold
+from .testing import Boundary, BoundaryInfo, BoundarySignal, _hold
 
 # Named fault points on the pool's engine calls (``_faults.py``): before the call is sent, and after
 # it answered, before the SDK reads the answer.
@@ -487,7 +487,7 @@ class Worker:
         """The testing observer's ``worker_ready``: registered, before the first claim. Its signal
         aborts once the worker is stopping; what it raises is logged."""
         signal = BoundarySignal(lambda: "stopping" if self._stopping else None)
-        raised = await hold(observer, "worker_ready", BoundaryInfo(), signal)
+        raised = await _hold(observer, "worker_ready", BoundaryInfo(), signal)
         if raised is not None:
             wlog.warning("the testing observer raised at worker_ready (%s)", self._describe(raised))
 

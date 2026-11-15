@@ -42,9 +42,7 @@ const HEADER = (title, how) =>
 const problems = [];
 
 /** Problems known and being fixed, by the S10 finding that fixes them (.empryo's report): printed, not failed on. */
-const KNOWN = {
-  "python: ripresa.testing.hold has no leading underscore but isn't in __all__": 'F3',
-};
+const KNOWN = {};
 
 async function connect(url) {
   const client = new pg.Client({ connectionString: url, application_name: 'ripresa-inventory' });
