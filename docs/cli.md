@@ -5,6 +5,11 @@ the web UI comes later). It's written in TypeScript on the TypeScript SDK's clie
 limits, protocol negotiation, SQLSTATE mapping, the value profile), and ships as one executable, as
 an npm package, as a container image and as a PyPI wheel per platform (see Installing).
 
+Stable for 1.x ([versioning](versioning.md), release gate 2): the commands, their arguments and
+flags, the exit codes, the environment variables and every `--json` document, as
+[docs/stable/cli.md](stable/cli.md) lists them; a 1.x release only adds to them. The human-readable
+output isn't covered.
+
 ```{data-illustrative="placeholder: the synopsis, each command below"}
 ripresa <command> [arguments] [flags]
 ```
@@ -212,8 +217,12 @@ name, with `--reason` if given. Nothing writes to a table directly.
 
 Human tables by default. With `--json`, every command prints one JSON document on stdout (the shapes
 below); an error is one JSON object on stderr, `{"error": {"kind", "message", "fix", "exit"},
-"warnings"?: [...]}`, and stdout stays empty. Times are UTC: ISO 8601 with microseconds in JSON, to
-the second in tables.
+"warnings"?: [...]}`, and stdout stays empty. A command's own answer that isn't a success is not an
+error: `doctor`'s problems (exit 1) and a refusal in the current state (exit 7: cancelling a finished
+task, resuming or rerunning one that can't be, undraining a version that isn't draining, an export that left a
+task out) print their document on stdout and no error object; `versions status` of a version that
+isn't draining prints its status on stdout and the error (exit 6) on stderr. Times are UTC: ISO 8601
+with microseconds in JSON, to the second in tables.
 
 Warnings, the CLI's own and those of Node and node-postgres (a password file it couldn't use),
 are printed once, at the end: a `ripresa: warning: ...` line

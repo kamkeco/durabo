@@ -1,4 +1,10 @@
-# Core contract (protocol 1, draft)
+# Core contract (protocol 1)
+
+> **Stable for 1.x** (release gate 2): the functions, arguments, results, errors, states and
+> transitions below are what [the versioning policy](../versioning.md) covers, listed in
+> [docs/stable/sql.md](../stable/sql.md); a 1.x release only adds to them. Sections that say a
+> part is for a later release are the exceptions ("Durable AI agents (E22)"'s SDK rules, 1.1; the
+> rate limits' **Visibility**).
 
 The agreement between the SQL engine (`sql/ripresa/`) and the SDKs, written before either exists so they can be built in parallel. The engine stream owns this file from here on: a change to a state, a rule or a public function changes this file in the same commit. Epic E02 turns it into the full specification.
 
@@ -904,7 +910,7 @@ A limit is a row of `ripresa.flow_keys` (`key` NULL for the queue's own). Each o
 
 ### Rate limits
 
-> Design: [rate-limits.md](rate-limits.md), [ADR 0014](../../adr/0014-rate-limits.md); `sql/ripresa/780_flow_rates.sql`, tests `e2e/tests/flow/rates-bucket.e2e.ts`, `rates.e2e.ts`, `rates-hold.e2e.ts`, `rates-model.e2e.ts` and `rates-bounds.e2e.ts`. Built in three rounds, which merge into `main` together: rounds 1 (the settings, the bucket, the take in the claim, the park, `rate_admitted` and joint admission) and 2 (holding and admission: `held_due`, the four paths, enqueue's hold, removing a rate) are final below; **Visibility** (round 3) is *draft*, marked so.
+> Design: [rate-limits.md](rate-limits.md), [ADR 0014](../../adr/0014-rate-limits.md); `sql/ripresa/780_flow_rates.sql`, tests `e2e/tests/flow/rates-bucket.e2e.ts`, `rates.e2e.ts`, `rates-hold.e2e.ts`, `rates-model.e2e.ts` and `rates-bounds.e2e.ts`. Built in three rounds, which merge into `main` together: rounds 1 (the settings, the bucket, the take in the claim, the park, `rate_admitted` and joint admission) and 2 (holding and admission: `held_due`, the four paths, enqueue's hold, removing a rate) are final below; **Visibility** (round 3) isn't built in 1.0, marked so.
 
 `put_queue` takes `rate_limit` (starts per interval, 1–1,000,000), `rate_interval_ms` (1–86,400,000, default 1,000) and `rate_burst` (1–1,000,000, default `rate_limit`), and the same three `_per_key` for each concurrency key, each returned as a column of the same name (the defaults returned as their values; the row keeps them NULL, so a raised `rate_limit` raises the burst it defaults to); `null` removes a limit, with its interval and burst, and an interval or burst without its limit is refused with `22023`. They live in the queue's row only, which a claim reads when it starts, so a change applies to claims that start after it commits, at every isolation level, and `put_queue` never touches a bucket. A limit is a token bucket in GCRA form: one theoretical arrival time `tat` per shard of `ripresa.flow_rates` (the queue's own, key `''`, and each key's, made full by its first claim under the bucket's advisory lock, its id from `flow_keys`' sequence so that `held_by` names a slot limit or a bucket, never both), `S = clamp(ceil(r / 100), 1, least(8, burst))` shards for a rate of `r` a second, each of interval `T·S` and a share of the burst (`floor(burst / S)`, one more for the first `burst mod S`). `T` is `rate_interval_ms · 1000 / rate_limit` µs rounded up at 12 decimals by integer arithmetic (the ceiling of `I·10¹²/L` times the exact `0.000000000001`, no division after it), so `rate_limit · T` is never below the interval; `tat`, `T` and every comparison are `numeric` microseconds. A start at fence time `t` is allowed when a shard's debt `tat − t ≤ (burst_s − 1)·T·S`, and sets `tat = greatest(tat, t) + T·S`; the debt may exceed the burst (after a change of settings or a backward clock step) and is kept, while available tokens, wherever they are reported or counted, are clamped to `0..burst` before any conversion to an integer. Guarantee: in any window `[a, b]` with the settings unchanged, at most `(b − a)/T + burst` starts (`specs/FlowRates.tla`; under two buckets, each bucket's own, `specs/FlowRatesJoint.tla`); a window spanning changes is bounded by the sum of each settings regime's bound over its part, because a change may start a new burst (a raised burst, or new shards, which start full).
 
@@ -918,7 +924,7 @@ A limit is a row of `ripresa.flow_keys` (`key` NULL for the queue's own). Each o
   A task `enqueue` holds while the job clears `held_due` is held without a due time until the visit's next round gives the bucket one. No claim or job waits on a lock; no producer locks a bucket.
 - **Removing a rate.** `put_queue` with `rate_limit` or `rate_limit_per_key` `null` writes the queue's row and records the queue for the `flow` job, never touching a bucket. The job, within its batch, locks the queue's record without waiting before it reads the queue's settings (a removal not yet committed leaves the record for the next call; `put_queue` writes the record on every removal, so one that commits while the job holds it is retired by the next call), and retires each bucket the settings no longer name: it locks all its shards `SKIP LOCKED` (shard 0 first) and reads the settings in the same statement, keeping the bucket and its `tat` if the rate was set again and leaving it for the next call if a shard is locked; releases its held tasks oldest first, from where its last release its row limit or batch cut stopped (tasks another transaction holds, read and charged, never keep it from those behind them), moving one its buckets didn't admit to another bucket it is still under (that bucket's `held_due` set if NULL) and making the rest `ready` with `held_by` NULL, `rate_admitted` unchanged; and deletes the rows, still locked, once nothing is held by it. A rate set again after the job's statement gets a fresh bucket, full. A task held by an id that names neither a bucket nor a slot limit (an `enqueue` that read the old settings) is released the same way by the visit.
 - **Snapshots** (section 3). The shard's row is the witness: READ COMMITTED decides from the version its lock returns; REPEATABLE READ and SERIALIZABLE raise `40001` at the lock when it changed since the snapshot, which on a busy bucket is most claims at those levels. An admission (the job's, or a claim's path 2 or 5) writes shard 0 of every bucket it charged, whether or not its `held_due` changes, so a transaction whose snapshot predates it raises `40001` at its lock on any of them instead of counting admitted tasks from before it. A shard takes no share lock, so it makes no MultiXact.
-- **Visibility** (*draft*, round 3). `flow_status` adds rows of `kind` `rate` with `rate_interval_ms`, `burst` and `next_token_at`; `explain` says `held by key K's rate limit: N per I ms, burst B, next token at T`.
+- **Visibility** (round 3, not in 1.0: a minor release adds it). `flow_status` adds rows of `kind` `rate` with `rate_interval_ms`, `burst` and `next_token_at`; `explain` says `held by key K's rate limit: N per I ms, burst B, next token at T`.
 
 ### Advisory-lock keys
 
@@ -1095,10 +1101,10 @@ Xids are compared through `age()`. The caller records the horizon in its own row
 
 ## Observability (E18)
 
-> **Final (E18's build rounds 1a, 1b and 2), apart from the SDK rules (round 3), which are a
-> draft.** The design and its measurements:
-> [observability](observability.md); the decision: ADR 0012. Names below are the 1.0 names of
-> [observability](observability.md), 2.8.
+> **Final: E18's build rounds 1a, 1b and 2, and the SDK rules (round 3), built by S4.** The design
+> and its measurements: [observability](observability.md); the decision: ADR 0012. Names below are
+> the 1.0 names of [observability](observability.md), 2.8, listed in
+> [docs/stable/observability.md](../stable/observability.md).
 
 **Provenance.** Every write of `tasks.state` is one `UPDATE` (or the insert) that also writes
 `tasks.entered_by` and `tasks.entered_at`, and with them every column the transition changes
@@ -1211,8 +1217,9 @@ and `otelSpanID` (with `otelTraceSampled` false for a non-recording one), as [ob
 ## Durable AI agents (E22)
 
 > **Built (Engines A, B and C): "Positions under the row lock", "Message logs", "Reserved topics",
-> "Streams", "Approvals" and "Budgets" (`340_budgets.sql`).** The SDK rules are still a **draft**,
-> from E22's design round 3 (2026-11-07), for the SDK rounds (1.1). Retention and `purge` delete a finished
+> "Streams", "Approvals" and "Budgets" (`340_budgets.sql`).** The functions are stable in 1.0,
+> engine-only: no 1.0 SDK calls them. The SDK rules are 1.1's, from E22's design round 3
+> (2026-11-07), for the SDK rounds, and not covered until then. Retention and `purge` delete a finished
 > task's logs and stream with the rest of its history (section 8, **Retention**), in every place
 > of the history layout (**In the history layout**, below). Design,
 > alternatives and measurements: [agents](agents.md); decisions: ADR 0013; models:

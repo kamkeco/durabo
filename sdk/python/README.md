@@ -8,6 +8,14 @@ from 3.15.0. The engine contract is
 [`docs/design/core-contract.md`](../../docs/design/core-contract.md); the plan is
 [E12](../../epics/E12-python-sdk.md).
 
+Stable for 1.x ([versioning](../../docs/versioning.md), release gate 2): every name `ripresa`,
+`ripresa.encryption`, `ripresa.testing`, `ripresa.adapters.*` and the pytest plugin export, their
+signatures and the behaviour this page documents, with `python -m ripresa`'s commands and flags, as
+[docs/stable/python.md](../../docs/stable/python.md) lists them. Names and modules starting with
+`_` are internal, and so are the few members whose docstring starts "Internal" (the SDK's own,
+called across its modules). Experimental: `ripresa.testing`'s fault points (`arm` and the rest of the fault
+injection), which name points inside the SDK's own steps.
+
 ```python {data-test="overview"}
 import asyncio
 from dataclasses import dataclass

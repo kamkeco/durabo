@@ -1,6 +1,7 @@
 # Versioning policy
 
-> **Draft, pending approval by the project lead.**
+> **Pending the project lead's approval** (release gate 10). The interfaces it covers were reviewed
+> for 1.0 and are marked stable (release gate 2; [What 1.0 declares stable](#what-10-declares-stable)).
 
 Ripresa follows [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html). This page says what a version number promises, which interfaces it covers, which versions get fixes, how deprecations work, and how the SDKs and the engine agree on a protocol.
 
@@ -46,6 +47,15 @@ Some details:
 - A default can change in a minor release when the old value stays available and the changelog says so. A default that a guarantee depends on changes only in a major release.
 - Features documented as experimental are off by default and can change or go away in a minor release, until they're declared stable.
 - The published performance envelope is enforced in CI. Falling outside it is a bug, but performance isn't an interface.
+
+## What 1.0 declares stable
+
+Everything the table above covers is stable from 1.0.0, as its inventory lists it, with these limits:
+
+- **Engine-only in 1.0: durable AI agents (E22).** The `ripresa_v1` functions for message logs, streams, approvals and budgets (`log_append`, `log_entries`, `log_head`, `log_tail`, `stream_append`, `stream_read`, `stream_channel`, `watch_stream`, `decide`, `put_budget`, `budget_reserve`, `budget_settle`, `budget_status`) are stable SQL: their names, arguments, results and errors are covered like any other. No 1.0 SDK calls them yet; the Python and TypeScript SDKs' APIs for them come in 1.1, and their design (the contract's "Durable AI agents (E22)", SDK rules) isn't covered until then.
+- **Experimental in 1.0: the Python testing kit's fault points.** `ripresa.testing`'s fault injection (`arm`, `arm_from_env`, `disarm`, `fired`, `release`, `fault_boundary`, `Armed`, `FAULT_POINTS`, `KILL_STATUS` and the `RIPRESA_FAULTS` variable) names points inside the SDK's own steps, which a later release may move, add or remove. It is off unless a test arms it. The rest of `ripresa.testing` (the virtual clock, the in-process worker, `history`, `assert_once`, the boundary observer) and the pytest plugin are stable.
+- **Not in 1.0: the TypeScript SDK and the UI.** The CLI is built on the TypeScript SDK's client, but the SDK's own API is declared stable with 1.1, its first release for applications.
+- **Planned additions,** which minor releases make: rate limits in `flow_status` and `explain` (the contract's "Rate limits", **Visibility**), a link from one attempt's span to the next (protocol 2).
 
 ## Which versions get fixes
 

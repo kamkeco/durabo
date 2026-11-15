@@ -519,25 +519,25 @@ Exports `__all__`: 22 names.
 
 | Name | Kind | Signature |
 |---|---|---|
-| `arm` | function | `(point: 'str', action: 'Action', *, at: 'int' = 1, times: 'int' = 1, seconds: 'float' = 0.0, error: 'BaseException \| None' = None) -> 'Armed'` |
-| `arm_from_env` | function | `(variable: 'str' = 'RIPRESA_FAULTS') -> 'list[Armed]'` |
-| `Armed` | dataclass | `(point: 'str', action: 'Action', at: 'int' = 1, times: 'int' = 1, seconds: 'float' = 0.0, error: 'BaseException \| None' = None, hits: 'int' = 0, fired: 'int' = 0, released: 'threading.Event' = <factory>) -> None` |
+| `arm` | function, experimental | `(point: 'str', action: 'Action', *, at: 'int' = 1, times: 'int' = 1, seconds: 'float' = 0.0, error: 'BaseException \| None' = None) -> 'Armed'` |
+| `arm_from_env` | function, experimental | `(variable: 'str' = 'RIPRESA_FAULTS') -> 'list[Armed]'` |
+| `Armed` | dataclass, experimental | `(point: 'str', action: 'Action', at: 'int' = 1, times: 'int' = 1, seconds: 'float' = 0.0, error: 'BaseException \| None' = None, hits: 'int' = 0, fired: 'int' = 0, released: 'threading.Event' = <factory>) -> None` |
 | `assert_once` | async function | `(app: 'App', task_id: 'uuid.UUID \| str \| Any', name: 'str', *, kind: 'str \| None' = None) -> 'Record'` |
 | `AttemptRunning` | exception | (RipresaError) |
 | `Boundary` | protocol | (Protocol) `(*args, **kwargs)` |
 | `BoundaryInfo` | dataclass | `(task_id: 'uuid.UUID \| None' = None, epoch: 'int \| None' = None, seq: 'int \| None' = None, kind: 'str \| None' = None, name: 'str \| None' = None, replayed: 'bool \| None' = None, outcome: 'str \| None' = None) -> None` |
 | `BoundaryPoint` | type alias | `Literal['worker_ready', 'after_claim', 'after_checkpoint', 'before_sleep', 'after_sleep', 'before_complete', 'after_complete', 'before_fail', 'after_fail', 'attempt_ended']` |
 | `BoundarySignal` | class | `(reason: 'Callable[[], str \| None]') -> 'None'` |
-| `disarm` | function | `(point: 'str \| None' = None) -> 'None'` |
-| `fault_boundary` | async function | `(point: 'BoundaryPoint', info: 'BoundaryInfo', signal: 'BoundarySignal') -> 'None'` |
-| `FAULT_POINTS` | constant | `('claim.sent', 'checkpoint.before_write', 'checkpoint.committed_unanswered', 'transaction.before_commit', 'transaction.commit_unanswered', 'renew.answer_lost', 'complete.before_send', 'listener.dropped', 'worker_ready', 'after_claim', 'after_checkpoint', 'before_sleep', 'after_sleep', 'before_complete', 'after_complete', 'before_fail', 'after_fail', 'attempt_ended')` |
-| `fired` | function | `(point: 'str') -> 'int'` |
+| `disarm` | function, experimental | `(point: 'str \| None' = None) -> 'None'` |
+| `fault_boundary` | async function, experimental | `(point: 'BoundaryPoint', info: 'BoundaryInfo', signal: 'BoundarySignal') -> 'None'` |
+| `FAULT_POINTS` | constant, experimental | `('claim.sent', 'checkpoint.before_write', 'checkpoint.committed_unanswered', 'transaction.before_commit', 'transaction.commit_unanswered', 'renew.answer_lost', 'complete.before_send', 'listener.dropped', 'worker_ready', 'after_claim', 'after_checkpoint', 'before_sleep', 'after_sleep', 'before_complete', 'after_complete', 'before_fail', 'after_fail', 'attempt_ended')` |
+| `fired` | function, experimental | `(point: 'str') -> 'int'` |
 | `history` | async function | `(app: 'App', task_id: 'uuid.UUID \| str \| Any') -> 'list[Record]'` |
 | `InProcessWorker` | class | `(app: 'App', worker: 'Worker', clock: 'VirtualClock \| None') -> 'None'` |
 | `install_clock` | function | `(app: 'App', clock: 'VirtualClock') -> 'VirtualClock'` |
-| `KILL_STATUS` | constant | `137` |
+| `KILL_STATUS` | constant, experimental | `137` |
 | `Record` | dataclass | `(seq: 'int', kind: 'str', name: 'str', value: 'JSON') -> None` |
-| `release` | function | `(point: 'str') -> 'None'` |
+| `release` | function, experimental | `(point: 'str') -> 'None'` |
 | `StuckHandler` | exception | (RipresaError) |
 | `VirtualClock` | class | (Clock) `(start: 'datetime \| None' = None) -> 'None'` |
 | `worker` | function | `(app: 'App', *, queues: 'Sequence[str] \| None' = None, clock: 'VirtualClock \| None' = None, stop_timeout: 'float' = 10.0, **settings: 'Any') -> 'AsyncGenerator[InProcessWorker, None]'` |

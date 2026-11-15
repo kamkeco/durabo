@@ -31,6 +31,14 @@ MODULES = [
     "ripresa.adapters.django",
 ]
 
+# Exported, documented as experimental (docs/versioning.md, "What 1.0 declares stable"): listed with
+# their kind marked, so a change shows, but a minor release may change them.
+EXPERIMENTAL = {
+    "ripresa.testing": {
+        "arm", "arm_from_env", "disarm", "fired", "release", "fault_boundary", "Armed", "FAULT_POINTS", "KILL_STATUS",
+    },
+}  # fmt: skip
+
 out: list[str] = []
 problems: list[str] = []
 
@@ -188,7 +196,8 @@ def module_section(modname: str) -> None:
     classes: list[tuple[str, type]] = []
     for name in names:
         obj = getattr(mod, name)
-        out.append(f"| {code(name)} | {kind_of(obj)} | {cell(describe(name, obj))} |")
+        kind = kind_of(obj) + (", experimental" if name in EXPERIMENTAL.get(modname, set()) else "")
+        out.append(f"| {code(name)} | {kind} | {cell(describe(name, obj))} |")
         if inspect.isclass(obj) and ours(obj):
             classes.append((name, obj))
     out.append("")
