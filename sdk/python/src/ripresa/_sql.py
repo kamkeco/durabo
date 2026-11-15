@@ -195,6 +195,7 @@ class TaskInfo:
 
     @classmethod
     def from_row(cls, row: Mapping[str, Any]) -> TaskInfo:
+        """Internal: the info from ``ripresa_v1.task``'s row."""
         values: dict[str, Any] = {f.name: row.get(f.name) for f in fields(cls)}
         return cls(**values)
 

@@ -74,7 +74,7 @@ class Schedule:
     deadlines: Deadlines | None = None
 
     def item(self, codec: Codec = PLAIN) -> dict[str, JSON]:
-        """The schedule as an item of the engine's ``reconcile_schedules``, checked as far as the SDK
+        """Internal: the schedule as an item of the engine's ``reconcile_schedules``, checked as far as the SDK
         can before the round trip (``ValueProfileError`` naming the field). An encrypting ``codec``
         encrypts the payload deterministically: the engine finds an unchanged definition unchanged,
         and a new current key updates it once (``ripresa._encryption``)."""

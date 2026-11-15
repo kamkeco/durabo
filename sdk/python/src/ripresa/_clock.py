@@ -81,27 +81,28 @@ class Clock:
 
     @property
     def generation(self) -> int:
+        """Internal: changes whenever the clock moves; connections compare it with the one they last set."""
         return 0
 
     def fake_now(self) -> str:
-        """The engine's ``ripresa.fake_now`` for this clock ('' for real time)."""
+        """Internal: the engine's ``ripresa.fake_now`` for this clock ('' for real time)."""
         return ""
 
     # A worker's claims, each from before its connection's checkout to its leases being recorded:
     # a VirtualClock holds them back while it moves (``VirtualClock.advance``). Free on this one.
 
     def enter_claim(self) -> bool:
-        """True when a claim may start now (``leave_claim`` once it has recorded its leases)."""
+        """Internal: true when a claim may start now (``leave_claim`` once it has recorded its leases)."""
         return True
 
     def leave_claim(self) -> None:
-        """A claim ``enter_claim`` let in has recorded its leases (or failed)."""
+        """Internal: a claim ``enter_claim`` let in has recorded its leases (or failed)."""
 
     def attach(self, worker: Held) -> None:
-        """A worker of an App on this clock starts running (``detach`` when it has stopped)."""
+        """Internal: a worker of an App on this clock starts running (``detach`` when it has stopped)."""
 
     def detach(self, worker: Held) -> None:
-        """The worker ``attach`` named has stopped."""
+        """Internal: the worker ``attach`` named has stopped."""
 
 
 class Held(Protocol):
@@ -159,14 +160,14 @@ class VirtualClock(Clock):
 
     @property
     def generation(self) -> int:
-        """Changes whenever the clock moves; connections compare it with the one they last set."""
+        """Internal: changes whenever the clock moves; connections compare it with the one they last set."""
         return self._gen
 
     def fake_now(self) -> str:
         return self._wall.isoformat(timespec="microseconds")
 
     def running(self) -> list[str]:
-        """The attempts of this clock's workers that hold a lease or still run code, named."""
+        """Internal: the attempts of this clock's workers that hold a lease or still run code, named."""
         return [what for worker in list(self._workers) for what in worker.held_attempts()]
 
     # -- moving ---------------------------------------------------------------------------------

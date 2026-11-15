@@ -323,7 +323,7 @@ class RetryPolicy:
         }
 
     def delay_for(self, failures: int, rand: float) -> float:
-        """Seconds to wait after ``failures`` failed attempts (1, 2, ...); ``rand`` in [0, 1)."""
+        """Internal: seconds to wait after ``failures`` failed attempts (1, 2, ...); ``rand`` in [0, 1)."""
         if self.kind == "none":
             return 0.0
         if self.kind == "fixed":

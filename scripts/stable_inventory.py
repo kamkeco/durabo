@@ -109,8 +109,16 @@ def describe(name: str, obj: Any) -> str:
     return ""
 
 
+def internal(value: Any) -> bool:
+    """A member documented as the SDK's own: its docstring starts with "Internal" (versioning.md:
+    not covered)."""
+    target = value.fget if isinstance(value, property) else getattr(value, "__func__", value)
+    return (inspect.getdoc(target) or "").startswith("Internal")
+
+
 def members(cls: type) -> list[tuple[str, str, str]]:
-    """A class's public members, own and inherited from Ripresa's classes: (name, kind, shape)."""
+    """A class's public members, own and inherited from Ripresa's classes: (name, kind, shape).
+    Members documented as internal are ("name", "internal", "")."""
     rows: dict[str, tuple[str, str, str]] = {}
     fields = {f.name: f for f in dataclasses.fields(cls)} if dataclasses.is_dataclass(cls) else {}
     hints = {}
@@ -121,7 +129,9 @@ def members(cls: type) -> list[tuple[str, str, str]]:
         for name, value in vars(klass).items():
             if name.startswith("_") and name not in ("__call__", "__aenter__", "__aexit__", "__enter__", "__exit__", "__aiter__", "__iter__"):
                 continue
-            if isinstance(value, property):
+            if (isinstance(value, (property, staticmethod, classmethod)) or inspect.isfunction(value)) and internal(value):
+                rows[name] = (name, "internal", "")
+            elif isinstance(value, property):
                 ann = value.fget.__annotations__.get("return", "") if value.fget else ""
                 rows[name] = (name, "property", code(str(ann)))
             elif isinstance(value, (staticmethod, classmethod)):
@@ -137,7 +147,7 @@ def members(cls: type) -> list[tuple[str, str, str]]:
             else:
                 rows[name] = (name, "attribute", code(clean(repr(value))) if isinstance(value, (int, str, float)) else "")
     for name, ann in hints.items():
-        if name.startswith("_") or name in rows or typing.get_origin(ann) is typing.ClassVar:
+        if name.startswith("_") or name in rows or typing.get_origin(ann) is typing.ClassVar or str(ann).startswith("ClassVar["):
             continue
         if fields and name not in fields:
             continue
@@ -184,15 +194,21 @@ def module_section(modname: str) -> None:
     out.append("")
     for name, cls in classes:
         rows = members(cls)
+        public = [r for r in rows if r[1] != "internal"]
+        hidden = [r[0] for r in rows if r[1] == "internal"]
         if not rows:
             continue
         out.append(f"### `{modname}.{name}`")
         out.append("")
-        out.append("| Member | Kind | Signature or type |")
-        out.append("|---|---|---|")
-        for member, k, shape in rows:
-            out.append(f"| {code(member)} | {k} | {cell(shape)} |")
-        out.append("")
+        if public:
+            out.append("| Member | Kind | Signature or type |")
+            out.append("|---|---|---|")
+            for member, k, shape in public:
+                out.append(f"| {code(member)} | {k} | {cell(shape)} |")
+            out.append("")
+        if hidden:
+            out.append(f"Internal, not covered (documented so): {', '.join(code(h) for h in hidden)}.")
+            out.append("")
 
 
 class _Parsed(Exception):

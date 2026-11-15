@@ -104,7 +104,6 @@ Exports `__all__`: 69 names.
 | `info` | async method | `(self, task_id: 'uuid.UUID \| str') -> 'TaskInfo \| None'` |
 | `migrate` | async method | `(self, *, dry_run: 'bool' = False, takeover: 'bool' = False, role: 'str \| None' = None, lock_wait: 'float' = 60.0, bundle: 'str \| os.PathLike[str] \| None' = None) -> 'MigrateResult'` |
 | `reconcile_schedules` | async method | `(self) -> 'list[Reconciled]'` |
-| `register` | method | `(self, task: 'Task[Any, Any]') -> 'None'` |
 | `result` | async method | `(self, task_id: 'uuid.UUID \| str', *, timeout: 'float \| None' = None, result_type: 'Any' = typing.Any) -> 'Any'` |
 | `schedule` | method | `(self, name: 'str', task: 'Task[Any, Any]', **definition: 'Any') -> 'Schedule'` |
 | `schedules` | property | `Mapping[str, Schedule]` |
@@ -114,6 +113,8 @@ Exports `__all__`: 69 names.
 | `task_versions` | property | `Mapping[tuple[str, int], Task[Any, Any]]` |
 | `tasks` | property | `Mapping[str, Task[Any, Any]]` |
 | `worker` | method | `(self, **settings: 'Any') -> 'Worker'` |
+
+Internal, not covered (documented so): `register`.
 
 ### `ripresa.Cancelled`
 
@@ -308,7 +309,6 @@ Exports `__all__`: 69 names.
 | Member | Kind | Signature or type |
 |---|---|---|
 | `delay` | field | `float` |
-| `delay_for` | method | `(self, failures: 'int', rand: 'float') -> 'float'` |
 | `exponential` | classmethod | `(base: 'float \| timedelta' = 1.0, *, factor: 'float' = 2.0, max_delay: 'float \| timedelta' = 300.0, jitter: 'float' = 0.2) -> 'RetryPolicy'` |
 | `factor` | field | `float` |
 | `fixed` | classmethod | `(delay: 'float \| timedelta') -> 'RetryPolicy'` |
@@ -317,6 +317,8 @@ Exports `__all__`: 69 names.
 | `max_delay` | field | `float` |
 | `none` | classmethod | `() -> 'RetryPolicy'` |
 | `to_json` | method | `(self, field: 'str' = 'retry') -> 'dict[str, Any]'` |
+
+Internal, not covered (documented so): `delay_for`.
 
 ### `ripresa.Schedule`
 
@@ -329,7 +331,6 @@ Exports `__all__`: 69 names.
 | `every` | field | `float \| timedelta \| None` |
 | `grace` | field | `float \| timedelta \| None` |
 | `headers` | field | `Mapping[str, str] \| None` |
-| `item` | method | `(self, codec: 'Codec' = <ripresa._encryption.Codec object>) -> 'dict[str, JSON]'` |
 | `max_attempts` | field | `int \| None` |
 | `missed` | field | `Missed \| None` |
 | `name` | field | `str` |
@@ -339,6 +340,8 @@ Exports `__all__`: 69 names.
 | `retry` | field | `RetryPolicy \| None` |
 | `task` | field | `Task[Any, Any]` |
 | `time_zone` | field | `str \| None` |
+
+Internal, not covered (documented so): `item`.
 
 ### `ripresa.SendResult`
 
@@ -403,9 +406,10 @@ Exports `__all__`: 69 names.
 | `task` | property | `str` |
 | `task_id` | property | `uuid.UUID` |
 | `transaction` | method | `(self, name: 'str', fn: 'Callable[[psycopg.Connection[Any]], T]', *, connection: 'psycopg.Connection[Any] \| None' = None, max_attempts: 'int' = 1, retry: 'RetryPolicy \| None' = None, returns: 'Any' = None, isolation: 'Isolation' = 'read committed', timeout: 'float \| timedelta \| None' = None) -> 'T'` |
-| `undecodable_payload` | method | `(self, exc: 'CodecError') -> 'NoReturn'` |
 | `wait_all` | method | `(self, children: 'Sequence[Child[R]]', *, name: 'str' = 'wait', timeout: 'float \| timedelta \| None' = None, cancel_on_timeout: 'bool' = True) -> 'AllDone[R] \| TimedOut'` |
 | `wait_first` | method | `(self, children: 'Sequence[Child[R]]', *, name: 'str' = 'wait', timeout: 'float \| timedelta \| None' = None, cancel_on_timeout: 'bool' = True) -> 'FirstDone[R] \| TimedOut'` |
+
+Internal, not covered (documented so): `undecodable_payload`.
 
 ### `ripresa.SyncTask`
 
@@ -444,7 +448,6 @@ Exports `__all__`: 69 names.
 | `error` | field | `JSON` |
 | `failures` | field | `int` |
 | `finished_at` | field | `datetime \| None` |
-| `from_row` | classmethod | `(row: 'Mapping[str, Any]') -> 'TaskInfo'` |
 | `losses` | field | `int \| None` |
 | `max_attempts` | field | `int` |
 | `max_losses` | field | `int \| None` |
@@ -454,6 +457,8 @@ Exports `__all__`: 69 names.
 | `state` | field | `TaskState` |
 | `task` | field | `str` |
 | `task_id` | field | `uuid.UUID` |
+
+Internal, not covered (documented so): `from_row`.
 
 ### `ripresa.TaskRef`
 
@@ -477,16 +482,12 @@ Exports `__all__`: 69 names.
 
 | Member | Kind | Signature or type |
 |---|---|---|
-| `engine_database` | async method | `(self) -> 'EngineDatabase'` |
-| `fetch` | async method | `(self, sql: 'Any', params: 'tuple[Any, ...]', retries: 'int' = 3, *, lease: 'Lease \| None' = None) -> 'list[dict[str, Any]]'` |
 | `health` | method | `(self) -> 'Health'` |
-| `held_attempts` | method | `(self) -> 'list[str]'` |
-| `refused` | method | `(self, exc: 'ProtocolMismatch \| NotATestInstall', where: 'str') -> 'None'` |
 | `run` | async method | `(self) -> 'None'` |
 | `run_sync` | method | `(self) -> 'None'` |
 | `stop` | method | `(self) -> 'None'` |
-| `sync_transaction_pool` | method | `(self) -> 'ConnectionPool[psycopg.Connection[Any]]'` |
-| `transaction_pool` | async method | `(self) -> 'AsyncConnectionPool[psycopg.AsyncConnection[Any]]'` |
+
+Internal, not covered (documented so): `engine_database`, `fetch`, `held_attempts`, `refused`, `sync_transaction_pool`, `transaction_pool`.
 
 ## `ripresa.encryption`
 
@@ -586,12 +587,11 @@ Exports `__all__`: 22 names.
 | Member | Kind | Signature or type |
 |---|---|---|
 | `aclose` | async method | `(self, timeout: 'float' = 10.0) -> 'None'` |
-| `check` | method | `(self) -> 'None'` |
 | `drain` | async method | `(self, *, auto_advance: 'bool' = False, timeout: 'float' = 30.0, max_advances: 'int' = 10000) -> 'None'` |
-| `report_stuck` | method | `(self, what: 'str') -> 'None'` |
-| `start` | method | `(self) -> 'None'` |
 | `stop` | method | `(self) -> 'None'` |
 | `until` | async method | `(self, ref: 'Any', state: 'str', *, timeout: 'float' = 30.0) -> 'None'` |
+
+Internal, not covered (documented so): `check`, `report_stuck`, `start`.
 
 ### `ripresa.testing.Record`
 
@@ -607,16 +607,10 @@ Exports `__all__`: 22 names.
 | Member | Kind | Signature or type |
 |---|---|---|
 | `advance` | async method | `(self, seconds: 'float \| timedelta', *, timeout: 'float' = 30.0) -> 'datetime'` |
-| `attach` | method | `(self, worker: 'Held') -> 'None'` |
-| `detach` | method | `(self, worker: 'Held') -> 'None'` |
-| `enter_claim` | method | `(self) -> 'bool'` |
-| `fake_now` | method | `(self) -> 'str'` |
-| `generation` | property | `int` |
-| `leave_claim` | method | `(self) -> 'None'` |
-| `running` | method | `(self) -> 'list[str]'` |
 | `set` | async method | `(self, when: 'datetime', *, timeout: 'float' = 30.0) -> 'datetime'` |
-| `virtual` | field | `ClassVar[bool]` |
 | `wall` | property | `datetime` |
+
+Internal, not covered (documented so): `attach`, `detach`, `enter_claim`, `fake_now`, `generation`, `leave_claim`, `running`.
 
 ## `ripresa.testing.pytest`
 

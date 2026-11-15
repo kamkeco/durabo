@@ -25,7 +25,7 @@ For a release `MAJOR.MINOR.PATCH`:
 | Interface | Covered | Not covered |
 |---|---|---|
 | SQL API | Everything in the `ripresa_v1` schema: function names, argument names, types and defaults, results, and the errors the contract defines (such as `RP002`) and when they're raised. The task states and the transitions between them. The value profile: which values the engine accepts. | Every other schema and object, such as internal tables, views and functions. Reading them is fine for debugging, but they can change in any release. |
-| SDK APIs | The names the Python package `ripresa` and the TypeScript package export, their signatures and types, and their documented behaviour, including the durable behaviour: how steps are identified and replayed. | Names that start with `_` in Python, anything a TypeScript package doesn't export, and modules documented as internal. |
+| SDK APIs | The names the Python package `ripresa` and the TypeScript package export, their signatures and types, and their documented behaviour, including the durable behaviour: how steps are identified and replayed. | Names that start with `_` in Python, members whose docstring starts "Internal" (the SDK's own, called across its modules), anything a TypeScript package doesn't export, and modules documented as internal. |
 | CLI | Commands, flags, exit codes and machine-readable (`--json`) output. | Human-readable output. |
 | Metrics and traces | Metric names, types, units and label names. Span names and attribute names. | Log messages. |
 | Configuration | Setting names, environment variables, accepted values and defaults. | |
