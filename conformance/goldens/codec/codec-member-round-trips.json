@@ -1,0 +1,42 @@
+{
+  "scenario": "codec/codec-member-round-trips",
+  "tasks": {
+    "t1": {
+      "state": "succeeded",
+      "epoch": 2,
+      "failures": 1,
+      "losses": 0,
+      "payload": {"$codec":"plain/1","data":{"$codec":"anything"}},
+      "result": {"$codec":"plain/1","data":{"$codec":"anything"}},
+      "error": {"message":"try again","type":"Flaky"},
+      "transitions": [
+        "enqueued ready",
+        "ready → running (attempt 1)",
+        "running → ready",
+        "ready → running (attempt 2)",
+        "running → succeeded"
+      ],
+      "attempts": [
+        {"attempt":1,"outcome":"failed","error":{"message":"try again","type":"Flaky"}},
+        {"attempt":2,"outcome":"succeeded"}
+      ],
+      "checkpoints": [
+        {"seq":0,"kind":"step","name":"v","value":{"ok":{"$codec":"plain/1","data":{"$codec":"plain/1","data":1}}},"attempt":1}
+      ],
+      "effects": [
+        {"step":"v","op":0,"attempt":1}
+      ],
+      "producer_calls": [
+        {"call":"enqueue","args":{"options":{"retry":{"delay_ms":0,"kind":"fixed"}},"payload":{"$codec":"plain/1","data":{"$codec":"anything"}},"queue":"q","task":"job"},"result":"created"}
+      ],
+      "worker_calls": [
+        {"call":"claim","args":{"queue":"q"},"result":"t1@1"},
+        {"call":"put_checkpoint","lease":"t1@1","args":{"kind":"step","name":"v","seq":0,"value":{"ok":{"$codec":"plain/1","data":{"$codec":"plain/1","data":1}}}},"result":"stored"},
+        {"call":"fail","lease":"t1@1","args":{"error":{"message":"try again","type":"Flaky"},"retryable":true},"result":"retry_scheduled"},
+        {"call":"claim","args":{"queue":"q"},"result":"t1@2"},
+        {"call":"checkpoints"},
+        {"call":"complete","lease":"t1@2","args":{"result":{"$codec":"plain/1","data":{"$codec":"anything"}}},"result":"ok"}
+      ]
+    }
+  }
+}

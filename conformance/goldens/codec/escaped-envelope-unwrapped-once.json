@@ -1,0 +1,29 @@
+{
+  "scenario": "codec/escaped-envelope-unwrapped-once",
+  "tasks": {
+    "t1": {
+      "state": "succeeded",
+      "epoch": 1,
+      "failures": 0,
+      "losses": 0,
+      "payload": {"$codec":"plain/1","data":{"$codec":"zz/9","data":"x"}},
+      "result": {"$codec":"plain/1","data":{"$codec":"zz/9","data":"x"}},
+      "error": null,
+      "transitions": [
+        "enqueued ready",
+        "ready → running (attempt 1)",
+        "running → succeeded"
+      ],
+      "attempts": [
+        {"attempt":1,"outcome":"succeeded"}
+      ],
+      "checkpoints": [],
+      "effects": [],
+      "producer_calls": [],
+      "worker_calls": [
+        {"call":"claim","args":{"queue":"q"},"result":"t1@1"},
+        {"call":"complete","lease":"t1@1","args":{"result":{"$codec":"plain/1","data":{"$codec":"zz/9","data":"x"}}},"result":"ok"}
+      ]
+    }
+  }
+}

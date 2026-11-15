@@ -31,7 +31,7 @@
 
 import { canonical, canonicalNumber, isObject, type Json, type JsonObject, Num, obj, parseJson } from './json.ts';
 import { untag } from './play.ts';
-import type { Scenario } from './scenario.ts';
+import { flatInstructions, type Scenario } from './scenario.ts';
 import { SECRET_MARKER } from './trace.ts';
 
 /** One record an SDK logged, as its runner reported it. */
@@ -47,6 +47,8 @@ const SECRET_MIN_LENGTH = 12;
 export const SECRET_DIGITS = '424242';
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const TIMESTAMP = /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}(:?\d{2})?)?$/;
+/** A codec id (contract, "Changing workflow code (E11)", Encodings). */
+const CODEC_ID = /^[a-z0-9][a-z0-9._-]{0,62}\/[1-9][0-9]{0,8}$/;
 /** The words of a name or a text: `payload_order`, `payloadOrder` and `payload.order` are all payload, order. */
 const WORD = /\p{Lu}+(?!\p{Ll})|\p{Lu}?\p{Ll}+|\p{Lo}+|\p{N}+/gu;
 const words = (text: string): string[] => (text.match(WORD) ?? []).map((w) => w.toLowerCase());
@@ -113,7 +115,7 @@ export function scenarioValues(scenario: Scenario): HandedValue[] {
     if (ins.op === 'receive' || ins.op === 'wait') duration(ins.timeout_ms, ['timeout', 'timeout_ms']);
     if (Array.isArray(ins.steps)) ins.steps.forEach(instruction);
   };
-  for (const list of Object.values(scenario.handlers)) list.forEach(instruction);
+  for (const list of Object.values(scenario.handlers)) flatInstructions(list).forEach(instruction); // a patch's branches too (E11)
   for (const a of scenario.script) {
     if (a.do === 'send' && a.message !== undefined) add(plainValue(a.message), ['message', a.topic], ['payload']);
     if (a.do !== 'corrupt' && a.do !== 'lock_task') continue;
@@ -227,7 +229,8 @@ function scalars(handed: readonly HandedValue[], metadata: ReadonlySet<string>):
   const out: Scalar[] = [];
   const visit = (v: Json, names: readonly string[], inherited: readonly string[], duration: boolean): void => {
     if (Array.isArray(v)) return v.forEach((x) => visit(x, names, inherited, duration));
-    if (isObject(v)) return Object.entries(v).forEach(([k, x]) => visit(x, [k, ...inherited], inherited, duration));
+    // A codec envelope's id (E11, Encodings) is metadata the contract has diagnostics name, never data.
+    if (isObject(v)) return Object.entries(v).filter(([k, x]) => !(k === '$codec' && typeof x === 'string' && CODEC_ID.test(x))).forEach(([k, x]) => visit(x, [k, ...inherited], inherited, duration));
     if (typeof v === 'string' && (metadata.has(v) || UUID.test(v) || TIMESTAMP.test(v))) return; // metadata a log may carry
     const sentinel = v instanceof Num && v.text.replace(/\D/g, '').includes(SECRET_DIGITS);
     const shown = v instanceof Num ? v.text : JSON.stringify(v).slice(0, 40);
@@ -276,7 +279,7 @@ function metadata(scenario: Scenario): Set<string> {
     for (const k of ['name', 'task', 'topic'] as const) if (typeof ins[k] === 'string') names.add(ins[k] as string);
     if (Array.isArray(ins.steps)) ins.steps.forEach(add);
   };
-  for (const list of Object.values(scenario.handlers)) list.forEach(add);
+  for (const list of Object.values(scenario.handlers)) flatInstructions(list).forEach(add);
   return names;
 }
 

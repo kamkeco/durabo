@@ -1,0 +1,33 @@
+{
+  "$schema": "../../schema/scenario.schema.json",
+  "format": 1,
+  "id": "flow/slot-released-by-sleep",
+  "title": "a limit that doesn't keep slots frees a sleeping task's slot: another task runs while it sleeps, and the sleeper takes a slot again when it wakes",
+  "description": "Flow control (contract, \"Flow control (E09)\", Slots): max_running 1, keep_slots off (the default). t1's sleep frees its slot, so t2 runs to completion meanwhile; once the sleep is over, t1's claim takes a slot again.",
+  "guarantees": ["T17", "T18"],
+  "queues": { "q": { "max_running": 1 } },
+  "worker": { "concurrency": 2 },
+  "handlers": {
+    "nap": [{ "op": "sleep", "name": "rest", "delay_ms": 60000 }, { "op": "complete", "result": "rested" }],
+    "job": [{ "op": "complete", "result": "done" }]
+  },
+  "tasks": {
+    "t1": { "queue": "q", "task": "nap", "payload": null },
+    "t2": { "queue": "q", "task": "job", "payload": null }
+  },
+  "script": [
+    { "do": "start", "runner": "A" },
+    { "do": "enqueue", "task": "t1" },
+    { "do": "await_state", "task": "t1", "state": "scheduled" },
+    { "do": "enqueue", "task": "t2" },
+    { "do": "await_state", "task": "t2", "state": "succeeded" },
+    { "do": "await_state", "task": "t1", "state": "scheduled" },
+    { "do": "advance_clock", "ms": 60000 },
+    { "do": "tick" },
+    { "do": "await_state", "task": "t1", "state": "succeeded" }
+  ],
+  "expect": {
+    "t1": { "state": "succeeded", "attempts": ["suspended", "succeeded"] },
+    "t2": { "state": "succeeded", "attempts": ["succeeded"] }
+  }
+}

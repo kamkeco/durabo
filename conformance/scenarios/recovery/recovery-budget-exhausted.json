@@ -1,0 +1,44 @@
+{
+  "$schema": "../../schema/scenario.schema.json",
+  "format": 1,
+  "id": "recovery/recovery-budget-exhausted",
+  "title": "a task that keeps losing its lease uses up its recovery budget: after max_losses lost leases it is quarantined as recovery_budget_exhausted, its attempts never charged as failures",
+  "description": "The recovery budget (revised OI-14; contract section 2, expire): the queue's default_max_losses is 2. Runner A is killed after the first step's checkpoint and the reaper charges loss 1, then the recovery backoff brings the task back; runner B replays the step and is killed after the second step's checkpoint; the reaper charges loss 2, which reaches max_losses, so the task is quarantined instead of retried. failures stays 0: a lost lease never uses up an attempt.",
+  "guarantees": ["recovery", "T13", "T14"],
+  "queues": { "q": { "default_max_losses": 2, "default_retry": { "kind": "none" } } },
+  "handlers": {
+    "job": [
+      { "op": "step", "name": "reserve", "returns": { "seat": "12A" } },
+      { "op": "step", "name": "charge", "returns": 4200 },
+      { "op": "complete", "result": { "booked": true } }
+    ]
+  },
+  "tasks": { "t1": { "queue": "q", "task": "job", "payload": { "order": 42 } } },
+  "script": [
+    { "do": "start", "runner": "A" },
+    { "do": "enqueue", "task": "t1" },
+    { "do": "await_kill_point", "runner": "A", "task": "t1", "point": "after_checkpoint", "op": 0, "attempt": 1 },
+    { "do": "kill", "runner": "A" },
+    { "do": "advance_clock", "ms": 30001 },
+    { "do": "tick" },
+    { "do": "advance_clock", "ms": 600000 },
+    { "do": "tick" },
+    { "do": "start", "runner": "B" },
+    { "do": "await_kill_point", "runner": "B", "task": "t1", "point": "after_checkpoint", "op": 1, "attempt": 2 },
+    { "do": "kill", "runner": "B" },
+    { "do": "advance_clock", "ms": 30001 },
+    { "do": "tick" },
+    { "do": "await_state", "task": "t1", "state": "quarantined" }
+  ],
+  "expect": {
+    "t1": {
+      "state": "quarantined",
+      "failures": 0,
+      "epoch": 2,
+      "attempts": ["lost", "lost"],
+      "error": { "type": "recovery_budget_exhausted" },
+      "checkpoints": [{ "seq": 0, "kind": "step", "name": "reserve", "attempt": 1 }, { "seq": 1, "kind": "step", "name": "charge", "attempt": 2 }],
+      "effects": { "reserve": 1, "charge": 1 }
+    }
+  }
+}

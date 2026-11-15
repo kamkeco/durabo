@@ -1,0 +1,33 @@
+{
+  "$schema": "../../schema/scenario.schema.json",
+  "format": 1,
+  "id": "drain/spawn-refused",
+  "title": "a spawn of a drained (q, child, 1) is refused as version_drained: the handler catches it, and the attempt takes no further seq",
+  "description": "E11 (contract, \"Versions and drains\") with section 6 item 19 (b): the refused spawn took seq 0 and left no record, so a later durable call fails at once and runs nothing; the handler catches that and returns.",
+  "guarantees": ["versioning", "T10"],
+  "queues": { "q": {} },
+  "handlers": {
+    "parent": [
+      { "op": "spawn", "name": "c1", "task": "child", "payload": null, "rejected": "version_drained" },
+      { "op": "step", "name": "after", "returns": "unreached", "caught": true },
+      { "op": "complete", "result": "returned after the refusal" }
+    ],
+    "child": [{ "op": "complete", "result": "unreached" }]
+  },
+  "tasks": { "t1": { "queue": "q", "task": "parent", "payload": null } },
+  "script": [
+    { "do": "drain", "queue": "q", "handler": "child", "version": 1 },
+    { "do": "start", "runner": "A" },
+    { "do": "enqueue", "task": "t1" },
+    { "do": "await_state", "task": "t1", "state": "succeeded" }
+  ],
+  "expect": {
+    "t1": {
+      "state": "succeeded",
+      "epoch": 1,
+      "result": "returned after the refusal",
+      "checkpoints": [],
+      "effects": { "after": 0 }
+    }
+  }
+}

@@ -3,7 +3,7 @@
   "format": 1,
   "id": "fencing/lost-reply-replayed",
   "title": "a call that ended an attempt, repeated after its reply was lost, gets its original answer again (OI-15)",
-  "description": "complete, sleep and fail each run and commit, but their replies never reach the runner; the runner repeats each call on a new connection and gets the recorded answer (ok; suspended with the same wake_at; retry_scheduled with the same retry_at) instead of lease_lost, so it reports the outcome that really happened and nothing runs twice.",
+  "description": "complete, sleep and fail each run and commit, but their replies never reach the runner; the runner repeats each call on a new connection and gets the recorded answer (ok; suspended with the same wake_at; retry_scheduled with the same retry_at) instead of lease_lost, so it reports the outcome that really happened and nothing runs twice. Each lost reply's renewals are held until the attempt has ended, so none can answer lost before the repeat on any runner's timing (S3: under load, TypeScript's 200 ms retry let one; the audit allows an exact repeat of a call whose reply was lost whatever the runner was told meanwhile).",
   "guarantees": [
     "T1",
     "T12",
@@ -109,6 +109,7 @@
       "task": "t1",
       "point": "before_complete"
     },
+    { "do": "hold_call", "runner": "A", "call": "renew", "wait": false },
     {
       "do": "lose_reply",
       "runner": "A",
@@ -124,6 +125,7 @@
       "task": "t1",
       "outcome": "completed"
     },
+    { "do": "release_call", "runner": "A", "call": "renew" },
     {
       "do": "enqueue",
       "task": "t2"
@@ -134,6 +136,7 @@
       "task": "t2",
       "point": "before_sleep"
     },
+    { "do": "hold_call", "runner": "A", "call": "renew", "wait": false },
     {
       "do": "lose_reply",
       "runner": "A",
@@ -150,6 +153,7 @@
       "attempt": 1,
       "outcome": "suspended"
     },
+    { "do": "release_call", "runner": "A", "call": "renew" },
     {
       "do": "enqueue",
       "task": "t3"
@@ -160,6 +164,7 @@
       "task": "t3",
       "point": "before_fail"
     },
+    { "do": "hold_call", "runner": "A", "call": "renew", "wait": false },
     {
       "do": "lose_reply",
       "runner": "A",
@@ -176,6 +181,7 @@
       "attempt": 1,
       "outcome": "failed"
     },
+    { "do": "release_call", "runner": "A", "call": "renew" },
     {
       "do": "await_state",
       "task": "t3",

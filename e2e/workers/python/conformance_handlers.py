@@ -26,7 +26,7 @@ import conformance_errors
 
 Emit = Callable[[dict[str, Any]], None]
 # E11's drained-version error, on an SDK that has it.
-_DRAINED: type[Exception] = getattr(ripresa, "VersionDrained", type("_NoDrains", (Exception,), {}))
+DRAINED: type[Exception] = getattr(ripresa, "VersionDrained", type("_NoDrains", (Exception,), {}))
 
 
 def native(value: Any) -> Any:
@@ -111,7 +111,7 @@ def enqueue_options(options: Any) -> dict[str, Any]:
             out["run_at"] = instant(value)
         elif key == "retry":
             out["retry"] = retry_policy(value)
-        elif key in ("priority", "max_attempts", "idempotency_key", "headers", "queue"):
+        elif key in ("priority", "max_attempts", "idempotency_key", "headers", "queue", "handler_version"):
             out[key] = native(value)
         elif key == "deadlines" and hasattr(ripresa, "Deadlines"):
             # The SDK's Deadlines (Python round 12, 799512b): each *_ms member a duration, a null one absent.
@@ -460,7 +460,7 @@ async def e06(
             given["handler_version"] = int(native(ins["handler_version"]))
         try:
             await ctx.continue_as_new(native(ins.get("payload")), **given)
-        except _DRAINED as exc:  # E11: the drained version refused; the handler goes on
+        except DRAINED as exc:  # E11: the drained version refused; the handler goes on
             state.continuing = False
             if ins.get("rejected") != "version_drained":
                 raise
@@ -508,7 +508,7 @@ async def e06(
         rt.emit({"event": "op_rejected", "task_id": task_id, "attempt": attempt, "op": op, "error": "task_bound",
                  "bound": exc.bound, "message": str(exc)})  # fmt: skip
         return
-    except _DRAINED as exc:  # E11: RP004, a drained version ("rejected": "version_drained")
+    except DRAINED as exc:  # E11: RP004, a drained version ("rejected": "version_drained")
         if ins.get("rejected") != "version_drained":
             raise
         rt.emit({"event": "op_rejected", "task_id": task_id, "attempt": attempt, "op": op,
