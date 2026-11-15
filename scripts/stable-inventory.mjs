@@ -350,6 +350,14 @@ const CLI_RUNS = [
 async function cliInventory(env) {
   ensureCli();
   const help = JSON.parse(execFileSync(process.execPath, [BUNDLE, 'help', '--json'], { encoding: 'utf8' }));
+  // One unit for every duration a flag takes, named in the flag (docs/cli.md): milliseconds, `-ms`.
+  for (const c of help.commands) {
+    for (const f of c.flags) {
+      if ((f.value === '<ms>') !== f.name.endsWith('-ms') || /^<(s|seconds?|min)>$/.test(f.value ?? '')) {
+        problems.push(`cli: \`ripresa ${c.command}\`'s --${f.name} ${f.value}: a duration is milliseconds, in a flag named -ms`);
+      }
+    }
+  }
   const seed = await cliSeed(env.url);
   const file = join(env.tmp, 'export.ndjson');
   const outputs = [];

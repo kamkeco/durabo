@@ -533,15 +533,17 @@ while workers of the version go on claiming its live tasks. `undrain` undoes it.
 audited. Exit 0 draining (or already draining) and undrained, 7 undrain of a version that isn't
 draining. JSON: `{"queue", "task", "version", "status"}`.
 
-### `versions status <queue> <task> <version> [--wait] [--interval <ms>] [--timeout <s>]`
+### `versions status <queue> <task> <version> [--wait] [--interval-ms <ms>] [--timeout-ms <ms>]`
 
 A drain's state (`ripresa_v1.drain_status`, at READ COMMITTED, each call its own transaction):
 `settling` while a transaction that may have missed the drain is open (it names the backend's pid and
 its snapshot or xid, or a prepared transaction), `draining` while live tasks of the version remain
 (each state's yes or no), `empty` once none is left and no enqueue that missed the drain can still
 commit one. A call during which the drain is undone or redone raises 40001 and is made again at once.
-`--wait` polls (every second by default) until `empty`, printing each change, and says when the
-drain's generation changes between two calls (an undrain and a new drain). Administrator, on a
+`--wait` polls (every `--interval-ms`, a second by default) until `empty`, printing each change, and
+says when the drain's generation changes between two calls (an undrain and a new drain);
+`--timeout-ms` gives up after that long (0, the default: never). Every duration the CLI takes is in
+milliseconds, its flag named `-ms`. Administrator, on a
 primary. Exit 0 (with `--wait`, once empty), 6 not draining, 7 `--wait` timed out or the version was
 undrained meanwhile. JSON: `{"queue", "task", "version", "status": {"state", "generation", "live",
 "waiting_for", "schedules", "drained_at", "settled_at"}, "changes"?}`.

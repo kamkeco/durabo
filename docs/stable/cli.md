@@ -32,7 +32,7 @@ Global flags: `--url <url> (string)`, `--json (bool)`, `--help (bool)`.
 | `ripresa versions` |  | `--queue <queue> (string)`, `--live-ms <ms> (int)` |
 | `ripresa versions drain` | `<queue>` `<task>` `<version>` | `--reason <text> (string)`, `--on-behalf-of <who> (string)` |
 | `ripresa versions undrain` | `<queue>` `<task>` `<version>` | `--reason <text> (string)`, `--on-behalf-of <who> (string)` |
-| `ripresa versions status` | `<queue>` `<task>` `<version>` | `--wait (bool)`, `--interval <ms> (int)`, `--timeout <s> (int)` |
+| `ripresa versions status` | `<queue>` `<task>` `<version>` | `--wait (bool)`, `--interval-ms <ms> (int)`, `--timeout-ms <ms> (int)` |
 | `ripresa export` |  | `--queue <queue> (string)`, `--task <name> (string)`, `--version <n> (int)`, `--live (bool)`, `--finished (bool)`, `--all (bool)`, `--ids <file> (string)`, `--limit <n> (int)`, `--no-results (bool)`, `--snapshot task\|whole (string)`, `--out <file> (string)` |
 | `ripresa migrate` |  | `--dry-run (bool)`, `--role <owner> (string)`, `--takeover (bool)`, `--lock-wait-ms <ms> (int)` |
 | `ripresa version` |  |  |

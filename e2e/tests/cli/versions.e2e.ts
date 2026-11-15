@@ -87,7 +87,7 @@ test.describe('cli: versions (E11)', () => {
     const status = json<{ status: { state: string; live: Record<string, boolean | null>; generation: string } }>(await cli(procs, db, ['versions', 'status', 'q', 'job', '1', '--json']));
     expect(status.status).toMatchObject({ state: 'draining', live: expect.objectContaining({ ready: true }) });
     // The live task finishes; --wait returns once the drain is empty.
-    const waiting = await startCli(procs, db, ['versions', 'status', 'q', 'job', '1', '--wait', '--interval', '200', '--timeout', '60']);
+    const waiting = await startCli(procs, db, ['versions', 'status', 'q', 'job', '1', '--wait', '--interval-ms', '200', '--timeout-ms', '60000']);
     await waiting.waitForLine(/q job version 1: draining/);
     const [lease] = await claim(db, 'q', 'job');
     expect(lease?.task_id).toBe(live);
@@ -115,7 +115,7 @@ test.describe('cli: versions (E11)', () => {
       await old.query('begin isolation level repeatable read');
       await old.query('select 1');
       expect((await cli(procs, db, ['versions', 'drain', 'q', 'job', '1'])).code).toBe(0);
-      const waiting = await startCli(procs, db, ['versions', 'status', 'q', 'job', '1', '--wait', '--interval', '200', '--timeout', '90']);
+      const waiting = await startCli(procs, db, ['versions', 'status', 'q', 'job', '1', '--wait', '--interval-ms', '200', '--timeout-ms', '90000']);
       await waiting.waitForLine(/q job version 1: settling/);
       await waiting.waitForLine(/waiting for: backend \d+/);
       await db.query(`select ripresa_v1.undrain_version('q', 'job', 1)`);
