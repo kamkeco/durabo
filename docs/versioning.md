@@ -31,6 +31,8 @@ For a release `MAJOR.MINOR.PATCH`:
 | Configuration | Setting names, environment variables, accepted values and defaults. | |
 | Stored state | A workflow started on one release resumes on any later release with the same major version. Checkpoints and suspended workflows survive upgrades. | |
 
+Each covered interface has an inventory, made from the code: [the SQL API](stable/sql.md), [the Python package](stable/python.md), [the CLI](stable/cli.md), and [metrics, spans, logs and `explain`](stable/observability.md). `scripts/stable-inventory.sh` writes them, and a test fails whenever one of them and the code disagree, so a change that removes or renames anything covered shows as a removed line in review.
+
 Some details:
 
 - Adding metrics, spans, attributes or labels is a minor change. Renaming or removing them, or changing a type, a unit or a meaning, is a major one.
