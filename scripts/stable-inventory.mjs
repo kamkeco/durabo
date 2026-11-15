@@ -449,9 +449,7 @@ async function cliInventory(env) {
 const OBSERVABILITY = join(root, 'docs', 'design', 'observability.md');
 
 /** Documented names not emitted yet, and why: each must be fixed or recorded (S10's report). */
-const NOT_EMITTED = {
-  ripresa_maintainer_missing: "S10's finding F1: documented (2.8; E17's decision 3), but the scrape doesn't emit it yet",
-};
+const NOT_EMITTED = {};
 
 function section(text, from, to) {
   const start = text.indexOf(from);

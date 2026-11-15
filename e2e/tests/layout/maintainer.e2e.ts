@@ -199,4 +199,28 @@ test.describe("the owner's maintainer (B4)", () => {
     await migration.query('select pg_advisory_unlock_all()');
     expect(await e.query(NEXT)).toEqual([]);
   });
+
+  // S10's F1: observability.md 2.8 and E17's decision 3 promise the gauge; the scrape didn't emit it.
+  test("the scrape's ripresa_maintainer_missing is history_status's missing: 0, then 1 once a due bucket has waited a bucket's width", async ({ db }) => {
+    const e = await Engine.open(db);
+    await buckets(e);
+    await clearOld(e);
+    const gauge = async () =>
+      (await e.query<{ value: number }>("select value from ripresa_v1.metrics(null, false) where name = 'ripresa_maintainer_missing' and queue is null and label is null")).map((r) => r.value);
+    const missing = async () => (await e.one<{ m: boolean }>("select (ripresa_v1.history_status() ->> 'missing')::boolean as m")).m;
+    expect(await gauge()).toEqual([0]);
+    await e.putQueue('q', { retention_ms: 3_600_000 });
+    const t = await finished(e, 1);
+    await retire(e, t.bucket);
+    expect(await missing()).toBe(false);
+    expect(await gauge()).toEqual([0]);
+    const width = (await e.one<{ ms: string }>('select (extract(epoch from ripresa.history_width()) * 1000)::bigint as ms')).ms;
+    await e.advance(Number(width) + 1000);
+    expect(await missing()).toBe(true);
+    expect(await gauge()).toEqual([1]);
+    // The maintainer detaches it: no longer missing.
+    await maintain(e);
+    expect(await missing()).toBe(false);
+    expect(await gauge()).toEqual([0]);
+  });
 });

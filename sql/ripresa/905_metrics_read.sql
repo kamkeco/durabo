@@ -295,7 +295,11 @@ begin
   return query
     select 'ripresa_maintenance_errors_total', null::text, e.job, null::float8, e.n::float8
     from ripresa.metric_job_errors as e order by e.job;
-  name := 'ripresa_workers_live'; queue := null; label := null; le := null;
+  -- E17's decision 3: 1 while the owner-run maintainer is missing (history_status's "missing").
+  name := 'ripresa_maintainer_missing'; queue := null; label := null; le := null;
+  value := ripresa.history_missing(v_now)::int;
+  return next;
+  name := 'ripresa_workers_live';
   value := (select count(*) from ripresa.workers as w where w.last_seen_at >= v_now - interval '30 seconds');
   return next;
   name := 'ripresa_notification_queue_usage_ratio'; value := pg_notification_queue_usage();

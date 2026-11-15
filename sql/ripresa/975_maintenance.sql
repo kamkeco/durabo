@@ -149,6 +149,20 @@ begin
   perform ripresa.maintenance_unlock();
 end $$;
 
+-- Whether the owner-run maintainer is missing (B "The status function"; E17's decision 3): a
+-- bucket has been due for its detach for longer than a bucket's width, or the cap is reached while
+-- buckets the retention job emptied wait for a detach. history_status's "missing", and the scrape's
+-- ripresa_maintainer_missing (905_metrics_read.sql). Two index probes of history_buckets.
+create function ripresa.history_missing(p_now timestamptz) returns boolean
+language sql stable
+as $$
+  select coalesce((select b.retired_at from ripresa.history_buckets as b
+                   where b.state in ('retiring', 'emptied') and b.id > 0 order by b.id limit 1)
+                  < p_now - ripresa.history_width(), false)
+      or (ripresa.history_attached() >= ripresa.history_cap()
+          and exists (select 1 from ripresa.history_buckets as b where b.state = 'emptied' and b.id > 0))
+$$;
+
 -- The history layout's status for operators (observer and administrator; B "The status function";
 -- E18 exports it as ripresa_maintainer_missing): {
 --   "now", "cap" (history_cap()), "attached" (buckets counted against it, emptied ones included),
@@ -178,7 +192,6 @@ declare
   v_due record;
   v_close record;
   v_last timestamptz := (select b.maintained_at from ripresa.history_buckets as b where b.id = 0);
-  v_width interval := ripresa.history_width();
   v_attached int := ripresa.history_attached();
   v_cap int := ripresa.history_cap();
   v_overflow int := (select count(*)::int from (select 1 from ripresa.finished_overflow limit 1001) as x);
@@ -209,8 +222,7 @@ begin
     'overflow_capped', v_overflow > 1000,
     'maintainer', case when v_last is null then null
                        else jsonb_build_object('last_run', ripresa.iso(v_last), 'ms_ago', ripresa.ms_between(v_last, v_now)) end,
-    'missing', coalesce(v_due.retired_at < v_now - v_width, false)
-               or (v_attached >= v_cap and exists (select 1 from ripresa.history_buckets as b where b.state = 'emptied' and b.id > 0)),
+    'missing', ripresa.history_missing(v_now),
     'waiting_for', jsonb_build_object(
       'seal', case when v_close.id is null then null
                    else ripresa.barrier_holder(v_close.close_mark, v_close.seal_horizon, true) end,
