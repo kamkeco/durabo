@@ -173,7 +173,7 @@ transaction's top-level id (2.2). From it:
 | Schedule-to-start, attempt duration | the `ms` of op `claim` and of every transition out of `running`, by outcome (2.3) |
 
 The cause vocabulary is the engine's own (`lease_expired`, `deadline_exceeded`, `cancel_enforced`,
-`maintenance_error`, `missing_child`, `corrupt_checkpoint`, `cancelled`) and the SDKs' shared one
+`maintenance_error`, `missing_child`, `corrupt_checkpoint`, `cancelled`, `recovery_budget_exhausted`) and the SDKs' shared one
 (`nondeterminism`, `undecodable_checkpoint`, `value_profile`, `step_timeout`, `unknown_task`), else
 `error`. A handler's own error type is the application's and unbounded, so it is never a label.
 

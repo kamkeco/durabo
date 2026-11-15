@@ -43,7 +43,6 @@ const problems = [];
 
 /** Problems known and being fixed, by the S10 finding that fixes them (.empryo's report): printed, not failed on. */
 const KNOWN = {
-  "observability: ripresa.metric_cause keeps cause recovery_budget_exhausted, which the contract's \"Observability (E18)\", **Counts.**, doesn't list": 'F2',
   "python: ripresa.testing.hold has no leading underscore but isn't in __all__": 'F3',
 };
 

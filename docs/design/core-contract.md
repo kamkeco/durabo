@@ -1123,7 +1123,8 @@ creation; a repair writes kind `repair`, which moves gauges only. The row holds 
 kind, the two states, the op (`entered_by`), a cause (for op `failed`, `lost`, `deadline` or
 `quarantined`, the error's type when it is one of `lease_expired`, `deadline_exceeded`,
 `cancel_enforced`, `maintenance_error`, `missing_child`, `corrupt_checkpoint`, `cancelled`,
-`nondeterminism`, `undecodable_checkpoint`, `value_profile`, `step_timeout`, `unknown_task`, else
+`nondeterminism`, `undecodable_checkpoint`, `value_profile`, `step_timeout`, `unknown_task`,
+`recovery_budget_exhausted`, else
 `error`; otherwise `''`), a latency in milliseconds (a claim: from `run_at` to `entered_at`; out of
 `running`: from the claim's `entered_at` to this one) and the writing transaction's top-level id.
 The delete of a final task isn't counted (retention and `purge` cost nothing), so finished counts
