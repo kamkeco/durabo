@@ -8,6 +8,9 @@
     "recovery",
     "T25"
   ],
+  "needs": [
+    "agents"
+  ],
   "queues": {
     "q": {
       "default_retry": {

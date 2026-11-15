@@ -1,0 +1,34 @@
+{
+  "$schema": "../../schema/scenario.schema.json",
+  "format": 1,
+  "id": "drain/enqueue-refused",
+  "title": "a drained (q, job, 1) refuses an enqueue of version 1, accepts version 2, and returns the existing task for a repeated idempotency key",
+  "description": "E11 (contract, \"Versions and drains\"): RP004 is the SDK's drained error (version_drained), never retried, and nothing is written. A repeated key still returns its task. The handler job@2 is version 2 of job, which the runner serves beside version 1.",
+  "guarantees": ["versioning", "T27"],
+  "queues": { "q": {} },
+  "handlers": {
+    "job": [{ "op": "complete", "result": "version 1" }],
+    "job@2": [{ "op": "complete", "result": "version 2" }]
+  },
+  "tasks": {
+    "t-keyed": { "queue": "q", "task": "job", "payload": null, "options": { "idempotency_key": "k1" } },
+    "t-refused": { "queue": "q", "task": "job", "payload": null },
+    "t-v2": { "queue": "q", "task": "job", "payload": null, "options": { "handler_version": 2 } },
+    "t-again": { "queue": "q", "task": "job", "payload": null, "options": { "idempotency_key": "k1" } }
+  },
+  "script": [
+    { "do": "start", "runner": "A" },
+    { "do": "enqueue", "task": "t-keyed" },
+    { "do": "await_state", "task": "t-keyed", "state": "succeeded" },
+    { "do": "drain", "queue": "q", "handler": "job", "version": 1 },
+    { "do": "enqueue", "task": "t-refused", "expect": { "rejected": "version_drained" } },
+    { "do": "enqueue", "task": "t-v2" },
+    { "do": "await_state", "task": "t-v2", "state": "succeeded" },
+    { "do": "enqueue", "task": "t-again", "expect": { "created": false, "same_as": "t-keyed" } }
+  ],
+  "expect": {
+    "t-keyed": { "state": "succeeded", "result": "version 1" },
+    "t-refused": { "state": "never enqueued" },
+    "t-v2": { "state": "succeeded", "result": "version 2" }
+  }
+}

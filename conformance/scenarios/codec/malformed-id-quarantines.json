@@ -1,0 +1,34 @@
+{
+  "$schema": "../../schema/scenario.schema.json",
+  "format": 1,
+  "id": "codec/malformed-id-quarantines",
+  "title": "a step value whose codec id is malformed quarantines its task as undecodable_checkpoint, naming the id by its kind and length, not its text",
+  "description": "E11 (contract, Encodings; conformance/vectors/codec-envelopes.json): \"Plain/1\" doesn't match the codec id grammar (lower case only), so it is a malformed id, not plain/1, and never read as one.",
+  "guarantees": ["codec", "versioning"],
+  "queues": { "q": {} },
+  "handlers": {
+    "job": [
+      { "op": "step", "name": "a", "returns": "s3cr3t-a" },
+      { "op": "sleep", "name": "nap", "delay_ms": 60000 },
+      { "op": "complete", "result": "s3cr3t-unreachable" }
+    ]
+  },
+  "tasks": { "t1": { "queue": "q", "task": "job", "payload": null } },
+  "script": [
+    { "do": "start", "runner": "A" },
+    { "do": "enqueue", "task": "t1" },
+    { "do": "await_state", "task": "t1", "state": "scheduled" },
+    { "do": "corrupt", "task": "t1", "checkpoint": { "seq": 0, "kind": "step", "name": "a", "value": "{\"ok\": {\"$codec\": \"Plain/1\", \"data\": \"s3cr3t\"}}" } },
+    { "do": "advance_clock", "ms": 60000 },
+    { "do": "tick" },
+    { "do": "await_state", "task": "t1", "state": "quarantined" }
+  ],
+  "expect": {
+    "t1": {
+      "state": "quarantined",
+      "attempts": ["suspended", "quarantined"],
+      "error": { "type": "undecodable_checkpoint" },
+      "effects": { "a": 1 }
+    }
+  }
+}

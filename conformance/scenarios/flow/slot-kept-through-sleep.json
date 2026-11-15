@@ -1,0 +1,33 @@
+{
+  "$schema": "../../schema/scenario.schema.json",
+  "format": 1,
+  "id": "flow/slot-kept-through-sleep",
+  "title": "a limit that keeps slots keeps a sleeping task's slot: the held task waits until the sleeper wakes, runs on with its slot and finishes",
+  "description": "Flow control (contract, \"Flow control (E09)\", Slots): max_running 1 with keep_slots. t1 sleeps holding the only slot, so t2, enqueued meanwhile, is held. When t1's sleep is over, its claim takes over the slot it kept, and its completion admits t2.",
+  "guarantees": ["T17", "T18", "T20"],
+  "queues": { "q": { "max_running": 1, "keep_slots": true } },
+  "worker": { "concurrency": 2 },
+  "handlers": {
+    "nap": [{ "op": "sleep", "name": "rest", "delay_ms": 60000 }, { "op": "complete", "result": "rested" }],
+    "job": [{ "op": "complete", "result": "done" }]
+  },
+  "tasks": {
+    "t1": { "queue": "q", "task": "nap", "payload": null },
+    "t2": { "queue": "q", "task": "job", "payload": null }
+  },
+  "script": [
+    { "do": "start", "runner": "A" },
+    { "do": "enqueue", "task": "t1" },
+    { "do": "await_state", "task": "t1", "state": "scheduled" },
+    { "do": "enqueue", "task": "t2" },
+    { "do": "await_state", "task": "t2", "state": "held" },
+    { "do": "advance_clock", "ms": 60000 },
+    { "do": "tick" },
+    { "do": "await_state", "task": "t1", "state": "succeeded" },
+    { "do": "await_state", "task": "t2", "state": "succeeded" }
+  ],
+  "expect": {
+    "t1": { "state": "succeeded", "attempts": ["suspended", "succeeded"] },
+    "t2": { "state": "succeeded", "attempts": ["succeeded"] }
+  }
+}

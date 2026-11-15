@@ -72,7 +72,15 @@ export const ENGINE_ERROR_TYPES = ['lease_expired', 'deadline_exceeded', 'mainte
 export function normalizeError(value: Json, known: ReadonlySet<string>): Json {
   if (!isObject(value)) return value;
   const keep = typeof value.type === 'string' && known.has(value.type);
-  return obj(ERROR_KEYS.filter((k) => k !== 'message' || keep).map((k) => [k, value[k]]));
+  const kept: Array<[string, Json | undefined]> = ERROR_KEYS.filter((k) => k !== 'message' || keep).map((k) => [k, value[k]]);
+  // E11 (core contract, "Nondeterminism's reason"): every SDK stores where the replay diverged, the
+  // same in every language, so it compares: the seq, and what the code did and the history has
+  // there, each by kind and name only (an SDK may add a preview when told to: TypeScript's debugValues).
+  if (value.type === 'nondeterminism') {
+    const op = (o: Json | undefined): Json | undefined => (isObject(o ?? null) ? obj([['kind', (o as JsonObject).kind], ['name', (o as JsonObject).name]]) : o);
+    kept.push(['seq', value.seq], ['replayed', op(value.replayed)], ['recorded', op(value.recorded)]);
+  }
+  return obj(kept);
 }
 
 /** A checkpoint or step value with any error inside normalized: {"error": {...}} as above. */
@@ -213,12 +221,16 @@ export function buildTraces(calls: readonly WireCall[], ctx: TraceContext): Map<
     for (const parsed of parseCalls(call, ctx.signatures)) {
       const fn = parsed.fn;
       if (SESSION_CALLS.has(fn)) continue;
+      // Rule 14: an enqueue a drain refused (E11, RP004) made no task to attribute it to; the runner's
+      // `rejected` answer and the history's "never enqueued" carry the check, as rule 10's do.
+      if ((fn === 'enqueue' || fn === 'enqueue_many') && call.error?.code === 'RP004') continue;
       const result = call.results.at(-1);
       if (fn === 'claim') {
         if (result === undefined || call.error !== undefined) continue;
         const [id, ep, tok, run] = ['task_id', 'epoch', 'lease_token', 'run'].map((c) => result.columns.indexOf(c));
         const queue = textOf(parsed.args.get('p_queue')) ?? null;
         for (const row of result.rows) {
+          if (row[id!] === null || row[id!] === undefined) continue; // the give-up row (section 7): polling, no task
           const alias = ctx.aliases.get(row[id!] ?? '') ?? '<unknown task>';
           leases.set(row[tok!] ?? '', { alias, epoch: row[ep!] ?? '?', run: (run! >= 0 ? row[run!] : undefined) ?? '1' });
           if (queue !== null) queues.set(alias, queue);
@@ -285,8 +297,7 @@ export function buildTraces(calls: readonly WireCall[], ctx: TraceContext): Map<
       if (fn === 'replay_outline') {
         // E11 (contract, "Changing workflow code (E11)", SDK rule 2): an SDK reads the run's outline
         // (its highest seq and its patches) with its first page of checkpoints at every attempt above
-        // epoch 1, a read of that run of reads (rule 4); the reference runner, which has no patches,
-        // makes none.
+        // epoch 1, a read of that run of reads (rule 4), left out with them.
         continue;
       }
       if (fn === 'checkpoints') {
@@ -425,6 +436,7 @@ export function auditCalls(
   const out: string[] = [];
   const tokens = new Map<string, string>(); // token -> task@epoch
   const ended = new Map<string, WireCall>(); // task@epoch -> the call whose answer ended it
+  const lostReplies = new Map<string, Set<string>>(); // task@epoch -> the calls (function and arguments) whose reply never reached the runner
   const secrets = new Map<string, Set<string>>(); // task -> the step values its diagnostics must not quote
   const operations = new Map<string, Set<string>>(); // task -> the names of its checkpointed operations
   const name = (task: string | null | undefined, epoch: string | null | undefined): string => `${aliases.get(task ?? '') ?? task}@${epoch}`;
@@ -452,12 +464,13 @@ export function auditCalls(
           if (tokens.get(String(l.lease_token)) !== lease) out.push(`renew sent ${lease} with a token no claim returned for it`);
           sent.set(String(l.task_id), lease);
         }
-        // A lease the renewal answered lost has ended, and the runner was told so (review F6).
+        // A lease the renewal answered lost has ended, and the runner was told so (review F6), also
+        // when the call that ended it had its reply lost: the renewal's answer is what tells it then.
         if (call.done && call.rolledBack !== true && result !== undefined) {
           const [id, st] = ['task_id', 'status'].map((c) => result.columns.indexOf(c));
           for (const row of result.rows) {
             const lease = sent.get(row[id!] ?? '');
-            if (lease !== undefined && row[st!] === 'lost' && !ended.has(lease)) ended.set(lease, call);
+            if (lease !== undefined && row[st!] === 'lost' && (!ended.has(lease) || ended.get(lease)!.replyLost === true)) ended.set(lease, call);
           }
         }
         continue;
@@ -467,7 +480,14 @@ export function auditCalls(
       const lease = name(text('p_task_id'), epoch);
       if (tokens.get(text('p_lease_token') ?? '') !== lease) out.push(`${fn} sent ${lease} with a token no claim returned for it`);
       const end = ended.get(lease);
-      if (end !== undefined && end.answered !== undefined && (call.sent ?? 0) > end.answered && !end.replyLost) {
+      // The exact repeat of a call whose reply was lost is allowed whatever the runner was told
+      // meanwhile, a renewal's lost included (S3, the TypeScript SDK's fencing/lost-reply-replayed
+      // under load): the call may have ended the attempt itself, and only the repeat's answer (its
+      // recorded one, OI-15) tells the SDK what happened; a takeover's lease_lost tells it the rest.
+      const signature = `${fn}(${[...args].map(([k, a]) => `${k}=${String(textOf(a))}`).join(', ')})`;
+      const repeat = lostReplies.get(lease)?.has(signature) === true;
+      if (call.replyLost === true) lostReplies.set(lease, (lostReplies.get(lease) ?? new Set<string>()).add(signature));
+      if (end !== undefined && end.answered !== undefined && (call.sent ?? 0) > end.answered && !end.replyLost && !repeat) {
         const endFn = parseCalls(end, signatures)[0]?.fn ?? '';
         const endReply = answer(end, endFn);
         const lost = endFn === 'renew' || endReply === 'lease_lost' || (isObject(endReply) && endReply.status === 'lease_lost');

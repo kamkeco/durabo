@@ -5,7 +5,8 @@
       "description": "The SQL reference runner: a worker calling the ripresa_v1 functions directly, with no SDK",
       "command": ["node", "e2e/tests/conformance/runners/sql/main.ts"],
       "reference": true,
-      "duration_unit": "ms"
+      "duration_unit": "ms",
+    "ships": ["agents"]
     },
     {
       "name": "typescript",
@@ -16,6 +17,10 @@
       "requires": "sdk/typescript/node_modules/pg/package.json",
       "sdk": "sdk/typescript/package.json",
       "transaction_pooler": "1.1 (coordinator's decision of 2026-11-13, STATUS.md): the SDK sends statement_timeout and idle_in_transaction_session_timeout as startup parameters, which PgBouncer refuses, and doesn't check the session's settings yet (core contract, section 6, item 2)",
+      "ships": [],
+      "ships_later": {
+        "agents": "1.1: E22's SDK side, the agent API with budgets (agents.md 2.10; STATUS, E22 ships its engine in 1.0 and its SDK side in 1.1)"
+      },
       "pending": {
         "transactions/cancelled-during-step": "E08: main's TypeScript SDK has no ctx.transaction (TypeScript round 10's, paused until 1.1)",
         "transactions/commit-together": "E08: main's TypeScript SDK has no ctx.transaction (TypeScript round 10's, paused until 1.1)",
@@ -25,7 +30,22 @@
         "transactions/values-stay-out-of-logs": "E08: main's TypeScript SDK has no ctx.transaction (TypeScript round 10's, paused until 1.1)",
         "replay/no-seq-after-handler-cancel": "contract section 6, item 19(c): a TypeScript handler can't cancel a durable call while it runs (ctx.step takes no signal of the handler's own), so it has no cancellation of its own to make (round 10, item 4)",
         "fencing/late-claim-reply-dropped": "contract section 6, item 5: the SDK's client-side query timeout (0.9 × lease / 3, conn.ts workerLimits) gives up on a claim held longer and claims again at once, so a held claim can't reach it more than half a lease after it was sent; its guard (worker.ts #late) is for a reply processed late, which a blocked event loop would make (round 10, item 4)",
-        "agents/budget-crash-charged": "E22: the SDK has no agent API with budgets yet (agents.md 2.10, Python P1; STATUS, E22's SDK side ships in 1.1)"
+        "patch/new-task-takes-patch": "E11: main's TypeScript SDK has no ctx.patched (its E11 round is 1.1's)",
+        "patch/old-history-keeps-old-path": "E11: main's TypeScript SDK has no ctx.patched (its E11 round is 1.1's)",
+        "patch/not-yet-reached-takes-new": "E11: main's TypeScript SDK has no ctx.patched (its E11 round is 1.1's)",
+        "patch/decision-replays": "E11: main's TypeScript SDK has no ctx.patched (its E11 round is 1.1's)",
+        "patch/memoized": "E11: main's TypeScript SDK has no ctx.patched (its E11 round is 1.1's)",
+        "patch/two-patches": "E11: main's TypeScript SDK has no ctx.patched (its E11 round is 1.1's)",
+        "patch/removed-operation": "E11: main's TypeScript SDK has no ctx.patched (its E11 round is 1.1's)",
+        "patch/retired": "E11: main's TypeScript SDK has no ctx.patched (its E11 round is 1.1's)",
+        "drain/enqueue-refused": "E11: main's TypeScript SDK has no drained error (RP004) and serves one version of a task per worker (its E11 round is 1.1's)",
+        "drain/spawn-refused": "E11: main's TypeScript SDK has no drained error (RP004) (its E11 round is 1.1's)",
+        "drain/continue-as-new-refused": "E11: main's TypeScript SDK has no drained error (RP004) and serves one version of a task per worker (its E11 round is 1.1's)",
+        "drain/undrain": "E11: main's TypeScript SDK has no drained error (RP004) (its E11 round is 1.1's)",
+        "codec/unknown-codec-quarantines": "E11: main's TypeScript SDK has no codec envelopes, so it hands {\"$codec\": ...} to the handler as a plain object (its E11 round is 1.1's, from conformance/vectors/codec-envelopes.json)",
+        "codec/malformed-id-quarantines": "E11: main's TypeScript SDK has no codec envelopes, so it hands {\"$codec\": ...} to the handler as a plain object (its E11 round is 1.1's, from conformance/vectors/codec-envelopes.json)",
+        "codec/codec-member-round-trips": "E11: main's TypeScript SDK has no codec envelopes, so it stores a top-level $codec member unescaped (its E11 round is 1.1's, from conformance/vectors/codec-envelopes.json)",
+        "codec/escaped-envelope-unwrapped-once": "E11: main's TypeScript SDK has no codec envelopes, so it hands a plain/1 envelope to the handler as it is stored (its E11 round is 1.1's, from conformance/vectors/codec-envelopes.json)"
       },
       "known": [
         {
@@ -101,6 +121,51 @@
             {"path":"attempts[0]","expected":{"attempt":1,"outcome":"failed","error":{"type":"value_profile"}},"actual":{"attempt":1,"outcome":"failed","error":{"message":"declined\ufffdhere","type":"card_declined"}}},
             {"path":"worker_calls[1]","expected":{"call":"fail","lease":"t-error@1","args":{"error":{"type":"value_profile"},"retryable":false},"result":"failed"},"actual":{"call":"fail","lease":"t-error@1","args":{"error":{"message":"declined\ufffdhere","type":"card_declined"},"retryable":true},"result":"retry_scheduled"}}
           ]
+        },
+        {
+          "id": "TS-5", "scenario": "waits/replay-child-moved", "task": "t1",
+          "why": "A nondeterminism quarantine for a replayed receive or child wait whose record doesn't fit (E06's SDK rules 3 and 7: run.ts mismatch) stores no recorded member; the contract's reason (\"Changing workflow code (E11)\", Nondeterminism's reason) has replayed and recorded, equal for a divergence within one kind and name. TypeScript's E11 round, 1.1.",
+          "differences": [
+            {"path":"error","expected":{"recorded":{"kind":"wait","name":"wait"},"replayed":{"kind":"wait","name":"wait"},"seq":2,"type":"nondeterminism"},"actual":{"replayed":{"kind":"wait","name":"wait"},"seq":2,"type":"nondeterminism"}},
+            {"path":"attempts[1]","expected":{"attempt":2,"outcome":"quarantined","error":{"recorded":{"kind":"wait","name":"wait"},"replayed":{"kind":"wait","name":"wait"},"seq":2,"type":"nondeterminism"}},"actual":{"attempt":2,"outcome":"quarantined","error":{"replayed":{"kind":"wait","name":"wait"},"seq":2,"type":"nondeterminism"}}},
+            {"path":"worker_calls[7]","expected":{"call":"quarantine","lease":"t1@2","args":{"reason":{"recorded":{"kind":"wait","name":"wait"},"replayed":{"kind":"wait","name":"wait"},"seq":2,"type":"nondeterminism"}},"result":"quarantined"},"actual":{"call":"quarantine","lease":"t1@2","args":{"reason":{"replayed":{"kind":"wait","name":"wait"},"seq":2,"type":"nondeterminism"}},"result":"quarantined"}}
+          ]
+        },
+        {
+          "id": "TS-5", "scenario": "waits/replay-count-changed", "task": "t1",
+          "why": "A nondeterminism quarantine for a replayed receive or child wait whose record doesn't fit (E06's SDK rules 3 and 7: run.ts mismatch) stores no recorded member; the contract's reason (\"Changing workflow code (E11)\", Nondeterminism's reason) has replayed and recorded, equal for a divergence within one kind and name. TypeScript's E11 round, 1.1.",
+          "differences": [
+            {"path":"error","expected":{"recorded":{"kind":"wait","name":"wait"},"replayed":{"kind":"wait","name":"wait"},"seq":2,"type":"nondeterminism"},"actual":{"replayed":{"kind":"wait","name":"wait"},"seq":2,"type":"nondeterminism"}},
+            {"path":"attempts[1]","expected":{"attempt":2,"outcome":"quarantined","error":{"recorded":{"kind":"wait","name":"wait"},"replayed":{"kind":"wait","name":"wait"},"seq":2,"type":"nondeterminism"}},"actual":{"attempt":2,"outcome":"quarantined","error":{"replayed":{"kind":"wait","name":"wait"},"seq":2,"type":"nondeterminism"}}},
+            {"path":"worker_calls[6]","expected":{"call":"quarantine","lease":"t1@2","args":{"reason":{"recorded":{"kind":"wait","name":"wait"},"replayed":{"kind":"wait","name":"wait"},"seq":2,"type":"nondeterminism"}},"result":"quarantined"},"actual":{"call":"quarantine","lease":"t1@2","args":{"reason":{"replayed":{"kind":"wait","name":"wait"},"seq":2,"type":"nondeterminism"}},"result":"quarantined"}}
+          ]
+        },
+        {
+          "id": "TS-5", "scenario": "waits/replay-index-out-of-range", "task": "t1",
+          "why": "A nondeterminism quarantine for a replayed receive or child wait whose record doesn't fit (E06's SDK rules 3 and 7: run.ts mismatch) stores no recorded member; the contract's reason (\"Changing workflow code (E11)\", Nondeterminism's reason) has replayed and recorded, equal for a divergence within one kind and name. TypeScript's E11 round, 1.1.",
+          "differences": [
+            {"path":"error","expected":{"recorded":{"kind":"wait","name":"wait"},"replayed":{"kind":"wait","name":"wait"},"seq":2,"type":"nondeterminism"},"actual":{"replayed":{"kind":"wait","name":"wait"},"seq":2,"type":"nondeterminism"}},
+            {"path":"attempts[1]","expected":{"attempt":2,"outcome":"quarantined","error":{"recorded":{"kind":"wait","name":"wait"},"replayed":{"kind":"wait","name":"wait"},"seq":2,"type":"nondeterminism"}},"actual":{"attempt":2,"outcome":"quarantined","error":{"replayed":{"kind":"wait","name":"wait"},"seq":2,"type":"nondeterminism"}}},
+            {"path":"worker_calls[6]","expected":{"call":"quarantine","lease":"t1@2","args":{"reason":{"recorded":{"kind":"wait","name":"wait"},"replayed":{"kind":"wait","name":"wait"},"seq":2,"type":"nondeterminism"}},"result":"quarantined"},"actual":{"call":"quarantine","lease":"t1@2","args":{"reason":{"replayed":{"kind":"wait","name":"wait"},"seq":2,"type":"nondeterminism"}},"result":"quarantined"}}
+          ]
+        },
+        {
+          "id": "TS-5", "scenario": "waits/replay-mode-changed", "task": "t1",
+          "why": "A nondeterminism quarantine for a replayed receive or child wait whose record doesn't fit (E06's SDK rules 3 and 7: run.ts mismatch) stores no recorded member; the contract's reason (\"Changing workflow code (E11)\", Nondeterminism's reason) has replayed and recorded, equal for a divergence within one kind and name. TypeScript's E11 round, 1.1.",
+          "differences": [
+            {"path":"error","expected":{"recorded":{"kind":"wait","name":"wait"},"replayed":{"kind":"wait","name":"wait"},"seq":1,"type":"nondeterminism"},"actual":{"replayed":{"kind":"wait","name":"wait"},"seq":1,"type":"nondeterminism"}},
+            {"path":"attempts[1]","expected":{"attempt":2,"outcome":"quarantined","error":{"recorded":{"kind":"wait","name":"wait"},"replayed":{"kind":"wait","name":"wait"},"seq":1,"type":"nondeterminism"}},"actual":{"attempt":2,"outcome":"quarantined","error":{"replayed":{"kind":"wait","name":"wait"},"seq":1,"type":"nondeterminism"}}},
+            {"path":"worker_calls[5]","expected":{"call":"quarantine","lease":"t1@2","args":{"reason":{"recorded":{"kind":"wait","name":"wait"},"replayed":{"kind":"wait","name":"wait"},"seq":1,"type":"nondeterminism"}},"result":"quarantined"},"actual":{"call":"quarantine","lease":"t1@2","args":{"reason":{"replayed":{"kind":"wait","name":"wait"},"seq":1,"type":"nondeterminism"}},"result":"quarantined"}}
+          ]
+        },
+        {
+          "id": "TS-5", "scenario": "waits/replay-timeout-without-one", "task": "t1",
+          "why": "A nondeterminism quarantine for a replayed receive or child wait whose record doesn't fit (E06's SDK rules 3 and 7: run.ts mismatch) stores no recorded member; the contract's reason (\"Changing workflow code (E11)\", Nondeterminism's reason) has replayed and recorded, equal for a divergence within one kind and name. TypeScript's E11 round, 1.1.",
+          "differences": [
+            {"path":"error","expected":{"recorded":{"kind":"receive","name":"news"},"replayed":{"kind":"receive","name":"news"},"seq":0,"type":"nondeterminism"},"actual":{"replayed":{"kind":"receive","name":"news"},"seq":0,"type":"nondeterminism"}},
+            {"path":"attempts[1]","expected":{"attempt":2,"outcome":"quarantined","error":{"recorded":{"kind":"receive","name":"news"},"replayed":{"kind":"receive","name":"news"},"seq":0,"type":"nondeterminism"}},"actual":{"attempt":2,"outcome":"quarantined","error":{"replayed":{"kind":"receive","name":"news"},"seq":0,"type":"nondeterminism"}}},
+            {"path":"worker_calls[4]","expected":{"call":"quarantine","lease":"t1@2","args":{"reason":{"recorded":{"kind":"receive","name":"news"},"replayed":{"kind":"receive","name":"news"},"seq":0,"type":"nondeterminism"}},"result":"quarantined"},"actual":{"call":"quarantine","lease":"t1@2","args":{"reason":{"replayed":{"kind":"receive","name":"news"},"seq":0,"type":"nondeterminism"}},"result":"quarantined"}}
+          ]
         }
       ]
     },
@@ -111,10 +176,12 @@
       "reference": false,
       "duration_unit": "s",
       "sdk": "sdk/python/pyproject.toml",
+      "ships": [],
+      "ships_later": {
+        "agents": "1.1: E22's SDK side, the agent API with budgets (agents.md 2.10, Python P1; STATUS, E22 ships its engine in 1.0 and its SDK side in 1.1)"
+      },
       "known": [],
-      "pending": {
-        "agents/budget-crash-charged": "E22: the SDK has no agent API with budgets yet (agents.md 2.10, Python P1; STATUS, E22's SDK side ships in 1.1)"
-      }
+      "pending": {}
     }
   ]
 }

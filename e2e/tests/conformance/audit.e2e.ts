@@ -52,3 +52,70 @@ test('conformance audit: a diagnostic may repeat its own error text and operatio
     await recording.close();
   }
 });
+
+// S3, the TypeScript SDK's fencing/lost-reply-replayed under load: complete's reply was lost, a
+// renewal sent meanwhile was answered lost (the complete had ended the lease), and only then did the
+// SDK repeat complete, exactly, and get its recorded answer (OI-15). The SDK can't tell its own
+// committed call from a takeover without that answer, so the repeat is allowed whatever it was told
+// meanwhile; any other call after the renewal's lost is still a finding.
+test('conformance audit: the exact repeat of a call whose reply was lost is allowed after a renewal said lost; another call is not (S3)', async ({ db }) => {
+  const recording = new RecordingProxy({ host: new URL(db.url).hostname, port: Number(new URL(db.url).port || 5432) });
+  await recording.start();
+  const url = new URL(recording.route(db.url));
+  url.searchParams.set('application_name', 'conformance-A');
+  const connect = async (): Promise<pg.Client> => {
+    const c = new pg.Client({ connectionString: url.toString() });
+    c.on('error', () => {});
+    await c.connect();
+    return c;
+  };
+  const clients: pg.Client[] = [];
+  try {
+    await db.query("select ripresa_v1.enqueue('audit', 'job', '{}', '{}') from generate_series(1, 2)");
+    const first = await connect();
+    clients.push(first);
+    const claim = await first.query<Claimed>(`select * from ripresa_v1.claim($1, 'audit', '[{"task": "job", "version": 1}]', 2, 30000)`, [WORKER]);
+    const [repeated, other] = claim.rows.filter((r) => r.task_id !== null);
+    if (repeated === undefined || other === undefined) throw new Error(`expected 2 claims, got ${JSON.stringify(claim.rows)}`);
+    const complete = (c: pg.Client, t: Claimed, result: string): Promise<{ rows: Array<{ status: string }> }> =>
+      c.query<{ status: string }>('select ripresa_v1.complete($1, $2, $3, $4::jsonb) as status', [t.task_id, t.epoch, t.lease_token, result]);
+    // A renewal of both, sent first and held at the proxy, unsent: it reaches the engine after both
+    // completes commit, as one delayed in flight does. (A task row another transaction holds no longer
+    // keeps a renewal waiting: renew answers busy for it, S2.) Its lost tells the runner, though the
+    // call that ended each lease had its reply lost.
+    recording.holdCall('conformance-A', 'renew');
+    const renewer = await connect();
+    clients.push(renewer);
+    const leases = [repeated, other].map((t) => ({ task_id: t.task_id, epoch: Number(t.epoch), lease_token: t.lease_token }));
+    const renewing = renewer.query<{ task_id: string; status: string }>('select * from ripresa_v1.renew($1, $2::jsonb, 30000)', [WORKER, JSON.stringify(leases)]);
+    renewing.catch(() => undefined); // awaited below; a failure before then isn't unhandled
+    for (let i = 0; !recording.holding('conformance-A'); i++) {
+      if (i > 500) throw new Error('the renewal never reached the proxy');
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    // Each task's complete commits meanwhile, and its reply is lost with the connection.
+    for (const t of [repeated, other]) {
+      const c = await connect();
+      clients.push(c);
+      recording.loseReply('conformance-A', 'complete');
+      await complete(c, t, '{"done": true}').catch(() => undefined);
+    }
+    // The renewal goes on, and is answered lost for the two completed leases: the runner is told.
+    expect(recording.releaseCalls('conformance-A', 'renew')).toBe(1);
+    const renewed = new Map((await renewing).rows.map((r) => [r.task_id, r.status]));
+    expect([renewed.get(repeated.task_id), renewed.get(other.task_id)]).toEqual(['lost', 'lost']);
+    // Then the exact repeat for one (its recorded answer, ok), and, past TS-4's grace, another call for the other.
+    const again = await connect();
+    clients.push(again);
+    expect((await complete(again, repeated, '{"done": true}')).rows[0]!.status).toBe('ok');
+    await new Promise((r) => setTimeout(r, 1_100));
+    expect((await complete(again, other, '{"done": false}')).rows[0]!.status).toBe('lease_lost');
+
+    const signatures = await loadSignatures(await db.session());
+    const problems = auditCalls(recording.calls, signatures, new Map([[repeated.task_id, 'repeated'], [other.task_id, 'other']]));
+    expect(problems).toEqual([expect.stringMatching(/^complete sent for other@1 after the runner was told the attempt had ended \(renew answered lost\), \d+ ms after it was told, past the 1000 ms grace/)]);
+  } finally {
+    for (const c of clients) await c.end().catch(() => {});
+    await recording.close();
+  }
+});

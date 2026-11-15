@@ -1,0 +1,33 @@
+{
+  "$schema": "../../schema/scenario.schema.json",
+  "format": 1,
+  "id": "codec/codec-member-round-trips",
+  "title": "a payload, a step value and a result whose top level has a \"$codec\" member come back exactly, stored escaped once as plain/1",
+  "description": "E11 (contract, Encodings): the writer escapes a top-level object with a $codec member as {\"$codec\": \"plain/1\", \"data\": value}, whatever the member holds; the reader unwraps it once, never again. Attempt 2 replays the step from its record and returns the payload as the handler got it.",
+  "guarantees": ["codec", "versioning"],
+  "error_types": ["Flaky"],
+  "queues": { "q": {} },
+  "handlers": {
+    "job": [
+      { "op": "step", "name": "v", "returns": { "$object": { "$codec": "plain/1", "data": 1 } } },
+      { "op": "fail", "error": { "type": "Flaky", "message": "try again" }, "on_attempts": [1] },
+      { "op": "complete", "echo": "payload" }
+    ]
+  },
+  "tasks": { "t1": { "queue": "q", "task": "job", "payload": { "$object": { "$codec": "anything" } }, "options": { "retry": { "kind": "fixed", "delay_ms": 0 } } } },
+  "script": [
+    { "do": "start", "runner": "A" },
+    { "do": "enqueue", "task": "t1" },
+    { "do": "await_state", "task": "t1", "state": "succeeded" }
+  ],
+  "expect": {
+    "t1": {
+      "state": "succeeded",
+      "payload": { "$object": { "$codec": "plain/1", "data": { "$codec": "anything" } } },
+      "result": { "$object": { "$codec": "plain/1", "data": { "$codec": "anything" } } },
+      "attempts": ["failed", "succeeded"],
+      "checkpoints": [{ "seq": 0, "kind": "step", "name": "v", "value": { "$object": { "ok": { "$codec": "plain/1", "data": { "$codec": "plain/1", "data": 1 } } } } }],
+      "effects": { "v": 1 }
+    }
+  }
+}

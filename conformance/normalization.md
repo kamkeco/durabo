@@ -11,7 +11,7 @@ Read from the database after the script, once every runner process is dead:
 | `state`, `epoch`, `failures`, `cancel_requested` (when true), `payload`, `result`, `error` | `ripresa.tasks` | `error` as below; `losses` joins when the engine adds it |
 | `transitions` | a trigger the suite installs on `ripresa.tasks` (schema `conformance`), logging each state change in its own transaction | `enqueued ready`, `ready → running (attempt 2)`, `running → scheduled`, `cancel requested while running` |
 | `attempts` | `ripresa.attempts` by epoch | `{"attempt", "outcome", "error"}` |
-| `checkpoints` | `ripresa.checkpoints` by `seq` | `{"seq", "kind", "name", "value", "attempt", "written_by"}`: `attempt` is the epoch that wrote it (a resolver's row carries the registering attempt's), and `written_by` is there only as `"resolver"`: an outcome written after the registering attempt ended, by a send, a child's final transition, `tick` or `cancel` (E06, T2) |
+| `checkpoints` | `ripresa.checkpoints` by `seq`, an E11 patch's negative seqs first | `{"seq", "kind", "name", "value", "attempt", "written_by"}`: `attempt` is the epoch that wrote it (a resolver's row carries the registering attempt's), and `written_by` is there only as `"resolver"`: an outcome written after the registering attempt ended, by a send, a child's final transition, `tick` or `cancel` (E06, T2) |
 | `wait_results` (E06, when any) | `ripresa.wait_results` by `seq`, `idx` | `{"seq", "idx", "child", "state", "result", "error"}`: what each resolved child wait recorded, the child by its alias |
 | `mailbox` (E06, when any) | `ripresa.messages` by position | `{"topic", "payload"}`: the messages no receive has taken |
 | `effects` | the runners' `effect` events | `{"step", "op", "attempt"}`, sorted by attempt then op |
@@ -37,6 +37,8 @@ A task whose row doesn't exist is `{"state": "absent"}`; one the script never en
    | `value_profile` | a result, step value or error the value profile refuses. Fails the task as non-retryable |
    | `step_timeout` | a step ran past its own local timeout (`timeouts/step-timeout`). Retryable like any failure |
    | `unknown_task` | the worker claimed a task it has no handler for. Quarantines the task |
+
+   One exception (E11, the contract's "Nondeterminism's reason"): a `nondeterminism` error also keeps `seq`, `replayed` and `recorded`, each of those two as `{"kind", "name"}` only, since every SDK stores exactly where the replay diverged, what the code did there and what the history has (`replayed` `{"kind": "return"}` for a handler that returned with history left).
 
    The same applies to errors inside step checkpoints (`{"error": {...}}`), to `fail`'s and `quarantine`'s arguments and to attempts.
 4. **Strings are exact.** Goldens escape what a reviewer couldn't see or tell apart (controls, format characters such as a BOM, U+2028 and U+2029, combining marks, unassigned code points), so `"cafe\u0301"` and `"café"` read differently.
@@ -68,6 +70,7 @@ Each `ripresa_v1.<function>(...)` in a statement becomes a call: its arguments a
 11. **A rolled-back call is kept and marked** `"rolled_back": true`: the runner made it and was answered, but its transaction undid it. An `enqueue` in a transaction its caller rolls back (`enqueue/caller-transaction-rolled-back`) is the one place a conformant runner produces one. The safety audit doesn't count a rolled-back answer as ending an attempt.
 12. **One `enqueue_many` item is one `enqueue`.** An `enqueue_many` of N items becomes N `enqueue` entries, each its task's, with the item's `queue`, `task`, `payload` and `options` (normalized as rule 6 says) and the answer of the row in the same position: an SDK may enqueue a single task through either function (the Python SDK's `Task.enqueue` sends one item).
 13. **A replayed sleep's time is left out.** A `sleep` of a later attempt at a seq where the task already called one in the same run (a replay before its wake time) keeps only its name and seq (a repeat within one attempt, a lost answer's, keeps everything); a new run's sleep after `continue_as_new`, which cleared the task's checkpoints, is a new one and keeps its time (round 8's S2): the engine keeps the stored wake time whatever the call says (contract section 5, `sleep`; section 6, item 13), and an SDK may repeat the duration or send the stored wake time (the Python SDK sends the time).
+14. **An enqueue a drain refused is left out** (E11): an `enqueue` or `enqueue_many` answered `RP004` made no task to attribute it to; the runner's `rejected` answer and the history's `never enqueued` carry the check, as rule 10's do. A spawn or `continue_as_new` answered `RP004` is kept, in its task's worker calls. `patched` (E11) is a worker call like the others, answered with its status; `replay_outline` is a read of the attempt's run of reads (rule 4).
 
 ## The safety audit
 
