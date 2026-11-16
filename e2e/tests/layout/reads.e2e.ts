@@ -48,14 +48,15 @@ export async function addBucket(e: Engine): Promise<void> {
  * own transaction: a long-lived connection's steady state, its plans cached (B, "Partitions and
  * reads": a generic plan of the lookup by id, 5 + 2P).
  */
-export async function warmLocks(db: TestDb, sql: string, params: unknown[]): Promise<{ n: number; slow: number }> {
+export async function warmLocks(db: TestDb, sql: string, params: unknown[]): Promise<{ n: number; slow: number; slowNames: string[] }> {
   const s = await db.session();
   try {
     for (let i = 0; i < 9; i++) await s.query(sql, params);
     await s.query('begin');
     await s.query(sql, params);
-    const r = (await s.query<{ n: number; slow: number }>(
-      `select count(*)::int as n, (count(*) filter (where not l.fastpath))::int as slow
+    const r = (await s.query<{ n: number; slow: number; slowNames: string[] }>(
+      `select count(*)::int as n, (count(*) filter (where not l.fastpath))::int as slow,
+              coalesce(array_agg(c.relname::text order by c.relname) filter (where not l.fastpath), '{}') as "slowNames"
        from pg_locks as l join pg_class as c on c.oid = l.relation
        where l.pid = pg_backend_pid() and l.locktype = 'relation' and c.relnamespace = 'ripresa'::regnamespace`,
     )).rows[0]!;
@@ -201,7 +202,7 @@ test.describe('reads over both places', () => {
   // steady read, 17 at the default cap of 6, one past 15 to 17's 16 fast-path slots, and every
   // reader took that lock in the shared lock table: 28% of L2's active samples waited on
   // LWLock:LockManager at 16 clients. At the cap a finished task's steady read fits the fast path.
-  test('at the partition cap, a session\'s tenth task() and history_place() of a finished task take every lock on the fast path', async ({ db }) => {
+  test('at the partition cap, a session\'s tenth task() and history_place() of a finished task fit the 16 fast-path slots', async ({ db }) => {
     const install = await db.session();
     const first = (await install.query<{ lo: Date; attached: number; cap: number }>(
       `select b.lo, ripresa.history_attached() as attached, ripresa.history_cap() as cap
@@ -224,8 +225,14 @@ test.describe('reads over both places', () => {
     };
     console.log(`the tenth read's relation locks at the cap, P = ${p}: ${JSON.stringify(counts)}`);
     // 16: PostgreSQL 15 to 17's fast-path slots a backend (18 sizes them by max_locks_per_transaction).
-    for (const [name, { n, slow }] of Object.entries(counts)) {
-      expect({ name, p, n, slow, fits: n <= 16 }).toEqual({ name, p, n, slow: 0, fits: true });
+    // Whether a lock that fits takes its slot isn't the read's alone: PostgreSQL sends a weak relation
+    // lock to the shared table while any backend of the cluster holds a strong relation lock in the
+    // same one of its 1,024 hash partitions. Beside this test, another's buckets() made partitions
+    // under ACCESS EXCLUSIVE 67 ms into the measurement, and one of the 15 locks went there (the
+    // layout's run on 17, 2026-11-16); alone and beside tests/migrations, none did in four runs. So
+    // the bound asserted is the count, and the locks off the fast path are logged.
+    for (const [name, { n }] of Object.entries(counts)) {
+      expect({ name, p, n, fits: n <= 16 }).toEqual({ name, p, n, fits: true });
     }
   });
 

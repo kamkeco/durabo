@@ -117,7 +117,9 @@ own by 5 to 16 points at 16 clients. So 5e0b109a reads one place a statement, li
 then the overflow table only on a miss, each a statement of the STABLE function and so under the
 calling query's one snapshot, with the same signatures and results: 3 + 2P for a finished task,
 15 at the cap. `e2e/tests/layout/reads.e2e.ts` asserts 3 + 2P after ten reads and after the empty
-partitions are analyzed, and that at the cap every lock of the tenth read takes the fast path.
+partitions are analyzed, and that at the cap the tenth read's locks fit the 16 fast-path slots
+(whether each takes its slot also depends on other backends' strong locks, so it logs those that
+don't).
 
 To run it again: `uv run --project bench python bench/reads.py` for L2, and the same with
 `RIPRESA_BENCH_SQL_DIR` at a `git archive` of ca4dd108's `sql/ripresa` for L1; `RIPRESA_BENCH_ADMIN_URL`
