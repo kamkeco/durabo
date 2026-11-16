@@ -353,6 +353,49 @@ arms at once before its first task; the earlier run, whose fleet stayed up, meas
 at 3.4%. The per-round means spread widely (C alone from 2.66 to 15.9 ms at K = 16), so this is
 indicative. The poll-only fleet's p99 is its safety poll's.
 
+**Warmed (S5b, 2026-11-16, indicative; the median decides).** The run above opened each window on a
+fresh fleet. A third script (`wake_cost4.py`, scratch) keeps the 8 producers at 50/s each running
+without a pause and opens every 4 s window only after its fleet has been under that load for 3 s. A
+and B are one fleet with the engine's switch toggled; C, the poll-only fleet, runs on a queue of
+another shard. At K = 16 two fleets of 16 workers passed `max_connections` 200, so there the A and B
+fleet stopped for each C phase and started again after it (still warmed 3 s). Recorded per call: its
+start and duration; per window: the plain listener's NOTIFYs, every `wake_arm` call, and the machine's
+busy CPU from `/proc/stat` against the measured processes'. AC power throughout; :55442, fsync on.
+
+| pair | K = 16 | K = 4 |
+|---|---|---|
+| A against C: push wake-ups as shipped | **−21.5% (−39.5% to −5.1%)** | 2.2% (−25.2% to 21.1%) |
+| A against B: the NOTIFY side | 2.3% (−19.4% to 13.1%) | −7.2% (−24.5% to 26.8%) |
+| B against C: the delay's polling | −20.2% (−29.7% to 2.5%) | 0.7% (−28.8% to 13.5%) |
+
+| fleet | commits that notify | mean call | enqueue-to-start p50 / p99 | claims a second | `wake_arm` a second | server CPU |
+|---|---|---|---|---|---|---|
+| A, K = 16 | 4.7% | 3.48 ms | 3.5 / 21.9 ms | 1,904 | 15.1 | 2.27 cores |
+| B, K = 16 | 0 | 3.63 ms | 3.9 / 54.2 ms | 1,490 | 2.1 | 2.21 |
+| C, K = 16 | 0 | 4.28 ms | 10.1 / 309 ms | 147 | 0 | 2.10 |
+| A, K = 4 | 0.0% | 3.51 ms | 4.0 / 14.9 ms | 668 | 0 | 1.92 |
+| B, K = 4 | 0 | 3.47 ms | 4.1 / 15.8 ms | 674 | 0 | 1.90 |
+| C, K = 4 | 0 | 3.54 ms | 9.2 / 220 ms | 118 | 0 | 1.92 |
+
+Throughput held in every pair (medians within ±0.2%). Warmed, push wake-ups as shipped cost less than
+10% of the call time at both points: at K = 16 the shipped fleet's enqueues were faster than the
+poll-only fleet's in 13 of 16 rounds (round means 3.0 to 4.2 ms against 3.8 to 4.7 ms in the 12 rounds
+with at most 2.4 cores busy outside); why isn't established. The 20.2% above came from the fresh
+phases. Where A's extra call time sits against B: in the calls that overlap a `wake_arm` call, 4.3% of
+them, 4.0 ms over B's round mean each (2.9 ms when a NOTIFY arrived too), where A's other calls are
+1.7 ms under it and those near a NOTIFY alone 0.9 ms under it; and spread over the window's seconds
+(31%, 20%, 15% and 33% of it), not at its start. The same run with the fleets side by side (A and B never stopped) measured A against
+B at 4.7% (−10.3% to 16.2%), 69% of the excess in calls overlapping a `wake_arm` call. The machine was
+busy outside the measured processes with 1.0 to 4.8 cores per window (the desktop and other agents),
+and three rounds at K = 16 with 3.5 cores or more outside carry the widest swings (B's mean 13 to 15
+ms), so the intervals still span 0%: the reference environment publishes the figure.
+
+At low traffic the arming cost shows. With 8 producers at 1/s each and K = 16 (6 rounds of 8 s), two
+NOTIFYs reach the plain listener per enqueue, and a notification wakes every covered worker; the
+ones whose claim finds nothing arm again at once: 197 `wake_arm` calls (about 25 per task) and 443
+claims a second for 8 tasks (B: 1.1 and 121; C: 0 and 23). A against C is 15.0% (−6.3% to 24.2%) of a 4.6 ms
+call, all of it in the calls that overlap a NOTIFY and a `wake_arm` call.
+
 ## What runs out first
 
 In the order this machine hit them:
@@ -392,6 +435,10 @@ In the order this machine hit them:
   arming regime: SDK workers that outpace their producers (K = 16 at 50/s per producer, 8
   producers). This machine's 25.9 ms tracks its round trips, not the delay (S5b). If it misses the
   20 ms budget there, first shorten the in-delay claim interval, then build the coalescing notifier.
+- The cost of push wake-ups as shipped against a poll-only fleet, warmed, in the same regime (K = 16
+  and K = 4): this machine's medians are under 10% (−21.5% and 2.2%), but K = 4's interval reaches
+  past 10% and its round means swing with the load outside the measured processes, so the reference
+  environment publishes the figure (S5b).
 - The rest of E16's list, not built yet: retention cost at scale, payload sizes, many queues, hot
   keys, and bloat under long-running snapshots.
 - The CI gate's first run on GitHub's PostgreSQL 17 service: if its buffer counts differ from the
