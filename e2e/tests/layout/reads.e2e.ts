@@ -171,10 +171,10 @@ test.describe('reads over both places', () => {
 
   // B6 (docs/performance/history-reads.md): a language sql function is planned afresh on every call
   // before PostgreSQL 18, so a read through one paid its cold 42 locks (26 past the fast path, at
-  // P = 6) on every call. task() and history_place() are PL/pgSQL with a generic plan: the lookup's
-  // steady state (B, "Partitions and reads"), the live table and its key, ripresa.finished, each
-  // partition and its key, the overflow table and its key.
-  test('a session\'s tenth task() and history_place() of a finished task lock 5 + 2P relations: a cached generic plan', async ({ db }) => {
+  // P = 6) on every call. task() and history_place() are PL/pgSQL with a generic plan, a statement
+  // a place, the overflow table's only on a miss: a finished task's steady read locks the live
+  // table and its key, ripresa.finished, each partition and its key (B, "Partitions and reads").
+  test('a session\'s tenth task() and history_place() of a finished task lock 3 + 2P relations: a cached generic plan', async ({ db }) => {
     const e = await Engine.open(db);
     await buckets(e);
     await e.putQueue('q', {});
@@ -193,7 +193,39 @@ test.describe('reads over both places', () => {
     for (const [name, sql] of Object.entries(reads)) counts[name] = await warmLocks(db, sql, [id]);
     console.log(`the tenth read's relation locks at P = ${p}: ${JSON.stringify(counts)}`);
     for (const [name, { n }] of Object.entries(counts)) {
-      expect({ name, p, n, within: n <= 5 + 2 * p }).toEqual({ name, p, n, within: true });
+      expect({ name, p, n, within: n <= 3 + 2 * p }).toEqual({ name, p, n, within: true });
+    }
+  });
+
+  // B6 on PostgreSQL 17: one statement over the three places locked 5 + 2P relations on every
+  // steady read, 17 at the default cap of 6, one past 15 to 17's 16 fast-path slots, and every
+  // reader took that lock in the shared lock table: 28% of L2's active samples waited on
+  // LWLock:LockManager at 16 clients. At the cap a finished task's steady read fits the fast path.
+  test('at the partition cap, a session\'s tenth task() and history_place() of a finished task take every lock on the fast path', async ({ db }) => {
+    const install = await db.session();
+    const first = (await install.query<{ lo: Date; attached: number; cap: number }>(
+      `select b.lo, ripresa.history_attached() as attached, ripresa.history_cap() as cap
+       from ripresa.history_buckets as b where b.id > 0 and b.state = 'open' order by b.lo limit 1`,
+    )).rows[0]!;
+    await install.end();
+    // The default max_locks_per_transaction, 64: the install's 6 buckets are the cap.
+    test.skip(first.attached < first.cap, `the install is below its partition cap (${first.attached} of ${first.cap})`);
+    // On the install's buckets, without more: the clock inside its first one.
+    const e = await Engine.open(db, new Date(first.lo.getTime() + 3_600_000).toISOString());
+    await e.putQueue('q', {});
+    const { id, lease } = await running(e, 1);
+    expect(await e.complete(lease, { ok: 1 })).toBe('ok');
+    expect((await place(e, id)).place).toBe('bucket');
+    const p = await partitions(e);
+    expect(p).toBe(first.cap);
+    const counts = {
+      task: await warmLocks(db, 'select * from ripresa_v1.task($1)', [id]),
+      history_place: await warmLocks(db, 'select ripresa.history_place($1)', [id]),
+    };
+    console.log(`the tenth read's relation locks at the cap, P = ${p}: ${JSON.stringify(counts)}`);
+    // 16: PostgreSQL 15 to 17's fast-path slots a backend (18 sizes them by max_locks_per_transaction).
+    for (const [name, { n, slow }] of Object.entries(counts)) {
+      expect({ name, p, n, slow, fits: n <= 16 }).toEqual({ name, p, n, slow: 0, fits: true });
     }
   });
 
@@ -201,7 +233,7 @@ test.describe('reads over both places', () => {
   // empty and analyzed, it read them sequentially (B6's warm read took 12 locks at P = 6, no index
   // of the empty partitions), and a partition that fills keeps that plan until something
   // invalidates it. Probed by key whatever the statistics say, the read locks each partition's
-  // index: exactly 5 + 2P.
+  // index: exactly 3 + 2P.
   test('a session\'s tenth task() and history_place() probe every place by its key after the empty partitions are analyzed', async ({ db }) => {
     const e = await Engine.open(db);
     await buckets(e);
@@ -216,7 +248,7 @@ test.describe('reads over both places', () => {
       history_place: (await warmLocks(db, 'select ripresa.history_place($1)', [id])).n,
     };
     console.log(`the tenth read's relation locks after analyze at P = ${p}: ${JSON.stringify(counts)}`);
-    expect(counts).toEqual({ task: 5 + 2 * p, history_place: 5 + 2 * p });
+    expect(counts).toEqual({ task: 3 + 2 * p, history_place: 3 + 2 * p });
   });
 
   test('task_detail of a task inside a budget tree locks within its formula plus the budgets table and its three indexes, at two values of P, cold under a custom plan', async ({ db }) => {

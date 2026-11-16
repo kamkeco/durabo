@@ -1015,16 +1015,18 @@ select ripresa.history_add_member('ripresa.attempts', 'finished_attempts', '{epo
 -- The install's buckets, from today to the horizon, within the partition cap.
 select ripresa.history_ensure_buckets(clock_timestamp(), ripresa.history_cap());
 
--- Where task p_id is, in one statement, so one snapshot (P1, LeaseCall, review F13): 'live',
+-- Where task p_id is, under one snapshot (P1, LeaseCall, review F13): 'live',
 -- 'finished' (ripresa.finished or the overflow table) or NULL (unknown). A LeaseCall whose lock of
 -- the active row found none asks this: 'finished' answers from the finished row, NULL is unknown,
 -- and 'live' means the task moved back (Resume) between the two, so the caller locks it again.
 -- Finish, Resume and Finish again can each move it between the caller's statements, but this one
--- statement sees it in exactly one place, so the caller's loop ends at the first answer that isn't
+-- snapshot sees it in exactly one place, so the caller's loop ends at the first answer that isn't
 -- 'live' (at REPEATABLE READ or SERIALIZABLE, the snapshot the lock saw: never 'live').
 -- PL/pgSQL with a generic plan, as ripresa_v1.task (950_admin.sql, B6): the SDKs' cancel, send and
 -- enqueue with a finished task's key ask this, and a SQL function is planned on every call before 18.
--- Every place probed by its key, as task()'s, so a plan made over an empty partition stays a probe.
+-- As task()'s, one statement a place, live first, the overflow table only on a miss, all under the
+-- STABLE function's one snapshot, so a finished task's answer locks 3 + 2P relations; and every
+-- place probed by its key, so a plan made over an empty partition stays a probe.
 create function ripresa.history_place(p_id uuid) returns text
 language plpgsql stable
 set jit = off
@@ -1033,12 +1035,16 @@ set enable_bitmapscan = off
 set plan_cache_mode = force_generic_plan
 as $$
 begin
-  return (select p.place from (
-    select 'live' as place from ripresa.tasks as t where t.id = p_id
-    union all select 'finished' from ripresa.finished as f where f.id = p_id
-    union all select 'finished' from ripresa.finished_overflow as f where f.id = p_id
-  ) as p
-  limit 1);
+  if (select t.id from ripresa.tasks as t where t.id = p_id) is not null then
+    return 'live';
+  end if;
+  if (select f.id from ripresa.finished as f where f.id = p_id limit 1) is not null then
+    return 'finished';
+  end if;
+  if (select f.id from ripresa.finished_overflow as f where f.id = p_id) is not null then
+    return 'finished';
+  end if;
+  return null;
 end $$;
 
 -- LeaseCall (P1): a lease-owned call that finds no active row because a final transition moved the
