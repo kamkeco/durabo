@@ -187,11 +187,16 @@ class Run:
         # until then the lease's expiry less the lease this worker asked for.
         expires = claimed.lease_expires_at
         self.claimed_at = claimed.now or (expires - timedelta(seconds=lease.lease_s) if expires else None)
+        # The loaded checkpoints the replay hasn't consumed yet (``lookup`` pops each it answers): at the
+        # handler's return, any left is history the code didn't replay, whatever its seq (``returned``).
         self._checkpoints: dict[int, Checkpoint] = {}
         # Step failures by seq, not written yet: kind (step or transaction), name, record, and what
         # the handler got.
         self._failed: dict[int, tuple[str, str, dict[str, JSON], BaseException]] = {}
         self._flushing = asyncio.Lock()
+        # One page load at a time: two durable calls that both need the next page would otherwise both
+        # read it, and the second would put back a checkpoint the first one's call had consumed.
+        self._loading = asyncio.Lock()
         self._loaded_through = -1
         # No checkpoint can exist before a task's first attempt: every holder checkpoint is written
         # by a running attempt of its task (catalog I2), every resolver row resolves a wait an
@@ -331,16 +336,20 @@ class Run:
         """Loads checkpoint pages until ``upto`` is covered or there are no more, for ``what`` (the
         durable call at ``seq``, say: see ``read``)."""
         page = self.rt.checkpoint_page
-        while self._more and self._loaded_through < upto:
-            after = self._loaded_through
-            rows = await self.read(CHECKPOINTS, (self.task_id, after, page), "checkpoints", what, seq)
-            for row in rows:
-                at = int(row["seq"])  # not seq: that is the durable call's, for every page it loads
-                self._checkpoints[at] = Checkpoint(at, row["kind"], row["name"], row["value"])
-                self._loaded_through = max(self._loaded_through, at)
-            if len(rows) < page:
-                self._more = False
-            self.lease.log(logging.DEBUG, "task %s: loaded %d checkpoints after seq %d", self.task_id, len(rows), after)
+        async with self._loading:
+            while self._more and self._loaded_through < upto:
+                after = self._loaded_through
+                rows = await self.read(CHECKPOINTS, (self.task_id, after, page), "checkpoints", what, seq)
+                for row in rows:
+                    at = int(row["seq"])  # not seq: that is the durable call's, for every page it loads
+                    if at > self._loaded_through:  # each checkpoint loaded once, so consumed once
+                        self._checkpoints[at] = Checkpoint(at, row["kind"], row["name"], row["value"])
+                        self._loaded_through = at
+                if len(rows) < page:
+                    self._more = False
+                self.lease.log(
+                    logging.DEBUG, "task %s: loaded %d checkpoints after seq %d", self.task_id, len(rows), after
+                )  # fmt: skip
 
     async def outline(self) -> None:
         """Reads the run's ``replay_outline`` before the handler runs, at every attempt above
@@ -540,13 +549,15 @@ class Run:
         return found
 
     async def returned(self) -> None:
-        """The handler returned. If its history still holds operations it didn't replay (the code
-        dropped them), it diverged from that history: quarantine instead of completing. Checkpoints
-        are paged, so this looks one page ahead."""
+        """The handler returned. If its history still holds operations it didn't replay, it diverged
+        from that history (section 6, item 14): quarantine instead of completing, naming the lowest
+        such seq. That is every checkpoint no durable call consumed (``lookup``), not only those at or
+        after the seqs reserved: a call reserved and then cancelled or closed before it ran took its
+        seq and read nothing (final review B1). Checkpoints are paged, so this looks one page ahead:
+        a seq past those reserved is on the page after the last one loaded, if anywhere."""
         await self.load(self.seq, "the handler's return")
-        later = sorted(seq for seq in self._checkpoints if seq >= self.seq)
-        if later:
-            found = self._checkpoints[later[0]]
+        if self._checkpoints:
+            found = self._checkpoints[min(self._checkpoints)]
             message = (
                 f"replay diverged at seq {found.seq}: the handler returned, the history has"
                 f" {found.kind} {found.name!r} there"
