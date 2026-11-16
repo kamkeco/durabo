@@ -29,6 +29,17 @@ test.describe('python sdk: a renewal that races its complete', () => {
     expect(out.lost_logged).toEqual([]);
   });
 
+  // The trial merge of S5b (2026-11-16, conformance python waits/values-stay-out-of-logs behind
+  // PgBouncer): a child's renewer renewed at first sight, its sleep committed, and the renew's lost,
+  // applied before the engine's let-go was recorded, abandoned an attempt that had suspended.
+  for (const [kind, what] of [['sleep', 'a sleep'], ['wait', 'a receive that waits']] as const) {
+    test(`a renew answered lost after ${what} committed, applied before the worker records the suspension: the run is suspended, not abandoned, and resumes`, { timeout: 120_000 }, async ({ python }) => {
+      const out = await race(python, [`race-${kind}`]);
+      expect(out).toMatchObject({ result: 2, statuses: ['lost'], applied: true });
+      expect(out.lost_logged).toEqual([]);
+    });
+  }
+
   test('a fresh worker running ten 0.3 s tasks under a 30 s lease makes no renew call: a lease is first renewed lease / 3 after its claim', { timeout: 120_000 }, async ({ python }) => {
     const out = await race(python, ['count', '10']);
     expect(out).toMatchObject({ tasks: 10, renews: 0, lost_logged: [] });

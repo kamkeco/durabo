@@ -1,9 +1,13 @@
-"""A renewal that races its task's complete (S5c, E12 line 6). Prints one JSON line.
+"""A renewal that races its attempt's final call (S5c, E12 line 6). Prints one JSON line.
 
 lease_race.py race    the renewer's renew of a running task's lease is held until the task's
                       complete has committed, and the worker records that completion only once the
                       renew's answer (lost: no running row) has been applied. Nothing failed, so
                       nothing may say so: no "lost the lease" for the task.
+lease_race.py race-sleep, race-wait
+                      the same with a sleep, and a receive that waits, as the final call: the run is
+                      suspended (the engine let go of the lease, Lease.let_go after the answer), not
+                      abandoned after a lost lease, and it resumes and succeeds at epoch 2.
 lease_race.py count   a fresh worker (lease 30 s) runs N tasks of 0.3 s each, one at a time: the
                       renew calls it makes. A lease's first renewal is due lease / 3 after its claim.
 
@@ -42,6 +46,22 @@ async def lr_race(ctx: ripresa.Context, p: dict[str, Any]) -> int:
     return ctx.epoch
 
 
+@app.task("lr_sleep", queue=QUEUE)
+async def lr_sleep(ctx: ripresa.Context, p: dict[str, Any]) -> int:
+    while not entered.is_set():  # the sleep is sent once the renew is held, before it is sent
+        await asyncio.sleep(0.01)
+    await ctx.sleep(0.5)
+    return ctx.epoch
+
+
+@app.task("lr_wait", queue=QUEUE)
+async def lr_wait(ctx: ripresa.Context, p: dict[str, Any]) -> int:
+    while not entered.is_set():
+        await asyncio.sleep(0.01)
+    await ctx.receive("never", timeout=0.5)  # no message: the wait suspends the run
+    return ctx.epoch
+
+
 @app.task("lr_short", queue=QUEUE)
 async def lr_short(ctx: ripresa.Context, p: dict[str, Any]) -> int:
     await asyncio.sleep(0.3)
@@ -51,6 +71,7 @@ async def lr_short(ctx: ripresa.Context, p: dict[str, Any]) -> int:
 _renew = Keeper._renew
 _apply = Keeper._apply
 _reported = Worker._reported
+_let_go = Lease.let_go
 
 
 def renew(self: Keeper, leases: list[Lease]) -> tuple[list[dict[str, Any]], float]:
@@ -73,11 +94,22 @@ def apply(self: Keeper, leases: list[Lease], rows: list[dict[str, Any]], sent: f
             applied.set()
 
 
-def reported(self: Worker, lease: Lease, final: bool) -> None:
+def recorded(lease: Lease) -> None:
+    """The attempt's final call is answered: its commit happened. The worker records that only once
+    the held renew, sent now, has had its answer applied."""
     if str(lease.task_id) == state["task_id"] and entered.is_set() and not committed.is_set():
         committed.set()
-        applied.wait(WAIT_S)  # the worker records the completion after the renew's answer
+        applied.wait(WAIT_S)
+
+
+def reported(self: Worker, lease: Lease, final: bool) -> None:
+    recorded(lease)  # a complete
     _reported(self, lease, final)
+
+
+def let_go(self: Lease) -> None:
+    recorded(self)  # a sleep or a wait that suspended the run
+    _let_go(self)
 
 
 class Lines(logging.Handler):
@@ -89,13 +121,16 @@ class Lines(logging.Handler):
         self.lines.append(record.getMessage())
 
 
-async def race() -> dict[str, Any]:
-    ref = await lr_race.enqueue({})
+async def race(task: Any) -> dict[str, Any]:
+    ref = await task.enqueue({})
     state["task_id"] = str(ref.task_id)
     async with testing.worker(app, queues=[QUEUE], lease=3.0, concurrency=1) as w:
         await w.until(ref, "succeeded", timeout=30.0)
         result = await app.result(ref.task_id)
     return {"task_id": state["task_id"], "result": result, "statuses": state["statuses"], "applied": applied.is_set()}
+
+
+RACES = {"race": lr_race, "race-sleep": lr_sleep, "race-wait": lr_wait}
 
 
 async def count(n: int) -> dict[str, Any]:
@@ -112,8 +147,9 @@ async def main(name: str) -> dict[str, Any]:
     Keeper._renew = renew  # type: ignore[method-assign]
     Keeper._apply = apply  # type: ignore[method-assign]
     Worker._reported = reported  # type: ignore[method-assign]
-    out = await race() if name == "race" else await count(int(sys.argv[2]) if len(sys.argv) > 2 else 10)
-    out["lost_logged"] = [line for line in lines.lines if "lost the lease" in line]
+    Lease.let_go = let_go  # type: ignore[method-assign]
+    out = await race(RACES[name]) if name in RACES else await count(int(sys.argv[2]) if len(sys.argv) > 2 else 10)
+    out["lost_logged"] = [line for line in lines.lines if "lost the lease" in line or "after losing its lease" in line]
     return out
 
 
