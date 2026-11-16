@@ -5,10 +5,35 @@
 
 import { expect, test } from '../../fixtures/index.ts';
 import { play } from './harness/play.ts';
-import { loadRunners, loadScenarios } from './harness/scenario.ts';
+import { API_NAMES, loadRunners, loadScenarios, plays, SESSION_APIS, unroutedApis } from './harness/scenario.ts';
 import { rejection } from "../../support/wait.ts";
 
 const AGENTS = 'agents/budget-crash-charged';
+const WAKE_UPS = 'notify/lost-wake-up';
+
+// The same rule for the route (S5's pooled run, CI's pgbouncer job): E07's listener needs a session of
+// its own, which a transaction pooler doesn't keep (core contract, "Poll-only mode"), so behind one
+// the scenario needing it is outside every runner's suite, the reference runner's too, and no runner
+// is asked to play it; directly, every runner whose SDK ships the listener plays it.
+test('conformance: behind a transaction pooler, a scenario needing a session of its own is outside every runner\'s suite', async ({ db, procs, network, clock }) => {
+  const scenario = loadScenarios().find((s) => s.id === WAKE_UPS)!;
+  expect(scenario.needs).toEqual(['wake_ups']);
+  expect(SESSION_APIS.filter((api) => !API_NAMES.includes(api))).toEqual([]);
+  expect([unroutedApis(scenario, 'transaction_pooler'), unroutedApis(scenario, 'direct')]).toEqual([['wake_ups'], []]);
+  const runners = loadRunners();
+  expect(runners.filter((r) => plays(r, scenario, 'direct')).map((r) => r.name).sort()).toEqual(['python', 'sql']);
+  expect(runners.filter((r) => plays(r, scenario, 'transaction_pooler')).map((r) => r.name)).toEqual([]);
+  // A scenario needing no session API is played on either route (the agents one, by the reference runner).
+  const agents = loadScenarios().find((s) => s.id === AGENTS)!;
+  const sql = runners.find((r) => r.reference)!;
+  expect([plays(sql, agents, 'direct'), plays(sql, agents, 'transaction_pooler')]).toEqual([true, true]);
+  for (const runner of runners.filter((r) => r.name !== 'typescript')) {
+    const before = procs.list().length;
+    const error = await rejection(play(scenario, { db, procs, network, clock }, { runner, route: 'transaction_pooler' }), `playing ${WAKE_UPS} on ${runner.name} behind a pooler`);
+    expect(error.message).toBe(`${WAKE_UPS} needs the wake_ups API, which needs a session of its own, and this run reaches the server through a transaction pooler (core contract, "Poll-only mode"): outside runner ${runner.name}'s suite here, not played`);
+    expect(procs.list().length).toBe(before); // no runner process was started
+  }
+});
 
 test("conformance: a runner whose SDK doesn't ship a scenario's API isn't asked to play it", async ({ db, procs, network, clock }) => {
   const scenario = loadScenarios().find((s) => s.id === AGENTS)!;

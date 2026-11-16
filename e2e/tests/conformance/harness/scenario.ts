@@ -24,6 +24,7 @@ export const CATALOG_OPT_OUTS: Readonly<Record<string, { readonly ids: readonly 
     why: 'the scenario stores values outside the profile behind the engine, with no attempt behind them, to see each runner quarantine them',
   },
   'fencing/clock-back-after-takeover': { ids: ['I2'], why: CLOCK_BACK },
+  'tick/one-bad-row': { ids: ['I8'], why: "the scenario writes a retry policy tick can't read behind the engine, to see tick quarantine that row and carry on (T24)" },
   'fencing/clock-jumps-back': { ids: ['I2'], why: CLOCK_BACK },
   'waits/replay-result-row-missing': {
     ids: ['I3'],
@@ -37,6 +38,8 @@ export interface Worker {
   lease_ms: number;
   poll_ms: number;
   shutdown_grace_ms: number;
+  /** E07 (T26): the SDK's listener on, poll_ms its safety poll; absent: poll-only. */
+  wake_ups?: boolean;
 }
 
 export interface Scenario {
@@ -104,11 +107,41 @@ export type DurationUnit = 'ms' | 's';
  * Whether a runner plays a scenario at all: a scenario written for one duration unit is played by
  * the runners whose SDK API takes it, and by the reference runner, which emulates both (it is told
  * the unit in its start command). Not pending for the others: it doesn't apply to their API. And a
- * scenario that needs an API the runner's SDK doesn't ship (missingApis) is outside its suite.
+ * scenario that needs an API the runner's SDK doesn't ship (missingApis), or one this run's route
+ * can't carry (unroutedApis), is outside its suite.
  */
-export function plays(runner: RunnerSpec, scenario: Scenario): boolean {
-  return missingApis(runner, scenario).length === 0
+export function plays(runner: RunnerSpec, scenario: Scenario, route: Route = currentRoute()): boolean {
+  return missingApis(runner, scenario).length === 0 && unroutedApis(scenario, route).length === 0
     && (scenario.durationUnit === undefined || runner.reference || (runner.duration_unit ?? 'ms') === scenario.durationUnit);
+}
+
+/**
+ * How the processes under test reach the server in this run: `direct`, or through a transaction
+ * pooler (RIPRESA_TEST_POOLER_URL; CI's `pgbouncer` job, e2e/README.md).
+ */
+export type Route = 'direct' | 'transaction_pooler';
+
+export function currentRoute(): Route {
+  return process.env.RIPRESA_TEST_POOLER_URL ? 'transaction_pooler' : 'direct';
+}
+
+/**
+ * The APIs that need a session of their own, which a transaction pooler doesn't keep: E07's listener
+ * (`wake_ups`) LISTENs and holds its arm on one, "a direct or session-pooled connection, never a
+ * transaction pooler", and behind one a worker runs poll-only (core contract, "Notifications (E07)",
+ * the listener, and "Poll-only mode"). An SDK that ships one still ships it behind a pooler, through
+ * another route (the Python SDK's `listener_dsn`), which a run behind one doesn't give its runners.
+ */
+export const SESSION_APIS: readonly string[] = ['wake_ups'];
+
+/**
+ * The APIs a scenario needs that this run's route can't carry (SESSION_APIS behind a transaction
+ * pooler): the scenario is outside every runner's suite in such a run, as it would be for an SDK
+ * that doesn't ship them (release gate 4's rule, applied to the route), and runs where a runner
+ * listens. What a runner ships (`ships`, coverage.e2e.ts) doesn't depend on the route.
+ */
+export function unroutedApis(scenario: Scenario, route: Route = currentRoute()): string[] {
+  return route === 'transaction_pooler' ? scenario.needs.filter((api) => SESSION_APIS.includes(api)) : [];
 }
 
 /**
@@ -287,6 +320,7 @@ export function loadScenario(file: string): Scenario {
       lease_ms: int(worker.lease_ms, 30_000),
       poll_ms: int(worker.poll_ms, 20),
       shutdown_grace_ms: int(worker.shutdown_grace_ms, 0),
+      ...(worker.wake_ups === true ? { wake_ups: true } : {}),
     },
     handlers: raw.handlers as Record<string, Json[]>,
     tasks,
@@ -324,7 +358,7 @@ export function loadRunners(): RunnerSpec[] {
  */
 export function unavailable(runner: RunnerSpec): string | undefined {
   if (runner.requires !== undefined && !existsSync(join(ROOT, runner.requires))) return `${runner.requires} is missing`;
-  if (process.env.RIPRESA_TEST_POOLER_URL && runner.transaction_pooler !== undefined) return `not behind a transaction pooler: ${runner.transaction_pooler}`;
+  if (currentRoute() === 'transaction_pooler' && runner.transaction_pooler !== undefined) return `not behind a transaction pooler: ${runner.transaction_pooler}`;
   return undefined;
 }
 

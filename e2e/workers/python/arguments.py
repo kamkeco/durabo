@@ -246,6 +246,7 @@ def producer_cases(ref_sync: Any) -> list[dict[str, str]]:
             "lease": lambda: app.worker(lease=v, handle_signals=False),
             "concurrency": lambda: app.worker(concurrency=v, handle_signals=False),
             "poll_interval": lambda: app.worker(poll_interval=v, handle_signals=False),
+            "arm_delay": lambda: app.worker(arm_delay=v, handle_signals=False),
             "shutdown_grace": lambda: app.worker(shutdown_grace=v, handle_signals=False),
             "pool_size": lambda: app.worker(pool_size=v, handle_signals=False),
             "threads": lambda: app.worker(threads=v, handle_signals=False),
