@@ -423,7 +423,8 @@ wake_ups=True, listener_dsn=None, reconcile_schedules=True)`:
 - **Leases:** a renewal thread renews each held lease `lease / 3` after its claim or last renewal,
   in one `renew` call with every other lease at least half way there, on its own connection, so
   neither a handler that blocks the event loop nor a CPU-bound one stops renewal. A task shorter
-  than `lease / 3` is never renewed. Once the call that ends the attempt is sent (its `complete`,
+  than `lease / 3` is never renewed, though the renewal connection opens (and says hello) when the
+worker first holds a lease. Once the call that ends the attempt is sent (its `complete`,
   `fail`, a sleep or wait that suspends it), that call's answer decides: a renewal answered after
   it committed doesn't report the lease lost. A watchdog thread aborts any handler whose lease hasn't been renewed for `2/3` of the
   lease, measured from when the last successful claim or renew was sent, even when `renew` hangs;
