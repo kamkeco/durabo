@@ -88,9 +88,11 @@ nav:
   - Guides:
       - Moving from Absurd: guides/from-absurd.md
       - Moving from DBOS: guides/from-dbos.md
-  # Operations goes here, with its first page: the upgrade guide (E17 Done-when 4), which the
-  # generator on ws/e17-upgrade writes from migrate's dry run, as the page operations/upgrades.md
-  # under the title "Upgrading". The rest of E21's Operations pages join it later.
+  # Operations, with its first page: the upgrade guide (E17 Done-when 4), docs/upgrading.md mounted
+  # here, whose plan scripts/upgrade-guide.mjs writes from migrate's dry run. The rest of E21's
+  # Operations pages join it later.
+  - Operations:
+      - Upgrading: operations/upgrades.md
   - Reference:
       - Python SDK: reference/python-sdk.md
       - Python API: reference/python.md

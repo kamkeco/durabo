@@ -92,3 +92,55 @@ test('each hot-path job plans its statements once: after warming up, its idle ca
   record({ test: 'idle jobs, default and generic plans', auto, generic });
   expect(auto).toEqual(generic);
 });
+
+// E17's bucket job at the partition cap (B, "The cap on that path"): the install's buckets stop at
+// the cap (37fd9a93), so past the middle of the current bucket the horizon (the longest retention
+// plus two buckets) wants one bucket more than the cap allows. The job can't make it until the
+// oldest bucket retires, and an idle tick took the job's full path for it on every call there: 104
+// buffers in the bucket's second day against 80 in its first on the bench server (bench gate,
+// tick_idle_buffers, 2026-11-16). An idle tick costs the same wherever now falls in its bucket.
+test('an idle tick at the partition cap costs the same early and late in its bucket, where the horizon wants a bucket the cap leaves out', { timeout: 120_000 }, async ({
+  db,
+}) => {
+  const s = await db.session();
+  const { rows: [b] } = await s.query<{ lo: Date; hi: Date; attached: number; cap: number }>(
+    `select b.lo, b.hi, ripresa.history_attached() as attached, ripresa.history_cap() as cap
+     from ripresa.history_buckets as b where b.id > 0 and b.state = 'open' order by b.lo limit 1`,
+  );
+  // The default max_locks_per_transaction, 64: a cap of 6 two-day buckets, all made by the install.
+  test.skip(b!.attached < b!.cap, `the install is below its partition cap (${b!.attached} of ${b!.cap})`);
+  const median = (xs: number[]) => [...xs].sort((x, y) => x - y)[Math.floor(xs.length / 2)] as number;
+  const at = async (when: Date) => {
+    await s.query(`set ripresa.fake_now = ${lit(when.toISOString())}`);
+    // The metrics job (E18) publishes its cut for the new time first, until it has nothing to do.
+    for (let i = 0; i < 100; i++) {
+      const { rows: r } = await s.query<{ report: { metrics: { batches?: number } } }>('select report from ripresa_v1.tick(null, 1000)');
+      if (r[0]?.report.metrics.batches === 0) break;
+    }
+    // Warmed up as bench/gate.py's call_buffers is, then the median of five.
+    for (let i = 0; i < 10; i++) await s.query(TICK);
+    const samples: number[] = [];
+    for (let i = 0; i < 5; i++) samples.push(await callBuffers(s, TICK));
+    await s.query('begin');
+    const { rows: r } = await s.query<{ report: { buckets: Record<string, unknown> } }>('select report from ripresa_v1.tick(null, 100)');
+    await s.query('rollback');
+    return { buffers: median(samples), buckets: r[0]!.report.buckets };
+  };
+  const hour = 3_600_000;
+  const early = await at(new Date(b!.lo.getTime() + hour));
+  const late = await at(new Date(b!.hi.getTime() - hour));
+  record({ test: 'idle tick at the cap, early and late in its bucket', cap: b!.cap, early: early.buffers, late: late.buffers });
+
+  for (const [when, r] of [['early', early], ['late', late]] as const) {
+    expect({ when, created: r.buckets.created, closed: r.buckets.closed, next_due_at: r.buckets.next_due_at }).toEqual({
+      when,
+      created: 0,
+      closed: 0,
+      next_due_at: b!.hi.toISOString().replace(/\.(\d{3})Z$/, '.$1000Z'),
+    });
+  }
+  // What the attaching step would say: late in the bucket, the cap stopped it.
+  expect(early.buckets.cap_reached).toBe(false);
+  expect(late.buckets.cap_reached).toBe(true);
+  expect(late.buffers).toBe(early.buffers);
+});

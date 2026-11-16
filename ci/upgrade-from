@@ -1,0 +1,8 @@
+# The release the upgrade CI job (E17, design E) upgrades from: one line, a commit or a tag of this
+# repository, or HEAD; lines starting with # are comments (e2e/tests/migrations/upgrade.ts reads it,
+# RIPRESA_UPGRADE_FROM overrides it for a local run). Until the first release candidate it holds HEAD:
+# the job installs this tree's engine, runs this tree's workers as the old fleet, crosses the
+# test-only DEMO migration and compares the schema with a fresh install plus DEMO. Once it names a
+# commit or tag, an engine whose SQL (sql/ripresa, sql/migrations) changed since then without a new
+# bundle step fails the job; otherwise the job upgrades from that commit's own engine and SDKs.
+HEAD

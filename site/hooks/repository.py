@@ -75,6 +75,7 @@ MOUNTS: dict[str, str] = {
     "sdk/python/README.md": "reference/python-sdk.md",
     "docs/cli.md": "reference/cli.md",
     "docs/versioning.md": "versioning.md",
+    "docs/upgrading.md": "operations/upgrades.md",
     "docs/stable/sql.md": "reference/stable/sql.md",
     "docs/stable/python.md": "reference/stable/python.md",
     "docs/stable/cli.md": "reference/stable/cli.md",

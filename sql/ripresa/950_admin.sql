@@ -122,35 +122,57 @@ create trigger queues_audit_settings
   execute function ripresa.audit_queue_settings();
 
 -- A task's status; no row when the task is unknown. losses and max_losses are the recovery budget
--- (revised OI-14): lost leases, which failures never counts. Over both places in one statement
--- (E17, P1, Read): the live table first, then the finished table, then the overflow table, stopping
--- at the first hit; the statement's one snapshot sees a moving task in exactly one of them.
+-- (revised OI-14): lost leases, which failures never counts. Over both places (E17, P1, Read): the
+-- live table first, then the finished table, then the overflow table, stopping at the first hit,
+-- each a statement of this STABLE function, so all three under the calling query's one snapshot,
+-- which sees a moving task in exactly one of them.
+-- PL/pgSQL with a generic plan, not language sql: before PostgreSQL 18 a SQL function is planned
+-- afresh on every call, and the SDKs' read then took its cold 59 relation locks at P = 12 each time;
+-- a session's cached generic plan takes the lookup's 5 + 2P (B6, docs/performance/history-reads.md).
+-- One statement a place, not one over all three: a cached plan locks every relation of its
+-- statement, so a finished task's read locks the live table and its key, then ripresa.finished, each
+-- partition and its key, 3 + 2P, and the overflow table only on a miss: 15 at the default cap of 6,
+-- within 15 to 17's 16 fast-path slots, where one statement took 17 and contended on the lock
+-- manager (B6).
+-- The plan outlives the statistics it was made with: one made while a bucket's partition was empty
+-- read it sequentially once it filled, so every place is probed by its key whatever they say.
 create function ripresa_v1.task(p_task_id uuid)
 returns table (
   task_id uuid, queue text, task text, state text, result jsonb, error jsonb, epoch bigint,
   failures int, max_attempts int, run_at timestamptz, enqueued_at timestamptz,
   finished_at timestamptz, cancel_requested boolean, losses int, max_losses int)
-language sql stable security definer
+language plpgsql stable security definer
 set search_path = pg_catalog, ripresa, pg_temp
+set jit = off
+set enable_seqscan = off
+set enable_bitmapscan = off
+set plan_cache_mode = force_generic_plan
 as $$
-  select * from (
-    select t.id, t.queue, t.task, t.state, t.result, t.error, t.epoch, t.failures, t.max_attempts,
-           t.run_at, t.enqueued_at, t.finished_at, t.cancel_requested, t.losses, t.max_losses
-    from ripresa.tasks as t
-    where t.id = p_task_id
-    union all
-    select t.id, t.queue, t.task, t.state, t.result, t.error, t.epoch, t.failures, t.max_attempts,
-           t.run_at, t.enqueued_at, t.finished_at, t.cancel_requested, t.losses, t.max_losses
-    from ripresa.finished as t
-    where t.id = p_task_id
-    union all
-    select t.id, t.queue, t.task, t.state, t.result, t.error, t.epoch, t.failures, t.max_attempts,
-           t.run_at, t.enqueued_at, t.finished_at, t.cancel_requested, t.losses, t.max_losses
-    from ripresa.finished_overflow as t
-    where t.id = p_task_id
-  ) as t
-  limit 1
-$$;
+#variable_conflict use_column
+begin
+  return query
+  select t.id, t.queue, t.task, t.state, t.result, t.error, t.epoch, t.failures, t.max_attempts,
+         t.run_at, t.enqueued_at, t.finished_at, t.cancel_requested, t.losses, t.max_losses
+  from ripresa.tasks as t
+  where t.id = p_task_id;
+  if found then
+    return;
+  end if;
+  return query
+  select t.id, t.queue, t.task, t.state, t.result, t.error, t.epoch, t.failures, t.max_attempts,
+         t.run_at, t.enqueued_at, t.finished_at, t.cancel_requested, t.losses, t.max_losses
+  from ripresa.finished as t
+  where t.id = p_task_id
+  limit 1;
+  if found then
+    return;
+  end if;
+  return query
+  select t.id, t.queue, t.task, t.state, t.result, t.error, t.epoch, t.failures, t.max_attempts,
+         t.run_at, t.enqueued_at, t.finished_at, t.cancel_requested, t.losses, t.max_losses
+  from ripresa.finished_overflow as t
+  where t.id = p_task_id;
+end $$;
 
 -- Cancels a task: at once unless it's running, when its lease holder sees cancel_requested at its
 -- next renewal. Quarantined tasks cancel at once too. Audited, the row the task's current

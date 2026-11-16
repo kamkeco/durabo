@@ -94,7 +94,8 @@ test("ci.yml, called as a release, runs the suites a release needs: the e2e suit
   // A called run fails its caller when any of its jobs fails, so only required jobs may run in it:
   // every job is in ci-passed's needs, is skipped for a release, or is allowed to fail.
   const required = new Set(ci.get('ci-passed')!.needs);
-  for (const name of ['lint', 'e2e', 'tla-models', 'tla']) expect(required.has(name), `${name} is required`).toBe(true);
+  // upgrade: a release crosses migrate with a mixed-version fleet (release gate 6, E17 Done-when 1).
+  for (const name of ['lint', 'e2e', 'tla-models', 'tla', 'upgrade']) expect(required.has(name), `${name} is required`).toBe(true);
   const skipped = [...ci].filter(([, job]) => job.keys.get('if') === '${{ !inputs.release }}').map(([name]) => name);
   expect(skipped).toEqual(['bench-gate']);
   for (const name of ci.keys()) {
