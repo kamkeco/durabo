@@ -701,6 +701,10 @@ const GENERATORS = {
   sql: async (env) => {
     const client = await connect(await env.scratch());
     try {
+      // Pinned before any catalog read, so every type outside pg_catalog prints schema-qualified
+      // (SETOF ripresa.schedule_info) whoever connects: a role named like a schema has it on
+      // "$user"'s path, and regtype and pg_get_function_* then drop its name (R0's open item 1).
+      await client.query('set search_path = pg_catalog, pg_temp');
       return await sqlInventory(client);
     } finally {
       await client.end();

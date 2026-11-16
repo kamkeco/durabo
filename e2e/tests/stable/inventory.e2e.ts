@@ -20,9 +20,9 @@ const run = promisify(execFile);
 const SCRIPT = join(REPO_ROOT, 'scripts', 'stable-inventory.sh');
 const STABLE = join(REPO_ROOT, 'docs', 'stable');
 
-async function inventory(args: string[], dir?: string): Promise<{ code: number; out: string }> {
+async function inventory(args: string[], dir?: string, extra: Record<string, string> = {}): Promise<{ code: number; out: string }> {
   await cliBundle(); // built under the CLI tests' lock, so no two workers build it at once
-  const env = { ...process.env, RIPRESA_TEST_ADMIN_URL: ADMIN_URL, RIPRESA_INVENTORY_CLI_BUILT: '1', ...(dir ? { RIPRESA_INVENTORY_DIR: dir } : {}) };
+  const env = { ...process.env, RIPRESA_TEST_ADMIN_URL: ADMIN_URL, RIPRESA_INVENTORY_CLI_BUILT: '1', ...(dir ? { RIPRESA_INVENTORY_DIR: dir } : {}), ...extra };
   try {
     const { stdout, stderr } = await run('bash', [SCRIPT, ...args], { env, timeout: 240_000, maxBuffer: 64 << 20 });
     return { code: 0, out: `${stdout}${stderr}` };
@@ -37,6 +37,18 @@ test.describe('stable interfaces: the inventories', () => {
     const r = await inventory(['--check']);
     expect(r.out).toContain('stable-inventory: sql, python, cli, observability: match the code');
     expect(r.code, r.out).toBe(0);
+  });
+
+  // R0's open item 1: the SQL inventory doesn't depend on who connects. A role named like the schema
+  // (our clusters' ripresa) puts it on "$user"'s search_path, and regtype then printed SETOF
+  // ripresa.schedule_info as SETOF schedule_info; another role's run (CI's) printed it qualified.
+  // The generator pins its own session's search_path, so both paths give the same file.
+  test("the SQL inventory is the same whether or not the session's search_path holds the ripresa schema", { timeout: 300_000 }, async () => {
+    for (const path of ['ripresa, public', 'public']) {
+      const r = await inventory(['--check', '--only', 'sql'], undefined, { PGOPTIONS: `-c search_path=${path.replace(/ /g, '')}` });
+      expect(r.out, `search_path ${path}`).toContain('match the code');
+      expect(r.code, `search_path ${path}: ${r.out}`).toBe(0);
+    }
   });
 
   test('a removed function, Python name, flag or reason fails the check, as a removed line', { timeout: 300_000 }, async () => {
