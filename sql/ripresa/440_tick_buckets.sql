@@ -719,6 +719,7 @@ declare
   v_ahead record;
   v_work record;
   v_due timestamptz;
+  v_reached boolean;
 begin
   if current_setting('transaction_isolation') <> 'read committed' then
     return ripresa.tick_skipped(ripresa.history_buckets_next_due(p_now))
@@ -729,20 +730,27 @@ begin
   end if;
   v_run := ripresa.tick_start(73, 'buckets', p_subxacts, false, p_now, '{}');
   v_caught := ripresa.catch_up_bucket_signal();
-  -- Idle (bench gate, tick_idle_buffers): nothing falls due before history_buckets_next_due says,
-  -- no sealed bucket waits for its scan, its pins or its retiring, and the last bucket reaches the
-  -- horizon (so history_buckets_ahead's loop wouldn't run, at the cap or below it: a fresh install
-  -- is at the cap), so attaching, closing and the work on sealed and detached buckets would each
-  -- find nothing to do. Only the probes then; the report says what those three steps would have said.
+  -- Idle (bench gate, tick_idle_buffers): nothing falls due before history_buckets_next_due says and
+  -- no sealed bucket waits for its scan, its pins or its retiring, so attaching, closing and the
+  -- work on sealed and detached buckets would each find nothing to do. Only the probes then; the
+  -- report says what those three steps would have said. Below the cap, next_due includes the time
+  -- the last bucket stops reaching the horizon (the longest retention plus two buckets), so a due
+  -- after p_now means it reaches it and history_buckets_ahead's loop wouldn't run. At the cap
+  -- (a fresh install is at it), next_due leaves that out: past the middle of the current bucket the
+  -- horizon wants one bucket more than the cap allows (history_ensure_buckets, 070), which the job
+  -- can't make until the oldest bucket retires, so its loop would only stop at the cap, and the job
+  -- waits for the next item instead of taking its full path every tick there (it took 24 buffers
+  -- more in the second day of a two-day bucket than in the first). The horizon's probe runs either
+  -- way, for the report's cap_reached, so an idle tick costs the same wherever now falls.
   v_due := ripresa.history_buckets_next_due(p_now);
   if v_due > p_now
-     and (select b.id from ripresa.history_buckets as b where b.state = 'sealed' and b.id > 0 limit 1) is null
-     and (select max(b.hi) from ripresa.history_buckets as b where b.id > 0)
-           >= least(p_now + make_interval(secs => ripresa.history_longest_ms() / 1000.0) + 2 * ripresa.history_width(),
-                    timestamptz '9999-12-31 00:00:00+00') then
+     and (select b.id from ripresa.history_buckets as b where b.state = 'sealed' and b.id > 0 limit 1) is null then
+    v_reached := (select max(b.hi) from ripresa.history_buckets as b where b.id > 0)
+                   >= least(p_now + make_interval(secs => ripresa.history_longest_ms() / 1000.0) + 2 * ripresa.history_width(),
+                            timestamptz '9999-12-31 00:00:00+00');
     v_run.batches := 1;
     return ripresa.tick_report(v_run, v_due, jsonb_build_object(
-      'created', 0, 'closed', 0, 'cap_reached', false, 'attach_held', false, 'attach_locked', false,
+      'created', 0, 'closed', 0, 'cap_reached', not coalesce(v_reached, false), 'attach_held', false, 'attach_locked', false,
       'signal_caught_up', v_caught, 'keep_asked', 0, 'kept', 0, 'keep_batches', 0, 'keep_rows', 0,
       'keep_no_open_bucket', false, 'retired', 0, 'pinned', 0, 'dropped', 0));
   end if;
