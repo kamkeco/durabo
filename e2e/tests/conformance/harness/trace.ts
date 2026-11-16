@@ -6,8 +6,12 @@ import { type ArgText, parseCalls, type Signatures } from './calls.ts';
 import { canonical, canonicalNumber, isObject, type Json, type JsonObject, Num, obj, parseJson } from './json.ts';
 import type { WireCall } from './wire.ts';
 
-/** Calls about the session or about time, never about one task's progress (rule 3). */
-const SESSION_CALLS = new Set(['hello', 'protocol_range', 'register_worker', 'heartbeat_worker', 'tick', 'renew', 'task', 'engine_database']);
+/**
+ * Calls about the session or about time, never about one task's progress (rule 3); E07's listener's
+ * among them (T26: its arms and releases follow the runner's idle moments, which no golden can hold).
+ */
+const SESSION_CALLS = new Set(['hello', 'protocol_range', 'register_worker', 'heartbeat_worker', 'tick', 'renew', 'task', 'engine_database',
+  'queue_channels', 'wake_arm', 'wake_check', 'wake_release', 'wake_handover', 'ping_listener']);
 /**
  * Producer calls (rule 2): the runner's client API, driven by the script. They run concurrently with
  * the worker's own calls for the same task, so the two are kept as separate lists, each in order.
@@ -416,6 +420,12 @@ const SESSION_SQL = /^\s*(set|reset|show|begin|start\s+transaction|commit|end|ro
  * `transaction`): application SQL, not SQL outside the contract.
  */
 const STEP_SQL = /^\s*select\s+pg_current_xact_id\s*\(\s*\)(::text)?(\s+as\s+\w+)?\s*;?\s*$|^\s*insert\s+into\s+conformance\.ledger\b/i;
+/**
+ * E07's listener's reads of its own backend (contract, "Notifications (E07)", the listener): its PID,
+ * to drop the notifications it sent, and its start time, to pay a lost listener's handovers once the
+ * old backend has ended. Reads of pg_backend_pid() and pg_stat_activity only.
+ */
+const LISTENER_SQL = /^\s*select\s(?:(?!\bripresa)[^;])*\b(?:pg_backend_pid\s*\(\s*\)|backend_start)\b(?:(?!\bripresa)[^;])*;?\s*$/is;
 
 /**
  * The safety audit, apart from equality (coordinator's decision on review F6 and F8): every lease
@@ -448,7 +458,7 @@ export function auditCalls(
   };
   for (const call of [...calls].sort((a, b) => a.n - b.n)) {
     const parsed = parseCalls(call, signatures);
-    if (parsed.length === 0 && !SESSION_SQL.test(call.sql) && !STEP_SQL.test(call.sql)) out.push(`the runner sent SQL outside ripresa_v1: ${call.sql.slice(0, 100)}`);
+    if (parsed.length === 0 && !SESSION_SQL.test(call.sql) && !STEP_SQL.test(call.sql) && !LISTENER_SQL.test(call.sql)) out.push(`the runner sent SQL outside ripresa_v1: ${call.sql.slice(0, 100)}`);
     for (const { fn, args } of parsed) {
       const text = (k: string): string | null | undefined => textOf(args.get(k));
       const result = call.results.at(-1);

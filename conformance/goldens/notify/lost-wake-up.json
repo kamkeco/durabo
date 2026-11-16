@@ -1,0 +1,34 @@
+{
+  "scenario": "notify/lost-wake-up",
+  "tasks": {
+    "t1": {
+      "state": "succeeded",
+      "epoch": 1,
+      "failures": 0,
+      "losses": 0,
+      "payload": {"order":7},
+      "result": {"work":{"done":true}},
+      "error": null,
+      "transitions": [
+        "enqueued ready",
+        "ready → running (attempt 1)",
+        "running → succeeded"
+      ],
+      "attempts": [
+        {"attempt":1,"outcome":"succeeded"}
+      ],
+      "checkpoints": [
+        {"seq":0,"kind":"step","name":"work","value":{"ok":{"done":true}},"attempt":1}
+      ],
+      "effects": [
+        {"step":"work","op":0,"attempt":1}
+      ],
+      "producer_calls": [],
+      "worker_calls": [
+        {"call":"claim","args":{"queue":"q"},"result":"t1@1"},
+        {"call":"put_checkpoint","lease":"t1@1","args":{"kind":"step","name":"work","seq":0,"value":{"ok":{"done":true}}},"result":"stored"},
+        {"call":"complete","lease":"t1@1","args":{"result":{"work":{"done":true}}},"result":"ok"}
+      ]
+    }
+  }
+}
