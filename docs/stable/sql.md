@@ -137,7 +137,7 @@ Every SQLSTATE the contract names, and whether an install file raises it itself 
 | `42501` | PostgreSQL | yes |
 | `42883` | PostgreSQL | no (PostgreSQL itself) |
 | `53200` | PostgreSQL | no (PostgreSQL itself) |
-| `54000` | PostgreSQL | no (PostgreSQL itself) |
+| `54000` | PostgreSQL | yes |
 | `55000` | PostgreSQL | yes |
 | `55P03` | PostgreSQL | no (PostgreSQL itself) |
 | `57014` | PostgreSQL | no (PostgreSQL itself) |

@@ -51,7 +51,7 @@ Background: [`epics/README.md`](../../epics/README.md) (design rules), [E03](../
   | `RP003` | task bound reached: a task already holds its queue's bound of unconsumed messages or of children that aren't final (section "Waits, mailboxes and child workflows (E06)"), or a run its 1,000 patches (section "Changing workflow code (E11)") |
   | `RP004` | version drained: a drained `(queue, task, version)` takes no new task, from `enqueue`, `enqueue_many`, `spawn`, a schedule's occurrence or `continue_as_new` (section "Changing workflow code (E11)") |
   | `RP005` | wait would deadlock a concurrency limit: `wait_tasks` without a timeout by a task that keeps the only slot of a limit, for a child that needs it (section "Flow control (E09)") |
-| `54000` | PostgreSQL's own, at commit: its notification queue is full (**Notifications**, "When the queue is full") |
+| `54000` | PostgreSQL's own, at commit: its notification queue is full (**Notifications**, "When the queue is full"). The engine also raises it inside `tick`'s history job (job 72) for a history row bigger than a whole batch, which the value profile never accepts: `tick` records it as that task's error (`ripresa.maintenance_errors`, the job's `errors` in its report, a deferral) and never raises it to a caller (section "Upgrades and history (E17)", the history layout's status) |
 
   Not every invalid input yields `22023`. Arguments are typed, and PostgreSQL decodes them before a function body runs, so input it can't decode fails with its own SQLSTATE, with nothing locked or written:
 
