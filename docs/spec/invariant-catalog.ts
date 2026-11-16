@@ -185,11 +185,18 @@ export const INVARIANTS: readonly Invariant[] = [
     id: 'I5',
     title: 'attempts are numbered 1..epoch; only failed attempts use up max_attempts, and only lost ones the recovery budget',
     violations: [
+      // A task whose deletion has begun (deleting, B4-R3; E17's column, read through to_jsonb) is
+      // gone for every action, and retention deletes its history over several batches, so its
+      // attempts may be any part of 1..epoch (contract section 8, "Retention"): checks 1 and 2 read
+      // its attempts only for an epoch outside 1..epoch and its reset_epoch (generative seed
+      // 2140663747: the drain's last batch deleted part of an overflow task's attempts).
       `SELECT t.id AS task_id, t.epoch, a.n, a.lo, a.hi
          FROM ripresa.tasks t
          LEFT JOIN (SELECT task_id, count(*) AS n, min(epoch) AS lo, max(epoch) AS hi
                       FROM ripresa.attempts GROUP BY task_id) a ON a.task_id = t.id
-        WHERE coalesce(a.n, 0) <> t.epoch OR coalesce(a.hi, 0) <> t.epoch OR (a.n > 0 AND a.lo <> 1)`,
+        WHERE CASE WHEN coalesce((to_jsonb(t) ->> 'deleting')::boolean, false)
+                   THEN a.lo < 1 OR a.hi > t.epoch OR a.n > t.epoch
+                   ELSE coalesce(a.n, 0) <> t.epoch OR coalesce(a.hi, 0) <> t.epoch OR (a.n > 0 AND a.lo <> 1) END`,
       // The recovery budget (revised OI-14): failures counts the attempts that ended failed, and
       // losses those that ended lost, both above reset_epoch, the epoch of the last reset (a resume
       // or E06's continue_as_new; 0 before any). Each attempt is counted once, whatever resumes and
@@ -205,7 +212,8 @@ export const INVARIANTS: readonly Invariant[] = [
                  count(*) FILTER (WHERE a.outcome = 'lost'
                                     AND NOT (a.epoch = t.epoch AND t.state = 'cancelled' AND t.entered_by = 'l')) AS lost
             FROM ripresa.attempts a WHERE a.task_id = t.id AND a.epoch > t.reset_epoch) c
-        WHERE t.failures <> c.failed OR t.losses <> c.lost OR t.reset_epoch > t.epoch`,
+        WHERE (NOT coalesce((to_jsonb(t) ->> 'deleting')::boolean, false) AND (t.failures <> c.failed OR t.losses <> c.lost))
+           OR t.reset_epoch > t.epoch`,
       // A task that can still run, past either budget.
       `SELECT id AS task_id, state, failures, max_attempts, losses, max_losses
          FROM ripresa.tasks
@@ -255,7 +263,10 @@ export const INVARIANTS: readonly Invariant[] = [
       // must each be a drop (T11d): one the task still shows (quarantined, failed or cancelled at
       // that epoch), or one a resume followed. Placed by epochs, never by time: audit rows carry
       // the statement's time, and equal clock samples are legal. Every resume row records the
-      // task's epoch (950_admin.sql), which pairs it with its drop exactly.
+      // task's epoch (950_admin.sql), which pairs it with its drop exactly. Not for a task whose
+      // deletion has begun (deleting, B4-R3, read through to_jsonb as I5 does): retention deletes its
+      // checkpoints before its attempts, so a receive's or a wait's outcome may be gone while the
+      // attempt that waited on it is left.
       `SELECT u.task_id, u.state, u.unresolved, u.unpaired
          FROM (SELECT a.task_id, t.state, count(*) AS unresolved,
                       count(*) FILTER (WHERE NOT (
@@ -266,6 +277,7 @@ export const INVARIANTS: readonly Invariant[] = [
                  FROM ripresa.attempts a
                  JOIN ripresa.tasks t ON t.id = a.task_id
                 WHERE a.outcome = 'waiting'
+                  AND NOT coalesce((to_jsonb(t) ->> 'deleting')::boolean, false)
                   AND NOT EXISTS (SELECT 1 FROM ripresa.waits w WHERE w.task_id = a.task_id AND w.epoch = a.epoch)
                   AND NOT EXISTS (SELECT 1 FROM ripresa.checkpoints c
                                    WHERE c.task_id = a.task_id AND c.epoch = a.epoch

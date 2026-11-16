@@ -8,8 +8,9 @@ import { engineSql, TEST_VIEWS, templateName } from '../../fixtures/db.ts';
 import { expect, test } from '../../fixtures/index.ts';
 import { INVARIANTS } from '../../support/invariant-catalog.ts';
 import { checkInvariants, overBothPlaces, teardownCheckOptions } from '../../support/invariants.ts';
-import { Engine } from '../engine/helpers.ts';
-import { buckets, place, running } from './helpers.ts';
+import { BOOM, Engine } from "../engine/helpers.ts";
+import { buckets, place, running, settlePublished } from "./helpers.ts";
+import { receive, send } from "../waits/helpers.ts";
 
 test.describe('the teardown check over both places', () => {
   test('reads tasks and the history members through the test views, and nothing else', () => {
@@ -124,6 +125,97 @@ test.describe('the teardown check over both places', () => {
       }
       await e.query('update ripresa.finished set losses = 3 where id = $1', [id]);
       expect((await check())?.status).toBe('holds');
+    } finally {
+      client.release();
+    }
+  });
+
+  test('a task whose deletion has begun keeps part of its attempts, as the contract allows: I5 leaves it out, and still finds an attempt lost from a task not marked', async ({ db }) => {
+    // The generative run's seed 2140663747 at 6ce7727f (I5 at teardown, about 2 runs in 3): the
+    // drain's tick at 2200-01-09 found more due history than one batch's room, so retention deleted
+    // the rest of the room from the last candidate, an overflow task with 8 attempts, and marked it
+    // deleting (B4-R3; contract section 8, "Retention": its attempts and checkpoints may be
+    // partial); the drain then set the clock back to 2200-01-01, before the deferral's recheck_at,
+    // so the deletion was still under way at teardown and I5 counted its attempts as a live task's.
+    // Here one task's history doesn't fit one batch: its checkpoints go first, then part of its
+    // attempts.
+    const e = await Engine.open(db);
+    await e.putQueue('q', { retention_ms: 0, default_max_attempts: 20, default_retry: { kind: 'fixed', delay_ms: 0 } });
+    const id = await e.enqueue('q', 'job', {});
+    const ATTEMPTS = 10;
+    for (let epoch = 1; epoch <= ATTEMPTS; epoch++) {
+      await e.tick(60_000);
+      const lease = await e.claimOne('q');
+      expect(lease).toMatchObject({ task_id: id, epoch: String(epoch) });
+      if (epoch === ATTEMPTS) {
+        await e.query(
+          `insert into ripresa.checkpoints (task_id, seq, kind, name, value, epoch, created_at)
+           select $1, g, 'step', 's', '{"outcome": "value", "value": 1}', $2, ripresa.now() from generate_series(0, 489) as g`,
+          [id, epoch],
+        );
+      }
+      expect((await e.fail(lease, BOOM, epoch < ATTEMPTS)).status).toBe(epoch < ATTEMPTS ? 'retry_scheduled' : 'failed');
+    }
+    expect(await place(e, id)).toMatchObject({ place: 'overflow', state: 'failed' });
+    // The fence's publication and settlement, then the batch: 495 rows of the task's 500.
+    expect((await e.tick(60_000)).report.retention).toMatchObject({ fence_published: true, deleted: 0 });
+    await settlePublished(db, e);
+    expect((await e.tick(60_000)).report.retention).toMatchObject({ deleted: 0, history: 495, errors: 0 });
+    expect(await e.one('select count(*)::int as checkpoints, (select count(*)::int from ripresa_test.attempts where task_id = $1) as attempts from ripresa_test.checkpoints where task_id = $1', [id]))
+      .toEqual({ checkpoints: 0, attempts: ATTEMPTS - 5 });
+    expect((await e.one<{ t: { state: string; deleting: boolean } }>('select ripresa_v1.task_detail($1) as t', [id])).t)
+      .toMatchObject({ state: 'failed', deleting: true });
+    const client = await db.pool.connect();
+    try {
+      // Every invariant holds for it, I5 included (at 6ce7727f I5 reported it).
+      const report = await checkInvariants(client, INVARIANTS, teardownCheckOptions());
+      expect(report.results.filter((r) => r.status !== 'holds' && r.status !== 'skipped').map((r) => [r.id, r.status, r.rows])).toEqual([]);
+      // Negative control: the same attempts on a task not marked are a violation.
+      await e.query('update ripresa.finished_overflow set deleting = false where id = $1', [id]);
+      const r = (await checkInvariants(client, INVARIANTS, { ...teardownCheckOptions(), only: ['I5'] })).results[0];
+      expect(r?.status).toBe('violated');
+      expect(r?.rows.map((row) => row.task_id)).toContain(id);
+      await e.query('update ripresa.finished_overflow set deleting = true where id = $1', [id]);
+    } finally {
+      client.release();
+    }
+    // Left as it is: the teardown check reads it too.
+  });
+
+  test("a task whose deletion has begun keeps its waiting attempt without the receive's outcome: I3 leaves it out, and still finds it on a task not marked", async ({ db }) => {
+    // The same partial deletion as above, the batch's room spent on the checkpoints (live ones go
+    // first), so the attempt that ended waiting on a receive is left without its resolver row.
+    const e = await Engine.open(db);
+    await e.putQueue('q', { retention_ms: 0 });
+    const id = await e.enqueue('q', 'job', {});
+    const c1 = await e.claimOne('q');
+    expect(await receive(e, c1, 0, 'approval', 'decision')).toMatchObject({ status: 'waiting' });
+    expect((await send(e, id, 'decision', { approved: true })).status).toBe('delivered');
+    const c2 = await e.claimOne('q');
+    expect(await receive(e, c2, 0, 'approval', 'decision')).toMatchObject({ status: 'exists' });
+    await e.query(
+      `insert into ripresa.checkpoints (task_id, seq, kind, name, value, epoch, created_at)
+       select $1, g, 'step', 's', '{"outcome": "value", "value": 1}', 2, ripresa.now() from generate_series(1, 494) as g`,
+      [id],
+    );
+    expect(await e.complete(c2, 'done')).toBe('ok');
+    expect(await place(e, id)).toMatchObject({ place: 'overflow', state: 'succeeded' });
+    expect((await e.tick(60_000)).report.retention).toMatchObject({ fence_published: true, deleted: 0 });
+    await settlePublished(db, e);
+    expect((await e.tick(60_000)).report.retention).toMatchObject({ deleted: 0, history: 495, errors: 0 });
+    expect(await e.query('select epoch, outcome from ripresa_test.attempts where task_id = $1 order by epoch', [id]))
+      .toEqual([{ epoch: '1', outcome: 'waiting' }, { epoch: '2', outcome: 'succeeded' }]);
+    expect(await e.query('select seq from ripresa_test.checkpoints where task_id = $1', [id])).toEqual([]);
+    expect((await e.one<{ t: { deleting: boolean } }>('select ripresa_v1.task_detail($1) as t', [id])).t.deleting).toBe(true);
+    const client = await db.pool.connect();
+    try {
+      const report = await checkInvariants(client, INVARIANTS, teardownCheckOptions());
+      expect(report.results.filter((r) => r.status !== 'holds' && r.status !== 'skipped').map((r) => [r.id, r.status, r.rows])).toEqual([]);
+      await e.query('update ripresa.finished_overflow set deleting = false where id = $1', [id]);
+      const r = (await checkInvariants(client, INVARIANTS, { ...teardownCheckOptions(), only: ['I3'] })).results[0];
+      expect(r?.status).toBe('violated');
+      expect(r?.rows.map((row) => row.task_id)).toContain(id);
+      await e.query('update ripresa.finished_overflow set deleting = true where id = $1', [id]);
     } finally {
       client.release();
     }
