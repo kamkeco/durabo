@@ -10,7 +10,7 @@ import pg from 'pg';
 import { clientConfig, type Limits, owned, producerLimits, PROTOCOL } from 'ripresa/admin';
 
 import { CliError, type Target, toCliError, usage } from './errors.ts';
-import { type ConnParams, connParams } from './params.ts';
+import { type ConnParams, connParams, showsValue } from './params.ts';
 import { type PassFileQuery, passwordFromFile } from './pgpass.ts';
 import { BINDING_REFUSED, BINDING_UNENFORCEABLE, fallsBack, type Tls, tlsError, tlsSettings } from './tls.ts';
 
@@ -34,9 +34,24 @@ export function settingsFrom(flagUrl: string | undefined, env: NodeJS.ProcessEnv
   return { url: undefined, source: set.length > 0 ? `the PG* variables (${set.join(', ')})` : 'the defaults (no --url, RIPRESA_URL or PG* variable)' };
 }
 
-/** A URL's password, hidden, for messages. */
+/** A query parameter of a URL in a message, its value hidden unless `showsValue` allows it. */
+function redactPair(pair: string): string {
+  const i = pair.indexOf('=');
+  return i < 0 || showsValue(pair.slice(0, i)) ? pair : `${pair.slice(0, i)}=***`;
+}
+
+/**
+ * Secrets, hidden, for every message, warning and --json error the CLI prints (main.ts): a URL's
+ * password; in a URL's query, every value but those of the parameters the CLI implements that aren't
+ * secrets (params.ts, `showsValue`: libpq's secrets, and any parameter the CLI refuses or doesn't
+ * know, whose value it can't judge); and any password, sslpassword, oauth_client_secret or SCRAM key
+ * written as keyword=value. A defence in depth: no message is built with an option's value.
+ */
 export function redact(text: string): string {
-  return text.replace(/(postgres(?:ql)?:\/\/[^:/?#@\s]*:)[^@/?#\s]*@/gi, '$1***@').replace(/(password=)[^&\s]*/gi, '$1***');
+  return text
+    .replace(/(postgres(?:ql)?:\/\/[^:/?#@\s]*:)[^@/?#\s]*@/gi, '$1***@')
+    .replace(/(postgres(?:ql)?:\/\/[^?#\s]*\?)([^#\s]*)/gi, (_, head: string, query: string) => `${head}${query.split('&').map(redactPair).join('&')}`)
+    .replace(/((?:password|oauth_client_secret|scram_client_key|scram_server_key)=)[^&\s]*/gi, '$1***');
 }
 
 export interface Hello {
@@ -198,7 +213,7 @@ export const CLIENT_ENCODING = '-c client_encoding=UTF8';
 function connectTimeout(params: ConnParams): number | undefined {
   const got = params.get('connect_timeout');
   if (got === undefined) return undefined;
-  if (!/^\s*[-+]?\d+\s*$/.test(got.value)) throw usage(`${got.from}: connect_timeout=${got.value} isn't an integer number of seconds`, 'give connect_timeout in whole seconds (0 for no limit)');
+  if (!/^\s*[-+]?\d+\s*$/.test(got.value)) throw usage(`${got.from}: the connect_timeout given isn't an integer number of seconds`, 'give connect_timeout in whole seconds (0 for no limit)');
   const seconds = Number.parseInt(got.value, 10);
   return seconds <= 0 ? 0 : Math.max(2, seconds) * 1000;
 }

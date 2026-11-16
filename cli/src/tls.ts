@@ -83,7 +83,7 @@ export function tlsSettings(params: ConnParams, home: string = homedir()): Tls {
   const get = (keyword: string): { value: string; from: string } | undefined => params.get(keyword);
   const binding = get('channel_binding');
   if (binding !== undefined && binding.value !== 'disable' && binding.value !== 'prefer' && binding.value !== 'require') {
-    throw usage(`${binding.from}: channel_binding=${binding.value} isn't one of libpq's values (disable, prefer, require)`, FIX);
+    throw usage(`${binding.from}: the channel_binding given isn't one of libpq's values (disable, prefer, require)`, FIX);
   }
   const channelBinding = (binding?.value ?? 'prefer') as Tls['channelBinding'];
   const bindingSource = binding?.from ?? 'the default';
@@ -91,7 +91,7 @@ export function tlsSettings(params: ConnParams, home: string = homedir()): Tls {
   const system = rootGiven?.value === 'system';
   const modeGiven = get('sslmode');
   if (modeGiven !== undefined && !MODES.includes(modeGiven.value)) {
-    throw usage(`${modeGiven.from}: sslmode=${modeGiven.value} isn't one of libpq's modes (disable, allow, prefer, require, verify-ca, verify-full)`, FIX);
+    throw usage(`${modeGiven.from}: the sslmode given isn't one of libpq's modes (disable, allow, prefer, require, verify-ca, verify-full)`, FIX);
   }
   const mode = (modeGiven?.value ?? (system ? 'verify-full' : 'prefer')) as SslMode;
   const modeSource = modeGiven?.from ?? (system ? `the default with sslrootcert=system (${rootGiven?.from})` : 'the default');

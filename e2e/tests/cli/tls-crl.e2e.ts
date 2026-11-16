@@ -69,7 +69,7 @@ test('CLI slice 5, item 6: sslcrl, PGSSLCRL and the default ~/.postgresql/root.c
     writeFileSync(junk, 'not a revocation list\n');
     expect(await at(u({ sslmode: 'verify-ca', sslrootcert: ca.cert, sslcrl: junk }), {}, bare)).toMatchObject({ code: 2, ssl: null, message: expect.stringContaining(`${junk} (sslcrl in --url) isn't a PEM certificate revocation list`) });
     // sslcrldir stays refused.
-    expect(await at(u({ sslmode: 'verify-ca', sslrootcert: ca.cert, sslcrldir: bare }), {}, bare)).toMatchObject({ code: 2, ssl: null, message: expect.stringContaining(`sslcrldir in --url: sslcrldir=${bare} isn't implemented by the CLI`) });
+    expect(await at(u({ sslmode: 'verify-ca', sslrootcert: ca.cert, sslcrldir: bare }), {}, bare)).toMatchObject({ code: 2, ssl: null, message: expect.stringContaining('sslcrldir in --url: sslcrldir isn\'t implemented by the CLI') });
   } finally {
     server.stop();
     rmSync(home, { recursive: true, force: true });
