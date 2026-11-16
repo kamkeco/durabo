@@ -9,6 +9,7 @@ import { expect, test } from '../../fixtures/index.ts';
 import { BOOM, CAPS, Engine, sqlError } from '../engine/helpers.ts';
 import { buckets, deltas, history, place, running } from './helpers.ts';
 import { expectBlocked } from "../../support/sessions.ts";
+import { waitUntil } from "../../support/wait.ts";
 
 const resume = async (e: Engine, id: string) => (await e.one<{ s: string }>('select ripresa_v1.resume($1) as s', [id])).s;
 
@@ -235,6 +236,69 @@ test.describe('the move (P1)', () => {
       };
     }
     expect(seen).toEqual(want);
+  });
+
+  test("a resume of a final parent and the cascade clearing the parent's flag don't deadlock (review A5)", async ({ db }) => {
+    // The soak's deadlock: tick's cascade took a final parent's final_parents row (cascade_done) and
+    // then waited for its finished row to clear the flag (cascade_clear_rows), while a resume held the
+    // finished row (history_locate) and then waited for the final_parents row to delete it
+    // (history_move_back). resume now takes the final_parents row first, the cascade's order.
+    // Forced: a holder keeps the parent's finished checkpoints, so a resume that took the finished
+    // row stops inside its move back; tick runs; then the holder lets the resume go on.
+    const e = await Engine.open(db);
+    const resumer = await Engine.open(db);
+    const ticker = await Engine.open(db);
+    const holder = await Engine.open(db);
+    await buckets(e);
+    await e.putQueue('q', {});
+    const { id: parent, lease } = await running(e, 1);
+    await e.one("select child_id from ripresa_v1.spawn($1, $2, $3, 1, 'c', 'job', '{}', '{}')", [lease.task_id, lease.epoch, lease.lease_token]);
+    expect(await e.complete(await e.claimOne())).toBe('ok');
+    expect((await e.fail(lease, BOOM, false)).status).toBe('failed'); // resumable
+    expect((await place(e, parent)).place).toBe('bucket');
+    expect(await e.query('select 1 from ripresa.final_parents where task_id = $1', [parent])).toHaveLength(1);
+    expect((await history(e, parent)).checkpoints).toEqual({ live: 0, finished: 2 });
+
+    const [resumerPid, tickerPid, holderPid] = [await resumer.pid(), await ticker.pid(), await holder.pid()];
+    await holder.query('begin');
+    await holder.query('select 1 from ripresa.finished_checkpoints where task_id = $1 for update', [parent]);
+    await resumer.query('begin isolation level read committed');
+    const resumed = resumer.query<{ s: string }>('select ripresa_v1.resume($1) as s', [parent]);
+    resumed.catch(() => {});
+    await expectBlocked(db, resumerPid, { by: holderPid }, 'the resume');
+    // tick, at READ COMMITTED: it either finishes or waits for the resume (before the fix it waited
+    // in cascade_clear_rows, holding the parent's final_parents row).
+    await ticker.query('begin isolation level read committed');
+    const ticked = ticker.query('select * from ripresa_v1.tick(null, 60000)');
+    ticked.catch(() => {});
+    let tickDone = false;
+    void ticked.then(
+      () => (tickDone = true),
+      () => (tickDone = true),
+    );
+    await waitUntil(
+      async () =>
+        tickDone ||
+        (await e.one<{ b: boolean }>('select $1::int = any (pg_blocking_pids($2)) as b', [resumerPid, tickerPid])).b ||
+        undefined,
+      'the tick finishes or waits for the resume',
+    );
+    await holder.query('rollback');
+    const outcome = async (p: Promise<unknown>) =>
+      p.then(
+        () => 'ok',
+        (err: { code?: string }) => err.code ?? String(err),
+      );
+    const [resumeOutcome, tickOutcome] = await Promise.all([outcome(resumed), outcome(ticked)]);
+    await resumer.query(resumeOutcome === 'ok' ? 'commit' : 'rollback');
+    await ticker.query(tickOutcome === 'ok' ? 'commit' : 'rollback');
+    expect({ resume: resumeOutcome, tick: tickOutcome, answer: resumeOutcome === 'ok' ? (await resumed)[0]?.s : null }).toEqual({
+      resume: 'ok',
+      tick: 'ok',
+      answer: 'resumed',
+    });
+    expect(await place(e, parent)).toMatchObject({ place: 'active', state: 'ready' });
+    expect(await e.query('select 1 from ripresa.final_parents where task_id = $1', [parent])).toEqual([]);
   });
 
   test('a caller setting ripresa.moving changes nothing: every public entry starts with it empty, and gets it back', async ({ db }) => {
