@@ -263,7 +263,10 @@ export const INVARIANTS: readonly Invariant[] = [
       // must each be a drop (T11d): one the task still shows (quarantined, failed or cancelled at
       // that epoch), or one a resume followed. Placed by epochs, never by time: audit rows carry
       // the statement's time, and equal clock samples are legal. Every resume row records the
-      // task's epoch (950_admin.sql), which pairs it with its drop exactly.
+      // task's epoch (950_admin.sql), which pairs it with its drop exactly. Not for a task whose
+      // deletion has begun (deleting, B4-R3, read through to_jsonb as I5 does): retention deletes its
+      // checkpoints before its attempts, so a receive's or a wait's outcome may be gone while the
+      // attempt that waited on it is left.
       `SELECT u.task_id, u.state, u.unresolved, u.unpaired
          FROM (SELECT a.task_id, t.state, count(*) AS unresolved,
                       count(*) FILTER (WHERE NOT (
@@ -274,6 +277,7 @@ export const INVARIANTS: readonly Invariant[] = [
                  FROM ripresa.attempts a
                  JOIN ripresa.tasks t ON t.id = a.task_id
                 WHERE a.outcome = 'waiting'
+                  AND NOT coalesce((to_jsonb(t) ->> 'deleting')::boolean, false)
                   AND NOT EXISTS (SELECT 1 FROM ripresa.waits w WHERE w.task_id = a.task_id AND w.epoch = a.epoch)
                   AND NOT EXISTS (SELECT 1 FROM ripresa.checkpoints c
                                    WHERE c.task_id = a.task_id AND c.epoch = a.epoch

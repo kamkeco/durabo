@@ -10,6 +10,7 @@ import { INVARIANTS } from '../../support/invariant-catalog.ts';
 import { checkInvariants, overBothPlaces, teardownCheckOptions } from '../../support/invariants.ts';
 import { BOOM, Engine } from "../engine/helpers.ts";
 import { buckets, place, running, settlePublished } from "./helpers.ts";
+import { receive, send } from "../waits/helpers.ts";
 
 test.describe('the teardown check over both places', () => {
   test('reads tasks and the history members through the test views, and nothing else', () => {
@@ -179,6 +180,45 @@ test.describe('the teardown check over both places', () => {
       client.release();
     }
     // Left as it is: the teardown check reads it too.
+  });
+
+  test("a task whose deletion has begun keeps its waiting attempt without the receive's outcome: I3 leaves it out, and still finds it on a task not marked", async ({ db }) => {
+    // The same partial deletion as above, the batch's room spent on the checkpoints (live ones go
+    // first), so the attempt that ended waiting on a receive is left without its resolver row.
+    const e = await Engine.open(db);
+    await e.putQueue('q', { retention_ms: 0 });
+    const id = await e.enqueue('q', 'job', {});
+    const c1 = await e.claimOne('q');
+    expect(await receive(e, c1, 0, 'approval', 'decision')).toMatchObject({ status: 'waiting' });
+    expect((await send(e, id, 'decision', { approved: true })).status).toBe('delivered');
+    const c2 = await e.claimOne('q');
+    expect(await receive(e, c2, 0, 'approval', 'decision')).toMatchObject({ status: 'exists' });
+    await e.query(
+      `insert into ripresa.checkpoints (task_id, seq, kind, name, value, epoch, created_at)
+       select $1, g, 'step', 's', '{"outcome": "value", "value": 1}', 2, ripresa.now() from generate_series(1, 494) as g`,
+      [id],
+    );
+    expect(await e.complete(c2, 'done')).toBe('ok');
+    expect(await place(e, id)).toMatchObject({ place: 'overflow', state: 'succeeded' });
+    expect((await e.tick(60_000)).report.retention).toMatchObject({ fence_published: true, deleted: 0 });
+    await settlePublished(db, e);
+    expect((await e.tick(60_000)).report.retention).toMatchObject({ deleted: 0, history: 495, errors: 0 });
+    expect(await e.query('select epoch, outcome from ripresa_test.attempts where task_id = $1 order by epoch', [id]))
+      .toEqual([{ epoch: '1', outcome: 'waiting' }, { epoch: '2', outcome: 'succeeded' }]);
+    expect(await e.query('select seq from ripresa_test.checkpoints where task_id = $1', [id])).toEqual([]);
+    expect((await e.one<{ t: { deleting: boolean } }>('select ripresa_v1.task_detail($1) as t', [id])).t.deleting).toBe(true);
+    const client = await db.pool.connect();
+    try {
+      const report = await checkInvariants(client, INVARIANTS, teardownCheckOptions());
+      expect(report.results.filter((r) => r.status !== 'holds' && r.status !== 'skipped').map((r) => [r.id, r.status, r.rows])).toEqual([]);
+      await e.query('update ripresa.finished_overflow set deleting = false where id = $1', [id]);
+      const r = (await checkInvariants(client, INVARIANTS, { ...teardownCheckOptions(), only: ['I3'] })).results[0];
+      expect(r?.status).toBe('violated');
+      expect(r?.rows.map((row) => row.task_id)).toContain(id);
+      await e.query('update ripresa.finished_overflow set deleting = true where id = $1', [id]);
+    } finally {
+      client.release();
+    }
   });
 
   test("the template's name covers the test views' SQL", () => {

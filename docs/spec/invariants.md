@@ -210,7 +210,8 @@ WHERE kind IN ('receive', 'wait')
 -- attempt ended `waiting`, no wait is open at its epoch, no resolver row carries it, and no
 -- later continue_as_new deleted its checkpoints. Each must be a drop the task still shows
 -- (quarantined, failed or cancelled at that epoch) or one a resume followed. Every resume
--- audit row records the task's epoch, which pairs it with its drop exactly.
+-- audit row records the task's epoch, which pairs it with its drop exactly. Not for a task whose
+-- deletion has begun (`deleting`, B4-R3): retention deletes its checkpoints before its attempts.
 SELECT u.task_id, u.state, u.unresolved, u.unpaired
 FROM (SELECT a.task_id, t.state, count(*) AS unresolved,
              count(*) FILTER (WHERE NOT (
@@ -221,6 +222,7 @@ FROM (SELECT a.task_id, t.state, count(*) AS unresolved,
       FROM pg_temp.attempts a
       JOIN pg_temp.tasks t ON t.id = a.task_id
       WHERE a.outcome = 'waiting'
+        AND NOT coalesce((to_jsonb(t) ->> 'deleting')::boolean, false)
         AND NOT EXISTS (SELECT 1 FROM ripresa.waits w
                         WHERE w.task_id = a.task_id AND w.epoch = a.epoch)
         AND NOT EXISTS (SELECT 1 FROM pg_temp.checkpoints c
