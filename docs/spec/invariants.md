@@ -337,29 +337,35 @@ The catalog inlines `sleeps` into each query. A malformed stored sleep is a viol
 **Statement.** `epoch` increases by exactly one per claim and never decreases, not even on resume; a task's attempts have epochs `1..epoch` without gaps. Release, sleep, wait, cancellation and quarantine never change the budget counters, and a task that can still run is inside its budget:
 
 - The recovery budget (revised OI-14): `failures` counts the attempts that ended `failed`, and `losses` those that ended `lost`, both since the last reset: with an epoch above `reset_epoch`, the epoch at the last reset (a resume, T19, or E06's `continue_as_new`; 0 before any). The one lost attempt not charged is the one the reaper found with a cancellation requested and ended `cancelled` (T17): the task's last attempt while the task is still `cancelled` with the reaper's provenance (`entered_by = 'l'`). A task in `scheduled`, `ready`, `held`, `running` or `waiting` has `failures < max_attempts` and `losses < max_losses`, and `failures + losses <= epoch - reset_epoch`.
+- A task whose deletion has begun (`deleting`, B4-R3) is gone for every action, and retention deletes its history over several batches (contract section 8, "Retention"), so its attempts may be any part of `1..epoch` and its counters aren't compared with them; no attempt of it lies outside `1..epoch`.
 
 **Kind.** State; step for monotonicity.
 
 **SQL check** (it reads no audit row: every reset is on the task, `reset_epoch`):
 
 ```sql {data-test="i5"}
--- Attempt epochs are not exactly 1..epoch.
+-- Attempt epochs are not exactly 1..epoch (for a task whose deletion has begun, not within it).
 SELECT t.id FROM pg_temp.tasks t
 LEFT JOIN (SELECT task_id, count(*) AS n, min(epoch) AS lo, max(epoch) AS hi
            FROM pg_temp.attempts GROUP BY task_id) a ON a.task_id = t.id
-WHERE coalesce(a.n, 0) <> t.epoch OR coalesce(a.hi, 0) <> t.epoch
-   OR (a.n > 0 AND a.lo <> 1);
+WHERE CASE WHEN coalesce((to_jsonb(t) ->> 'deleting')::boolean, false)
+           THEN a.lo < 1 OR a.hi > t.epoch OR a.n > t.epoch
+           ELSE coalesce(a.n, 0) <> t.epoch OR coalesce(a.hi, 0) <> t.epoch
+                OR (a.n > 0 AND a.lo <> 1) END;
 
 -- Each counter isn't its own outcome since reset_epoch: the reaper's uncharged loss, the last
 -- attempt of a task it cancelled, left out. Each attempt counts once, whatever resumes and
 -- cancellations followed it (not cancel_requested, which a later cancel sets as a record too).
+-- Not for a task whose deletion has begun: its attempts may be partial.
 SELECT t.id FROM pg_temp.tasks t
 CROSS JOIN LATERAL (
   SELECT count(*) FILTER (WHERE a.outcome = 'failed') AS failed,
          count(*) FILTER (WHERE a.outcome = 'lost'
                             AND NOT (a.epoch = t.epoch AND t.state = 'cancelled' AND t.entered_by = 'l')) AS lost
   FROM pg_temp.attempts a WHERE a.task_id = t.id AND a.epoch > t.reset_epoch) c
-WHERE t.failures <> c.failed OR t.losses <> c.lost OR t.reset_epoch > t.epoch;
+WHERE (NOT coalesce((to_jsonb(t) ->> 'deleting')::boolean, false)
+       AND (t.failures <> c.failed OR t.losses <> c.lost))
+   OR t.reset_epoch > t.epoch;
 
 -- A task that can still run, past either budget.
 SELECT id FROM pg_temp.tasks
