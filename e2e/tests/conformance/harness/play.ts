@@ -13,7 +13,7 @@ import { type HoldPolicy, RunnerProcess, type RunnerEvent } from './driver.ts';
 import { attemptRewrites, type Effect, installTransitionLog, readHistory } from './history.ts';
 import { auditLogs, type LogRecord, logRecords } from './logs.ts';
 import { canonical, fromPlain, isObject, type Json, type JsonObject, Num, obj, summarizeLong, toPlain } from './json.ts';
-import { flatInstructions, handlerKey, missingApis, type RunnerSpec, type Scenario } from './scenario.ts';
+import { flatInstructions, handlerKey, missingApis, type Route, type RunnerSpec, type Scenario, unroutedApis } from './scenario.ts';
 import { auditCalls, buildTraces, ENGINE_ERROR_TYPES, toldLost } from './trace.ts';
 import { RecordingProxy } from './wire.ts';
 import { POOLER_URL } from "../../../fixtures/db.ts";
@@ -36,6 +36,8 @@ export interface PlayOptions {
    * runner that never does what a long wait waits for.
    */
   waitCapMs?: number;
+  /** How the runner reaches the server (scenario.ts, Route): this run's (currentRoute) unless a test of the rule says otherwise. */
+  route?: Route;
 }
 
 export interface PlayResult {
@@ -178,6 +180,12 @@ export async function play(scenario: Scenario, fx: PlayFixtures, options: PlayOp
   const outside = missingApis(options.runner, scenario);
   if (outside.length > 0) {
     throw new Error(`${scenario.id} needs the ${outside.join(', ')} API, which runner ${options.runner.name}'s SDK doesn't ship (runners.json): outside its suite, not played`);
+  }
+  // The same rule for the route (scenario.ts, unroutedApis): an API that needs a session of its own
+  // is outside every runner's suite in a run behind a transaction pooler.
+  const unrouted = unroutedApis(scenario, options.route);
+  if (unrouted.length > 0) {
+    throw new Error(`${scenario.id} needs the ${unrouted.join(', ')} API, which needs a session of its own, and this run reaches the server through a transaction pooler (core contract, "Poll-only mode"): outside runner ${options.runner.name}'s suite here, not played`);
   }
   const awaitMs = options.awaitTimeoutMs ?? 30_000;
   const waitMs = (a: JsonObject): number => Math.min(num(a.timeout_ms) ?? awaitMs, options.waitCapMs ?? Number.POSITIVE_INFINITY);

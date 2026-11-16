@@ -278,7 +278,7 @@ function channelProblems(schema: JsonObject, scenarios: readonly Scenario[], run
     }
     // A runner has the API for a channel when it plays a scenario that uses it: not pending for its SDK.
     for (const runner of runners) {
-      const playing = scenarios.filter((s) => s.pending === undefined && plays(runner, s) && runner.pending?.[s.id] === undefined);
+      const playing = scenarios.filter((s) => s.pending === undefined && plays(runner, s, 'direct') && runner.pending?.[s.id] === undefined);
       const uses = playing.find((s) => through.some((f) => used.get(s.id)!.has(f)));
       if (uses !== undefined && !playing.some((s) => SENTINEL_SCENARIOS.includes(s.id) && exercises(s, channel))) {
         problems.push(`${runner.name} plays ${uses.id}, which hands its SDK a value through its ${channel}, but no values-stay-out scenario it plays hands it a sentinel there`);
@@ -394,7 +394,7 @@ function runnerProblems(runners: readonly RunnerSpec[], scenarios: readonly Scen
       if (s === undefined) problems.push(`runners.json: ${runner.name} lists ${id}, but there is no such scenario`);
       else if (s.pending !== undefined) problems.push(`runners.json: ${runner.name} lists ${id}, which is pending for every runner (${s.pending.waits_for})`);
       else if (missing.length > 0) problems.push(`runners.json: ${runner.name} lists ${id}, which needs the ${missing.join(', ')} API its SDK doesn't ship: outside its suite, neither pending nor known (ships_later names the version that brings it)`);
-      else if (!plays(runner, s)) problems.push(`runners.json: ${runner.name} lists ${id}, which is for a ${String(s.durationUnit)} API, and it doesn't play it (its duration_unit is ${runner.duration_unit ?? 'ms'})`);
+      else if (!plays(runner, s, 'direct')) problems.push(`runners.json: ${runner.name} lists ${id}, which is for a ${String(s.durationUnit)} API, and it doesn't play it (its duration_unit is ${runner.duration_unit ?? 'ms'})`);
     }
     // Round 9, item 4: every runner declares the unit its SDK's duration API takes.
     if (runner.duration_unit !== 'ms' && runner.duration_unit !== 's') problems.push(`runners.json: ${runner.name} declares no duration_unit (ms or s)`);

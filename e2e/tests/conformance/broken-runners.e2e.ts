@@ -5,7 +5,7 @@
 import { expect, test } from '../../fixtures/index.ts';
 import { compareGolden } from './harness/golden.ts';
 import { play } from './harness/play.ts';
-import { CATALOG_OPT_OUTS, loadRunners, loadScenarios, type RunnerSpec, unavailable } from './harness/scenario.ts';
+import { CATALOG_OPT_OUTS, currentRoute, loadRunners, loadScenarios, type RunnerSpec, unavailable, unroutedApis } from './harness/scenario.ts';
 
 const BROKEN: RunnerSpec = {
   name: 'broken',
@@ -205,6 +205,9 @@ for (const c of cases) {
   test(c.passes ? `conformance: the suite passes a runner that ${c.what}` : `conformance: the suite fails a runner that ${c.what}`, { timeout: 150_000 }, async ({ db, procs, network, clock, invariants }) => {
     const scenario = loadScenarios().find((s) => s.id === c.scenario);
     if (scenario === undefined) throw new Error(`no scenario ${c.scenario}`);
+    // Outside every runner's suite on this route (scenario.ts, unroutedApis): behind a transaction pooler.
+    const unrouted = unroutedApis(scenario);
+    test.skip(unrouted.length > 0, `${c.scenario} needs the ${unrouted.join(', ')} API, which needs a session of its own: not played on this route (${currentRoute()})`);
     const out = CATALOG_OPT_OUTS[scenario.id];
     if (out !== undefined) invariants.optOut(out.why, out.ids);
     if (c.corrupts !== undefined) invariants.optOut(`the broken runner ${c.what}, which the catalog flags too`, c.corrupts);
