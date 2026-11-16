@@ -3,16 +3,21 @@
 -- or 500 rows, history_move_out) left the rest in the live tables, pending, with its row in
 -- ripresa.history_moves naming its bucket. This job moves that rest into the bucket's twins, oldest
 -- first in each member's order, a task a batch, at most 500 rows (history_move_rows_max, the bound
--- inclusive) and 8 MiB (eight of history_members_out's 1 MiB steps) a batch, each batch under the
+-- inclusive) and 8 MiB (history_job_steps times history_move_bytes) a batch, each batch under the
 -- finished row's lock (FOR UPDATE SKIP LOCKED: Resume and the row-delete cursor take the same lock,
 -- so nothing is split), and clears history_pending and the task's history_moves row with the last.
+-- Every row the value profile accepts fits a batch on its own (final review A1): the largest is a
+-- wait result's, a child's 1 MiB result with the 64 KiB error an earlier attempt left (500_waits.sql);
+-- a row that doesn't fit what is left of a batch is the next batch's first. One bigger than a whole
+-- batch (none the profile accepts) raises 54000 for its task: reported in maintenance_errors and
+-- deferred with a backoff (rule d), while the job goes on with the other tasks.
 -- It never moves a task whose deletion has begun (deleting: the cursor deletes its rows wherever
 -- they are), which stays pending, its bucket pinned, until the cursor has deleted them. At READ
 -- COMMITTED only (P3): skipped, and the report says why, at the other levels. Its statements probe
 -- rows by key (rule g); 405_tick_promote.sql is the template. Nothing is quarantined: a task that
 -- raises is reported and deferred (rule d).
 
--- The most a batch moves: 8 MiB, as eight of the move's 1 MiB steps (history_move_bytes).
+-- The most a batch moves: 8 MiB, eight times a final transition's 1 MiB (history_move_bytes).
 create function ripresa.history_job_steps() returns int
 language sql immutable
 as $$ select 8 $$;
@@ -25,10 +30,9 @@ language plpgsql
 as $$
 declare
   v_f record;
-  v_rows int := ripresa.history_move_rows_max();
-  v_moved int := 0;
-  v_pending boolean := true;
-  v_step int := 0;
+  v_bytes bigint := ripresa.history_job_steps() * ripresa.history_move_bytes();
+  v_moved int;
+  v_pending boolean;
   v_out record;
 begin
   select f.id, f.bucket_at, f.history_pending, f.deleting into v_f from ripresa.finished as f where f.id = p_id;
@@ -36,17 +40,21 @@ begin
     return '{"moved": 0, "done": 0}';
   end if;
   -- The live history's deletes pass the retention guard by the move's marker, as the final
-  -- transition's do; never waiting on a row another transaction holds (rule c).
+  -- transition's do; never waiting on a row another transaction holds (rule c): a row held
+  -- elsewhere moves nothing, and the rest waits for a later batch.
   perform ripresa.history_moving(p_id, v_f.bucket_at), set_config('ripresa.move_nowait', 'on', true);
-  while v_pending and v_rows > 0 and v_step < ripresa.history_job_steps() loop
-    select o.o_moved, o.o_pending into v_out from ripresa.history_members_out(p_id, v_f.bucket_at, v_rows, ripresa.history_move_bytes()) as o;
-    v_step := v_step + 1;
-    v_moved := v_moved + v_out.o_moved;
-    v_rows := v_rows - v_out.o_moved;
-    v_pending := v_out.o_pending;
-    -- A row held elsewhere: nothing moved, the rest waits for a later batch.
-    exit when v_out.o_moved = 0;
-  end loop;
+  -- One move with the whole batch's bounds, so a row bigger than a final transition's 1 MiB moves
+  -- on its own (final review A1).
+  select o.o_moved, o.o_pending, o.o_over into v_out
+  from ripresa.history_members_out(p_id, v_f.bucket_at, ripresa.history_move_rows_max(), v_bytes) as o;
+  v_moved := v_out.o_moved;
+  v_pending := v_out.o_pending;
+  if v_moved = 0 and v_out.o_over is not null then
+    -- Never silent (rule 6): the caller's exception scope rolls the batch back and reports it.
+    raise exception using errcode = '54000',
+      message = format('history: task %s keeps %s, more than a batch of job 72 moves (%s bytes): its history stays pending',
+                       p_id, v_out.o_over, v_bytes);
+  end if;
   perform ripresa.history_moving(null, null), set_config('ripresa.move_nowait', '', true);
   if not v_pending then
     update ripresa.finished as f set history_pending = false where f.id = p_id;

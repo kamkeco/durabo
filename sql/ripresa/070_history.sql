@@ -597,7 +597,7 @@ begin
            (select r.s from r where r.n = 1)
     into v_n, v_b, v_had, v_first;
     if v_n = 0 and v_had > 0 and v_rows > 0 and v_first > p_bytes then
-      o_over := %7$L || ': a row of ' || v_first || ' bytes';
+      o_over := 'a ' || %7$L || ' row of ' || v_first || ' bytes';
     end if;$s$, v_m.size_column, v_live, v_keys, v_twin, v_cols, v_from, v_live)
       else format($s$
     with r as (select x.ctid as c from %2$s as x where x.task_id = p_id),
