@@ -29,7 +29,7 @@ from psycopg.types.json import Jsonb
 from psycopg_pool import AsyncConnectionPool, ConnectionPool
 
 from ._clock import REAL, Clock, pool_check, pool_check_sync
-from ._conn import Limits, connect_kwargs, log
+from ._conn import SESSION_SETTINGS, Limits, check_session, connect_kwargs, log
 from ._dberrors import call_async, call_sync
 from ._encryption import Codec, Encryption
 from ._errors import ResultTimeout, RipresaError, ValueProfileError
@@ -222,6 +222,19 @@ class App:
                 )
                 self._pool = pool
                 await pool.open(wait=True, timeout=30)
+                try:
+                    # What its sessions run with, whatever dropped the startup options (core
+                    # contract, section 6, item 2): checked once, before the first call.
+                    async with pool.connection() as own:
+                        await greet(own)
+                        cur = own.cursor(row_factory=dict_row)
+                        await cur.execute(SESSION_SETTINGS)
+                        limits = Limits.for_producer()
+                        check_session(await cur.fetchone(), limits, limits.statement_ms, "producer client")
+                except BaseException:
+                    self._pool = None
+                    await pool.close()
+                    raise
         return self._pool
 
     async def _rows(
@@ -388,6 +401,16 @@ class SyncApp:
                 check=pool_check_sync(self.app.clock),
             )
             pool.open(wait=True, timeout=30)
+            try:
+                with pool.connection() as own:  # as in App._get_pool
+                    greet_sync(own)
+                    cur = own.cursor(row_factory=dict_row)
+                    cur.execute(SESSION_SETTINGS)
+                    limits = Limits.for_producer()
+                    check_session(cur.fetchone(), limits, limits.statement_ms, "producer client")
+            except BaseException:
+                pool.close()
+                raise
             self._pool = pool
             _open_sync.add(self)  # closed at exit unless closed before (_close_at_exit)
         return self._pool

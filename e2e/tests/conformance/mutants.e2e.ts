@@ -7,13 +7,10 @@
 // process (e2e/workers/python/conformance_mutants.py). Both are switched on by
 // RIPRESA_CONFORMANCE_MUTANT.
 
-import { existsSync } from 'node:fs';
-import { join } from 'node:path';
-
 import { expect, test } from '../../fixtures/index.ts';
 import { judge } from './harness/known.ts';
 import { play } from './harness/play.ts';
-import { CATALOG_OPT_OUTS, loadRunners, loadScenarios, ROOT, type RunnerSpec } from './harness/scenario.ts';
+import { availableRunners, CATALOG_OPT_OUTS, loadScenarios, type RunnerSpec } from './harness/scenario.ts';
 
 interface Control {
   runner: string;
@@ -134,7 +131,7 @@ function mutated(spec: RunnerSpec, mode: string): RunnerSpec {
   return { ...spec, name: 'typescript-mutant', env, command: [node!, '--import=./e2e/tests/conformance/mutants/typescript.mjs', ...rest] };
 }
 
-const runners = new Map(loadRunners().filter((r) => r.requires === undefined || existsSync(join(ROOT, r.requires))).map((r) => [r.name, r]));
+const runners = new Map(availableRunners().map((r) => [r.name, r]));
 
 // The other half of B2: an entry whose discrepancy is gone fails. The reference runner, which has
 // none, judged with the TypeScript runner's entries for codec/size-bound, as a fixed SDK would be.
