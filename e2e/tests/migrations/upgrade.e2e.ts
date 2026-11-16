@@ -10,10 +10,13 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
+import pg from 'pg';
+
 import { expect, test } from '../../fixtures/index.ts';
 import { REPO_ROOT } from '../../fixtures/db.ts';
+import { sleep } from '../../support/wait.ts';
 import { DEMO } from './helpers.ts';
-import { engineChanged, ENGINE_PATHS, runUpgradeJob, upgradeFrom, upgradeRefusal } from './upgrade.ts';
+import { engineChanged, ENGINE_PATHS, MIGRATOR, runUpgradeJob, upgradeFrom, upgradeRefusal } from './upgrade.ts';
 
 const HEAVY = process.env.RIPRESA_E2E_HEAVY === '1';
 const LONG = HEAVY ? { workers: 2, warmMs: 30_000, mixedMs: 60_000, seed: 200_000 } : {};
@@ -83,6 +86,57 @@ test.describe('E17: the upgrade CI job', () => {
       drainMs: 20_000,
     });
     expect(failures.join('\n')).toMatch(/task\(s\) of the workload not final 20000 ms after the producer stopped/);
+  });
+
+  test('a step that waits most of its budget for a lock, holding none that blocks writes, and then holds its own briefly passes the job: the hold excludes the wait before it', { timeout: 300_000 }, async ({ procs }) => {
+    // The analytics reader makes DEMO's ALTER wait up to its lock_timeout (= the budget) now and then,
+    // and a hold timed as the whole message then counted that wait: 333 ms past 300 on 18.6
+    // (2026-11-16) for an ALTER that held its lock about 33 ms. Here the wait is made on purpose: the
+    // step queues on an advisory lock this test holds until the step has waited 175 ms, then holds an
+    // AccessExclusiveLock on a table of its own for 150 ms; its message takes over 300 ms.
+    const key = 20261116;
+    const { failures, stats } = await runUpgradeJob({
+      procs,
+      from: 'HEAD',
+      extra: [
+        { kind: 'tx', statement: 'create table ripresa.e17_side (id int)', locks: 'RowExclusiveLock', lock_budget_ms: 0, timeout_ms: 5_000 },
+        { kind: 'tx', statement: `select pg_advisory_xact_lock(${key}); alter table ripresa.e17_side add column late int; select pg_sleep(0.15)`, locks: 'AccessExclusiveLock', lock_budget_ms: 300, timeout_ms: 10_000 },
+      ],
+      warmMs: 1_000,
+      mixedMs: 1_000,
+      alongside: async (url) => {
+        const c = new pg.Client({ connectionString: url, application_name: 'e17-blocker' });
+        c.on('error', () => {});
+        await c.connect();
+        await c.query('select pg_advisory_lock($1)', [key]);
+        const released = (async () => {
+          try {
+            for (const deadline = Date.now() + 120_000; Date.now() < deadline; await sleep(5)) {
+              const ms = (await c.query<{ ms: number }>(
+                `select coalesce(max(1000 * extract(epoch from clock_timestamp() - l.waitstart)), 0)::float8 as ms
+                   from pg_catalog.pg_locks as l join pg_catalog.pg_stat_activity as a on a.pid = l.pid
+                  where a.application_name = $1 and l.locktype = 'advisory' and not l.granted and l.waitstart is not null`,
+                [MIGRATOR],
+              )).rows[0]!.ms;
+              if (ms >= 175) break;
+            }
+          } finally {
+            await c.query('select pg_advisory_unlock_all()').catch(() => {});
+            await c.end().catch(() => {});
+          }
+        })();
+        return () => released;
+      },
+    });
+    console.log(`upgrade job with a wait before the hold: ${JSON.stringify(stats)}`);
+    expect(failures).toEqual([]);
+    const holds = stats.holds as { step: string; messageMs: number; waitMs: number; holdMs: number }[];
+    const step = holds.at(-1)!;
+    expect(step.messageMs, 'the step waited before its hold, so its message took longer than its budget').toBeGreaterThan(300);
+    // The sampler's last sight of the wait, every 10 ms or so: below the 175 ms the blocker saw.
+    expect(step.waitMs).toBeGreaterThanOrEqual(100);
+    expect(step.holdMs).toBeGreaterThanOrEqual(150);
+    expect(step.holdMs).toBeLessThanOrEqual(300);
   });
 
   test('a step whose result depends on the data an install holds fails the job: the upgraded schema differs from a fresh install plus the same migration', { timeout: 300_000 }, async ({ procs }) => {

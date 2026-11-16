@@ -42,7 +42,7 @@ export const QUEUES = ['waits', 'kids'] as const;
 /** Tasks enqueued before the fleet starts on a queue no worker serves: the active set a step meets. */
 const IDLE_QUEUE = 'up_idle';
 /** The CLI's session, which holds the migration's locks: the sampler counts the waits behind it. */
-const MIGRATOR = 'ripresa-migrate';
+export const MIGRATOR = 'ripresa-migrate';
 /** lock_timeout's timer firing late, and the queued session waking, on a loaded machine (online.e2e.ts). */
 export const TIMER_SLACK_MS = 50;
 const FINAL = ['succeeded', 'failed', 'cancelled'];
@@ -297,6 +297,11 @@ export interface JobOptions {
   readonly everyMs?: number;
   /** Where to write the dry run's JSON (`ripresa migrate --dry-run --json`), the upgrade guide's input. */
   readonly dryRunFile?: string;
+  /**
+   * Started with the job's database URL just before the migration (a test's blocker); the function
+   * it resolves to is awaited once the migration has ended.
+   */
+  readonly alongside?: (url: string) => Promise<() => Promise<void>>;
 }
 
 interface Enqueue {
@@ -392,6 +397,11 @@ export async function runUpgradeJob(o: JobOptions): Promise<JobResult> {
       const planned = new Set<string>();
       const errors: string[] = [];
       let slowestWait = { ms: 0, query: '' };
+      // The migration session's own lock waits while it holds no lock that blocks writes, by wait
+      // (pid and waitstart): the step (from its message's migrate_done), the attempt (xact_start) and
+      // the longest it was seen waiting. A step's message is timed whole, so its hold is the message
+      // less these waits of its committed attempt.
+      const migratorWaits = new Map<string, { step: string; xact: number; ms: number }>();
       const loops: Promise<void>[] = [];
       try {
         await admin.query(FX_DDL);
@@ -450,6 +460,22 @@ export async function runUpgradeJob(o: JobOptions): Promise<JobResult> {
                   )
                 ).rows;
                 for (const r of rows) if (r.ms > slowestWait.ms) slowestWait = { ms: r.ms, query: r.query };
+                const own = (
+                  await c.query<{ id: string; step: string | null; xact: number; ms: number }>(
+                    `select l.pid || ':' || l.waitstart::text as id, (pg_catalog.regexp_match(a.query, $2))[1] || '.' || (pg_catalog.regexp_match(a.query, $2))[2] as step,
+                            extract(epoch from a.xact_start)::float8 as xact, (1000 * extract(epoch from clock_timestamp() - l.waitstart))::float8 as ms
+                       from pg_catalog.pg_locks as l join pg_catalog.pg_stat_activity as a on a.pid = l.pid
+                      where a.application_name = $1 and not l.granted and l.waitstart is not null
+                        and not exists (select 1 from pg_catalog.pg_locks as g where g.pid = l.pid and g.granted and g.locktype = 'relation'
+                                        and g.mode in ('ShareLock', 'ShareRowExclusiveLock', 'ExclusiveLock', 'AccessExclusiveLock'))`,
+                  [MIGRATOR, String.raw`migrate_done\((\d+), (\d+)\)`],
+                  )
+                ).rows;
+                for (const r of own) {
+                  if (r.step === null) continue;
+                  const seen = migratorWaits.get(r.id);
+                  if (seen === undefined || r.ms > seen.ms) migratorWaits.set(r.id, { step: r.step, xact: r.xact, ms: r.ms });
+                }
                 await sleep(10);
               }
             } finally {
@@ -480,9 +506,11 @@ export async function runUpgradeJob(o: JobOptions): Promise<JobResult> {
           }
         })();
         loops.push(reader);
+        const along = o.alongside === undefined ? undefined : await o.alongside(job.directUrl);
         const t0 = Date.now();
         const run = await cli(o.procs, job, ['migrate', '--json'], { env, timeoutMs: 600_000 });
         const t1 = Date.now();
+        await along?.();
         reading = false;
         await reader;
         stats.migrateMs = t1 - t0;
@@ -536,13 +564,27 @@ export async function runUpgradeJob(o: JobOptions): Promise<JobResult> {
         if (again.length > 0) failures.push(`effects run again in a later epoch without a lost lease: ${again.map((r) => `${r.effect} in ${r.epochs} epochs`).join(', ')}`);
 
         // Locks: each hold within its step's budget, and no wait behind the migration past the
-        // largest budget, plus the longest hold, plus the timer's lateness.
+        // largest budget, plus the longest hold, plus the timer's lateness. A hold is the committed
+        // attempt's message (statement, report and COMMIT) less the lock waits in it while the session
+        // held nothing that blocks writes (behind the analytics reader, up to lock_timeout = the
+        // budget): those block no enqueue. Each attempt that failed on lock_timeout or a deadlock
+        // waited a budget or more, so the sampler saw it; when it saw no more attempts than those,
+        // the committed one's waits are unknown and its whole message counts.
         const budgets = plan.filter((p) => p.lock_budget_ms !== null && p.lock_budget_ms > 0);
         let maxHold = 0;
+        const holds: { step: string; messageMs: number; waitMs: number; holdMs: number }[] = [];
         for (const p of budgets) {
-          const hold = Math.max(0, ...events.filter((e) => e.version === p.version && e.step === p.step && e.status === 'done').map((e) => e.message_ms ?? 0));
+          const key = `${p.version}.${p.step}`;
+          const mine = events.filter((e) => e.version === p.version && e.step === p.step);
+          const message = Math.max(0, ...mine.filter((e) => e.status === 'done').map((e) => e.message_ms ?? 0));
+          const failedWaiting = mine.filter((e) => e.status === '55P03' || e.status === '40P01').length;
+          const waits = [...migratorWaits.values()].filter((w) => w.step === key);
+          const attempts = [...new Set(waits.map((w) => w.xact))].sort((a, b) => a - b);
+          const wait = attempts.length > failedWaiting ? waits.filter((w) => w.xact === attempts.at(-1)).reduce((sum, w) => sum + w.ms, 0) : 0;
+          const hold = Math.max(0, message - wait);
+          holds.push({ step: key, messageMs: message, waitMs: wait, holdMs: hold });
           maxHold = Math.max(maxHold, hold);
-          if (hold > p.lock_budget_ms!) failures.push(`step ${p.version}.${p.step} held its ${p.locks} for ${hold.toFixed(0)} ms, past its lock budget of ${p.lock_budget_ms} ms`);
+          if (hold > p.lock_budget_ms!) failures.push(`step ${key} held its ${p.locks} for ${hold.toFixed(0)} ms, past its lock budget of ${p.lock_budget_ms} ms (its message took ${message.toFixed(0)} ms, ${wait.toFixed(0)} of them waiting for a lock while holding none that blocks writes)`);
         }
         const maxBudget = Math.max(0, ...budgets.map((p) => p.lock_budget_ms!));
         const during = enqueues.filter((e) => e.at >= t0 && e.at <= t1);
@@ -551,7 +593,7 @@ export async function runUpgradeJob(o: JobOptions): Promise<JobResult> {
         if (slowestEnqueue > bound) failures.push(`an enqueue waited ${slowestEnqueue.toFixed(0)} ms for its lock during the migration, past ${bound.toFixed(0)} ms (the largest lock budget ${maxBudget} ms, the longest hold ${maxHold.toFixed(0)} ms and ${TIMER_SLACK_MS} ms)`);
         if (slowestWait.ms > bound) failures.push(`a session waited ${slowestWait.ms.toFixed(0)} ms behind the migration's locks, past ${bound.toFixed(0)} ms: ${slowestWait.query}`);
         if (run.code === 0 && during.length === 0) failures.push('no enqueue ran while the migration did');
-        Object.assign(stats, { tasks: tasks.length, planned: planned.size, enqueues: enqueues.length, during: during.length, slowestEnqueue, slowestWait: slowestWait.ms, maxHold, maxBudget, steps: events.length });
+        Object.assign(stats, { tasks: tasks.length, planned: planned.size, enqueues: enqueues.length, during: during.length, slowestEnqueue, slowestWait: slowestWait.ms, maxHold, maxBudget, holds, steps: events.length });
 
         // Nothing left to run, and the schema a fresh install of HEAD plus the same migration has.
         if (run.code === 0) {
