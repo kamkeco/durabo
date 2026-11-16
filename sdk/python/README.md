@@ -377,9 +377,11 @@ wake_ups=True, listener_dsn=None, reconcile_schedules=True)`:
   passed with nothing claimed. A worker that gets its next task within it never arms between tasks,
   so producers that a fleet keeps up with notify nobody (each notifying commit takes PostgreSQL's
   cluster-wide NOTIFY lock), and a task enqueued meanwhile starts at one of those claims, within
-  about 12 ms. Its cost is those claims: up to about 100 a second per worker while it waits.
-  `arm_delay=0` arms at once. The poll interval stays as the safety poll, and what no notification
-  announces (a crashed worker's covered peers, a suppressed notification) waits for it. The
+  about 12 ms. Its cost is those claims: an idle worker claims about 100 times a second for up to
+  `arm_delay` after its last task, so at a steady load (a task at least every `arm_delay`) it polls
+  every 10 ms all the time. `arm_delay=0` arms at once. The poll interval stays as the safety
+  poll, and what no notification announces (a crashed worker's covered peers, a suppressed
+  notification) waits for it. The
   listener needs a direct or session-pooled connection: through a transaction pooler (PgBouncer in
   transaction mode, RDS Proxy, Supavisor), LISTEN and the arm's session locks don't work, so give
   `listener_dsn`, a connection string that reaches the server directly or through a session pooler,
