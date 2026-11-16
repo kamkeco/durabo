@@ -63,6 +63,25 @@ test('a wait that times out reports the time that really passed', async () => {
   expect(Number(reported)).toBeLessThanOrEqual(elapsed);
 });
 
+test('a wait never gives up before its deadline by the clock it reports, though a timer fires first', async () => {
+  // Node runs timers on the event loop's clock, which can trail Date.now(): S5's gate on PostgreSQL 18
+  // (2026-11-16) saw a stuck probe's 100 ms timer fire when Date.now() had moved 99 ms, and the wait
+  // report 99. Here the wall clock runs at half the timers' speed, so every timer fires early by it.
+  const realNow = Date.now;
+  const t0 = realNow();
+  Date.now = () => t0 + Math.floor((realNow() - t0) / 2);
+  let error: Error;
+  try {
+    error = await rejection(waitUntil(() => sleep(1_000).then(() => undefined), 'a slow probe', { timeoutMs: 100 }));
+  } finally {
+    Date.now = realNow;
+  }
+  const reported = /^timed out after (\d+) ms: a slow probe; the last probe was still running after (\d+) ms/.exec(error.message);
+  expect(reported, error.message).not.toBeNull();
+  expect(Number(reported![1])).toBeGreaterThanOrEqual(100);
+  expect(Number(reported![2])).toBeGreaterThanOrEqual(100);
+});
+
 test('a timed-out wait with a slow description reports the time the description took too', async () => {
   const started = Date.now();
   const error = await rejection(
