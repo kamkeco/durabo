@@ -152,16 +152,30 @@ end $$;
 -- Whether the owner-run maintainer is missing (B "The status function"; E17's decision 3): a
 -- bucket has been due for its detach for longer than a bucket's width, or the cap is reached while
 -- buckets the retention job emptied wait for a detach. history_status's "missing", and the scrape's
--- ripresa_maintainer_missing (905_metrics_read.sql). Two index probes of history_buckets.
+-- ripresa_maintainer_missing (905_metrics_read.sql).
+-- One pass over the rows tick records, history_buckets (at most the cap's attached and the detached
+-- ones awaiting their drop): the oldest due bucket's retired_at, the attached count and whether one
+-- is emptied. PL/pgSQL, so its plan is kept (history_attached, 440): a SQL function with subqueries
+-- is planned afresh on every call before PostgreSQL 18, and that planning read each of
+-- history_buckets' indexes' metapages, 16 buffers a scrape (the bench gate's metrics_buffers, S10's
+-- merge trial). The width, a probe of queues_retention, is read only when a bucket is due.
 create function ripresa.history_missing(p_now timestamptz) returns boolean
-language sql stable
+language plpgsql stable
 as $$
-  select coalesce((select b.retired_at from ripresa.history_buckets as b
-                   where b.state in ('retiring', 'emptied') and b.id > 0 order by b.id limit 1)
-                  < p_now - ripresa.history_width(), false)
-      or (ripresa.history_attached() >= ripresa.history_cap()
-          and exists (select 1 from ripresa.history_buckets as b where b.state = 'emptied' and b.id > 0))
-$$;
+declare
+  v_due timestamptz;
+  v_attached int;
+  v_emptied boolean;
+begin
+  select (array_agg(b.retired_at order by b.id) filter (where b.state in ('retiring', 'emptied')))[1],
+         count(*) filter (where b.state <> 'detached'), coalesce(bool_or(b.state = 'emptied'), false)
+    into v_due, v_attached, v_emptied
+  from ripresa.history_buckets as b where b.id > 0;
+  if v_emptied and v_attached >= ripresa.history_cap() then
+    return true;
+  end if;
+  return v_due is not null and v_due < p_now - ripresa.history_width();
+end $$;
 
 -- The history layout's status for operators (observer and administrator; B "The status function";
 -- E18 exports it as ripresa_maintainer_missing): {
