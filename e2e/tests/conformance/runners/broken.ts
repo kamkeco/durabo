@@ -47,6 +47,13 @@ const defects: Record<string, new () => SqlRunner> = {
       return super.fail(...args);
     }
   },
+  /** With wake-ups on, waits for a notification alone, with no safety poll (T26): a lost one strands the task. */
+  'no-safety-poll': class extends SqlRunner {
+    override async waitForWork(): Promise<number> {
+      this.options = { ...this.options, poll_ms: 3_600_000 };
+      return super.waitForWork();
+    }
+  },
   /** Treats every stored sleep as over when replaying it, whatever its wake time (T11). */
   'sleep-always-over': class extends SqlRunner {
     override sleepOver(): boolean {

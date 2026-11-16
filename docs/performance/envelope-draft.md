@@ -274,6 +274,128 @@ and 21%. K = 4 at 125/s, where 1.2% notify, measured −21%.
 The fix is on the worker's side: a worker that lingers before it arms notifies only when it has
 really gone idle. That's S5b, together with a re-anchored smoke bound.
 
+**With the arm delay (S5b, 2026-11-16, indicative).** The Python worker's `arm_delay` (0.25 s by
+default): after its last task an idle worker claims again about every 10 ms (jittered 0.8 to 1.2)
+and arms only once the delay has passed with nothing claimed. The same script, adapted: it also
+counts the workers' claims and `wake_arm` calls a second (inside the worker processes) and the
+server's CPU (the postmaster and its backends), and plays **16 rounds of 4 s** per point instead of
+6 of 3 s. S5's paired ranges ran from −26% to 56%, so the median of 6 pairs moved by tens of points
+between runs; 16 pairs give the median a distribution-free 95% interval (the 4th to the 13th of
+them), shown in parentheses. Before is eb9e60e1's SDK, after is this branch's, at the same settings,
+the same day.
+
+| point | commits that notify, on: before / after | call-time cost, before | after | enqueue-to-start p50 / p99, on: before | after | claims a second, on (off): before | after | server CPU, on: before / after |
+|---|---|---|---|---|---|---|---|---|
+| K = 16, 50/s | 58.4% / 4.0% | 25.1% (2.9% to 44.4%) | 3.4% (−8.9% to 23.6%) | 3.8 / 17.9 ms | 3.3 / 25.9 ms | 3,417 (483) | 1,833 (1,361) | 2.87 / 2.23 cores |
+| K = 4, 50/s | 14.4% / 0.4% | 6.4% (−6.8% to 10.9%) | 0.8% (−5.9% to 6.8%) | 4.3 / 118 ms | 4.2 / 18.1 ms | 601 (315) | 645 (557) | 1.71 / 1.79 |
+| K = 16, 125/s | 1.5% / 0.4% | 15.0% (−19.5% to 40.1%) | 13.4% (−4.6% to 17.7%) | 5.6 / 58.5 ms | 12.0 / 82.3 ms | 895 (739) | 1,133 (1,120) | 3.99 / 4.27 |
+| K = 4, 125/s | 0.8% / 0.2% | −2.9% (−16.9% to 6.9%) | −2.7% (−13.0% to 4.7%) | 5.5 / 504 ms | 13.8 / 2,375 ms | 548 (456) | 617 (313) | 3.39 / 4.16 |
+| K = 8, full speed | 0.3% / 0.3% | 10.4% (0.0% to 21.7%) | 9.2% (1.0% to 16.4%) | 66 / 523 ms | 25 / 276 ms | 435 (348) | 507 (319) | 4.95 / 4.68 |
+
+Throughput held at every paced point, before and after (within 0.4%); at full speed it fell 12.5%
+before and 7.7% after with the switch on (1,497 to 1,310 and 1,309 to 1,208 tasks/s). The after run's
+machine was slower overall: with the switch off the producers' mean call took 3.04 ms before and 5.17
+ms after at K = 4 and 125/s, and the workers fell behind there (a backlog of up to 2,085 at the
+producers' stop against 131), so its p99s are queueing, not the delay.
+
+A calibration before it (8 rounds of 3 s, K = 16 at 50/s): a 0.1 s delay still let 17.7% of commits
+notify; 0.25 s, 4.4%; 0.5 s, 2.5%. Claiming every 5 ms instead of 10 cost 40% more claims (2,638
+against 1,891 a second) and moved the p99 within noise (21.4 against 22.6 ms); every 20 ms, 29% fewer
+claims, a p99 of 20.5 ms, and a call-time cost of 20.5%, where 8 pairs can't tell it from 10 ms's 9.4%.
+
+**What it does in the realistic worst case** (K = 16 at 400 tasks/s): the share of commits that
+notify falls from 58% to 4%, and the producers' call-time cost from 25.1% to 3.4% (median of 16 pairs;
+its interval, −8.9% to 23.6%, still includes 10%). The workers' claims fall too, from 3,417 to 1,833
+a second, and the server's CPU from 2.87 to 2.23 cores, since a notified sentinel no longer wakes, claims
+and arms for each task. With the switch off, which is how the delay is paid for when no wake-up would
+come anyway, the claims rise from 483 to 1,361 a second (2.08 against 1.89 cores). Each idle worker
+claims about 100 times a second for at most 0.25 s after its last task; at a load where every worker's
+tasks come just under 0.25 s apart it claims that often all the time.
+
+**Its latency.** A task enqueued during the delay waits for the next claim: at most 12 ms plus the
+claim's round trip. On this machine that round trip is the problem: the producers' own enqueue call
+has a p99 of 13 to 29 ms here, so the delay's p99 at K = 16 and 50/s, 25.9 ms, is over E07's 20 ms,
+where the notified path measured 17.9 ms before. The p50 is the same (3.3 against 3.8 ms). Whether
+the delay fits the budget is for the reference environment, where a claim's round trip is about a
+millisecond.
+
+**Against a poll-only fleet (S5b, 2026-11-16, indicative).** The switch-off side above still pays the
+delay's claims, which a fleet without push wake-ups never makes, so it flatters the cost. A second
+script plays three fleets in the same run, each started and stopped for its own phase and drained
+after it, in the six orders in turn: **A**, the shipped worker (`arm_delay` 0.25 s), notifications on;
+**B**, the same worker, notifications off engine-side; **C**, a poll-only worker (`wake_ups=False`, the
+same K and `poll_interval`), notifications on. 8 producers at 50/s each, 16 rounds of 4 s, :55442 with
+fsync on. Costs are paired medians of the producers' mean enqueue call time (1 − the baseline's over
+the fleet's), with their 95% intervals; throughput held in every pair (median 0.0%, every interval
+within ±0.1%).
+
+| pair | K = 16 | K = 4 |
+|---|---|---|
+| A against C: push wake-ups as shipped | **20.2% (3.6% to 41.1%)** | 6.9% (0.1% to 18.9%) |
+| A against B: the NOTIFY side | 27.9% (10.6% to 34.2%) | 7.3% (−14.7% to 14.0%) |
+| B against C: the delay's polling | −4.9% (−30.0% to 19.7%) | 1.9% (−16.6% to 22.8%) |
+
+| fleet | commits that notify | mean call | enqueue-to-start p50 / p99 | claims a second | `wake_arm` a second | server CPU |
+|---|---|---|---|---|---|---|
+| A, K = 16 | 3.3% | 4.71 ms | 4.2 / 61.3 ms | 1,593 | 17 | 2.48 cores |
+| B, K = 16 | 0 | 3.18 ms | 3.8 / 66.7 ms | 1,340 | 2 | 2.31 |
+| C, K = 16 | 0 | 3.54 ms | 7.9 / 115 ms | 160 | 0 | 2.36 |
+| A, K = 4 | 0.5% | 3.49 ms | 4.0 / 19.9 ms | 666 | 0 | 1.81 |
+| B, K = 4 | 0 | 3.41 ms | 4.3 / 383 ms | 566 | 0 | 1.75 |
+| C, K = 4 | 0 | 3.30 ms | 9.6 / 590 ms | 117 | 0 | 1.82 |
+
+At K = 16 push wake-ups as shipped cost 10% or more of the call time on this machine, and it isn't
+the delay's polling: B against C is within noise either way, while 1,180 more claims a second cost
+the server no measurable CPU. It's what an armed fleet does. A's workers still call `wake_arm` 17
+times a second (B's, 2), and a notification wakes every covered worker on the shard to claim (A makes
+250 more claims a second than B). Phases that start their fleet fresh also open armed, since a worker
+arms at once before its first task; the earlier run, whose fleet stayed up, measured the NOTIFY side
+at 3.4%. The per-round means spread widely (C alone from 2.66 to 15.9 ms at K = 16), so this is
+indicative. The poll-only fleet's p99 is its safety poll's.
+
+**Warmed (S5b, 2026-11-16, indicative; the median decides).** The run above opened each window on a
+fresh fleet. A third script (`wake_cost4.py`, scratch) keeps the 8 producers at 50/s each running
+without a pause and opens every 4 s window only after its fleet has been under that load for 3 s. A
+and B are one fleet with the engine's switch toggled; C, the poll-only fleet, runs on a queue of
+another shard. At K = 16 two fleets of 16 workers passed `max_connections` 200, so there the A and B
+fleet stopped for each C phase and started again after it (still warmed 3 s). Recorded per call: its
+start and duration; per window: the plain listener's NOTIFYs, every `wake_arm` call, and the machine's
+busy CPU from `/proc/stat` against the measured processes'. AC power throughout; :55442, fsync on.
+
+| pair | K = 16 | K = 4 |
+|---|---|---|
+| A against C: push wake-ups as shipped | **−21.5% (−39.5% to −5.1%)** | 2.2% (−25.2% to 21.1%) |
+| A against B: the NOTIFY side | 2.3% (−19.4% to 13.1%) | −7.2% (−24.5% to 26.8%) |
+| B against C: the delay's polling | −20.2% (−29.7% to 2.5%) | 0.7% (−28.8% to 13.5%) |
+
+| fleet | commits that notify | mean call | enqueue-to-start p50 / p99 | claims a second | `wake_arm` a second | server CPU |
+|---|---|---|---|---|---|---|
+| A, K = 16 | 4.7% | 3.48 ms | 3.5 / 21.9 ms | 1,904 | 15.1 | 2.27 cores |
+| B, K = 16 | 0 | 3.63 ms | 3.9 / 54.2 ms | 1,490 | 2.1 | 2.21 |
+| C, K = 16 | 0 | 4.28 ms | 10.1 / 309 ms | 147 | 0 | 2.10 |
+| A, K = 4 | 0.0% | 3.51 ms | 4.0 / 14.9 ms | 668 | 0 | 1.92 |
+| B, K = 4 | 0 | 3.47 ms | 4.1 / 15.8 ms | 674 | 0 | 1.90 |
+| C, K = 4 | 0 | 3.54 ms | 9.2 / 220 ms | 118 | 0 | 1.92 |
+
+Throughput held in every pair (medians within ±0.2%). Warmed, push wake-ups as shipped cost less than
+10% of the call time at both points: at K = 16 the shipped fleet's enqueues were faster than the
+poll-only fleet's in 13 of 16 rounds (round means 3.0 to 4.2 ms against 3.8 to 4.7 ms in the 12 rounds
+with at most 2.4 cores busy outside); why isn't established. The 20.2% above came from the fresh
+phases. Where A's extra call time sits against B: in the calls that overlap a `wake_arm` call, 4.3% of
+them, 4.0 ms over B's round mean each (2.9 ms when a NOTIFY arrived too), where A's other calls are
+1.7 ms under it and those near a NOTIFY alone 0.9 ms under it; and spread over the window's seconds
+(31%, 20%, 15% and 33% of it), not at its start. The same run with the fleets side by side (A and B never stopped) measured A against
+B at 4.7% (−10.3% to 16.2%), 69% of the excess in calls overlapping a `wake_arm` call. The machine was
+busy outside the measured processes with 1.0 to 4.8 cores per window (the desktop and other agents),
+and three rounds at K = 16 with 3.5 cores or more outside carry the widest swings (B's mean 13 to 15
+ms), so the intervals still span 0%: the reference environment publishes the figure.
+
+At low traffic the arming cost shows. With 8 producers at 1/s each and K = 16 (6 rounds of 8 s), two
+NOTIFYs reach the plain listener per enqueue, and a notification wakes every covered worker; the
+ones whose claim finds nothing arm again at once: 197 `wake_arm` calls (about 25 per task) and 443
+claims a second for 8 tasks (B: 1.1 and 121; C: 0 and 23). A against C is 15.0% (−6.3% to 24.2%) of a 4.6 ms
+call, all of it in the calls that overlap a NOTIFY and a `wake_arm` call.
+
 ## What runs out first
 
 In the order this machine hit them:
@@ -309,6 +431,14 @@ In the order this machine hit them:
   are in `research/`), for E16's comparison.
 - Wake-up latency once E07 merges (`bench/wake.py`), with wake arming's cost on
   `enqueue_many(1000)` and on one shard under contention.
+- Enqueue-to-start p99 with the default `arm_delay` (0.25 s, claims about every 10 ms) in the
+  arming regime: SDK workers that outpace their producers (K = 16 at 50/s per producer, 8
+  producers). This machine's 25.9 ms tracks its round trips, not the delay (S5b). If it misses the
+  20 ms budget there, first shorten the in-delay claim interval, then build the coalescing notifier.
+- The cost of push wake-ups as shipped against a poll-only fleet, warmed, in the same regime (K = 16
+  and K = 4): this machine's medians are under 10% (−21.5% and 2.2%), but K = 4's interval reaches
+  past 10% and its round means swing with the load outside the measured processes, so the reference
+  environment publishes the figure (S5b).
 - The rest of E16's list, not built yet: retention cost at scale, payload sizes, many queues, hot
   keys, and bloat under long-running snapshots.
 - The CI gate's first run on GitHub's PostgreSQL 17 service: if its buffer counts differ from the

@@ -1,0 +1,35 @@
+{
+  "$schema": "../../schema/scenario.schema.json",
+  "format": 1,
+  "id": "notify/lost-wake-up",
+  "title": "a wake-up notification lost on its way to an armed, idle worker costs only latency: the safety poll claims the task, which runs once",
+  "description": "T26 (ADR 0004; contract, \"Notifications (E07)\"). The runner runs with its SDK's listener on and a 3 s safety poll. Once it has armed its queue's shard (wake_arm answered) and sleeps, every notification on a wake channel is dropped at its fault proxy, health pings left alone. The suite enqueues t1, whose commit notifies the armed shard; the notification is dropped. Nothing else wakes the worker, yet its safety poll claims t1 and it succeeds with one attempt and its step's effect once: losing a notification changes only when the task starts.",
+  "guarantees": ["T26"],
+  "needs": ["wake_ups"],
+  "queues": { "q": {} },
+  "worker": { "wake_ups": true, "poll_ms": 3000 },
+  "handlers": {
+    "job": [
+      { "op": "step", "name": "work", "returns": { "done": true } },
+      { "op": "complete", "echo": "steps" }
+    ]
+  },
+  "tasks": { "t1": { "queue": "q", "task": "job", "payload": { "order": 7 } } },
+  "script": [
+    { "do": "start", "runner": "A" },
+    { "do": "await_call", "runner": "A", "call": "wake_arm" },
+    { "do": "drop_notifications", "runner": "A" },
+    { "do": "enqueue", "task": "t1", "via": "suite" },
+    { "do": "await_dropped", "runner": "A", "count": 1 },
+    { "do": "await_state", "task": "t1", "state": "succeeded" }
+  ],
+  "expect": {
+    "t1": {
+      "state": "succeeded",
+      "epoch": 1,
+      "result": { "work": { "done": true } },
+      "attempts": ["succeeded"],
+      "effects": { "work": 1 }
+    }
+  }
+}

@@ -48,6 +48,6 @@ test.describe('python sdk: numeric arguments at their edges', () => {
     }
     const rounded = cases.filter((c) => c.got.startsWith('ok:')).map((c) => `${c.where} ${c.field}`);
     expect(rounded).toEqual(expect.arrayContaining(['Context timeout', 'SyncContext timeout', 'Context duration', 'SyncContext duration', 'Task.item retry.delay', 'Task.item deadlines.run']));
-    expect(cases).toHaveLength(364);
+    expect(cases).toHaveLength(370); // 364, and the worker's arm_delay since S5b
   });
 });

@@ -5,13 +5,14 @@
 import { expect, test } from '../../fixtures/index.ts';
 import { compareGolden } from './harness/golden.ts';
 import { play } from './harness/play.ts';
-import { CATALOG_OPT_OUTS, loadRunners, loadScenarios, type RunnerSpec, unavailable } from './harness/scenario.ts';
+import { CATALOG_OPT_OUTS, currentRoute, loadRunners, loadScenarios, type RunnerSpec, unavailable, unroutedApis } from './harness/scenario.ts';
 
 const BROKEN: RunnerSpec = {
   name: 'broken',
   description: 'the SQL reference runner with one defect, named by its argument',
   command: ['node', 'e2e/tests/conformance/runners/broken.ts'],
   reference: false,
+  ships: ['agents', 'wake_ups'], // the SQL reference runner's
 };
 /**
  * The TypeScript SDK's runner, misconfigured by its argument (CONFIG_DEFECTS in its conformance.ts):
@@ -33,6 +34,7 @@ const cases: Array<{ defect: string; what: string; scenario: string; reads?: Reg
   { defect: 'rerun-step', what: 'runs a step again after its checkpoint', scenario: 'recovery/kill-after-checkpoint', reads: /step reserve ran 2 time\(s\), expected 1/ },
   { defect: 'reorder-steps', what: 'reorders steps', scenario: 'lifecycle/two-steps', reads: /t1: checkpoints is/ },
   { defect: 'always-retryable', what: 'reports non-retryable errors as retryable', scenario: 'retries/non-retryable', reads: /is scheduled, not failed/, timesOut: true },
+  { defect: 'no-safety-poll', what: 'waits for a wake-up notification alone, with no safety poll (T26)', scenario: 'notify/lost-wake-up', reads: /is ready, not succeeded/, timesOut: true },
   { defect: 'no-release', what: 'keeps running tasks claimed on shutdown', scenario: 'shutdown/release-running-task', reads: /is running, not ready/, timesOut: true },
   { defect: 'double-complete', what: 'completes an attempt twice', scenario: 'lifecycle/two-steps', reads: /complete sent for t1@1 after the runner was told the attempt had ended/ },
   {
@@ -203,6 +205,9 @@ for (const c of cases) {
   test(c.passes ? `conformance: the suite passes a runner that ${c.what}` : `conformance: the suite fails a runner that ${c.what}`, { timeout: 150_000 }, async ({ db, procs, network, clock, invariants }) => {
     const scenario = loadScenarios().find((s) => s.id === c.scenario);
     if (scenario === undefined) throw new Error(`no scenario ${c.scenario}`);
+    // Outside every runner's suite on this route (scenario.ts, unroutedApis): behind a transaction pooler.
+    const unrouted = unroutedApis(scenario);
+    test.skip(unrouted.length > 0, `${c.scenario} needs the ${unrouted.join(', ')} API, which needs a session of its own: not played on this route (${currentRoute()})`);
     const out = CATALOG_OPT_OUTS[scenario.id];
     if (out !== undefined) invariants.optOut(out.why, out.ids);
     if (c.corrupts !== undefined) invariants.optOut(`the broken runner ${c.what}, which the catalog flags too`, c.corrupts);

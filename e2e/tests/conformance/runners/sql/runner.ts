@@ -15,8 +15,8 @@ import {
   Protocol, setDurationUnit, type StartCommand, ValueProfileError, type WorkerOptions, untilContinuedOrAborted } from '../protocol.ts';
 
 const SUPPORTS = ['step', 'group', 'sleep', 'complete', 'fail', 'block', 'keep_going', 'transaction', 'spawn', 'send', 'receive', 'wait', 'continue_as_new', 'patch',
-          // The APIs beyond the core it ships (runners.json `ships`): E22's budgets.
-          'agents'];
+          // The APIs beyond the core it ships (runners.json `ships`): E22's budgets, E07's listener (T26).
+          'agents', 'wake_ups'];
 const RAW = (text: string): string => text;
 // jsonb, json and timestamptz arrive as the text PostgreSQL sent; bigints as decimal text.
 pg.types.setTypeParser(3802, RAW);
@@ -482,6 +482,7 @@ export class SqlRunner {
     await this.pool.query('select ripresa_v1.register_worker($1, $2)', [this.workerId, JSON.stringify({
       queues: this.options.queues, capabilities: this.capabilities(), sdk: 'ripresa-sql-reference', pid: process.pid,
     })]);
+    if (this.options.wake_ups === true) await this.listen(command.database_url);
     this.#loops = [this.claimLoop(), this.tickLoop(), this.renewLoop()];
     this.protocol.emit({ event: 'ready', runner: 'sql', protocol: PROTOCOL, supports: SUPPORTS });
   }
@@ -569,12 +570,68 @@ export class SqlRunner {
       // Rows with more = true: the claim gave up on heads others held, so claim again at once for
       // the slots still free (contract section 6, item 3). This runner does after any claim that got work.
       if (tasks.some((r) => r.more)) return 0;
-      return tasks.length > 0 ? 0 : this.options.poll_ms;
+      if (tasks.length > 0) return 0;
+      return this.#listener === undefined ? this.options.poll_ms : await this.waitForWork();
     });
   }
 
   /** The give-up backoff's current delay in ms: 0 until a claim gives up. */
   #giveUp = 0;
+
+  // E07's listener, with wake_ups on (contract, "Notifications (E07)", the listener; T26): a session
+  // of its own that LISTENs on its queues' wake channels and arms them when a claim finds nothing.
+  #listener: pg.Client | undefined;
+  #channels: string[] = [];
+  /** Set by a notification on a wake channel; cleared before each arm, so one between arm and sleep isn't missed. */
+  #notified = false;
+  #wake: (() => void) | undefined;
+
+  async listen(url: string): Promise<void> {
+    const listener = new pg.Client({ connectionString: url, keepAlive: true });
+    listener.on('error', (error) => process.stderr.write(`listener lost: ${error.message}\n`));
+    listener.on('notification', (n) => {
+      if (!n.channel.startsWith('ripresa_wake_')) return;
+      this.#notified = true;
+      this.#wake?.();
+    });
+    await listener.connect();
+    const { rows } = await listener.query<{ channel: string }>('select channel from ripresa_v1.queue_channels($1::text[])', [this.options.queues]);
+    this.#channels = [...new Set(rows.map((r) => r.channel))];
+    for (const channel of this.#channels) {
+      if (!/^ripresa_wake_[0-9]{1,2}$/.test(channel)) throw new Error(`queue_channels answered ${channel}, no wake channel`);
+      await listener.query(`listen ${channel}`); // lowercase: no quoting
+    }
+    this.#listener = listener;
+  }
+
+  /**
+   * With nothing claimed: arm the queues' shards (wake_arm) and, when every one is armed or covered,
+   * sleep until a notification or the safety poll (poll_ms), then give the keys up (wake_release)
+   * before claiming again; `work` claims at once, `locked` and `retry` after a short back-off. A
+   * dropped notification costs only the safety poll's latency. Returns the claim loop's pause.
+   */
+  async waitForWork(): Promise<number> {
+    const listener = this.#listener!;
+    const work = JSON.stringify(this.options.queues.map((queue) => ({ queue, capabilities: this.capabilities() })));
+    this.#notified = false;
+    const { rows } = await listener.query<{ channel: string; key: string | null; state: string }>(
+      'select channel, key, state from ripresa_v1.wake_arm($1::text[], $2::jsonb)', [this.#channels, work]);
+    const armed = rows.filter((r) => r.key === 'arm').map((r) => r.channel);
+    const covered = rows.filter((r) => r.key === 'cover').map((r) => r.channel);
+    const asleep = rows.length > 0 && rows.every((r) => r.state === 'armed' || r.state === 'covered');
+    if (asleep && !this.#notified && !this.stopping) {
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, this.options.poll_ms);
+        this.#wake = () => {
+          clearTimeout(timer);
+          resolve();
+        };
+      });
+    }
+    this.#wake = undefined;
+    if (armed.length + covered.length > 0) await listener.query('select * from ripresa_v1.wake_release($1::text[], $2::text[])', [armed, covered]);
+    return asleep || rows.some((r) => r.state === 'work') ? 0 : 10;
+  }
 
   // Step 3: tick at least once a second, busy or not, so expired leases get reaped.
   async tickLoop(): Promise<void> {
@@ -1793,7 +1850,9 @@ export class SqlRunner {
     const deadline = Date.now() + this.options.shutdown_grace_ms;
     while (this.running.size > 0 && Date.now() < deadline) await new Promise((r) => setTimeout(r, 20));
     for (const r of this.running.values()) r.abort.abort(new Stop('released'));
+    this.#wake?.(); // a claim loop asleep on its listener goes on, sees stopping and ends
     await Promise.all(this.#loops);
+    if (this.#listener !== undefined) await Promise.race([this.#listener.end(), new Promise((r) => setTimeout(r, 1000))]);
     await this.pool.end();
     // A renewal still unanswered (a proxy holding it) doesn't hold up the exit.
     await Promise.race([this.renewer.end(), new Promise((r) => setTimeout(r, 1000))]);
