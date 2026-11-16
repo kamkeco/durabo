@@ -152,7 +152,7 @@ const ALLOW = {
   'ripresa.history_compile()': {
     why: "the move's seven static functions rewritten for the members and columns there are (sql/ripresa/070_history.sql)",
     templates: [
-      ['create or replace function ripresa.history_members_out(p_id uuid, p_bucket_at timestamptz, p_rows int, out o_moved int, out o_pending boolean) language plpgsql as %L', 'v_body text'],
+      ['create or replace function ripresa.history_members_out(p_id uuid, p_bucket_at timestamptz, p_rows int, p_bytes bigint, out o_moved int, out o_pending boolean, out o_over text) language plpgsql set enable_seqscan = off set enable_bitmapscan = off set enable_sort = off as %L', 'v_body text'],
       ['create or replace function ripresa.history_members_count(p_id uuid, p_limit int) returns int language plpgsql as %L', 'v_body text'],
       // E22's heads (a tick job's admission of a held unit: history_move_writes), one probe each.
       ['create or replace function ripresa.history_heads_count(p_id uuid) returns int language plpgsql as %L', 'v_body text'],

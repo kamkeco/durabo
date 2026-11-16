@@ -39,7 +39,7 @@ begin
   -- transition's do; never waiting on a row another transaction holds (rule c).
   perform ripresa.history_moving(p_id, v_f.bucket_at), set_config('ripresa.move_nowait', 'on', true);
   while v_pending and v_rows > 0 and v_step < ripresa.history_job_steps() loop
-    select o.o_moved, o.o_pending into v_out from ripresa.history_members_out(p_id, v_f.bucket_at, v_rows) as o;
+    select o.o_moved, o.o_pending into v_out from ripresa.history_members_out(p_id, v_f.bucket_at, v_rows, ripresa.history_move_bytes()) as o;
     v_step := v_step + 1;
     v_moved := v_moved + v_out.o_moved;
     v_rows := v_rows - v_out.o_moved;

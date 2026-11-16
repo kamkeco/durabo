@@ -456,15 +456,25 @@ create function ripresa.history_move_rows_max() returns int language sql immutab
 -- their signatures and privileges (the lock-down's: no role may call them).
 
 -- A final task's members out of the live tables into bucket_at's partitions, members in order
--- (heads whole, then rows oldest first while the rows moved total at most history_move_bytes and
--- p_rows, history_move_rows_max or less in a tick job's batch: history_move_out); once a member
--- leaves rows, the later ones stay whole in the live tables (job 72 moves them in the same order),
--- so nothing moves ahead of what it belongs to. o_moved: the rows it moved; o_pending: whether any
--- history stays pending. A member with no rows costs its statement's one index probe: nothing is
--- deleted or inserted, and no partition is opened.
-create function ripresa.history_members_out(p_id uuid, p_bucket_at timestamptz, p_rows int,
-  out o_moved int, out o_pending boolean)
+-- (heads whole, then rows oldest first while the rows moved total at most p_bytes and p_rows: a
+-- final transition's history_move_bytes and history_move_rows_max or less in a tick job's batch,
+-- history_move_out; job 72's batch, history_job_rows); once a member leaves rows, the later ones
+-- stay whole in the live tables (job 72 moves them in the same order), so nothing moves ahead of
+-- what it belongs to. A rows member is read in its order only as far as the rows left plus one, the
+-- probe past what moves that tells whether any is left (final review A3: never the whole member).
+-- o_moved: the rows it moved; o_pending: whether any history stays pending; o_over: when the
+-- first row a member has left is bigger than p_bytes alone, so no call with that budget moves it,
+-- the member and the row's size (job 72 reports it: a row the value profile accepts is at most
+-- 1 MiB and 64 KiB, final review A1). A member with no rows costs its statement's one index probe:
+-- nothing is deleted or inserted, and no partition is opened. Its reads walk each member's primary
+-- key, in its order, whatever the statistics (rule g): a final transition runs outside tick's
+-- settings, and a table not yet analyzed would otherwise be sorted whole for the prefix.
+create function ripresa.history_members_out(p_id uuid, p_bucket_at timestamptz, p_rows int, p_bytes bigint,
+  out o_moved int, out o_pending boolean, out o_over text)
 language plpgsql
+set enable_seqscan = off
+set enable_bitmapscan = off
+set enable_sort = off
 as $$ begin o_moved := 0; o_pending := false; end $$;
 
 -- How many live history rows task p_id has over every member, counted up to p_limit: one probe of
@@ -566,20 +576,35 @@ begin
       v_pending := true;
     end if;
   end if;
-  if not v_pending then
-    with r as (select x.ctid as c, sum(x.%1$I) over w as s, row_number() over w as n
-               from %2$s as x where x.task_id = p_id window w as (order by %3$s)),
-         m as (delete from %2$s as l using r where l.ctid = r.c%4$s returning l.*),
-         i as (insert into %5$s (%6$s, bucket_at) select %7$s, p_bucket_at from m returning %1$I as z)
-    select (select count(*) from i)::int, (select coalesce(sum(i.z), 0) from i)::bigint, (select count(*) from r)::int
-    into v_n, v_b, v_had;
+  if not v_pending then%4$s
     v_bytes := v_bytes - v_b;
     v_rows := v_rows - v_n;
     v_pending := v_had > v_n;
   end if;$b$,
       v_m.size_column, v_live, v_keys,
-      case when v_m.kind = 'rows' then ' and r.s <= v_bytes and r.n <= v_rows' else '' end,
-      v_twin, v_cols, v_from);
+      -- A head moves whole (at most 18 rows a task). A rows member is read in its order, before the
+      -- window, only as far as the rows left plus one (final review A3): what may move and the one
+      -- probe past it, which says whether any is left; its first row's size is the running sum
+      -- there, for o_over.
+      case when v_m.kind = 'rows' then format($s$
+    with r as (select x.ctid as c, sum(x.%1$I) over w as s, row_number() over w as n
+               from %2$s as x where x.task_id = p_id
+               window w as (order by %3$s rows between unbounded preceding and current row)
+               order by %3$s limit v_rows + 1),
+         m as (delete from %2$s as l using r where l.ctid = r.c and r.s <= v_bytes and r.n <= v_rows returning l.*),
+         i as (insert into %4$s (%5$s, bucket_at) select %6$s, p_bucket_at from m returning %1$I as z)
+    select (select count(*) from i)::int, (select coalesce(sum(i.z), 0) from i)::bigint, (select count(*) from r)::int,
+           (select r.s from r where r.n = 1)
+    into v_n, v_b, v_had, v_first;
+    if v_n = 0 and v_had > 0 and v_rows > 0 and v_first > p_bytes then
+      o_over := %7$L || ': a row of ' || v_first || ' bytes';
+    end if;$s$, v_m.size_column, v_live, v_keys, v_twin, v_cols, v_from, v_live)
+      else format($s$
+    with r as (select x.ctid as c from %2$s as x where x.task_id = p_id),
+         m as (delete from %2$s as l using r where l.ctid = r.c returning l.*),
+         i as (insert into %3$s (%4$s, bucket_at) select %5$s, p_bucket_at from m returning %1$I as z)
+    select (select count(*) from i)::int, (select coalesce(sum(i.z), 0) from i)::bigint, (select count(*) from r)::int
+    into v_n, v_b, v_had;$s$, v_m.size_column, v_live, v_twin, v_cols, v_from) end);
     v_back := v_back || format($b$
   with m as (delete from %1$s as f where f.task_id = p_id returning f.*)
   insert into %2$s (%3$s) overriding system value select %4$s from m;$b$,
@@ -602,12 +627,12 @@ begin
     end if;
   end loop;
 
-  v_body := 'declare v_bytes bigint := ripresa.history_move_bytes(); v_rows int := p_rows; '
-    || 'v_n int; v_b bigint; v_had int; v_lock int; v_pending boolean := false; '
+  v_body := 'declare v_bytes bigint := p_bytes; v_rows int := p_rows; '
+    || 'v_n int; v_b bigint; v_had int; v_first bigint; v_lock int; v_pending boolean := false; '
     || $b$v_nowait boolean := coalesce(current_setting('ripresa.move_allowance', true) ~ '^[0-9]{1,9}$', false)
          or coalesce(current_setting('ripresa.move_nowait', true) = 'on', false); begin$b$ || v_out
     || E'\n  o_moved := p_rows - v_rows;\n  o_pending := v_pending;\nend';
-  execute format('create or replace function ripresa.history_members_out(p_id uuid, p_bucket_at timestamptz, p_rows int, out o_moved int, out o_pending boolean) language plpgsql as %L', v_body);
+  execute format('create or replace function ripresa.history_members_out(p_id uuid, p_bucket_at timestamptz, p_rows int, p_bytes bigint, out o_moved int, out o_pending boolean, out o_over text) language plpgsql set enable_seqscan = off set enable_bitmapscan = off set enable_sort = off as %L', v_body);
   v_body := 'declare v_n int := 0; begin' || v_count || E'\n  return least(v_n, p_limit);\nend';
   execute format('create or replace function ripresa.history_members_count(p_id uuid, p_limit int) returns int language plpgsql as %L', v_body);
   v_body := 'declare v_n int := 0; begin' || v_heads || E'\n  return v_n;\nend';
@@ -863,7 +888,7 @@ begin
     end if;
     if v_have is null or v_have > 0 then
       select o.o_moved, o.o_pending into v_moved, v_pending
-      from ripresa.history_members_out(p_id, v_route.o_bucket_at, v_max) as o;
+      from ripresa.history_members_out(p_id, v_route.o_bucket_at, v_max, ripresa.history_move_bytes()) as o;
     end if;
     if v_allow is not null then
       perform set_config('ripresa.move_allowance',
