@@ -74,6 +74,7 @@ from ._sql import (
     ACKNOWLEDGE_CANCEL,
     CLAIM,
     COMPLETE,
+    ENDS_ATTEMPT,
     FAIL,
     HEARTBEAT_WORKER,
     PROTOCOL_RANGE,
@@ -557,6 +558,8 @@ class Worker:
                 if _faults.ARMED is not None and (point := _fault_at(_FAULT_BEFORE, sql)) is not None:
                     await _faults.fire(point)
                 cur = conn.cursor(row_factory=dict_row)
+                if lease is not None and sql in ENDS_ATTEMPT:
+                    lease.reporting = True  # its answer decides from now on, not a renewal's (Keeper._apply)
                 sent = time.monotonic()
                 await cur.execute(sql, params)
                 rows = await cur.fetchall()
