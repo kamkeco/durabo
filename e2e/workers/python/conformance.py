@@ -62,6 +62,7 @@ SUPPORTS = [
     "transaction",
     *(handlers.E06 if handlers.HAS_E06 else ()),
     *(("patch",) if hasattr(ripresa.Context, "patched") else ()),  # E11's ctx.patched
+    "wake_ups",  # an API beyond the core (runners.json ships): E07's listener, the worker option wake_ups (T26)
 ]
 # The SQL broken runners' defects (runners/broken.ts) that a Python application gets from the SDK's
 # own options or its logging configuration, with no patch to the SDK (item 7).
@@ -242,7 +243,9 @@ class Runner:
         settings: dict[str, Any] = {
             "queues": o["queues"], "concurrency": o["concurrency"], "lease": o["lease_ms"] / 1000,
             "poll_interval": o["poll_ms"] / 1000, "shutdown_grace": o["shutdown_grace_ms"] / 1000,
-            "handle_signals": False, "wake_ups": False,
+            # Poll-only unless the scenario turns E07's listener on (T26): its session adds calls that
+            # only scenarios about wake-ups expect; the listener runs through the runner's proxy too.
+            "handle_signals": False, "wake_ups": bool(o.get("wake_ups", False)),
         }  # fmt: skip
         settings.update(CONFIG_DEFECTS.get(defect or "", {}))
         if isinstance(observer, Boundary):

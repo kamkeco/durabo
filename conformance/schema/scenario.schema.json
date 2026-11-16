@@ -46,9 +46,9 @@
       "uniqueItems": true
     },
     "needs": {
-      "description": "The SDK APIs beyond the core the scenario needs (agents: E22's budgets, approvals and streams). A runner whose SDK doesn't ship one (runners.json, ships) doesn't play the scenario: it is outside that SDK version's suite, neither pending nor known (release gate 4 counts the APIs an SDK ships).",
+      "description": "The SDK APIs beyond the core the scenario needs (agents: E22's budgets, approvals and streams; wake_ups: E07's listener, the worker option wake_ups). A runner whose SDK doesn't ship one (runners.json, ships) doesn't play the scenario: it is outside that SDK version's suite, neither pending nor known (release gate 4 counts the APIs an SDK ships).",
       "type": "array",
-      "items": { "enum": ["agents"] },
+      "items": { "enum": ["agents", "wake_ups"] },
       "minItems": 1,
       "uniqueItems": true
     },
@@ -180,7 +180,8 @@
         "concurrency": { "type": "integer", "minimum": 1, "maximum": 1000 },
         "lease_ms": { "type": "integer", "minimum": 1000, "maximum": 3600000 },
         "poll_ms": { "type": "integer", "minimum": 1, "maximum": 60000 },
-        "shutdown_grace_ms": { "type": "integer", "minimum": 0, "maximum": 600000 }
+        "shutdown_grace_ms": { "type": "integer", "minimum": 0, "maximum": 600000 },
+        "wake_ups": { "description": "E07 (T26): run the SDK's listener for wake-up notifications, with poll_ms its safety poll. Default false: poll-only.", "type": "boolean" }
       }
     },
     "task": {
@@ -429,7 +430,7 @@
         "do": {
           "enum": ["start", "stop", "kill", "pause", "resume", "network", "enqueue", "cancel", "resume_task",
                    "await_kill_point", "continue", "await_state", "await_handler", "await_call", "lose_reply", "hold_call", "release_call", "corrupt", "lock_task", "unlock_task",
-                   "advance_clock", "set_clock", "tick", "send", "await_told", "await_exit", "wait_real_time", "drain", "undrain", "await_drain", "lock_heads", "unlock_heads"]
+                   "advance_clock", "set_clock", "tick", "send", "await_told", "await_exit", "wait_real_time", "drain", "undrain", "await_drain", "lock_heads", "unlock_heads", "drop_notifications", "await_dropped"]
         },
         "queue": { "description": "drain, undrain and await_drain (E11): the queue of the drained (queue, task, version); lock_heads: the heads' queue.", "$ref": "#/$defs/name" },
         "handler": { "description": "drain, undrain and await_drain (E11): the task name of the drained (queue, task, version); lock_heads: the heads' task name.", "$ref": "#/$defs/name" },
@@ -447,6 +448,7 @@
         "blocked": { "description": "await_call: wait until the call waits on a lock, not until it is answered.", "type": "boolean" },
         "transaction": { "description": "enqueue via a runner: inside a transaction the caller owns, then committed or rolled back.", "enum": ["commit", "rollback"] },
         "payload": { "description": "corrupt: the task's stored payload, as raw JSON text.", "type": "string" },
+        "retry": { "description": "corrupt: the task's stored retry policy, as raw JSON text: a row tick's jobs can't process (T24), which only the engine reads.", "type": "string" },
         "topic": { "description": "send: the message's topic.", "$ref": "#/$defs/topic" },
         "message": { "description": "send: the payload, in the tagged encoding.", "$ref": "#/$defs/value" },
         "target": { "description": "send: a task by queue and idempotency key, instead of task.", "type": "object" },

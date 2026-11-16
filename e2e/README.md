@@ -154,7 +154,7 @@ A test that compares the two must allow for both kinds of run: `tests/harness/po
 the harness's pooler test in a nested run behind a stand-in pooler.
 
 Behind PgBouncer in transaction mode (CI's required `pgbouncer` job: `tests/conformance` and
-`tests/harness/suite.e2e.ts`), three things differ. PgBouncer drops the startup options the SDKs
+`tests/harness/suite.e2e.ts`), four things differ. PgBouncer drops the startup options the SDKs
 send their session settings in, so the processes connect as a role that carries them
 (`.github/scripts/pgbouncer-role.sh <admin-url> <role> <password> <shortest-lease-ms>`, then
 `.github/scripts/start-pgbouncer.sh <postgres-port> <role> <password>`; `PGBOUNCER_BIN`,
@@ -162,7 +162,10 @@ send their session settings in, so the processes connect as a role that carries 
 start without them (core contract, section 6, item 2). The conformance harness's recording proxy
 carries the virtual clock at the head of each transaction instead of once per connection
 (`pooled`, `tests/conformance/harness/wire.ts`). And the TypeScript runner is left out
-(`transaction_pooler` in `conformance/runners.json`): its SDK's route through a pooler is 1.1. The
+(`transaction_pooler` in `conformance/runners.json`): its SDK's route through a pooler is 1.1. And
+no runner listens for wake-ups there: E07's listener needs a session of its own, so the scenarios
+that need it (`needs: ["wake_ups"]`) are outside every runner's suite behind a transaction pooler
+(`unroutedApis` in `tests/conformance/harness/scenario.ts`), and the direct runs play them. The
 rest of the suite isn't run behind a pooler: its TypeScript workers send startup parameters PgBouncer
 refuses, and many tests share session state with the processes they watch through `db.url`.
 

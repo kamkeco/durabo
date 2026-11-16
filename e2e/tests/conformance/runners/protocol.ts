@@ -21,6 +21,8 @@ export interface WorkerOptions {
   lease_ms: number;
   poll_ms: number;
   shutdown_grace_ms: number;
+  /** E07 (T26): listen for wake-ups, poll_ms the safety poll; absent: poll-only. */
+  wake_ups?: boolean;
 }
 
 export interface StartCommand {

@@ -1,0 +1,71 @@
+{
+  "scenario": "tick/one-bad-row",
+  "tasks": {
+    "t-bad": {
+      "state": "quarantined",
+      "epoch": 1,
+      "failures": 0,
+      "losses": 0,
+      "payload": {"n":1},
+      "result": null,
+      "error": {"job":"running","message":"invalid input syntax for type numeric: \"soon\"","sqlstate":"22P02","type":"maintenance_error"},
+      "transitions": [
+        "enqueued ready",
+        "ready → running (attempt 1)",
+        "running → quarantined"
+      ],
+      "attempts": [
+        {"attempt":1,"outcome":"quarantined","error":{"job":"running","message":"invalid input syntax for type numeric: \"soon\"","sqlstate":"22P02","type":"maintenance_error"}}
+      ],
+      "checkpoints": [
+        {"seq":0,"kind":"step","name":"prepare","value":{"ok":{"ready":true}},"attempt":1}
+      ],
+      "effects": [
+        {"step":"prepare","op":0,"attempt":1}
+      ],
+      "producer_calls": [
+        {"call":"enqueue","args":{"options":{"deadlines":{"run_ms":1000},"retry":{"delay_ms":0,"kind":"fixed"}},"payload":{"n":1},"queue":"q","task":"job"},"result":"created"}
+      ],
+      "worker_calls": [
+        {"call":"claim","args":{"queue":"q"},"result":"t-bad@1"},
+        {"call":"put_checkpoint","lease":"t-bad@1","args":{"kind":"step","name":"prepare","seq":0,"value":{"ok":{"ready":true}}},"result":"stored"}
+      ]
+    },
+    "t-good": {
+      "state": "succeeded",
+      "epoch": 2,
+      "failures": 1,
+      "losses": 0,
+      "payload": {"n":2},
+      "result": {"prepare":{"ready":true}},
+      "error": {"deadline":"run","message":"the attempt passed its run deadline","type":"deadline_exceeded"},
+      "transitions": [
+        "enqueued ready",
+        "ready → running (attempt 1)",
+        "running → ready",
+        "ready → running (attempt 2)",
+        "running → succeeded"
+      ],
+      "attempts": [
+        {"attempt":1,"outcome":"failed","error":{"deadline":"run","message":"the attempt passed its run deadline","type":"deadline_exceeded"}},
+        {"attempt":2,"outcome":"succeeded"}
+      ],
+      "checkpoints": [
+        {"seq":0,"kind":"step","name":"prepare","value":{"ok":{"ready":true}},"attempt":1}
+      ],
+      "effects": [
+        {"step":"prepare","op":0,"attempt":1}
+      ],
+      "producer_calls": [
+        {"call":"enqueue","args":{"options":{"deadlines":{"run_ms":1000},"retry":{"delay_ms":0,"kind":"fixed"}},"payload":{"n":2},"queue":"q","task":"job"},"result":"created"}
+      ],
+      "worker_calls": [
+        {"call":"claim","args":{"queue":"q"},"result":"t-good@1"},
+        {"call":"put_checkpoint","lease":"t-good@1","args":{"kind":"step","name":"prepare","seq":0,"value":{"ok":{"ready":true}}},"result":"stored"},
+        {"call":"claim","args":{"queue":"q"},"result":"t-good@2"},
+        {"call":"checkpoints"},
+        {"call":"complete","lease":"t-good@2","args":{"result":{"prepare":{"ready":true}}},"result":"ok"}
+      ]
+    }
+  }
+}
