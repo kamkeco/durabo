@@ -767,6 +767,7 @@ class Run:
         finally:
             self._holding.discard(seq)
         if status == "elapsed":
+            self.goes_on()
             self.lease.log(logging.INFO, "task %s: sleep %r at seq %d is over (the engine says it woke at %s)",
                            self.task_id, name, seq, row.get("wake_at"))  # fmt: skip
             self.deliver(cancelled, what, seq)
@@ -777,6 +778,7 @@ class Run:
             await self.diverged(seq, "sleep", name, {"note": "another operation holds this seq"})
         if status == "lease_lost":
             self.lose("sleep")
+        self.goes_on()
         raise RipresaError(f"sleep returned {status!r}")
 
     def _cancelled_instead(self, doing: str) -> Cancelled:
@@ -842,6 +844,7 @@ class Run:
         finally:
             self._holding.discard(seq)
         if status in ("resolved", "exists"):
+            self.goes_on()
             self.deliver(cancelled, what, seq)
             return cast("JSON", row.get("outcome"))
         if status == "quarantined":
@@ -850,6 +853,7 @@ class Run:
             await self.diverged(seq, kind, name, {"note": "another operation holds this seq"})
         if status == "lease_lost":
             self.lose(kind)
+        self.goes_on()
         raise RipresaError(f"{kind} returned {status!r}")
 
     async def wait_rows(self, seq: int, after: int, count: int, what: str) -> list[dict[str, Any]]:
@@ -903,6 +907,7 @@ class Run:
             self._ended(self._cancelled_instead("continuing as new"), line)
         if status == "lease_lost":
             self.lose("continue_as_new")
+        self.goes_on()
         raise RipresaError(f"continue_as_new returned {status!r}")
 
     async def resleep(self, seq: int, name: str, found: Checkpoint, line: frozenset[Work]) -> None:
@@ -954,7 +959,13 @@ class Run:
         try:
             return await self.rt.fetch(sql, params, lease=self.lease), None
         except _FAILED as exc:
+            self.goes_on()  # no answer ended the attempt: what follows decides (``failed``, ``abandon``)
             return [], exc
+
+    def goes_on(self) -> None:
+        """The attempt goes on after a call that could have ended it (a sleep over, a wait resolved, a
+        refusal): the renewer's answers about its lease count again (``Lease.reporting``)."""
+        self.lease.reporting = False
 
     async def read(
         self, sql: Any, params: tuple[Any, ...], call: str, what: str, seq: int | None

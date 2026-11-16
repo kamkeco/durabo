@@ -396,6 +396,40 @@ ones whose claim finds nothing arm again at once: 197 `wake_arm` calls (about 25
 claims a second for 8 tasks (B: 1.1 and 121; C: 0 and 23). A against C is 15.0% (−6.3% to 24.2%) of a 4.6 ms
 call, all of it in the calls that overlap a NOTIFY and a `wake_arm` call.
 
+**The fan-out, swept (S5c, 2026-11-16, indicative).** PostgreSQL delivers a NOTIFY to every session
+listening on the channel, and every covered worker of the shard acts on it: it claims, and if the claim
+finds nothing, arms again. A sweep of the shipped worker alone (`arm_delay` 0.25 s, notifications on;
+scratch `wake_cost5.py`) with one long-lived fleet per K and 8 paced producers whose total load steps
+from 8 to 256 tasks a second; each point warmed 3 s under its load, then 3 windows of 4 s (medians).
+:55442, fsync on, AC power, 1.5 to 4.2 cores busy outside the measured processes. Overhead calls are
+`wake_arm` calls and claims that took nothing; the work's own calls are claims that took a task and
+`complete`s. NOTIFYs per enqueue count every notification on the shard's channel: the producers' and
+the `handover` that `wake_release` sends when the arm's holder gets work, so 200% means one of each.
+
+| K | tasks/s | `wake_arm`/s | claims/s (empty) | overhead : work | NOTIFYs per enqueue | server CPU | enqueue-to-start p50 / p99 |
+|---|---|---|---|---|---|---|---|
+| 16 | 8 | 194 | 440 (432) | 622 : 16, **38.9×** | 200% | 0.43 cores | 9.0 / 36.0 ms |
+| 16 | 16 | 355 | 761 (745) | 1,097 : 32, **34.3×** | 200% | 0.62 | 5.7 / 23.2 ms |
+| 16 | 32 | **480** | 1,327 (1,295) | 1,775 : 64, **27.6×** | 205% | 0.97 | 6.9 / 17.6 ms |
+| 16 | 64 | 389 | 2,078 (2,014) | **2,399** : 128, **18.7×** | 181% | 1.34 | 5.1 / 18.7 ms |
+| 16 | 128 | 168 | 2,125 (2,007) | 2,175 : 248, 8.8× | 81% | 1.47 | 4.3 / 14.9 ms |
+| 16 | 256 | 45 | 1,975 (1,754) | 1,799 : 478, 3.8× | 17% | 1.78 | 3.9 / 20.0 ms |
+| 4 | 8 | 26 | 184 (176) | 203 : 16, **12.7×** | 178% | 0.19 | 5.5 / 16.9 ms |
+| 4 | 64 | 7 | 396 (340) | 347 : 120, 2.9× | 12% | 0.53 | 6.0 / 17.7 ms |
+
+At 8 to 64 tasks a second the overhead is 19 to 39 times the work's own calls for 16 workers, and 13
+times for 4 at 8 tasks a second. `wake_arm` peaks at 32 tasks a second (480 a second, 15 per task), and
+all the overhead at 64, which is K / `arm_delay` (16 / 0.25 s): below it, every idle worker arms between
+tasks and each enqueue wakes all of them (24 arms per task at 8 tasks a second); above it, the workers
+find their next task within the delay, stop arming, and what's left is the delay's own polling (about
+100 claims a second per idle worker). The cost scales with worker processes, not slots: 4 processes at 8
+tasks a second make a third of 16's overhead. No renew calls were made (no task outlived a third of its
+lease) and no lost-lease warning was logged. Mitigations in 1.0: fewer worker processes with more
+`concurrency` each; poll-only workers (`wake_ups=False`) where a start within the poll interval is fast
+enough; `arm_delay`, which a fleet whose tasks come closer together than it never arms past. Waking one
+worker per work notification changes wake arming's protocol and its TLA+ models, so it's for 1.1. The
+reference environment replaces these figures.
+
 ## What runs out first
 
 In the order this machine hit them:
@@ -439,6 +473,10 @@ In the order this machine hit them:
   and K = 4): this machine's medians are under 10% (−21.5% and 2.2%), but K = 4's interval reaches
   past 10% and its round means swing with the load outside the measured processes, so the reference
   environment publishes the figure (S5b).
+- The wake-up fan-out sweep (S5c's `wake_cost5.py` shape: the shipped worker, K = 16 at 8 to 256
+  tasks a second and K = 4 at 8 and 64), with the producers' call time against a poll-only fleet at
+  its peak, and NOTIFYs split into the producers' and the handovers'. 1.1's "a work notification
+  wakes one worker" is judged against it.
 - The rest of E16's list, not built yet: retention cost at scale, payload sizes, many queues, hot
   keys, and bloat under long-running snapshots.
 - The CI gate's first run on GitHub's PostgreSQL 17 service: if its buffer counts differ from the

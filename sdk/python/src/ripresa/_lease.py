@@ -3,8 +3,8 @@
 Two daemon threads per worker, so neither a handler that blocks the event loop nor a renewal that
 hangs on the network can stop a lease from being renewed or a handler from being fenced:
 
-* the **renewer** owns one dedicated synchronous connection and renews every held lease in one
-  ``renew`` call every ``lease / 3``;
+* the **renewer** owns one dedicated synchronous connection and renews each held lease ``lease / 3``
+  after its claim or last renewal, in one ``renew`` call with every other lease half way there;
 * the **watchdog** does no I/O and doesn't log itself (a log handler that raises or blocks can't
   stop it: its messages go through a queue to a logging thread). It measures every lease from when
   the last successful claim or renew was *sent*, so it errs early. It aborts a handler whose lease
@@ -203,6 +203,10 @@ class Lease:
         self.held = True  # renewed until the attempt reports its outcome or gives the lease up
         self.final = False  # the outcome ended the task: nobody can take it over
         self.ending: str | None = None  # why the attempt is ending: its other work is aborted
+        # The call that may end the attempt (complete, fail, sleep, a wait, release, acknowledge_cancel,
+        # quarantine, continue_as_new) has been sent: its own answer decides, and until the attempt goes
+        # on after it, a renewal's lost or busy is neither logged nor acted on (Keeper._apply; S5c).
+        self.reporting = False
         self.suspended_at: float | None = None  # when the attempt suspended (monotonic)
         self.abort_queued = False  # an abort waits for the event loop
         self.stuck_logged = False
@@ -485,7 +489,7 @@ class Keeper:
 
     def problem(self) -> str | None:
         """Why lease renewal isn't connected (``Worker.health()``), or None. Its connection opens at
-        the first renewal, so a worker that has held no lease yet has nothing wrong with it; after a
+        the first sight of a lease, so a worker that has held no lease yet has nothing wrong with it; after a
         failed renewal, it is wrong until a renewal connects again, while there is a lease to renew."""
         if self._dropped and any(lease.renewable for lease in self.snapshot()):
             return "lease renewal isn't connected: its last renewal failed, and it is connecting again"
@@ -501,40 +505,69 @@ class Keeper:
         next_at = time.monotonic()
         failures = 0
         while not self._stop.wait(max(0.0, next_at - time.monotonic())):
-            leases = [lease for lease in self.snapshot() if lease.renewable]
-            if not leases:
-                next_at = time.monotonic() + min(self._interval, 0.2)
+            now = time.monotonic()
+            held = [lease for lease in self.snapshot() if lease.renewable]
+            # A lease is due a renewal interval after its claim or its last renewal was sent, its first
+            # renewal included: renewed at first sight, a short task's lease raced its own complete and
+            # was found lost (S5c). Once one is due, every lease at least half way there goes in the
+            # same call, so a worker makes at most two calls an interval however many leases it holds.
+            if not any(now >= lease.renewed_at + self._interval for lease in held):
+                if held and (self._conn is None or self._conn.closed):
+                    # The connection still opens at first sight of a lease, with its hello and its sync,
+                    # renewing nothing: a refused hello stops the worker while its first task runs
+                    # (PY11-B2), and the connection syncs with the install the lease was claimed on.
+                    try:
+                        self._ready(held)
+                    except Exception as exc:  # noqa: BLE001 - every failure is logged and retried
+                        failures = self._failed(held, exc, failures)
+                        next_at = time.monotonic() + min(0.1 * failures, self._interval / 3)
+                        continue
+                soonest = min((lease.renewed_at + self._interval for lease in held), default=now + self._interval)
+                next_at = min(soonest, now + min(self._interval, 0.2))  # a new lease is seen within 0.2 s
                 continue
+            leases = [lease for lease in held if now >= lease.renewed_at + self._interval / 2]
             # The renewer's records are events of the attempts it renews (Lease.log_all).
             try:
                 rows, sent = self._renew(leases)
             except Exception as exc:  # noqa: BLE001 - every failure is logged and retried
-                if isinstance(exc, (ProtocolMismatch, NotATestInstall)) and self._on_refused is not None:
-                    self._on_refused(exc)  # thread-safe: the worker stops, as at shutdown
-                failures += 1
-                Lease.log_all(
-                    leases, logging.WARNING, "lease renewal failed (attempt %d): %s; reconnecting", failures,
-                    describe(exc),
-                )  # fmt: skip
-                self._drop(leases)
+                failures = self._failed(leases, exc, failures)
                 next_at = time.monotonic() + min(0.1 * failures, self._interval / 3)
                 continue
             if failures:
                 Lease.log_all(leases, logging.WARNING, "lease renewal recovered after %d failed attempts", failures)
                 failures = 0
-            busy = self._apply(leases, rows, sent)
+            self._apply(leases, rows, sent)
             self._rearm(wait=False)  # the backstop moves on with the deadlines
-            # A busy lease is asked for again soon, within the cadence: the row's holder (a child's
-            # final transition, a send) usually commits within milliseconds.
-            next_at = sent + (min(self._interval / 4, BUSY_RETRY_S) if busy else self._interval)
+            # A lease renewed is due an interval on. One that wasn't is due still and asked for again
+            # soon, within the cadence: busy (the row's holder, a child's final transition or a send,
+            # usually commits within milliseconds), or its attempt's final call is in flight.
+            next_at = sent + min(self._interval / 4, BUSY_RETRY_S)
+
+    def _failed(self, leases: list[Lease], exc: Exception, failures: int) -> int:
+        """A renewal, or an opening of its connection, failed: logged and the connection dropped; a
+        refused hello stops the worker. Returns the failures in a row."""
+        if isinstance(exc, (ProtocolMismatch, NotATestInstall)) and self._on_refused is not None:
+            self._on_refused(exc)  # thread-safe: the worker stops, as at shutdown
+        failures += 1
+        Lease.log_all(
+            leases, logging.WARNING, "lease renewal failed (attempt %d): %s; reconnecting", failures,
+            describe(exc),
+        )  # fmt: skip
+        self._drop(leases)
+        return failures
+
+    def _ready(self, leases: list[Lease]) -> psycopg.Connection[Any]:
+        """The renewal connection, greeted, and on the app's clock."""
+        conn = self._connection(leases)
+        sync_fake_now_sync(self._clock, conn)  # the engine's time on the app's clock (a virtual one only)
+        return conn
 
     def _renew(self, leases: list[Lease]) -> tuple[list[dict[str, Any]], float]:
         """One renew call; also returns when it was sent, after any reconnection."""
-        conn = self._connection(leases)
         payload = json.dumps(
             [{"task_id": str(x.task_id), "epoch": x.epoch, "lease_token": _token(x.token)} for x in leases]
         )
-        sync_fake_now_sync(self._clock, conn)  # the engine's time on the app's clock (a virtual one only)
+        conn = self._ready(leases)
         cur = conn.cursor(row_factory=dict_row)
         sent = time.monotonic()
         self._in_flight_since = sent
@@ -547,10 +580,9 @@ class Keeper:
         finally:
             self._in_flight_since = None
 
-    def _apply(self, leases: list[Lease], rows: list[dict[str, Any]], sent: float) -> bool:
-        """Applies a renew's answers; returns whether any was ``busy``."""
+    def _apply(self, leases: list[Lease], rows: list[dict[str, Any]], sent: float) -> None:
+        """Applies a renew's answers."""
         by_id = {lease.task_id: lease for lease in leases}
-        busy = False
         for row in rows:
             task_id = _uuid(row["task_id"])
             lease = by_id.get(task_id) if task_id is not None else None
@@ -559,27 +591,29 @@ class Keeper:
             status = row["status"]
             if status == "ok":
                 lease.renewed(sent)
-            elif status == "busy":
-                # Another transaction holds the task's row (renew never waits for it): not renewed,
-                # nothing changed. The lease is kept and asked for again soon (_renew_loop); the
-                # local deadline still counts from the last successful renewal.
-                busy = True
-                lease.log(
-                    20, "the lease of task %s is busy (another transaction holds its row); renewing it again",
-                    lease.task_id,
-                )  # fmt: skip
             elif status == "cancel_requested":
                 lease.renewed(sent)
                 if lease.mark("cancel_requested") and lease.take_abort():
                     self._on_abort(lease)  # first: a log handler can block
                     lease.log(20, "cancellation requested for task %s; aborting its handler", lease.task_id)
+            elif lease.reporting:
+                # The call that ends the attempt is in flight: its own answer decides. A renewal that met
+                # its row lock (busy) or came after its commit (lost) says nothing about the lease (S5c).
+                continue
+            elif status == "busy":
+                # Another transaction holds the task's row (renew never waits for it): not renewed,
+                # nothing changed. The lease is kept, still due, and asked for again soon
+                # (_renew_loop); the local deadline still counts from the last successful renewal.
+                lease.log(
+                    20, "the lease of task %s is busy (another transaction holds its row); renewing it again",
+                    lease.task_id,
+                )  # fmt: skip
             elif (lease.mark("lost") or lease.reason == "lost") and lease.take_abort():
                 self._on_abort(lease)
                 lease.log(30, "lost the lease of task %s (epoch %d); aborting its handler", lease.task_id, lease.epoch)
-        return busy
 
     def _connection(self, leases: list[Lease]) -> psycopg.Connection[Any]:
-        """The renewal connection, opened at the first renewal and after a failure. Each opening
+        """The renewal connection, opened at the first sight of a lease and after a failure. Each opening
         is logged with its backend pid: the renewer's report that it is working."""
         if self._conn is None or self._conn.closed:
             conn = psycopg.connect(self._conninfo, autocommit=True, **self._kwargs)

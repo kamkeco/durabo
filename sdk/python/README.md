@@ -387,10 +387,20 @@ wake_ups=True, listener_dsn=None, reconcile_schedules=True)`:
   cluster-wide NOTIFY lock), and a task enqueued meanwhile starts at one of those claims, within
   about 12 ms. Its cost is those claims: an idle worker claims about 100 times a second for up to
   `arm_delay` after its last task, so at a steady load (a task at least every `arm_delay`) it polls
-  every 10 ms all the time. `arm_delay=0` arms at once. The poll interval stays as the safety
-  poll, and what no notification announces (a crashed worker's covered peers, a suppressed
-  notification) waits for it. The
-  listener needs a direct or session-pooled connection: through a transaction pooler (PgBouncer in
+  every 10 ms all the time. `arm_delay=0` arms at once. A wake-up has a cost that grows with the
+  fleet: each notification reaches every worker process listening on the shard, and every one it
+  covers claims, and arms again if it finds nothing. When tasks come further apart than `arm_delay`,
+  every idle worker arms between them, so each enqueue wakes all of them. On a development machine
+  (docs/performance/envelope-draft.md, "The fan-out, swept"), 16 worker processes at 8 tasks a second
+  made about 190 `wake_arm` calls and 430 empty claims a second, 39 times the work's own claims and
+  `complete`s; the overhead peaks near `processes / arm_delay` tasks a second (about 2,400 calls a
+  second at 64 tasks a second for 16 processes), and falls to 4 times at 256. 4 processes at 8 tasks
+  a second made about 200 overhead calls a second. To keep it down: run fewer worker processes with
+  more `concurrency` each; run poll-only workers (`wake_ups=False`) where a start within the poll
+  interval is fast enough; and size `arm_delay` so the fleet's tasks come closer together than it,
+  as then no worker arms. Waking one worker per notification is planned for 1.1. The poll interval
+  stays as the safety poll, and what no notification announces (a crashed worker's covered peers, a
+  suppressed notification) waits for it. The listener needs a direct or session-pooled connection: through a transaction pooler (PgBouncer in
   transaction mode, RDS Proxy, Supavisor), LISTEN and the arm's session locks don't work, so give
   `listener_dsn`, a connection string that reaches the server directly or through a session pooler,
   while the pool uses the app's DSN. Its role should be the pool's role, or one the pool's role can
@@ -418,9 +428,13 @@ wake_ups=True, listener_dsn=None, reconcile_schedules=True)`:
   client), and an idle-in-transaction timeout above 0 and at most four times that bound or 10 s.
   The message names each setting and the `ALTER ROLE` that fixes it. `migrate()` needs a direct or
   session-pooled connection: it holds a session lock.
-- **Leases:** a renewal thread renews every held lease in one `renew` call every `lease / 3`, on its
-  own connection, so neither a handler that blocks the event loop nor a CPU-bound one stops
-  renewal. A watchdog thread aborts any handler whose lease hasn't been renewed for `2/3` of the
+- **Leases:** a renewal thread renews each held lease `lease / 3` after its claim or last renewal,
+  in one `renew` call with every other lease at least half way there, on its own connection, so
+  neither a handler that blocks the event loop nor a CPU-bound one stops renewal. A task shorter
+  than `lease / 3` is never renewed, though the renewal connection opens (and says hello) when the
+worker first holds a lease. Once the call that ends the attempt is sent (its `complete`,
+  `fail`, a sleep or wait that suspends it), that call's answer decides: a renewal answered after
+  it committed doesn't report the lease lost. A watchdog thread aborts any handler whose lease hasn't been renewed for `2/3` of the
   lease, measured from when the last successful claim or renew was sent, even when `renew` hangs;
   it also shuts down the renewal socket of a call that hangs longer than its timeout. A `busy`
   answer (another transaction holds the task's row; `renew` never waits for it) keeps the lease
