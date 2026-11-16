@@ -274,6 +274,51 @@ and 21%. K = 4 at 125/s, where 1.2% notify, measured −21%.
 The fix is on the worker's side: a worker that lingers before it arms notifies only when it has
 really gone idle. That's S5b, together with a re-anchored smoke bound.
 
+**With the arm delay (S5b, 2026-11-16, indicative).** The Python worker's `arm_delay` (0.25 s by
+default): after its last task an idle worker claims again about every 10 ms (jittered 0.8 to 1.2)
+and arms only once the delay has passed with nothing claimed. The same script, adapted: it also
+counts the workers' claims and `wake_arm` calls a second (inside the worker processes) and the
+server's CPU (the postmaster and its backends), and plays **16 rounds of 4 s** per point instead of
+6 of 3 s. S5's paired ranges ran from −26% to 56%, so the median of 6 pairs moved by tens of points
+between runs; 16 pairs give the median a distribution-free 95% interval (the 4th to the 13th of
+them), shown in parentheses. Before is eb9e60e1's SDK, after is this branch's, at the same settings,
+the same day.
+
+| point | commits that notify, on: before / after | call-time cost, before | after | enqueue-to-start p50 / p99, on: before | after | claims a second, on (off): before | after | server CPU, on: before / after |
+|---|---|---|---|---|---|---|---|---|
+| K = 16, 50/s | 58.4% / 4.0% | 25.1% (2.9% to 44.4%) | 3.4% (−8.9% to 23.6%) | 3.8 / 17.9 ms | 3.3 / 25.9 ms | 3,417 (483) | 1,833 (1,361) | 2.87 / 2.23 cores |
+| K = 4, 50/s | 14.4% / 0.4% | 6.4% (−6.8% to 10.9%) | 0.8% (−5.9% to 6.8%) | 4.3 / 118 ms | 4.2 / 18.1 ms | 601 (315) | 645 (557) | 1.71 / 1.79 |
+| K = 16, 125/s | 1.5% / 0.4% | 15.0% (−19.5% to 40.1%) | 13.4% (−4.6% to 17.7%) | 5.6 / 58.5 ms | 12.0 / 82.3 ms | 895 (739) | 1,133 (1,120) | 3.99 / 4.27 |
+| K = 4, 125/s | 0.8% / 0.2% | −2.9% (−16.9% to 6.9%) | −2.7% (−13.0% to 4.7%) | 5.5 / 504 ms | 13.8 / 2,375 ms | 548 (456) | 617 (313) | 3.39 / 4.16 |
+| K = 8, full speed | 0.3% / 0.3% | 10.4% (0.0% to 21.7%) | 9.2% (1.0% to 16.4%) | 66 / 523 ms | 25 / 276 ms | 435 (348) | 507 (319) | 4.95 / 4.68 |
+
+Throughput held at every paced point, before and after (within 0.4%); at full speed it fell 12.5%
+before and 7.7% after with the switch on (1,497 to 1,310 and 1,309 to 1,208 tasks/s). The after run's
+machine was slower overall: with the switch off the producers' mean call took 3.04 ms before and 5.17
+ms after at K = 4 and 125/s, and the workers fell behind there (a backlog of up to 2,085 at the
+producers' stop against 131), so its p99s are queueing, not the delay.
+
+A calibration before it (8 rounds of 3 s, K = 16 at 50/s): a 0.1 s delay still let 17.7% of commits
+notify; 0.25 s, 4.4%; 0.5 s, 2.5%. Claiming every 5 ms instead of 10 cost 40% more claims (2,638
+against 1,891 a second) and moved the p99 within noise (21.4 against 22.6 ms); every 20 ms, 29% fewer
+claims, a p99 of 20.5 ms, and a call-time cost of 20.5%, where 8 pairs can't tell it from 10 ms's 9.4%.
+
+**What it does in the realistic worst case** (K = 16 at 400 tasks/s): the share of commits that
+notify falls from 58% to 4%, and the producers' call-time cost from 25.1% to 3.4% (median of 16 pairs;
+its interval, −8.9% to 23.6%, still includes 10%). The workers' claims fall too, from 3,417 to 1,833
+a second, and the server's CPU from 2.87 to 2.23 cores, since a notified sentinel no longer wakes, claims
+and arms for each task. With the switch off, which is how the delay is paid for when no wake-up would
+come anyway, the claims rise from 483 to 1,361 a second (2.08 against 1.89 cores). Each idle worker
+claims about 100 times a second for at most 0.25 s after its last task; at a load where every worker's
+tasks come just under 0.25 s apart it claims that often all the time.
+
+**Its latency.** A task enqueued during the delay waits for the next claim: at most 12 ms plus the
+claim's round trip. On this machine that round trip is the problem: the producers' own enqueue call
+has a p99 of 13 to 29 ms here, so the delay's p99 at K = 16 and 50/s, 25.9 ms, is over E07's 20 ms,
+where the notified path measured 17.9 ms before. The p50 is the same (3.3 against 3.8 ms). Whether
+the delay fits the budget is for the reference environment, where a claim's round trip is about a
+millisecond.
+
 ## What runs out first
 
 In the order this machine hit them:
