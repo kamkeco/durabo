@@ -370,11 +370,16 @@ begin
   if v is not null then
     v_reason := ripresa.json_text('options.reason', v, 1000);
   end if;
-  select * into v_task from ripresa.tasks as t where t.id = p_task_id for share;
-  if not found then
-    -- A finished task is in its bucket (E17, P1).
+  -- A finished task is in its bucket (E17, P1). When both lookups miss, it moved between them (a
+  -- resume moved it back while this waited for its finished row): looked for again until one
+  -- statement over both places answers, as resume does (review A2).
+  loop
+    select * into v_task from ripresa.tasks as t where t.id = p_task_id for share;
+    exit when found;
     v_task := (ripresa.history_locate(p_task_id, true)).o_task;
-  end if;
+    exit when v_task.id is not null;
+    exit when ripresa.history_place(p_task_id) is null;
+  end loop;
   if v_task.id is null or v_task.deleting then
     status := 'not_found';
     return next;

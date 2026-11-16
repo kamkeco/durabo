@@ -8,6 +8,7 @@
 import { expect, test } from '../../fixtures/index.ts';
 import { BOOM, CAPS, Engine, sqlError } from '../engine/helpers.ts';
 import { buckets, deltas, history, place, running } from './helpers.ts';
+import { expectBlocked } from "../../support/sessions.ts";
 
 const resume = async (e: Engine, id: string) => (await e.one<{ s: string }>('select ripresa_v1.resume($1) as s', [id])).s;
 
@@ -193,6 +194,47 @@ test.describe('the move (P1)', () => {
     expect(await resume(e, id)).toBe('not_found');
     expect((await e.one<{ status: string }>('select status from ripresa_v1.rerun($1)', [id])).status).toBe('not_found');
     expect((await place(e, id)).place).toBe('bucket');
+  });
+
+  test('a rerun that waits for a resume moving its task back finds the task, not a missing one (review A2)', async ({ db }) => {
+    // rerun found no active row, then waited for the finished row's lock, which a resume moving the
+    // task back holds until it commits; after the commit that row is gone. Looking in each place once,
+    // rerun answered not_found for a task that exists, ready. It looks again, as resume and cancel do,
+    // until one statement over both places answers: not_finished under READ COMMITTED; under
+    // REPEATABLE READ and SERIALIZABLE its snapshot predates the resume, so the lock raises 40001.
+    const e = await Engine.open(db);
+    const other = await Engine.open(db);
+    await buckets(e);
+    await e.putQueue('q', {});
+    const resumer = await e.pid();
+    const rerunner = await other.pid();
+    const seen: Record<string, unknown> = {};
+    const want: Record<string, unknown> = {};
+    for (const level of ['read committed', 'repeatable read', 'serializable']) {
+      const id = await e.enqueue('q', 'job', {});
+      expect(await e.cancel(id)).toBe('cancelled');
+      expect((await place(e, id)).place).toBe('bucket');
+      await e.query('begin isolation level read committed');
+      expect(await resume(e, id)).toBe('resumed');
+      await other.query(`begin isolation level ${level}`);
+      const rerun = other.query<{ status: string; task_id: string | null }>('select status, task_id from ripresa_v1.rerun($1)', [id]);
+      rerun.catch(() => {});
+      await expectBlocked(db, rerunner, { by: resumer }, 'the rerun');
+      await e.query('commit');
+      const answer = await rerun.then(
+        (rows) => rows,
+        (err: { code?: string }) => err.code ?? String(err),
+      );
+      await other.query(typeof answer === 'string' ? 'rollback' : 'commit');
+      const again = await other.query<{ status: string }>('select status from ripresa_v1.rerun($1)', [id]);
+      seen[level] = { answer, state: (await e.task(id)).state, again: again.map((r) => r.status) };
+      want[level] = {
+        answer: level === 'read committed' ? [{ status: 'not_finished', task_id: null }] : '40001',
+        state: 'ready',
+        again: ['not_finished'],
+      };
+    }
+    expect(seen).toEqual(want);
   });
 
   test('a caller setting ripresa.moving changes nothing: every public entry starts with it empty, and gets it back', async ({ db }) => {
