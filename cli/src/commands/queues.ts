@@ -10,8 +10,9 @@ import { CliError, usage } from '../errors.ts';
 import { duration, int } from '../output.ts';
 
 /**
- * What `queues set` changes, and the values each takes: flow control's limits, retention, and E06's
- * per-task bounds (unconsumed messages and children that aren't final, which can't be removed).
+ * What `queues set` changes, and the values each takes: flow control's limits, retention, E06's
+ * per-task bounds (unconsumed messages and children that aren't final) and E22's bound on a log's
+ * entries, none of which can be removed.
  */
 const SETTINGS: Readonly<Record<string, 'limit' | 'bool' | 'ms' | 'count'>> = {
   max_running: 'limit',
@@ -22,14 +23,15 @@ const SETTINGS: Readonly<Record<string, 'limit' | 'bool' | 'ms' | 'count'>> = {
   retention_ms: 'ms',
   max_task_messages: 'count',
   max_task_children: 'count',
+  max_log_entries: 'count',
 };
 
 /** The settings put_queue accepts that the CLI shows, in its order: what a change is looked for in. */
 const ALL = ['paused', 'retention_ms', 'default_max_attempts', 'default_retry', 'default_lease_ms',
   'max_running', 'max_running_per_key', 'keep_slots', 'keep_slots_per_key', 'max_outstanding',
-  'max_task_messages', 'max_task_children'] as const;
+  'max_task_messages', 'max_task_children', 'max_log_entries'] as const;
 
-const SET_FIX = `give <setting>=<value>, each setting once: ${Object.keys(SETTINGS).join(', ')}; a limit takes a whole number, or none to remove it, keep_slots and keep_slots_per_key true or false, retention_ms milliseconds, max_task_messages and max_task_children a whole number`;
+const SET_FIX = `give <setting>=<value>, each setting once: ${Object.keys(SETTINGS).join(', ')}; a limit takes a whole number, or none to remove it, keep_slots and keep_slots_per_key true or false, retention_ms milliseconds, max_task_messages, max_task_children and max_log_entries a whole number`;
 
 const FLAGS: readonly FlagSpec[] = [
   { name: 'on-behalf-of', type: 'string', value: '<who>', help: 'who asked, for the audit log (default: RIPRESA_ON_BEHALF_OF, else the OS user)' },
@@ -143,10 +145,10 @@ export const queuesResume = pauseCommand('resume');
 
 export const queuesSet: CommandSpec<Ctx> = {
   path: ['queues', 'set'],
-  summary: 'change a queue\'s limits and retention: max_running, max_running_per_key, keep_slots, keep_slots_per_key, max_outstanding, retention_ms, max_task_messages, max_task_children (audited)',
+  summary: 'change a queue\'s limits and retention: max_running, max_running_per_key, keep_slots, keep_slots_per_key, max_outstanding, retention_ms, max_task_messages, max_task_children, max_log_entries (audited)',
   args: [
     { name: 'queue', help: 'the queue\'s name' },
-    { name: 'setting>=<value', help: `one or more, each setting once: ${Object.keys(SETTINGS).join(', ')}. A limit takes a whole number, or none to remove it; keep_slots and keep_slots_per_key true or false; retention_ms milliseconds; max_task_messages and max_task_children a whole number (1 to 1,000,000). The engine checks the ranges (contract: put_queue)`, repeats: true },
+    { name: 'setting>=<value', help: `one or more, each setting once: ${Object.keys(SETTINGS).join(', ')}. A limit takes a whole number, or none to remove it; keep_slots and keep_slots_per_key true or false; retention_ms milliseconds; max_task_messages and max_task_children a whole number (1 to 1,000,000), max_log_entries one from 1 to 10,000,000. The engine checks the ranges (contract: put_queue)`, repeats: true },
   ],
   flags: FLAGS,
   details: DETAILS,

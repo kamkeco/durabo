@@ -410,7 +410,10 @@ export const LOST_GRACE_MS = 1_000;
 export const SECRET_MARKER = 's3cr3t';
 const SECRET_MIN_LENGTH = 12;
 /** Session statements an SDK may send besides ripresa_v1 calls. Anything else is SQL the contract doesn't offer it. */
-const SESSION_SQL = /^\s*(set|reset|show|begin|start\s+transaction|commit|end|rollback|savepoint|release|listen|unlisten|discard|deallocate|select\s+1)\b|^\s*$/i;
+const SESSION_SQL = /^\s*(set|reset|show|begin|start\s+transaction|commit|end|rollback|savepoint|release|listen|unlisten|discard|deallocate|select\s+1)\b|^\s*$|^\s*select\s+current_setting\('default_transaction_isolation'\)\s+as\s+isolation\s*,/i;
+// The last alternative is the session-settings check (core contract, section 6, item 2): a read of
+// the session's isolation and timeouts, which an SDK makes before its first call (the Python SDK's
+// SESSION_SETTINGS, sdk/python/src/ripresa/_conn.py).
 /**
  * E08: a transactional step's own statements, which the contract has the SDK send (its transaction's
  * id, contract "Transactional steps (E08)" rule 3) and the scenario's step write (scenario-format.md,

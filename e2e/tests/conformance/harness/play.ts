@@ -16,6 +16,7 @@ import { canonical, fromPlain, isObject, type Json, type JsonObject, Num, obj, s
 import { flatInstructions, handlerKey, missingApis, type RunnerSpec, type Scenario } from './scenario.ts';
 import { auditCalls, buildTraces, ENGINE_ERROR_TYPES, toldLost } from './trace.ts';
 import { RecordingProxy } from './wire.ts';
+import { POOLER_URL } from "../../../fixtures/db.ts";
 
 export interface PlayFixtures {
   db: TestDb;
@@ -197,7 +198,8 @@ export async function play(scenario: Scenario, fx: PlayFixtures, options: PlayOp
   await installTransitionLog(session);
   let now = await clock.set(scenario.clock);
   const target = new URL(db.url);
-  const recording = new RecordingProxy({ host: target.hostname, port: Number(target.port || 5432) });
+  // Behind a transaction pooler (RIPRESA_TEST_POOLER_URL), each cycle carries the clock (wire.ts).
+  const recording = new RecordingProxy({ host: target.hostname, port: Number(target.port || 5432) }, { pooled: POOLER_URL !== undefined });
   await recording.start();
   await recording.setClock(now);
   const signatures = await loadSignatures(session);

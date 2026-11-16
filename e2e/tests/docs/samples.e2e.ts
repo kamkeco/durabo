@@ -72,12 +72,26 @@ test.describe('docs: samples', () => {
       `    ${fence}{.python data-illustrative="fragment: a signature"}`,
       '    def step(name, fn) -> T',
       `    ${fence}`,
+      // Another library's code (a migration guide's "before"): only code that uses one, and never Ripresa.
+      `${fence}{.python data-illustrative="other-library: but it's plain Python"}`,
+      'print("mine")',
+      fence,
+      `${fence}{.python data-illustrative="other-library: but it's Ripresa too"}`,
+      'from dbos import DBOS',
+      'import ripresa',
+      fence,
+      `${fence}{.python data-illustrative="other-library: Absurd's worker"}`,
+      'from absurd_sdk import Absurd',
+      fence,
+      `${fence}{.sh data-illustrative="other-library: DBOS's CLI"}`,
+      'dbos migrate',
+      fence,
     ].join('\n');
     const samples = parseSamples(page, 'probe.md');
-    expect(samples).toHaveLength(14);
+    expect(samples).toHaveLength(18);
     const problems = sampleProblems(samples, new Set(['claimed', 'claimed-out']));
     const lines = problems.map((p) => Number(/^probe\.md:(\d+):/.exec(p)?.[1]));
-    // One problem per bad sample, at its fence, and none for the four that hold.
+    // One problem per bad sample, at its fence, and none for the six that hold.
     expect(problems.join('\n')).toMatch(/probe\.md:1: a sample's info string is in braces/);
     expect(problems.join('\n')).toMatch(/probe\.md:7: no test in e2e\/tests\/docs runs data-test="unclaimed"/);
     expect(problems.join('\n')).toMatch(/probe\.md:10: a sample is either tested/);
@@ -88,7 +102,9 @@ test.describe('docs: samples', () => {
     expect(problems.join('\n')).toMatch(/probe\.md:25: an illustrative sample says why/);
     expect(problems.join('\n')).toMatch(/probe\.md:25: unknown reason "because"/);
     expect(problems.join('\n')).toMatch(/probe\.md:28: data-output="nothing" names no tested sample/);
-    expect([...new Set(lines)].sort((a, b) => a - b)).toEqual([1, 7, 10, 13, 16, 19, 22, 25, 28]);
+    expect(problems.join('\n')).toMatch(/probe\.md:43: "other-library", but the sample uses none of Absurd, DBOS/);
+    expect(problems.join('\n')).toMatch(/probe\.md:46: "other-library", but the sample names Ripresa beside DBOS/);
+    expect([...new Set(lines)].sort((a, b) => a - b)).toEqual([1, 7, 10, 13, 16, 19, 22, 25, 28, 43, 46]);
   });
 
   // Review B2: the old scanner saw only fences at the start of a line, behind spaces, so a sample in a

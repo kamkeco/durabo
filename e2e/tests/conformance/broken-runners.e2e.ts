@@ -5,10 +5,7 @@
 import { expect, test } from '../../fixtures/index.ts';
 import { compareGolden } from './harness/golden.ts';
 import { play } from './harness/play.ts';
-import { existsSync } from 'node:fs';
-import { join } from 'node:path';
-
-import { CATALOG_OPT_OUTS, loadRunners, loadScenarios, ROOT, type RunnerSpec } from './harness/scenario.ts';
+import { CATALOG_OPT_OUTS, loadRunners, loadScenarios, type RunnerSpec, unavailable } from './harness/scenario.ts';
 
 const BROKEN: RunnerSpec = {
   name: 'broken',
@@ -22,7 +19,7 @@ const BROKEN: RunnerSpec = {
  * an SDK counterpart of a SQL broken runner, where the SDK's own options give the same defect (item 9).
  */
 const TYPESCRIPT = loadRunners().find((r) => r.name === 'typescript');
-const MISCONFIGURED: RunnerSpec | undefined = TYPESCRIPT === undefined || (TYPESCRIPT.requires !== undefined && !existsSync(join(ROOT, TYPESCRIPT.requires)))
+const MISCONFIGURED: RunnerSpec | undefined = TYPESCRIPT === undefined || unavailable(TYPESCRIPT) !== undefined
   ? undefined
   : { ...TYPESCRIPT, name: 'typescript-misconfigured', known: [] };
 

@@ -24,6 +24,8 @@
 //   diagram        a Mermaid diagram (lang mermaid): a picture, not code
 //   own-checks     shell commands that are only the repository's own checks and test suites
 //                  (OWN_CHECKS), which scripts/lint.sh and CI run: a docs test is part of the suite
+//   other-library  the code of a library a migration guide moves from (OTHER_LIBRARIES: Absurd,
+//                  DBOS), shown beside its Ripresa version: it uses that library and never Ripresa
 
 import { execFile, execFileSync } from 'node:child_process';
 import { mkdtempSync, readdirSync, readFileSync } from 'node:fs';
@@ -170,7 +172,17 @@ export function docPage(path: string): DocPage {
 
 // --- The rules every sample follows ----------------------------------------------------------------
 
-export const REASONS = ['needs-docker', 'placeholder', 'excerpt', 'fragment', 'diagram', 'own-checks'] as const;
+export const REASONS = ['needs-docker', 'placeholder', 'excerpt', 'fragment', 'diagram', 'own-checks', 'other-library'] as const;
+
+/**
+ * The libraries the migration guides move from, each by what marks its code: its Python package
+ * imported, its CLI run, or its SQL functions called. An "other-library" sample shows one of them
+ * (a test can't run it without that library) and never names Ripresa (code that does is ours to run).
+ */
+export const OTHER_LIBRARIES: Readonly<Record<string, RegExp>> = {
+  Absurd: /^\s*(?:from|import)\s+absurd_sdk\b|^\s*absurdctl\s|\babsurd\.[a-z_]+\s*\(/m,
+  DBOS: /^\s*(?:from|import)\s+dbos\b|^\s*dbos\s+[a-z]/m,
+};
 
 /** The repository's own checks and suites: the only commands an "own-checks" sample may hold. */
 export const OWN_CHECKS = ['uv sync', 'uv run mypy', 'uv run pyright', 'uv run ruff check', 'uv run ruff format --check', 'scripts/e2e.sh', 'scripts/lint.sh', 'scripts/build-docs.sh'] as const;
@@ -344,6 +356,12 @@ export function sampleProblems(samples: readonly Sample[], claimed: ReadonlySet<
         if (others.length > 0) problems.push(`${where}: "own-checks", but ${others.map((c) => `"${c}"`).join(', ')} isn't one of the repository's own checks (${OWN_CHECKS.join(', ')}): a test can run it`);
         break;
         }
+      case 'other-library': {
+        const library = Object.keys(OTHER_LIBRARIES).find((name) => (OTHER_LIBRARIES[name] as RegExp).test(s.code));
+        if (library === undefined) problems.push(`${where}: "other-library", but the sample uses none of ${Object.keys(OTHER_LIBRARIES).join(', ')}: a test can run it`);
+        else if (/ripresa/i.test(s.code)) problems.push(`${where}: "other-library", but the sample names Ripresa beside ${library}: a test can run Ripresa's code`);
+        break;
+      }
       default:
         problems.push(`${where}: unknown reason "${reason}" (one of ${REASONS.join(', ')})`);
     }
