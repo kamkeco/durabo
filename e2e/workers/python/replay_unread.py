@@ -19,9 +19,8 @@ import json
 import sys
 
 import psycopg
-from psycopg.rows import dict_row
-
 import ripresa
+from psycopg.rows import dict_row
 from ripresa import testing
 
 app = ripresa.App()
@@ -57,16 +56,19 @@ async def handler(ctx: ripresa.Context, payload: dict) -> str:
 
 async def main() -> None:
     ref = await handler.enqueue({}, max_attempts=2, retry=ripresa.RetryPolicy.fixed(0))
-    async with testing.worker(app, queues=["replay_unread"], lease=10, concurrency=1, checkpoint_page=page):
-        async with await psycopg.AsyncConnection.connect(app.dsn, autocommit=True, row_factory=dict_row) as db:
-            for _ in range(3000):
-                cur = await db.execute("select state, epoch, result, error from ripresa_v1.task(%s)", (ref.task_id,))
-                row = await cur.fetchone()
-                if row and row["state"] in ("succeeded", "quarantined", "failed"):
-                    cur = await db.execute("select seq, kind, name from ripresa_v1.checkpoints(%s)", (ref.task_id,))
-                    print(json.dumps({"task": row, "history": await cur.fetchall()}, default=str), flush=True)
-                    return
-                await asyncio.sleep(0.01)
+    async with (
+        testing.worker(app, queues=["replay_unread"], lease=10, concurrency=1, checkpoint_page=page),
+        await psycopg.AsyncConnection.connect(app.dsn, autocommit=True, row_factory=dict_row) as db,
+    ):
+        for _ in range(3000):
+            cur = await db.execute("select state, epoch, result, error from ripresa_v1.task(%s)", (ref.task_id,))
+            row = await cur.fetchone()
+            if row and row["state"] in ("succeeded", "quarantined", "failed"):
+                cur = await db.execute("select seq, kind, name from ripresa_v1.checkpoints(%s)", (ref.task_id,))
+                print(json.dumps({"task": row, "history": await cur.fetchall()}, default=str), flush=True)
+                break
+            await asyncio.sleep(0.01)
+        else:
             raise RuntimeError("the task did not settle")
     await app.close()
 

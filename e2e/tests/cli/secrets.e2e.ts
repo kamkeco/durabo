@@ -49,7 +49,7 @@ test.describe('cli: a connection option\'s value is never printed', () => {
       for (const command of commands) {
         for (const format of ['text', 'json'] as const) {
           const args = [...command, ...(format === 'json' ? ['--json'] : [])];
-          const run = await cli(procs, null, args, { url, env: c.env });
+          const run = await cli(procs, null, args, { url, env: c.env ?? {} });
           const output = `${run.stdout}${run.stderr}`;
           expect(output, `${args.join(' ')} (exit ${run.code}):\n${output}`).not.toContain(MARKER);
           if (c.names !== undefined) {
