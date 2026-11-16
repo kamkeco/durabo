@@ -168,6 +168,7 @@ def main() -> None:
     parser.add_argument("--faults", action="store_true", help="the faults tasks_faults.py's tasks arm")
     parser.add_argument("--no-wake-ups", action="store_true", help="the worker's wake_ups option off: it only polls")
     parser.add_argument("--listener-dsn", default=None, help="the worker's listener_dsn option")
+    parser.add_argument("--arm-delay", type=float, default=None, help="the worker's arm_delay option (default: SDK's)")
     parser.add_argument("--pooled-pid", type=int, default=None, help="every connection reports this backend PID")
     parser.add_argument(
         "--slow-stop-lookup", type=float, default=None, help="old backends' lookups fail, at stop slowly"
@@ -230,6 +231,7 @@ def main() -> None:
         listener_dsn=args.listener_dsn,
         health_port=args.health_port,
         liveness_bound=args.liveness_bound,
+        **({} if args.arm_delay is None else {"arm_delay": args.arm_delay}),
     )
     if args.decimal_context is None:
         worker.run_sync()

@@ -111,6 +111,10 @@ SETTLED = "its handler has settled"
 _ALL = "*"  # every queue, as one shard, while the engine's shards aren't known
 _RETRYABLE_DB = (psycopg.OperationalError, PoolTimeout)
 _DUE_NOW_FLOOR_S = 0.01  # the maintenance loop's pause between ticks while tick reports something due now
+# The claims' interval within the arm delay, jittered 0.8 to 1.2 like the poll interval: a task enqueued
+# then waits at most 12 ms plus a claim's round trip, inside E07's 20 ms p99 (S5b, measured in
+# docs/performance/envelope-draft.md).
+_ARM_POLL_S = 0.01
 P = ParamSpec("P")
 T = TypeVar("T")
 
@@ -155,6 +159,10 @@ class Worker:
       as soon as it's enqueued; ``False`` only polls. The listener is one session of its own, on
       ``listener_dsn`` (default: the app's DSN): a direct or session-pooled connection, never through
       a transaction pooler, where LISTEN and session locks don't work;
+    * ``arm_delay``: with wake-ups, how long an idle worker keeps claiming, every 10 ms or so, after
+      its last task before it arms (default 0.25 s; 0 arms at once). A worker that gets its next task
+      within it never arms between tasks, so the producers of a busy shard notify nobody, and a task
+      enqueued meanwhile starts at one of those claims;
     * ``shutdown_grace``: how long running handlers get to finish after SIGTERM before their
       leases are released (a second signal skips it);
     * ``pool_size``: connections on the event loop; ``threads``: threads for sync handlers;
@@ -182,6 +190,7 @@ class Worker:
         concurrency: int = 10,
         lease: float | timedelta = 30.0,
         poll_interval: float = 1.0,
+        arm_delay: float = 0.25,
         shutdown_grace: float = 30.0,
         pool_size: int | None = None,
         threads: int | None = None,
@@ -222,6 +231,11 @@ class Worker:
         # Numbers are checked before they're converted (PY12-S2): a huge one is refused, naming it.
         self.poll_interval = max(0.01, check_seconds("poll_interval", poll_interval, positive=True))
         self.shutdown_grace = check_seconds("shutdown_grace", shutdown_grace)
+        # The arm delay (S5b): after its last task an idle worker claims every _ARM_POLL_S (jittered)
+        # before it arms. Those claims are its cost; a task enqueued meanwhile waits for the next one.
+        self.arm_delay = check_seconds("arm_delay", arm_delay)
+        self._arm_poll = _ARM_POLL_S
+        self._worked_at: float | None = None  # monotonic: the last claim that took a task, or a task's end
         self.pool_size = (
             min(self.concurrency, 4) + 1 if pool_size is None else check_int("pool_size", pool_size, 1, MAX_BATCH)
         )
@@ -758,6 +772,7 @@ class Worker:
                     continue
                 todo = set[str]()
                 if got.slots:
+                    self._worked_at = time.monotonic()  # the arm delay counts from here
                     try:
                         if not self._stopping:  # at stop no new listener call starts: step 7 releases (S8)
                             await lst.release(lst.holding())  # step 3: before a task runs, every key goes
@@ -823,17 +838,27 @@ class Worker:
                     self._wake_state(lst, channel, state, todo, after_work)
                 if self._stopping:
                     break
+            # The arm delay (S5b, E07's Done-when 4): within arm_delay of its last task an idle worker
+            # doesn't arm its idle shards; it claims them again every _ARM_POLL_S instead, until a claim
+            # takes a task or the delay is over, and then arms. Workers that get their next task within
+            # it never arm between tasks, so a busy shard's producers don't notify. Only claims: step 2
+            # and every other step are unchanged, and the shards that hold a key keep it.
+            claim_at: float | None = None  # the arm delay's next claim (monotonic)
             if lst.conn is not None:
                 idle = lst.idle(exclude=set(giveup_due))
-                if idle:
+                until = self._arm_after() if idle else None
+                if until is not None:
+                    claim_at = min(until, time.monotonic() + self._arm_poll * random.uniform(0.8, 1.2))
+                elif idle:
                     for channel, state in (await lst.arm(idle)).items():  # step 2
                         self._wake_state(lst, channel, state, todo, after_work)
-                elif polled and not to_check:
+                if polled and not to_check and (claim_at is not None or not idle):
                     await lst.round_trip()
             if todo or self._stopping:
                 continue
             # Step 4: wait for a flag that counts, a back-off, the safety poll or a freed slot.
             dues = [poll_at, lst.next_due(), min(giveup_due.values(), default=None), lst.owed_due(), lst.ping_due()]
+            dues.append(claim_at)
             if lst.conn is None and not lst.disabled:
                 dues.append(lst.reconnect_at)
             deadline = min(due for due in dues if due is not None)
@@ -851,8 +876,18 @@ class Worker:
             for shard in [shard for shard, at in giveup_due.items() if now >= at]:
                 todo.add(shard)  # its back-off is over: claimed again, its delay kept until a round resets it
                 del giveup_due[shard]
+            if claim_at is not None and now >= claim_at:
+                todo.update(everything())  # the arm delay's claim; once it's over, the next pass arms
             if self._wake.is_set() or now >= poll_at or _ALL in todo:
                 todo = None  # a freed slot, or the safety poll: claim everything
+
+    def _arm_after(self) -> float | None:
+        """While the arm delay runs (within ``arm_delay`` of the worker's last task): when it ends,
+        monotonic. None once it's over, or before the worker's first task: it arms."""
+        if self._worked_at is None or self.arm_delay <= 0:
+            return None
+        until = self._worked_at + self.arm_delay
+        return until if time.monotonic() < until else None
 
     async def _claim_failed(self, exc: BaseException, delay: float) -> float:
         """A claim that failed (an error, not an answer): logged, then its back-off, 0.1 s doubling to
@@ -1228,6 +1263,7 @@ class Worker:
             self._keeper.finish(lease, final)
             if self._running.get(claimed.task_id) is slot:
                 del self._running[claimed.task_id]
+            self._worked_at = time.monotonic()  # the arm delay counts from a task's end too
             self._wake.set()
             if run.observer is not None:  # last: every call of the attempt answered or abandoned
                 await run.observe("attempt_ended", outcome=run.outcome, go_on=False)
