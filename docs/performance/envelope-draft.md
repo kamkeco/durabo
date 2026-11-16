@@ -319,6 +319,40 @@ where the notified path measured 17.9 ms before. The p50 is the same (3.3 agains
 the delay fits the budget is for the reference environment, where a claim's round trip is about a
 millisecond.
 
+**Against a poll-only fleet (S5b, 2026-11-16, indicative).** The switch-off side above still pays the
+delay's claims, which a fleet without push wake-ups never makes, so it flatters the cost. A second
+script plays three fleets in the same run, each started and stopped for its own phase and drained
+after it, in the six orders in turn: **A**, the shipped worker (`arm_delay` 0.25 s), notifications on;
+**B**, the same worker, notifications off engine-side; **C**, a poll-only worker (`wake_ups=False`, the
+same K and `poll_interval`), notifications on. 8 producers at 50/s each, 16 rounds of 4 s, :55442 with
+fsync on. Costs are paired medians of the producers' mean enqueue call time (1 − the baseline's over
+the fleet's), with their 95% intervals; throughput held in every pair (median 0.0%, every interval
+within ±0.1%).
+
+| pair | K = 16 | K = 4 |
+|---|---|---|
+| A against C: push wake-ups as shipped | **20.2% (3.6% to 41.1%)** | 6.9% (0.1% to 18.9%) |
+| A against B: the NOTIFY side | 27.9% (10.6% to 34.2%) | 7.3% (−14.7% to 14.0%) |
+| B against C: the delay's polling | −4.9% (−30.0% to 19.7%) | 1.9% (−16.6% to 22.8%) |
+
+| fleet | commits that notify | mean call | enqueue-to-start p50 / p99 | claims a second | `wake_arm` a second | server CPU |
+|---|---|---|---|---|---|---|
+| A, K = 16 | 3.3% | 4.71 ms | 4.2 / 61.3 ms | 1,593 | 17 | 2.48 cores |
+| B, K = 16 | 0 | 3.18 ms | 3.8 / 66.7 ms | 1,340 | 2 | 2.31 |
+| C, K = 16 | 0 | 3.54 ms | 7.9 / 115 ms | 160 | 0 | 2.36 |
+| A, K = 4 | 0.5% | 3.49 ms | 4.0 / 19.9 ms | 666 | 0 | 1.81 |
+| B, K = 4 | 0 | 3.41 ms | 4.3 / 383 ms | 566 | 0 | 1.75 |
+| C, K = 4 | 0 | 3.30 ms | 9.6 / 590 ms | 117 | 0 | 1.82 |
+
+At K = 16 push wake-ups as shipped cost 10% or more of the call time on this machine, and it isn't
+the delay's polling: B against C is within noise either way, while 1,180 more claims a second cost
+the server no measurable CPU. It's what an armed fleet does. A's workers still call `wake_arm` 17
+times a second (B's, 2), and a notification wakes every covered worker on the shard to claim (A makes
+250 more claims a second than B). Phases that start their fleet fresh also open armed, since a worker
+arms at once before its first task; the earlier run, whose fleet stayed up, measured the NOTIFY side
+at 3.4%. The per-round means spread widely (C alone from 2.66 to 15.9 ms at K = 16), so this is
+indicative. The poll-only fleet's p99 is its safety poll's.
+
 ## What runs out first
 
 In the order this machine hit them:
@@ -354,6 +388,10 @@ In the order this machine hit them:
   are in `research/`), for E16's comparison.
 - Wake-up latency once E07 merges (`bench/wake.py`), with wake arming's cost on
   `enqueue_many(1000)` and on one shard under contention.
+- Enqueue-to-start p99 with the default `arm_delay` (0.25 s, claims about every 10 ms) in the
+  arming regime: SDK workers that outpace their producers (K = 16 at 50/s per producer, 8
+  producers). This machine's 25.9 ms tracks its round trips, not the delay (S5b). If it misses the
+  20 ms budget there, first shorten the in-delay claim interval, then build the coalescing notifier.
 - The rest of E16's list, not built yet: retention cost at scale, payload sizes, many queues, hot
   keys, and bloat under long-running snapshots.
 - The CI gate's first run on GitHub's PostgreSQL 17 service: if its buffer counts differ from the
