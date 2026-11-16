@@ -103,4 +103,9 @@ nav:
           - Traceability: reference/spec/traceability.md
           - Open issues: reference/spec/open-issues.md
           - Core contract: reference/core-contract.md
+      - Stable interfaces:
+          - SQL API: reference/stable/sql.md
+          - Python API: reference/stable/python.md
+          - CLI: reference/stable/cli.md
+          - Metrics, spans and explain: reference/stable/observability.md
   - Versioning: versioning.md

@@ -69,6 +69,7 @@ from ._errors import (
     WorkerStopping,
 )
 from ._failure import bounded, clean_json, describe, error_object, traceback_of
+from ._hold import hold
 from ._lease import SUSPEND_GRACE_S, Lease, Work
 from ._otel import NOSPAN, Span, Telemetry
 from ._otel import current as current_span
@@ -90,7 +91,7 @@ from ._stepfail import survived
 from ._transaction import EngineDatabase
 from ._waits import stored_problem
 from ._work import current, untracked
-from .testing import Boundary, BoundaryInfo, BoundaryPoint, BoundarySignal, hold
+from .testing import Boundary, BoundaryInfo, BoundaryPoint, BoundarySignal
 
 if TYPE_CHECKING:
     from ._app import App
@@ -235,7 +236,7 @@ class Run:
     async def observe(self, point: BoundaryPoint, *, go_on: bool = True, **where: Any) -> bool:
         """The testing observer at ``point``, awaited on this attempt's own path until it returns or
         the signal aborts: then it, and what it started, is cancelled, and waited for until it has
-        ended (it is a piece of the attempt: ``testing.hold``). True when it returned; False when the
+        ended (it is a piece of the attempt: ``ripresa._hold``). True when it returned; False when the
         hold was aborted or the observer raised (logged: the attempt then stops as at a shutdown). An
         abort by the worker's stop marks the lease ``stopping``, so the stop handling follows. With
         ``go_on`` an abort raises the attempt's control flow, and the operation that came next never

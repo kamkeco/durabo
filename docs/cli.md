@@ -5,6 +5,11 @@ the web UI comes later). It's written in TypeScript on the TypeScript SDK's clie
 limits, protocol negotiation, SQLSTATE mapping, the value profile), and ships as one executable, as
 an npm package, as a container image and as a PyPI wheel per platform (see Installing).
 
+Stable for 1.x ([versioning](versioning.md), release gate 2): the commands, their arguments and
+flags, the exit codes, the environment variables and every `--json` document, as
+[docs/stable/cli.md](stable/cli.md) lists them; a 1.x release only adds to them. The human-readable
+output isn't covered.
+
 ```{data-illustrative="placeholder: the synopsis, each command below"}
 ripresa <command> [arguments] [flags]
 ```
@@ -212,8 +217,12 @@ name, with `--reason` if given. Nothing writes to a table directly.
 
 Human tables by default. With `--json`, every command prints one JSON document on stdout (the shapes
 below); an error is one JSON object on stderr, `{"error": {"kind", "message", "fix", "exit"},
-"warnings"?: [...]}`, and stdout stays empty. Times are UTC: ISO 8601 with microseconds in JSON, to
-the second in tables.
+"warnings"?: [...]}`, and stdout stays empty. A command's own answer that isn't a success is not an
+error: `doctor`'s problems (exit 1) and a refusal in the current state (exit 7: cancelling a finished
+task, resuming or rerunning one that can't be, undraining a version that isn't draining, an export that left a
+task out) print their document on stdout and no error object; `versions status` of a version that
+isn't draining prints its status on stdout and the error (exit 6) on stderr. Times are UTC: ISO 8601
+with microseconds in JSON, to the second in tables.
 
 Warnings, the CLI's own and those of Node and node-postgres (a password file it couldn't use),
 are printed once, at the end: a `ripresa: warning: ...` line
@@ -534,15 +543,17 @@ while workers of the version go on claiming its live tasks. `undrain` undoes it.
 audited. Exit 0 draining (or already draining) and undrained, 7 undrain of a version that isn't
 draining. JSON: `{"queue", "task", "version", "status"}`.
 
-### `versions status <queue> <task> <version> [--wait] [--interval <ms>] [--timeout <s>]`
+### `versions status <queue> <task> <version> [--wait] [--interval-ms <ms>] [--timeout-ms <ms>]`
 
 A drain's state (`ripresa_v1.drain_status`, at READ COMMITTED, each call its own transaction):
 `settling` while a transaction that may have missed the drain is open (it names the backend's pid and
 its snapshot or xid, or a prepared transaction), `draining` while live tasks of the version remain
 (each state's yes or no), `empty` once none is left and no enqueue that missed the drain can still
 commit one. A call during which the drain is undone or redone raises 40001 and is made again at once.
-`--wait` polls (every second by default) until `empty`, printing each change, and says when the
-drain's generation changes between two calls (an undrain and a new drain). Administrator, on a
+`--wait` polls (every `--interval-ms`, a second by default) until `empty`, printing each change, and
+says when the drain's generation changes between two calls (an undrain and a new drain);
+`--timeout-ms` gives up after that long (0, the default: never). Every duration the CLI takes is in
+milliseconds, its flag named `-ms`. Administrator, on a
 primary. Exit 0 (with `--wait`, once empty), 6 not draining, 7 `--wait` timed out or the version was
 undrained meanwhile. JSON: `{"queue", "task", "version", "status": {"state", "generation", "live",
 "waiting_for", "schedules", "drained_at", "settled_at"}, "changes"?}`.

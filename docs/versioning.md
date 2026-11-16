@@ -1,6 +1,7 @@
 # Versioning policy
 
-> **Draft, pending approval by the project lead.**
+> **Pending the project lead's approval** (release gate 10). The interfaces it covers were reviewed
+> for 1.0 and are marked stable (release gate 2; [What 1.0 declares stable](#what-10-declares-stable)).
 
 Ripresa follows [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html). This page says what a version number promises, which interfaces it covers, which versions get fixes, how deprecations work, and how the SDKs and the engine agree on a protocol.
 
@@ -25,11 +26,13 @@ For a release `MAJOR.MINOR.PATCH`:
 | Interface | Covered | Not covered |
 |---|---|---|
 | SQL API | Everything in the `ripresa_v1` schema: function names, argument names, types and defaults, results, and the errors the contract defines (such as `RP002`) and when they're raised. The task states and the transitions between them. The value profile: which values the engine accepts. | Every other schema and object, such as internal tables, views and functions. Reading them is fine for debugging, but they can change in any release. |
-| SDK APIs | The names the Python package `ripresa` and the TypeScript package export, their signatures and types, and their documented behaviour, including the durable behaviour: how steps are identified and replayed. | Names that start with `_` in Python, anything a TypeScript package doesn't export, and modules documented as internal. |
+| SDK APIs | The names the Python package `ripresa` and the TypeScript package export, their signatures and types, and their documented behaviour, including the durable behaviour: how steps are identified and replayed. | Names that start with `_` in Python, members whose docstring starts "Internal" (the SDK's own, called across its modules), anything a TypeScript package doesn't export, and modules documented as internal. |
 | CLI | Commands, flags, exit codes and machine-readable (`--json`) output. | Human-readable output. |
 | Metrics and traces | Metric names, types, units and label names. Span names and attribute names. | Log messages. |
 | Configuration | Setting names, environment variables, accepted values and defaults. | |
 | Stored state | A workflow started on one release resumes on any later release with the same major version. Checkpoints and suspended workflows survive upgrades. | |
+
+Each covered interface has an inventory, made from the code: [the SQL API](stable/sql.md), [the Python package](stable/python.md), [the CLI](stable/cli.md), and [metrics, spans, logs and `explain`](stable/observability.md). `scripts/stable-inventory.sh` writes them, and a test fails whenever one of them and the code disagree, so a change that removes or renames anything covered shows as a removed line in review.
 
 Some details:
 
@@ -44,6 +47,15 @@ Some details:
 - A default can change in a minor release when the old value stays available and the changelog says so. A default that a guarantee depends on changes only in a major release.
 - Features documented as experimental are off by default and can change or go away in a minor release, until they're declared stable.
 - The published performance envelope is enforced in CI. Falling outside it is a bug, but performance isn't an interface.
+
+## What 1.0 declares stable
+
+Everything the table above covers is stable from 1.0.0, as its inventory lists it, with these limits:
+
+- **Engine-only in 1.0: durable AI agents (E22).** The `ripresa_v1` functions for message logs, streams, approvals and budgets (`log_append`, `log_entries`, `log_head`, `log_tail`, `stream_append`, `stream_read`, `stream_channel`, `watch_stream`, `decide`, `put_budget`, `budget_reserve`, `budget_settle`, `budget_status`) are stable SQL: their names, arguments, results and errors are covered like any other. No 1.0 SDK calls them yet; the Python and TypeScript SDKs' APIs for them come in 1.1, and their design (the contract's "Durable AI agents (E22)", SDK rules) isn't covered until then.
+- **Experimental in 1.0: the Python testing kit's fault points.** `ripresa.testing`'s fault injection (`arm`, `arm_from_env`, `disarm`, `fired`, `release`, `fault_boundary`, `Armed`, `FAULT_POINTS`, `KILL_STATUS` and the `RIPRESA_FAULTS` variable) names points inside the SDK's own steps, which a later release may move, add or remove. It is off unless a test arms it. The rest of `ripresa.testing` (the virtual clock, the in-process worker, `history`, `assert_once`, the boundary observer) and the pytest plugin are stable.
+- **Not in 1.0: the TypeScript SDK and the UI.** The CLI is built on the TypeScript SDK's client, but the SDK's own API is declared stable with 1.1, its first release for applications.
+- **Planned additions,** which minor releases make: rate limits in `flow_status` and `explain` (the contract's "Rate limits", **Visibility**), a link from one attempt's span to the next (protocol 2).
 
 ## Which versions get fixes
 

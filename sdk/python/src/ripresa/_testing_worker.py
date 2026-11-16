@@ -75,18 +75,18 @@ class InProcessWorker:
         self._db: psycopg.AsyncConnection[Any] | None = None
 
     def start(self) -> None:
-        """Starts the worker as a task of the running loop."""
+        """Internal: starts the worker as a task of the running loop (``testing.worker`` does)."""
         self.worker.on_stuck = self.report_stuck
         self._runner = asyncio.ensure_future(self.worker.run())
 
     def report_stuck(self, what: str) -> None:
-        """The worker's ``on_stuck``, called from its watchdog thread."""
+        """Internal: the worker's ``on_stuck``, called from its watchdog thread."""
         with self._lock:
             self._stuck.append(what)
         self.worker.stop()
 
     def check(self) -> None:
-        """Raises ``StuckHandler`` if user code got stuck, or what the worker's run raised."""
+        """Internal: raises ``StuckHandler`` if user code got stuck, or what the worker's run raised."""
         with self._lock:
             stuck = list(self._stuck)
         if stuck:

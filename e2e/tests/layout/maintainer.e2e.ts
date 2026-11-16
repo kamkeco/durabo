@@ -199,4 +199,65 @@ test.describe("the owner's maintainer (B4)", () => {
     await migration.query('select pg_advisory_unlock_all()');
     expect(await e.query(NEXT)).toEqual([]);
   });
+
+  // S10's F1: observability.md 2.8 and E17's decision 3 promise the gauge; the scrape didn't emit it.
+  test("the scrape's ripresa_maintainer_missing is history_status's missing: 0, then 1 once a due bucket has waited a bucket's width", async ({ db }) => {
+    const e = await Engine.open(db);
+    await buckets(e);
+    await clearOld(e);
+    const gauge = async () =>
+      (await e.query<{ value: number }>("select value from ripresa_v1.metrics(null, false) where name = 'ripresa_maintainer_missing' and queue is null and label is null")).map((r) => r.value);
+    const missing = async () => (await e.one<{ m: boolean }>("select (ripresa_v1.history_status() ->> 'missing')::boolean as m")).m;
+    expect(await gauge()).toEqual([0]);
+    await e.putQueue('q', { retention_ms: 3_600_000 });
+    const t = await finished(e, 1);
+    await retire(e, t.bucket);
+    expect(await missing()).toBe(false);
+    expect(await gauge()).toEqual([0]);
+    const width = (await e.one<{ ms: string }>('select (extract(epoch from ripresa.history_width()) * 1000)::bigint as ms')).ms;
+    await e.advance(Number(width) + 1000);
+    expect(await missing()).toBe(true);
+    expect(await gauge()).toEqual([1]);
+    // The maintainer detaches it: no longer missing.
+    await maintain(e);
+    expect(await missing()).toBe(false);
+    expect(await gauge()).toEqual([0]);
+  });
+
+  // The other half of "missing" (B "The status function"), kept when history_missing became one pass
+  // (S10 after the merge trial): the cap reached while a bucket the retention job emptied waits for a
+  // detach, before any bucket has waited a bucket's width. The states are written here, as the
+  // retention job (emptied: cursor.e2e.ts reaches it through ticks) and the maintainer (detached)
+  // leave them, and the cap with a row of a bucket far ahead: history_missing reads the rows only.
+  test("ripresa_maintainer_missing is 1 at the cap while an emptied bucket waits for its detach, before a bucket's width", async ({ db }) => {
+    const e = await Engine.open(db);
+    await buckets(e);
+    await clearOld(e);
+    const gauge = async () =>
+      (await e.query<{ value: number }>("select value from ripresa_v1.metrics(null, false) where name = 'ripresa_maintainer_missing' and queue is null and label is null")).map((r) => r.value);
+    const status = async () => await e.one<{ m: boolean; cap: boolean }>(
+      "select (s ->> 'missing')::boolean as m, (s ->> 'cap_reached')::boolean as cap from ripresa_v1.history_status() as s");
+    await e.putQueue('q', { retention_ms: 3_600_000 });
+    const t = await finished(e, 1);
+    await retire(e, t.bucket);
+    await e.query("update ripresa.history_buckets set state = 'emptied' where id = $1", [t.bucket]);
+    // One bucket under the cap: the newest buckets ahead counted as detached.
+    await e.query(`update ripresa.history_buckets set state = 'detached' where id in (
+      select id from ripresa.history_buckets where state = 'open'
+      order by id desc limit greatest(0, ripresa.history_attached() - ripresa.history_cap() + 1))`);
+    expect(await status()).toEqual({ m: false, cap: false });
+    expect(await gauge()).toEqual([0]);
+    // At the cap: buckets far ahead (one, unless the install's own lie further under it).
+    const far = (await e.query<{ id: string }>(`insert into ripresa.history_buckets (id, lo, hi, state, created_at)
+      select nextval('ripresa.history_bucket_ids'), '3000-01-01'::timestamptz + make_interval(days => n),
+             '3000-01-02'::timestamptz + make_interval(days => n), 'open', ripresa.now()
+      from generate_series(1, ripresa.history_cap() - ripresa.history_attached()) as n returning id::text`)).map((r) => r.id);
+    expect(far.length).toBeGreaterThan(0);
+    expect(await status()).toEqual({ m: true, cap: true });
+    expect(await gauge()).toEqual([1]);
+    // Under it again: the emptied bucket alone, within its width, isn't missing.
+    await e.query("update ripresa.history_buckets set state = 'detached' where id = $1", [far[0]]);
+    expect(await status()).toEqual({ m: false, cap: false });
+    expect(await gauge()).toEqual([0]);
+  });
 });

@@ -149,6 +149,34 @@ begin
   perform ripresa.maintenance_unlock();
 end $$;
 
+-- Whether the owner-run maintainer is missing (B "The status function"; E17's decision 3): a
+-- bucket has been due for its detach for longer than a bucket's width, or the cap is reached while
+-- buckets the retention job emptied wait for a detach. history_status's "missing", and the scrape's
+-- ripresa_maintainer_missing (905_metrics_read.sql).
+-- One pass over the rows tick records, history_buckets (at most the cap's attached and the detached
+-- ones awaiting their drop): the oldest due bucket's retired_at, the attached count and whether one
+-- is emptied. PL/pgSQL, so its plan is kept (history_attached, 440): a SQL function with subqueries
+-- is planned afresh on every call before PostgreSQL 18, and that planning read each of
+-- history_buckets' indexes' metapages, 16 buffers a scrape (the bench gate's metrics_buffers, S10's
+-- merge trial). The width, a probe of queues_retention, is read only when a bucket is due.
+create function ripresa.history_missing(p_now timestamptz) returns boolean
+language plpgsql stable
+as $$
+declare
+  v_due timestamptz;
+  v_attached int;
+  v_emptied boolean;
+begin
+  select (array_agg(b.retired_at order by b.id) filter (where b.state in ('retiring', 'emptied')))[1],
+         count(*) filter (where b.state <> 'detached'), coalesce(bool_or(b.state = 'emptied'), false)
+    into v_due, v_attached, v_emptied
+  from ripresa.history_buckets as b where b.id > 0;
+  if v_emptied and v_attached >= ripresa.history_cap() then
+    return true;
+  end if;
+  return v_due is not null and v_due < p_now - ripresa.history_width();
+end $$;
+
 -- The history layout's status for operators (observer and administrator; B "The status function";
 -- E18 exports it as ripresa_maintainer_missing): {
 --   "now", "cap" (history_cap()), "attached" (buckets counted against it, emptied ones included),
@@ -178,7 +206,6 @@ declare
   v_due record;
   v_close record;
   v_last timestamptz := (select b.maintained_at from ripresa.history_buckets as b where b.id = 0);
-  v_width interval := ripresa.history_width();
   v_attached int := ripresa.history_attached();
   v_cap int := ripresa.history_cap();
   v_overflow int := (select count(*)::int from (select 1 from ripresa.finished_overflow limit 1001) as x);
@@ -209,8 +236,7 @@ begin
     'overflow_capped', v_overflow > 1000,
     'maintainer', case when v_last is null then null
                        else jsonb_build_object('last_run', ripresa.iso(v_last), 'ms_ago', ripresa.ms_between(v_last, v_now)) end,
-    'missing', coalesce(v_due.retired_at < v_now - v_width, false)
-               or (v_attached >= v_cap and exists (select 1 from ripresa.history_buckets as b where b.state = 'emptied' and b.id > 0)),
+    'missing', ripresa.history_missing(v_now),
     'waiting_for', jsonb_build_object(
       'seal', case when v_close.id is null then null
                    else ripresa.barrier_holder(v_close.close_mark, v_close.seal_horizon, true) end,

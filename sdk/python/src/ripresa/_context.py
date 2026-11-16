@@ -1516,7 +1516,7 @@ class SyncContext(_Base):
         raise AssertionError("unreachable")
 
     def undecodable_payload(self, exc: CodecError) -> NoReturn:
-        """The payload doesn't decode into the handler's type: quarantine this task alone."""
+        """Internal: the payload doesn't decode into the handler's type: quarantine this task alone."""
         self._call(self._run.undecodable("payload", exc))
         raise AssertionError("unreachable")
 

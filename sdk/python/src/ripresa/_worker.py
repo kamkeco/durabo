@@ -62,6 +62,7 @@ from ._failure import describe, minimal_error
 from ._health import Health
 from ._health import serve as serve_health
 from ._hello import greet
+from ._hold import hold
 from ._lease import EXIT_STUCK_HANDLER, Keeper, Lease, StuckHandler
 from ._listener import Listener
 from ._migrate import check_protocol
@@ -91,7 +92,7 @@ from ._test_install import require_test_install
 from ._transaction import EngineDatabase, engine_database
 from ._waits import profile_problem
 from ._work import CountingExecutor, begin, task_factory
-from .testing import Boundary, BoundaryInfo, BoundarySignal, hold
+from .testing import Boundary, BoundaryInfo, BoundarySignal
 
 # Named fault points on the pool's engine calls (``_faults.py``): before the call is sent, and after
 # it answered, before the SDK reads the answer.
@@ -473,7 +474,7 @@ class Worker:
             raise
 
     def refused(self, exc: ProtocolMismatch | NotATestInstall, where: str) -> None:
-        """The database refused this SDK's protocol (``RP002``), or a virtual clock found it isn't a
+        """Internal: the database refused this SDK's protocol (``RP002``), or a virtual clock found it isn't a
         test install (``NotATestInstall``, PY16-B2), on ``where``, a connection of the worker's own:
         its pool's, the listener's, the renewal connection or a transaction pool's.
         Whichever it was, the worker stops as at shutdown (PYA-B1; PY11-B2), and ``run()`` raises it.
@@ -525,7 +526,7 @@ class Worker:
     async def fetch(
         self, sql: Any, params: tuple[Any, ...], retries: int = 3, *, lease: Lease | None = None
     ) -> list[dict[str, Any]]:
-        """Runs one statement on the pool. Connection failures are logged and retried, which is
+        """Internal: runs one statement on the pool. Connection failures are logged and retried, which is
         safe for every lease-owned call: they are fenced, and a repeated checkpoint returns
         ``exists``. Claims pass ``retries=0``. A lease-owned call passes its attempt's ``lease``:
         its retries are that attempt's events, logged through ``Lease.log``, so the application's
@@ -617,20 +618,20 @@ class Worker:
             self._tx_sync_pool = sync_pool
 
     async def transaction_pool(self) -> AsyncConnectionPool[psycopg.AsyncConnection[Any]]:
-        """The connections async transactional steps run on (``ctx.transaction`` without its own
+        """Internal: the connections async transactional steps run on (``ctx.transaction`` without its own
         connection): to the engine's database, with the worker's timeouts, one per handler at most."""
         if self._tx_pool is None:
             raise RipresaError("ctx.transaction: the worker's transaction pools open when it runs")
         return self._tx_pool
 
     def sync_transaction_pool(self) -> ConnectionPool[psycopg.Connection[Any]]:
-        """The connections sync handlers' transactional steps run on, in their threads."""
+        """Internal: the connections sync handlers' transactional steps run on, in their threads."""
         if self._tx_sync_pool is None:
             raise RipresaError("ctx.transaction: the worker's transaction pools open when it runs")
         return self._tx_sync_pool
 
     async def engine_database(self) -> EngineDatabase:
-        """The engine's database, as ``ripresa_v1.engine_database()`` names it, read once."""
+        """Internal: the engine's database, as ``ripresa_v1.engine_database()`` names it, read once."""
         if self._engine_db is None:
             self._engine_db = await engine_database(self.fetch)
         return self._engine_db
@@ -954,7 +955,7 @@ class Worker:
         return self.queues[at:] + self.queues[:at]
 
     def held_attempts(self) -> list[str]:
-        """The attempts holding one of this worker's leases, and those whose user code still runs
+        """Internal: the attempts holding one of this worker's leases, and those whose user code still runs
         after their slot ended, named (``VirtualClock.advance`` refuses to move while there are any)."""
         slots = list(self._running.values())
         out = [f"task {s.claimed.task} {s.claimed.task_id} (epoch {s.claimed.epoch}) holds a lease" for s in slots]

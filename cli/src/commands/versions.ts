@@ -17,7 +17,7 @@ import type { CommandSpec, FlagSpec } from '../args.ts';
 import type { Ctx } from '../context.ts';
 import type { Db } from '../db.ts';
 import { CliError, EXIT, usage } from '../errors.ts';
-import { int, table, time } from '../output.ts';
+import { duration, int, table, time } from '../output.ts';
 
 const LIVE_MS = 30_000;
 /** Pages of the inventory a run reads at most: the keys and the running set, 100 keys and 1,250 running entries a page. */
@@ -315,8 +315,8 @@ export const versionsStatus: CommandSpec<Ctx> = {
   args: KEY_ARGS,
   flags: [
     { name: 'wait', type: 'bool', help: 'poll until the drain is empty, saying what changes' },
-    { name: 'interval', type: 'int', value: '<ms>', help: 'with --wait: between two calls, 100 to 600000 (default 1000)' },
-    { name: 'timeout', type: 'int', value: '<s>', help: 'with --wait: give up after this many seconds, exit 7 (default 0: never)' },
+    { name: 'interval-ms', type: 'int', value: '<ms>', help: 'with --wait: between two calls, 100 to 600000 (default 1000)' },
+    { name: 'timeout-ms', type: 'int', value: '<ms>', help: 'with --wait: give up after this many milliseconds, exit 7 (default 0: never)' },
   ],
   details: [
     'Needs the administrator role; runs on a primary. settling: transactions that may have missed the drain are still open',
@@ -328,8 +328,8 @@ export const versionsStatus: CommandSpec<Ctx> = {
   async run(ctx) {
     const [q, t, v] = key(ctx);
     const wait = ctx.bool('wait');
-    const interval = ctx.int('interval', 100, 600_000, 1000);
-    const timeout = ctx.int('timeout', 0, 31_536_000, 0);
+    const interval = ctx.int('interval-ms', 100, 600_000, 1000);
+    const timeout = ctx.int('timeout-ms', 0, 31_536_000_000, 0);
     let s = await drainStatus(ctx, q, t, v);
     if (s.state === 'not_draining') {
       if (ctx.json) ctx.emit({ queue: q, task: t, version: v, status: s });
@@ -343,7 +343,7 @@ export const versionsStatus: CommandSpec<Ctx> = {
     const started = Date.now();
     const changes: Array<{ at: string; state: string; generation: string | null; note?: string }> = [];
     const say = (note: string | undefined): void => {
-      changes.push({ at: new Date().toISOString(), state: s.state, generation: s.generation, ...(note === undefined ? {} : { note }) });
+      changes.push({ at: new Date().toISOString().replace(/(\.\d{3})Z$/, '$1000Z'), state: s.state, generation: s.generation, ...(note === undefined ? {} : { note }) });
       if (!ctx.json) {
         if (note !== undefined) ctx.out(note);
         ctx.out(statusLines(q, t, v, s).join('\n'));
@@ -351,9 +351,9 @@ export const versionsStatus: CommandSpec<Ctx> = {
     };
     say(undefined);
     while (s.state !== 'empty') {
-      if (timeout > 0 && Date.now() - started >= timeout * 1000) {
+      if (timeout > 0 && Date.now() - started >= timeout) {
         if (ctx.json) ctx.emit({ queue: q, task: t, version: v, status: s, changes, timed_out: true });
-        throw new CliError('refused', `${describeKey(q, t, v)} is still ${s.state} after ${int(timeout)} s`, 'run it again, or look at what it waits for (`ripresa versions status` without --wait)');
+        throw new CliError('refused', `${describeKey(q, t, v)} is still ${s.state} after ${duration(timeout)}`, 'run it again, or look at what it waits for (`ripresa versions status` without --wait)');
       }
       await new Promise((resolve) => setTimeout(resolve, interval));
       const before = s;

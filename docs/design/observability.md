@@ -1,6 +1,8 @@
 # Observability (E18): design
 
-> **Design round 4, 2026-11-02. Draft for Astra's review: nothing here is built.** Round 4 answers
+> **Built** (E18's rounds 1a to 2, and the Python SDK's round 3, S4); the names of 2.5 to 2.8 are
+> 1.0's, stable for 1.x and listed in [docs/stable/observability.md](../stable/observability.md)
+> (release gate 2). The design history follows. **Design round 4, 2026-11-02.** Round 4 answers
 > the review of round 3 (R3-B1): the `metrics` job runs once per transaction and writes each key's
 > pending row once per run, so an open run leaves a READ COMMITTED reader at most one entry to pass
 > per probe (2.2, "One run per transaction"), with its model, probes and the fold's throughput; how
@@ -173,7 +175,7 @@ transaction's top-level id (2.2). From it:
 | Schedule-to-start, attempt duration | the `ms` of op `claim` and of every transition out of `running`, by outcome (2.3) |
 
 The cause vocabulary is the engine's own (`lease_expired`, `deadline_exceeded`, `cancel_enforced`,
-`maintenance_error`, `missing_child`, `corrupt_checkpoint`, `cancelled`) and the SDKs' shared one
+`maintenance_error`, `missing_child`, `corrupt_checkpoint`, `cancelled`, `recovery_budget_exhausted`) and the SDKs' shared one
 (`nondeterminism`, `undecodable_checkpoint`, `value_profile`, `step_timeout`, `unknown_task`), else
 `error`. A handler's own error type is the application's and unbounded, so it is never a label.
 

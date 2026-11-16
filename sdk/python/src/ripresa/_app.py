@@ -141,6 +141,7 @@ class App:
         return TaskDecorator(self, name, queue=queue, version=version, max_attempts=max_attempts, retry=retry)
 
     def register(self, task: Task[Any, Any]) -> None:
+        """Internal: ``app.task``'s decorator registers each task through it."""
         key = (task.name, task.version)
         if key in self._versions:
             raise RipresaError(f"task {task.name!r} version {task.version} is already registered")
