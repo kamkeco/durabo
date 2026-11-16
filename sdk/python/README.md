@@ -140,7 +140,7 @@ the engine's answer) and `schema_version`.
   milliseconds, a fraction rounded up, on the decimal you wrote: `0.0015` is 2 ms, `2.007` is 2007
   ms, and a 1.5 ms timedelta is 2 ms. The arithmetic is exact: your `decimal` context plays no part.
   The waits that stay in the process (`result(timeout=)`, `migrate(lock_wait=)`, and the worker's
-  `poll_interval`, `shutdown_grace` and `liveness_bound`) take a number of seconds, at most 100
+  `poll_interval`, `arm_delay`, `shutdown_grace` and `liveness_bound`) take a number of seconds, at most 100
   years. Every numeric argument out of range, NaN, infinite, a bool, or of the wrong type raises
   `ValueProfileError` naming it, however large it is.
 - A stored value read back outside that profile (written into the rows by other means) quarantines
@@ -357,9 +357,9 @@ report.schedule("hourly-sync", every=3600, overlap="skip", missed="latest")
 
 ## Workers
 
-`app.worker(queues=None, concurrency=10, lease=30.0, poll_interval=1.0, shutdown_grace=30.0,
-pool_size=None, threads=None, stuck_handler="exit", debug_values=False, wake_ups=True,
-listener_dsn=None, reconcile_schedules=True)`:
+`app.worker(queues=None, concurrency=10, lease=30.0, poll_interval=1.0, arm_delay=0.25,
+shutdown_grace=30.0, pool_size=None, threads=None, stuck_handler="exit", debug_values=False,
+wake_ups=True, listener_dsn=None, reconcile_schedules=True)`:
 
 - **Claims:** free slots are filled with one batch claim per queue, a freed slot is refilled at
   once, and one worker serves several queues. When nothing is claimed it calls `tick` and waits
@@ -372,7 +372,13 @@ listener_dsn=None, reconcile_schedules=True)`:
   `queue_channels` says which) and, once claims return nothing, arms: the first idle worker of a
   shard holds its arm and producers notify it at their commit; others rely on it, and it hands over
   to them when it leaves. A worker gives up every key before it runs a task, so producers of a busy
-  shard notify nobody. The poll interval stays as the safety poll, and what no notification
+  shard notify nobody. After its last task an idle worker doesn't arm at once: for `arm_delay`
+  seconds (0.25 by default) it claims again about every 10 ms, and arms only once that time has
+  passed with nothing claimed. A worker that gets its next task within it never arms between tasks,
+  so producers that a fleet keeps up with notify nobody (each notifying commit takes PostgreSQL's
+  cluster-wide NOTIFY lock), and a task enqueued meanwhile starts at one of those claims, within
+  about 12 ms. Its cost is those claims: up to about 100 a second per worker while it waits.
+  `arm_delay=0` arms at once. The poll interval stays as the safety poll, and what no notification
   announces (a crashed worker's covered peers, a suppressed notification) waits for it. The
   listener needs a direct or session-pooled connection: through a transaction pooler (PgBouncer in
   transaction mode, RDS Proxy, Supavisor), LISTEN and the arm's session locks don't work, so give
