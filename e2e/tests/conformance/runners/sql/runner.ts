@@ -14,7 +14,9 @@ import {
   type Command, durationMs, encodeTagged, type HandlerOutcome, instant, type Instruction, type KillPoint, operationName, optionsInUnit, PROTOCOL,
   Protocol, setDurationUnit, type StartCommand, ValueProfileError, type WorkerOptions, untilContinuedOrAborted } from '../protocol.ts';
 
-const SUPPORTS = ['step', 'group', 'sleep', 'complete', 'fail', 'block', 'keep_going', 'transaction', 'spawn', 'send', 'receive', 'wait', 'continue_as_new'];
+const SUPPORTS = ['step', 'group', 'sleep', 'complete', 'fail', 'block', 'keep_going', 'transaction', 'spawn', 'send', 'receive', 'wait', 'continue_as_new', 'patch',
+          // The APIs beyond the core it ships (runners.json `ships`): E22's budgets.
+          'agents'];
 const RAW = (text: string): string => text;
 // jsonb, json and timestamptz arrive as the text PostgreSQL sent; bigints as decimal text.
 pg.types.setTypeParser(3802, RAW);
@@ -40,6 +42,8 @@ interface Claimed {
   lease_token: string;
   queue: string;
   task: string;
+  /** The task's handler version (E04, E11): its handler is `<task>@<version>` above 1. */
+  handler_version: string;
   payload: string;
   /** ISO 8601, as jsonb writes it: the post-lock time the lease was computed from, or null from an engine without it. */
   now: string | null;
@@ -288,6 +292,87 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
+/** A codec id (contract, "Changing workflow code (E11)", Encodings). */
+const CODEC_ID = /^[a-z0-9][a-z0-9._-]{0,62}\/[1-9][0-9]{0,8}$/;
+
+/**
+ * The codec reader (E11, Encodings; conformance/vectors/codec-envelopes.json): a value that isn't a
+ * top-level object with a `$codec` member is itself; one that is must be exactly `$codec` and
+ * `data` with a well-formed id, and only `plain/1`, the one codec this runner has, gives a value:
+ * its `data`, unwrapped once. Undefined otherwise: the value is undecodable. Parsed exactly (no
+ * number goes through a double); a value without an envelope stays the text it was.
+ */
+export function codecRead(text: string): string | undefined {
+  const members = topMembers(text);
+  if (members === undefined || !members.has('$codec')) return text;
+  if (members.size !== 2 || !members.has('data')) return undefined; // a malformed envelope
+  const id = JSON.parse(members.get('$codec')!) as unknown;
+  if (typeof id !== 'string' || !CODEC_ID.test(id) || id !== 'plain/1') return undefined; // a malformed id, or a codec it lacks
+  return members.get('data')!;
+}
+
+/** The codec writer: a value whose top level is an object with a `$codec` member is stored escaped as plain/1. */
+export function escaped(text: string): string {
+  return topMembers(text)?.has('$codec') === true ? `{"$codec":"plain/1","data":${text}}` : text;
+}
+
+/**
+ * A JSON object's members as the raw text of each value, by key; undefined for any other value.
+ * Scanned, not parsed, so every number keeps its text (the runner never decodes values).
+ */
+function topMembers(text: string): Map<string, string> | undefined {
+  let i = 0;
+  const ws = (): void => {
+    while (i < text.length && ' \t\n\r'.includes(text[i]!)) i++;
+  };
+  const string = (): void => { // at the opening quote: past the closing one
+    for (i++; i < text.length && text[i] !== '"'; i++) if (text[i] === '\\') i++;
+    i++;
+  };
+  ws();
+  if (text[i] !== '{') return undefined;
+  i++;
+  const out = new Map<string, string>();
+  ws();
+  if (text[i] === '}') return out;
+  for (;;) {
+    ws();
+    const keyAt = i;
+    string();
+    const key = JSON.parse(text.slice(keyAt, i)) as string;
+    ws();
+    i++; // the colon
+    ws();
+    const start = i;
+    let depth = 0;
+    while (i < text.length) {
+      const c = text[i]!;
+      if (c === '"') {
+        string();
+        if (depth === 0) break;
+        continue;
+      }
+      if (c === '{' || c === '[') depth++;
+      else if (c === '}' || c === ']') {
+        if (depth === 0) break;
+        depth--;
+        if (depth === 0) {
+          i++;
+          break;
+        }
+      } else if (c === ',' && depth === 0) break;
+      i++;
+    }
+    out.set(key, text.slice(start, i).trim());
+    ws();
+    if (text[i] === ',') {
+      i++;
+      continue;
+    }
+    return out;
+  }
+}
+
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 /**
@@ -384,7 +469,10 @@ export class SqlRunner {
     setDurationUnit(command.duration_unit); // the SDK API unit the scenario is for: a fraction refused (ms) or rounded up (s)
     // Step 5: every connection gets a statement timeout well under lease_ms / 3.
     const timeout = Math.max(500, Math.floor(this.options.lease_ms / 4));
-    const config = { connectionString: command.database_url, statement_timeout: timeout, keepAlive: true };
+    // In the startup packet's `options`, as the Python SDK sends it: a transaction pooler refuses a
+    // statement_timeout startup parameter, and drops `options` (PgBouncer with ignore_startup_parameters
+    // = options), when the pooled role carries the setting instead (core contract, section 6, item 2).
+    const config = { connectionString: command.database_url, options: `-c statement_timeout=${timeout}`, keepAlive: true };
     this.pool = new pg.Pool({ ...config, max: this.options.concurrency + 2 });
     this.pool.on('error', (error) => process.stderr.write(`idle connection lost: ${error.message}\n`));
     this.config = config;
@@ -398,20 +486,29 @@ export class SqlRunner {
     this.protocol.emit({ event: 'ready', runner: 'sql', protocol: PROTOCOL, supports: SUPPORTS });
   }
 
+  /** The (task, version) pairs this worker serves (E04): a handler `job@2` is version 2 of job (E11). */
   capabilities(): Array<{ task: string; version: number }> {
-    return Object.keys(this.handlers).sort().map((task) => ({ task, version: 1 }));
+    return Object.keys(this.handlers).sort().map((key) => {
+      const at = key.lastIndexOf('@');
+      return at < 0 ? { task: key, version: 1 } : { task: key.slice(0, at), version: Number(key.slice(at + 1)) };
+    });
   }
 
   // The producer side: enqueue and cancel through ripresa_v1, as a client library would.
   async enqueue(command: Extract<Command, { type: 'enqueue' }>): Promise<void> {
     try {
-      const payload = encodeTagged(command.payload ?? null, 'payload') ?? 'null';
+      const payload = escaped(encodeTagged(command.payload ?? null, 'payload') ?? 'null');
       const options = encodeTagged(optionsInUnit(command.options ?? {}), 'options') ?? '{}';
       const send = async (client: pg.Pool | pg.PoolClient): Promise<Array<{ task_id: string; created: boolean }>> => (await client.query<{ task_id: string; created: boolean }>(
         'select task_id, created from ripresa_v1.enqueue($1, $2, $3::jsonb, $4::jsonb)', [command.queue, command.task, payload, options])).rows;
       const rows = command.transaction === undefined ? await send(this.pool) : await this.inCallerTransaction(command.transaction, send);
       this.protocol.emit({ event: 'enqueued', id: command.id, task_id: rows[0]!.task_id, created: rows[0]!.created });
     } catch (error) {
+      // E11: a drained (queue, task, version) refuses the enqueue (RP004), never retried.
+      if (sqlstate(error) === 'RP004') {
+        this.protocol.emit({ event: 'rejected', id: command.id, error: 'version_drained', message: diagnostic(error) });
+        return;
+      }
       // Input the value profile excludes: refused here (no JSON form) or by the engine (class 22).
       if (!(error instanceof ValueProfileError) && !sqlstate(error)?.startsWith('22')) throw error;
       this.protocol.emit({ event: 'rejected', id: command.id, error: 'value_profile', message: diagnostic(error) });
@@ -449,7 +546,7 @@ export class SqlRunner {
       // `now` and `lease_expires_at` go through to_jsonb, which writes ISO 8601 whatever the
       // session's DateStyle (an engine without the `now` column gives null there).
       const { rows } = await this.pool.query<Claimed>(
-        `select c.task_id, c.epoch::text as epoch, c.lease_token, c.queue, c.task, c.payload, c.parent_id, j ->> 'now' as now,
+        `select c.task_id, c.epoch::text as epoch, c.lease_token, c.queue, c.task, c.handler_version::text as handler_version, c.payload, c.parent_id, j ->> 'now' as now,
                 j ->> 'lease_expires_at' as lease_expires_at, c.more, c.run::text as run
            from ripresa_v1.claim($1, $2, $3, $4, $5) as c cross join lateral (select to_jsonb(c) - 'payload' as j) as x`,
         [this.workerId, queue, JSON.stringify(this.capabilities()), free, this.options.lease_ms]);
@@ -458,13 +555,26 @@ export class SqlRunner {
       // and tick recovers the task (contract section 6, item 5; round 10, item 4). One that arrives
       // once the worker is stopping is given back.
       const late = Date.now() - sent > this.options.lease_ms / 2;
-      for (const row of rows) this.launch(row, late ? 'late' : this.stopping ? 'stopping' : undefined);
+      // The give-up row (contract section 7; STATUS, "A claim reports work it couldn't take"): a
+      // claim that stopped at its bound of 100 heads not taken with nothing claimed returns one row
+      // whose task_id is null, more = true. It is no task: skip it, and claim again after a backoff,
+      // 10 ms doubling to 1 s while claims keep giving up.
+      const tasks = rows.filter((r) => r.task_id !== null);
+      for (const row of tasks) this.launch(row, late ? 'late' : this.stopping ? 'stopping' : undefined);
+      if (tasks.length === 0 && rows.length > 0) {
+        this.#giveUp = Math.min(Math.max(10, this.#giveUp * 2), 1000);
+        return this.#giveUp;
+      }
+      this.#giveUp = 0;
       // Rows with more = true: the claim gave up on heads others held, so claim again at once for
       // the slots still free (contract section 6, item 3). This runner does after any claim that got work.
-      if (rows.some((r) => r.more)) return 0;
-      return rows.length > 0 ? 0 : this.options.poll_ms;
+      if (tasks.some((r) => r.more)) return 0;
+      return tasks.length > 0 ? 0 : this.options.poll_ms;
     });
   }
+
+  /** The give-up backoff's current delay in ms: 0 until a claim gives up. */
+  #giveUp = 0;
 
   // Step 3: tick at least once a second, busy or not, so expired leases get reaped.
   async tickLoop(): Promise<void> {
@@ -562,13 +672,23 @@ export class SqlRunner {
       const claimedAt = this.claimTime(row);
       await at('after_claim');
       const stored = await this.loadCheckpoints(lease.taskId);
-      // Step 6: a payload the SDK can't decode exactly quarantines this task, never its batch.
-      const payload = this.decodeStored(row.payload);
+      // E11's SDK rule 2 (contract, "Changing workflow code (E11)", Patches): at every attempt above
+      // epoch 1, the run's outline with its first page of checkpoints: its highest seq and its
+      // patches, which a patch's answer reads. At epoch 1 there is no history.
+      const outline = attempt > 1 ? await this.replayOutline(lease.taskId) : { lastSeq: -1, patches: [] as string[] };
+      // Step 6: a payload the SDK can't decode exactly quarantines this task, never its batch; so
+      // does one its codec can't read (E11, Encodings: a codec envelope it doesn't have).
+      const payload = this.decodeValue(row.payload);
       if (payload === undefined) return await this.undecodablePayload(lease);
       // A claimed task this worker has no handler for is quarantined (contract section 6, item 17).
-      if (!(row.task in this.handlers)) return await this.unknownTask(lease, row.task);
-      const instructions = this.instructionsFor(row.task);
+      const version = row.handler_version ?? '1';
+      if (!((version === '1' ? row.task : `${row.task}@${version}`) in this.handlers)) return await this.unknownTask(lease, row.task);
+      const instructions = this.instructionsFor(row.task, version);
       let seq = 0;
+      // E11's patches (SDK rules 3 and 4): this attempt's answers by id, and the patches taken and
+      // not yet recorded, each with the seq k it was taken at.
+      const answers = new Map<string, boolean>();
+      const taken: Array<{ id: string; k: number; op: number }> = [];
       const values: Array<[string, string]> = []; // each step's value, live or replayed, for "echo": "steps"
       const handles = new Map<string, string>(); // each spawn's child id, by the spawn's name
       const run = Number(row.run);
@@ -582,7 +702,16 @@ export class SqlRunner {
       let pending: { seq: number; op: number; name: string; error: Failure; retryable: boolean; kind?: 'transaction' } | undefined;
       // A step failure the handler survived is checkpointed before the next durable operation or
       // completion (STATUS, checkpoints), so a replay re-raises it without running the step.
-      const flush = async (): Promise<void> => {
+      // Taken patches go first (E11's rule 4): every checkpoint at a seq of k or more comes after the
+      // patch taken at k, a survived failure's included. `outcome`: the flush before an outcome.
+      const recordTaken = async (outcome = true): Promise<void> => {
+        while (taken.length > 0 && this.patchesDue(outcome)) {
+          const t = taken.shift()!;
+          await this.recordPatch(lease, t.id, t.k, t.op);
+        }
+      };
+      const flush = async (outcome = false): Promise<void> => {
+        await recordTaken(outcome);
         if (pending === undefined) return;
         const p = pending;
         pending = undefined;
@@ -610,7 +739,9 @@ export class SqlRunner {
             const { retryable, ...error } = value.error;
             return { error, retryable: retryable !== false, live: false };
           }
-          return { ok: this.decodeStored(replay.ok ?? 'null')!, live: false };
+          const ok = this.decodeValue(replay.ok ?? 'null'); // E11: a codec envelope it can't read is undecodable
+          if (ok === undefined) throw new Undecodable(s, replay);
+          return { ok, live: false };
         }
         await at('before_step', op, name);
         // E22's budgets (agents.md 2.4; contract, "Budgets"): a call under budgets reserves its amounts
@@ -649,17 +780,21 @@ export class SqlRunner {
         const signal = stopAfter === undefined ? abort.signal : new AbortController().signal;
         // Under budgets, the call's settlement and its checkpoint commit in one transaction (contract,
         // budget_settle), so a recorded call is settled and an unrecorded one is charged in full when
-        // its attempt ends.
-        const r = budget === undefined ? await this.putStep(lease, s, name, `{"ok":${text}}`, signal, op)
-          : await this.putStepSettled(lease, s, name, `{"ok":${text}}`, budget, signal, op);
+        // its attempt ends. The value goes through the codec writer either way (E11).
+        const checkpoint = `{"ok":${escaped(text)}}`;
+        const r = budget === undefined ? await this.putStep(lease, s, name, checkpoint, signal, op)
+          : await this.putStepSettled(lease, s, name, checkpoint, budget, signal, op);
         if (stopAfter !== undefined) throw stopAfter;
         // The first write wins: on exists, the step's value is the stored one, decoded like a replay's.
-        const ok = r.status === 'exists' ? this.decodeStored(r.ok ?? 'null') : text;
+        const ok = r.status === 'exists' ? this.decodeValue(r.ok ?? 'null') : text;
         if (ok === undefined) throw new Undecodable(s, { kind: 'step', name, value: r.value, ok: r.ok });
         await at('after_checkpoint', op, name);
         return { ok, live: true };
       };
-      for (const [op, ins] of instructions.entries()) {
+      // The instructions in program order; a patch puts the branch it takes in its place (E11).
+      const work: Array<[number, Instruction]> = [...instructions.entries()];
+      for (let next = work.shift(); next !== undefined; next = work.shift()) {
+        const [op, ins] = next;
         const name = typeof ins.name === 'string' ? ins.name : undefined;
         // An instruction for other runs doesn't exist in this one (a handler that differs by run).
         if (Array.isArray(ins.on_runs) && !ins.on_runs.includes(run)) continue;
@@ -783,7 +918,7 @@ export class SqlRunner {
             break;
           }
           case 'complete': {
-            await flush();
+            await flush(true);
             if (unreplayed()) return this.unreplayed(lease, seq, stored);
             let result: string;
             try {
@@ -800,7 +935,32 @@ export class SqlRunner {
           case 'fail': {
             const on = ins.on_attempts as number[] | undefined;
             if (on !== undefined && !on.includes(attempt)) break;
+            await recordTaken(); // a taken patch is recorded before any outcome (E11's rule 4)
             throw new UserError(ins.error as { type: string; message: string }, ins.retryable !== false, op);
+          }
+          case 'patch': {
+            // E11 (contract, "Changing workflow code (E11)", Patches, SDK rules 1 to 4): the id checked
+            // first; the answer from this attempt's earlier one, the run's recorded patches, or whether
+            // the history goes past this point (k <= last_seq); a new patch is taken at k and recorded by
+            // the next flush. It takes no seq; the branch taken runs in its place, under its op.
+            if (Array.isArray(ins.on_attempts) && !ins.on_attempts.includes(attempt)) break;
+            const hole = refused(op);
+            if (hole !== undefined) throw hole;
+            const id = String(ins.id);
+            if (!/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(id) || id.startsWith('ripresa:')) {
+              throw profileError(new ValueProfileError(`patch id ${JSON.stringify(id)}: not a name, or reserved for the SDK`), op);
+            }
+            let answer = answers.get(id);
+            if (answer === undefined) {
+              const decided = this.patchDecision(id, seq, outline);
+              answer = decided.answer;
+              answers.set(id, answer);
+              if (decided.record) taken.push({ id, k: seq, op });
+              seq += this.patchSeqs(); // a broken runner's patch takes a seq
+            }
+            const branch = (answer ? ins.new : ins.old) as Instruction[] | undefined;
+            work.unshift(...(branch ?? []).map((m): [number, Instruction] => [op, m]));
+            break;
           }
           case 'transaction': {
             // E08: the step's SQL (a row of conformance.ledger) and its checkpoint commit together or
@@ -854,20 +1014,23 @@ export class SqlRunner {
             if (ins.op === 'receive' || ins.op === 'wait') await this.settleEscaped(lease, false); // a suspending call (item 9)
             const r = await this.durable({ ins, seq: s, op, attempt, lease, parent: row.parent_id ?? null, stored, handles, signal: abort.signal });
             if ('end' in r) return r.end;
-            if ('rejected' in r) holed = `the ${ins.op} at seq ${s} (operation ${op}), which the engine refused at ${r.rejected === null ? 'a per-task' : `the ${r.rejected}`} bound (RP003)`;
+            if ('drained' in r) holed = `the ${ins.op} at seq ${s} (operation ${op}), which the engine refused for a drained version (RP004)`;
+            else if ('rejected' in r) holed = `the ${ins.op} at seq ${s} (operation ${op}), which the engine refused at ${r.rejected === null ? 'a per-task' : `the ${r.rejected}`} bound (RP003)`;
             else values.push([r.name, r.value]);
             break;
           }
           case 'continue_as_new': {
             if (Array.isArray(ins.on_attempts) && !ins.on_attempts.includes(attempt)) break;
-            await flush();
-            return await this.continueAsNew(lease, ins, abort.signal);
+            await flush(true);
+            const ended = await this.continueAsNew(lease, ins, attempt, op, abort.signal);
+            if (ended === 'refused') break; // E11: the drained version refused it (RP004); the handler goes on
+            return ended;
           }
           default:
             throw new UserError({ type: 'unsupported_instruction', message: `the SQL runner has no ${ins.op}` }, false, op);
         }
       }
-      await flush();
+      await flush(true);
       if (unreplayed()) return this.unreplayed(lease, seq, stored);
       return await this.finish(lease, attempt, instructions.length, 'null', abort.signal);
     } catch (error) {
@@ -1090,8 +1253,73 @@ export class SqlRunner {
     }
   }
 
-  instructionsFor(task: string): Instruction[] {
-    return this.handlers[task] ?? [];
+  instructionsFor(task: string, version = '1'): Instruction[] {
+    return this.handlers[version === '1' ? task : `${task}@${version}`] ?? [];
+  }
+
+  /** E11's SDK rule 2: the run's highest seq of 0 or more (-1 for none) and its patches in the order taken. */
+  async replayOutline(taskId: string): Promise<{ lastSeq: number; patches: string[] }> {
+    const [row] = await this.call<{ last_seq: number | null; patches: string[] | null }>('select last_seq, patches from ripresa_v1.replay_outline($1)', [taskId]);
+    return { lastSeq: row?.last_seq ?? -1, patches: row?.patches ?? [] };
+  }
+
+  /**
+   * E11's SDK rule 3, for an id this attempt hasn't answered yet, with `k` the seqs the run has
+   * reserved: true when the run recorded it; else false when the history holds a checkpoint at `k`
+   * or later (the run passed this point without the patch); else true, and the patch is taken
+   * (`record`). A broken runner answers otherwise.
+   */
+  patchDecision(id: string, k: number, outline: { lastSeq: number; patches: string[] }): { answer: boolean; record: boolean } {
+    if (outline.patches.includes(id)) return { answer: true, record: false };
+    if (k <= outline.lastSeq) return { answer: false, record: false };
+    return { answer: true, record: true };
+  }
+
+  /** How many seqs a patch takes: none (the contract's Patches). A broken runner's takes one. */
+  patchSeqs(): number {
+    return 0;
+  }
+
+  /** Whether a flush records the taken patches: always, before the next durable call's lookup and any outcome. */
+  patchesDue(_outcome: boolean): boolean {
+    return true;
+  }
+
+  /**
+   * E11's SDK rule 4: a taken patch's record. `stored` and `exists` are success; `conflict` (the run
+   * holds a checkpoint at k or later) is nondeterminism naming that checkpoint; `quarantined` (a
+   * corrupt record of the id) is the engine's quarantine; `lease_lost` stops the attempt; RP003 is
+   * the run's 1,001st patch.
+   */
+  async recordPatch(lease: Lease, id: string, k: number, op: number): Promise<void> {
+    let row: { status: string; seq: number | null; kind: string | null; name: string | null } | undefined;
+    try {
+      [row] = await this.call<{ status: string; seq: number | null; kind: string | null; name: string | null }>(
+        'select status, seq, kind, name from ripresa_v1.patched($1, $2, $3, $4, $5)', [...this.leaseArgs(lease), k, id]);
+    } catch (error) {
+      if (sqlstate(error) !== 'RP003') throw error;
+      throw new UserError({ type: 'task_bound', message: 'the run is at its bound of patches' }, false, op);
+    }
+    const status = row?.status;
+    if (status === 'stored' || status === 'exists') return;
+    if (status === 'conflict') throw new Diverged(row!.seq ?? k, 'patch', id, { kind: row!.kind ?? '', name: row!.name ?? '', value: 'null', ok: null });
+    if (status === 'quarantined') {
+      this.running.delete(lease.taskId);
+      throw new Stop('quarantined');
+    }
+    if (status === 'lease_lost') throw new Stop('lease_lost');
+    throw new Error(`patched answered ${String(status)}`);
+  }
+
+  /**
+   * A stored application value (a payload, a step's value) as the handler gets it: decoded exactly
+   * (step 6), then read by the codec rule (E11, Encodings): a `plain/1` envelope unwrapped once;
+   * undefined (undecodable) for a malformed envelope, a malformed codec id or a codec this runner
+   * doesn't have. A broken runner hands envelopes on as they are.
+   */
+  decodeValue(text: string): string | undefined {
+    const exact = this.decodeStored(text);
+    return exact === undefined ? undefined : codecRead(exact);
   }
 
   /**
@@ -1181,7 +1409,13 @@ export class SqlRunner {
   async diverged(lease: Lease, seq: number, kind: string, name: string, stored: StoredCheckpoint | undefined, why?: string): Promise<HandlerOutcome> {
     await this.settleEscaped(lease, true);
     const has = stored === undefined ? 'another operation' : `${stored.kind} "${stored.name}"`;
-    const reason = { type: 'nondeterminism', message: why !== undefined ? `operation ${seq} (${kind} "${name}"): ${why}` : `operation ${seq}: the handler ran ${kind} "${name}", the history has ${has}` };
+    // Exactly the contract's reason ("Changing workflow code (E11)", Nondeterminism's reason): where,
+    // what the code did, what the history has; equal for a divergence within one kind and name.
+    const recorded = why !== undefined ? { kind, name } : stored === undefined ? undefined : { kind: stored.kind, name: stored.name };
+    const reason = {
+      type: 'nondeterminism', message: why !== undefined ? `operation ${seq} (${kind} "${name}"): ${why}` : `operation ${seq}: the handler ran ${kind} "${name}", the history has ${has}`,
+      seq, replayed: { kind, name }, ...(recorded === undefined ? {} : { recorded }),
+    };
     const [row] = await this.call<{ status: string }>('select ripresa_v1.quarantine($1, $2, $3, $4) as status', [...this.leaseArgs(lease), JSON.stringify(reason)]);
     return row!.status === 'quarantined' ? 'quarantined' : 'lease_lost';
   }
@@ -1240,7 +1474,10 @@ export class SqlRunner {
     await this.settleEscaped(lease, true);
     const first = Math.min(...[...stored.keys()].filter((k) => k >= seq));
     const c = stored.get(first)!;
-    const reason = { type: 'nondeterminism', message: `the handler returned before operation ${first} (${c.kind} "${c.name}"), which the history has` };
+    const reason = {
+      type: 'nondeterminism', message: `the handler returned before operation ${first} (${c.kind} "${c.name}"), which the history has`,
+      seq: first, replayed: { kind: 'return' }, recorded: { kind: c.kind, name: c.name },
+    };
     const [row] = await this.call<{ status: string }>('select ripresa_v1.quarantine($1, $2, $3, $4) as status', [...this.leaseArgs(lease), JSON.stringify(reason)]);
     return row!.status === 'quarantined' ? 'quarantined' : 'lease_lost';
   }
@@ -1294,7 +1531,7 @@ export class SqlRunner {
    * a refusal at a bound (RP003, rule 8), or how the attempt ended.
    */
   async durable(o: { ins: Instruction; seq: number; op: number; attempt: number; lease: Lease; parent: string | null; stored: Map<number, StoredCheckpoint>;
-    handles: Map<string, string>; signal: AbortSignal }): Promise<{ name: string; value: string } | { rejected: 'children' | 'messages' | null } | { end: HandlerOutcome }> {
+    handles: Map<string, string>; signal: AbortSignal }): Promise<{ name: string; value: string } | { rejected: 'children' | 'messages' | null } | { drained: true } | { end: HandlerOutcome }> {
     const { ins, seq, op, attempt, lease, stored, handles, signal } = o;
     const kind = ins.op as 'spawn' | 'send' | 'receive' | 'wait';
     const name = operationName(ins.name ?? (kind === 'spawn' ? ins.task : kind === 'wait' ? 'wait' : ins.topic), 'name');
@@ -1319,11 +1556,11 @@ export class SqlRunner {
       let args: unknown[];
       if (kind === 'spawn') {
         sql = 'select status, json_build_object(\'task_id\', child_id, \'created\', created)::text as value from ripresa_v1.spawn($1, $2, $3, $4, $5, $6, $7::jsonb, $8::jsonb)';
-        args = [seq, name, ins.task, encodeTagged(ins.payload ?? null, 'payload') ?? 'null', encodeTagged(optionsInUnit((ins.options ?? {}) as Record<string, unknown>), 'options') ?? '{}'];
+        args = [seq, name, ins.task, escaped(encodeTagged(ins.payload ?? null, 'payload') ?? 'null'), encodeTagged(optionsInUnit((ins.options ?? {}) as Record<string, unknown>), 'options') ?? '{}'];
       } else if (kind === 'send') {
         const to = ins.to === 'parent' ? { task_id: o.parent } : isRecord(ins.to) && 'child' in ins.to ? { task_id: child(ins.to.child) } : ins.to;
         sql = 'select status, value::text as value from ripresa_v1.send($1, $2, $3, $4, $5, $6::jsonb, $7, $8::jsonb)';
-        args = [seq, name, JSON.stringify(to), ins.topic, encodeTagged(ins.payload ?? null, 'payload') ?? 'null'];
+        args = [seq, name, JSON.stringify(to), ins.topic, escaped(encodeTagged(ins.payload ?? null, 'payload') ?? 'null')];
       } else if (kind === 'receive') {
         sql = 'select status, outcome::text as value from ripresa_v1.receive($1, $2, $3, $4, $5, $6, $7)';
         args = [seq, name, ins.topic, ins.timeout_ms === undefined ? null : durationMs(ins.timeout_ms, 'timeout_ms')];
@@ -1339,6 +1576,12 @@ export class SqlRunner {
         // RP003 (rule 8): the call took its seq and left no record (rule 9). Its bound is the setting
         // the engine names in CONSTRAINT, never guessed from the call's kind or the message: none
         // named, none reported (null), as TypeScript's TaskBoundError has it.
+        if (sqlstate(error) === 'RP004') {
+          // E11: a spawn of a drained (queue, task, version) took its seq and left no record, as RP003 does.
+          if (ins.rejected !== 'version_drained') throw new UserError({ type: 'version_drained', message: diagnostic(error) }, false, op);
+          this.protocol.emit({ event: 'op_rejected', task_id: lease.taskId, attempt, op, error: 'version_drained', message: diagnostic(error) });
+          return { drained: true };
+        }
         if (sqlstate(error) !== 'RP003') throw error;
         const bound = taskBound(error);
         const message = bound === null ? 'the task is at a per-task bound the engine did not name' : `the task is at its ${bound} bound`;
@@ -1441,12 +1684,26 @@ export class SqlRunner {
   }
 
   /** Rule 11: the run continues as new: the attempt ends as an outcome does, never returning to the handler. */
-  async continueAsNew(lease: Lease, ins: Instruction, signal: AbortSignal): Promise<HandlerOutcome> {
+  async continueAsNew(lease: Lease, ins: Instruction, attempt: number, op: number, signal: AbortSignal): Promise<HandlerOutcome | 'refused'> {
     await this.settleEscaped(lease, true);
     if (signal.aborted) throw signal.reason as Error;
-    const options = { ...(ins.delay_ms === undefined ? {} : { delay_ms: durationMs(ins.delay_ms, 'delay_ms') }) };
-    const [row] = (await this.call<{ status: string }>('select status from ripresa_v1.continue_as_new($1, $2, $3, $4::jsonb, $5::jsonb)',
-      [...this.leaseArgs(lease), encodeTagged(ins.payload ?? null, 'payload') ?? 'null', JSON.stringify(options)])) as [{ status: string }];
+    const options = {
+      ...(ins.delay_ms === undefined ? {} : { delay_ms: durationMs(ins.delay_ms, 'delay_ms') }),
+      ...(ins.handler_version === undefined ? {} : { handler_version: Number(ins.handler_version) }), // E11: the new run's version
+    };
+    let row: { status: string };
+    try {
+      [row] = (await this.call<{ status: string }>('select status from ripresa_v1.continue_as_new($1, $2, $3, $4::jsonb, $5::jsonb)',
+        [...this.leaseArgs(lease), escaped(encodeTagged(ins.payload ?? null, 'payload') ?? 'null'), JSON.stringify(options)])) as [{ status: string }];
+    } catch (error) {
+      // E11: continuing into a drained version, given or kept, is refused (RP004) with nothing written:
+      // the attempt goes on (continue_as_new takes no seq).
+      if (sqlstate(error) !== 'RP004') throw error;
+      if (ins.rejected !== 'version_drained') throw new UserError({ type: 'version_drained', message: diagnostic(error) }, false, op);
+      this.protocol.emit({ event: 'op_rejected', task_id: lease.taskId, attempt, op, error: 'version_drained', message: diagnostic(error) });
+      return 'refused';
+    }
+    if (ins.rejected !== undefined) this.protocol.emit({ event: 'op_accepted', task_id: lease.taskId, attempt, op });
     if (row.status === 'lease_lost') return 'lease_lost';
     this.running.delete(lease.taskId);
     return row.status === 'continued' ? 'continued' : (row.status as HandlerOutcome);
@@ -1456,7 +1713,7 @@ export class SqlRunner {
   async produceSend(command: Extract<Command, { type: 'send' }>): Promise<void> {
     try {
       const { rows } = await this.pool.query<{ status: string; task_id: string | null }>('select status, task_id from ripresa_v1.send($1::jsonb, $2, $3::jsonb)',
-        [JSON.stringify(command.target), command.topic, encodeTagged(command.payload ?? null, 'payload') ?? 'null']);
+        [JSON.stringify(command.target), command.topic, escaped(encodeTagged(command.payload ?? null, 'payload') ?? 'null')]);
       this.protocol.emit({ event: 'sent', id: command.id, task_id: rows[0]!.task_id, delivery: rows[0]!.status });
     } catch (error) {
       if (sqlstate(error) !== 'RP003') throw error;
@@ -1479,7 +1736,7 @@ export class SqlRunner {
     let status: string;
     try {
       [{ status }] = (await this.call<{ status: string }>(
-        'select ripresa_v1.complete($1, $2, $3, $4::jsonb) as status', [...this.leaseArgs(lease), result])) as [{ status: string }];
+        'select ripresa_v1.complete($1, $2, $3, $4::jsonb) as status', [...this.leaseArgs(lease), escaped(result)])) as [{ status: string }];
     } catch (error) {
       if (!sqlstate(error)?.startsWith('22')) throw error;
       return this.fail(lease, attempt, profileError(error, op), signal);

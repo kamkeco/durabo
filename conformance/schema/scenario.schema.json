@@ -19,7 +19,7 @@
     "guarantees": {
       "description": "Traceability rows (T1..T28, as docs/spec/traceability.md numbers them) and coverage topics (codec, timeouts, retries, cancellation, shutdown) the scenario exercises.",
       "type": "array",
-      "items": { "type": "string", "pattern": "^(T[0-9]+|codec|timeouts|retries|cancellation|shutdown|recovery|clock)$" },
+      "items": { "type": "string", "pattern": "^(T[0-9]+|codec|timeouts|retries|cancellation|shutdown|recovery|clock|versioning)$" },
       "minItems": 1,
       "uniqueItems": true
     },
@@ -45,6 +45,13 @@
       "items": { "type": "string" },
       "uniqueItems": true
     },
+    "needs": {
+      "description": "The SDK APIs beyond the core the scenario needs (agents: E22's budgets, approvals and streams). A runner whose SDK doesn't ship one (runners.json, ships) doesn't play the scenario: it is outside that SDK version's suite, neither pending nor known (release gate 4 counts the APIs an SDK ships).",
+      "type": "array",
+      "items": { "enum": ["agents"] },
+      "minItems": 1,
+      "uniqueItems": true
+    },
     "duration_unit": {
       "description": "The unit of the SDK duration API the scenario is for, when a fraction of a millisecond decides the outcome: ms (the API refuses it) or s (the API rounds it up to whole milliseconds on the wire). Played by the runners whose duration_unit (runners.json) is the same, and by the reference runner, told the unit in its start command.",
       "enum": ["ms", "s"]
@@ -61,9 +68,9 @@
     },
     "worker": { "$ref": "#/$defs/worker" },
     "handlers": {
-      "description": "Handlers by task name: the instructions each run follows, in order.",
+      "description": "Handlers by task name: the instructions each run follows, in order. A name ending @<version> (job@2) is that version of the task (E11), served beside version 1 (the plain name); a task enqueued or spawned with handler_version 2 runs it.",
       "type": "object",
-      "propertyNames": { "$ref": "#/$defs/name" },
+      "propertyNames": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(@[1-9][0-9]{0,8})?$" },
       "additionalProperties": { "type": "array", "items": { "$ref": "#/$defs/instruction" } }
     },
     "tasks": {
@@ -197,6 +204,20 @@
         "op": { "enum": ["step", "group", "sleep", "complete", "fail", "block", "keep_going", "wait", "send", "receive", "spawn", "continue_as_new", "transaction", "patch"] }
       },
       "allOf": [
+        {
+          "if": { "properties": { "op": { "const": "patch" } } },
+          "then": {
+            "description": "E11: if ctx.patched(id): new, else old (docs/design/versioning.md, section 2.8). The branch taken runs in the patch's place, its instructions under the patch's op. A patch takes no seq.",
+            "required": ["id"],
+            "additionalProperties": false,
+            "properties": {
+              "op": true, "id": { "$ref": "#/$defs/name" },
+              "new": { "type": "array", "items": { "$ref": "#/$defs/instruction" } },
+              "old": { "type": "array", "items": { "$ref": "#/$defs/instruction" } },
+              "on_attempts": { "$ref": "#/$defs/attempts" }, "on_runs": { "$ref": "#/$defs/runs" }
+            }
+          }
+        },
         {
           "if": { "properties": { "op": { "const": "step" } } },
           "then": {
@@ -334,7 +355,7 @@
             "properties": {
               "op": true, "name": { "type": "string", "minLength": 1 }, "task": { "$ref": "#/$defs/name" }, "payload": { "$ref": "#/$defs/value" },
               "options": { "description": "Enqueue options as the contract names them, plus queue.", "type": "object" },
-              "rejected": { "const": "task_bound" }, "bound": { "enum": ["children", "messages"] }, "on_attempts": { "$ref": "#/$defs/attempts" }, "on_runs": { "$ref": "#/$defs/runs" }
+              "rejected": { "enum": ["task_bound", "version_drained"] }, "bound": { "enum": ["children", "messages"] }, "on_attempts": { "$ref": "#/$defs/attempts" }, "on_runs": { "$ref": "#/$defs/runs" }
             }
           }
         },
@@ -378,7 +399,12 @@
           "if": { "properties": { "op": { "const": "continue_as_new" } } },
           "then": {
             "additionalProperties": false,
-            "properties": { "op": true, "payload": { "$ref": "#/$defs/value" }, "delay_ms": { "$ref": "#/$defs/duration" }, "on_attempts": { "$ref": "#/$defs/attempts" }, "on_runs": { "$ref": "#/$defs/runs" } }
+            "properties": {
+              "op": true, "payload": { "$ref": "#/$defs/value" }, "delay_ms": { "$ref": "#/$defs/duration" },
+              "handler_version": { "description": "E11: the new run's version; absent, the run's own.", "type": "integer", "minimum": 1 },
+              "rejected": { "description": "E11: the engine must refuse it (RP004, the version drained); the handler catches that and goes on.", "const": "version_drained" },
+              "on_attempts": { "$ref": "#/$defs/attempts" }, "on_runs": { "$ref": "#/$defs/runs" }
+            }
           }
         }
       ]
@@ -403,8 +429,12 @@
         "do": {
           "enum": ["start", "stop", "kill", "pause", "resume", "network", "enqueue", "cancel", "resume_task",
                    "await_kill_point", "continue", "await_state", "await_handler", "await_call", "lose_reply", "hold_call", "release_call", "corrupt", "lock_task", "unlock_task",
-                   "advance_clock", "set_clock", "tick", "send", "await_told", "await_exit", "wait_real_time"]
+                   "advance_clock", "set_clock", "tick", "send", "await_told", "await_exit", "wait_real_time", "drain", "undrain", "await_drain", "lock_heads", "unlock_heads"]
         },
+        "queue": { "description": "drain, undrain and await_drain (E11): the queue of the drained (queue, task, version); lock_heads: the heads' queue.", "$ref": "#/$defs/name" },
+        "handler": { "description": "drain, undrain and await_drain (E11): the task name of the drained (queue, task, version); lock_heads: the heads' task name.", "$ref": "#/$defs/name" },
+        "version": { "description": "drain, undrain and await_drain (E11): the drained handler version.", "type": "integer", "minimum": 1 },
+        "count": { "description": "lock_heads: how many ready tasks of (queue, handler) the suite enqueues and holds locked, ahead of the script's (default 100).", "type": "integer", "minimum": 1, "maximum": 1000 },
         "runner": { "$ref": "#/$defs/runner" },
         "worker": { "$ref": "#/$defs/worker" },
         "grace_ms": { "type": "integer", "minimum": 0 },
@@ -435,7 +465,7 @@
           "properties": { "seq": { "type": "integer", "minimum": 0 }, "idx": { "type": "integer", "minimum": 0 } }
         },
         "expect": {
-          "description": "enqueue: {\"rejected\": \"value_profile\"} or {\"created\": false, \"same_as\": \"<alias>\"}. cancel: the status. send: {\"delivery\": \"queued\"} (the default) or another delivery, or {\"rejected\": \"task_bound\", \"bound\": \"messages\"}.",
+          "description": "enqueue: {\"rejected\": \"value_profile\"}, {\"rejected\": \"version_drained\"} (E11) or {\"created\": false, \"same_as\": \"<alias>\"}. cancel: the status. send: {\"delivery\": \"queued\"} (the default) or another delivery, or {\"rejected\": \"task_bound\", \"bound\": \"messages\"}. drain: draining (the default) or already_draining; undrain: undrained (the default) or not_draining.",
           "anyOf": [{ "type": "object" }, { "type": "string" }]
         },
         "point": { "$ref": "#/$defs/matcher/properties/point" },
@@ -443,7 +473,7 @@
         "op": { "type": "integer", "minimum": 0 },
         "name": { "description": "await_kill_point: the step's name, which tells a group's members apart (they share the group's op).", "type": "string" },
         "attempt": { "type": "integer", "minimum": 1 },
-        "state": { "type": "string" },
+        "state": { "description": "await_state: the task's state. await_drain: the drain's (settling, draining, empty, not_draining).", "type": "string" },
         "outcome": { "enum": ["completed", "failed", "suspended", "lease_lost", "cancelled", "released", "quarantined", "continued", "aborted"] },
         "ms": { "description": "advance_clock: how far the database clock moves; wait_real_time: how long the suite waits on its own clock.", "type": "integer" },
         "code": { "description": "await_exit: the exit status the runner's process must end with.", "type": "integer" },

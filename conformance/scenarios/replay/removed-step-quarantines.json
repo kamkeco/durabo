@@ -1,0 +1,34 @@
+{
+  "$schema": "../../schema/scenario.schema.json",
+  "format": 1,
+  "id": "replay/removed-step-quarantines",
+  "title": "steps a; b; c with b removed: the replay diverges at seq 1, quarantined with replayed c and recorded b",
+  "description": "E11 (contract, \"Nondeterminism's reason\"): a removed operation without a patch meets the next operation at its seq. The step values carry the leak marker.",
+  "guarantees": ["versioning", "T2", "T22"],
+  "error_types": ["Flaky"],
+  "queues": { "q": {} },
+  "handlers": {
+    "job": [
+      { "op": "step", "name": "a", "returns": "s3cr3t-a" },
+      { "op": "step", "name": "b", "returns": "s3cr3t-b", "on_attempts": [1] },
+      { "op": "step", "name": "c", "returns": "s3cr3t-c" },
+      { "op": "fail", "error": { "type": "Flaky", "message": "removed meanwhile" }, "on_attempts": [1] },
+      { "op": "complete", "result": "s3cr3t-unreachable" }
+    ]
+  },
+  "tasks": { "t1": { "queue": "q", "task": "job", "payload": null, "options": { "retry": { "kind": "fixed", "delay_ms": 0 } } } },
+  "script": [
+    { "do": "start", "runner": "A" },
+    { "do": "enqueue", "task": "t1" },
+    { "do": "await_state", "task": "t1", "state": "quarantined" }
+  ],
+  "expect": {
+    "t1": {
+      "state": "quarantined",
+      "attempts": ["failed", "quarantined"],
+      "error": { "type": "nondeterminism", "seq": 1, "replayed": { "kind": "step", "name": "c" }, "recorded": { "kind": "step", "name": "b" } },
+      "checkpoints": [{ "seq": 0, "kind": "step", "name": "a" }, { "seq": 1, "kind": "step", "name": "b" }, { "seq": 2, "kind": "step", "name": "c" }],
+      "effects": { "a": 1, "b": 1, "c": 1 }
+    }
+  }
+}

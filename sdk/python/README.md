@@ -386,6 +386,22 @@ listener_dsn=None, reconcile_schedules=True)`:
   polls, sending the handovers it still owes from the pool. A stopping worker sends the handovers it
   owes before it gives up its keys. `wake_ups=False` only polls: an idle worker finds new work within
   about the poll interval.
+- **Behind PgBouncer** (transaction mode, or any pooler that drops startup options): run workers
+  with `wake_ups=False` (poll-only mode), or give `listener_dsn` a direct or session-pooled route,
+  and put the session settings on the role: PgBouncer refuses the `options` startup parameter the
+  SDK sends them in unless `ignore_startup_parameters` lists `options`, and then drops them. For the
+  shortest lease of the workers on that role (3 s here):
+  `ALTER ROLE app SET default_transaction_isolation = 'read committed'`,
+  `ALTER ROLE app SET statement_timeout = '800ms'` (0.8 of a third of the lease, at most a third)
+  and `ALTER ROLE app SET idle_in_transaction_session_timeout = '10s'` (four times that, at least
+  10 s); `.github/scripts/pgbouncer-role.sh` does it for a lease you give. psycopg prepares the
+  statements it reuses, which needs PgBouncer 1.21 or later with `max_prepared_statements` above 0.
+  A worker, and a producer client at its first call, reads what its session runs with and refuses
+  to start with `SessionSettingsError` (its `found` holds the values) unless all three hold: read
+  committed, a statement timeout above 0 and at most a third of the lease (30 s for a producer
+  client), and an idle-in-transaction timeout above 0 and at most four times that bound or 10 s.
+  The message names each setting and the `ALTER ROLE` that fixes it. `migrate()` needs a direct or
+  session-pooled connection: it holds a session lock.
 - **Leases:** a renewal thread renews every held lease in one `renew` call every `lease / 3`, on its
   own connection, so neither a handler that blocks the event loop nor a CPU-bound one stops
   renewal. A watchdog thread aborts any handler whose lease hasn't been renewed for `2/3` of the
@@ -890,9 +906,6 @@ lists the points in order: `worker_ready`, `after_claim`, `after_checkpoint`, `b
   callbacks scheduled on the loop, threads and executors the application starts itself, and tasks
   created under a replaced task factory run unseen, so outcomes don't wait for them and the
   watchdog doesn't fence them.
-- Behind a transaction-mode pooler: the timeouts travel in the `options` startup parameter, which
-  PgBouncer refuses unless told to ignore it, and psycopg prepares statements it reuses, which needs
-  PgBouncer 1.21 or later with `max_prepared_statements`. Untested so far.
 - A worker runs at most 1,000 handlers at once and 1,000 task types: the engine's batch limits.
 - Not yet: patches (they come with E11's Python round), the listener's state and last ping in the
   health endpoint, OpenTelemetry, replaying a task's handler against its history in tests, and

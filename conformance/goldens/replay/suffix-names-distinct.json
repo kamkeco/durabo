@@ -1,0 +1,48 @@
+{
+  "scenario": "replay/suffix-names-distinct",
+  "tasks": {
+    "t1": {
+      "state": "succeeded",
+      "epoch": 2,
+      "failures": 1,
+      "losses": 0,
+      "payload": null,
+      "result": "replayed",
+      "error": {"message":"try again","type":"Flaky"},
+      "transitions": [
+        "enqueued ready",
+        "ready → running (attempt 1)",
+        "running → ready",
+        "ready → running (attempt 2)",
+        "running → succeeded"
+      ],
+      "attempts": [
+        {"attempt":1,"outcome":"failed","error":{"message":"try again","type":"Flaky"}},
+        {"attempt":2,"outcome":"succeeded"}
+      ],
+      "checkpoints": [
+        {"seq":0,"kind":"step","name":"x","value":{"ok":1},"attempt":1},
+        {"seq":1,"kind":"step","name":"x","value":{"ok":2},"attempt":1},
+        {"seq":2,"kind":"step","name":"x#2","value":{"ok":3},"attempt":1}
+      ],
+      "effects": [
+        {"step":"x","op":0,"attempt":1},
+        {"step":"x","op":1,"attempt":1},
+        {"step":"x#2","op":2,"attempt":1}
+      ],
+      "producer_calls": [
+        {"call":"enqueue","args":{"options":{"retry":{"delay_ms":0,"kind":"fixed"}},"payload":null,"queue":"q","task":"job"},"result":"created"}
+      ],
+      "worker_calls": [
+        {"call":"claim","args":{"queue":"q"},"result":"t1@1"},
+        {"call":"put_checkpoint","lease":"t1@1","args":{"kind":"step","name":"x","seq":0,"value":{"ok":1}},"result":"stored"},
+        {"call":"put_checkpoint","lease":"t1@1","args":{"kind":"step","name":"x","seq":1,"value":{"ok":2}},"result":"stored"},
+        {"call":"put_checkpoint","lease":"t1@1","args":{"kind":"step","name":"x#2","seq":2,"value":{"ok":3}},"result":"stored"},
+        {"call":"fail","lease":"t1@1","args":{"error":{"message":"try again","type":"Flaky"},"retryable":true},"result":"retry_scheduled"},
+        {"call":"claim","args":{"queue":"q"},"result":"t1@2"},
+        {"call":"checkpoints"},
+        {"call":"complete","lease":"t1@2","args":{"result":"replayed"},"result":"ok"}
+      ]
+    }
+  }
+}

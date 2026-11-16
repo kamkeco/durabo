@@ -53,6 +53,22 @@ class NotInstalled(RipresaError):
     """The database has no Ripresa engine installed; call ``migrate()`` first."""
 
 
+class SessionSettingsError(RipresaError):
+    """The sessions the SDK would use don't run with the settings it needs (core contract, section
+    6, items 2 and 21): READ COMMITTED, a statement timeout above 0 and within its bound (a third of
+    the worker's lease), and an idle-in-transaction timeout above 0 and within its bound. The SDK
+    sends them as startup options, which a transaction pooler such as PgBouncer drops; then the
+    role or the database must carry them (``ALTER ROLE ... SET``, which the message gives). Raised
+    when a worker starts, or when a producer's pool opens, before anything else runs.
+
+    ``found`` is what the session had: ``isolation``, ``statement_timeout_ms``,
+    ``idle_in_transaction_ms`` and ``role``."""
+
+    def __init__(self, message: str, found: dict[str, Any]) -> None:
+        super().__init__(message)
+        self.found = found
+
+
 class MigrationError(RipresaError):
     """``migrate()`` stopped. ``call`` names the engine call that failed outside a step; for a
     step's failure, ``version``, ``step``, ``kind`` and ``phase`` name the step, whose error the

@@ -93,7 +93,7 @@ begin
     'default_lease_ms', 'max_running', 'max_running_per_key', 'keep_slots', 'keep_slots_per_key',
     'max_outstanding', 'default_max_losses', 'rate_limit', 'rate_interval_ms', 'rate_burst',
     'rate_limit_per_key', 'rate_interval_ms_per_key', 'rate_burst_per_key', 'max_task_messages',
-    'max_task_children'] loop
+    'max_task_children', 'max_log_entries'] loop
     if v_old -> v_setting is distinct from v_new -> v_setting then
       v_changes := v_changes || jsonb_build_object(v_setting,
         jsonb_build_object('from', v_old -> v_setting, 'to', v_new -> v_setting));
@@ -112,13 +112,13 @@ create trigger queues_audit_settings
                       old.default_lease_ms, old.max_running, old.max_running_per_key, old.keep_slots,
                       old.keep_slots_per_key, old.max_outstanding, old.default_max_losses, old.rate_limit,
                       old.rate_interval_ms, old.rate_burst, old.rate_limit_per_key, old.rate_interval_ms_per_key,
-                      old.rate_burst_per_key, old.max_task_messages, old.max_task_children)
+                      old.rate_burst_per_key, old.max_task_messages, old.max_task_children, old.max_log_entries)
                      is distinct from
                      (new.paused, new.retention_ms, new.default_max_attempts, new.default_retry,
                       new.default_lease_ms, new.max_running, new.max_running_per_key, new.keep_slots,
                       new.keep_slots_per_key, new.max_outstanding, new.default_max_losses, new.rate_limit,
                       new.rate_interval_ms, new.rate_burst, new.rate_limit_per_key, new.rate_interval_ms_per_key,
-                      new.rate_burst_per_key, new.max_task_messages, new.max_task_children))
+                      new.rate_burst_per_key, new.max_task_messages, new.max_task_children, new.max_log_entries))
   execute function ripresa.audit_queue_settings();
 
 -- A task's status; no row when the task is unknown. losses and max_losses are the recovery budget

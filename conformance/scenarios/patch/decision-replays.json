@@ -1,0 +1,37 @@
+{
+  "$schema": "../../schema/scenario.schema.json",
+  "format": 1,
+  "id": "patch/decision-replays",
+  "title": "a patch's decision replays from its record: attempt 2 answers true where the history goes past it, with no second record",
+  "description": "E11's SDK rules 3 and 4: attempt 1 takes p at k = 1, records it before b-new looks seq 1 up, and fails. Attempt 2 reads p in replay_outline: true, though k = 1 <= last_seq, so b-new replays from its record. Without the record it would answer false and meet b-new's record with b.",
+  "guarantees": ["versioning", "T2"],
+  "error_types": ["Flaky"],
+  "queues": { "q": {} },
+  "handlers": {
+    "job": [
+      { "op": "step", "name": "a", "returns": "a" },
+      { "op": "patch", "id": "p", "new": [{ "op": "step", "name": "b-new", "returns": "new" }], "old": [{ "op": "step", "name": "b", "returns": "old" }] },
+      { "op": "fail", "error": { "type": "Flaky", "message": "try again" }, "on_attempts": [1] },
+      { "op": "complete", "echo": "steps" }
+    ]
+  },
+  "tasks": { "t1": { "queue": "q", "task": "job", "payload": null, "options": { "retry": { "kind": "fixed", "delay_ms": 0 } } } },
+  "script": [
+    { "do": "start", "runner": "A" },
+    { "do": "enqueue", "task": "t1" },
+    { "do": "await_state", "task": "t1", "state": "succeeded" }
+  ],
+  "expect": {
+    "t1": {
+      "state": "succeeded",
+      "result": { "a": "a", "b-new": "new" },
+      "attempts": ["failed", "succeeded"],
+      "checkpoints": [
+        { "seq": -1, "kind": "patch", "name": "p", "value": { "seq": 1 }, "attempt": 1 },
+        { "seq": 0, "kind": "step", "name": "a" },
+        { "seq": 1, "kind": "step", "name": "b-new" }
+      ],
+      "effects": { "a": 1, "b-new": 1, "b": 0 }
+    }
+  }
+}

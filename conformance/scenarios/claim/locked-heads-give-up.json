@@ -1,0 +1,23 @@
+{
+  "$schema": "../../schema/scenario.schema.json",
+  "format": 1,
+  "id": "claim/locked-heads-give-up",
+  "title": "behind 100 heads another transaction holds, the real claim gives up with its give-up row: the runner skips it, backs off, and claims the task once the heads are gone",
+  "description": "Contract section 7 (STATUS, \"A claim reports work it couldn't take\"): the suite enqueues 100 tasks ahead of t1 and holds them locked, as claims in flight do. Every claim of the runner's meets 100 heads it can't take and returns one row whose task_id is null, with more = true, which is no task: a runner that ran it, or stopped claiming, fails. Once the suite cancels its heads and lets them go, the next claim takes t1.",
+  "guarantees": ["T14"],
+  "queues": { "q": {} },
+  "handlers": { "job": [{ "op": "complete", "result": "claimed behind the heads" }] },
+  "tasks": { "t1": { "queue": "q", "task": "job", "payload": null } },
+  "script": [
+    { "do": "lock_heads", "queue": "q", "handler": "job", "count": 100 },
+    { "do": "start", "runner": "A" },
+    { "do": "enqueue", "task": "t1" },
+    { "do": "wait_real_time", "ms": 500 },
+    { "do": "await_state", "task": "t1", "state": "ready" },
+    { "do": "unlock_heads" },
+    { "do": "await_state", "task": "t1", "state": "succeeded" }
+  ],
+  "expect": {
+    "t1": { "state": "succeeded", "epoch": 1, "attempts": ["succeeded"], "result": "claimed behind the heads" }
+  }
+}

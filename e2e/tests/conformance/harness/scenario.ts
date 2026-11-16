@@ -2,7 +2,7 @@
 // conformance/schema/scenario.schema.json by the small JSON Schema checker below (the subset of
 // draft 2020-12 the schema uses), with the defaults filled in.
 
-import { readdirSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -48,6 +48,8 @@ export interface Scenario {
   errorTypes: string[];
   pending?: { waits_for: string; reason?: string };
   requires: string[];
+  /** The SDK APIs beyond the core the scenario needs (`needs`, API_NAMES): a runner whose SDK doesn't ship one doesn't play it. */
+  needs: string[];
   /** The unit of the SDK duration API the scenario is for (a fraction of a millisecond), when it matters: see plays(). */
   durationUnit?: DurationUnit;
   clock: string;
@@ -80,8 +82,20 @@ export interface RunnerSpec {
   known?: KnownEntry[];
   /** Scenarios the SDK can't run yet, each with the reason (an API it doesn't have): not run. */
   pending?: Record<string, string>;
+  /**
+   * Why the runner doesn't run behind a transaction pooler (RIPRESA_TEST_POOLER_URL), when it
+   * doesn't: then such a run leaves it out, as `available` says.
+   */
+  transaction_pooler?: string;
   /** The unit the SDK's duration API takes: `ms` (refuses a fraction) or `s` (rounds it up to whole milliseconds). */
   duration_unit?: DurationUnit;
+  /**
+   * The APIs beyond the core its SDK ships (API_NAMES; STATUS, "Release gate 4 counts the APIs an
+   * SDK ships"): a scenario that needs another is outside its suite, neither run, pending nor known.
+   */
+  ships?: string[];
+  /** For each API a scenario needs that the SDK doesn't ship yet: the version that brings it, and why. */
+  ships_later?: Record<string, string>;
 }
 
 export type DurationUnit = 'ms' | 's';
@@ -89,13 +103,27 @@ export type DurationUnit = 'ms' | 's';
 /**
  * Whether a runner plays a scenario at all: a scenario written for one duration unit is played by
  * the runners whose SDK API takes it, and by the reference runner, which emulates both (it is told
- * the unit in its start command). Not pending for the others: it doesn't apply to their API.
+ * the unit in its start command). Not pending for the others: it doesn't apply to their API. And a
+ * scenario that needs an API the runner's SDK doesn't ship (missingApis) is outside its suite.
  */
 export function plays(runner: RunnerSpec, scenario: Scenario): boolean {
-  return scenario.durationUnit === undefined || runner.reference || (runner.duration_unit ?? 'ms') === scenario.durationUnit;
+  return missingApis(runner, scenario).length === 0
+    && (scenario.durationUnit === undefined || runner.reference || (runner.duration_unit ?? 'ms') === scenario.durationUnit);
+}
+
+/**
+ * The APIs a scenario needs that the runner's SDK doesn't ship (runners.json `ships`): the scenario is
+ * outside that runner's suite, as release gate 4 counts the APIs an SDK's version has. The reference
+ * runner declares them too, and must ship every one (coverage.e2e.ts).
+ */
+export function missingApis(runner: RunnerSpec, scenario: Scenario): string[] {
+  return scenario.needs.filter((api) => !(runner.ships ?? []).includes(api));
 }
 
 const schema = parseJson(readFileSync(join(CONFORMANCE, 'schema', 'scenario.schema.json'), 'utf8')) as JsonObject;
+
+/** The APIs a scenario may need (the schema's `needs`): beyond the core instructions every SDK maps. */
+export const API_NAMES: readonly string[] = (((schema.properties as JsonObject).needs as JsonObject).items as JsonObject).enum as string[];
 
 function resolveRef(ref: string): JsonObject {
   let node: Json = schema;
@@ -164,6 +192,25 @@ function str(value: Json | undefined, fallback: string): string {
 function int(value: Json | undefined, fallback: number): number {
   return value instanceof Num ? Number(value.text) : fallback;
 }
+/**
+ * A handler's instructions with every patch's branches after the patch itself, recursively (E11's
+ * `patch`: `new` and `old` are instruction lists run in its place).
+ */
+export function flatInstructions(list: readonly Json[]): JsonObject[] {
+  return list.filter(isObject).flatMap((ins) => [ins, ...(ins.op === 'patch'
+    ? flatInstructions([...(Array.isArray(ins.new) ? ins.new : []), ...(Array.isArray(ins.old) ? ins.old : [])]) : [])]);
+}
+
+/**
+ * The handler key a task runs (E11): its name, or `<name>@<version>` for a version above 1, from
+ * the enqueue options' (or a spawn's) `handler_version`.
+ */
+export function handlerKey(task: string, options: Json | undefined): string {
+  const v = isObject(options ?? null) ? (options as JsonObject).handler_version : undefined;
+  return v instanceof Num && v.text !== '1' ? `${task}@${v.text}` : task;
+}
+
+
 
 /** Reads and checks one scenario file; throws with every problem found. */
 export function loadScenario(file: string): Scenario {
@@ -196,7 +243,7 @@ export function loadScenario(file: string): Scenario {
   for (const alias of Object.keys(raw.expect as JsonObject)) if (!known(alias)) problems.push(`$.expect: unknown task ${alias}`);
   const errorTypes = (raw.error_types ?? []) as string[];
   for (const [task, list] of Object.entries(raw.handlers as JsonObject)) {
-    for (const [k, ins] of (list as JsonObject[]).entries()) {
+    for (const [k, ins] of flatInstructions(list as Json[]).entries()) {
       const members = Array.isArray(ins.steps) ? (ins.steps as JsonObject[]) : [ins];
       for (const m of members) {
         const error = (isObject(m.raises ?? null) ? (m.raises as JsonObject).error : m.error) as JsonObject | undefined;
@@ -230,6 +277,7 @@ export function loadScenario(file: string): Scenario {
     errorTypes,
     ...(pending === undefined ? {} : { pending: { waits_for: str(pending.waits_for, ''), ...(typeof pending.reason === 'string' ? { reason: pending.reason } : {}) } }),
     requires: (raw.requires ?? []) as string[],
+    needs: (raw.needs ?? []) as string[],
     ...(raw.duration_unit === 'ms' || raw.duration_unit === 's' ? { durationUnit: raw.duration_unit } : {}),
     clock: str(raw.clock, '2030-01-01T00:00:00.000Z'),
     queues: (raw.queues ?? {}) as Record<string, JsonObject>,
@@ -268,4 +316,19 @@ export function loadRunners(): RunnerSpec[] {
     }));
     return spec;
   });
+}
+/**
+ * Why `runner` can't run here, or undefined when it can: its SDK isn't installed (`requires`), or the
+ * run goes through a transaction pooler (RIPRESA_TEST_POOLER_URL) and the runner doesn't
+ * (`transaction_pooler`: the TypeScript SDK's route through one is 1.1).
+ */
+export function unavailable(runner: RunnerSpec): string | undefined {
+  if (runner.requires !== undefined && !existsSync(join(ROOT, runner.requires))) return `${runner.requires} is missing`;
+  if (process.env.RIPRESA_TEST_POOLER_URL && runner.transaction_pooler !== undefined) return `not behind a transaction pooler: ${runner.transaction_pooler}`;
+  return undefined;
+}
+
+/** The runners that can run here (`unavailable`). */
+export function availableRunners(): RunnerSpec[] {
+  return loadRunners().filter((r) => unavailable(r) === undefined);
 }

@@ -8,7 +8,7 @@
 //   RIPRESA_CONFORMANCE_PENDING=1 scripts/e2e.sh tests/conformance    also run pending scenarios, to see whether
 //                                                                     their decision has landed (they fail until it has)
 
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 
 import { expect, test } from '../../fixtures/index.ts';
@@ -16,13 +16,13 @@ import { UPDATE } from './harness/golden.ts';
 import { formatGolden } from './harness/json.ts';
 import { judge } from './harness/known.ts';
 import { play } from './harness/play.ts';
-import { CATALOG_OPT_OUTS, loadRunners, loadScenarios, plays, ROOT } from './harness/scenario.ts';
+import { availableRunners, CATALOG_OPT_OUTS, loadRunners, loadScenarios, missingApis, plays, unavailable } from './harness/scenario.ts';
 
 const scenarios = loadScenarios();
 const PENDING = process.env.RIPRESA_CONFORMANCE_PENDING === '1';
 /** RIPRESA_CONFORMANCE_DUMP=<dir>: each run's normalized history goes to <dir>/<runner>/<scenario id>.json. */
 const DUMP = process.env.RIPRESA_CONFORMANCE_DUMP;
-const runners = loadRunners().filter((r) => r.requires === undefined || existsSync(join(ROOT, r.requires)));
+const runners = availableRunners();
 
 // What each runner plays (item 8), so nothing is left out quietly: how many scenarios run, how many
 // of those carry known discrepancies, and how many are pending, for everyone or for its SDK alone.
@@ -31,16 +31,22 @@ test('conformance: what each runner plays', async () => {
   for (const listed of loadRunners()) {
     const runner = runners.find((r) => r.name === listed.name);
     if (runner === undefined) {
-      lines.push(`${listed.name}: not available here (${String(listed.requires)} is missing): no scenario runs`);
+      lines.push(`${listed.name}: not available here (${String(unavailable(listed))}): no scenario runs`);
       continue;
     }
-    const unit = scenarios.filter((s) => !plays(runner, s)).length;
+    // Outside its suite (release gate 4): scenarios needing an API its SDK doesn't ship, by API.
+    const outside = new Map<string, string[]>();
+    for (const s of scenarios) for (const api of missingApis(runner, s)) outside.set(api, [...(outside.get(api) ?? []), s.id]);
+    const apis = scenarios.filter((s) => missingApis(runner, s).length > 0).length;
+    const unit = scenarios.filter((s) => !plays(runner, s)).length - apis;
     const pendingAll = scenarios.filter((s) => plays(runner, s) && s.pending !== undefined).length;
     const pendingSdk = scenarios.filter((s) => plays(runner, s) && s.pending === undefined && runner.pending?.[s.id] !== undefined).length;
     const known = new Set((runner.known ?? []).map((k) => k.scenario));
-    const ran = scenarios.length - unit - pendingAll - pendingSdk;
-      lines.push(`${runner.name}: ${ran} of ${scenarios.length} scenarios run (${known.size} with known discrepancies: ${[...new Set((runner.known ?? []).map((k) => k.id))].join(', ') || 'none'}); `
-      + `${pendingSdk} pending for its SDK, ${pendingAll} pending for every runner, ${unit} for another duration unit than its ${runner.duration_unit ?? 'ms'}`
+    const ran = scenarios.length - apis - unit - pendingAll - pendingSdk;
+    const later = [...outside].map(([api, ids]) => `${api} (${String(runner.ships_later?.[api] ?? 'no version named').split(':')[0]}): ${ids.join(', ')}`);
+    lines.push(`${runner.name}: ${ran} of ${scenarios.length} scenarios run (${known.size} with known discrepancies: ${[...new Set((runner.known ?? []).map((k) => k.id))].join(', ') || 'none'}); `
+      + `${pendingSdk} pending for its SDK, ${pendingAll} pending for every runner, ${unit} for another duration unit than its ${runner.duration_unit ?? 'ms'}, `
+      + `${apis} outside its suite${later.length > 0 ? ` (APIs its SDK doesn't ship: ${later.join('; ')})` : ''}`
       + `${PENDING ? ' (run anyway: RIPRESA_CONFORMANCE_PENDING=1)' : ''}`);
   }
   console.log(`conformance summary:\n  ${lines.join('\n  ')}`);
@@ -49,7 +55,7 @@ test('conformance: what each runner plays', async () => {
 
 for (const runner of runners) {
   for (const scenario of scenarios) {
-    if (!plays(runner, scenario)) continue; // written for another duration unit than the SDK's API takes
+    if (!plays(runner, scenario)) continue; // for another duration unit than the SDK's API takes, or an API it doesn't ship
     // Pending for everyone (the scenario's own `pending`), or for this runner's SDK (runners.json).
     const pending = scenario.pending?.waits_for ?? runner.pending?.[scenario.id];
     if (pending !== undefined && !PENDING) continue;

@@ -47,6 +47,15 @@ async function settleWithin<T>(promise: PromiseLike<T>, ms: number): Promise<Set
   }
 }
 
+/**
+ * Waits until `Date.now()` reaches `deadline`. Node runs timers on the event loop's clock, which can
+ * trail `Date.now()`, so a timer set for the time left can fire before the deadline by the clock a
+ * wait reports (S5's gate on PostgreSQL 18, 2026-11-16: a 100 ms wait gave up after 99).
+ */
+async function reach(deadline: number): Promise<void> {
+  while (Date.now() < deadline) await sleep(deadline - Date.now());
+}
+
 /** True when `promise` settles (resolves or rejects) within `ms`. Never rejects. */
 export async function settlesWithin(promise: PromiseLike<unknown>, ms: number): Promise<boolean> {
   return (await settleWithin(promise, ms)) !== TIMED_OUT;
@@ -87,6 +96,7 @@ export async function waitUntil<T>(
       Math.max(deadline - probeStarted, MIN_PROBE_MS),
     );
     if (outcome === TIMED_OUT) {
+      await reach(deadline); // the stuck probe's timer may fire first: never give up before the deadline
       abandonedAfterMs = Date.now() - probeStarted;
       controller.abort(new Error(`the wait timed out after ${Date.now() - started} ms`));
       break;

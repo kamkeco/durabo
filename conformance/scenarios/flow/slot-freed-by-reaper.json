@@ -1,0 +1,31 @@
+{
+  "$schema": "../../schema/scenario.schema.json",
+  "format": 1,
+  "id": "flow/slot-freed-by-reaper",
+  "title": "a dead holder's slot is freed by the reaper: the held task is admitted and runs, and the recovered task waits its turn under the limit",
+  "description": "Flow control (contract, \"Flow control (E09)\", Slots, freed with the attempt): max_running 1. Runner A dies holding t1's slot while t2 is held. Once t1's lease has expired, tick's reaper ends the attempt lost, which frees its slot and admits t2 in the same transaction; t1's recovery retry finds no room and is held behind it. Runner B runs t2, whose completion admits t1.",
+  "guarantees": ["T17", "T19", "T20", "recovery"],
+  "queues": { "q": { "max_running": 1 } },
+  "handlers": { "job": [{ "op": "step", "name": "a", "returns": "a" }, { "op": "complete", "result": "done" }] },
+  "tasks": {
+    "t1": { "queue": "q", "task": "job", "payload": null },
+    "t2": { "queue": "q", "task": "job", "payload": null }
+  },
+  "script": [
+    { "do": "start", "runner": "A" },
+    { "do": "enqueue", "task": "t1" },
+    { "do": "await_kill_point", "runner": "A", "task": "t1", "point": "after_checkpoint", "op": 0, "attempt": 1 },
+    { "do": "enqueue", "task": "t2" },
+    { "do": "await_state", "task": "t2", "state": "held" },
+    { "do": "kill", "runner": "A" },
+    { "do": "advance_clock", "ms": 30001 },
+    { "do": "tick" },
+    { "do": "start", "runner": "B" },
+    { "do": "await_state", "task": "t2", "state": "succeeded" },
+    { "do": "await_state", "task": "t1", "state": "succeeded" }
+  ],
+  "expect": {
+    "t1": { "state": "succeeded", "failures": 0, "attempts": ["lost", "succeeded"], "effects": { "a": 1 } },
+    "t2": { "state": "succeeded", "attempts": ["succeeded"] }
+  }
+}

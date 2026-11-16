@@ -1,0 +1,74 @@
+{
+  "$schema": "../../schema/scenario.schema.json",
+  "format": 1,
+  "id": "patch/two-patches",
+  "title": "two patches around two steps replay histories recorded with neither, with the first only, and with both, each down the path it recorded",
+  "description": "E11's SDK rules 3 and 4: the code after the deploys has patched(\"p1\") around x and patched(\"p2\") around y. A history from before both answers false twice; one from between the deploys has p1 (true, from its record) and goes past p2's site (false); one from after both has both. Each replays every step from its record.",
+  "guarantees": ["versioning", "T2"],
+  "error_types": ["Flaky"],
+  "queues": { "q": {} },
+  "handlers": {
+    "neither": [
+      { "op": "step", "name": "x", "returns": "x", "on_attempts": [1] },
+      { "op": "step", "name": "y", "returns": "y", "on_attempts": [1] },
+      { "op": "fail", "error": { "type": "Flaky", "message": "deployed meanwhile" }, "on_attempts": [1] },
+      { "op": "patch", "id": "p1", "on_attempts": [2], "new": [{ "op": "step", "name": "x2", "returns": "x2" }], "old": [{ "op": "step", "name": "x", "returns": "x" }] },
+      { "op": "patch", "id": "p2", "on_attempts": [2], "new": [{ "op": "step", "name": "y2", "returns": "y2" }], "old": [{ "op": "step", "name": "y", "returns": "y" }] },
+      { "op": "complete", "echo": "steps" }
+    ],
+    "first": [
+      { "op": "patch", "id": "p1", "new": [{ "op": "step", "name": "x2", "returns": "x2" }], "old": [{ "op": "step", "name": "x", "returns": "x" }] },
+      { "op": "step", "name": "y", "returns": "y", "on_attempts": [1] },
+      { "op": "fail", "error": { "type": "Flaky", "message": "deployed meanwhile" }, "on_attempts": [1] },
+      { "op": "patch", "id": "p2", "on_attempts": [2], "new": [{ "op": "step", "name": "y2", "returns": "y2" }], "old": [{ "op": "step", "name": "y", "returns": "y" }] },
+      { "op": "complete", "echo": "steps" }
+    ],
+    "both": [
+      { "op": "patch", "id": "p1", "new": [{ "op": "step", "name": "x2", "returns": "x2" }], "old": [{ "op": "step", "name": "x", "returns": "x" }] },
+      { "op": "patch", "id": "p2", "new": [{ "op": "step", "name": "y2", "returns": "y2" }], "old": [{ "op": "step", "name": "y", "returns": "y" }] },
+      { "op": "fail", "error": { "type": "Flaky", "message": "try again" }, "on_attempts": [1] },
+      { "op": "complete", "echo": "steps" }
+    ]
+  },
+  "tasks": {
+    "t-neither": { "queue": "q", "task": "neither", "payload": null, "options": { "retry": { "kind": "fixed", "delay_ms": 0 } } },
+    "t-first": { "queue": "q", "task": "first", "payload": null, "options": { "retry": { "kind": "fixed", "delay_ms": 0 } } },
+    "t-both": { "queue": "q", "task": "both", "payload": null, "options": { "retry": { "kind": "fixed", "delay_ms": 0 } } }
+  },
+  "script": [
+    { "do": "start", "runner": "A" },
+    { "do": "enqueue", "task": "t-neither" },
+    { "do": "await_state", "task": "t-neither", "state": "succeeded" },
+    { "do": "enqueue", "task": "t-first" },
+    { "do": "await_state", "task": "t-first", "state": "succeeded" },
+    { "do": "enqueue", "task": "t-both" },
+    { "do": "await_state", "task": "t-both", "state": "succeeded" }
+  ],
+  "expect": {
+    "t-neither": {
+      "state": "succeeded",
+      "result": { "x": "x", "y": "y" },
+      "checkpoints": [{ "seq": 0, "kind": "step", "name": "x" }, { "seq": 1, "kind": "step", "name": "y" }],
+      "effects": { "x": 1, "y": 1, "x2": 0, "y2": 0 }
+    },
+    "t-first": {
+      "state": "succeeded",
+      "result": { "x2": "x2", "y": "y" },
+      "checkpoints": [
+        { "seq": -1, "kind": "patch", "name": "p1", "value": { "seq": 0 } },
+        { "seq": 0, "kind": "step", "name": "x2" },
+        { "seq": 1, "kind": "step", "name": "y" }
+      ]
+    },
+    "t-both": {
+      "state": "succeeded",
+      "result": { "x2": "x2", "y2": "y2" },
+      "checkpoints": [
+        { "seq": -2, "kind": "patch", "name": "p2", "value": { "seq": 1 } },
+        { "seq": -1, "kind": "patch", "name": "p1", "value": { "seq": 0 } },
+        { "seq": 0, "kind": "step", "name": "x2" },
+        { "seq": 1, "kind": "step", "name": "y2" }
+      ]
+    }
+  }
+}

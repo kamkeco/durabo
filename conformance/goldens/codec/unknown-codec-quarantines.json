@@ -1,0 +1,44 @@
+{
+  "scenario": "codec/unknown-codec-quarantines",
+  "tasks": {
+    "t1": {
+      "state": "quarantined",
+      "epoch": 2,
+      "failures": 0,
+      "losses": 0,
+      "payload": null,
+      "result": null,
+      "error": {"type":"undecodable_checkpoint"},
+      "transitions": [
+        "enqueued ready",
+        "ready → running (attempt 1)",
+        "running → scheduled",
+        "scheduled → ready",
+        "ready → running (attempt 2)",
+        "running → quarantined"
+      ],
+      "attempts": [
+        {"attempt":1,"outcome":"suspended"},
+        {"attempt":2,"outcome":"quarantined","error":{"type":"undecodable_checkpoint"}}
+      ],
+      "checkpoints": [
+        {"seq":0,"kind":"step","name":"a","value":{"ok":{"$codec":"zz/9","data":"s3cr3t"}},"attempt":1},
+        {"seq":1,"kind":"sleep","name":"nap","value":{"wake_at":"2030-01-01T00:01:00.000000Z"},"attempt":1}
+      ],
+      "effects": [
+        {"step":"a","op":0,"attempt":1}
+      ],
+      "producer_calls": [
+        {"call":"enqueue","args":{"options":{},"payload":null,"queue":"q","task":"job"},"result":"created"}
+      ],
+      "worker_calls": [
+        {"call":"claim","args":{"queue":"q"},"result":"t1@1"},
+        {"call":"put_checkpoint","lease":"t1@1","args":{"kind":"step","name":"a","seq":0,"value":{"ok":"s3cr3t-a"}},"result":"stored"},
+        {"call":"sleep","lease":"t1@1","args":{"delay_ms":60000,"name":"nap","seq":1},"result":"suspended"},
+        {"call":"claim","args":{"queue":"q"},"result":"t1@2"},
+        {"call":"checkpoints"},
+        {"call":"quarantine","lease":"t1@2","args":{"reason":{"type":"undecodable_checkpoint"}},"result":"quarantined"}
+      ]
+    }
+  }
+}
