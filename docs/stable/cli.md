@@ -187,19 +187,19 @@ stderr: nothing
 
 ### `ripresa queues pause inventory --json` (exit 0)
 
-stdout: `changes`, `changes.paused`, `changes.paused.from`, `changes.paused.to`, `queue`, `settings`, `settings.default_lease_ms`, `settings.default_max_attempts`, `settings.default_retry`, `settings.default_retry.base_ms`, `settings.default_retry.factor`, `settings.default_retry.jitter`, `settings.default_retry.kind`, `settings.default_retry.max_ms`, `settings.keep_slots`, `settings.keep_slots_per_key`, `settings.max_outstanding`, `settings.max_running`, `settings.max_running_per_key`, `settings.max_task_children`, `settings.max_task_messages`, `settings.paused`, `settings.retention_ms`
+stdout: `changes`, `changes.paused`, `changes.paused.from`, `changes.paused.to`, `queue`, `settings`, `settings.default_lease_ms`, `settings.default_max_attempts`, `settings.default_retry`, `settings.default_retry.base_ms`, `settings.default_retry.factor`, `settings.default_retry.jitter`, `settings.default_retry.kind`, `settings.default_retry.max_ms`, `settings.keep_slots`, `settings.keep_slots_per_key`, `settings.max_log_entries`, `settings.max_outstanding`, `settings.max_running`, `settings.max_running_per_key`, `settings.max_task_children`, `settings.max_task_messages`, `settings.paused`, `settings.retention_ms`
 
 stderr: nothing
 
 ### `ripresa queues resume inventory --json` (exit 0)
 
-stdout: `changes`, `changes.paused`, `changes.paused.from`, `changes.paused.to`, `queue`, `settings`, `settings.default_lease_ms`, `settings.default_max_attempts`, `settings.default_retry`, `settings.default_retry.base_ms`, `settings.default_retry.factor`, `settings.default_retry.jitter`, `settings.default_retry.kind`, `settings.default_retry.max_ms`, `settings.keep_slots`, `settings.keep_slots_per_key`, `settings.max_outstanding`, `settings.max_running`, `settings.max_running_per_key`, `settings.max_task_children`, `settings.max_task_messages`, `settings.paused`, `settings.retention_ms`
+stdout: `changes`, `changes.paused`, `changes.paused.from`, `changes.paused.to`, `queue`, `settings`, `settings.default_lease_ms`, `settings.default_max_attempts`, `settings.default_retry`, `settings.default_retry.base_ms`, `settings.default_retry.factor`, `settings.default_retry.jitter`, `settings.default_retry.kind`, `settings.default_retry.max_ms`, `settings.keep_slots`, `settings.keep_slots_per_key`, `settings.max_log_entries`, `settings.max_outstanding`, `settings.max_running`, `settings.max_running_per_key`, `settings.max_task_children`, `settings.max_task_messages`, `settings.paused`, `settings.retention_ms`
 
 stderr: nothing
 
 ### `ripresa queues set inventory retention_ms=3600000 --json` (exit 0)
 
-stdout: `changes`, `changes.retention_ms`, `changes.retention_ms.from`, `changes.retention_ms.to`, `queue`, `settings`, `settings.default_lease_ms`, `settings.default_max_attempts`, `settings.default_retry`, `settings.default_retry.base_ms`, `settings.default_retry.factor`, `settings.default_retry.jitter`, `settings.default_retry.kind`, `settings.default_retry.max_ms`, `settings.keep_slots`, `settings.keep_slots_per_key`, `settings.max_outstanding`, `settings.max_running`, `settings.max_running_per_key`, `settings.max_task_children`, `settings.max_task_messages`, `settings.paused`, `settings.retention_ms`
+stdout: `changes`, `changes.retention_ms`, `changes.retention_ms.from`, `changes.retention_ms.to`, `queue`, `settings`, `settings.default_lease_ms`, `settings.default_max_attempts`, `settings.default_retry`, `settings.default_retry.base_ms`, `settings.default_retry.factor`, `settings.default_retry.jitter`, `settings.default_retry.kind`, `settings.default_retry.max_ms`, `settings.keep_slots`, `settings.keep_slots_per_key`, `settings.max_log_entries`, `settings.max_outstanding`, `settings.max_running`, `settings.max_running_per_key`, `settings.max_task_children`, `settings.max_task_messages`, `settings.paused`, `settings.retention_ms`
 
 stderr: nothing
 

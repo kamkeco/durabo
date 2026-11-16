@@ -9,7 +9,7 @@ Names starting with `_`, and modules whose names do, are internal ([versioning](
 
 ## `ripresa`
 
-Exports `__all__`: 69 names.
+Exports `__all__`: 70 names.
 
 | Name | Kind | Signature |
 |---|---|---|
@@ -56,6 +56,7 @@ Exports `__all__`: 69 names.
 | `RipresaError` | exception | (Exception) |
 | `Schedule` | dataclass | `(name: 'str', task: 'Task[Any, Any]', cron: 'str \| None' = None, every: 'float \| timedelta \| None' = None, anchor: 'datetime \| None' = None, time_zone: 'str \| None' = None, payload: 'Any' = None, missed: 'Missed \| None' = None, catch_up_max: 'int \| None' = None, grace: 'float \| timedelta \| None' = None, overlap: 'Overlap \| None' = None, priority: 'int \| None' = None, max_attempts: 'int \| None' = None, retry: 'RetryPolicy \| None' = None, headers: 'Mapping[str, str] \| None' = None, deadlines: 'Deadlines \| None' = None) -> None` |
 | `SendResult` | dataclass | `(task_id: 'uuid.UUID \| None', delivery: 'Delivery') -> None` |
+| `SessionSettingsError` | exception | (RipresaError) `(message: 'str', found: 'dict[str, Any]') -> 'None'` |
 | `StepError` | exception | (RipresaError) `(type_name: 'str', message: 'str', retryable: 'bool' = True, sqlstate: 'str \| None' = None) -> 'None'` |
 | `StepRun` | dataclass | `(version: 'int', step: 'int', kind: 'str', phase: 'str', answer: 'str') -> None` |
 | `StepTimeout` | exception | (RipresaError, TimeoutError) |
