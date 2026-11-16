@@ -6,7 +6,8 @@
 import { expect, test } from '../../fixtures/index.ts';
 import { cli, enqueue, json } from './helpers.ts';
 
-test('tasks show says a task retention has begun deleting is being deleted, and that resume and rerun treat it as gone, in text and JSON (CLI slice 8, item 3)', async ({ db, procs }) => {
+test('tasks show says a task retention has begun deleting is being deleted, and that resume and rerun treat it as gone, in text and JSON (CLI slice 8, item 3)', async ({ db, procs, invariants }) => {
+  invariants.optOut('marks a ready task deleting by UPDATE, where retention marks only a final task (S)', ['S']);
   const [gone, kept] = await enqueue(db, 'retained', 'job', 2);
   // As retention's batch leaves it (430_tick_retention.sql): the row marked, its history partly deleted.
   await db.query('update ripresa.tasks set deleting = true where id = $1', [gone]);
