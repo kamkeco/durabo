@@ -937,10 +937,9 @@ lists the points in order: `worker_ready`, `after_claim`, `after_checkpoint`, `b
   created under a replaced task factory run unseen, so outcomes don't wait for them and the
   watchdog doesn't fence them.
 - A worker runs at most 1,000 handlers at once and 1,000 task types: the engine's batch limits.
-- Not yet: patches (they come with E11's Python round), the listener's state and last ping in the
-  health endpoint, OpenTelemetry, replaying a task's handler against its history in tests, and
-  packaged SQL files. Send, receive, child workflows (`ctx.spawn`) and `ctx.continue_as_new` are
-  described above.
+- Not yet: the listener's state and last ping in `health()` and the health endpoint. Patches
+  ("Changing workflow code"), OpenTelemetry, replaying exported histories (`python -m ripresa
+  replay`) and the install files packaged with the SDK ("Migrations") are described above.
 
 ## Development
 

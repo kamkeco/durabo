@@ -123,6 +123,10 @@ accepted without effect: the CLI doesn't implement GSSAPI, so a server that asks
 connection. node-postgres's own variables, which libpq ignores (`PGBINARY`, `PGCLIENT_ENCODING`,
 `PGREPLICATION`), are ignored. Where no parameter or variable says, the CLI keeps node-postgres's
 defaults: host `localhost` (not libpq's socket directory), port 5432, the operating system's user.
+A refusal names the parameter and where it came from, never its value, which may be a secret (a
+SCRAM key, an OAuth client secret); and no message, warning or `--json` error shows a password,
+`sslpassword`, `oauth_client_secret` or SCRAM key, nor the value of a URL parameter the CLI doesn't
+implement.
 
 The password file (`PGPASSFILE`, else `~/.pgpass`) is read as libpq reads it, when the server asks
 for a password and neither the URL nor `PGPASSWORD` gives one (an empty `PGPASSWORD` counts as

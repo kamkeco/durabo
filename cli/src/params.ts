@@ -213,7 +213,29 @@ function check(keyword: string, spec: Keyword | undefined, got: Resolved): void 
       `give ${keyword} a value, or leave it out${spec.env !== undefined ? ` (unset ${spec.env} rather than setting it empty)` : ''}`);
   }
   if (spec.accept !== undefined ? spec.accept(got.value) : spec.handling !== 'refuse') return;
-  throw usage(`${got.from}: ${keyword}=${got.value} isn't implemented by the CLI${spec.accepts ? ` (it accepts ${spec.accepts})` : ''}, and it won't connect other than as asked`, spec.fix ? `${spec.fix}; or ${FIX}` : FIX);
+  // Named, never shown: the value may be a secret (a SCRAM key, an OAuth client secret: final
+  // review B3), and the CLI can't judge one it doesn't implement.
+  const which = spec.accepts ? ` at the value given (it accepts ${spec.accepts})` : '';
+  throw usage(`${got.from}: ${keyword} isn't implemented by the CLI${which}, and it won't connect other than as asked`, spec.fix ? `${spec.fix}; or ${FIX}` : FIX);
+}
+
+/** libpq's parameters whose values are secrets. */
+const SECRET_KEYWORDS = new Set(['password', 'sslpassword', 'oauth_client_secret', 'scram_client_key', 'scram_server_key']);
+
+/**
+ * Whether a message may show `keyword`'s value (db.ts, `redact`): only for a parameter the CLI
+ * implements (passed on or read itself) that isn't a secret. Not for a secret, one it refuses or
+ * ignores, or one libpq doesn't know: the CLI can't judge what those hold.
+ */
+export function showsValue(keyword: string): boolean {
+  let key = keyword;
+  try {
+    key = decodeURIComponent(keyword);
+  } catch {
+    return false;
+  }
+  const handling = KEYWORDS.get(key)?.handling;
+  return (handling === 'pass' || handling === 'own') && !SECRET_KEYWORDS.has(key);
 }
 
 /**
