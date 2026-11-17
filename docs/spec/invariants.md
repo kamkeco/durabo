@@ -22,8 +22,8 @@ DECLARE
 BEGIN
   SELECT string_agg(format('%I', a.attname), ', ' ORDER BY a.attnum) INTO v_cols
     FROM pg_attribute a WHERE a.attrelid = 'ripresa.tasks'::regclass AND a.attnum > 0 AND NOT a.attisdropped;
-  EXECUTE format('CREATE OR REPLACE TEMP VIEW tasks AS SELECT %s FROM ripresa.tasks'
-    || ' UNION ALL SELECT %s FROM ripresa.finished UNION ALL SELECT %s FROM ripresa.finished_overflow',
+  EXECUTE format('CREATE OR REPLACE TEMP VIEW tasks AS SELECT %s, ''active''::text AS place FROM ripresa.tasks'
+    || ' UNION ALL SELECT %s, ''bucket'' FROM ripresa.finished UNION ALL SELECT %s, ''overflow'' FROM ripresa.finished_overflow',
     v_cols, v_cols, v_cols);
   FOR v_m IN SELECT h.live, l.relname AS live_name, t.relname AS twin_name FROM ripresa.history_tables h
              JOIN pg_class l ON l.oid = h.live JOIN pg_class t ON t.oid = h.twin LOOP
@@ -34,6 +34,8 @@ BEGIN
   END LOOP;
 END $views$;
 ```
+
+**A task whose deletion has begun.** Retention and `purge` mark a task `deleting` (B4-R3) once they have deleted part of its history and left its row for a later batch, and they mark only a final task's finished row, in `ripresa.finished` or its overflow table (`430_tick_retention.sql`, `435_purge.sql`): through the views, a task whose `place` is `bucket` or `overflow`. Such a task is gone for every action, and any part of its history may be left (contract section 8, "Retention"): a batch deletes what fits, checkpoints first, and a purge passes over rows other sessions hold. So the checks of how its rows relate to each other (an attempt for every epoch and every checkpoint, a wait's outcome for its child rows, the patches' numbering: I2, I3, I5, I10) leave such a task out, read as `coalesce((to_jsonb(t) ->> 'deleting')::boolean AND t.state IN ('succeeded', 'failed', 'cancelled') AND to_jsonb(t) ->> 'place' IN ('bucket', 'overflow'), false)` (`deleting` is E17's column, read through `to_jsonb` as `place` is), and every surviving row's own checks still apply. No other task is left out: S fails a mark on any other, so a mark set by mistake can't hide a live task's lost history.
 
 ## Summary
 
@@ -91,21 +93,25 @@ For (2) the workbench logs every lease-owned call with its `(task_id, epoch, lea
 1. **Holder rows** (`written_by = 'holder'`): `put_checkpoint`, `sleep`, and every durable operation the lease holder records itself (a `spawn`, a `send`, a wait that resolves at once). Such a row commits only in a transaction that holds the task's row lock and, under it, passed the fence of I1(2). Its `epoch` is the epoch of the attempt that was `running` at that moment, and its `created_at` is `ripresa.fence_now()` sampled under that lock, so it falls within that attempt's lifetime.
 2. **Resolver rows** (`written_by = 'resolver'`, E06): the outcome of a wait that an attempt registered when it ended `waiting` (T10). The wait's resolver (a `send`, a child's final transition, `tick`'s wait-deadline job, or `cancel`: T11a, T11b, T11c) writes it in a transaction that holds the *waiting* task's row lock and finds that registration still open, and closes the registration in the same transaction. The row carries the registering attempt's epoch, not the resolver's, and is written after that attempt ended. Each registration `(task_id, seq, epoch)` is resolved by at most one row, and each resolver row resolves exactly one registration. A registration dropped without an outcome (quarantine, a start or total deadline: T13, T18) gets no row; the resumed task registers the wait again at the same `seq` under a new epoch.
 
-Once committed, a row never changes (first write wins): a later holder write to the same `seq` with the same kind and name returns `exists` with the stored value, and with a different kind or name returns `conflict`. Rows are deleted only with their task (retention, T22) or by `continue_as_new` (E06), never one by one.
+Once committed, a row never changes (first write wins): a later holder write to the same `seq` with the same kind and name returns `exists` with the stored value, and with a different kind or name returns `conflict`. Rows are deleted only with their task (retention, T22, or `purge`, over one or more batches, the task marked `deleting` from the first until its row goes too) or by `continue_as_new` (E06), never one by one.
 
 **Kind.** Step (the fence; the resolution); history (immutability).
 
 **SQL check.** Every timestamp involved is a `ripresa.fence_now()` sample taken under the task's row lock (state-machine §5), and transactions on one task take that lock one at a time, so on a database clock that doesn't run backwards their samples are in commit order. A backward clock jump breaks that order, and these queries can then report rows that were written correctly (failure-model, clock jumps).
 
 ```sql {data-test="i2"}
--- A holder row whose epoch has no attempt, or written outside that attempt's lifetime.
+-- A holder row whose epoch has no attempt (unless its task's deletion has begun), or written
+-- outside that attempt's lifetime.
 SELECT c.task_id, c.seq, c.epoch
 FROM pg_temp.checkpoints c
 LEFT JOIN pg_temp.attempts a ON a.task_id = c.task_id AND a.epoch = c.epoch
 WHERE c.written_by = 'holder'
-  AND (a.task_id IS NULL
-       OR c.created_at < a.started_at
-       OR c.created_at > coalesce(a.ended_at, 'infinity'));
+  AND CASE WHEN a.task_id IS NULL
+           THEN NOT EXISTS (SELECT 1 FROM pg_temp.tasks t WHERE t.id = c.task_id
+                              AND coalesce((to_jsonb(t) ->> 'deleting')::boolean
+                                           AND t.state IN ('succeeded', 'failed', 'cancelled')
+                                           AND to_jsonb(t) ->> 'place' IN ('bucket', 'overflow'), false))
+           ELSE c.created_at < a.started_at OR c.created_at > coalesce(a.ended_at, 'infinity') END;
 
 -- A resolver row that isn't the outcome of the wait the attempt of its epoch registered
 -- (catalog I2r): not a wait kind; that attempt didn't end `waiting`, or ended it on an
@@ -118,12 +124,16 @@ FROM pg_temp.checkpoints c
 LEFT JOIN pg_temp.attempts a ON a.task_id = c.task_id AND a.epoch = c.epoch
 WHERE c.written_by = 'resolver'
   AND (c.kind NOT IN ('receive', 'wait')
-       OR a.task_id IS NULL
-       OR a.outcome IS DISTINCT FROM 'waiting'
-       OR a.operation IS DISTINCT FROM CASE c.kind WHEN 'receive' THEN 'receive' ELSE 'wait_tasks' END
-       OR c.seq IS DISTINCT FROM a.wait_seq
-       OR c.name IS DISTINCT FROM a.wait_name
-       OR c.created_at < a.ended_at
+       OR CASE WHEN a.task_id IS NULL
+               THEN NOT EXISTS (SELECT 1 FROM pg_temp.tasks t WHERE t.id = c.task_id
+                                  AND coalesce((to_jsonb(t) ->> 'deleting')::boolean
+                                               AND t.state IN ('succeeded', 'failed', 'cancelled')
+                                               AND to_jsonb(t) ->> 'place' IN ('bucket', 'overflow'), false))
+               ELSE a.outcome IS DISTINCT FROM 'waiting'
+                 OR a.operation IS DISTINCT FROM CASE c.kind WHEN 'receive' THEN 'receive' ELSE 'wait_tasks' END
+                 OR c.seq IS DISTINCT FROM a.wait_seq
+                 OR c.name IS DISTINCT FROM a.wait_name
+                 OR c.created_at < a.ended_at END
        OR EXISTS (SELECT 1 FROM pg_temp.checkpoints r
                   WHERE r.task_id = c.task_id AND r.epoch = c.epoch
                     AND r.written_by = 'resolver' AND r.seq <> c.seq)
@@ -135,14 +145,18 @@ SELECT task_id, seq, written_by FROM pg_temp.checkpoints
 WHERE written_by IS NULL OR written_by NOT IN ('holder', 'resolver');
 ```
 
-The resolver query reads E06's `ripresa.waits (task_id, seq, epoch, …)`, which holds a wait exactly while it is open, and the response record E06 leaves on the registering attempt (`operation`, OI-15, and the registration's `wait_seq` and `wait_name`, written by the update that ends the attempt `waiting`). It checks "exactly one registration" whole: the kind against the operation that registered it, the `seq` and name against the registration's, which the attempt keeps after the wait row is deleted (until S2 they were kept nowhere, and a resolver row moved to another `seq` of the same kind passed), the epoch, that the row was written at or after that attempt ended, and at most one resolver row per registering epoch. It makes no assumption about the holder rows of that epoch: concurrent durable calls get their `seq` in program order but commit in any order (coordinator, concurrent durable calls), so a step at `seq` 1 can commit before the receive at `seq` 0 registers. On an engine without the `written_by` column (the core, before E06), every row is a holder row; the catalog reads the column as `coalesce(to_jsonb(c)->>'written_by', 'holder')` so that the same query runs on both.
+The resolver query reads E06's `ripresa.waits (task_id, seq, epoch, …)`, which holds a wait exactly while it is open, and the response record E06 leaves on the registering attempt (`operation`, OI-15, and the registration's `wait_seq` and `wait_name`, written by the update that ends the attempt `waiting`). It checks "exactly one registration" whole: the kind against the operation that registered it, the `seq` and name against the registration's, which the attempt keeps after the wait row is deleted (until S2 they were kept nowhere, and a resolver row moved to another `seq` of the same kind passed), the epoch, that the row was written at or after that attempt ended, and at most one resolver row per registering epoch. It makes no assumption about the holder rows of that epoch: concurrent durable calls get their `seq` in program order but commit in any order (coordinator, concurrent durable calls), so a step at `seq` 1 can commit before the receive at `seq` 0 registers. On an engine without the `written_by` column (the core, before E06), every row is a holder row; the catalog reads the column as `coalesce(to_jsonb(c)->>'written_by', 'holder')` so that the same query runs on both. A row of a task whose deletion has begun may outlive its attempt (a purge passes over the row another session holds and deletes the attempt), so for such a task the attempt's absence alone isn't a violation; a surviving attempt is still compared.
 
 Immutability: snapshot `pg_temp.checkpoints` into `saved` before a fault-injection run and check afterwards that no saved row changed or disappeared while its task still exists:
 
 ```sql {data-test="i2-immutable"}
 SELECT s.task_id, s.seq FROM saved s
 LEFT JOIN pg_temp.checkpoints c USING (task_id, seq)
-WHERE (c.task_id IS NULL AND EXISTS (SELECT 1 FROM pg_temp.tasks t WHERE t.id = s.task_id))
+WHERE (c.task_id IS NULL
+       AND EXISTS (SELECT 1 FROM pg_temp.tasks t WHERE t.id = s.task_id
+                     AND NOT coalesce((to_jsonb(t) ->> 'deleting')::boolean
+                                      AND t.state IN ('succeeded', 'failed', 'cancelled')
+                                      AND to_jsonb(t) ->> 'place' IN ('bucket', 'overflow'), false)))
    OR (c.task_id IS NOT NULL
        AND (c.kind, c.name, c.value, c.epoch, c.written_by)
            IS DISTINCT FROM (s.kind, s.name, s.value, s.epoch, s.written_by));
@@ -211,7 +225,7 @@ WHERE kind IN ('receive', 'wait')
 -- later continue_as_new deleted its checkpoints. Each must be a drop the task still shows
 -- (quarantined, failed or cancelled at that epoch) or one a resume followed. Every resume
 -- audit row records the task's epoch, which pairs it with its drop exactly. Not for a task whose
--- deletion has begun (`deleting`, B4-R3): retention deletes its checkpoints before its attempts.
+-- deletion has begun: retention deletes its checkpoints before its attempts.
 SELECT u.task_id, u.state, u.unresolved, u.unpaired
 FROM (SELECT a.task_id, t.state, count(*) AS unresolved,
              count(*) FILTER (WHERE NOT (
@@ -222,7 +236,9 @@ FROM (SELECT a.task_id, t.state, count(*) AS unresolved,
       FROM pg_temp.attempts a
       JOIN pg_temp.tasks t ON t.id = a.task_id
       WHERE a.outcome = 'waiting'
-        AND NOT coalesce((to_jsonb(t) ->> 'deleting')::boolean, false)
+        AND NOT coalesce((to_jsonb(t) ->> 'deleting')::boolean
+                         AND t.state IN ('succeeded', 'failed', 'cancelled')
+                         AND to_jsonb(t) ->> 'place' IN ('bucket', 'overflow'), false)
         AND NOT EXISTS (SELECT 1 FROM ripresa.waits w
                         WHERE w.task_id = a.task_id AND w.epoch = a.epoch)
         AND NOT EXISTS (SELECT 1 FROM pg_temp.checkpoints c
@@ -237,21 +253,34 @@ WHERE u.unpaired > 0;
 -- A child wait's records that don't match its outcome: a value outcome whose rows aren't
 -- exactly idx 0..count-1 (mode all) or the one winner at its index (mode first); rows of no
 -- such outcome; a recorded child that is still a task but not the waiter's child; a
--- recorded failure without its error, or a result on a child that didn't succeed.
+-- recorded failure without its error, or a result on a child that didn't succeed. For a
+-- task whose deletion has begun, the outcome and its rows may each be partial: only rows
+-- outside a surviving outcome, or an outcome out of shape.
 WITH cw AS (SELECT task_id, seq, value -> 'value' AS v FROM pg_temp.checkpoints
             WHERE kind = 'wait' AND value ->> 'outcome' = 'value'),
      rs AS (SELECT task_id, seq, count(*) AS n, min(idx) AS lo, max(idx) AS hi
             FROM pg_temp.wait_results GROUP BY task_id, seq)
 SELECT coalesce(cw.task_id, rs.task_id) AS task_id, coalesce(cw.seq, rs.seq) AS seq
 FROM cw FULL JOIN rs ON rs.task_id = cw.task_id AND rs.seq = cw.seq
-WHERE cw.task_id IS NULL
-   OR CASE
-        WHEN cw.v ->> 'mode' = 'all' AND jsonb_typeof(cw.v -> 'count') = 'number' THEN
-          coalesce(rs.n, 0) = (cw.v ->> 'count')::numeric
-          AND (rs.n IS NULL OR (rs.lo = 0 AND rs.hi = rs.n - 1))
-        WHEN cw.v ->> 'mode' = 'first' AND jsonb_typeof(cw.v -> 'index') = 'number' THEN
-          cw.v -> 'count' = '1'::jsonb AND rs.n = 1 AND rs.lo = (cw.v ->> 'index')::numeric
-        ELSE false END IS NOT TRUE
+LEFT JOIN pg_temp.tasks t ON t.id = coalesce(cw.task_id, rs.task_id)
+WHERE CASE WHEN coalesce((to_jsonb(t) ->> 'deleting')::boolean
+                         AND t.state IN ('succeeded', 'failed', 'cancelled')
+                         AND to_jsonb(t) ->> 'place' IN ('bucket', 'overflow'), false) THEN
+        rs.lo < 0
+        OR (cw.task_id IS NOT NULL AND CASE
+              WHEN cw.v ->> 'mode' = 'all' AND jsonb_typeof(cw.v -> 'count') = 'number' THEN
+                rs.n IS NULL OR (rs.n <= (cw.v ->> 'count')::numeric AND rs.hi < (cw.v ->> 'count')::numeric)
+              WHEN cw.v ->> 'mode' = 'first' AND jsonb_typeof(cw.v -> 'index') = 'number' THEN
+                cw.v -> 'count' = '1'::jsonb AND (rs.n IS NULL OR (rs.n = 1 AND rs.lo = (cw.v ->> 'index')::numeric))
+              ELSE false END IS NOT TRUE)
+      ELSE cw.task_id IS NULL
+        OR CASE
+             WHEN cw.v ->> 'mode' = 'all' AND jsonb_typeof(cw.v -> 'count') = 'number' THEN
+               coalesce(rs.n, 0) = (cw.v ->> 'count')::numeric
+               AND (rs.n IS NULL OR (rs.lo = 0 AND rs.hi = rs.n - 1))
+             WHEN cw.v ->> 'mode' = 'first' AND jsonb_typeof(cw.v -> 'index') = 'number' THEN
+               cw.v -> 'count' = '1'::jsonb AND rs.n = 1 AND rs.lo = (cw.v ->> 'index')::numeric
+             ELSE false END IS NOT TRUE END
 UNION ALL
 SELECT r.task_id, r.seq FROM pg_temp.wait_results r
 LEFT JOIN pg_temp.tasks ch ON ch.id = r.child_id
@@ -339,7 +368,7 @@ The catalog inlines `sleeps` into each query. A malformed stored sleep is a viol
 **Statement.** `epoch` increases by exactly one per claim and never decreases, not even on resume; a task's attempts have epochs `1..epoch` without gaps. Release, sleep, wait, cancellation and quarantine never change the budget counters, and a task that can still run is inside its budget:
 
 - The recovery budget (revised OI-14): `failures` counts the attempts that ended `failed`, and `losses` those that ended `lost`, both since the last reset: with an epoch above `reset_epoch`, the epoch at the last reset (a resume, T19, or E06's `continue_as_new`; 0 before any). The one lost attempt not charged is the one the reaper found with a cancellation requested and ended `cancelled` (T17): the task's last attempt while the task is still `cancelled` with the reaper's provenance (`entered_by = 'l'`). A task in `scheduled`, `ready`, `held`, `running` or `waiting` has `failures < max_attempts` and `losses < max_losses`, and `failures + losses <= epoch - reset_epoch`.
-- A task whose deletion has begun (`deleting`, B4-R3) is gone for every action, and retention deletes its history over several batches (contract section 8, "Retention"), so its attempts may be any part of `1..epoch` and its counters aren't compared with them; no attempt of it lies outside `1..epoch`.
+- A task whose deletion has begun (`deleting`, B4-R3, on a final task's finished row: above) is gone for every action, and retention deletes its history over several batches (contract section 8, "Retention"), so its attempts may be any part of `1..epoch` and its counters aren't compared with them; no attempt of it lies outside `1..epoch`.
 
 **Kind.** State; step for monotonicity.
 
@@ -350,7 +379,9 @@ The catalog inlines `sleeps` into each query. A malformed stored sleep is a viol
 SELECT t.id FROM pg_temp.tasks t
 LEFT JOIN (SELECT task_id, count(*) AS n, min(epoch) AS lo, max(epoch) AS hi
            FROM pg_temp.attempts GROUP BY task_id) a ON a.task_id = t.id
-WHERE CASE WHEN coalesce((to_jsonb(t) ->> 'deleting')::boolean, false)
+WHERE CASE WHEN coalesce((to_jsonb(t) ->> 'deleting')::boolean
+                         AND t.state IN ('succeeded', 'failed', 'cancelled')
+                         AND to_jsonb(t) ->> 'place' IN ('bucket', 'overflow'), false)
            THEN a.lo < 1 OR a.hi > t.epoch OR a.n > t.epoch
            ELSE coalesce(a.n, 0) <> t.epoch OR coalesce(a.hi, 0) <> t.epoch
                 OR (a.n > 0 AND a.lo <> 1) END;
@@ -365,7 +396,9 @@ CROSS JOIN LATERAL (
          count(*) FILTER (WHERE a.outcome = 'lost'
                             AND NOT (a.epoch = t.epoch AND t.state = 'cancelled' AND t.entered_by = 'l')) AS lost
   FROM pg_temp.attempts a WHERE a.task_id = t.id AND a.epoch > t.reset_epoch) c
-WHERE (NOT coalesce((to_jsonb(t) ->> 'deleting')::boolean, false)
+WHERE (NOT coalesce((to_jsonb(t) ->> 'deleting')::boolean
+                    AND t.state IN ('succeeded', 'failed', 'cancelled')
+                    AND to_jsonb(t) ->> 'place' IN ('bucket', 'overflow'), false)
        AND (t.failures <> c.failed OR t.losses <> c.lost))
    OR t.reset_epoch > t.epoch;
 
@@ -628,7 +661,7 @@ The retention r itself isn't stored: the check can't tell a wrong one from a que
 
 ## I10 · A run's patches (E11)
 
-**Statement.** A patch (contract section "Changing workflow code (E11)", "Patches"; versioning.md section 2.1) is a row of `ripresa.checkpoints` with kind `patch`, the change id as `name` and the value `{"seq": k}`, and the run's only rows at negative seqs: its first patch at −1, the next at −2, and so on, so a run's n patches are at −1 to −n in the order taken, with no gap, and n is at most 1,000 (`patched` raises `RP003` for the 1,001st). Each change id is recorded once per run: `patched` answers `exists` for an id the run recorded. A run's history only grows, and only `continue_as_new` (a new run) and retention or `purge` (a finished task) delete it, whole, so nothing makes a gap. The checkpoints CHECK holds the first part (`(kind = 'patch') = (seq < 0) and seq >= -1000`, 850_patches.sql); the check reads it anyway, so a dropped constraint shows.
+**Statement.** A patch (contract section "Changing workflow code (E11)", "Patches"; versioning.md section 2.1) is a row of `ripresa.checkpoints` with kind `patch`, the change id as `name` and the value `{"seq": k}`, and the run's only rows at negative seqs: its first patch at −1, the next at −2, and so on, so a run's n patches are at −1 to −n in the order taken, with no gap, and n is at most 1,000 (`patched` raises `RP003` for the 1,001st). Each change id is recorded once per run: `patched` answers `exists` for an id the run recorded. A run's history only grows, and only `continue_as_new` (a new run) and retention or `purge` (a finished task) delete it, whole, so nothing makes a gap in a run that can still run; a finished task whose deletion has begun may keep any of its patches, and the second query leaves it out. The checkpoints CHECK holds the first part (`(kind = 'patch') = (seq < 0) and seq >= -1000`, 850_patches.sql); the check reads it anyway, so a dropped constraint shows.
 
 **Kind.** State.
 
@@ -638,8 +671,14 @@ The retention r itself isn't stored: the check can't tell a wrong one from a que
 SELECT task_id, seq, kind FROM pg_temp.checkpoints
  WHERE (kind = 'patch') <> (seq < 0) OR seq < -1000;
 
-SELECT task_id, count(*) AS patches, min(seq) AS lowest FROM pg_temp.checkpoints
- WHERE seq < 0 GROUP BY task_id HAVING min(seq) <> -count(*);
+-- Not for a task whose deletion has begun: a batch or a purge may leave any of its patches.
+SELECT c.task_id, count(*) AS patches, min(c.seq) AS lowest FROM pg_temp.checkpoints c
+  LEFT JOIN pg_temp.tasks t ON t.id = c.task_id
+ WHERE c.seq < 0
+   AND NOT coalesce((to_jsonb(t) ->> 'deleting')::boolean
+                    AND t.state IN ('succeeded', 'failed', 'cancelled')
+                    AND to_jsonb(t) ->> 'place' IN ('bucket', 'overflow'), false)
+ GROUP BY c.task_id HAVING min(c.seq) <> -count(*);
 
 SELECT task_id, name, count(*) AS times FROM pg_temp.checkpoints
  WHERE kind = 'patch' GROUP BY task_id, name HAVING count(*) > 1;
@@ -659,7 +698,13 @@ WHERE (t.state IN ('succeeded', 'failed', 'cancelled')) <> (t.finished_at IS NOT
    OR (t.state = 'running') <> (t.lease_token IS NOT NULL)                              -- S3
    OR (t.state = 'running') <> (t.worker_id IS NOT NULL)                                -- S3
    OR (t.state = 'running') <> (l.task_id IS NOT NULL)                                  -- S4
-   OR (t.state IN ('failed', 'quarantined') AND t.error IS NULL);                       -- S5, S6
+   OR (t.state IN ('failed', 'quarantined') AND t.error IS NULL)                        -- S5, S6
+   OR (coalesce((to_jsonb(t) ->> 'deleting')::boolean, false)                           -- the mark
+       AND NOT coalesce((to_jsonb(t) ->> 'deleting')::boolean
+                        AND t.state IN ('succeeded', 'failed', 'cancelled')
+                        AND to_jsonb(t) ->> 'place' IN ('bucket', 'overflow'), false));
 ```
+
+The last line holds the deletion mark (B4-R3) to the rows retention and `purge` write it on, a final task's finished row (above): every check that leaves a marked task out trusts it, so a mark on a live task, which would hide its lost attempts from I5, is a violation here.
 
 S2 allows the flag on terminal and quarantined tasks: the engine keeps `cancel_requested` as a record after the task leaves `running` (and sets it on an immediate cancel), and only `resume` clears it. What must never happen is the flag on a task that can still be promoted, claimed or woken, where nobody would act on it.

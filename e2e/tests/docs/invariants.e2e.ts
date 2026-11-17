@@ -146,6 +146,8 @@ test.describe('docs: the invariants page', () => {
     // page's checks read through their views: its row in the finished table, its attempts wherever
     // they are (the twin, or the live table for what the move left pending).
     expect(await broken(page.sample('s'), 'update ripresa.finished set finished_at = null where id = $1', [done]), 'S1: a final task without finished_at').toBeGreaterThan(0);
+    expect(await broken(page.sample('s'), 'update ripresa.tasks set deleting = true where id = $1', [ready]), 'S: a deletion mark on a task that is not final').toBeGreaterThan(0);
+    expect(await broken(page.sample('s'), 'update ripresa.finished set deleting = true where id = $1', [done]), 'S: a deletion mark on a final task is legal').toBe(0);
     expect(await broken(page.sample('i1'), `with live as (update ripresa.attempts set outcome = 'running' where task_id = $1 returning 1)
       update ripresa.finished_attempts set outcome = 'running' where task_id = $1`, [done]), 'I1: a running attempt of a finished task').toBeGreaterThan(0);
     expect(await broken(page.sample('i6'), "update wb.enqueues set committed = true where task_id = $1", [lost]), 'I6: a committed enqueue with no task').toBeGreaterThan(0);

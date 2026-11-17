@@ -27,7 +27,8 @@
 // (checkpoints, attempts, messages, wait_results) into ripresa.finished, its overflow table and the
 // twins. The queries name the live relations; the e2e harness (overBothPlaces in
 // e2e/support/invariants.ts) reads each one that has a test view through it (ripresa_test.tasks,
-// ripresa_test.checkpoints, ...: both places, e2e/fixtures/db.ts), so every teardown check covers
+// with each task's place, which marked() reads, ripresa_test.checkpoints, ...: both places,
+// e2e/fixtures/db.ts; invariants.md's views have the same columns), so every teardown check covers
 // moved tasks too. Each query is written to hold over both places: a finished task has no open wait,
 // lease or running attempt, and its history moves with it in one transaction.
 //
@@ -36,6 +37,20 @@
 import type { Invariant } from '../../e2e/support/invariants.ts';
 
 const spec = 'docs/spec/invariants.md';
+
+// Whether task t's deletion has begun (deleting, B4-R3; E17's column, read through to_jsonb as the
+// views' place is): retention and purge mark only a final task's finished row, in ripresa.finished or
+// its overflow table (430_tick_retention.sql, 435_purge.sql), which the views over both places show
+// as place 'bucket' or 'overflow'. Such a task is gone for every action, and its history may be any
+// part of what it was (contract section 8, "Retention"): a batch deletes what fits, checkpoints
+// first, and a purge passes over rows other sessions hold. So the checks of how its rows relate (an
+// attempt for each epoch and each checkpoint, a wait's outcome for its child rows, the patches'
+// numbering: I2, I2r, I3, I5, I10) leave it out, and each surviving row's own checks still apply.
+// Nothing else is left out: S fails a mark on any other task, so a false mark can't hide a live
+// task's lost history (final review C2). Read through the views, never the live table alone.
+const marked = (t: string): string =>
+  `coalesce((to_jsonb(${t}) ->> 'deleting')::boolean AND ${t}.state IN ('succeeded', 'failed', 'cancelled')
+                    AND to_jsonb(${t}) ->> 'place' IN ('bucket', 'overflow'), false)`;
 
 export const INVARIANTS: readonly Invariant[] = [
   {
@@ -66,15 +81,15 @@ export const INVARIANTS: readonly Invariant[] = [
       `SELECT c.task_id, c.seq, c.epoch, c.created_at, a.started_at, a.ended_at
          FROM ripresa.checkpoints c
          LEFT JOIN ripresa.attempts a ON a.task_id = c.task_id AND a.epoch = c.epoch
-        WHERE coalesce(to_jsonb(c) ->> 'written_by', 'holder') = 'holder'
-          AND (a.task_id IS NULL
-               OR c.created_at < a.started_at
-               OR c.created_at > coalesce(a.ended_at, 'infinity'))`,
+         WHERE coalesce(to_jsonb(c) ->> 'written_by', 'holder') = 'holder'
+           AND CASE WHEN a.task_id IS NULL
+                    THEN NOT EXISTS (SELECT 1 FROM ripresa.tasks t WHERE t.id = c.task_id AND ${marked('t')})
+                    ELSE c.created_at < a.started_at OR c.created_at > coalesce(a.ended_at, 'infinity') END`,
       `SELECT c.task_id, c.seq, to_jsonb(c) ->> 'written_by' AS written_by
          FROM ripresa.checkpoints c
         WHERE coalesce(to_jsonb(c) ->> 'written_by', 'holder') NOT IN ('holder', 'resolver')`,
     ],
-    requires: ['ripresa.checkpoints', 'ripresa.attempts'],
+    requires: ['ripresa.checkpoints', 'ripresa.attempts', 'ripresa.tasks'],
     source: `${spec}#i2--checkpoints-are-fenced-or-resolve-one-registered-wait`,
   },
   {
@@ -95,18 +110,19 @@ export const INVARIANTS: readonly Invariant[] = [
                      FROM ripresa.attempts x) a ON a.task_id = c.task_id AND a.epoch = c.epoch
        WHERE to_jsonb(c) ->> 'written_by' = 'resolver'
          AND (c.kind NOT IN ('receive', 'wait')
-              OR a.task_id IS NULL
-              OR a.outcome IS DISTINCT FROM 'waiting'
-              OR a.operation IS DISTINCT FROM CASE c.kind WHEN 'receive' THEN 'receive' ELSE 'wait_tasks' END
-              OR c.seq IS DISTINCT FROM a.wait_seq
-              OR c.name IS DISTINCT FROM a.wait_name
-              OR c.created_at < a.ended_at
+              OR CASE WHEN a.task_id IS NULL
+                      THEN NOT EXISTS (SELECT 1 FROM ripresa.tasks t WHERE t.id = c.task_id AND ${marked('t')})
+                      ELSE a.outcome IS DISTINCT FROM 'waiting'
+                        OR a.operation IS DISTINCT FROM CASE c.kind WHEN 'receive' THEN 'receive' ELSE 'wait_tasks' END
+                        OR c.seq IS DISTINCT FROM a.wait_seq
+                        OR c.name IS DISTINCT FROM a.wait_name
+                        OR c.created_at < a.ended_at END
               OR EXISTS (SELECT 1 FROM ripresa.checkpoints r
                           WHERE r.task_id = c.task_id AND r.epoch = c.epoch AND r.seq <> c.seq
                             AND to_jsonb(r) ->> 'written_by' = 'resolver')
               OR EXISTS (SELECT 1 FROM ripresa.waits w
                           WHERE w.task_id = c.task_id AND (w.epoch = c.epoch OR w.seq = c.seq)))`,
-    requires: ['ripresa.checkpoints', 'ripresa.attempts', 'ripresa.waits'],
+    requires: ['ripresa.checkpoints', 'ripresa.attempts', 'ripresa.waits', 'ripresa.tasks'],
     source: `${spec}#i2--checkpoints-are-fenced-or-resolve-one-registered-wait`,
   },
   {
@@ -185,16 +201,14 @@ export const INVARIANTS: readonly Invariant[] = [
     id: 'I5',
     title: 'attempts are numbered 1..epoch; only failed attempts use up max_attempts, and only lost ones the recovery budget',
     violations: [
-      // A task whose deletion has begun (deleting, B4-R3; E17's column, read through to_jsonb) is
-      // gone for every action, and retention deletes its history over several batches, so its
-      // attempts may be any part of 1..epoch (contract section 8, "Retention"): checks 1 and 2 read
-      // its attempts only for an epoch outside 1..epoch and its reset_epoch (generative seed
-      // 2140663747: the drain's last batch deleted part of an overflow task's attempts).
+      // A task whose deletion has begun (marked, above) may keep any part of its attempts 1..epoch:
+      // checks 1 and 2 read them only for an epoch outside 1..epoch and its reset_epoch (generative
+      // seed 2140663747: the drain's last batch deleted part of an overflow task's attempts).
       `SELECT t.id AS task_id, t.epoch, a.n, a.lo, a.hi
          FROM ripresa.tasks t
          LEFT JOIN (SELECT task_id, count(*) AS n, min(epoch) AS lo, max(epoch) AS hi
                       FROM ripresa.attempts GROUP BY task_id) a ON a.task_id = t.id
-        WHERE CASE WHEN coalesce((to_jsonb(t) ->> 'deleting')::boolean, false)
+        WHERE CASE WHEN ${marked('t')}
                    THEN a.lo < 1 OR a.hi > t.epoch OR a.n > t.epoch
                    ELSE coalesce(a.n, 0) <> t.epoch OR coalesce(a.hi, 0) <> t.epoch OR (a.n > 0 AND a.lo <> 1) END`,
       // The recovery budget (revised OI-14): failures counts the attempts that ended failed, and
@@ -212,7 +226,7 @@ export const INVARIANTS: readonly Invariant[] = [
                  count(*) FILTER (WHERE a.outcome = 'lost'
                                     AND NOT (a.epoch = t.epoch AND t.state = 'cancelled' AND t.entered_by = 'l')) AS lost
             FROM ripresa.attempts a WHERE a.task_id = t.id AND a.epoch > t.reset_epoch) c
-        WHERE (NOT coalesce((to_jsonb(t) ->> 'deleting')::boolean, false) AND (t.failures <> c.failed OR t.losses <> c.lost))
+        WHERE (NOT ${marked('t')} AND (t.failures <> c.failed OR t.losses <> c.lost))
            OR t.reset_epoch > t.epoch`,
       // A task that can still run, past either budget.
       `SELECT id AS task_id, state, failures, max_attempts, losses, max_losses
@@ -264,9 +278,8 @@ export const INVARIANTS: readonly Invariant[] = [
       // that epoch), or one a resume followed. Placed by epochs, never by time: audit rows carry
       // the statement's time, and equal clock samples are legal. Every resume row records the
       // task's epoch (950_admin.sql), which pairs it with its drop exactly. Not for a task whose
-      // deletion has begun (deleting, B4-R3, read through to_jsonb as I5 does): retention deletes its
-      // checkpoints before its attempts, so a receive's or a wait's outcome may be gone while the
-      // attempt that waited on it is left.
+      // deletion has begun (marked, above): retention deletes its checkpoints before its attempts,
+      // so a receive's or a wait's outcome may be gone while the attempt that waited on it is left.
       `SELECT u.task_id, u.state, u.unresolved, u.unpaired
          FROM (SELECT a.task_id, t.state, count(*) AS unresolved,
                       count(*) FILTER (WHERE NOT (
@@ -277,7 +290,7 @@ export const INVARIANTS: readonly Invariant[] = [
                  FROM ripresa.attempts a
                  JOIN ripresa.tasks t ON t.id = a.task_id
                 WHERE a.outcome = 'waiting'
-                  AND NOT coalesce((to_jsonb(t) ->> 'deleting')::boolean, false)
+                  AND NOT ${marked('t')}
                   AND NOT EXISTS (SELECT 1 FROM ripresa.waits w WHERE w.task_id = a.task_id AND w.epoch = a.epoch)
                   AND NOT EXISTS (SELECT 1 FROM ripresa.checkpoints c
                                    WHERE c.task_id = a.task_id AND c.epoch = a.epoch
@@ -291,21 +304,33 @@ export const INVARIANTS: readonly Invariant[] = [
       // exactly idx 0..count-1 (mode all) or the one winner at its index (mode first); rows of no
       // such outcome; a recorded child that is still a task but not the waiter's child; a recorded
       // failure without its error, or a result on a child that didn't succeed. A test that can't be
-      // evaluated, such as the count of rows that aren't there, is a violation: hence IS NOT TRUE.
+      // evaluated, such as the count of rows that aren't there, is a violation: hence IS NOT TRUE. For
+      // a task whose deletion has begun (marked, above) the outcome and its rows may each be partial:
+      // what survives is checked, a well-formed outcome and rows inside it (final review C1: a batch
+      // deleted a parent's checkpoints and left its child result).
       `WITH cw AS (SELECT task_id, seq, value -> 'value' AS v FROM ripresa.checkpoints
                     WHERE kind = 'wait' AND value ->> 'outcome' = 'value'),
             rs AS (SELECT task_id, seq, count(*) AS n, min(idx) AS lo, max(idx) AS hi
                      FROM ripresa.wait_results GROUP BY task_id, seq)
        SELECT coalesce(cw.task_id, rs.task_id) AS task_id, coalesce(cw.seq, rs.seq) AS seq, cw.v, rs.n AS rows
          FROM cw FULL JOIN rs ON rs.task_id = cw.task_id AND rs.seq = cw.seq
-        WHERE cw.task_id IS NULL
-           OR CASE
-                WHEN cw.v ->> 'mode' = 'all' AND jsonb_typeof(cw.v -> 'count') = 'number' THEN
-                  coalesce(rs.n, 0) = (cw.v ->> 'count')::numeric
-                  AND (rs.n IS NULL OR (rs.lo = 0 AND rs.hi = rs.n - 1))
-                WHEN cw.v ->> 'mode' = 'first' AND jsonb_typeof(cw.v -> 'index') = 'number' THEN
-                  cw.v -> 'count' = '1'::jsonb AND rs.n = 1 AND rs.lo = (cw.v ->> 'index')::numeric
-                ELSE false END IS NOT TRUE
+         LEFT JOIN ripresa.tasks t ON t.id = coalesce(cw.task_id, rs.task_id)
+        WHERE CASE WHEN ${marked('t')} THEN
+                rs.lo < 0
+                OR (cw.task_id IS NOT NULL AND CASE
+                      WHEN cw.v ->> 'mode' = 'all' AND jsonb_typeof(cw.v -> 'count') = 'number' THEN
+                        rs.n IS NULL OR (rs.n <= (cw.v ->> 'count')::numeric AND rs.hi < (cw.v ->> 'count')::numeric)
+                      WHEN cw.v ->> 'mode' = 'first' AND jsonb_typeof(cw.v -> 'index') = 'number' THEN
+                        cw.v -> 'count' = '1'::jsonb AND (rs.n IS NULL OR (rs.n = 1 AND rs.lo = (cw.v ->> 'index')::numeric))
+                      ELSE false END IS NOT TRUE)
+              ELSE cw.task_id IS NULL
+                OR CASE
+                     WHEN cw.v ->> 'mode' = 'all' AND jsonb_typeof(cw.v -> 'count') = 'number' THEN
+                       coalesce(rs.n, 0) = (cw.v ->> 'count')::numeric
+                       AND (rs.n IS NULL OR (rs.lo = 0 AND rs.hi = rs.n - 1))
+                     WHEN cw.v ->> 'mode' = 'first' AND jsonb_typeof(cw.v -> 'index') = 'number' THEN
+                       cw.v -> 'count' = '1'::jsonb AND rs.n = 1 AND rs.lo = (cw.v ->> 'index')::numeric
+                     ELSE false END IS NOT TRUE END
        UNION ALL
        SELECT r.task_id, r.seq, to_jsonb(r.idx), NULL FROM ripresa.wait_results r
          LEFT JOIN ripresa.tasks ch ON ch.id = r.child_id
@@ -529,21 +554,27 @@ export const INVARIANTS: readonly Invariant[] = [
     violations: [
       `SELECT task_id, seq, kind FROM ripresa.checkpoints
         WHERE (kind = 'patch') <> (seq < 0) OR seq < -1000`,
-      `SELECT task_id, count(*) AS patches, min(seq) AS lowest FROM ripresa.checkpoints
-        WHERE seq < 0 GROUP BY task_id HAVING min(seq) <> -count(*)`,
+      // Not for a task whose deletion has begun (marked, above): a batch or a purge may leave any of
+      // its patches.
+      `SELECT c.task_id, count(*) AS patches, min(c.seq) AS lowest FROM ripresa.checkpoints c
+         LEFT JOIN ripresa.tasks t ON t.id = c.task_id
+        WHERE c.seq < 0 AND NOT ${marked('t')}
+        GROUP BY c.task_id HAVING min(c.seq) <> -count(*)`,
       `SELECT task_id, name, count(*) AS times FROM ripresa.checkpoints
         WHERE kind = 'patch' GROUP BY task_id, name HAVING count(*) > 1`,
     ],
-    requires: ['ripresa.checkpoints'],
+    requires: ['ripresa.checkpoints', 'ripresa.tasks'],
     source: `${spec}#i10--a-runs-patches-e11`,
   },
   {
     id: 'S',
-    title: 'each task state has its predicate: finish time, lease columns, pending cancellation, error',
+    // The last line: a deletion mark only on a final task's finished row (marked, above).
+    title: 'each task state has its predicate: finish time, lease columns, pending cancellation, error, deletion mark',
     violations: `
       SELECT t.id AS task_id, t.state, t.cancel_requested, t.finished_at IS NOT NULL AS finished,
              t.lease_token IS NOT NULL AS has_token, t.worker_id IS NOT NULL AS has_worker,
-             l.task_id IS NOT NULL AS has_lease, t.error IS NOT NULL AS has_error
+             l.task_id IS NOT NULL AS has_lease, t.error IS NOT NULL AS has_error,
+             to_jsonb(t) -> 'deleting' AS deleting, to_jsonb(t) -> 'place' AS place
         FROM ripresa.tasks t
         LEFT JOIN ripresa.leases l ON l.task_id = t.id
        WHERE (t.state IN ('succeeded', 'failed', 'cancelled')) <> (t.finished_at IS NOT NULL)
@@ -551,7 +582,8 @@ export const INVARIANTS: readonly Invariant[] = [
           OR (t.state = 'running') <> (t.lease_token IS NOT NULL)
           OR (t.state = 'running') <> (t.worker_id IS NOT NULL)
           OR (t.state = 'running') <> (l.task_id IS NOT NULL)
-          OR (t.state IN ('failed', 'quarantined') AND t.error IS NULL)`,
+          OR (t.state IN ('failed', 'quarantined') AND t.error IS NULL)
+          OR (coalesce((to_jsonb(t) ->> 'deleting')::boolean, false) AND NOT ${marked('t')})`,
     requires: ['ripresa.tasks', 'ripresa.leases'],
     source: `${spec}#s1s6--state-predicates`,
   },
