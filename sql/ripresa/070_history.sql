@@ -585,12 +585,13 @@ begin
       -- A head moves whole (at most 18 rows a task). A rows member is read in its order, before the
       -- window, only as far as the rows left plus one (final review A3): what may move and the one
       -- probe past it, which says whether any is left; its first row's size is the running sum
-      -- there, for o_over.
+      -- there, for o_over. The heads count against the rows, so a budget the heads spent is below
+      -- zero (a held unit's 0, or a small allowance): it reads that one probe and moves nothing.
       case when v_m.kind = 'rows' then format($s$
     with r as (select x.ctid as c, sum(x.%1$I) over w as s, row_number() over w as n
                from %2$s as x where x.task_id = p_id
                window w as (order by %3$s rows between unbounded preceding and current row)
-               order by %3$s limit v_rows + 1),
+               order by %3$s limit greatest(v_rows, 0) + 1),
          m as (delete from %2$s as l using r where l.ctid = r.c and r.s <= v_bytes and r.n <= v_rows returning l.*),
          i as (insert into %4$s (%5$s, bucket_at) select %6$s, p_bucket_at from m returning %1$I as z)
     select (select count(*) from i)::int, (select coalesce(sum(i.z), 0) from i)::bigint, (select count(*) from r)::int,

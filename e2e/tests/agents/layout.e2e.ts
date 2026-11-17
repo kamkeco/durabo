@@ -136,6 +136,30 @@ test.describe("E22's tables in the history layout", () => {
     });
   });
 
+  test("a held unit whose one head row spends its budget past zero still leaves the chunks behind it pending, and job 72 moves them", async ({ db }) => {
+    // The heads move whole and count against the row budget, so a held unit's budget (0 rows) goes
+    // below zero before the rows members: one head row takes it to -1, where reading "the rows left
+    // plus one" read nothing and called the history done, leaving the chunks live with no pending
+    // flag (FT, item 1); four took it to -4, a negative LIMIT, the test above. A spent budget reads
+    // one row past it, which says whether any is left.
+    const e = await Engine.open(db);
+    await buckets(e);
+    await e.putQueue('q', {});
+    const id = await e.enqueue('q', 'job', {});
+    const l = await e.claimOne('q', { caps: CAPS });
+    expect((await streamAppend(e, l, 0, 1, ['s0', 's1'])).status).toBe('stored');
+    await e.query('begin');
+    await e.query("select set_config('ripresa.move_allowance', '9', true), set_config('ripresa.move_hold', $1, true)", [id]);
+    expect((await e.fail(l, BOOM, false)).status).toBe('failed');
+    await e.query('commit');
+    expect(await place(e, id)).toMatchObject({ place: 'bucket', pending: true });
+    expect(await members(e, id)).toMatchObject({ stream_chunks: { live: 2, finished: 0 }, stream_heads: { live: 0, finished: 1 } });
+    for (let i = 0; i < 4 && (await e.query('select 1 from ripresa.history_moves where task_id = $1', [id])).length > 0; i++) await tick(e);
+    expect(await place(e, id)).toMatchObject({ place: 'bucket', pending: false });
+    expect(await members(e, id)).toMatchObject({ stream_chunks: { live: 0, finished: 2 } });
+    expect(await orphans(e)).toBe(0);
+  });
+
   test('Resume moves the heads back with the task row: the next append takes the next position, and a seventeenth log is still refused', async ({ db }) => {
     const e = await Engine.open(db);
     await buckets(e);
