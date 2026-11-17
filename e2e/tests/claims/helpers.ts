@@ -179,6 +179,21 @@ export async function p50(client: pg.Client, sql: string, reps = 50): Promise<nu
   return Math.round((times[Math.floor(times.length / 2)] as number) * 1000) / 1000;
 }
 
+/**
+ * The buffers a call touches in its steady state: the least of `runs` identical calls, each rolled
+ * back. A call's first run after its cached plans were invalidated also replans them: catalog and
+ * statistics reads, which no backlog causes and which autovacuum, or a cache reset after other
+ * databases' DDL, brings at any moment (FT, item 3, measured on 15 for a claim of 1: 36-42 steady,
+ * 44-460 right after a vacuum or analyze of a table it reads, whatever the backlog, about 2,900
+ * after a cache reset, and steady again on the next call). A cost that grows with the data is in
+ * every run, so it is in the least.
+ */
+export async function steadyBuffers(client: pg.Client, sql: string, runs = 3): Promise<number> {
+  let least = Number.POSITIVE_INFINITY;
+  for (let i = 0; i < runs; i++) least = Math.min(least, await callBuffers(client, sql));
+  return least;
+}
+
 /** Rows `sql` returns, in a rolled-back transaction. */
 export async function rolledBack<R extends pg.QueryResultRow>(client: pg.Client, sql: string): Promise<R[]> {
   await client.query('begin');

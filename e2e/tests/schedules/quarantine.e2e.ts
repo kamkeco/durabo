@@ -78,7 +78,7 @@ test.describe('a schedule that cannot be fired', () => {
     expect(await s.get('every-second-29')).toMatchObject({ state: 'active', error: null, fired: '9' });
     expect(await s.get('every-second-03')).toMatchObject({ state: 'active', error: null, fired: '9' });
     const audit = await s.e.query<{ action: string; on_behalf_of: string | null }>(
-      "select action, on_behalf_of from ripresa.audit where details ->> 'schedule' = 'every-second-29' order by at, id",
+      "select action, on_behalf_of from ripresa.audit where details ->> 'schedule' = 'every-second-29' order by seq",
     );
     expect(audit.map((a) => a.action)).toEqual(['put_schedule', 'resume_schedule']);
     expect(audit[1]?.on_behalf_of).toBe('ops');

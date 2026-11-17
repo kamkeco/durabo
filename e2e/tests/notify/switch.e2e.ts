@@ -50,7 +50,7 @@ test('notifications off silence every channel, and tick next_due_at still gets t
   expect(await listener.drain(e.client)).toEqual([{ channel: (await wakeChannels(db, ['q'])).get('q'), payload: '' }]);
 
   const audit = await e.query<{ actor: string; on_behalf_of: string | null; details: Record<string, unknown> }>(
-    "select actor, on_behalf_of, details from ripresa.audit where action = 'configure_notifications' order by at, id",
+    "select actor, on_behalf_of, details from ripresa.audit where action = 'configure_notifications' order by seq",
   );
   expect(audit).toEqual([
     {
@@ -132,7 +132,7 @@ test("two first configurations of a scope racing: the second waits, and audits t
   expect(await pending).toEqual({ queue: 'race-new', wake: false, results: false, streams: true });
 
   const audit = await db.query<{ details: Record<string, unknown> }>(
-    "select details from ripresa.audit where action = 'configure_notifications' order by at, id",
+    "select details from ripresa.audit where action = 'configure_notifications' order by seq",
   );
   expect(audit.map((a) => [a.details.from, a.details.to])).toEqual([
     [{ wake: true, results: true, streams: true }, { wake: false, results: true, streams: true }],

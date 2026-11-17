@@ -57,7 +57,7 @@ test.describe('recount_metrics', () => {
     await settle(e.client);
     expect(await publishedDiffs(e.client)).toEqual([]);
     const audit = await e.query<{ details: { queue: string; corrections: number } }>(
-      "select details from ripresa.audit where action = 'recount_metrics' order by at, id");
+      "select details from ripresa.audit where action = 'recount_metrics' order by seq");
     const key = (d: { queue: string; corrections: number }) => `${d.queue}:${d.corrections}`;
     expect(audit.map((a) => key(a.details)).sort()).toEqual(['other:0', 'q:0', 'q:1']);
   });

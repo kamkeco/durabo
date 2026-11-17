@@ -89,7 +89,7 @@ test.describe("rate limits: round 2's item 0 (Astra's review of round 1)", () =>
   test("S2: each of the six rate settings is audited when set, changed and removed; a call that changes nothing writes no row", async ({ db }) => {
     const e = await Engine.open(db);
     const audits = async (): Promise<unknown[]> => (await e.query<{ c: unknown }>(
-      "select details -> 'changes' as c from ripresa.audit where action = 'put_queue' and details ->> 'queue' = 'q' order by at, id")).map((r) => r.c);
+      "select details -> 'changes' as c from ripresa.audit where action = 'put_queue' and details ->> 'queue' = 'q' order by seq")).map((r) => r.c);
     await e.putQueue('q', {});
     const ch = (name: string, from: unknown, to: unknown): Record<string, unknown> => ({ [name]: { from, to } });
     for (const sfx of ['', '_per_key']) {

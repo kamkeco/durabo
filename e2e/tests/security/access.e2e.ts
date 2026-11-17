@@ -275,7 +275,7 @@ test('roles reach the engine only through their functions, and the audit names w
 
     await s.query('reset session authorization');
     const audit = await db.query<{ actor: string; on_behalf_of: string | null; action: string; details: Record<string, unknown> }>(
-      "select actor, on_behalf_of, action, details from ripresa.audit where action <> 'configure_grants' order by at, id",
+      "select actor, on_behalf_of, action, details from ripresa.audit where action <> 'configure_grants' order by seq",
     );
     expect(audit).toEqual([
       { actor: roles.administrator, on_behalf_of: 'alice', action: 'resume', details: { from: 'failed', reason: 'rerun', failures: 1, losses: 0, epoch: 1 } },
@@ -364,7 +364,7 @@ test('configure_grants converges, and a function created after install is execut
     expect(await db.query('select role, grantee from ripresa.role_grantees order by 1, 2')).toEqual(before);
 
     const audit = await db.query<{ actor: string; details: { mapping: unknown; changes: number } }>(
-      "select actor, details from ripresa.audit where action = 'configure_grants' order by at, id",
+      "select actor, details from ripresa.audit where action = 'configure_grants' order by seq",
     );
     expect(audit.map((a) => a.details.changes)).toEqual([first.length, 0, 3, 2, 1, revoked.length]);
     expect(audit.at(-1)).toEqual({ actor: 'ripresa', details: { mapping: { worker: [worker] }, changes: revoked.length, reason: null } });

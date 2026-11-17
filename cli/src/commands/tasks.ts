@@ -327,7 +327,9 @@ export const tasksShow: CommandSpec<Ctx> = {
     const db = await ctx.db();
     const { task } = await db.one<{ task: TaskDetail | null }>('select ripresa_v1.task_detail($1) as task', [id]);
     if (task === null) throw new CliError('not_found', `no task ${id}`, 'check the id; retention deletes finished tasks after their queue\'s retention period');
-    if (task.audit.length > 1) task.audit.sort((a, b) => a.at.localeCompare(b.at));
+    // The audit entries come in the audit's order (contract, "Roles, privileges and audit (E20)"):
+    // `at` is a statement's start, which orders neither one statement's actions nor a statement
+    // that waited on a lock after the one it waited for, so they are not sorted by it.
     if (ctx.json) return ctx.emit({ task });
       const reason = task.state === 'quarantined' ? divergence(task.error) : null;
       const errorType = (task.error as { type?: unknown } | null)?.type;

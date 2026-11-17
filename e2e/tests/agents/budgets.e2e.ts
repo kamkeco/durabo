@@ -57,7 +57,7 @@ test.describe('budgets', () => {
     expect(await settle(e, l, 1, { tokens: 10 })).toBe('settled');
     expect(await keyBudget(e, 'team')).toEqual([{ scope: 'key', unit: 'tokens', limit: 50, spent: 35, reserved: 0, overrun: 0 }]);
     expect(await reserve(e, l, 2, { tokens: 15 }, ['team'])).toMatchObject({ status: 'reserved' });
-    expect(await e.query("select details ->> 'limit' as l, details ->> 'reason' as r from ripresa.audit where action = 'put_budget' order by at, id"))
+    expect(await e.query("select details ->> 'limit' as l, details ->> 'reason' as r from ripresa.audit where action = 'put_budget' order by seq"))
       .toEqual([{ l: '1000', r: 'r1' }, { l: '50', r: null }]);
   });
 

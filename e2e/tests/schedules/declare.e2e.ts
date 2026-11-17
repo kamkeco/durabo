@@ -65,7 +65,7 @@ test.describe('schedules declared in code', () => {
     expect((await s.reconcile('reports', [])).map((r) => [r.name, r.status])).toEqual([['a', 'deleted'], ['b', 'deleted'], ['d', 'deleted']]);
     expect((await s.list()).map((x) => x.name)).toEqual(['manual', 'theirs']);
     const audit = await s.e.query<{ action: string; schedule: string; via: string | null }>(
-      "select action, details ->> 'schedule' as schedule, details ->> 'via' as via from ripresa.audit where details ->> 'schedule' = 'c' order by at, id",
+      "select action, details ->> 'schedule' as schedule, details ->> 'via' as via from ripresa.audit where details ->> 'schedule' = 'c' order by seq",
     );
     expect(audit).toEqual([
       { action: 'put_schedule', schedule: 'c', via: null },
@@ -116,7 +116,7 @@ test.describe('schedules declared in code', () => {
     expect(await s.nextFireTimes('hourly')).toEqual([]);
     expect(await s.fired('hourly')).toEqual([at(6 * HOUR)]);
     const audit = await s.e.query<{ action: string; on_behalf_of: string | null; reason: string | null }>(
-      "select action, on_behalf_of, details ->> 'reason' as reason from ripresa.audit where details ->> 'schedule' = 'hourly' order by at, id",
+      "select action, on_behalf_of, details ->> 'reason' as reason from ripresa.audit where details ->> 'schedule' = 'hourly' order by seq",
     );
     expect(audit).toEqual([
       { action: 'put_schedule', on_behalf_of: null, reason: null },

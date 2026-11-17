@@ -163,7 +163,7 @@ test.describe('the message log', () => {
     expect(Object.keys(written[0] as object).slice(-3)).toEqual(['max_task_messages', 'max_task_children', 'max_log_entries']);
     expect(await e.query('select * from ripresa_v1.queue($1)', ['q'])).toEqual(written);
     // Audited like put_queue's other settings.
-    const audited = await e.query<{ changes: unknown }>("select details -> 'changes' as changes from ripresa.audit where action = 'put_queue' order by at, id");
+    const audited = await e.query<{ changes: unknown }>("select details -> 'changes' as changes from ripresa.audit where action = 'put_queue' order by seq");
     expect(audited).toEqual([
       { changes: { max_log_entries: { from: 100_000, to: 3 } } },
       { changes: { max_task_children: { from: 10_000, to: 7 } } },

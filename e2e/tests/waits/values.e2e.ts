@@ -131,7 +131,7 @@ test.describe('stored values of waits and child workflows', () => {
     }
     expect(await put({})).toEqual({ max_task_messages: 1, max_task_children: 2 });
     // Audited like put_queue's other settings.
-    const audited = await e.query<{ changes: unknown }>("select details -> 'changes' as changes from ripresa.audit where action = 'put_queue' order by at, id");
+    const audited = await e.query<{ changes: unknown }>("select details -> 'changes' as changes from ripresa.audit where action = 'put_queue' order by seq");
     expect(audited).toEqual([
       { changes: { max_task_messages: { from: 10_000, to: 1 }, max_task_children: { from: 10_000, to: 1 } } },
       { changes: { max_task_children: { from: 1, to: 2 } } },

@@ -201,7 +201,8 @@ begin
   return jsonb_build_object('names', to_jsonb(v_names), 'count', v_n);
 end $$;
 
--- Up to 50 of the task's audit entries, in no particular order: 50 entries at most.
+-- The task's first 50 audit entries, in the order they were written (seq, read along audit_task:
+-- no sort): 50 entries at most.
 create function ripresa.cli_detail_audit(p_task_id uuid) returns jsonb
 language sql stable
 set jit = off
@@ -214,7 +215,7 @@ as $$
   select to_jsonb(array(
     select jsonb_build_object('at', ripresa.iso(a.at), 'actor', a.actor, 'on_behalf_of', a.on_behalf_of,
                               'action', a.action, 'details', a.details)
-    from ripresa.audit as a where a.task_id = p_task_id limit 50))
+    from ripresa.audit as a where a.task_id = p_task_id order by a.seq limit 50))
 $$;
 
 -- Everything about a task an operator needs to see why it is where it is, as one JSON object, or
