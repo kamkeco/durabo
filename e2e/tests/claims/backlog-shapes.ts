@@ -11,7 +11,6 @@ import { expect, test } from '../../fixtures/index.ts';
 import {
   type Backlog,
   backlogId,
-  callBuffers,
   claimSql,
   growBacklog,
   HEAVY,
@@ -21,6 +20,7 @@ import {
   record,
   rolledBack,
   statementPlans,
+  steadyBuffers,
   T0,
 } from './helpers.ts';
 
@@ -84,6 +84,7 @@ export function backlogTests(names: readonly string[]): void {
       const out = CATALOG_OPT_OUTS[shape.name];
       if (out !== undefined) invariants.optOut('grows its backlog with generate_series inserts, without the attempts or waits the engine would write', out);
       const s = await db.session();
+      const fault = await db.session();
       await s.query(`set ripresa.fake_now = ${lit(T0)}`);
       await s.query("select ripresa_v1.put_queue('cp', '{}')");
       let due10: string[] = [];
@@ -122,8 +123,12 @@ export function backlogTests(names: readonly string[]): void {
         expect(plans.length).toBeGreaterThan(0);
         expect({ size, problems: planProblems(plans) }).toEqual({ size, problems: [] });
 
-        const buffers1 = await callBuffers(s, one);
-        const buffers10 = await callBuffers(s, ten);
+        // A plan invalidation just before the measurement, as autovacuum's analyze of the table
+        // brings at any moment (FT, item 3: a claim of 1 read 406 buffers on 15, its replanning):
+        // the bound is on the claim's steady cost, which a replanning's one-off reads don't change.
+        await fault.query('analyze ripresa.tasks');
+        const buffers1 = await steadyBuffers(s, one);
+        const buffers10 = await steadyBuffers(s, ten);
         measured.push({ size, buffers1, buffers10 });
         record({
           test: 'claim',
