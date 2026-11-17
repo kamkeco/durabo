@@ -14,7 +14,7 @@ type Audit = { actor: string; on_behalf_of: string | null; details: { queue: str
 
 test('CLI slice 5, item 5: queues pause, resume and set change a queue through put_queue as an administrator, show what changed and are audited with --on-behalf-of; an unknown queue exits 6 and creates nothing, an unknown setting or a bad value exits 2 and changes nothing', async ({ db, procs }) => {
   await db.query(`select * from ripresa_v1.put_queue('q', '{"max_running": 1}')`);
-  const audit = async () => db.query<Audit>("select actor, on_behalf_of, details from ripresa.audit where action = 'put_queue' order by at, id");
+  const audit = async () => db.query<Audit>("select actor, on_behalf_of, details from ripresa.audit where action = 'put_queue' order by seq");
   const settings = async () => (await db.query<{ s: Record<string, unknown> }>("select to_jsonb(q) - 'updated_at' as s from ripresa.queues as q where name = 'q'"))[0]?.s;
   const startAudit = (await audit()).length;
   await withLoginRoles(db, { admin: ['administrator'], watcher: ['observer'] }, async (urls, roles) => {

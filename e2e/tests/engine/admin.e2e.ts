@@ -27,7 +27,7 @@ test.describe('cancellation', () => {
     expect(await e.cancel(running)).toBe('already_finished');
     expect(await e.cancel('00000000-0000-4000-8000-000000000123')).toBe('not_found');
     const audit = await e.query<{ action: string; task_id: string }>(
-      'select action, task_id from ripresa.audit order by at, id',
+      'select action, task_id from ripresa.audit order by seq',
     );
     expect(audit.filter((a) => a.action === 'cancel')).toHaveLength(3);
   });
@@ -333,7 +333,7 @@ test.describe('quarantine and resume', () => {
     expect(await e.task(id)).toMatchObject({ state: 'ready', failures: 0 });
 
     const audit = await e.query<{ actor: string; on_behalf_of: string; action: string; details: { from: string } }>(
-      "select actor, on_behalf_of, action, details from ripresa.audit where action = 'resume' order by at, id",
+      "select actor, on_behalf_of, action, details from ripresa.audit where action = 'resume' order by seq",
     );
     expect(audit.map((a) => [a.action, a.on_behalf_of, a.details.from])).toEqual([
       ['resume', 'duy', 'quarantined'],

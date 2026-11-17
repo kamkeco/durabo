@@ -29,7 +29,7 @@ async function settings(e: Engine, queue: string): Promise<Record<string, unknow
 
 async function audited(e: Engine, queue: string): Promise<unknown[]> {
   const rows = await e.query<{ changes: unknown }>(
-    "select details -> 'changes' as changes from ripresa.audit where action = 'put_queue' and details ->> 'queue' = $1 order by at, id",
+    "select details -> 'changes' as changes from ripresa.audit where action = 'put_queue' and details ->> 'queue' = $1 order by seq",
     [queue],
   );
   return rows.map((r) => r.changes);

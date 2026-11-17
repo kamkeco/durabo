@@ -242,6 +242,11 @@ create table ripresa.workers (
 -- Administrative transitions, with who made them.
 create table ripresa.audit (
   id uuid primary key,
+  -- The audit's order: each row's place among them all, in the order ripresa.audit() wrote them
+  -- (contract, "Roles, privileges and audit (E20)"). Neither `at` (ripresa.now(), the client
+  -- statement's start: the same for every action of one statement) nor id (UUIDv7, random within a
+  -- millisecond) orders two actions.
+  seq bigint generated always as identity,
   at timestamptz not null,
   -- The database role that called (session_user).
   actor text not null,
@@ -251,7 +256,7 @@ create table ripresa.audit (
   task_id uuid,
   details jsonb not null default '{}'
 );
-create index audit_task on ripresa.audit (task_id);
+create index audit_task on ripresa.audit (task_id, seq);
 
 -- Rows that a maintenance job could neither process nor quarantine (design rule 6: never silent).
 create table ripresa.maintenance_errors (

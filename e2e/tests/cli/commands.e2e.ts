@@ -111,7 +111,7 @@ test('tasks cancel and resume act through the audited functions, as an administr
     expect((await cli(procs, null, ['tasks', 'resume', s.ready[1] as string], admin)).stdout).toContain('not resumable: it is ready');
 
     const audit = await db.query<{ actor: string; on_behalf_of: string | null; action: string; task_id: string; reason: string | null }>(
-      "select actor, on_behalf_of, action, task_id, details ->> 'reason' as reason from ripresa.audit where action in ('cancel', 'resume') order by at, id");
+      "select actor, on_behalf_of, action, task_id, details ->> 'reason' as reason from ripresa.audit where action in ('cancel', 'resume') order by seq");
     expect(audit).toEqual([
       { actor: roles.admin, on_behalf_of: 'alice', action: 'cancel', task_id: s.ready[0], reason: 'wrong order' },
       { actor: roles.admin, on_behalf_of: expect.any(String), action: 'cancel', task_id: s.running, reason: null },
@@ -194,7 +194,7 @@ test('schedules: list, show, preview, and pause and resume as an audited adminis
     expect({ code: paused.code, out: paused.stdout.trim() }).toEqual({ code: 0, out: 'schedule nightly: paused: nothing fires until it is resumed' });
     expect((await cli(procs, null, ['schedules', 'pause', 'nightly', '--json'], { url: urls.ops as string })).stdout).toContain('"already_paused"');
     expect((await cli(procs, null, ['schedules', 'resume', 'nightly'], { url: urls.ops as string })).code).toBe(0);
-    const audit = await db.query<{ actor: string; action: string }>("select actor, action from ripresa.audit where action in ('pause_schedule', 'resume_schedule') order by at, id");
+    const audit = await db.query<{ actor: string; action: string }>("select actor, action from ripresa.audit where action in ('pause_schedule', 'resume_schedule') order by seq");
     expect(audit).toEqual([{ actor: roles.ops, action: 'pause_schedule' }, { actor: roles.ops, action: 'resume_schedule' }]);
   });
   const missing = await cli(procs, db, ['schedules', 'show', 'nope']);

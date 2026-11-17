@@ -153,7 +153,7 @@ test('a canary in every payload never reaches a notification, an engine error, a
   ]);
 
   const notes = await listener.drain(e.client);
-  const audit = await db.query<{ row: string }>('select row_to_json(a)::text as row from ripresa.audit a order by at, id');
+  const audit = await db.query<{ row: string }>('select row_to_json(a)::text as row from ripresa.audit a order by seq');
   const maintenance = await db.query<{ row: string }>('select row_to_json(m)::text as row from ripresa.maintenance_errors m');
   const occurrences = await db.query<{ row: string }>(
     "select row_to_json(t)::text as row from ripresa_test.tasks t where t.idempotency_key like 'ripresa:schedule:%'",

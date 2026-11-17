@@ -24,7 +24,7 @@ async function waiting(e: Engine, timeoutMs: number | null = 60_000, queue = 'q'
 
 async function audits(e: Engine, id: string) {
   return e.query<{ actor: string; on_behalf_of: string | null; action: string; details: unknown }>(
-    "select actor, on_behalf_of, action, details from ripresa.audit where task_id = $1 and action in ('approve', 'reject') order by at, id",
+    "select actor, on_behalf_of, action, details from ripresa.audit where task_id = $1 and action in ('approve', 'reject') order by seq",
     [id],
   );
 }

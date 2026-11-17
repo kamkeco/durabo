@@ -39,7 +39,7 @@ test.describe('the audit of schedule changes', () => {
     expect(await s.remove('canary')).toBe('deleted');
 
     const audit = await s.e.query<{ action: string; details: Record<string, unknown> }>(
-      "select action, details from ripresa.audit where details ? 'schedule' order by at, id",
+      "select action, details from ripresa.audit where details ? 'schedule' order by seq",
     );
     expect(audit.filter((a) => /CANARY/.test(JSON.stringify(a)))).toEqual([]);
     // Rows of one virtual instant have no order between them: compare as a set.

@@ -103,7 +103,7 @@ test.describe('cli: versions (E11)', () => {
     expect((await cli(procs, db, ['versions', 'undrain', 'q', 'job', '1'])).code).toBe(7);
     expect((await cli(procs, db, ['versions', 'status', 'q', 'job', '1'])).code).toBe(6);
     const audit = await db.query<{ action: string; on_behalf_of: string | null }>(
-      "select action, on_behalf_of from ripresa.audit where action in ('drain_version', 'undrain_version') order by at, id");
+      "select action, on_behalf_of from ripresa.audit where action in ('drain_version', 'undrain_version') order by seq");
     expect(audit).toEqual([{ action: 'drain_version', on_behalf_of: 'ana' }, { action: 'undrain_version', on_behalf_of: expect.anything() }]);
     expect((await cli(procs, db, ['versions', 'drain', 'q', 'job', 'x'])).code).toBe(2);
   });

@@ -84,7 +84,7 @@ test.describe('stream notifications', () => {
     expect(await listener.drain(e.client)).toEqual([]);
     await configure(e, 'q', { streams: true });
     const audit = await e.query<{ details: { to: Record<string, boolean> } }>(
-      "select details from ripresa.audit where action = 'configure_notifications' order by at, id",
+      "select details from ripresa.audit where action = 'configure_notifications' order by seq",
     );
     expect(audit.map((a) => a.details.to.streams)).toEqual([false, true, false, true]);
 
