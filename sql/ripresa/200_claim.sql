@@ -61,8 +61,9 @@ end $$;
 -- a walk of the backlog. A claim that stops at either bound flags its rows more = true, which tells
 -- the caller to claim again at once; one that stops there with nothing claimed returns the give-up
 -- row instead of nothing: task_id NULL, more = true, now, every other column NULL (contract section
--- 5), so the caller claims again after a short backoff, not after its poll. A claim that found
--- nothing to look at returns no rows.
+-- 5), so the caller claims again after a short backoff, not after its poll; so does one under
+-- REPEATABLE READ or SERIALIZABLE that finds a put_queue of the queue under way (below). A claim that
+-- found nothing to look at returns no rows.
 --
 -- Flow control (contract: "Flow control (E09)"): a task under a concurrency limit runs only with a slot of
 -- each limit it is under, which the claim takes without waiting (ripresa.flow_claim). Without one,
@@ -166,6 +167,24 @@ begin
   select * into v_queue from ripresa.queues as q where q.name = p_queue;
   if not found or v_queue.paused or cardinality(v_caps) = 0 then
     return;
+  end if;
+  -- The queue's settings decide whether the claim asks any limit at all, so they must be the ones in
+  -- force (contract section 3, "Snapshots"; review A4). Under READ COMMITTED this statement's
+  -- snapshot has every put_queue committed before it, and one that commits meanwhile applies from the
+  -- next call. Under REPEATABLE READ and SERIALIZABLE the row is the transaction's snapshot's, which
+  -- can predate a limit set (none to ask), changed or removed since. Every put_queue writes the row,
+  -- so the claim locks it FOR SHARE, which raises 40001 when it changed since the snapshot (not FOR
+  -- KEY SHARE: put_queue's update changes no key), and keeps a change from committing until this
+  -- transaction ends. SKIP LOCKED, so the claim never waits: a put_queue under way holds the row, and
+  -- the claim leaves the queue's tasks ready and returns the give-up row, to claim again soon.
+  if current_setting('transaction_isolation') in ('repeatable read', 'serializable') then
+    perform 1 from ripresa.queues as q where q.name = p_queue for share skip locked;
+    if not found then
+      now := ripresa.fence_now();
+      more := true;
+      return next;
+      return;
+    end if;
   end if;
   v_lease_ms := coalesce(p_lease_ms, v_queue.default_lease_ms);
 

@@ -284,6 +284,13 @@ begin
   loop
     select * into v_task from ripresa.tasks as t where t.id = p_task_id for no key update;
     exit when found;
+    -- A final parent's final_parents row before its finished row (review A5): the cascade takes the
+    -- side row first (cascade_done, 530_wait_jobs.sql) and then writes the finished row
+    -- (cascade_clear_rows), and history_move_back deletes the side row after the finished row's lock,
+    -- so a resume that took the finished row first and a cascade that took the side row first waited
+    -- for each other. Taken first, a resume waits for a cascade holding the row before it holds
+    -- anything the cascade needs, and a cascade's SKIP LOCKED passes over the row a resume holds.
+    perform 1 from ripresa.final_parents as p where p.task_id = p_task_id for update;
     v_task := (ripresa.history_locate(p_task_id, false)).o_task;
     exit when v_task.id is not null;
     exit when ripresa.history_place(p_task_id) is null;
@@ -370,11 +377,16 @@ begin
   if v is not null then
     v_reason := ripresa.json_text('options.reason', v, 1000);
   end if;
-  select * into v_task from ripresa.tasks as t where t.id = p_task_id for share;
-  if not found then
-    -- A finished task is in its bucket (E17, P1).
+  -- A finished task is in its bucket (E17, P1). When both lookups miss, it moved between them (a
+  -- resume moved it back while this waited for its finished row): looked for again until one
+  -- statement over both places answers, as resume does (review A2).
+  loop
+    select * into v_task from ripresa.tasks as t where t.id = p_task_id for share;
+    exit when found;
     v_task := (ripresa.history_locate(p_task_id, true)).o_task;
-  end if;
+    exit when v_task.id is not null;
+    exit when ripresa.history_place(p_task_id) is null;
+  end loop;
   if v_task.id is null or v_task.deleting then
     status := 'not_found';
     return next;

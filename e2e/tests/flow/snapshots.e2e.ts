@@ -5,11 +5,62 @@
 // it returned a token instead of paying the new debt, and a take in the same transaction then
 // granted that slot over the limit in force. ripresa.flow_fresh makes both lock the limit's row
 // first (without waiting), so a change committed since the snapshot raises 40001, which the caller
-// retries in a new transaction, and one under way leaves the task ready.
+// retries in a new transaction, and one under way leaves the task ready. The claim reads the queue's
+// settings the same way (review A4): a limit set, changed or removed since its snapshot raises 40001.
 
 import { expect, test } from '../../fixtures/index.ts';
 import { type Claimed, Engine, type PgError } from '../engine/helpers.ts';
 import { enqueueKeyed, keyUse, lease } from './helpers.ts';
+
+/** The claimer's isolation levels for a change of the queue's settings, made at READ COMMITTED. */
+const LEVELS = ['read committed', 'repeatable read', 'serializable'] as const;
+
+const DAILY_RATE = { rate_limit: 1, rate_interval_ms: 86_400_000, rate_burst: 1 };
+
+/**
+ * A change of the queue's settings between a claimer's snapshot and its claim (review A4): the
+ * settings `before`, `running` tasks claimed under them, then `after` committed in turn; then a claim
+ * of up to `ready` tasks, which may start `claimed` under the settings in force. Every task has key k.
+ */
+const SETTINGS_CHANGES: {
+  what: string;
+  before: Record<string, unknown>;
+  after: Record<string, unknown>[];
+  running: number;
+  ready: number;
+  claimed: number;
+}[] = [
+  { what: 'a queue limit set', before: {}, after: [{ max_running: 1 }], running: 0, ready: 2, claimed: 1 },
+  { what: 'a key limit set', before: {}, after: [{ max_running_per_key: 1 }], running: 0, ready: 2, claimed: 1 },
+  { what: 'a rate set', before: {}, after: [DAILY_RATE], running: 0, ready: 2, claimed: 1 },
+  { what: 'a rate lowered', before: { rate_limit: 1000 }, after: [DAILY_RATE], running: 0, ready: 2, claimed: 1 },
+  { what: 'a queue limit removed', before: { max_running: 1 }, after: [{ max_running: null }], running: 1, ready: 1, claimed: 1 },
+  { what: 'a key limit removed', before: { max_running_per_key: 1 }, after: [{ max_running_per_key: null }], running: 1, ready: 1, claimed: 1 },
+  { what: 'a rate removed', before: DAILY_RATE, after: [{ rate_limit: null }], running: 1, ready: 1, claimed: 1 },
+  // A limit set again is a new limit: the task running under the removed one holds none of its slots
+  // (contract, "Settings and isolation levels"), so it starts one, not the two the old one allowed.
+  {
+    what: 'a queue limit removed and set again lower',
+    before: { max_running: 3 },
+    after: [{ max_running: null }, { max_running: 1 }],
+    running: 1,
+    ready: 2,
+    claimed: 1,
+  },
+  {
+    what: 'a key limit removed and set again lower',
+    before: { max_running_per_key: 3 },
+    after: [{ max_running_per_key: null }, { max_running_per_key: 1 }],
+    running: 1,
+    ready: 2,
+    claimed: 1,
+  },
+];
+
+/** How many of the queue's tasks are running. */
+async function runningIn(e: Engine, queue: string): Promise<number> {
+  return (await e.one<{ n: number }>("select count(*)::int as n from ripresa.tasks where queue = $1 and state = 'running'", [queue])).n;
+}
 
 /** A's isolation level, then the administrator's: the administrator lowers after A's snapshot. */
 const PAIRS: [string, string][] = [
@@ -251,6 +302,64 @@ test.describe('flow decisions and snapshots', () => {
         owed: 0,
         max: 1,
       };
+    }
+    expect(seen).toEqual(want);
+  });
+
+  for (const change of SETTINGS_CHANGES) {
+    test(`a claim whose snapshot predates ${change.what} starts no task the settings in force refuse (review A4)`, async ({ db }) => {
+      // The claim reads the queue's row once, from its snapshot, and asks the limits only when that
+      // row names one: under REPEATABLE READ and SERIALIZABLE a limit set after the snapshot was never
+      // asked (two tasks started under a limit of one), and one removed since still held a task. The
+      // claim now share-locks the row at those levels, which every put_queue writes: a change
+      // committed since the snapshot raises 40001, and the retry decides from the settings in force.
+      const a = await Engine.open(db);
+      const admin = await Engine.open(db);
+      const seen: Record<string, unknown> = {};
+      const want: Record<string, unknown> = {};
+      let n = 0;
+      for (const level of LEVELS) {
+        const queue = `c${++n}`;
+        await admin.putQueue(queue, change.before);
+        await enqueueKeyed(admin, change.ready + change.running, 'k', queue);
+        if (change.running > 0) {
+          expect(await admin.claim(queue, { limit: change.running, leaseMs: 3_600_000 })).toHaveLength(change.running);
+        }
+        const apply = async () => {
+          for (const options of change.after) await admin.putQueue(queue, options);
+        };
+        const { first, result } = await staleThenRetried(a, level, apply, async () =>
+          (await a.claim(queue, { limit: change.ready, leaseMs: 3_600_000 })).filter((r) => r.task_id !== null).length,
+        );
+        seen[level] = { first, claimed: result, running: await runningIn(a, queue) };
+        want[level] = { first: level === 'read committed' ? 'ok' : '40001', claimed: change.claimed, running: change.running + change.claimed };
+      }
+      expect(seen).toEqual(want);
+    });
+  }
+
+  test("a claim at REPEATABLE READ or SERIALIZABLE doesn't wait for a put_queue under way: it returns the give-up row (review A4)", async ({ db }) => {
+    // put_queue holds the queue's row from its lock until it commits; the claim's share lock skips
+    // it, so the claim leaves the queue's tasks ready and tells the caller to claim again soon.
+    const a = await Engine.open(db);
+    const admin = await Engine.open(db);
+    await a.query("set lock_timeout = '5s'"); // a wait shows as 55P03, never as a hung test
+    const seen: Record<string, unknown> = {};
+    const want: Record<string, unknown> = {};
+    let n = 0;
+    for (const level of LEVELS) {
+      const queue = `w${++n}`;
+      await admin.putQueue(queue, {});
+      await enqueueKeyed(admin, 1, null, queue);
+      await admin.query('begin isolation level read committed');
+      await admin.putQueue(queue, { max_running: 1 });
+      await a.query(`begin isolation level ${level}`);
+      const rows = await a.claim(queue, { limit: 1, leaseMs: 3_600_000 });
+      await a.query('commit');
+      await admin.query('commit');
+      seen[level] = rows.map((r) => ({ claimed: r.task_id !== null, more: (r as Claimed & { more: boolean }).more }));
+      // Under READ COMMITTED the uncommitted change isn't in force yet, as for any call it overlaps.
+      want[level] = [{ claimed: level === 'read committed', more: level !== 'read committed' }];
     }
     expect(seen).toEqual(want);
   });
