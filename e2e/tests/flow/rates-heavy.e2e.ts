@@ -61,20 +61,34 @@ async function enqueue(e: Engine, queue: string, key: string | null, n: number):
   for (let i = 0; i < n; i += 5_000) await e.query(ENQUEUE, [queue, options, Math.min(5_000, n - i)]);
 }
 
-/** Spends the bucket's burst with setup claims until it parks a task: from then on it holds every task enqueued. */
-async function holdFromTheStart(e: Engine, queue: string, key: string | null): Promise<void> {
-  for (let round = 0; round < 1_000; round++) {
-    await enqueue(e, queue, key, BATCH);
-    const rows = await e.query<{ task_id: string; epoch: string; lease_token: string }>(
+/**
+ * Spends the bucket's burst with setup claims, back to back, until one parks a task: from then on
+ * it holds every task enqueued. Claims outpace the refill (a round that also completed its tasks
+ * didn't, at 1,000 a second); what they started is completed after.
+ */
+async function holdFromTheStart(e: Engine, queue: string, key: string | null, burst: number): Promise<void> {
+  const claimed: Array<{ task_id: string; epoch: string; lease_token: string }> = [];
+  await enqueue(e, queue, key, 2 * burst + BATCH);
+  // Until the bucket holds tasks and no ready one is left (claims park those, no overtaking).
+  let done = false;
+  for (let round = 0; round < 1_000 && !done; round++) {
+    claimed.push(...await e.query<{ task_id: string; epoch: string; lease_token: string }>(
       'select task_id, epoch, lease_token from ripresa_v1.claim($1, $2, $3, $4, 600000) where task_id is not null',
-      [SETUP_WORKER, queue, CAPS, BATCH]);
+      [SETUP_WORKER, queue, CAPS, BATCH]));
+    const n = await e.one<{ held: number; ready: number }>(
+      `select count(*) filter (where state = 'held')::int as held, count(*) filter (where state = 'ready')::int as ready
+       from ripresa.tasks where queue = $1 and state in ('held', 'ready')`, [queue]);
+    done = n.held > 0 && n.ready === 0;
+    if (n.held === 0 && n.ready < BATCH) await enqueue(e, queue, key, 2 * burst);
+  }
+  if (!done) throw new Error(`${queue}: the setup claims left no task held, or tasks ready`);
+  for (let i = 0; i < claimed.length; i += 1_000) {
+    const part = claimed.slice(i, i + 1_000);
     await e.query(
       `select count(*) from unnest($1::uuid[], $2::bigint[], $3::uuid[]) as c (id, epoch, token),
          lateral ripresa_v1.complete(c.id, c.epoch, c.token, 'null'::jsonb) as s`,
-      [rows.map((r) => r.task_id), rows.map((r) => r.epoch), rows.map((r) => r.lease_token)]);
-    if ((await e.one<{ n: number }>("select count(*)::int as n from ripresa.tasks where queue = $1 and state = 'held'", [queue])).n > 0) return;
+      [part.map((r) => r.task_id), part.map((r) => r.epoch), part.map((r) => r.lease_token)]);
   }
-  throw new Error(`${queue}: no setup claim parked a task`);
 }
 
 interface Outcome {
@@ -115,7 +129,7 @@ for (const s of SHAPES) {
     const e = await Engine.openRealClock(db);
     for (const q of QUEUES) {
       await e.putQueue(q.queue, q.settings(s));
-      await holdFromTheStart(e, q.queue, q.key);
+      await holdFromTheStart(e, q.queue, q.key, s.burst);
       await enqueue(e, q.queue, q.key, backlog);
       expect((await e.one<{ n: number }>("select count(*)::int as n from ripresa.tasks where queue = $1 and state = 'held'", [q.queue])).n,
         `${q.queue}: the backlog is held from the start`).toBeGreaterThan(backlog);

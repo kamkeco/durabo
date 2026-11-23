@@ -66,18 +66,30 @@ def claim_and_complete(conn, worker: str, queue: str) -> list[float]:
     return [(r[3] - dt.timedelta(milliseconds=LEASE_MS)).timestamp() * 1e6 for r in rows]
 
 
-def hold_from_the_start(url: str, queue: str) -> None:
-    """Spends the bucket's burst with setup claims until it parks a task."""
+def hold_from_the_start(url: str, queue: str, burst: int) -> None:
+    """Spends the bucket's burst with setup claims, back to back (they outpace the refill), until
+    the bucket holds tasks and no task is ready; completes what they started after."""
     conn = connect(url)
     worker = str(uuid.uuid4())
+    claimed: list[tuple] = []
+    enqueue_backlog(url, queue, 2 * burst + BATCH, conns=1, options=options(queue))
     for _ in range(1_000):
-        enqueue_backlog(url, queue, BATCH, conns=1, options=options(queue))
-        claim_and_complete(conn, worker, queue)
-        held = conn.execute("select count(*) from ripresa.tasks where queue = %s and state = 'held'", (queue,))
-        if held.fetchone()[0] > 0:
-            conn.close()
-            return
-    raise RuntimeError(f"{queue}: no setup claim parked a task")
+        claimed.extend(conn.execute(CLAIM, (worker, queue, CAPS, BATCH, LEASE_MS)).fetchall())
+        held, ready = conn.execute(
+            """select count(*) filter (where state = 'held'), count(*) filter (where state = 'ready')
+               from ripresa.tasks where queue = %s and state in ('held', 'ready')""",
+            (queue,),
+        ).fetchone()
+        if held > 0 and ready == 0:
+            break
+        if held == 0 and ready < BATCH:
+            enqueue_backlog(url, queue, 2 * burst, conns=1, options=options(queue))
+    else:
+        raise RuntimeError(f"{queue}: the setup claims left no task held, or tasks ready")
+    for i in range(0, len(claimed), 1_000):
+        part = claimed[i : i + 1_000]
+        conn.execute(COMPLETE, ([r[0] for r in part], [r[1] for r in part], [r[2] for r in part]))
+    conn.close()
 
 
 def worker_main(url: str, stop, out, firsts) -> None:
@@ -118,7 +130,7 @@ def shape(run, url: str, args) -> None:
     for q in QUEUES:
         admin.execute("select ripresa_v1.put_queue(%s, %s::jsonb)", (q, json.dumps(settings(q, args.rate, args.burst))))
         if args.backlog == "held":
-            hold_from_the_start(url, q)
+            hold_from_the_start(url, q, args.burst)
         took = enqueue_backlog(url, q, backlog, options=options(q))
         log(f"{q}: {backlog} tasks enqueued ({args.backlog}) in {took:.1f} s")
     admin.execute("vacuum (analyze) ripresa.tasks")
