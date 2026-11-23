@@ -82,6 +82,13 @@ const MAX_MS = 3_153_600_000_000;
 const GOOD_TEXT = ['n', 'step 1', 'é'.repeat(127)];
 const BAD_TEXT = ['', 'é'.repeat(128)];
 
+// Values at the size bounds, measured on jsonb's text as the engine measures them.
+const MIB = 1_048_576;
+/** A JSON string whose text, quotes included, is `bytes` bytes. */
+const sized = (bytes: number) => JSON.stringify('x'.repeat(bytes - 2));
+/** Headers of 16 KiB as jsonb text, `{"a": "…"}`, and one byte more. */
+const HEADERS_AT_BOUND = [`{"a": ${sized(16_384 - 7)}}`, `{"a": ${sized(16_384 - 7 + 1)}}`] as const;
+
 const BUDGETS_TASK = [
   '[]',
   '[{"scope": "task", "unit": "tokens", "limit": 1000}]',
@@ -98,7 +105,10 @@ const BUDGETS_BAD = [
 const ENQUEUE: OptionTable = {
   ...ENQUEUE_OPTIONS,
   idempotency_key: [ENQUEUE_OPTIONS.idempotency_key?.[0] ?? [], [...(ENQUEUE_OPTIONS.idempotency_key?.[1] ?? []), '"ripresa:schedule:s0@x"']],
-  headers: [ENQUEUE_OPTIONS.headers?.[0] ?? [], [...(ENQUEUE_OPTIONS.headers?.[1] ?? []), '{"ripresa-schedule": "s0"}']],
+  headers: [
+    [...(ENQUEUE_OPTIONS.headers?.[0] ?? []), HEADERS_AT_BOUND[0]],
+    [...(ENQUEUE_OPTIONS.headers?.[1] ?? []), '{"ripresa-schedule": "s0"}', HEADERS_AT_BOUND[1]],
+  ],
   concurrency_key: [KEYS, ['""', '5', JSON.stringify('x'.repeat(256))]],
   notify_result: [['true', 'false'], ['"yes"']],
   budgets: [[...BUDGETS_TASK, '[{"scope": "tree", "unit": "tokens", "limit": 5000}, {"scope": "task", "unit": "tool_calls", "limit": 3}]'], BUDGETS_BAD],
@@ -133,7 +143,12 @@ const SCHEDULE_TASK: OptionTable = {
   priority: ENQUEUE_OPTIONS.priority ?? [[], []],
   max_attempts: ENQUEUE_OPTIONS.max_attempts ?? [[], []],
   handler_version: ENQUEUE_OPTIONS.handler_version ?? [[], []],
-  headers: [ENQUEUE_OPTIONS.headers?.[0] ?? [], ['{"a": 1}', '{"ripresa-fire-at": "x"}']],
+  // Room is left for the two headers the engine adds: {"a", "ripresa-fire-at", "ripresa-schedule"}
+  // with a 128-byte name and the longest fire time is 209 bytes and the value's string.
+  headers: [
+    [...(ENQUEUE_OPTIONS.headers?.[0] ?? []), `{"a": ${sized(16_384 - 209)}}`],
+    ['{"a": 1}', '{"ripresa-fire-at": "x"}', `{"a": ${sized(16_384 - 209 + 1)}}`],
+  ],
   deadlines: ENQUEUE_OPTIONS.deadlines ?? [[], []],
 };
 const CRONS: [string[], string[]] = [
@@ -284,12 +299,18 @@ test('seeded: every family whose accepted inputs feed a claim, a transition or t
     expect({ seed, step, quarantinedSchedules: bad }).toEqual({ seed, step, quarantinedSchedules: [] });
   };
 
+  /** A JSON string at the size bound `max`, one byte under it, or one byte over it. */
+  const genBig = (max: number): Gen => {
+    const delta = rng.pick([-1, 0, 0, 1]);
+    return { text: sized(max + delta), valid: delta <= 0 };
+  };
+
   // Producers.
 
   const enqueueOne = async () => {
     const queue = rng.chance(0.97) ? rng.pick(QUEUES) : 'bad name';
     const task = rng.chance(0.97) ? rng.pick(TASKS) : '';
-    const payload = genValue(rng);
+    const payload = rng.chance(0.03) ? genBig(MIB) : genValue(rng);
     const options = genOptions(rng, ENQUEUE, 'retry', 0.25);
     const valid = QUEUES.includes(queue) && task !== '' && payload.valid && options.valid;
     const outcome = await unchanged(
@@ -340,6 +361,8 @@ test('seeded: every family whose accepted inputs feed a claim, a transition or t
   };
   /** A message: a JSON value that still fits the profile once wrapped in its outcome envelope. */
   const genMessage = (): Gen => {
+    // The outcome envelope adds 31 bytes: a message is at most 1,048,545.
+    if (rng.chance(0.03)) return genBig(MIB - 31);
     const v = genValue(rng);
     return { text: v.text, valid: v.valid && jsonDepth(v.text) < 64 };
   };
@@ -432,7 +455,7 @@ test('seeded: every family whose accepted inputs feed a claim, a transition or t
       }
     }
     if (rng.chance(0.5)) {
-      const payload = genValue(rng);
+      const payload = rng.chance(0.03) ? genBig(MIB) : genValue(rng);
       valid &&= payload.valid;
       parts.push(`"payload": ${payload.text}`);
     }
@@ -746,7 +769,8 @@ test('seeded: every family whose accepted inputs feed a claim, a transition or t
   const timeoutOk = (t: number | null) => t === null || (t >= 0 && t <= MAX_MS);
   const genEnvelope = async (c: Claimed): Promise<Gen & { ok: boolean }> => {
     if (rng.chance(0.8)) {
-      const inner: Gen = rng.chance(0.4) ? { text: await roundTripped(c), valid: true } : genValue(rng);
+      // {"ok": <value>} is 8 bytes and the value's, within the profile's 1 MiB.
+      const inner: Gen = rng.chance(0.03) ? genBig(MIB - 8) : rng.chance(0.4) ? { text: await roundTripped(c), valid: true } : genValue(rng);
       return { text: `{"ok": ${inner.text}}`, valid: inner.valid && jsonDepth(inner.text) < 64, ok: true };
     }
     if (rng.chance(0.03)) return { text: '{"ok": 1, "error": {"type": "E", "message": "m"}}', valid: false, ok: true };
@@ -778,13 +802,15 @@ test('seeded: every family whose accepted inputs feed a claim, a transition or t
     };
     const kind = toParent && rng.chance(0.6) ? 11 : rng.int(0, 21);
     if (kind <= 1) {
-      const result: Gen = rng.chance(0.6) ? { text: await roundTripped(c), valid: true } : genValue(rng);
+      const result: Gen = rng.chance(0.03) ? genBig(MIB) : rng.chance(0.6) ? { text: await roundTripped(c), valid: true } : genValue(rng);
       const call = () => e.one('select ripresa_v1.complete($1, $2, $3, $4) as s', [...lease, result.text]);
       const outcome = await run(`complete(${c.task_id}, ${result.text.slice(0, 200)})`, call);
       check(result.valid, outcome);
       if (outcome.ok) ending(call, outcome.value);
     } else if (kind === 2) {
-      const error = genError(rng);
+      // An error object at its 64 KiB bound: {"type": "E", "message": <string>} is 26 bytes and the string's.
+      const big = genBig(65_536 - 26);
+      const error = rng.chance(0.04) ? { text: `{"type": "E", "message": ${big.text}}`, valid: big.valid } : genError(rng);
       const retryable = rng.chance(0.8);
       const call = () => e.one('select * from ripresa_v1.fail($1, $2, $3, $4, $5)', [...lease, error.text, retryable]);
       const outcome = await run(`fail(${c.task_id}, ${error.text.slice(0, 200)}, ${retryable})`, call);
@@ -821,7 +847,7 @@ test('seeded: every family whose accepted inputs feed a claim, a transition or t
       const seq = genSeq();
       const name = genName();
       const task = rng.chance(0.97) ? rng.pick(TASKS) : 'bad name';
-      const payload = genValue(rng);
+      const payload = rng.chance(0.03) ? genBig(MIB) : genValue(rng);
       const options = genOptions(rng, SPAWN, 'retry', 0.2);
       const valid = seq >= 0 && name.valid && task !== 'bad name' && payload.valid && options.valid;
       const queue = /"queue": "([^"]+)"/.exec(options.text)?.[1] ?? c.queue;
@@ -936,6 +962,11 @@ test('seeded: every family whose accepted inputs feed a claim, a transition or t
       if (rng.chance(0.9)) {
         const items = Array.from({ length: rng.int(1, 8) }, () => genJson(rng, 3).text);
         chunks = { text: `[${items.join(', ')}]`, valid: true };
+        if (rng.chance(0.05)) {
+          // A chunk at its 64 KiB bound, or one byte over.
+          const big = genBig(65_536);
+          chunks = { text: `[${items[0]}, ${big.text}]`, valid: big.valid };
+        }
       } else {
         chunks = { text: rng.pick(['[]', '"x"', `[${nested(65)}]`, `[${JSON.stringify('x'.repeat(70_000))}]`, `[${Array(1001).fill('0').join(',')}]`]), valid: false };
       }
@@ -990,7 +1021,7 @@ test('seeded: every family whose accepted inputs feed a claim, a transition or t
       });
       check(valid, outcome);
     } else if (kind === 19) {
-      const payload = genValue(rng);
+      const payload = rng.chance(0.03) ? genBig(MIB) : genValue(rng);
       const parts: string[] = [];
       let valid = payload.valid;
       let version = String(c.handler_version);
