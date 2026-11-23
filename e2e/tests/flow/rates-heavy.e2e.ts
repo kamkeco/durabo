@@ -1,0 +1,181 @@
+// E09's third "done when" ("a limit of N per second holds within 1% over 10 minutes across 8
+// workers"; docs/design/rate-limits.md section 10): real worker processes (rates-worker.ts, through
+// the workbench's `procs`) claim in batches and complete at once from two queues on the real clock,
+// one at N a second with burst B on its own limit (rate_limit) and one at the same on one key
+// (rate_limit_per_key, every task of key k). Demand stays above the rate throughout: a backlog of
+// 1.5 · S · N each, held from the start (enqueued once a setup claim has spent the burst and the
+// bucket parked a task, so every task enqueued after it is held at once), plus 50 a second enqueued;
+// this process runs tick as a deployment would. For each queue, over the S seconds from the
+// workers' first start, by attempts.started_at (the fence time the bucket spent at): the starts are
+// between 0.99 · S · N and S · N + B; every 1 s window, the setup's starts included, holds at most
+// N + B; at the end no task is held without a due time (its bucket's held_due), and tasks are left
+// (the backlog never ran out). The default suite runs it for 30 s; RIPRESA_E2E_HEAVY=1 adds the
+// Done-when itself (N 200, burst 200, 8 workers, 600 s), then 1,000 a second (8 shards: clamp(ceil(
+// 1000 / 100), 1, least(8, 1000))) and 32 workers. RIPRESA_E2E_RATES_S sets the heavy runs' seconds.
+// bench/flow_rates.py measures the same on the durable server.
+//
+// Held from the start, as section 10 says, not ready: a ready backlog under a bucket that holds
+// tasks is parked by claims at most 100 a claim (no overtaking, path 4), and the tasks the bucket
+// admits meanwhile are ready behind it (an admission's run_at is its time, T21), so until claims
+// have parked the whole ready backlog no admitted task is reached and the bucket's tokens past its
+// burst are lost (G1, 2026-11-23: a 9,000-task ready backlog cost 8 workers about 5 s of starts;
+// reported for a decision, docs/performance/envelope-draft.md).
+
+import { join } from 'node:path';
+
+import { expect, test } from '../../fixtures/index.ts';
+import type { ManagedProcess } from '../../fixtures/processes.ts';
+import { Engine } from '../engine/helpers.ts';
+
+const HEAVY = process.env.RIPRESA_E2E_HEAVY === '1';
+const HEAVY_S = Number(process.env.RIPRESA_E2E_RATES_S ?? 600);
+const WORKER = join(import.meta.dirname, 'rates-worker.ts');
+const BATCH = 100;
+const ENQUEUED_PER_S = 50;
+const SETUP_WORKER = '00000000-0000-4000-8000-0000000000a1';
+const CAPS = JSON.stringify([{ task: 'job', version: 1 }]);
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+interface Shape { rate: number; burst: number; workers: number; seconds: number }
+
+const SHAPES: Shape[] = [
+  { rate: 200, burst: 200, workers: 8, seconds: 30 },
+  ...(HEAVY ? [
+    { rate: 200, burst: 200, workers: 8, seconds: HEAVY_S },
+    { rate: 1000, burst: 1000, workers: 8, seconds: HEAVY_S },
+    { rate: 200, burst: 200, workers: 32, seconds: HEAVY_S },
+  ] : []),
+];
+
+/** The two queues: the queue's own bucket and one key's. */
+const QUEUES = [
+  { queue: 'own', key: null, settings: (s: Shape) => ({ rate_limit: s.rate, rate_burst: s.burst }) },
+  { queue: 'key', key: 'k', settings: (s: Shape) => ({ rate_limit_per_key: s.rate, rate_burst_per_key: s.burst }) },
+] as const;
+
+const ENQUEUE = `select count(*)::int as n from generate_series(1, $3::int) as g,
+  lateral ripresa_v1.enqueue($1::text, 'job', to_jsonb(g), $2::jsonb) as x`;
+
+async function enqueue(e: Engine, queue: string, key: string | null, n: number): Promise<void> {
+  const options = JSON.stringify(key === null ? {} : { concurrency_key: key });
+  for (let i = 0; i < n; i += 5_000) await e.query(ENQUEUE, [queue, options, Math.min(5_000, n - i)]);
+}
+
+/** Spends the bucket's burst with setup claims until it parks a task: from then on it holds every task enqueued. */
+async function holdFromTheStart(e: Engine, queue: string, key: string | null): Promise<void> {
+  for (let round = 0; round < 1_000; round++) {
+    await enqueue(e, queue, key, BATCH);
+    const rows = await e.query<{ task_id: string; epoch: string; lease_token: string }>(
+      'select task_id, epoch, lease_token from ripresa_v1.claim($1, $2, $3, $4, 600000) where task_id is not null',
+      [SETUP_WORKER, queue, CAPS, BATCH]);
+    await e.query(
+      `select count(*) from unnest($1::uuid[], $2::bigint[], $3::uuid[]) as c (id, epoch, token),
+         lateral ripresa_v1.complete(c.id, c.epoch, c.token, 'null'::jsonb) as s`,
+      [rows.map((r) => r.task_id), rows.map((r) => r.epoch), rows.map((r) => r.lease_token)]);
+    if ((await e.one<{ n: number }>("select count(*)::int as n from ripresa.tasks where queue = $1 and state = 'held'", [queue])).n > 0) return;
+  }
+  throw new Error(`${queue}: no setup claim parked a task`);
+}
+
+interface Outcome {
+  queue: string; starts: number; lower: number; upper: number; achieved_per_s: number;
+  worst_1s: number; window_bound: number; held_without_due: number; left: number;
+}
+
+/**
+ * What the run did on one queue: its starts in the S seconds from the first after `after`, the
+ * worst 1 s window of all its starts, its held tasks without a due time and its tasks left.
+ */
+async function outcome(e: Engine, queue: string, s: Shape, after: string): Promise<Outcome> {
+  const r = await e.one<{ starts: number; worst: number; held_without_due: number; left: number }>(
+    `with s as (
+       select a.started_at from ripresa_test.attempts as a join ripresa_test.tasks as t on t.id = a.task_id
+       where t.queue = $1),
+     t0 as (select min(started_at) as t0 from s where started_at > $3::timestamptz)
+     select (select count(*) from s, t0 where s.started_at >= t0.t0 and s.started_at < t0.t0 + make_interval(secs => $2))::int as starts,
+            (select coalesce(max(n), 0) from (
+               select count(*) over (order by started_at range between current row and interval '999999 microseconds' following) as n
+               from s) as w)::int as worst,
+            (select count(*) from ripresa.tasks as h left join ripresa.flow_rates as b on b.id = h.held_by and b.shard = 0
+             where h.queue = $1 and h.state = 'held' and b.held_due is null)::int as held_without_due,
+            (select count(*) from ripresa.tasks as h where h.queue = $1 and h.state in ('ready', 'held'))::int as left`,
+    [queue, s.seconds, after]);
+  return {
+    queue, starts: r.starts, lower: Math.ceil(0.99 * s.seconds * s.rate), upper: s.seconds * s.rate + s.burst,
+    achieved_per_s: Math.round((r.starts / s.seconds) * 100) / 100, worst_1s: r.worst, window_bound: s.rate + s.burst,
+    held_without_due: r.held_without_due, left: r.left,
+  };
+}
+
+for (const s of SHAPES) {
+  const backlog = Math.ceil(1.5 * s.seconds * s.rate);
+  const title = `${s.rate} a second, burst ${s.burst}, ${s.workers} worker processes, ${s.seconds} s: `
+    + 'the starts within 1% of the rate, every 1 s window within rate + burst, no held task without a due time';
+  test(title, { timeout: (s.seconds * 1000) + 300_000 + (backlog * 2 * 0.2) }, async ({ db, procs }) => {
+    const e = await Engine.openRealClock(db);
+    for (const q of QUEUES) {
+      await e.putQueue(q.queue, q.settings(s));
+      await holdFromTheStart(e, q.queue, q.key);
+      await enqueue(e, q.queue, q.key, backlog);
+      expect((await e.one<{ n: number }>("select count(*)::int as n from ripresa.tasks where queue = $1 and state = 'held'", [q.queue])).n,
+        `${q.queue}: the backlog is held from the start`).toBeGreaterThan(backlog);
+    }
+    await e.query('analyze ripresa.tasks');
+    const { after } = await e.one<{ after: string }>('select clock_timestamp()::text as after');
+    const workers: ManagedProcess[] = await Promise.all(Array.from({ length: s.workers }, async (_, i) => {
+      const p = await procs.node(`rates-worker-${i}`, WORKER, [db.url, QUEUES.map((q) => q.queue).join(','), String(BATCH)]);
+      await p.waitForLine('ready', { timeoutMs: 30_000 });
+      return p;
+    }));
+    let running = true;
+    const failures: string[] = [];
+    const ticker = (async () => {
+      const t = await Engine.openRealClock(db);
+      while (running) {
+        await t.tick(250);
+        await sleep(20);
+      }
+    })().catch((error: unknown) => { failures.push(`tick: ${String(error)}`); });
+    const producer = (async () => {
+      const p = await Engine.openRealClock(db);
+      while (running) {
+        for (const q of QUEUES) await enqueue(p, q.queue, q.key, ENQUEUED_PER_S / 10);
+        await sleep(100);
+      }
+    })().catch((error: unknown) => { failures.push(`enqueue: ${String(error)}`); });
+    // Until both queues' first starts by a worker are S seconds and a little ago, on the database clock.
+    let first: number | null = null;
+    for (;;) {
+      const gone = workers.find((w) => !w.running);
+      if (gone !== undefined) failures.push(`${gone.name} ${gone.status()}:\n${gone.tail()}`);
+      if (failures.length > 0) break;
+      first ??= (await e.one<{ f: number | null }>(
+        `select case when count(f) = count(*) then extract(epoch from max(f))::float8 end as f from (
+           select (select min(a.started_at) from ripresa_test.attempts as a join ripresa_test.tasks as t on t.id = a.task_id
+                   where t.queue = q.name and a.started_at > $2::timestamptz) as f
+           from unnest($1::text[]) as q (name)) as x`, [QUEUES.map((q) => q.queue), after])).f;
+      if (first !== null) {
+        const { now } = await e.one<{ now: number }>('select extract(epoch from clock_timestamp())::float8 as now');
+        if (now >= first + s.seconds + 1.5) break;
+      }
+      await sleep(1_000);
+    }
+    for (const w of workers) w.signal('SIGKILL');
+    running = false;
+    await Promise.all([ticker, producer]);
+    expect(failures).toEqual([]);
+    // One more tick, as a deployment's next: a task enqueue held while the job cleared its bucket's
+    // held_due is due again after the visit's next round (contract: "Rate limits").
+    await e.tick(1_000);
+    const outcomes = [];
+    for (const q of QUEUES) outcomes.push(await outcome(e, q.queue, s, after));
+    console.log(`rates-heavy: ${JSON.stringify({ ...s, backlog, batch: BATCH, enqueued_per_s: ENQUEUED_PER_S, outcomes })}`);
+    for (const o of outcomes) {
+      expect(o.starts, `${o.queue}: starts in ${s.seconds} s`).toBeGreaterThanOrEqual(o.lower);
+      expect(o.starts, `${o.queue}: starts in ${s.seconds} s`).toBeLessThanOrEqual(o.upper);
+      expect(o.worst_1s, `${o.queue}: the worst 1 s window`).toBeLessThanOrEqual(o.window_bound);
+      expect(o.held_without_due, `${o.queue}: held without a due time`).toBe(0);
+      expect(o.left, `${o.queue}: demand above the rate throughout`).toBeGreaterThan(0);
+    }
+  });
+}
