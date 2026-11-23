@@ -6,7 +6,10 @@
 // step, sleep and ending calls); schedules (put_schedule with cron, every_ms, anchors, time zones,
 // every missed-run and overlap policy, reconcile_schedules, pause, resume, delete, preview); drains
 // (drain_version, undrain_version, enqueue against a drained version); key budgets (put_budget); the
-// export (export_page); and the reads of logs, streams, budgets and child waits. Values come from both
+// export (export_page); E07's switches, watches and wake arming (configure_notifications,
+// watch_result, watch_stream, ping_listener, queue_channels, wake_arm, wake_check, wake_release,
+// wake_handover); an operator's purge and recount_metrics; and the reads of logs, streams, budgets
+// and child waits. Values come from both
 // sides of every bound in each function's value profile (core-contract.md section 4 and each
 // function's row), with the virtual clock jumping days at a time so schedules fire, deadlines pass and
 // retention runs.
@@ -24,8 +27,44 @@
 // their engine connections, whatever RIPRESA_E2E_ISOLATION makes the database's default.
 
 import { expect, test } from '../../fixtures/index.ts';
-import { ENQUEUE_OPTIONS, type Gen, type OptionTable, VERSIONS, genError, genJson, genOptions, genValue, jsonDepth } from './generators.ts';
+import {
+  ENQUEUE_OPTIONS,
+  type Gen,
+  type OptionTable,
+  VERSIONS,
+  genError as drawError,
+  genJson,
+  genOptions as drawOptions,
+  genValue as drawValue,
+  jsonDepth,
+} from './generators.ts';
 import { type Claimed, Engine, type PgError, Rng, javascriptRoundTrip, nested, pythonRoundTrip, seedFromEnv } from './helpers.ts';
+
+/** A generator valid more often than the shared mix: an invalid draw is drawn again 60% of the time. */
+function often<A extends unknown[]>(draw: (rng: Rng, ...args: A) => Gen): (rng: Rng, ...args: A) => Gen {
+  return (rng, ...args) => {
+    const first = draw(rng, ...args);
+    return first.valid || !rng.chance(0.6) ? first : draw(rng, ...args);
+  };
+}
+const genValue = often(drawValue);
+const genError = often(drawError);
+const genOptions = often(drawOptions);
+
+/** The calls a step picks among by name, spelled out so fuzz-coverage.e2e.ts reads them here. */
+const SQL: Record<string, string> = {
+  cancel: 'select * from ripresa_v1.cancel($1, $2)',
+  resume: 'select * from ripresa_v1.resume($1, $2)',
+  rerun: 'select * from ripresa_v1.rerun($1, $2)',
+  pause_schedule: 'select ripresa_v1.pause_schedule($1, $2) as s',
+  resume_schedule: 'select ripresa_v1.resume_schedule($1, $2) as s',
+  delete_schedule: 'select ripresa_v1.delete_schedule($1, $2) as s',
+  drain_version: 'select ripresa_v1.drain_version($1, $2, $3, $4) as s',
+  undrain_version: 'select ripresa_v1.undrain_version($1, $2, $3, $4) as s',
+  release: 'select ripresa_v1.release($1, $2, $3) as s',
+  acknowledge_cancel: 'select ripresa_v1.acknowledge_cancel($1, $2, $3) as s',
+};
+const sqlOf = (name: string) => SQL[name] as string;
 
 const QUEUES = ['f0', 'f1', 'f2'];
 const TASKS = ['job', 'agent', 'flow.v:2'];
@@ -328,6 +367,8 @@ test('seeded: every family whose accepted inputs feed a claim, a transition or t
       { text: '{"reason": "ship it"}', valid: true },
       { text: `{"on_behalf_of": "duy", "reason": "looks right", "data": ${genJson(rng, 3).text}}`, valid: true },
       { text: `{"data": ${genJson(rng, 4).text}}`, valid: true },
+      // At most 62 levels, so the receive's outcome holding the message fits the profile.
+      ((depth: number): Gen => ({ text: `{"data": ${nested(depth)}}`, valid: depth <= 62 }))(rng.int(60, 64)),
       { text: '{"data": 9007199254740992}', valid: false },
       { text: '{"reason": ""}', valid: false },
       { text: '{"bogus": 1}', valid: false },
@@ -348,7 +389,7 @@ test('seeded: every family whose accepted inputs feed a claim, a transition or t
       { text: '{"reason": ""}', valid: false },
     ]);
     const which = rng.pick(['cancel', 'resume', 'rerun']);
-    const outcome = await run(`${which}(${id}, ${options.text})`, () => e.query(`select * from ripresa_v1.${which}($1, $2)`, [id, options.text]));
+    const outcome = await run(`${which}(${id}, ${options.text})`, () => e.query(sqlOf(which), [id, options.text]));
     check(options.valid, outcome, which === 'rerun' ? [{ code: 'RP001' }, { code: 'RP004' }] : []);
     if (outcome.ok && which === 'resume') quarantinedByUs.delete(id);
     if (outcome.ok && which === 'rerun') {
@@ -438,7 +479,7 @@ test('seeded: every family whose accepted inputs feed a claim, a transition or t
       );
     } else if (kind < 8) {
       const which = rng.pick(['pause_schedule', 'resume_schedule', 'delete_schedule']);
-      const outcome = await run(`${which}(${name}, ${options.text})`, () => e.query(`select ripresa_v1.${which}($1, $2) as s`, [name, options.text]));
+      const outcome = await run(`${which}(${name}, ${options.text})`, () => e.query(sqlOf(which), [name, options.text]));
       check(name !== 'bad name' && options.valid, outcome);
     } else if (kind === 8) {
       const names = SCHEDULES.filter(() => rng.chance(0.4));
@@ -477,7 +518,7 @@ test('seeded: every family whose accepted inputs feed a claim, a transition or t
     const which = rng.chance(0.55) ? 'drain_version' : 'undrain_version';
     const options: Gen = rng.chance(0.9) ? { text: '{"reason": "rollout"}', valid: true } : { text: '{"bogus": true}', valid: false };
     const outcome = await run(`${which}(${queue}, ${task}, ${version}, ${options.text})`, () =>
-      e.query(`select ripresa_v1.${which}($1, $2, $3, $4) as s`, [queue, task, version, options.text]),
+      e.query(sqlOf(which), [queue, task, version, options.text]),
     );
     check(version >= 1 && options.valid, outcome);
     if (outcome.ok) {
@@ -598,6 +639,87 @@ test('seeded: every family whose accepted inputs feed a claim, a transition or t
     }
   };
 
+  // Notifications (E07): the switches a final transition, a wake-up and a stream append read, the
+  // watches tick's jobs and appends read, and a worker's wake arming, which producers' decisions read.
+
+  const notifications = async () => {
+    const id = pickId();
+    switch (rng.int(0, 5)) {
+      case 0: {
+        const queue = rng.chance(0.9) ? rng.pick([...QUEUES, null]) : 'bad name';
+        const options: Gen = rng.pick<Gen>([
+          { text: '{}', valid: true },
+          { text: `{"wake": ${rng.chance(0.7)}}`, valid: true },
+          { text: `{"results": ${rng.chance(0.5)}, "streams": ${rng.chance(0.5)}, "reason": "quiet hours"}`, valid: true },
+          { text: '{"wake": true, "results": true, "streams": true, "on_behalf_of": "duy"}', valid: true },
+          { text: '{"wake": "yes"}', valid: false },
+          { text: '{"reason": ""}', valid: false },
+          { text: '{"bogus": 1}', valid: false },
+        ]);
+        const outcome = await run(`configure_notifications(${queue}, ${options.text})`, () =>
+          e.query('select * from ripresa_v1.configure_notifications($1, $2)', [queue, options.text]),
+        );
+        return check(queue !== 'bad name' && options.valid, outcome);
+      }
+      case 1:
+        return check(true, await run(`watch_result(${id})`, () => e.query('select ripresa_v1.watch_result($1) as s', [id])));
+      case 2: {
+        const ms = rng.chance(0.93) ? rng.pick([1000, 30_000, 600_000]) : rng.pick([999, 600_001]);
+        const outcome = await run(`watch_stream(${id}, ${ms})`, () => e.query('select ripresa_v1.watch_stream($1, $2) as s', [id, ms]));
+        return check(ms >= 1000 && ms <= 600_000, outcome);
+      }
+      case 3: {
+        const channel = rng.chance(0.9) ? `ripresa_ping_${rng.pick(['a', 'w_1', 'x'.repeat(48)])}` : rng.pick(['ripresa_ping_', 'ripresa_ping_A', `ripresa_ping_${'x'.repeat(49)}`]);
+        const outcome = await run(`ping_listener(${channel})`, () => e.query('select * from ripresa_v1.ping_listener($1)', [channel]));
+        return check(/^ripresa_ping_[a-z0-9_]{1,48}$/.test(channel), outcome);
+      }
+      default: {
+        // queue_channels, then an arm, perhaps a check, and the release (or the handover alone), as a
+        // listener does; the session gives every key back in the same action.
+        const names = rng.chance(0.95) ? QUEUES.filter(() => rng.chance(0.7)) : ['bad name'];
+        const channels = await run(`queue_channels(${JSON.stringify(names)})`, () =>
+          e.query<{ queue: string; channel: string }>('select * from ripresa_v1.queue_channels($1)', [names]),
+        );
+        check(!names.includes('bad name'), channels);
+        if (!channels.ok) return;
+        const wake = [...new Set(value<{ channel: string }[]>(channels).map((c) => c.channel))];
+        if (wake.length === 0) return;
+        const capabilities = JSON.parse(await caps()) as unknown[];
+        const work: Gen = rng.chance(0.93)
+          ? { text: JSON.stringify(names.map((q) => ({ queue: q, capabilities }))), valid: true }
+          : { text: rng.pick(['{}', '[{"queue": "bad name", "capabilities": []}]', '[{"queue": "f0"}]']), valid: false };
+        const arm = await run(`wake_arm(${JSON.stringify(wake)}, ${work.text.slice(0, 200)})`, () =>
+          e.query<{ channel: string; key: string | null; state: string }>('select * from ripresa_v1.wake_arm($1, $2)', [wake, work.text]),
+        );
+        check(work.valid, arm);
+        if (!arm.ok) return;
+        const rows = value<{ channel: string; key: string | null; state: string }[]>(arm);
+        const armed = rows.filter((r) => r.key === 'arm').map((r) => r.channel);
+        const covered = rows.filter((r) => r.key === 'cover').map((r) => r.channel);
+        if (armed.length + covered.length > 0 && rng.chance(0.5)) {
+          check(true, await run('wake_check', () => e.query('select * from ripresa_v1.wake_check($1, $2)', [[...armed, ...covered], work.text])));
+        }
+        const release = await run(`wake_release(${armed.length}, ${covered.length})`, () => e.query('select * from ripresa_v1.wake_release($1, $2)', [armed, covered]));
+        check(true, release);
+        if (rng.chance(0.2)) check(true, await run('wake_handover', () => e.query('select * from ripresa_v1.wake_handover($1)', [wake])));
+        return;
+      }
+    }
+  };
+
+  // An operator's repairs: purge (finished tasks and their history) and recount_metrics.
+  const operator = async () => {
+    if (rng.chance(0.6)) {
+      const ids = Array.from({ length: rng.int(1, 4) }, pickId);
+      const reason = rng.chance(0.93) ? rng.pick(['gdpr', 'é'.repeat(500)]) : rng.pick(['', 'x'.repeat(1001)]);
+      const outcome = await run(`purge(${ids.length} ids, ${reason.slice(0, 20)})`, () => e.query('select * from ripresa_v1.purge($1::uuid[], $2)', [ids, reason]));
+      return check(reason !== '' && reason.length <= 1000, outcome);
+    }
+    const queue = rng.chance(0.95) ? rng.pick(QUEUES) : 'bad name';
+    const outcome = await run(`recount_metrics(${queue})`, () => e.query('select * from ripresa_v1.recount_metrics($1, $2)', [queue, '{"reason": "drift"}']));
+    return check(queue !== 'bad name', outcome);
+  };
+
   // Workers.
 
   const claim = async () => {
@@ -674,7 +796,7 @@ test('seeded: every family whose accepted inputs feed a claim, a transition or t
       const call =
         which === 'quarantine'
           ? () => e.one('select ripresa_v1.quarantine($1, $2, $3, $4) as s', [...lease, reason.text])
-          : () => e.one(`select ripresa_v1.${which}($1, $2, $3) as s`, lease);
+          : () => e.one(sqlOf(which), lease);
       const outcome = await run(`${which}(${c.task_id})`, call);
       check(which !== 'quarantine' || reason.valid, outcome);
       if (outcome.ok && which === 'quarantine' && value<{ s: string }>(outcome).s === 'quarantined') quarantinedByUs.add(c.task_id);
@@ -893,7 +1015,9 @@ test('seeded: every family whose accepted inputs feed a claim, a transition or t
         if (value<{ status: string }>(outcome).status === 'continued') children.delete(c.task_id);
       }
     } else {
-      const batch = live.filter(() => rng.chance(0.5)).slice(0, 20);
+      // Each task once, as an SDK renews, but now and then twice (22023).
+      const picked = live.filter(() => rng.chance(0.5));
+      const batch = (rng.chance(0.9) ? picked.filter((l, i) => picked.findIndex((o) => o.task_id === l.task_id) === i) : picked).slice(0, 20);
       const leaseMs = rng.chance(0.95) ? rng.pick([1000, 10_000, 3_600_000]) : 999;
       const outcome = await run(`renew(${batch.length} leases, ${leaseMs})`, () => e.renew(batch, leaseMs));
       check(leaseMs >= 1000 && new Set(batch.map((b) => b.task_id)).size === batch.length, outcome);
@@ -914,6 +1038,8 @@ test('seeded: every family whose accepted inputs feed a claim, a transition or t
     [2, putBudget],
     [2, exportPages],
     [3, reads],
+    [3, notifications],
+    [1, operator],
     [7, () => e.advance(rng.pick([0, 1, 500, 1000, 10_000, 60_000, 3_600_000, 86_400_000, 8 * 86_400_000]))],
     [10, tick],
   ];
