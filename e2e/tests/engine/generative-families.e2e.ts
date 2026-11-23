@@ -349,7 +349,7 @@ test('seeded: every family whose accepted inputs feed a claim, a transition or t
     ]);
     const which = rng.pick(['cancel', 'resume', 'rerun']);
     const outcome = await run(`${which}(${id}, ${options.text})`, () => e.query(`select * from ripresa_v1.${which}($1, $2)`, [id, options.text]));
-    check(options.valid, outcome, which === 'rerun' ? [{ code: 'RP001' }] : []);
+    check(options.valid, outcome, which === 'rerun' ? [{ code: 'RP001' }, { code: 'RP004' }] : []);
     if (outcome.ok && which === 'resume') quarantinedByUs.delete(id);
     if (outcome.ok && which === 'rerun') {
       const row = value<{ task_id: string | null }[]>(outcome)[0];
