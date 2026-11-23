@@ -253,10 +253,24 @@ WHERE u.unpaired > 0;
 -- A child wait's records that don't match its outcome: a value outcome whose rows aren't
 -- exactly idx 0..count-1 (mode all) or the one winner at its index (mode first); rows of no
 -- such outcome; a recorded child that is still a task but not the waiter's child; a
--- recorded failure without its error, or a result on a child that didn't succeed. For a
--- task whose deletion has begun, the outcome and its rows may each be partial: only rows
--- outside a surviving outcome, or an outcome out of shape.
-WITH cw AS (SELECT task_id, seq, value -> 'value' AS v FROM pg_temp.checkpoints
+-- recorded failure without its error, or a result on a child that didn't succeed. Every
+-- outcome is first checked alone, in the shape the engine validates (mode all with a whole
+-- count of 1 to 1,000; mode first with count 1 and a whole index of 0 to 999; no other key).
+-- For a task whose deletion has begun, the outcome and its rows may each be partial: only
+-- rows outside a surviving outcome, or an outcome out of shape.
+WITH cw AS (SELECT task_id, seq, value -> 'value' AS v,
+                   coalesce(CASE
+                     WHEN jsonb_typeof(value -> 'value') IS DISTINCT FROM 'object' THEN false
+                     WHEN (value -> 'value') - 'count' = '{"mode": "all"}'::jsonb THEN CASE
+                       WHEN jsonb_typeof(value -> 'value' -> 'count') IS DISTINCT FROM 'number' THEN false
+                       ELSE (value -> 'value' ->> 'count')::numeric BETWEEN 1 AND 1000
+                            AND (value -> 'value' ->> 'count')::numeric = trunc((value -> 'value' ->> 'count')::numeric) END
+                     WHEN (value -> 'value') - 'index' = '{"mode": "first", "count": 1}'::jsonb THEN CASE
+                       WHEN jsonb_typeof(value -> 'value' -> 'index') IS DISTINCT FROM 'number' THEN false
+                       ELSE (value -> 'value' ->> 'index')::numeric BETWEEN 0 AND 999
+                            AND (value -> 'value' ->> 'index')::numeric = trunc((value -> 'value' ->> 'index')::numeric) END
+                     ELSE false END, false) AS shaped
+            FROM pg_temp.checkpoints
             WHERE kind = 'wait' AND value ->> 'outcome' = 'value'),
      rs AS (SELECT task_id, seq, count(*) AS n, min(idx) AS lo, max(idx) AS hi
             FROM pg_temp.wait_results GROUP BY task_id, seq)
@@ -268,19 +282,17 @@ WHERE CASE WHEN coalesce((to_jsonb(t) ->> 'deleting')::boolean
                          AND to_jsonb(t) ->> 'place' IN ('bucket', 'overflow'), false) THEN
         rs.lo < 0
         OR (cw.task_id IS NOT NULL AND CASE
-              WHEN cw.v ->> 'mode' = 'all' AND jsonb_typeof(cw.v -> 'count') = 'number' THEN
+              WHEN NOT cw.shaped THEN false
+              WHEN cw.v ->> 'mode' = 'all' THEN
                 rs.n IS NULL OR (rs.n <= (cw.v ->> 'count')::numeric AND rs.hi < (cw.v ->> 'count')::numeric)
-              WHEN cw.v ->> 'mode' = 'first' AND jsonb_typeof(cw.v -> 'index') = 'number' THEN
-                cw.v -> 'count' = '1'::jsonb AND (rs.n IS NULL OR (rs.n = 1 AND rs.lo = (cw.v ->> 'index')::numeric))
-              ELSE false END IS NOT TRUE)
+              ELSE rs.n IS NULL OR (rs.n = 1 AND rs.lo = (cw.v ->> 'index')::numeric) END IS NOT TRUE)
       ELSE cw.task_id IS NULL
         OR CASE
-             WHEN cw.v ->> 'mode' = 'all' AND jsonb_typeof(cw.v -> 'count') = 'number' THEN
+             WHEN NOT cw.shaped THEN false
+             WHEN cw.v ->> 'mode' = 'all' THEN
                coalesce(rs.n, 0) = (cw.v ->> 'count')::numeric
                AND (rs.n IS NULL OR (rs.lo = 0 AND rs.hi = rs.n - 1))
-             WHEN cw.v ->> 'mode' = 'first' AND jsonb_typeof(cw.v -> 'index') = 'number' THEN
-               cw.v -> 'count' = '1'::jsonb AND rs.n = 1 AND rs.lo = (cw.v ->> 'index')::numeric
-             ELSE false END IS NOT TRUE END
+             ELSE rs.n = 1 AND rs.lo = (cw.v ->> 'index')::numeric END IS NOT TRUE END
 UNION ALL
 SELECT r.task_id, r.seq FROM pg_temp.wait_results r
 LEFT JOIN pg_temp.tasks ch ON ch.id = r.child_id

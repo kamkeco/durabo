@@ -111,4 +111,61 @@ test.describe('the catalog and a task whose deletion has begun', () => {
     expect(report.results.map((x) => [x.id, x.status])).toEqual([['I2', 'violated'], ['I2r', 'violated'], ['I10', 'violated']]);
     await e.query('update ripresa.finished_overflow set deleting = true where id = $1', [id]);
   });
+
+  test("a deleting task's surviving child-wait outcome is still checked for its own shape, with no child result left (RBC1)", async ({ db, invariants, sessions }) => {
+    const e = await Engine.open(db);
+    const id = await e.enqueue('q', 'job', {});
+    const parent = await e.claimOne('q');
+    const child = await spawn(e, parent, 0, 'child', 'job', {}, { queue: 'cq' });
+    const c = await e.claimOne('cq');
+    expect(c.task_id).toBe(child.child_id as string);
+    expect(await e.complete(c, 'child')).toBe('ok');
+    expect((await waitTasks(e, parent, 1, 'join', [c.task_id])).status).toBe('resolved');
+    expect(await e.complete(parent, 'done')).toBe('ok');
+    expect(await e.query("select status from ripresa_v1.purge(array[$1]::uuid[], 'the child first')", [c.task_id])).toEqual([{ status: 'purged' }]);
+    await e.tick(60_000); // the final parent's cascade, before the purge
+    // The purge passes over the held outcome, deletes the child result and the attempts, and marks the task.
+    const holder = await sessions.holding('held-outcome', 'select 1 from ripresa.checkpoints where task_id = $1 and seq = 1 for update', [id]);
+    expect(await e.query("select status from ripresa_v1.purge(array[$1]::uuid[], 'asked')", [id])).toEqual([{ status: 'scheduled' }]);
+    await holder.rollback();
+    expect(await place(e, id)).toMatchObject({ place: 'overflow', state: 'succeeded' });
+    expect(await e.one('select deleting from ripresa.finished_overflow where id = $1', [id])).toEqual({ deleting: true });
+    expect(await e.query('select * from ripresa_test.wait_results where task_id = $1', [id])).toEqual([]);
+    await invariants.expectHold();
+
+    // Outcomes the engine refuses (check_wait_checkpoint, 500_waits.sql): at 1f342e9d I3 passed each
+    // of them on the marked task, since no row survived to compare with.
+    const original = (await e.one<{ value: unknown }>('select value from ripresa.checkpoints where task_id = $1 and seq = 1', [id])).value;
+    const malformed = [
+      { mode: 'all', count: -1 },
+      { mode: 'all', count: 0 },
+      { mode: 'all', count: 1.5 },
+      { mode: 'all', count: 1001 },
+      { mode: 'all', count: 1, extra: true },
+      { mode: 'first', count: 1, index: -1 },
+      { mode: 'first', count: 1, index: 0.5 },
+      { mode: 'first', count: 1, index: 1000 },
+      { mode: 'first', count: 2, index: 0 },
+      { mode: 'first', count: 1, index: '0' },
+      { mode: 'any', count: 1 },
+      [1],
+    ];
+    const missed: unknown[] = [];
+    try {
+      for (const value of malformed) {
+        await e.query('update ripresa.checkpoints set value = $2 where task_id = $1 and seq = 1', [id, JSON.stringify({ outcome: 'value', value })]);
+        const r = (await invariants.check({ only: ['I3'] })).results[0];
+        if (r?.status !== 'violated' || !r.rows.some((row) => row.task_id === id)) missed.push(value);
+      }
+      // Well-formed outcomes with no result left stay legal.
+      for (const value of [{ mode: 'all', count: 1 }, { mode: 'all', count: 1000 }, { mode: 'first', count: 1, index: 999 }]) {
+        await e.query('update ripresa.checkpoints set value = $2 where task_id = $1 and seq = 1', [id, JSON.stringify({ outcome: 'value', value })]);
+        expect([value, (await invariants.check({ only: ['I3'] })).results[0]?.status]).toEqual([value, 'holds']);
+      }
+    } finally {
+      await e.query('update ripresa.checkpoints set value = $2 where task_id = $1 and seq = 1', [id, JSON.stringify(original)]);
+    }
+    expect(missed).toEqual([]);
+    await invariants.expectHold();
+  });
 });

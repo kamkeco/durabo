@@ -11,7 +11,7 @@ import type { TestDb } from '../../fixtures/index.ts';
 import { resolveSeed, Rng, SEED_ENV } from '../../support/random.ts';
 import { drawCron, randomCron } from './cron-gen.ts';
 import { DAY, HOUR, MINUTE } from './helpers.ts';
-import { cronerFires, isFixedTime, localTime, offsetMs, reconcile, type Transition, transitions } from './oracle.ts';
+import { cronerFires, isFixedTime, localTime, offsetMs, reconcile, type Transition, transitions, ZONES } from './oracle.ts';
 
 const START = Date.parse('2016-01-01T00:00:00Z');
 const END = Date.parse('2026-01-01T00:00:00Z');
@@ -25,20 +25,7 @@ interface Range {
 const DECADE: Range = { from: START, to: END };
 const RECENT: Range = { from: Date.parse('2024-01-01T00:00:00Z'), to: END };
 
-// Northern and southern daylight saving at 01:00, 02:00 and 03:00, at midnight (Havana, Santiago,
-// Asuncion, Sao Paulo until 2019, Tehran until 2022, Cairo), 30-minute (Lord Howe) and 2-hour
-// (Troll) shifts, quarter-hour offsets, Ramadan suspensions (Casablanca), zones that dropped
-// daylight saving (Sao Paulo, Mexico City, Tehran, Apia) or moved their offset (Volgograd, Almaty),
-// and zones without any (Phoenix, Kolkata).
-const ZONES = [
-  'America/New_York', 'America/Los_Angeles', 'America/Phoenix', 'America/Havana',
-  'America/Sao_Paulo', 'America/Santiago', 'America/Asuncion', 'America/St_Johns',
-  'America/Mexico_City', 'Europe/London', 'Europe/Berlin', 'Europe/Dublin', 'Europe/Volgograd',
-  'Asia/Tehran', 'Asia/Jerusalem', 'Asia/Almaty', 'Asia/Kolkata', 'Asia/Kathmandu',
-  'Australia/Sydney', 'Australia/Lord_Howe', 'Pacific/Chatham', 'Africa/Cairo', 'Antarctica/Troll',
-  'Africa/Casablanca',
-];
-
+// The 24 zones (oracle.ts's ZONES) cover every kind of clock change.
 // A fixed-time expression every zone runs over the whole decade, at the hour most zones change at.
 // The second test covers the hours the other zones change at, around each change.
 const FIXED = ['30 2 * * *'];
