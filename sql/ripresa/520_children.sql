@@ -48,11 +48,18 @@ begin
   if ripresa.opt(v_opts, 'handler_version') is not null then
     perform ripresa.json_int('options.handler_version', v_opts -> 'handler_version', 1, 2147483647);
   end if;
+  -- The engine's reserved prefixes (schedule occurrences' keys and headers), as check_enqueue
+  -- refuses them, here too so a replay and a stale lease's call are refused before any lock.
   if ripresa.opt(v_opts, 'idempotency_key') is not null then
-    perform ripresa.json_text('options.idempotency_key', v_opts -> 'idempotency_key', 512);
+    if starts_with(ripresa.json_text('options.idempotency_key', v_opts -> 'idempotency_key', 512), 'ripresa:') then
+      perform ripresa.invalid('options.idempotency_key', 'keys starting with ripresa: are reserved');
+    end if;
   end if;
   if ripresa.opt(v_opts, 'headers') is not null then
-    perform ripresa.check_headers('options.headers', v_opts -> 'headers');
+    if exists (select 1 from jsonb_object_keys(ripresa.check_headers('options.headers', v_opts -> 'headers')) as h (name)
+               where starts_with(h.name, 'ripresa-')) then
+      perform ripresa.invalid('options.headers', 'names starting with ripresa- are reserved');
+    end if;
   end if;
   if ripresa.opt(v_opts, 'deadlines') is not null then
     v_deadlines := ripresa.check_options('options.deadlines', v_opts -> 'deadlines',
