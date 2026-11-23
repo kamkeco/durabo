@@ -275,7 +275,7 @@ test('roles reach the engine only through their functions, and the audit names w
 
     await s.query('reset session authorization');
     const audit = await db.query<{ actor: string; on_behalf_of: string | null; action: string; details: Record<string, unknown> }>(
-      "select actor, on_behalf_of, action, details from ripresa.audit where action <> 'configure_grants' order by seq",
+      "select actor, on_behalf_of, action, details from ripresa.audit where action not in ('configure_grants', 'migrate_install') order by seq",
     );
     expect(audit).toEqual([
       { actor: roles.administrator, on_behalf_of: 'alice', action: 'resume', details: { from: 'failed', reason: 'rerun', failures: 1, losses: 0, epoch: 1 } },

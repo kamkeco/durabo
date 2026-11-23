@@ -194,6 +194,29 @@ test.describe('approvals', () => {
     expect((await audits(e, id))[0]).toMatchObject({ on_behalf_of: 'ops-console', details: { name: 'refund', reason: null } });
   });
 
+  // G4b's generator (generative-families.e2e.ts): data 63 containers deep fits the JSON profile but
+  // not the receive's outcome, {"outcome", "value": {"data": ...}}, and was refused only once a wait
+  // was found, so the same decision answered not_found, finished or not_waiting elsewhere.
+  test('data too deep for the receive\'s outcome is refused before the task is read; 62 levels are delivered', async ({ db }) => {
+    const e = await Engine.open(db);
+    const deep = JSON.parse('['.repeat(63) + ']'.repeat(63)) as unknown;
+    const fits = JSON.parse('['.repeat(62) + ']'.repeat(62)) as unknown;
+    const { id } = await waiting(e);
+    const other = await e.enqueue('q2', 'job', {});
+    for (const task of [id, other, '00000000-0000-4000-8000-0000000000ee']) {
+      const err = await sqlError(decide(e, task, 'refund', 'approve', { data: deep }));
+      expect([task, err?.code, err?.message]).toEqual([task, '22023', expect.stringMatching(/^options\.data: /)]);
+    }
+    expect((await e.task(id)).state).toBe('waiting');
+    expect(await decide(e, id, 'refund', 'approve', { data: fits })).toBe('delivered');
+    // The receive's checkpoint is in the value profile (check_json raises otherwise).
+    const stored = await e.one<{ ok: boolean }>(
+      "select ripresa.check_json('value', value) is not null as ok from ripresa_test.checkpoints where task_id = $1 and seq = 0",
+      [id],
+    );
+    expect(stored.ok).toBe(true);
+  });
+
   test("roles: a producer and an administrator decide, and by names the role that did; a worker or an observer can't", async ({ db }) => {
     await withRoles(db, ['producer', 'worker', 'observer', 'administrator'], async (roles) => {
       await db.query('select * from ripresa_v1.configure_grants($1)', [

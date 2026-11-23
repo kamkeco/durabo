@@ -12,6 +12,8 @@ test.describe('the audit order', () => {
   test('audited calls in one transaction, in one millisecond, read back in the order they happened, in the rows and in task_detail', async ({ db }) => {
     const e = await Engine.open(db);
     const id = await e.enqueue('q', 'job', {});
+    // The rows before this test's: the template's install (migrate_install).
+    const base = (await e.one<{ s: string }>('select coalesce(max(seq), 0)::text as s from ripresa.audit')).s;
     // 40 settings changes and 20 cancels and resumes of one task, all in one statement: one `at`,
     // ids a few milliseconds apart at most.
     await e.query(`do $$
@@ -26,7 +28,7 @@ test.describe('the audit order', () => {
           perform ripresa_v1.resume('${id}');
         end loop;
       end $$`);
-    expect((await e.one<{ n: number }>('select count(distinct at)::int as n from ripresa.audit')).n).toBe(1);
+    expect((await e.one<{ n: number }>('select count(distinct at)::int as n from ripresa.audit where seq > $1', [base])).n).toBe(1);
 
     const settings = await e.query<{ to: number }>(
       "select (details -> 'changes' -> 'max_log_entries' ->> 'to')::int as to from ripresa.audit where action = 'put_queue' order by seq");
@@ -41,6 +43,6 @@ test.describe('the audit order', () => {
       'select ripresa_v1.task_detail($1) as d', [id])).d;
     expect(detail.audit.map((a) => `${a.action}:${a.on_behalf_of}`)).toEqual(expected);
     // The total order is the rows' own: later rows have greater seq, whatever their ids.
-    expect((await e.one<{ n: number }>('select count(distinct seq)::int as n from ripresa.audit')).n).toBe(60);
+    expect((await e.one<{ n: number }>('select count(distinct seq)::int as n from ripresa.audit where seq > $1', [base])).n).toBe(60);
   });
 });

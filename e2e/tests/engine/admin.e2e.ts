@@ -26,10 +26,11 @@ test.describe('cancellation', () => {
 
     expect(await e.cancel(running)).toBe('already_finished');
     expect(await e.cancel('00000000-0000-4000-8000-000000000123')).toBe('not_found');
+    // The template's own row (migrate_install) aside: the cancels, one per call that changed a task.
     const audit = await e.query<{ action: string; task_id: string }>(
-      'select action, task_id from ripresa.audit order by seq',
+      "select action, task_id from ripresa.audit where action = 'cancel' order by seq",
     );
-    expect(audit.filter((a) => a.action === 'cancel')).toHaveLength(3);
+    expect(audit).toHaveLength(3);
   });
 
   test('a cancel-requested task ends cancelled when its lease is lost, fails or is released', async ({ db }) => {

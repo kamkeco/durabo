@@ -271,6 +271,10 @@ begin
   v := ripresa.opt(v_opts, 'data');
   if v is not null then
     v_data := ripresa.check_json('options.data', v, 65536);
+    -- Its depth as the receive will store it, inside the message and its outcome, before the task
+    -- is read, so a decision too deep is refused whether or not a wait is open (data at most 62
+    -- levels deep; 64 KiB keeps the message far below the size bound).
+    perform ripresa.check_message('options.data', jsonb_build_object('data', v_data));
   end if;
   v_topic := 'ripresa:approval:' || p_name;
 

@@ -409,8 +409,11 @@ export async function runUpgradeJob(o: JobOptions): Promise<JobResult> {
       // The migration session's own lock waits while it holds no lock that blocks writes, by wait
       // (pid and waitstart): the step (from its message's migrate_done), the attempt (xact_start) and
       // the longest it was seen waiting. A step's message is timed whole, so its hold is the message
-      // less these waits of its committed attempt.
+      // less these waits of its committed attempt. And every transaction of the migration session
+      // seen running a step's message, waiting or not (re-review D2-2), by step: its attempts, by
+      // xact_start, so the committed one is known as the step's last only when every attempt was seen.
       const migratorWaits = new Map<string, { step: string; xact: number; ms: number }>();
+      const migratorXacts = new Map<string, Set<number>>();
       const loops: Promise<void>[] = [];
       try {
         await admin.query(FX_DDL);
@@ -486,6 +489,21 @@ export async function runUpgradeJob(o: JobOptions): Promise<JobResult> {
                   if (r.step === null) continue;
                   const seen = migratorWaits.get(r.id);
                   if (seen === undefined || r.ms > seen.ms) migratorWaits.set(r.id, { step: r.step, xact: r.xact, ms: r.ms });
+                }
+                const running = (
+                  await c.query<{ step: string; xact: number }>(
+                    `select m[1] || '.' || m[2] as step, extract(epoch from a.xact_start)::float8 as xact
+                       from pg_catalog.pg_stat_activity as a cross join lateral pg_catalog.regexp_match(a.query, $2) as m
+                      where a.datname = pg_catalog.current_database() and a.application_name = $1 and a.state <> 'idle'
+                        and a.xact_start is not null`,
+                    [migrator, String.raw`migrate_done\((\d+), (\d+)\)`],
+                  )
+                ).rows;
+                for (const r of [...running, ...own]) {
+                  if (r.step === null) continue;
+                  const xacts = migratorXacts.get(r.step) ?? new Set<number>();
+                  xacts.add(r.xact);
+                  migratorXacts.set(r.step, xacts);
                 }
                 await sleep(10);
               }
@@ -578,9 +596,11 @@ export async function runUpgradeJob(o: JobOptions): Promise<JobResult> {
         // largest budget, plus the longest hold, plus the timer's lateness. A hold is the committed
         // attempt's message (statement, report and COMMIT) less the lock waits in it while the session
         // held nothing that blocks writes (behind the analytics reader, up to lock_timeout = the
-        // budget): those block no enqueue. Each attempt that failed on lock_timeout or a deadlock
-        // waited a budget or more, so the sampler saw it; when it saw no more attempts than those,
-        // the committed one's waits are unknown and its whole message counts.
+        // budget): those block no enqueue. The sampler records every transaction of the step's
+        // message, waiting or not; when it saw one per attempt (every failed one, whatever its
+        // SQLSTATE, and the committed one, the last), the committed one's waits are its own and
+        // subtracted; otherwise they are unknown and its whole message counts (re-review D2-2: a
+        // 40001 after a wait, uncounted, made the failed attempt's wait come off the retry's hold).
         const budgets = plan.filter((p) => p.lock_budget_ms !== null && p.lock_budget_ms > 0);
         let maxHold = 0;
         const holds: { step: string; messageMs: number; waitMs: number; holdMs: number }[] = [];
@@ -588,10 +608,12 @@ export async function runUpgradeJob(o: JobOptions): Promise<JobResult> {
           const key = `${p.version}.${p.step}`;
           const mine = events.filter((e) => e.version === p.version && e.step === p.step);
           const message = Math.max(0, ...mine.filter((e) => e.status === 'done').map((e) => e.message_ms ?? 0));
-          const failedWaiting = mine.filter((e) => e.status === '55P03' || e.status === '40P01').length;
-          const waits = [...migratorWaits.values()].filter((w) => w.step === key);
-          const attempts = [...new Set(waits.map((w) => w.xact))].sort((a, b) => a - b);
-          const wait = attempts.length > failedWaiting ? waits.filter((w) => w.xact === attempts.at(-1)).reduce((sum, w) => sum + w.ms, 0) : 0;
+          // Every attempt is one transaction of the step's message, whatever its SQLSTATE when it
+          // failed (or a batch's again): only when the sampler saw each of them is the last one seen
+          // the committed attempt, and only that transaction's own waits are subtracted.
+          const xacts = [...(migratorXacts.get(key) ?? [])].sort((a, b) => a - b);
+          const committed = xacts.length >= mine.length && mine.length > 0 ? xacts.at(-1) : undefined;
+          const wait = [...migratorWaits.values()].filter((w) => w.step === key && w.xact === committed).reduce((sum, w) => sum + w.ms, 0);
           const hold = Math.max(0, message - wait);
           holds.push({ step: key, messageMs: message, waitMs: wait, holdMs: hold });
           maxHold = Math.max(maxHold, hold);

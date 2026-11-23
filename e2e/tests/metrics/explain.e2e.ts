@@ -922,7 +922,8 @@ test.describe('explain: review fixes (E18 round 2 review: B1, B2, S1)', () => {
       select task_id into t from ripresa_v1.enqueue('other', 'job', '{}');
       perform ripresa_v1.cancel(t);
     end loop; end $$`);
-    expect((await e.one<{ n: number }>('select count(*)::int as n from ripresa.audit')).n).toBe(20_001);
+    // The template's install row (migrate_install) aside.
+    expect((await e.one<{ n: number }>("select count(*)::int as n from ripresa.audit where action <> 'migrate_install'")).n).toBe(20_001);
     await measure('+15,000 unrelated rows, stale statistics', 'last-2500');
     // Fresh statistics see the skew: the hot task is a quarter of the audit, and a generic plan's
     // estimates for task_id and id tie, which is what once took the read down audit_task.

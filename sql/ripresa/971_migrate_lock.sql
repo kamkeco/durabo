@@ -98,6 +98,12 @@ begin
   perform ripresa.migration_level_check('migrate_lock');
   perform ripresa.migration_owner_check();
   perform ripresa.migration_create_check();
+  -- A run starts here: its first committed chunk of a batch step is audited (migrate_done, 973),
+  -- and only a dry run's own transaction-local ripresa.migrate_dry_run, set after its BEGIN,
+  -- silences the audit of its records (migration_record_audit, 970), whatever the session's
+  -- startup options said (a leftover PGOPTIONS or a pooler's options; FD2c).
+  perform set_config('ripresa.migrate_batch_audited', '', false);
+  perform set_config('ripresa.migrate_dry_run', '', false);
   v_owner := ripresa.migration_owner();
   foreach v_key in array array[ripresa.migration_lock_key(), ripresa.maintenance_lock_key()] loop
     continue when exists (select 1 from pg_locks as l
@@ -750,5 +756,8 @@ begin
   insert into ripresa.migrations (version, name, checksum, steps, recorded_by, registered_at, applied_at)
   values ((p_migration ->> 'version')::int, p_migration ->> 'name', p_migration ->> 'checksum', 0, 'adopt',
           clock_timestamp(), clock_timestamp());
+  perform ripresa.migration_record_audit('migrate_adopt', jsonb_build_object(
+    'version', (p_migration ->> 'version')::int, 'name', p_migration ->> 'name', 'checksum', p_migration ->> 'checksum',
+    'protocol', v_protocol));
   return 'adopted';
 end $$;
