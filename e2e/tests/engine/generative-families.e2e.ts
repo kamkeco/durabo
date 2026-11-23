@@ -538,7 +538,7 @@ test('seeded: every family whose accepted inputs feed a claim, a transition or t
     const queue = rng.pick(QUEUES);
     const task = rng.pick(TASKS);
     const version = rng.chance(0.95) ? rng.pick([1, 2, 2_147_483_647]) : 0;
-    const which = rng.chance(0.55) ? 'drain_version' : 'undrain_version';
+    const which = rng.chance(0.4) ? 'drain_version' : 'undrain_version';
     const options: Gen = rng.chance(0.9) ? { text: '{"reason": "rollout"}', valid: true } : { text: '{"bogus": true}', valid: false };
     const outcome = await run(`${which}(${queue}, ${task}, ${version}, ${options.text})`, () =>
       e.query(sqlOf(which), [queue, task, version, options.text]),
@@ -922,7 +922,8 @@ test('seeded: every family whose accepted inputs feed a claim, a transition or t
         list = [...picked, picked[0] as string];
         listOk = false;
       }
-      if (!listOk && list.length === 0 && rng.chance(0.7)) return;
+      // No child left to wait for (finished and deleted since): now and then the empty list (22023).
+      if (!listOk && list.length === 0 && rng.chance(0.9)) return;
       const valid = listOk && seq >= 0 && name.valid && mode !== 'some' && timeoutOk(timeout) && options.valid;
       const call = () =>
         e.one<{ status: string }>('select * from ripresa_v1.wait_tasks($1, $2, $3, $4, $5, $6::uuid[], $7, $8, $9)', [
@@ -1150,20 +1151,24 @@ test('seeded: every family whose accepted inputs feed a claim, a transition or t
     await e.advance(rng.pick([86_400_000, 8 * 86_400_000]));
     await drainRound();
   }
+  // A quarantined task stays so until an operator acts, and holds a parent's child wait meanwhile
+  // (a quarantined child isn't final: seed 2031374423, a parent waiting on a child its recovery
+  // budget quarantined). The operator resumes each one, and the drain finishes them.
+  for (const { id } of await e.query<{ id: string }>(`select id from ripresa.tasks where state = 'quarantined'`)) {
+    const outcome = await run(`drain resume(${id})`, () => e.one<{ s: string }>('select ripresa_v1.resume($1) as s', [id]));
+    check(true, outcome);
+    quarantinedByUs.delete(id);
+  }
   await e.setNow('2200-01-01T00:00:00Z');
   for (let round = 0; round < 30 && (await drainRound()); round++) await e.advance(8 * 86_400_000);
   await e.setNow('2200-01-01T00:00:00Z');
   for (let round = 0; round < 30 && (await drainRound()); round++);
 
-  // A task that kept losing its lease is quarantined by its recovery budget (revised OI-14), as
-  // intended, and one this run quarantined stays so; neither is stuck.
-  const left = await e.query<{ id: string; state: string; run_at: Date; error_type: string | null }>(
+  // Every task due by 2200 has finished: the quarantined ones were resumed and drained too.
+  const stuck = await e.query<{ id: string; state: string; run_at: Date; error_type: string | null }>(
     `select id, state, run_at, error ->> 'type' as error_type from ripresa.tasks
      where state not in ('succeeded', 'failed', 'cancelled') and run_at <= '2200-01-01 00:00:00+00'`,
   );
-  const stuck = left
-    .filter((t) => !(t.state === 'quarantined' && (quarantinedByUs.has(t.id) || t.error_type === 'recovery_budget_exhausted')))
-    .map(({ error_type, ...t }) => ({ ...t, error_type }));
   expect({ seed, stuck }).toEqual({ seed, stuck: [] });
   await schedulesHealthy();
   const health = await e.one(
