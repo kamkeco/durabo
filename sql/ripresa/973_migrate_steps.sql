@@ -50,22 +50,48 @@ begin
   return s;
 end $$;
 
--- Records a step done, and its migration applied with its last step: done or applied. It checks
--- the owner and the lock itself (review N4).
-create function ripresa.migration_step_finish(p_version int, p_step int, p_attempt boolean) returns text
+-- Audits a migration action (contract, "Roles, privileges and audit (E20)" and "Upgrades and
+-- history (E17)"; final review D2-1): one ripresa.audit row, written by ripresa.audit in the
+-- action's own transaction, so a step rolled back leaves none, naming the authenticated login
+-- (session_user: a member of the owner that set its role to it is named, not the owner) and who
+-- it acts for (the session's ripresa.on_behalf_of, which the CLI sets from RIPRESA_ON_BEHALF_OF,
+-- else the OS user). Details: the step's version, step and kind, then p_details. Never a statement,
+-- an error message or a value: a statement can quote data.
+create function ripresa.migration_audit(p_action text, p_version int, p_step int, p_kind text, p_details jsonb) returns void
 language plpgsql volatile
 set search_path = pg_catalog, pg_temp
 as $$
+begin
+  perform ripresa.audit(p_action, null, null,
+                        jsonb_build_object('version', p_version, 'step', p_step, 'kind', p_kind) || coalesce(p_details, '{}'));
+end $$;
+
+-- Records a step done, and its migration applied with its last step: done or applied. It checks
+-- the owner and the lock itself (review N4). It audits the step (migrate_step, p_how: ran, its
+-- statement ran and reported; found, a nontx step whose postcondition held already; cleanup, a
+-- cleanup that completes it), and the migration applied (migrate_apply: version, name, checksum
+-- and steps), in the same transaction.
+create function ripresa.migration_step_finish(p_version int, p_step int, p_attempt boolean, p_how text default 'ran') returns text
+language plpgsql volatile
+set search_path = pg_catalog, pg_temp
+as $$
+declare
+  v_kind text;
+  m ripresa.migrations;
 begin
   perform ripresa.migration_owner_check();
   perform ripresa.migration_lock_check();
   update ripresa.migration_steps as s
   set done_at = clock_timestamp(), attempts = s.attempts + case when p_attempt then 1 else 0 end
-  where s.version = p_version and s.step = p_step;
+  where s.version = p_version and s.step = p_step
+  returning s.kind into v_kind;
+  perform ripresa.migration_audit('migrate_step', p_version, p_step, v_kind, jsonb_build_object('how', p_how));
   if exists (select 1 from ripresa.migration_steps as s where s.version = p_version and s.done_at is null) then
     return 'done';
   end if;
-  update ripresa.migrations as m set applied_at = clock_timestamp() where m.version = p_version;
+  update ripresa.migrations as x set applied_at = clock_timestamp() where x.version = p_version returning * into m;
+  perform ripresa.audit('migrate_apply', null, null,
+                        jsonb_build_object('version', m.version, 'name', m.name, 'checksum', m.checksum, 'steps', m.steps));
   return 'applied';
 end $$;
 
@@ -286,7 +312,7 @@ begin
       -- Its effect is in place, after an interrupted run, a cleanup that completes it, or because
       -- the object was there already: done, without running anything.
       if ripresa.migration_condition_holds(s.verify) then
-        perform ripresa.migration_step_finish(s.version, s.step, false);
+        perform ripresa.migration_step_finish(s.version, s.step, false, 'found');
         continue;
       end if;
       if s.started_at is not null then
@@ -391,7 +417,11 @@ begin
       'migrations: migration %s step %s: migrate_started is for a nontx step migrate_next handed out to run', p_version, p_step);
   end if;
   update ripresa.migration_steps as x set started_at = clock_timestamp(), attempts = x.attempts + 1
-  where x.version = p_version and x.step = p_step;
+  where x.version = p_version and x.step = p_step
+  returning x.attempts into s.attempts;
+  -- Audited as it commits, before the statement runs: an interrupted step's partial effect has an
+  -- author, and an attempt after the first is its resumption.
+  perform ripresa.migration_audit('migrate_start', p_version, p_step, s.kind, jsonb_build_object('attempt', s.attempts));
   return 'started';
 end $$;
 
@@ -479,12 +509,15 @@ begin
   end if;
   perform ripresa.migration_converge();
   update ripresa.migration_steps as x set cleanups = x.cleanups + 1 where x.version = p_version and x.step = p_step;
+  -- Audited with the report, so a refusal below takes the row back with it; a cleanup that
+  -- completes the step is audited as the step done too.
+  perform ripresa.migration_audit('migrate_cleanup', p_version, p_step, s.kind, jsonb_build_object('effect', s.cleanup_effect));
   if s.cleanup_effect = 'completes' then
     if not ripresa.migration_condition_holds(s.verify) then
       raise exception using errcode = '55000', message = format(
         'migration %s step %s: its cleanup completes it, but its postcondition %s doesn''t hold after it', p_version, p_step, s.verify);
     end if;
-    return ripresa.migration_step_finish(p_version, p_step, false);
+    return ripresa.migration_step_finish(p_version, p_step, false, 'cleanup');
   end if;
   if s.cleanup_if is not null and ripresa.migration_condition_holds(s.cleanup_if) then
     raise exception using errcode = '55000', message = format(
@@ -496,7 +529,9 @@ begin
 end $$;
 
 -- Records an error the client met running a step or its cleanup (SQLSTATE and message), before it
--- backs off and asks migrate_next again, or stops. A nontx step stays started.
+-- backs off and asks migrate_next again, or stops. A nontx step stays started. Audited
+-- (migrate_fail) with the SQLSTATE p_error starts with ('<SQLSTATE>: <message>', as the loop's
+-- clients report it; JSON null otherwise), never the message, which can quote data.
 create function ripresa.migrate_failed(p_version int, p_step int, p_error text) returns text
 language plpgsql volatile
 set search_path = pg_catalog, pg_temp
@@ -511,6 +546,8 @@ begin
   update ripresa.migration_steps as x
   set last_error = left(coalesce(p_error, 'unknown'), 2000), attempts = x.attempts + case when s.kind = 'nontx' then 0 else 1 end
   where x.version = p_version and x.step = p_step;
+  perform ripresa.migration_audit('migrate_fail', p_version, p_step, s.kind,
+                                  jsonb_build_object('sqlstate', substring(p_error from '^([0-9A-Z]{5}):')));
   return 'recorded';
 end $$;
 

@@ -14,7 +14,7 @@ import { PROTOCOL, REQUIRED_FUNCTIONS, sqlstate } from 'ripresa/admin';
 
 import type { CommandSpec } from '../args.ts';
 import type { Ctx } from '../context.ts';
-import type { Db } from '../db.ts';
+import { type Db, defaultOnBehalfOf } from '../db.ts';
 import { engineBundle, engineSql } from '../engine-sql.ts';
 import { CliError, EXIT, toCliError, usage } from '../errors.ts';
 import { type LoadRow, type LoopResult, type PlanRow, runLoop, type StepEvent } from '../migrate-loop.ts';
@@ -62,6 +62,8 @@ export interface ApplyOptions {
   /** The owner, for a login that is a member of it: SET ROLE after connecting. */
   readonly role: string | undefined;
   readonly takeover: boolean;
+  /** Who the audit names the run's actions for (the session's ripresa.on_behalf_of): RIPRESA_ON_BEHALF_OF, else the OS user. */
+  readonly onBehalfOf?: string | undefined;
   readonly lockWaitMs: number;
   /** The first back-off after a retryable error (RIPRESA_MIGRATE_BACKOFF_MS, for tests). */
   readonly backoffMs?: number;
@@ -201,6 +203,15 @@ export class EngineMigrator implements Migrator {
     const db = await open();
     let failure: unknown;
     try {
+      // The engine audits every migration action it commits as session_user, for the session's
+      // ripresa.on_behalf_of: set here for the session, over whatever its startup options said.
+      if (o.onBehalfOf !== undefined) {
+        try {
+          await db.client.query("select set_config('ripresa.on_behalf_of', $1, false)", [o.onBehalfOf]);
+        } catch (err) {
+          throw toCliError(err, db.target, 'command');
+        }
+      }
       if (o.role !== undefined) await setRole(db, o.role);
       let installed = false;
       if (plan.action === 'install' && !o.dryRun) {
@@ -257,7 +268,8 @@ export const migrateCommand: CommandSpec<Ctx> = {
     { name: 'lock-wait-ms', type: 'int', value: '<ms>', help: 'the one deadline for taking the migration lock, every call included, 0 to 3600000 (default 60000); 0 makes one try' },
   ],
   details: [
-    'Only the owner of Ripresa\'s schemas migrates. A run stopped anywhere resumes with the next run: the engine records every step.',
+          'Only the owner of Ripresa\'s schemas migrates. A run stopped anywhere resumes with the next run: the engine records every step,',
+      'and audits each action it commits as the login that ran it, for RIPRESA_ON_BEHALF_OF (else the OS user).',
     'Exit 0 migrated (or nothing to run), 3 the connection failed or was lost, 4 a database this CLI can\'t migrate (a partial install, one from',
     'before migrations, a bundle the engine refuses), 5 not the owner, 6 the migration lock is held, 7 a step failed (fix its cause and run again).',
   ].join('\n'),
@@ -268,7 +280,9 @@ export const migrateCommand: CommandSpec<Ctx> = {
     const lockWaitMs = ctx.int('lock-wait-ms', 0, 3_600_000, 60_000);
     // A takeover waits for the session it ends, which a deadline of 0 leaves no time for.
     if (lockWaitMs === 0 && ctx.bool('takeover')) throw usage('--takeover needs time to end the session that holds the migration lock: --lock-wait-ms 0 leaves none', 'give --lock-wait-ms more than 0 (the default is 60000)');
-    const backoffMs = backoffFromEnv();
+          const backoffMs = backoffFromEnv();
+      const onBehalfOf = defaultOnBehalfOf();
+      if (onBehalfOf !== undefined && Buffer.byteLength(onBehalfOf) > 255) throw usage('RIPRESA_ON_BEHALF_OF (or the OS user name) must be at most 255 bytes: the audit names it for every migration action', 'set RIPRESA_ON_BEHALF_OF to who runs the migration, 1 to 255 bytes');
     const migrator: Migrator = new EngineMigrator();
     const db = await ctx.db({ hello: false });
     const plan = await migrator.plan(db);
@@ -290,7 +304,7 @@ export const migrateCommand: CommandSpec<Ctx> = {
     }
     if (!ctx.json && dryRun) ctx.out(`would ${plan.summary}, at ${db.target.description}:`);
     const result = await migrator.apply(plan, () => ctx.open({ limits: LIMITS, applicationName: 'ripresa-migrate', onStop: 'select ripresa.migrate_unlock() as status' }),
-      { dryRun, role, takeover: ctx.bool('takeover'), lockWaitMs, ...(backoffMs === undefined ? {} : { backoffMs }), log: ctx.json ? () => undefined : (line) => ctx.out(line) });
+      { dryRun, role, takeover: ctx.bool('takeover'), onBehalfOf, lockWaitMs, ...(backoffMs === undefined ? {} : { backoffMs }), log: ctx.json ? () => undefined : (line) => ctx.out(line) });
     if (ctx.json) return ctx.emit({ dry_run: dryRun, plan, result });
     if (dryRun) {
       if (result.plan.length > 0) {
