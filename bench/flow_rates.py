@@ -8,7 +8,8 @@ One database, the shape of e2e/tests/flow/rates-heavy.e2e.ts (docs/design/rate-l
 one key (every task of key k). Each gets a backlog of 1.5 x seconds x rate: `held` (the default and
 the Done-when's shape) enqueues it once setup claims have spent the burst and the bucket parked a
 task, so every task is held at once; `ready` enqueues it first, the shape of a rate put on a queue
-with a ready backlog, which claims park at most 100 a claim. Then --workers processes, each on its own
+with a ready backlog, which claims park at most 100 a claim (what the bucket admits meanwhile keeps
+its place in claim order, ahead of that backlog: G1b). Then --workers processes, each on its own
 READ COMMITTED connection, claim up to 100 tasks from each queue in turn and complete them at once
 (one statement), a thread runs tick every 20 ms and another enqueues 50 tasks a second to each
 queue, until both queues' first starts are --seconds and 1.5 s ago. A start's time is the fence time

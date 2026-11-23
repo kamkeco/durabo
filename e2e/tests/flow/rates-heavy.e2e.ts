@@ -14,12 +14,13 @@
 // 1000 / 100), 1, least(8, 1000))) and 32 workers. RIPRESA_E2E_RATES_S sets the heavy runs' seconds.
 // bench/flow_rates.py measures the same on the durable server.
 //
-// Held from the start, as section 10 says, not ready: a ready backlog under a bucket that holds
-// tasks is parked by claims at most 100 a claim (no overtaking, path 4), and the tasks the bucket
-// admits meanwhile are ready behind it (an admission's run_at is its time, T21), so until claims
-// have parked the whole ready backlog no admitted task is reached and the bucket's tokens past its
-// burst are lost (G1, 2026-11-23: a 9,000-task ready backlog cost 8 workers about 5 s of starts;
-// reported for a decision, docs/performance/envelope-draft.md).
+// Held from the start, as section 10 says, and, in the default suite, ready too: a ready backlog
+// under a bucket that holds tasks is parked by claims at most 100 a claim (no overtaking, path 4),
+// and the tasks the bucket admits meanwhile keep their place in claim order (T21 keeps run_at, G1b),
+// ahead of the backlog still unparked, so the next claims start them. Before G1b an admission's
+// run_at was its time, the admitted tasks sat behind that backlog until claims had parked all of
+// it, and the bucket's tokens past its burst were lost (G1, 2026-11-23: a 9,000-task ready backlog
+// cost 8 workers about 5 s of starts; e2e/tests/flow/admitted-order.e2e.ts is the regression).
 
 import { join } from 'node:path';
 
@@ -36,21 +37,29 @@ const SETUP_WORKER = '00000000-0000-4000-8000-0000000000a1';
 const CAPS = JSON.stringify([{ task: 'job', version: 1 }]);
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-interface Shape { rate: number; burst: number; workers: number; seconds: number }
+// RIPRESA_E2E_RATES_CEILING=<workers> (with RIPRESA_E2E_HEAVY=1) adds the machine's ceiling: the
+// same workers, queues and demand with no rate set, a backlog of 5 · S · 1,000 ready each, starts a
+// second per queue printed (flow-ceiling:), nothing asserted but that demand lasted. A run below its
+// bound is the laptop's when the ceiling is below the rate (both queues) plus 20% (G1b brief).
+const CEILING = Number(process.env.RIPRESA_E2E_RATES_CEILING ?? 0);
+
+interface Shape { rate: number; burst: number; workers: number; seconds: number; backlog?: 'held' | 'ready'; ceiling?: boolean }
 
 const SHAPES: Shape[] = [
   { rate: 200, burst: 200, workers: 8, seconds: 30 },
+  { rate: 200, burst: 200, workers: 8, seconds: 30, backlog: 'ready' },
   ...(HEAVY ? [
     { rate: 200, burst: 200, workers: 8, seconds: HEAVY_S },
     { rate: 1000, burst: 1000, workers: 8, seconds: HEAVY_S },
     { rate: 200, burst: 200, workers: 32, seconds: HEAVY_S },
   ] : []),
+  ...(HEAVY && CEILING > 0 ? [{ rate: 1000, burst: 1000, workers: CEILING, seconds: HEAVY_S, backlog: 'ready' as const, ceiling: true }] : []),
 ];
 
-/** The two queues: the queue's own bucket and one key's. */
+/** The two queues: the queue's own bucket and one key's (no rate at all for the ceiling). */
 const QUEUES = [
-  { queue: 'own', key: null, settings: (s: Shape) => ({ rate_limit: s.rate, rate_burst: s.burst }) },
-  { queue: 'key', key: 'k', settings: (s: Shape) => ({ rate_limit_per_key: s.rate, rate_burst_per_key: s.burst }) },
+  { queue: 'own', key: null, settings: (s: Shape) => (s.ceiling ? {} : { rate_limit: s.rate, rate_burst: s.burst }) },
+  { queue: 'key', key: 'k', settings: (s: Shape) => (s.ceiling ? {} : { rate_limit_per_key: s.rate, rate_burst_per_key: s.burst }) },
 ] as const;
 
 const ENQUEUE = `select count(*)::int as n from generate_series(1, $3::int) as g,
@@ -123,13 +132,22 @@ async function outcome(e: Engine, queue: string, s: Shape, after: string): Promi
 }
 
 for (const s of SHAPES) {
-  const backlog = Math.ceil(1.5 * s.seconds * s.rate);
-  const title = `${s.rate} a second, burst ${s.burst}, ${s.workers} worker processes, ${s.seconds} s: `
-    + 'the starts within 1% of the rate, every 1 s window within rate + burst, no held task without a due time';
+  const backlog = Math.ceil((s.ceiling ? 5 : 1.5) * s.seconds * s.rate);
+  const title = s.ceiling
+    ? `no rate, ${s.workers} worker processes, ${s.seconds} s: the machine's ceiling, starts a second`
+    : `${s.rate} a second, burst ${s.burst}, ${s.workers} worker processes, ${s.seconds} s`
+      + `${s.backlog === 'ready' ? ', the backlog ready before the bucket holds a task' : ''}: `
+      + 'the starts within 1% of the rate, every 1 s window within rate + burst, no held task without a due time';
   test(title, { timeout: (s.seconds * 1000) + 300_000 + (backlog * 2 * 0.2) + (s.seconds > 60 ? 900_000 : 0) }, async ({ db, procs, invariants }) => {
     const e = await Engine.openRealClock(db);
     for (const q of QUEUES) {
       await e.putQueue(q.queue, q.settings(s));
+      if (s.backlog === 'ready') {
+        // Ready before the bucket holds any task: claims park it 100 a claim, and what the bucket
+        // admits meanwhile keeps its place in claim order, ahead of the rest (G1b).
+        await enqueue(e, q.queue, q.key, backlog);
+        continue;
+      }
       await holdFromTheStart(e, q.queue, q.key, s.burst);
       await enqueue(e, q.queue, q.key, backlog);
       expect((await e.one<{ n: number }>("select count(*)::int as n from ripresa.tasks where queue = $1 and state = 'held'", [q.queue])).n,
@@ -184,15 +202,19 @@ for (const s of SHAPES) {
     await e.tick(1_000);
     const outcomes = [];
     for (const q of QUEUES) outcomes.push(await outcome(e, q.queue, s, after));
-    console.log(`rates-heavy: ${JSON.stringify({ ...s, backlog, batch: BATCH, enqueued_per_s: ENQUEUED_PER_S, outcomes })}`);
-    for (const o of outcomes) {
+    console.log(`${s.ceiling ? 'flow-ceiling' : 'rates-heavy'}: ${JSON.stringify({ ...s, backlog, batch: BATCH, enqueued_per_s: ENQUEUED_PER_S, outcomes,
+      total_per_s: outcomes.reduce((a, o) => a + o.achieved_per_s, 0) })}`);
+    if (s.ceiling) {
+      for (const o of outcomes) expect(o.left, `${o.queue}: demand lasted`).toBeGreaterThan(0);
+    }
+    for (const o of s.ceiling ? [] : outcomes) {
       expect(o.starts, `${o.queue}: starts in ${s.seconds} s`).toBeGreaterThanOrEqual(o.lower);
       expect(o.starts, `${o.queue}: starts in ${s.seconds} s`).toBeLessThanOrEqual(o.upper);
       expect(o.worst_1s, `${o.queue}: the worst 1 s window`).toBeLessThanOrEqual(o.window_bound);
       expect(o.held_without_due, `${o.queue}: held without a due time`).toBe(0);
       expect(o.left, `${o.queue}: demand above the rate throughout`).toBeGreaterThan(0);
     }
-    if (s.seconds > 60) {
+    if (s.seconds > 60 || s.ceiling) {
       // The catalog on what the run left, every worker gone, with no time budget: the teardown's
       // check (25 s) doesn't cover a few hundred thousand tasks (G1's first heavy run: S timed out).
       await invariants.expectHold({ statementTimeoutMs: 900_000 });
