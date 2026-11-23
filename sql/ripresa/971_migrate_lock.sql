@@ -63,19 +63,65 @@ begin
   end if;
 end $$;
 
+-- Takeover's audit (re-review D2b-1, FD2d). Ending a session is an administrative action, so it
+-- is audited before any signal, and in a transaction of its own: PostgreSQL has no autonomous
+-- transaction, and a row written in the call that signals would roll back with that call (a
+-- client's deadline cancels it) after the session was ended. So migrate_lock(true), finding a
+-- holder it may end, first writes a migrate_takeover row naming that holder and answers takeover,
+-- signalling nothing; the row commits with that call (call 2 runs in autocommit). Only the next
+-- call signals, and only a holder that a committed row of this session (its pid and login) names
+-- by pid and backend_start, written in the last 60 s: a pid another session reused since has
+-- another backend_start and is never signalled.
+--
+-- The state of this session's newest takeover row for holder (p_pid, p_start) of the last 60 s:
+-- null when there is none, committed, or in progress when this very transaction wrote it (a second
+-- call in the transaction of the first, which signals nothing: its row could still roll back).
+create function ripresa.migration_takeover_state(p_pid int, p_start timestamptz) returns text
+language sql volatile
+set search_path = pg_catalog, pg_temp
+as $$
+  select pg_xact_status((a.details ->> 'xact')::xid8)
+  from ripresa.audit as a
+  where a.action = 'migrate_takeover' and a.actor = session_user
+    and a.details ->> 'caller_pid' = pg_backend_pid()::text
+    and a.details ->> 'pid' = p_pid::text
+    and (a.details ->> 'backend_start')::timestamptz is not distinct from p_start
+    and a.at >= ripresa.now() - interval '60 seconds'
+  order by a.seq desc
+  limit 1
+$$;
+
+-- Writes the migrate_takeover row for a holder of the migration (70) or maintenance (71) key,
+-- whatever the session's ripresa.migrate_dry_run says: a dry run never takes over (its clients
+-- refuse --takeover before they connect), and a takeover is audited always. xact is the writing
+-- transaction (pg_current_xact_id), which migration_takeover_state asks pg_xact_status about.
+create function ripresa.migration_takeover_audit(p_pid int, p_login name, p_application text, p_start timestamptz,
+                                                  p_state text, p_key int) returns void
+language plpgsql volatile
+set search_path = pg_catalog, pg_temp
+as $$
+begin
+  perform ripresa.audit('migrate_takeover', null, null, jsonb_build_object(
+    'pid', p_pid, 'login', p_login, 'application', p_application, 'backend_start', p_start, 'state', p_state,
+    'lock', case p_key when ripresa.migration_lock_key() then 'migration' else 'maintenance' end,
+    'caller_pid', pg_backend_pid(), 'xact', pg_current_xact_id()::text));
+end $$;
+
 -- Takes keys 70 and 71 for this session, without waiting: acquired, or held with the session
 -- that holds one and what to do about it. The client calls it again until it gets the lock or
 -- gives up (contract, "The loop"). Any role can take an advisory key, since they need no
 -- privilege, so the holder may not be a migrator at all (ADR 0009, "Who may hold the lock").
 -- p_takeover ends a holder that is a session of the owner (a stuck client, say) and takes its
--- place: taken over. It waits for that session at most about 1 s (round 7): a session still there
+-- place: takeover first, which audits it and signals nothing (above), then, called again,
+-- taken over. It waits for that session at most about 1 s (round 7): a session still there
 -- then is answered held, so the client's one deadline decides what happens next (contract, "The
 -- loop", call 2). pg_stat_activity names a session by its login role, never the role it set,
 -- and only a role with the privileges of that login role may end it (review R1). So a stuck
 -- client that logged in as a member of the owner and set its role to the owner is answered
--- held by your login role when this session logged in as that same role: the client itself
--- ends it under its login role (SET ROLE NONE, pg_terminate_backend), sets its role again and
--- calls again. The engine never changes role, and never ends another login role's session.
+-- held by your login role when this session logged in as that same role (after its takeover
+-- row committed, as above): the client itself ends it under its login role (SET ROLE NONE,
+-- pg_terminate_backend), sets its role again and calls again. The engine never changes role,
+-- and never ends another login role's session.
 -- Before any of that it refuses (42501) while a role other than the owner holds CREATE on the
 -- schemas, as migration_finish does (review follow-up 1), reading the ACLs as they are when its
 -- statement starts: it refuses REPEATABLE READ and SERIALIZABLE first (migration_level_check, 970).
@@ -119,6 +165,27 @@ begin
         and l.classid = ripresa.lock_space()::oid and l.objid = v_key::oid
       limit 1;
       continue when not found;
+      v_lock := case v_key when 70 then 'migration' else 'maintenance' end;
+      -- A holder this call may end (the owner's session) or hand to the client to end (one of
+      -- this login role): ended only once a committed takeover row of this session names it.
+      -- Without one: the row, and takeover, which signals nothing; the client calls again at once.
+      -- A session of this login role that isn't the owner's shows the owner no backend_start (nor
+      -- state): its row names the pid and login, and the client, which ends it as that login role,
+      -- ends it only if it started before its takeover answer (contract, "The loop", call 2).
+      if p_takeover and ((h.usename = v_owner and h.backend_start is not null) or h.usename = session_user)
+         and ripresa.migration_takeover_state(h.pid, h.backend_start) is distinct from 'committed' then
+        if ripresa.migration_takeover_state(h.pid, h.backend_start) is null then
+          perform ripresa.migration_takeover_audit(h.pid, h.usename, h.application_name, h.backend_start, h.state, v_key);
+        end if;
+        status := 'takeover'; pid := h.pid; holder := h.usename; application := h.application_name;
+        since := h.backend_start; state := h.state; query := h.query;
+        advice := format(
+          'session %s of %s holds Ripresa''s %s lock (advisory key (%s, %s)): its takeover is audited (migrate_takeover), '
+          'and the row commits with this call; call migrate_lock(true) again, in a transaction of its own, to end it',
+          h.pid, h.usename, v_lock, ripresa.lock_space(), v_key);
+        return next;
+        return;
+      end if;
       if p_takeover and h.usename = v_owner and v_try < 3 then
         -- Without a timeout, which would make the server wait for the session up to that long,
         -- whatever the client's deadline: then a look for its pid every 50 ms, for about 1 s. Only
@@ -127,8 +194,10 @@ begin
         -- before the hook that clears its entry). pg_stat_clear_snapshot drops the transaction's
         -- cached copy of pg_stat_activity, so each look reads it afresh. Gone: the lock is tried
         -- again, as after any holder. Still there (blocked in a write, or in a program that
-        -- ignores the signal): held, saying so.
-        perform pg_terminate_backend(h.pid);
+        -- ignores the signal): held, saying so. Only the session the audit names is signalled: its
+        -- pid and backend_start, read afresh.
+        perform pg_stat_clear_snapshot();
+        perform pg_terminate_backend(a.pid) from pg_stat_activity as a where a.pid = h.pid and a.backend_start = h.backend_start;
         v_until := clock_timestamp() + interval '1 second';
         loop
           perform pg_stat_clear_snapshot();
@@ -146,7 +215,6 @@ begin
       end if;
       status := 'held'; pid := h.pid; holder := h.usename; application := h.application_name;
       since := h.backend_start; state := h.state; query := h.query;
-      v_lock := case v_key when 70 then 'migration' else 'maintenance' end;
       if v_lingers then
         advice := format(
           'session %s of the owner holds Ripresa''s %s lock (advisory key (%s, %s)) and was asked to end (pg_terminate_backend), '

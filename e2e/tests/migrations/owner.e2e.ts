@@ -142,6 +142,8 @@ test('the engine\'s takeover waits at most about 1 s for the session it ends: on
     // A holder that can't end for about 6 s once signalled: the takeover waited up to 5 s, twice.
     const { copying } = await lingering(stuck, await db.session(), 6);
     const s = await db.session();
+    // The takeover is audited first, in a call of its own that signals nothing (re-review D2b-1).
+    expect((await s.query('select status, pid from ripresa.migrate_lock(true)')).rows).toEqual([{ status: 'takeover', pid }]);
     const start = performance.now();
     const held = (await s.query('select status, pid, holder, application, advice from ripresa.migrate_lock(true)')).rows[0];
     const ms = Math.round(performance.now() - start);

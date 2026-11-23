@@ -34,7 +34,7 @@ export interface LoadRow {
 
 /** A row of ripresa.migrate_lock(). */
 export interface LockRow {
-  readonly status: 'acquired' | 'held' | 'taken over' | 'held by your login role';
+  readonly status: 'acquired' | 'held' | 'takeover' | 'taken over' | 'held by your login role';
   readonly pid: number | null;
   readonly holder: string | null;
   readonly application: string | null;
@@ -282,7 +282,7 @@ async function lateStop(client: pg.Client, message: string): Promise<never> {
  * NONE), and only while that pid is still a session of it; then sets the role back. Each call runs
  * under the deadline: past it, the run stops with 55P03 naming the session.
  */
-async function endOwnSession(client: pg.Client, pid: number, deadline: Deadline, options: MigrateOptions): Promise<void> {
+async function endOwnSession(client: pg.Client, pid: number, before: string, deadline: Deadline, options: MigrateOptions): Promise<void> {
   const role = (await client.query<{ role: string }>('select current_user as role')).rows[0]!.role;
   const alive =
     options.sessionAlive ?? (async (c: pg.Client, p: number): Promise<boolean> => (await c.query('select 1 from pg_stat_activity where pid = $1', [p])).rows.length > 0);
@@ -293,7 +293,8 @@ async function endOwnSession(client: pg.Client, pid: number, deadline: Deadline,
     // deadline: its answer, false or a warning included, proves nothing, and the session is gone
     // only once pg_stat_activity no longer shows it, looked for every 50 ms until the deadline.
     const asked = await bounded(client, deadline, () =>
-      client.query('select pg_terminate_backend(a.pid) from pg_stat_activity as a where a.pid = $1 and a.usename = session_user', [pid]),
+      // Only the session the takeover audited: one that started before its takeover answer.
+      client.query('select pg_terminate_backend(a.pid) from pg_stat_activity as a where a.pid = $1 and a.usename = session_user and a.backend_start < $2::timestamptz', [pid, before]),
     );
     late = asked === LATE;
     while (!late) {
@@ -316,9 +317,28 @@ async function takeLock(client: pg.Client, options: MigrateOptions, log: (line: 
   let last: LockRow | undefined;
   const heldStop = (): Promise<never> =>
     lateStop(client, last === undefined ? "the lock's deadline passed before migrate_lock answered" : `the migration lock is held: ${last.advice}`);
+  // Each holder's takeover answer, when the engine audited it (statement_timestamp of that call).
+  const audited = new Map<number, string>();
+  let again: number | null = null;
+  let asked = '';
   for (;;) {
-    const lock = await bounded(client, deadline, async () => (await client.query<LockRow>('select * from ripresa.migrate_lock($1)', [options.takeover ?? false])).rows[0]!);
+    const lock = await bounded(client, deadline, async () => {
+      const { asked: at, ...row } = (await client.query<LockRow & { asked: string }>('select *, statement_timestamp()::text as asked from ripresa.migrate_lock($1)', [options.takeover ?? false])).rows[0]!;
+      asked = at;
+      return row as LockRow;
+    });
     if (lock === LATE) return heldStop();
+    if (lock.status === 'takeover') {
+      // The engine audited the takeover (migrate_takeover) in a call of its own, which committed,
+      // and signalled nothing: asked again at once, which ends only a holder so audited.
+      const pid = lock.pid!;
+      if (again === pid) await sleep(Math.min(50, Math.max(0, deadline.at - monotonic())));
+      else if (!audited.has(pid)) log(`taking the migration lock over from session ${pid}: audited (migrate_takeover) before it is ended`);
+      if (!audited.has(pid)) audited.set(pid, asked);
+      again = pid;
+      continue;
+    }
+    again = null;
     // An answer that came back within its timeout is accepted, the deadline passed meanwhile or not.
     if (lock.status === 'acquired' || lock.status === 'taken over') {
       const from = lock.status === 'taken over' ? lock.pid : ended;
@@ -328,7 +348,7 @@ async function takeLock(client: pg.Client, options: MigrateOptions, log: (line: 
     last = lock;
     if (lock.status === 'held by your login role') {
       log(`ending session ${lock.pid} of this client's login role, which holds the migration lock with its role set to the owner`);
-      await endOwnSession(client, lock.pid!, deadline, options);
+      await endOwnSession(client, lock.pid!, audited.get(lock.pid!) ?? asked, deadline, options);
       ended = lock.pid;
       continue;
     }
@@ -471,6 +491,8 @@ async function finalize(client: pg.Client, saved: Saved | undefined, asked: bool
  * error added to it.
  */
 export async function migrate(options: MigrateOptions): Promise<MigrateResult> {
+  // A dry run changes nothing and ends no session: a takeover with it is refused before connecting.
+  if (options.dryRun === true && options.takeover === true) throw new Error('a dry run changes nothing and ends no session: takeover is refused with dryRun');
   const owned = options.session === undefined;
   const client = options.session ?? new pg.Client({ connectionString: options.url, application_name: options.applicationName ?? 'ripresa-migrate' });
   const state: { saved?: Saved; asked: boolean } = { asked: false };

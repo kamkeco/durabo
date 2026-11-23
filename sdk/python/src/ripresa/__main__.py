@@ -66,6 +66,8 @@ def main(argv: list[str] | None = None) -> int:
     migrate.add_argument("--sql-dir", help="the install files (default: RIPRESA_SQL_DIR or the package's)")
     migrate.add_argument("--json", action="store_true", help="print the result or the error as one JSON object")
     args = parser.parse_args(given)
+    if args.command == "migrate" and args.dry_run and args.takeover:
+        parser.error("--dry-run with --takeover: a dry run changes nothing and ends no session")
     enable_logging()
     try:
         result = App(args.dsn, sql_dir=args.sql_dir).sync.migrate(

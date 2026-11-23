@@ -280,6 +280,9 @@ export const migrateCommand: CommandSpec<Ctx> = {
     const lockWaitMs = ctx.int('lock-wait-ms', 0, 3_600_000, 60_000);
     // A takeover waits for the session it ends, which a deadline of 0 leaves no time for.
     if (lockWaitMs === 0 && ctx.bool('takeover')) throw usage('--takeover needs time to end the session that holds the migration lock: --lock-wait-ms 0 leaves none', 'give --lock-wait-ms more than 0 (the default is 60000)');
+  // A takeover ends a session, an administrative action the engine audits; a dry run changes
+  // nothing, so it never ends one (re-review D2b-1): refused before connecting.
+  if (dryRun && ctx.bool('takeover')) throw usage('--dry-run with --takeover: a dry run changes nothing and ends no session', 'run the dry run without --takeover; to end a stuck session that holds the migration lock, run `ripresa migrate --takeover`');
           const backoffMs = backoffFromEnv();
       const onBehalfOf = defaultOnBehalfOf();
       if (onBehalfOf !== undefined && Buffer.byteLength(onBehalfOf) > 255) throw usage('RIPRESA_ON_BEHALF_OF (or the OS user name) must be at most 255 bytes: the audit names it for every migration action', 'set RIPRESA_ON_BEHALF_OF to who runs the migration, 1 to 255 bytes');

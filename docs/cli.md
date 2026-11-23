@@ -619,7 +619,9 @@ applied (`migrate_apply`), a `nontx` step started (`migrate_start`, its `attempt
 resumption), set back to run again (`migrate_reset`) and its cleanup (`migrate_cleanup`), a run's
 first committed chunk of a `batch` step (`migrate_batch`: a run killed after committing chunks keeps
 its author, and the run that resumes is audited too), and an error recorded (`migrate_fail`, with its
-SQLSTATE only). The `actor` is the login that connected (with `--role`, the member, not the owner);
+SQLSTATE only), and a takeover (`migrate_takeover`, naming the session it ends: its pid, login,
+application, start and state, and which lock it held), committed before that session is signalled.
+The `actor` is the login that connected (with `--role`, the member, not the owner);
 `on_behalf_of` is `RIPRESA_ON_BEHALF_OF`, else the operating system's user name (at most 255 bytes,
 else exit 2), which the CLI sets as the session's `ripresa.on_behalf_of` over any startup option. A
 step that fails leaves no row of its own. A dry run writes none: it tells the engine its transaction
@@ -697,7 +699,13 @@ who can end it, checks again about once a second for `--lock-wait-ms` (60 s by d
 own login role and set its role to the owner is ended by `migrate --takeover --role <owner>` run as
 that same login, which ends it as the login role ("held by your login role"). `--takeover` never ends
 another login's session: its own role, a superuser or a member of `pg_signal_backend` ends it, with
-the `pg_terminate_backend` the advice gives.
+the `pg_terminate_backend` the advice gives. Ending a session is audited before it happens: the
+engine's first answer to a takeover (`takeover`) writes a `migrate_takeover` row naming the session,
+which commits with that call, and signals nothing; `migrate` then asks again at once, and only that
+answer ends the session the committed row names (its pid and start time, so a pid reused by another
+session since is never ended; a session of your own login role, whose start the owner can't see, is
+ended only if it started before the takeover answer). `--dry-run` with `--takeover` is refused (exit 2) before connecting:
+a dry run changes nothing and ends no session.
 
 One deadline, `--lock-wait-ms` from the first try on a monotonic clock, bounds every call of the
 acquisition: each retry while the lock is held, the takeover's wait for the old session to end, and

@@ -275,13 +275,15 @@ class LockDeadline {
  * its answer, false or a warning included, proves nothing: the session is gone once
  * pg_stat_activity no longer shows it, looked for every 50 ms until the deadline.
  */
-async function endOwnSession(client: pg.Client, pid: number, deadline: LockDeadline, waitMs: number, target: Target): Promise<void> {
+async function endOwnSession(client: pg.Client, pid: number, before: string, deadline: LockDeadline, waitMs: number, target: Target): Promise<void> {
   const late = (): CliError => new CliError('held', `session ${pid} at ${target.description}, which holds the migration lock, didn't end within --lock-wait-ms (${waitMs} ms)`,
     `see why it doesn't end (pg_stat_activity shows session ${pid}'s state and wait event: a backend blocked in a program or a write ends once that returns), then run \`ripresa migrate --takeover\` again`);
   const role = ((await deadline.call(() => client.query<{ role: string }>('select current_user as role'), late)).rows[0] as { role: string }).role;
   await deadline.call(() => client.query('set role none'), late);
   try {
-    await deadline.call(() => client.query('select pg_terminate_backend(a.pid) from pg_stat_activity as a where a.pid = $1 and a.usename = session_user', [pid]), late);
+    // Only the session the takeover audited: one that started before its takeover answer (a pid
+    // another session reused since started after it; re-review D2b-1).
+    await deadline.call(() => client.query('select pg_terminate_backend(a.pid) from pg_stat_activity as a where a.pid = $1 and a.usename = session_user and a.backend_start < $2::timestamptz', [pid, before]), late);
     while ((await deadline.call(() => client.query('select 1 from pg_stat_activity where pid = $1', [pid]), late)).rows.length > 0) {
       await sleep(Math.min(50, deadline.left()));
     }
@@ -298,9 +300,11 @@ async function endOwnSession(client: pg.Client, pid: number, deadline: LockDeadl
 }
 
 interface LockRow {
-  readonly status: 'acquired' | 'held' | 'taken over' | 'held by your login role';
+  readonly status: 'acquired' | 'held' | 'takeover' | 'taken over' | 'held by your login role';
   readonly pid: number | null;
   readonly advice: string | null;
+  /** The call's statement_timestamp(), as text: a takeover answer's is when the engine audited it. */
+  readonly asked: string;
 }
 
 const HELD_FIX = 'run `ripresa migrate` again once that session is done; when it is a stuck client of the owner or of this login role, `ripresa migrate --takeover` ends it, and the message says who can end any other';
@@ -326,14 +330,29 @@ async function takeLock(client: pg.Client, target: Target, o: LoopOptions): Prom
           // E17 round 7: the engine's takeover answers held when the owner's session it asked to end is
       // still there about 1 s later; a session of this login it ended before is said too.
       : new CliError('held', `the migration lock at ${target.description} is held: ${last.advice}${ended === null || ended === last.pid ? '' : `; session ${ended}, which held it before, was ended`}`, HELD_FIX));
-  const ask = (): Promise<pg.QueryResult<LockRow>> => client.query<LockRow>('select status, pid, advice from ripresa.migrate_lock($1)', [o.takeover]);
+  const ask = (): Promise<pg.QueryResult<LockRow>> => client.query<LockRow>('select status, pid, advice, statement_timestamp()::text as asked from ripresa.migrate_lock($1)', [o.takeover]);
   try {
+    // Re-review D2b-1: each holder's takeover answer, when the engine audited it (migrate_takeover).
+    const audited = new Map<number, string>();
+    let again: number | null = null;
     for (;;) {
       const lock = (await (o.lockWaitMs === 0 ? ask() : deadline.call(ask, late))).rows[0] as LockRow;
+      if (lock.status === 'takeover') {
+        // The engine wrote the takeover's audit row in that call, which committed with it, and
+        // signalled nothing; the next call ends only a holder so audited. Asked again at once; the
+        // same answer twice in a row (its row not yet seen committed) waits 50 ms.
+        const pid = lock.pid as number;
+        if (again === pid) await sleep(Math.min(50, deadline.left()));
+        else if (!audited.has(pid)) o.log(`taking the migration lock over from session ${pid}: audited (migrate_takeover) before it is ended`);
+        if (!audited.has(pid)) audited.set(pid, lock.asked);
+        again = pid;
+        continue;
+      }
+      again = null;
       if (lock.status === 'held by your login role') {
         last = lock;
         o.log(`ending session ${lock.pid} of this login role, which holds the migration lock with its role set to the owner`);
-        await endOwnSession(client, lock.pid as number, deadline, o.lockWaitMs, target);
+        await endOwnSession(client, lock.pid as number, audited.get(lock.pid as number) ?? lock.asked, deadline, o.lockWaitMs, target);
         // That holder is gone: the next answer names the next one, if any.
         ended = lock.pid;
         last = undefined;
