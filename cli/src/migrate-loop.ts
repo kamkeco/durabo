@@ -447,7 +447,12 @@ export async function runLoop(client: pg.Client, target: Target, o: LoopOptions)
     throw error instanceof CliError ? error : lost(error, target);
   }
   const lock = await call('migrate_lock', target, () => takeLock(client, target, o));
-  if (o.dryRun) await call('BEGIN', target, () => client.query('begin'));
+  if (o.dryRun) {
+    await call('BEGIN', target, () => client.query('begin'));
+    // The engine audits no registration, adoption or replacement in a dry run's transaction, so
+    // the rolled-back run changes no sequence (contract, "The loop" and "The audit").
+    await call('BEGIN', target, () => client.query("select set_config('ripresa.migrate_dry_run', 'on', true)"));
+  }
   const adopt = await call('migrate_adopt', target, () => status(client, 'select ripresa.migrate_adopt($1::jsonb) as status', [o.bundle]));
   if (adopt === 'adopted') o.log('adopted the install as the bundle\'s base migration');
   const loaded = await call('migrate_load', target, async () => (await client.query<LoadRow>('select version, name, status from ripresa.migrate_load($1::jsonb)', [o.bundle])).rows);

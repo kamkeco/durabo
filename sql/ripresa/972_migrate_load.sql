@@ -81,6 +81,9 @@ begin
   where x.version = p_old.version;
   insert into ripresa.migration_replacements (version, old_checksum, new_checksum, replaced_at, replaced_steps)
   values (p_old.version, p_old.checksum, v_sum, clock_timestamp(), v_replaced);
+  -- Audited in migrate_load's transaction, unless a dry run's (migration_record_audit, 970).
+  perform ripresa.migration_record_audit('migrate_replace', jsonb_build_object(
+    'version', p_old.version, 'old_checksum', p_old.checksum, 'new_checksum', v_sum));
 end $$;
 
 -- Registers a bundle, {"format": 1, "migrations": [...]} (contract, "The bundle"), and returns each
@@ -154,6 +157,9 @@ begin
            e.value ->> 'cleanup_effect', e.value -> 'cleanup_if', e.value ->> 'message', e.value ->> 'locks',
            (e.value ->> 'lock_budget_ms')::int, (e.value ->> 'timeout_ms')::int, e.value -> 'estimate'
     from jsonb_array_elements(m -> 'steps') with ordinality as e (value, n);
+    -- Audited in this call's transaction, unless a dry run's (migration_record_audit, 970).
+    perform ripresa.migration_record_audit('migrate_register', jsonb_build_object(
+      'version', v_version, 'name', m ->> 'name', 'checksum', v_sum, 'steps', jsonb_array_length(m -> 'steps')));
     v_max := v_version;
     version := v_version; name := m ->> 'name'; status := 'registered';
     return next;

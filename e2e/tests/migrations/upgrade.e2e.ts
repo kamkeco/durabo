@@ -186,6 +186,56 @@ test.describe('E17: the upgrade CI job', () => {
     }
   });
 
+  test('a step that waits, fails with a serialization failure and then holds its lock past its budget fails the job: only the committed attempt\'s own waits are subtracted', { timeout: 300_000 }, async ({ procs }) => {
+    // The re-review's D2-2: the job counted only 55P03 and 40P01 as failed attempts that waited, so
+    // a first attempt that waited 175 ms and failed with 40001, then a retry holding its
+    // AccessExclusiveLock 400 ms without waiting, was a hold of about 243 ms under a 300 ms budget.
+    const key = 818900;
+    const result = await runUpgradeJob({
+      procs, from: 'HEAD', warmMs: 1_000, mixedMs: 1_000,
+      extra: [
+        { kind: 'tx', statement: 'create table ripresa.e17_side (id int); create sequence ripresa.e17_retry', locks: 'RowExclusiveLock', lock_budget_ms: 0, timeout_ms: 5_000 },
+        {
+          kind: 'tx',
+          statement: `do $$ begin if nextval('ripresa.e17_retry') = 1 then perform pg_advisory_xact_lock(${key}); raise exception 'e17 forced retry' using errcode = '40001'; end if; end $$; ` +
+            'alter table ripresa.e17_side add column late int; select pg_sleep(0.4)',
+          locks: 'AccessExclusiveLock',
+          lock_budget_ms: 300,
+          timeout_ms: 10_000,
+        },
+      ],
+      alongside: async (url, migrator) => {
+        const c = new pg.Client({ connectionString: url, application_name: 'e17-blocker' });
+        c.on('error', () => {});
+        await c.connect();
+        await c.query('select pg_advisory_lock($1)', [key]);
+        const released = (async () => {
+          try {
+            await waitUntil(async () => {
+              const ms = (await c.query<{ ms: number }>(
+                `select coalesce(max(1000 * extract(epoch from clock_timestamp() - l.waitstart)), 0)::float8 as ms
+                   from pg_catalog.pg_locks as l join pg_catalog.pg_stat_activity as a on a.pid = l.pid
+                  where a.datname = current_database() and a.application_name = $1 and l.locktype = 'advisory' and not l.granted`,
+                [migrator],
+              )).rows[0]!.ms;
+              return ms >= 175 ? true : undefined;
+            }, 'the first attempt waits 175 ms', { timeoutMs: 30_000, intervalMs: 5 });
+          } finally {
+            await c.query('select pg_advisory_unlock_all()').catch(() => {});
+            await c.end().catch(() => {});
+          }
+        })();
+        return () => released;
+      },
+    });
+    console.log(`upgrade job with a failed attempt's wait before a long hold: ${JSON.stringify(result.stats)}`);
+    const step = (result.stats.holds as { step: string; messageMs: number; waitMs: number; holdMs: number }[]).find((h) => h.step === '2.6')!;
+    expect(step.messageMs).toBeGreaterThanOrEqual(400);
+    expect(step.waitMs).toBeLessThan(100);
+    expect(step.holdMs).toBeGreaterThanOrEqual(400);
+    expect(result.failures.join('\n')).toMatch(/step 2\.6 held its AccessExclusiveLock for \d+ ms, past its lock budget of 300 ms/);
+  });
+
   test('a step whose result depends on the data an install holds fails the job: the upgraded schema differs from a fresh install plus the same migration', { timeout: 300_000 }, async ({ procs }) => {
     const { failures } = await runUpgradeJob({
       procs,

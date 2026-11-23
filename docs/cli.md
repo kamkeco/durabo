@@ -612,15 +612,20 @@ first. An install from before migrations is refused (exit 4) with how to adopt i
 sql/ripresa/970 to 974 on it once, as the owner, in one transaction.
 
 The engine audits each migration action it commits, in the action's own transaction (contract,
-"Upgrades and history (E17)", "The audit"): a step done (`migrate_step`), the migration applied
-(`migrate_apply`), a `nontx` step started (`migrate_start`, its `attempt` above 1 on a resumption)
-and its cleanup (`migrate_cleanup`), and an error recorded (`migrate_fail`, with its SQLSTATE only).
-The `actor` is the login that connected (with `--role`, the member, not the owner); `on_behalf_of`
-is `RIPRESA_ON_BEHALF_OF`, else the operating system's user name (at most 255 bytes, else exit 2),
-which the CLI sets as the session's `ripresa.on_behalf_of` over any startup option. A step that
-fails leaves no row of its own, and a dry run writes none. Nor does the install into a database
-without Ripresa: the role that ran it owns the engine it created, and every migration after the
-base is audited.
+"Upgrades and history (E17)", "The audit"): the install into a database without Ripresa
+(`migrate_install`), an install adopted as the base (`migrate_adopt`), a migration registered
+(`migrate_register`) or replaced (`migrate_replace`), a step done (`migrate_step`), the migration
+applied (`migrate_apply`), a `nontx` step started (`migrate_start`, its `attempt` above 1 on a
+resumption), set back to run again (`migrate_reset`) and its cleanup (`migrate_cleanup`), a run's
+first committed chunk of a `batch` step (`migrate_batch`: a run killed after committing chunks keeps
+its author, and the run that resumes is audited too), and an error recorded (`migrate_fail`, with its
+SQLSTATE only). The `actor` is the login that connected (with `--role`, the member, not the owner);
+`on_behalf_of` is `RIPRESA_ON_BEHALF_OF`, else the operating system's user name (at most 255 bytes,
+else exit 2), which the CLI sets as the session's `ripresa.on_behalf_of` over any startup option. A
+step that fails leaves no row of its own. A dry run writes none: it tells the engine its transaction
+is a dry run's (`ripresa.migrate_dry_run`), so it changes no row and no sequence. The engine ignores
+that setting when it comes from a startup option (`PGOPTIONS`, a pooler's options), so a real run is
+audited whatever the session was started with.
 
 It prints what happens as it happens: the migrations by status (`installed`, `adopted`, `applied`,
 `in progress`, `replaced`, `registered`, then `newer` for those the database has beyond the bundle),

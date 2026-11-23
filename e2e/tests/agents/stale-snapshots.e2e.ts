@@ -164,3 +164,23 @@ for (const level of LEVELS) {
     expect(await budget()).toEqual({ spent: 9, reserved: 0 });
   });
 }
+
+test('RFD1: at READ COMMITTED a repeated reservation answers exists and locks nothing; at REPEATABLE READ and SERIALIZABLE it locks its holds FOR SHARE', async ({ db }) => {
+  // FD-A's rule: READ COMMITTED takes no new lock. Its statement's snapshot comes after lock_lease's
+  // task-row lock, which a settle takes first, so a hold a settle deleted is invisible already.
+  const e = await Engine.open(db);
+  const id = await e.enqueue('q', 'job', {}, { budgets: [{ scope: 'task', unit: 'tokens', limit: 10 }] });
+  const l = await e.claimOne();
+  const reserve = (s: Engine) =>
+    s.one<{ status: string }>(`select * from ripresa_v1.budget_reserve($1, $2, $3, 0, '{"tokens": 9}')`, [id, l.epoch, l.lease_token]);
+  // The hold row's xmax, read in the repeating transaction: 0 unless a lock (or a delete) marked it.
+  const locked = async (s: Engine) =>
+    (await s.one<{ locked: boolean }>("select bool_or(h.xmax::text <> '0') as locked from ripresa.budget_holds as h where h.task_id = $1", [id])).locked;
+  expect((await reserve(e)).status).toBe('reserved');
+  for (const level of LEVELS) {
+    const a = await snapshotAt(db, level);
+    expect((await reserve(a)).status).toBe('exists');
+    expect({ level, locked: await locked(a) }).toEqual({ level, locked: level !== 'read committed' });
+    await a.query('rollback');
+  }
+});
