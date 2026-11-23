@@ -183,6 +183,18 @@ const DECISIONS: Decision[] = [
     fresh: '0', stale: '9',
   },
   {
+    fn: 'budget_reserve', from: "the seq's holds", change: 'settled away (RFD1)',
+    setup: async (e) => {
+      const c = await started(e, { budgets: BUDGET });
+      expect((await reserve(e, c, 0, 9)).status).toBe('reserved');
+      return c;
+    },
+    alter: (e, c) => settle(e, c, 0),
+    call: async (a, c) => (await reserve(a, c, 0, 9)).status,
+    observe: async (e, c) => String((await e.one<{ n: number }>('select reserved::int as n from ripresa.budgets where owner = $1', [c.id])).n),
+    fresh: '9', stale: '0',
+  },
+  {
     fn: 'budget_reserve', from: "a key budget's limit", change: 'lowered from 10 to 1',
     setup: async (e) => {
       await e.query(`select * from ripresa_v1.put_budget('k', 'tokens', '{"limit": 10}')`);
