@@ -42,6 +42,10 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 // second per queue printed (flow-ceiling:), nothing asserted but that demand lasted. A run below its
 // bound is the laptop's when the ceiling is below the rate (both queues) plus 20% (G1b brief).
 const CEILING = Number(process.env.RIPRESA_E2E_RATES_CEILING ?? 0);
+// RIPRESA_E2E_RATES_EXTRA=<rate> (with RIPRESA_E2E_HEAVY=1) adds that rate, burst the same, 8
+// workers: the largest rate the machine sustains with its margin, when 1,000 a second is past it.
+const EXTRA = Number(process.env.RIPRESA_E2E_RATES_EXTRA ?? 0);
+const SETUP_BATCH = 1_000;
 
 interface Shape { rate: number; burst: number; workers: number; seconds: number; backlog?: 'held' | 'ready'; ceiling?: boolean }
 
@@ -53,6 +57,7 @@ const SHAPES: Shape[] = [
     { rate: 1000, burst: 1000, workers: 8, seconds: HEAVY_S },
     { rate: 200, burst: 200, workers: 32, seconds: HEAVY_S },
   ] : []),
+  ...(HEAVY && EXTRA > 0 ? [{ rate: EXTRA, burst: EXTRA, workers: 8, seconds: HEAVY_S }] : []),
   ...(HEAVY && CEILING > 0 ? [{ rate: 1000, burst: 1000, workers: CEILING, seconds: HEAVY_S, backlog: 'ready' as const, ceiling: true }] : []),
 ];
 
@@ -77,23 +82,41 @@ async function enqueue(e: Engine, queue: string, key: string | null, n: number):
  */
 async function holdFromTheStart(e: Engine, queue: string, key: string | null, burst: number): Promise<void> {
   const claimed: Array<{ task_id: string; epoch: string; lease_token: string }> = [];
-  await enqueue(e, queue, key, 2 * burst + BATCH);
+  await enqueue(e, queue, key, 2 * burst + SETUP_BATCH);
   // Until the bucket holds tasks. Tasks still ready then are ahead of the backlog in claim order and
   // part of the demand. Waiting also for no ready task it didn't admit raced the refill at 1,000 a
   // second once admitted tasks kept their place (G1b): a claim that fills up with them parks none.
+  // Claims of 1,000 a round: one of 100 with a count after it didn't outpace a refill of 1,000 a
+  // second on a loaded machine (heavy-1000b: held 0, ready 100 after 1,000 rounds).
   let done = false;
   let n = { held: 0, ready: 0 };
   for (let round = 0; round < 1_000 && !done; round++) {
     claimed.push(...await e.query<{ task_id: string; epoch: string; lease_token: string }>(
       'select task_id, epoch, lease_token from ripresa_v1.claim($1, $2, $3, $4, 600000) where task_id is not null',
-      [SETUP_WORKER, queue, CAPS, BATCH]));
+      [SETUP_WORKER, queue, CAPS, SETUP_BATCH]));
     n = await e.one<{ held: number; ready: number }>(
       `select count(*) filter (where state = 'held')::int as held, count(*) filter (where state = 'ready')::int as ready
        from ripresa.tasks where queue = $1 and state in ('held', 'ready')`, [queue]);
     done = n.held > 0;
-    if (!done && n.ready < BATCH) await enqueue(e, queue, key, 2 * burst);
+    if (!done && n.ready < SETUP_BATCH) await enqueue(e, queue, key, 2 * burst + SETUP_BATCH);
   }
-  if (!done) throw new Error(`${queue}: the setup claims left no task held (last: ${JSON.stringify(n)})`);
+  if (!done) {
+    const tasks = await e.query(
+      `select state, rate_admitted, held_by::text, run_at <= ripresa.fence_now() as due, count(*)::int as n,
+              min(run_at)::text as min_run_at, max(entered_by) as entered_by
+       from ripresa.tasks where queue = $1 and state in ('ready', 'held', 'running') group by 1, 2, 3, 4`, [queue]);
+    const shards = await e.query(
+      `select id::text, shard, (tat - ripresa.flow_rate_us(ripresa.fence_now()))::bigint as tat_ahead_us, held_due::text
+       from ripresa.flow_rates where queue = $1 order by shard`, [queue]);
+    const probe = await e.query(
+      `select count(*)::int as rows, count(task_id)::int as tasks
+       from ripresa_v1.claim($1, $2, $3, $4, 600000)`, [SETUP_WORKER, queue, CAPS, BATCH]);
+    const others = await e.query(
+      `select pid, state, left(query, 120) as query from pg_stat_activity
+       where datname = current_database() and pid <> pg_backend_pid() and state <> 'idle'`);
+    throw new Error(`${queue}: the setup claims left no task held (last: ${JSON.stringify(n)}; tasks ${JSON.stringify(tasks)}; `
+      + `shards ${JSON.stringify(shards)}; a claim now ${JSON.stringify(probe)}; other sessions ${JSON.stringify(others)})`);
+  }
   for (let i = 0; i < claimed.length; i += 1_000) {
     const part = claimed.slice(i, i + 1_000);
     await e.query(

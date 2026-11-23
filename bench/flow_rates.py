@@ -76,9 +76,11 @@ def hold_from_the_start(url: str, queue: str, burst: int) -> None:
     conn = connect(url)
     worker = str(uuid.uuid4())
     claimed: list[tuple] = []
-    enqueue_backlog(url, queue, 2 * burst + BATCH, conns=1, options=options(queue))
+    # Claims of 1,000 a round: 100 didn't outpace a refill of 1,000 a second on a loaded machine.
+    setup_batch = 1_000
+    enqueue_backlog(url, queue, 2 * burst + setup_batch, conns=1, options=options(queue))
     for _ in range(1_000):
-        claimed.extend(conn.execute(CLAIM, (worker, queue, CAPS, BATCH, LEASE_MS)).fetchall())
+        claimed.extend(conn.execute(CLAIM, (worker, queue, CAPS, setup_batch, LEASE_MS)).fetchall())
         held, ready = conn.execute(
             """select count(*) filter (where state = 'held'), count(*) filter (where state = 'ready')
                from ripresa.tasks where queue = %s and state in ('held', 'ready')""",
@@ -86,8 +88,8 @@ def hold_from_the_start(url: str, queue: str, burst: int) -> None:
         ).fetchone()
         if held > 0:
             break
-        if ready < BATCH:
-            enqueue_backlog(url, queue, 2 * burst, conns=1, options=options(queue))
+        if ready < setup_batch:
+            enqueue_backlog(url, queue, 2 * burst + setup_batch, conns=1, options=options(queue))
     else:
         raise RuntimeError(f"{queue}: the setup claims left no task held")
     for i in range(0, len(claimed), 1_000):
