@@ -133,6 +133,15 @@ async function outcome(e: Engine, queue: string, s: Shape, after: string): Promi
   };
 }
 
+/** Per queue: the samples' count, p10, p50 and p90, and how many sat at `edge` (empty, or the burst). */
+function spread(by: Record<string, number[]>, edge: () => number): Record<string, Record<string, number>> {
+  return Object.fromEntries(Object.entries(by).map(([k, v]) => {
+    const xs = [...v].sort((a, b) => a - b);
+    const at = (p: number) => xs[Math.min(xs.length - 1, Math.floor(p * xs.length))] ?? 0;
+    return [k, { samples: xs.length, p10: at(0.1), p50: at(0.5), p90: at(0.9), at_edge: xs.filter((x) => x === edge()).length }];
+  }));
+}
+
 for (const s of SHAPES) {
   const backlog = Math.ceil((s.ceiling ? 5 : 1.5) * s.seconds * s.rate);
   const title = s.ceiling
@@ -180,6 +189,12 @@ for (const s of SHAPES) {
     })().catch((error: unknown) => { failures.push(`enqueue: ${String(error)}`); });
     // Until both queues' first starts by a worker are S seconds and a little ago, on the database clock.
     let first: number | null = null;
+    // Once a second, each queue's pool: the tasks its bucket admitted that no claim has taken yet (to
+    // 2,000). Near the burst throughout, the workers can't keep up with what the bucket admits (the
+    // machine's bound); often empty with starts short, the admission is (the engine's).
+    // And its bucket's tokens: at the burst, the bucket is losing what it refills.
+    const pool: Record<string, number[]> = Object.fromEntries(QUEUES.map((q) => [q.queue, []]));
+    const tokens: Record<string, number[]> = {};
     for (;;) {
       const gone = workers.find((w) => !w.running);
       if (gone !== undefined) failures.push(`${gone.name} ${gone.status()}:\n${gone.tail()}`);
@@ -190,6 +205,19 @@ for (const s of SHAPES) {
                    where t.queue = q.name and a.started_at > $2::timestamptz) as f
            from unnest($1::text[]) as q (name)) as x`, [QUEUES.map((q) => q.queue), after])).f;
       if (first !== null) {
+        for (const q of QUEUES.filter(() => !s.ceiling)) {
+          const r = await e.one<{ n: number; tokens: number }>(
+            `select (select count(*)::int from (select 1 from ripresa.tasks
+                     where queue = $1 and state = 'ready' and rate_admitted limit 2000) as x) as n,
+                    (select coalesce((ripresa.flow_rate_state(q.name, coalesce($2, ''),
+                       case when $2::text is null then q.rate_limit else q.rate_limit_per_key end,
+                       case when $2::text is null then q.rate_interval_ms else q.rate_interval_ms_per_key end,
+                       case when $2::text is null then q.rate_burst else q.rate_burst_per_key end,
+                       ripresa.fence_now())).tokens::int, -1)
+                     from ripresa.queues as q where q.name = $1) as tokens`, [q.queue, q.key]);
+          pool[q.queue]?.push(r.n);
+          (tokens[q.queue] ??= []).push(r.tokens);
+        }
         const { now } = await e.one<{ now: number }>('select extract(epoch from clock_timestamp())::float8 as now');
         if (now >= first + s.seconds + 1.5) break;
       }
@@ -205,7 +233,8 @@ for (const s of SHAPES) {
     const outcomes = [];
     for (const q of QUEUES) outcomes.push(await outcome(e, q.queue, s, after));
     console.log(`${s.ceiling ? 'flow-ceiling' : 'rates-heavy'}: ${JSON.stringify({ ...s, backlog, batch: BATCH, enqueued_per_s: ENQUEUED_PER_S, outcomes,
-      total_per_s: outcomes.reduce((a, o) => a + o.achieved_per_s, 0) })}`);
+      total_per_s: outcomes.reduce((a, o) => a + o.achieved_per_s, 0),
+      pool: spread(pool, () => 0), tokens: spread(tokens, () => s.burst) })}`);
     if (s.ceiling) {
       for (const o of outcomes) expect(o.left, `${o.queue}: demand lasted`).toBeGreaterThan(0);
     }
