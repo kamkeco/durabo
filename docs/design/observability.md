@@ -992,7 +992,9 @@ that are draining (`workers.draining`, as `ready_versions` already excludes them
 | | `ready.next` | nothing is ahead of it: the next claim of a serving worker takes it | `live_workers`, `waiting_ms` since `run_at`, `entered_by` (released, retried at once, woken, admitted, resumed, promoted) |
 | `held` | `held.past_deadline` | its start or total deadline has passed | `deadline`, `at`, the `deadlines` job's lag |
 | | `held.concurrency` | its limit exists (`task_detail`'s `flow`) | `limit` (`queue` or `key`), `key`, `max_running`, `in_use`, `owed`, `held` (each counted to its cap) |
-| | `held.limit_removed` | its limit was removed | `waiting_ms` since `entered_at` (the `flow` job has no due head to probe) |
+| | `held.rate_limit` | `held_by` names a rate bucket whose rate is set (E09, contract "Rate limits"): it waits for a token | `limit` (`queue` or `key`), `key`, `rate_limit`, `rate_interval_ms`, `rate_burst` (as a claim reads them: 1,000 ms and the limit by default), `tokens` now, `next_token_at` (null with a token now); `next.at` the bucket's next admission (`held_due`), else its next token |
+| | `held.rate_removed` | `held_by` names a bucket whose rate was removed: the `flow` job retires it and releases the task | `limit`, `key`, `waiting_ms` since `entered_at` |
+| | `held.limit_removed` | `held_by` names neither a slot limit nor a bucket: its concurrency limit was removed (the message says so while `flow_removed` remembers it), or a retired bucket's late hold | `waiting_ms` since `entered_at` (the `flow` job has no due head to probe) |
 | `running` | `running.lease_expired` | its lease has expired on the database clock | `worker_id`, `expired_at`, `will`: what `tick` will do (`cancel`, `fail` past its total deadline or when the recovery retry would fall at or after it, `recover`: a loss charged, the recovery backoff, or `quarantine`: the loss that exhausts `max_losses`), `losses`, `max_losses`, the `running` job's lag |
 | | `running.cancel_due` | its pending cancellation's one lease has passed: `tick` enforces it | `requested_at`, `enforced_at` |
 | | `running.past_deadline` | its total, run or progress deadline has passed, in that order, and `tick` hasn't failed it yet | `deadline`, `at`, the `running` job's lag |
@@ -1049,8 +1051,10 @@ why:
   the checkpoint count, and a non-held task's limit counts, tell no reason. The current attempt is
   `_attempts`' newest when its epoch is the task's; its `operation` (for `cancelled.enforced`) is
   one probe of `attempts`' primary key. Measured on the large database (the budget test: 1,000
-  registrations, 1,001 tasks ahead, 1,001 open children, 1,001 held, 1,001 running): 2,004 entries
-  for `ready.behind`, 1,005 for `waiting.children` and `held.concurrency`, 2,006 for
+  registrations, 1,001 tasks ahead, 1,001 open children, 1,001 held, 1,001 held by a rate, 1,001
+  running): 2,004 entries for `ready.behind`, 1,005 for `waiting.children` and `held.concurrency`,
+  1,006 for `held.rate_limit` (G1, 2026-11-23: shard 0, the queue's row, the shard, the held
+  tasks), 2,006 for
   `running.past_deadline`, with stale and fresh statistics alike; at most about 4,100 in all.
 - *The job's due head.* `running`'s probe reads the running set to 1,000 tasks (`capped` beyond),
   not `maintenance_lag()`'s quarter of the budget, to stay well within it beside the rest; the

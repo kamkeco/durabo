@@ -99,6 +99,8 @@ Reasons, with the facts each names (from the code; a helper's facts as that help
 | `ready.next` | `entered_by`, `live_workers`, `waiting_ms` |
 | `held.past_deadline` | `at`, `deadline`, `lag` |
 | `held.concurrency` | `held`, `in_use`, `key`, `limit`, `max_running`, `owed` |
+| `held.rate_limit` | `held`, `key`, `limit`, `next_token_at`, `rate_burst`, `rate_interval_ms`, `rate_limit`, `tokens` |
+| `held.rate_removed` | `key`, `limit`, `waiting_ms` |
 | `held.limit_removed` | `waiting_ms` |
 | `running.lease_expired` | `expired_at`, `lag`, `losses`, `max_losses`, `will`, `worker_id` |
 | `running.cancel_due` | `enforced_at`, `requested_at` |

@@ -172,6 +172,61 @@ begin
   return null;
 end $$;
 
+-- The rate bucket a held task's held_by names (E09, contract "Rate limits"; a bucket's id is from
+-- flow_keys' sequence, never a flow_keys row: 780_flow_rates.sql), or no row when it names none:
+-- o_limit 'queue' (its own bucket, key '') or 'key', o_key the key or NULL, o_named whether the
+-- queue's settings still set its rate (false: removed, the bucket waiting for the flow job to
+-- retire it and release its tasks), and for a named one its settings as a claim reads them (interval
+-- 1,000 ms and burst the limit by default), its tokens now and when the first shard without one
+-- gets one (flow_rate_state; NULL with a token now), o_due shard 0's held_due (when the flow job's
+-- next admission of its held tasks is due) and its held tasks read to 1,001. Shard 0 by
+-- (id, shard), the queue's row, at most 8 shards by the primary key and the held tasks: at most
+-- 1,011 entries.
+create function ripresa.explain_rate(p_held_by bigint, p_now timestamptz,
+  out o_limit text, out o_key text, out o_named boolean, out o_rate_limit int, out o_interval_ms int,
+  out o_burst int, out o_tokens int, out o_next timestamptz, out o_due timestamptz, out o_held bigint)
+returns setof record
+language plpgsql stable
+set jit = off
+set enable_seqscan = off
+set enable_bitmapscan = off
+set enable_sort = off
+set enable_incremental_sort = off
+set plan_cache_mode = force_generic_plan
+as $$
+declare
+  b record;
+  q ripresa.queues;
+begin
+  select r.queue, r.key, r.held_due into b from ripresa.flow_rates as r where r.id = p_held_by and r.shard = 0;
+  if not found then
+    return;
+  end if;
+  o_limit := case when b.key = '' then 'queue' else 'key' end;
+  o_key := nullif(b.key, '');
+  select * into q from ripresa.queues as x where x.name = b.queue;
+  if b.key = '' then
+    o_rate_limit := q.rate_limit;
+    o_interval_ms := q.rate_interval_ms;
+    o_burst := q.rate_burst;
+  else
+    o_rate_limit := q.rate_limit_per_key;
+    o_interval_ms := q.rate_interval_ms_per_key;
+    o_burst := q.rate_burst_per_key;
+  end if;
+  o_named := o_rate_limit is not null;
+  if o_named then
+    o_interval_ms := coalesce(o_interval_ms, 1000);
+    o_burst := coalesce(o_burst, o_rate_limit);
+    select s.tokens, s.next_token_at into o_tokens, o_next
+    from ripresa.flow_rate_state(b.queue, b.key, o_rate_limit, o_interval_ms, o_burst, p_now) as s;
+    o_due := b.held_due;
+    select count(*) into o_held from (
+      select 1 from ripresa.tasks as h where h.state = 'held' and h.held_by = p_held_by limit 1001) as x;
+  end if;
+  return next;
+end $$;
+
 -- The live, non-draining registrations of a queue among the first 1,000 live ones in workers_seen
 -- (newest heartbeat first): {"scanned" (entries read), "live_workers" (of the queue, not
 -- draining), "serving" (of those, registering (task, version)), "versions" (the versions of the
@@ -242,8 +297,9 @@ $$;
 -- versioning policy doesn't cover. An observer's read (960_roles.sql). Every probe is bounded: at
 -- most about 4,100 entries, a few dozen in practice, within ripresa.cli_scan_rows().
 --
--- Places left for later reasons: the rate build (R3) adds held tasks' rate reasons in held's
--- branch, and E22's engine its own waits in waiting's, each before the reasons that follow them.
+-- A place left for later reasons: E22's engine adds its own waits in waiting's branch, before the
+-- reasons that follow them. A held task's rate reasons (held.rate_limit, held.rate_removed: the
+-- 1.0 re-audit's G1) read its bucket through explain_rate.
 create function ripresa_v1.explain(p_task_id uuid)
 returns jsonb
 language plpgsql stable security definer
@@ -278,6 +334,7 @@ declare
   v_word text;
   v_h record;
   v_t ripresa.tasks;
+  v_rate record;
   v_bucket bigint := 0;
   v_from bigint;
 begin
@@ -444,9 +501,13 @@ begin
       v_facts := jsonb_build_object('deadline', v_dl, 'at', ripresa.iso(v_dl_at), 'lag', ripresa.explain_lag('deadlines', v_now));
       v_at := v_dl_at; v_what := 'fail'; v_actions := array['run_tick', 'cancel'];
       v_msg := format('Its %s deadline passed at %s: tick''s deadlines job fails it.', v_dl, ripresa.iso(v_dl_at));
-    -- The rate build (R3): a held task's rate-limit reasons go here, before held.concurrency.
     else
+      -- held_by names a slot limit (flow_keys) or a rate bucket (flow_rates), never both (one
+      -- sequence), or nothing any more: a removed limit's id, or a retired bucket's late hold.
       v_x := ripresa.cli_detail_flow(r.state, r.held_by);
+      if v_x is null then
+        select * into v_rate from ripresa.explain_rate(r.held_by, v_now);
+      end if;
       if v_x is not null then
         v_reason := 'held.concurrency';
         v_facts := jsonb_build_object('limit', v_x -> 'limit', 'key', v_x -> 'key', 'max_running', v_x -> 'max_running',
@@ -454,11 +515,31 @@ begin
         v_what := 'admit'; v_actions := array['raise_limit', 'cancel'];
         v_msg := format('It waits for a slot of its %s''s concurrency limit (%s): the next slot freed admits it.',
           v_x ->> 'limit', v_x ->> 'max_running');
+      elsif v_rate.o_named then
+        -- Admitted by tick's flow job when its bucket's next admission is due (held_due), else by the
+        -- next token's time; a claim of the queue admits due buckets too (780_flow_rates.sql).
+        v_reason := 'held.rate_limit';
+        v_facts := jsonb_build_object('limit', v_rate.o_limit, 'key', v_rate.o_key, 'rate_limit', v_rate.o_rate_limit,
+          'rate_interval_ms', v_rate.o_interval_ms, 'rate_burst', v_rate.o_burst, 'tokens', v_rate.o_tokens,
+          'next_token_at', ripresa.iso(v_rate.o_next), 'held', ripresa.cli_bounded(v_rate.o_held));
+        v_at := coalesce(v_rate.o_due, v_rate.o_next); v_what := 'admit'; v_actions := array['raise_limit', 'cancel'];
+        v_msg := format('It waits for a token of its %s''s rate limit (%s per %s ms, burst %s): %s.',
+          v_rate.o_limit, v_rate.o_rate_limit, v_rate.o_interval_ms, v_rate.o_burst,
+          case when v_at is null then 'tick''s flow job admits it when a token is free'
+               else 'tick''s flow job admits it at ' || ripresa.iso(v_at) end);
+      elsif v_rate.o_limit is not null then
+        v_reason := 'held.rate_removed';
+        v_facts := jsonb_build_object('limit', v_rate.o_limit, 'key', v_rate.o_key,
+          'waiting_ms', greatest(0, ripresa.ms_between(r.entered_at, v_now)));
+        v_what := 'admit'; v_actions := array['run_tick'];
+        v_msg := format('The rate limit of its %s it waits for was removed: tick''s flow job releases it.', v_rate.o_limit);
       else
         v_reason := 'held.limit_removed';
         v_facts := jsonb_build_object('waiting_ms', greatest(0, ripresa.ms_between(r.entered_at, v_now)));
         v_what := 'admit'; v_actions := array['run_tick'];
-        v_msg := 'The concurrency limit it waits for was removed: tick''s flow job admits it.';
+        v_msg := case when exists (select 1 from ripresa.flow_removed as x where x.key_id = r.held_by)
+          then 'The concurrency limit it waits for was removed: tick''s flow job admits it.'
+          else 'The limit it waits for, a concurrency limit or a rate, was removed: tick''s flow job admits it.' end;
       end if;
     end if;
 

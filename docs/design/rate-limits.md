@@ -956,7 +956,9 @@ bucket's witness rule is `FlowRates`').
   not by keys).
 - **`explain(task)`** for a task held by a bucket: `held by key K's rate limit: N per I ms, burst B,
   next token at T` (the queue's own: `held by queue Q's rate limit`), from `next_token_at`; for an
-  admitted one, `admitted by key K's rate limit at T, waiting for a claim`.
+  admitted one, `admitted by key K's rate limit at T, waiting for a claim`. Built in 1.0 (G1) as
+  `held.rate_limit` and `held.rate_removed` (observability 2.5, `910_explain.sql`'s `explain_rate`);
+  an admitted task is `ready` and explained by the ready reasons.
 
 ## 9. The SDKs and the CLI
 
