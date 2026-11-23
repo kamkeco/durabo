@@ -285,5 +285,19 @@ test.describe('budgets', () => {
     for (let i = 0; i < 4 && (await state()) === 'sealed'; i++) await tick(e);
     expect(['retiring', 'detached']).toContain(await state());
   });
+
+  // G4b's generator (generative-families.e2e.ts) met this 22023, which the contract's row of
+  // budget_reserve left out: a repeat at a seq whose reservation holds other amounts.
+  test('a repeat at a seq holding another reservation raises 22023 naming amounts and changes nothing; the same amounts are exists', async ({ db }) => {
+    const e = await Engine.open(db);
+    const l = await withBudgets(e, [{ scope: 'task', unit: 'tokens', limit: 100 }, { scope: 'task', unit: 'model_calls', limit: 5 }]);
+    expect(await reserve(e, l, 0, { tokens: 10, model_calls: 1 })).toMatchObject({ status: 'reserved' });
+    for (const amounts of [{ tokens: 11, model_calls: 1 }, { tokens: 10 }, { tokens: 10, model_calls: 2 }]) {
+      const err = await sqlError(reserve(e, l, 0, amounts));
+      expect([amounts, err?.code, err?.message]).toEqual([amounts, '22023', expect.stringMatching(/^amounts: seq 0 already holds another reservation/)]);
+    }
+    expect((await owned(e, l.task_id)).map((b) => [b.unit, b.reserved])).toEqual([['model_calls', 1], ['tokens', 10]]);
+    expect(await reserve(e, l, 0, { tokens: 10, model_calls: 1 })).toMatchObject({ status: 'exists' });
+  });
 });
 
