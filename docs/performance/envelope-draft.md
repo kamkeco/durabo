@@ -448,7 +448,19 @@ burst; no held task without a due time at the end.
 | 200 a second, 32 workers, 600 s | 3886344b | 118,032 / 117,227 | 196.72 / 195.38 | 337 / 368 (400) | short by 1.6% / 2.3%, once |
 | the same, rerun | 3886344b | 119,944 / 119,672 | 199.91 / 199.45 | 373 / 352 (400) | holds: the first run was a flake |
 | 1,000 a second, burst 1,000 (8 shards), 8 workers, 600 s | b9e222cd | 404,714 / 420,592 | 674.52 / 700.99 | 1,373 / 1,300 (2,000) | short |
+| the same, after G1b | e619337e | 434,542 / 445,695 | 724.24 / 742.83 | 1,266 / 1,326 (2,000) | short: the laptop's (below) |
 | no rate, the same 8 workers and queues, 60 s (the ceiling) | 3886344b | 71,946 / 73,995 | 1,199 / 1,233 | | 2,432 a second together |
+
+1,000 a second on two queues asks 2,000 starts a second of the same 8 workers. Their ceiling with no
+rate is 2,432, at the 20% margin (2,400) rather than well above it, and a rate-limited start costs
+them more than a plain one (a shard's take and update per start, and the held-to-ready write of its
+admission): 1,467 starts a second over 600 s (1,724 over a 31 s run). The run's once-a-second samples
+put the bound on the claims, not on the engine's admission: the bucket had 593 / 547 admitted tasks
+waiting for a claim at the median (354 / 286 at p10) and was at its burst in 3 of 598 seconds. So the
+shortfall is this laptop's: its ceiling for rate-limited work is about 1,400 to 1,700 starts a second
+over both queues, and the largest rate it sustains with a 20% margin is about 570 a queue. The
+reference environment repeats 1,000 a second; whether a rate-limited start can cost less is a
+performance question for it, not a correctness one.
 
 The 32-worker shortfall didn't repeat on the same engine; the rerun's once-a-second samples show the
 admitted pool empty in 98% of seconds (claims take what is admitted at once) and the key's bucket at
