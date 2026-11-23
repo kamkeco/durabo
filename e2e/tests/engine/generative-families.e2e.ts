@@ -1090,6 +1090,7 @@ test('seeded: every family whose accepted inputs feed a claim, a transition or t
   // time passes until everything due by 2200 has finished, each wait answered (a message on its topic,
   // an approval's decision) and each task completing with its payload after an SDK's decode and encode.
   step = steps;
+  const { fired } = await e.one<{ fired: string }>('select coalesce(sum(fired), 0)::text as fired from ripresa_v1.schedules()');
   for (const name of SCHEDULES) await e.query('select ripresa_v1.delete_schedule($1)', [name]);
   for (const d of drained) {
     const [q, t, v] = d.split('/');
@@ -1175,7 +1176,7 @@ test('seeded: every family whose accepted inputs feed a claim, a transition or t
     health: { maintenance_errors: '0', lease_mismatches: '0', stray_leases: '0', attempt_mismatches: '0', open_waits: '0', reserved_budgets: '0' },
   });
   const states = await e.query<{ state: string; n: string }>('select state, count(*) as n from ripresa_test.tasks group by state order by state');
-  console.log(`generative families run ${seed}: calls ${JSON.stringify(tally)}; tasks ${JSON.stringify(states)}`);
+  console.log(`generative families run ${seed}: calls ${JSON.stringify(tally)}; tasks ${JSON.stringify(states)}; occurrences fired by the schedules left ${fired}`);
   // Not vacuous: every family was accepted at least once.
   for (const name of [
     'enqueue', 'put_queue', 'claim', 'complete', 'spawn', 'send', 'receive', 'patched', 'log_append', 'stream_append',
