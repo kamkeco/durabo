@@ -523,7 +523,11 @@ async function run(client: pg.Client, options: MigrateOptions, owned: boolean, s
   await hook('lock', client);
   state.asked = true;
   await call('migrate_lock', () => takeLock(client, options, log));
-  if (options.dryRun) await client.query('begin');
+  if (options.dryRun) {
+    await client.query('begin');
+    // A dry run's transaction, which the engine audits nothing in (contract, "The loop").
+    await client.query("select set_config('ripresa.migrate_dry_run', 'on', true)");
+  }
   await hook('adopt', client);
   const adopt = await call('migrate_adopt', () => status(client, 'select ripresa.migrate_adopt($1::jsonb) as status', [options.bundle]));
   if (adopt === 'adopted') log('adopted the install as the bundle\'s base migration');

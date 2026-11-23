@@ -279,19 +279,27 @@ begin
     return;
   end if;
   -- A repeat: this seq's holds of this epoch, by unit (a later statement under the row lock), read
-  -- FOR SHARE (contract section 3, "Snapshots"; FD-A's re-review, RFD1). A hold inserted after a
-  -- REPEATABLE READ or SERIALIZABLE snapshot wrote the task row lock_lease just locked (below), and
-  -- one an attempt's end removed did too (the trigger runs on the row's own update); a hold a
-  -- budget_settle deleted after the snapshot is still visible to it, and locking it raises 40001
-  -- (concurrent delete) instead of answering exists with nothing held. The settle doesn't write the
-  -- task row for this, which would cost every settle a row update: the lock costs only a repeat,
-  -- which meets the rows; the first call finds none. It waits for no one a lease holder doesn't
-  -- already wait for: whatever deletes holds holds the task row lock_lease took first.
-  v_held := (select jsonb_object_agg(x.unit, h.amount)
-             from (select y.budget_id, y.amount from ripresa.budget_holds as y
-                   where y.task_id = p_task_id and y.seq = p_seq and y.epoch = p_epoch
-                   for share) as h
-             join ripresa.budgets as x on x.id = h.budget_id);
+  -- FOR SHARE at REPEATABLE READ and SERIALIZABLE (contract section 3, "Snapshots"; FD-A's
+  -- re-review, RFD1). A hold inserted after such a snapshot wrote the task row lock_lease just
+  -- locked (below), and one an attempt's end removed did too (the trigger runs on the row's own
+  -- update); a hold a budget_settle deleted after the snapshot is still visible to it, and locking it
+  -- raises 40001 (concurrent delete) instead of answering exists with nothing held. The settle
+  -- doesn't write the task row for this, which would cost every settle a row update: the lock costs
+  -- only a repeat, which meets the rows; the first call finds none. It waits for no one a lease
+  -- holder doesn't already wait for: whatever deletes holds holds the task row lock_lease took
+  -- first. At READ COMMITTED this statement's snapshot comes after that lock, so a hold a settle
+  -- deleted is invisible already, and it locks nothing new (as ripresa.queue_fresh decides).
+  if current_setting('transaction_isolation') in ('read committed', 'read uncommitted') then
+    v_held := (select jsonb_object_agg(x.unit, y.amount)
+               from ripresa.budget_holds as y join ripresa.budgets as x on x.id = y.budget_id
+               where y.task_id = p_task_id and y.seq = p_seq and y.epoch = p_epoch);
+  else
+    v_held := (select jsonb_object_agg(x.unit, h.amount)
+               from (select y.budget_id, y.amount from ripresa.budget_holds as y
+                     where y.task_id = p_task_id and y.seq = p_seq and y.epoch = p_epoch
+                     for share) as h
+               join ripresa.budgets as x on x.id = h.budget_id);
+  end if;
   if v_held is not null then
     if exists (select 1 from jsonb_each(v_held) as e where (p_amounts ->> e.key)::bigint is distinct from (e.value)::bigint) then
       perform ripresa.invalid('amounts', format('seq %s already holds another reservation', p_seq));

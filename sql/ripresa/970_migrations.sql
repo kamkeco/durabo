@@ -64,6 +64,28 @@ begin
   end if;
 end $$;
 
+-- Audits a record committed outside any step (re-review D2-1): an adoption (migrate_adopt), a
+-- registration and a replacement (migrate_load), one ripresa.audit row in the call's own
+-- transaction, naming the login (session_user) and the session's ripresa.on_behalf_of, as every
+-- migration action is (migration_audit, 973). Unless the transaction is a dry run's: a dry run sets
+-- ripresa.migrate_dry_run to on with set_config(..., true) right after its BEGIN and rolls the
+-- transaction back (contract, "The loop"), and a row there would still advance the audit's identity,
+-- so the dry run would change a sequence. The setting is the client's word that it rolls back, as
+-- every other call of the loop takes the client's word for its own transaction boundaries; a client
+-- that set it and committed would leave its records unaudited, which only the owner can do, and the
+-- owner can write the audit too. A session's own value never counts: migrate_lock (971), call 2,
+-- clears it at session level, so a startup option (a leftover PGOPTIONS, a pooler's options) can't
+-- silence a real run's audit (FD2c); only the transaction-local value set after call 2 does.
+create function ripresa.migration_record_audit(p_action text, p_details jsonb) returns void
+language plpgsql volatile
+set search_path = pg_catalog, pg_temp
+as $$
+begin
+  if current_setting('ripresa.migrate_dry_run', true) is distinct from 'on' then
+    perform ripresa.audit(p_action, null, null, p_details);
+  end if;
+end $$;
+
 -- One row per migration this database has: recorded by the install that created it (install),
 -- by migrate_adopt for an install from before E17 (adopt), or registered from a bundle (load).
 create table ripresa.migrations (

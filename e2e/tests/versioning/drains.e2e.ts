@@ -81,6 +81,23 @@ test.describe('a drained version takes no new task (RP004), whichever way it wou
     expect(await spawn(e, l, 1, 'b', 'child', {}, { handler_version: 2 })).toMatchObject({ status: 'stored', created: true });
   });
 
+  // G4b's generator (generative-families.e2e.ts, seeds 11 and 14) met rerun's RP004, which the
+  // contract's list of what a drain refuses left out.
+  test('rerun of a finished task of it refuses it, writing nothing; undrained, the task reruns', async ({ db }) => {
+    const e = await Engine.open(db);
+    const done = await e.enqueue('q', 'job', {});
+    const [l] = (await claimed(e, 'q', [done])) as [Lease];
+    expect(await e.complete(l, 'ok')).toBe('ok');
+    expect(await drain(e, 'q', 'job', 1)).toBe('draining');
+    const before = await counts(e);
+    const err = await sqlError(e.query('select * from ripresa_v1.rerun($1)', [done]));
+    expect([err?.code, err?.message]).toEqual(['RP004', DRAINED]);
+    expect(await counts(e)).toEqual(before);
+    expect(await e.one("select count(*)::int as n from ripresa.audit where action = 'rerun'")).toEqual({ n: 0 });
+    expect(await undrain(e, 'q', 'job', 1)).toBe('undrained');
+    expect(await e.one<{ status: string }>('select * from ripresa_v1.rerun($1)', [done])).toMatchObject({ status: 'rerun' });
+  });
+
   test('continue_as_new into it, the version kept or given, is refused after the cancellation check; into another it continues', async ({ db }) => {
     const e = await Engine.open(db);
     const ids = [await e.enqueue('q', 'job', {}), await e.enqueue('q', 'job', {}, { handler_version: 2 }), await e.enqueue('q', 'job', {})];

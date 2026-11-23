@@ -321,8 +321,10 @@ begin
                               ripresa.migration_lock_timeout(s), s.timeout_ms;
           return;
         end if;
-        -- Interrupted before it changed anything its cleanup would act on: it runs again.
+        -- Interrupted before it changed anything its cleanup would act on: it runs again. This
+        -- call commits that on its own, so it is audited (migrate_reset, re-review D2-1).
         update ripresa.migration_steps as x set started_at = null where x.version = s.version and x.step = s.step;
+        perform ripresa.migration_audit('migrate_reset', s.version, s.step, s.kind, null);
       end if;
     end if;
     return query select s.version, s.step, s.kind, 'run'::text, s.statement, ripresa.migration_lock_timeout(s), s.timeout_ms;
@@ -473,7 +475,21 @@ begin
     raise exception using errcode = '22023', message = format(
       'migrations: migration %s step %s: a %s step reports its statement''s row count', p_version, p_step, s.kind);
   elsif s.kind = 'batch' and p_rows > 0 then
-    update ripresa.migration_steps as x set attempts = x.attempts + 1 where x.version = p_version and x.step = p_step;
+    update ripresa.migration_steps as x set attempts = x.attempts + 1 where x.version = p_version and x.step = p_step
+    returning x.attempts into s.attempts;
+    -- The first again this session commits for the step, since it took the lock, is audited
+    -- (migrate_batch, re-review D2-1), so a run killed after committing chunks keeps its author;
+    -- its later agains are the same login's and commit unaudited, the step's migrate_step coming
+    -- with its last run. The marker is session-level: set_config(..., false) inside this
+    -- transaction is undone if the transaction rolls back, so a chunk that never committed marks
+    -- nothing; migrate_lock clears it, so a startup option can't set it beforehand.
+    if current_setting('ripresa.migrate_batch_audited', true) is distinct from
+       format('%s.%s %s', p_version, p_step, coalesce(current_setting('ripresa.on_behalf_of', true), '')) then
+      perform set_config('ripresa.migrate_batch_audited',
+                         format('%s.%s %s', p_version, p_step, coalesce(current_setting('ripresa.on_behalf_of', true), '')), false);
+      perform ripresa.migration_audit('migrate_batch', p_version, p_step, s.kind,
+                                      jsonb_build_object('rows', p_rows, 'attempt', s.attempts));
+    end if;
     return 'again';
   elsif s.kind = 'check' and p_rows = 0 then
     raise exception using errcode = '55000', message = format(
