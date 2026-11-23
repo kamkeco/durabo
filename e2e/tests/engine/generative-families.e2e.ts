@@ -771,7 +771,11 @@ test('seeded: every family whose accepted inputs feed a claim, a transition or t
     if (rng.chance(0.8)) {
       // {"ok": <value>} is 8 bytes and the value's, within the profile's 1 MiB.
       const inner: Gen = rng.chance(0.03) ? genBig(MIB - 8) : rng.chance(0.4) ? { text: await roundTripped(c), valid: true } : genValue(rng);
-      return { text: `{"ok": ${inner.text}}`, valid: inner.valid && jsonDepth(inner.text) < 64, ok: true };
+      const text = `{"ok": ${inner.text}}`;
+      // A payload near 1 MiB, returned by a step, no longer fits once wrapped: measured as the engine
+      // measures it, on jsonb's text.
+      const fits = text.length < 500_000 || !inner.valid || (await e.one<{ ok: boolean }>('select octet_length($1::jsonb::text) <= $2 as ok', [text, MIB])).ok;
+      return { text, valid: inner.valid && fits && jsonDepth(inner.text) < 64, ok: true };
     }
     if (rng.chance(0.03)) return { text: '{"ok": 1, "error": {"type": "E", "message": "m"}}', valid: false, ok: true };
     const error = genError(rng);
