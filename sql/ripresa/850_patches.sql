@@ -190,8 +190,11 @@ end $$;
 
 -- What an attempt replays against, read once before the handler runs (with the first page of
 -- checkpoints, at every attempt above epoch 1): the run's highest seq of 0 or more (-1 when it has
--- none) and its patches' names in the order taken. One statement, so one snapshot; read without a
--- lease, like checkpoints.
+-- none) and its patches' names in the order taken. Read without a lease, like checkpoints, and over
+-- both places as checkpoints() reads (E17, P1, Read; final review D4): a live task's from the live
+-- table alone, a finished one's from the live table (what its move left pending, or an overflow
+-- task's) and its bucket's twin, each row in one place, all under the STABLE function's one
+-- snapshot.
 create function ripresa_v1.replay_outline(p_task_id uuid)
 returns table (last_seq int, patches text[])
 language plpgsql stable security definer
@@ -202,10 +205,25 @@ begin
   if p_task_id is null then
     perform ripresa.invalid('task_id', 'must not be null');
   end if;
+  if exists (select 1 from ripresa.tasks as t where t.id = p_task_id) then
+    return query
+      select coalesce((select c.seq from ripresa.checkpoints as c
+                       where c.task_id = p_task_id and c.seq >= 0
+                       order by c.seq desc limit 1), -1),
+             coalesce((select array_agg(c.name order by c.seq desc) from ripresa.checkpoints as c
+                       where c.task_id = p_task_id and c.seq < 0), '{}'::text[]);
+    return;
+  end if;
   return query
-    select coalesce((select c.seq from ripresa.checkpoints as c
-                     where c.task_id = p_task_id and c.seq >= 0
-                     order by c.seq desc limit 1), -1),
-           coalesce((select array_agg(c.name order by c.seq desc) from ripresa.checkpoints as c
-                     where c.task_id = p_task_id and c.seq < 0), '{}'::text[]);
+    select greatest(coalesce((select c.seq from ripresa.checkpoints as c
+                              where c.task_id = p_task_id and c.seq >= 0
+                              order by c.seq desc limit 1), -1),
+                    coalesce((select c.seq from ripresa.finished_checkpoints as c
+                              where c.task_id = p_task_id and c.seq >= 0
+                              order by c.seq desc limit 1), -1)),
+           coalesce((select array_agg(c.name order by c.seq desc) from (
+                       select c.seq, c.name from ripresa.checkpoints as c where c.task_id = p_task_id and c.seq < 0
+                       union all
+                       select c.seq, c.name from ripresa.finished_checkpoints as c where c.task_id = p_task_id and c.seq < 0) as c),
+                    '{}'::text[]);
 end $$;
