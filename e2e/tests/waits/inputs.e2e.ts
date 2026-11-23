@@ -47,4 +47,28 @@ test.describe('input checks of waits and child workflows', () => {
     await holder.rollback();
     expect((await spawn(e, p, 0, 's', 'child', {})).status).toBe('exists');
   });
+
+  // G4b's generator (generative-families.e2e.ts, seed 4): the engine's reserved prefixes, a schedule
+  // occurrence's key and headers, were checked only where spawn creates the child, so a replay
+  // answered exists or conflict, and a stale lease lease_lost, instead of 22023.
+  test('spawn refuses the reserved key and header prefixes on a replay and on a lost lease too', async ({ db }) => {
+    const e = await Engine.open(db);
+    await e.enqueue('q', 'parent', {});
+    const p = await e.claimOne('q', { caps: CAPS });
+    expect((await spawn(e, p, 0, 's', 'child', {})).status).toBe('stored');
+    const reserved = [{ idempotency_key: 'ripresa:schedule:s@2030-01-01T00:00:00.000000Z' }, { headers: { 'ripresa-schedule': 's' } }];
+    for (const options of reserved) {
+      // A replay of the stored spawn, and a call at another seq.
+      for (const seq of [0, 1]) {
+        expect(await sqlError(spawn(e, p, seq, 's', 'child', {}, options))).toMatchObject({
+          code: '22023',
+          message: expect.stringMatching(/^options\.(idempotency_key|headers): .*reserved/),
+        });
+      }
+      // A stale lease's call is invalid input too, not lease_lost.
+      const stale = { ...p, lease_token: '00000000-0000-4000-8000-0000000000ff' };
+      expect((await sqlError(spawn(e, stale, 1, 's', 'child', {}, options)))?.code).toBe('22023');
+    }
+    expect((await spawn(e, p, 0, 's', 'child', {})).status).toBe('exists');
+  });
 });
