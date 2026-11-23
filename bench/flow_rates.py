@@ -68,7 +68,7 @@ def claim_and_complete(conn, worker: str, queue: str) -> list[float]:
 
 def hold_from_the_start(url: str, queue: str, burst: int) -> None:
     """Spends the bucket's burst with setup claims, back to back (they outpace the refill), until
-    the bucket holds tasks and no task is ready; completes what they started after."""
+    the bucket holds tasks and no task it didn't admit is ready; completes what they started after."""
     conn = connect(url)
     worker = str(uuid.uuid4())
     claimed: list[tuple] = []
@@ -76,7 +76,7 @@ def hold_from_the_start(url: str, queue: str, burst: int) -> None:
     for _ in range(1_000):
         claimed.extend(conn.execute(CLAIM, (worker, queue, CAPS, BATCH, LEASE_MS)).fetchall())
         held, ready = conn.execute(
-            """select count(*) filter (where state = 'held'), count(*) filter (where state = 'ready')
+            """select count(*) filter (where state = 'held'), count(*) filter (where state = 'ready' and not rate_admitted)
                from ripresa.tasks where queue = %s and state in ('held', 'ready')""",
             (queue,),
         ).fetchone()
