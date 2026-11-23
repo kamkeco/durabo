@@ -4,7 +4,7 @@
   "id": "patch/old-history-keeps-old-path",
   "title": "a history recorded before a patch keeps the old path: the patch answers false where the history goes past it, and the old step replays from its record",
   "description": "E11's SDK rule 3: attempt 1, the code before the deploy, records a and b and fails. Attempt 2's code has patched(\"p\") around b: at k = 1 the history holds a checkpoint (last_seq 1), so the answer is false, b replays without running (effect once), and nothing is recorded. A patch that took a seq would meet b's record at seq 2.",
-  "guarantees": ["versioning", "T2"],
+  "guarantees": ["versioning", "T2", "T38"],
   "error_types": ["Flaky"],
   "queues": { "q": {} },
   "handlers": {

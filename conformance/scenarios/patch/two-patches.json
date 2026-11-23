@@ -4,7 +4,7 @@
   "id": "patch/two-patches",
   "title": "two patches around two steps replay histories recorded with neither, with the first only, and with both, each down the path it recorded",
   "description": "E11's SDK rules 3 and 4: the code after the deploys has patched(\"p1\") around x and patched(\"p2\") around y. A history from before both answers false twice; one from between the deploys has p1 (true, from its record) and goes past p2's site (false); one from after both has both. Each replays every step from its record.",
-  "guarantees": ["versioning", "T2"],
+  "guarantees": ["versioning", "T2", "T38"],
   "error_types": ["Flaky"],
   "queues": { "q": {} },
   "handlers": {

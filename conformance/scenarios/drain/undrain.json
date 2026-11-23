@@ -4,7 +4,7 @@
   "id": "drain/undrain",
   "title": "a drain with no live task settles empty; after undrain, an enqueue of the version is accepted again and runs",
   "description": "E11 (contract, \"Versions and drains\"): drain_status settles once the barrier has passed and reports empty with no live task of the version; undrain_version lifts the drain, and the next enqueue is accepted.",
-  "guarantees": ["versioning"],
+  "guarantees": ["versioning", "T39"],
   "queues": { "q": {} },
   "handlers": { "job": [{ "op": "complete", "result": "ran" }] },
   "tasks": {

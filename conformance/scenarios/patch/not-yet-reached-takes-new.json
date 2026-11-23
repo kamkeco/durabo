@@ -4,7 +4,7 @@
   "id": "patch/not-yet-reached-takes-new",
   "title": "a run that hadn't reached a patch's site when the code changed takes the new branch: the patch is recorded with k past the history",
   "description": "E11's SDK rule 3: attempt 1, the old code, records a and sleeps before the site where its code had b. The code deployed meanwhile has patched(\"p\") there: after the sleep, k = 2 is past the history (last_seq 1), so the answer is true and p is recorded with {\"seq\": 2}, and the new branch's step takes seq 2.",
-  "guarantees": ["versioning", "T2", "T11"],
+  "guarantees": ["versioning", "T2", "T11", "T38"],
   "queues": { "q": {} },
   "handlers": {
     "job": [

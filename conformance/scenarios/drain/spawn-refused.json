@@ -4,7 +4,7 @@
   "id": "drain/spawn-refused",
   "title": "a spawn of a drained (q, child, 1) is refused as version_drained: the handler catches it, and the attempt takes no further seq",
   "description": "E11 (contract, \"Versions and drains\") with section 6 item 19 (b): the refused spawn took seq 0 and left no record, so a later durable call fails at once and runs nothing; the handler catches that and returns.",
-  "guarantees": ["versioning", "T10"],
+  "guarantees": ["versioning", "T10", "T39"],
   "queues": { "q": {} },
   "handlers": {
     "parent": [

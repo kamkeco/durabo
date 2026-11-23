@@ -4,7 +4,7 @@
   "id": "patch/memoized",
   "title": "a patch called twice in one run is decided once: one record, the same answer both times",
   "description": "E11's SDK rule 3: the first call of an id decides for the run. The second patched(\"p\") answers true from this attempt's earlier answer, at k = 2, records nothing, and runs its own new branch.",
-  "guarantees": ["versioning"],
+  "guarantees": ["versioning", "T38"],
   "queues": { "q": {} },
   "handlers": {
     "job": [

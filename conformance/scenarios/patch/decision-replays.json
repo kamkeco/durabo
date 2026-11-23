@@ -4,7 +4,7 @@
   "id": "patch/decision-replays",
   "title": "a patch's decision replays from its record: attempt 2 answers true where the history goes past it, with no second record",
   "description": "E11's SDK rules 3 and 4: attempt 1 takes p at k = 1, records it before b-new looks seq 1 up, and fails. Attempt 2 reads p in replay_outline: true, though k = 1 <= last_seq, so b-new replays from its record. Without the record it would answer false and meet b-new's record with b.",
-  "guarantees": ["versioning", "T2"],
+  "guarantees": ["versioning", "T2", "T38"],
   "error_types": ["Flaky"],
   "queues": { "q": {} },
   "handlers": {

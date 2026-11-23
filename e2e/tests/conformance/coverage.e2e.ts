@@ -18,7 +18,7 @@ import { SDK_ERROR_TYPES, SECRET_MARKER } from './harness/trace.ts';
  * (docs/spec/traceability.md, whose numbers coverage.md uses), and E14's topics.
  */
 const IN_SCOPE = ['T1', 'T2', 'T3', 'T4', 'T5', 'T6', 'T7', 'T8', 'T9', 'T10', 'T11', 'T12', 'T13', 'T14', 'T15', 'T16', 'T17', 'T18', 'T19', 'T20', 'T21', 'T22', 'T23', 'T24', 'T25', 'T26', 'T27', 'T28',
-  'codec', 'timeouts', 'retries', 'cancellation', 'shutdown', 'recovery', 'versioning'];
+  'T36', 'T38', 'T39', 'codec', 'timeouts', 'retries', 'cancellation', 'shutdown', 'recovery', 'versioning'];
 /** Rows that wait for another epic or round, or have no runner behaviour at all: none since T24 and T26 (S3). */
 const LATER: string[] = [];
 

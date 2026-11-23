@@ -4,7 +4,7 @@
   "id": "patch/new-task-takes-patch",
   "title": "a first run takes a patch: it records the change id at seq -1 with the seq it was taken at, and runs the new branch",
   "description": "E11 (contract, \"Changing workflow code (E11)\", Patches; versioning.md 2.8): at epoch 1 the run has no history, so patched(\"p\") is true, taken at k = 1 (the seq the next durable call takes), recorded as {\"seq\": 1} before that call looks its seq up. The patch takes no seq: the new branch's step is seq 1.",
-  "guarantees": ["versioning", "T2"],
+  "guarantees": ["versioning", "T2", "T38"],
   "queues": { "q": {} },
   "handlers": {
     "job": [
