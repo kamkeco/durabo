@@ -1398,8 +1398,9 @@ decision racing `tick`'s timeout or another decision finds the wait open or reso
 authenticated role (`session_user`), `on_behalf_of` the option or else the session's
 `ripresa.on_behalf_of`, `decided_at` the fence time (ISO 8601, UTC). `p_name` 1 to 238 bytes (the
 topic at most 255), `p_decision` `approve` or `reject`; options `on_behalf_of` (1 to 255 bytes),
-`reason` (1 to 1,000), `data` (a JSON value of at most 64 KiB); `22023` otherwise, before the task
-is read. Producer, administrator; a delivered decision is audited in the same transaction (action
+`reason` (1 to 1,000), `data` (a JSON value of at most 64 KiB and 62 levels deep, so the receive's outcome holding the
+message fits the value profile); `22023` otherwise, before the task is read, whether or not a wait
+is open. Producer, administrator; a delivered decision is audited in the same transaction (action
 `approve` or `reject`, the task, `on_behalf_of`, details `{"name", "reason"}`; never `data`). Both
 forms of `send` refuse a topic starting `ripresa:` with `22023`, so `decide`, which calls the
 delivery itself, is the only writer of an approval.
