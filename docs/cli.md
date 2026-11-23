@@ -215,7 +215,8 @@ select * from ripresa_v1.configure_grants('{"observer": ["ops_viewer"], "adminis
 Administrative actions go through the engine's audited functions (`cancel`, `resume`,
 `pause_schedule`, `resume_schedule`), which record the connecting role (`session_user`) and who it
 says it acts for: `--on-behalf-of`, else `RIPRESA_ON_BEHALF_OF`, else the operating system's user
-name, with `--reason` if given. Nothing writes to a table directly.
+name, with `--reason` if given. Nothing writes to a table directly. `migrate`'s actions are audited
+by the engine's migration loop, under the same names (`migrate`, below).
 
 ## Output
 
@@ -609,6 +610,15 @@ that is a member of it with `--role <owner>`. A run stopped anywhere (killed, it
 step failing) resumes with the next run: a `nontx` step that was interrupted gets its cleanup
 first. An install from before migrations is refused (exit 4) with how to adopt it: run the release's
 sql/ripresa/970 to 974 on it once, as the owner, in one transaction.
+
+The engine audits each migration action it commits, in the action's own transaction (contract,
+"Upgrades and history (E17)", "The audit"): a step done (`migrate_step`), the migration applied
+(`migrate_apply`), a `nontx` step started (`migrate_start`, its `attempt` above 1 on a resumption)
+and its cleanup (`migrate_cleanup`), and an error recorded (`migrate_fail`, with its SQLSTATE only).
+The `actor` is the login that connected (with `--role`, the member, not the owner); `on_behalf_of`
+is `RIPRESA_ON_BEHALF_OF`, else the operating system's user name (at most 255 bytes, else exit 2),
+which the CLI sets as the session's `ripresa.on_behalf_of` over any startup option. A step that
+fails leaves no row of its own, and a dry run writes none.
 
 It prints what happens as it happens: the migrations by status (`installed`, `adopted`, `applied`,
 `in progress`, `replaced`, `registered`, then `newer` for those the database has beyond the bundle),
