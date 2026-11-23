@@ -8,6 +8,9 @@
 // - D5: budget_settle's "nothing held" answer. After the attempt's first reservation budget_held stays
 //   true, and a later reservation wrote no row the settle locks, so a settle whose snapshot predates
 //   it answered settled and left the hold reserved; the completion then charged it in full.
+// - RFD1 (FD-A's re-review): budget_reserve's "exists" answer, its inverse. A settle deleted the seq's
+//   holds without writing a row the reservation locks, so a reservation repeated from a snapshot that
+//   predates the settle saw the hold, answered exists and held nothing: the call's usage was dropped.
 
 import { expect, test } from '../../fixtures/index.ts';
 import { Engine, sqlError } from '../engine/helpers.ts';
@@ -115,5 +118,49 @@ for (const level of LEVELS) {
     expect(await budget()).toEqual({ spent: 0, reserved: 0 });
     expect(await e.complete(l, null)).toBe('ok');
     expect(await budget()).toEqual({ spent: 0, reserved: 0 });
+  });
+
+  test(`RFD1, ${level}: a repeated reservation never acknowledges a hold settled after its snapshot`, async ({ db }) => {
+    const e = await Engine.open(db);
+    const id = await e.enqueue('q', 'job', {}, { budgets: [{ scope: 'task', unit: 'tokens', limit: 10 }] });
+    const l = await e.claimOne();
+    const reserve = (s: Engine) =>
+      s.one<{ status: string }>(`select * from ripresa_v1.budget_reserve($1, $2, $3, 0, '{"tokens": 9}')`, [
+        id, l.epoch, l.lease_token,
+      ]);
+    const settle = (s: Engine, used: number) =>
+      s.one<{ status: string }>('select ripresa_v1.budget_settle($1, $2, $3, 0, $4::jsonb) as status', [
+        id, l.epoch, l.lease_token, JSON.stringify({ tokens: used }),
+      ]);
+    const budget = () => e.one<{ spent: number; reserved: number }>(
+      'select spent::int, reserved::int from ripresa.budgets where owner = $1', [id]);
+
+    expect((await reserve(e)).status).toBe('reserved');
+    const a = await snapshotAt(db, level);
+    // B settles seq 0 (usage 0) and commits: the hold is gone.
+    expect((await settle(e, 0)).status).toBe('settled');
+    expect(await budget()).toEqual({ spent: 0, reserved: 0 });
+    // A repeats the reservation (an SDK's retry after a lost reply, inside the application's transaction).
+    let status = '';
+    let error = await sqlError((async () => { status = (await reserve(a)).status; })());
+    if (!error) error = await sqlError(a.query('commit'));
+    if (error) await a.query('rollback');
+    if (level === 'read committed') {
+      expect(error).toBeNull();
+    } else if (error) {
+      // A stronger level sees the conflict, and nothing it did took effect; the retry reserves anew.
+      expect(error.code).toBe('40001');
+      expect(await budget()).toEqual({ spent: 0, reserved: 0 });
+      const retry = await snapshotAt(db, level);
+      expect((await reserve(retry)).status).toBe('reserved');
+      await retry.query('commit');
+      status = 'reserved';
+    }
+    // Never "exists" for a hold that's gone: the reservation holds the call's 9.
+    expect(status).toBe('reserved');
+    expect(await budget()).toEqual({ spent: 0, reserved: 9 });
+    expect((await settle(e, 9)).status).toBe('settled');
+    expect(await e.complete(l, 'done')).toBe('ok');
+    expect(await budget()).toEqual({ spent: 9, reserved: 0 });
   });
 }
