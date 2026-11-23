@@ -15,8 +15,9 @@ whatever it was running, so no statement outlives its lock.
   file of ``sql/ripresa``, in lexical order, in one transaction), which records the bundle's base;
   the loop then runs the bundle's later migrations. An install from before E17, or a partial one,
   is refused, saying what to do.
-* A dry run makes calls 1 and 2, then 3, 4 and ``migrate_plan()`` in a transaction it rolls back,
-  and releases the lock: it writes nothing.
+* A dry run makes calls 1 and 2, then 3, 4 and ``migrate_plan()`` in a transaction it marks as a
+  dry run's (``ripresa.migrate_dry_run``, so the engine audits nothing there) and rolls back, and
+  releases the lock: it writes nothing.
 """
 
 from __future__ import annotations
@@ -818,6 +819,8 @@ def run(
     loop.lock()
     if dry_run:
         loop.rows("begin", "begin")
+        # A dry run's transaction, which the engine audits nothing in (contract, "The loop").
+        loop.rows("begin", "select set_config('ripresa.migrate_dry_run', 'on', true)")
         adopted = loop.adopt()
         states = loop.load()
         plan = loop.plan()

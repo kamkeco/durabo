@@ -117,6 +117,7 @@ do $$
 declare
   v_test text := coalesce(current_setting('ripresa.install_test', true), '');
   v_hash text := nullif(current_setting('ripresa.install_source_hash', true), '');
+  v_base int;
 begin
   if v_test not in ('', 'on', 'off') then
     raise exception using errcode = '22023', message = 'ripresa.install_test: must be on or off';
@@ -127,6 +128,16 @@ begin
   end if;
   insert into ripresa.installation (protocol, source_hash, installed_at, test_install)
   values (1, v_hash, ripresa.now(), v_test = 'on');
+  -- The install is audited in its own transaction (migrate_install, re-review D2-1), whoever runs
+  -- it (the CLI, an SDK's installer, the e2e harness's template): its actor is the login
+  -- (session_user; a member of the owner that set its role to it is named, not the owner), as for
+  -- every migration action; version, the base migration 974 recorded (null on an install from
+  -- before E17's machinery, whose files run without 970 to 974).
+  if exists (select 1 from pg_class as c where c.relnamespace = 'ripresa'::regnamespace and c.relname = 'migrations') then
+    v_base := (select max(m.version) from ripresa.migrations as m where m.recorded_by = 'install');
+  end if;
+  perform ripresa.audit('migrate_install', null, null,
+                        jsonb_build_object('protocol', 1, 'version', v_base, 'test', v_test = 'on'));
 end $$;
 
 -- Exactly one installation row.
