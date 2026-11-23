@@ -430,6 +430,35 @@ enough; `arm_delay`, which a fleet whose tasks come closer together than it neve
 worker per work notification changes wake arming's protocol and its TLA+ models, so it's for 1.1. The
 reference environment replaces these figures.
 
+### Rate limits (E09's third "done when", 2026-11-23, G1 and G1b)
+
+`e2e/tests/flow/rates-heavy.e2e.ts` under `RIPRESA_E2E_HEAVY=1` (docs/design/rate-limits.md section
+10): real worker processes claim up to 100 at a time from two queues and complete at once, one queue
+at the rate on its own limit and one at the same on one key, demand above the rate throughout (a
+backlog of 1.5 · S · N held from the start, plus 50 a second), real clock, `tick` every 20 ms. The
+laptop of this page's later measurements (8 cores, shared with other builders), PostgreSQL 17.11
+with `fsync` off (the builder's e2e cluster), one run each through the `all` lane. Bounds: starts
+from the first in S seconds between 0.99 · S · N and S · N + burst; every 1 s window at most N +
+burst; no held task without a due time at the end.
+
+| shape | engine | starts (own / key) | per second | worst 1 s window (bound) | verdict |
+|---|---|---|---|---|---|
+| 200 a second, burst 200, 8 workers, 600 s (the Done-when) | b9e222cd | 120,183 / 120,181 | 200.31 / 200.30 | 380 / 381 (400) | **holds** |
+| the same | 3886344b (G1b) | 120,175 / 120,154 | 200.29 / 200.26 | 373 / 355 (400) | **holds** |
+| 200 a second, 32 workers, 600 s | 3886344b | 118,032 / 117,227 | 196.72 / 195.38 | 337 / 368 (400) | short by 1.6% / 2.3%, once |
+| the same, rerun | 3886344b | 119,944 / 119,672 | 199.91 / 199.45 | 373 / 352 (400) | holds: the first run was a flake |
+| 1,000 a second, burst 1,000 (8 shards), 8 workers, 600 s | b9e222cd | 404,714 / 420,592 | 674.52 / 700.99 | 1,373 / 1,300 (2,000) | short |
+| no rate, the same 8 workers and queues, 60 s (the ceiling) | 3886344b | 71,946 / 73,995 | 1,199 / 1,233 | | 2,432 a second together |
+
+The 32-worker shortfall didn't repeat on the same engine; the rerun's once-a-second samples show the
+admitted pool empty in 98% of seconds (claims take what is admitted at once) and the key's bucket at
+its burst in 3 of 600, seconds in which nothing admitted for it, which is where a run loses tokens.
+
+A ready backlog under a new rate (the bucket holds nothing when it is enqueued) used to lose the
+bucket's tokens past its burst until claims had parked all of it: 183 a second of 200 over 30 s with
+9,000 tasks and 8 workers, before G1b made an admitted task keep its place in claim order. The
+default suite now runs that shape too (30 s: 6,186 / 6,176 starts, bounds 5,940 to 6,200).
+
 ## What runs out first
 
 In the order this machine hit them:
