@@ -69,7 +69,10 @@ def claim_and_complete(conn, worker: str, queue: str) -> list[float]:
 
 def hold_from_the_start(url: str, queue: str, burst: int) -> None:
     """Spends the bucket's burst with setup claims, back to back (they outpace the refill), until
-    the bucket holds tasks and no task it didn't admit is ready; completes what they started after."""
+    the bucket holds tasks; completes what they started after. Tasks still ready then are ahead of
+    the backlog in claim order and part of the demand (G1b: what the bucket admits keeps its place,
+    so a claim that fills up with admitted tasks parks nothing, and at 1,000 a second waiting for no
+    ready task left raced the refill)."""
     conn = connect(url)
     worker = str(uuid.uuid4())
     claimed: list[tuple] = []
@@ -77,16 +80,16 @@ def hold_from_the_start(url: str, queue: str, burst: int) -> None:
     for _ in range(1_000):
         claimed.extend(conn.execute(CLAIM, (worker, queue, CAPS, BATCH, LEASE_MS)).fetchall())
         held, ready = conn.execute(
-            """select count(*) filter (where state = 'held'), count(*) filter (where state = 'ready' and not rate_admitted)
+            """select count(*) filter (where state = 'held'), count(*) filter (where state = 'ready')
                from ripresa.tasks where queue = %s and state in ('held', 'ready')""",
             (queue,),
         ).fetchone()
-        if held > 0 and ready == 0:
+        if held > 0:
             break
-        if held == 0 and ready < BATCH:
+        if ready < BATCH:
             enqueue_backlog(url, queue, 2 * burst, conns=1, options=options(queue))
     else:
-        raise RuntimeError(f"{queue}: the setup claims left no task held, or tasks ready")
+        raise RuntimeError(f"{queue}: the setup claims left no task held")
     for i in range(0, len(claimed), 1_000):
         part = claimed[i : i + 1_000]
         conn.execute(COMPLETE, ([r[0] for r in part], [r[1] for r in part], [r[2] for r in part]))
