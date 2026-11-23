@@ -139,11 +139,6 @@ declare
 begin
   -- Only valid requests create queues.
   v_queue := ripresa.ensure_queue(r.queue);
-  -- The settings in force (contract section 3, "Snapshots"): the defaults the task takes, whether
-  -- max_outstanding counts it and which limits hold it. At REPEATABLE READ and SERIALIZABLE
-  -- queue_fresh raises 40001 when a put_queue changed the queue since the snapshot or is changing it,
-  -- and keeps one from committing until this transaction ends; READ COMMITTED locks nothing new.
-  perform ripresa.queue_fresh(r.queue);
   v_id := coalesce(p_reserved_for, ripresa.uuidv7());
 
   -- The task is inserted only once its key's reservation points to it, under the reservation's
@@ -183,6 +178,13 @@ begin
     end loop;
   end if;
   perform ripresa.drain_check(r.queue, r.task, r.handler_version, v_queue.drains); -- RP004 (E11, 855_drains.sql)
+  -- The settings in force (contract section 3, "Snapshots"): the defaults the task takes, whether
+  -- max_outstanding counts it and which limits hold it, all read from v_queue below. At REPEATABLE
+  -- READ and SERIALIZABLE queue_fresh raises 40001 when the queue's row changed since the snapshot
+  -- (a put_queue, or a drain's counter: the drain signal above raised first for that) or a put_queue
+  -- is changing it, and keeps one from committing until this transaction ends; READ COMMITTED locks
+  -- nothing new. After the idempotent repeat's return, which takes no setting.
+  perform ripresa.queue_fresh(r.queue);
 
   -- Only a task this call creates counts: an idempotent repeat returned above. In enqueue_many
   -- the batch's earlier tasks are counted already, so a batch that doesn't fit raises here and

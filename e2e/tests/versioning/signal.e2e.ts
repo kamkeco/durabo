@@ -93,7 +93,10 @@ test.describe('REPEATABLE READ and SERIALIZABLE drain checks read the drain sign
           // The importer doesn't see the drain: without the signal its enqueue would create a task
           // of the drained version.
           const err = await sqlError(call(s));
-          expect([name, err?.code, err?.message]).toEqual([name, '40001', expect.stringContaining(STALE)]);
+          // spawn reads its own queue's max_task_children first, and the drain wrote that queue's row
+          // (its counter): queue_fresh's 40001 comes before the child's drain check (FD-A).
+          const stale = name === 'spawn' ? expect.stringMatching(/version drain committed after|settings are being changed|could not serialize/) : expect.stringContaining(STALE);
+          expect([name, err?.code, err?.message]).toEqual([name, '40001', stale]);
           await s.rollback();
         }
         expect(await e.query('select task, state from ripresa.tasks order by task')).toEqual([
