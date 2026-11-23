@@ -449,6 +449,7 @@ burst; no held task without a due time at the end.
 | the same, rerun | 3886344b | 119,944 / 119,672 | 199.91 / 199.45 | 373 / 352 (400) | holds: the first run was a flake |
 | 1,000 a second, burst 1,000 (8 shards), 8 workers, 600 s | b9e222cd | 404,714 / 420,592 | 674.52 / 700.99 | 1,373 / 1,300 (2,000) | short |
 | the same, after G1b | e619337e | 434,542 / 445,695 | 724.24 / 742.83 | 1,266 / 1,326 (2,000) | short: the laptop's (below) |
+| 500 a second, burst 500 (5 shards), 8 workers, 600 s: the largest round rate within the laptop's margin | e619337e | 300,342 / 300,374 | 500.57 / 500.62 | 882 / 897 (1,000) | **holds** |
 | no rate, the same 8 workers and queues, 60 s (the ceiling) | 3886344b | 71,946 / 73,995 | 1,199 / 1,233 | | 2,432 a second together |
 
 1,000 a second on two queues asks 2,000 starts a second of the same 8 workers. Their ceiling with no
