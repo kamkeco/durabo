@@ -149,6 +149,15 @@ const cases: Array<{ defect: string; what: string; scenario: string; reads?: Reg
   { defect: 'patch-always-true', what: 'answers every patch true', scenario: 'patch/old-history-keeps-old-path', reads: /t1: state is "quarantined", expected "succeeded"/ },
   { defect: 'retry-version-drained', what: 'retries a spawn refused for a drained version (RP004)', scenario: 'drain/spawn-refused', reads: /"call":"spawn"/ },
   { defect: 'envelope-as-plain', what: "hands a codec envelope to the handler as a plain object", scenario: 'codec/escaped-envelope-unwrapped-once', reads: /t1: result is/ },
+  // Rate limits (T29, T30): one per scenario, each an engine bug written behind the engine's back.
+  {
+    defect: 'unlimited-bucket', what: 'starts a task with no token left, its rate bucket refilled before each claim', scenario: 'rates/burst-then-rate',
+    reads: /task t3 is (running|succeeded), not held/, timesOut: true,
+  },
+  {
+    defect: 'newest-held-first', what: 'admits the newest held task first, so a task enqueued later takes the next token', scenario: 'rates/held-in-order',
+    reads: /task t2 is held, not succeeded/, timesOut: true,
+  },
 ];
 
 // Review 5's S1: a runner that sends the option members the engine defaults (TypeScript's SDK sends

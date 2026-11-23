@@ -36,7 +36,7 @@ A scenario is a JSON file, `scenarios/<area>/<name>.json`, checked against [`sch
 | `format` | 1 |
 | `id` | the file's path under `scenarios/` without `.json`; also names the golden |
 | `title`, `description` | what the scenario shows, in a sentence |
-| `guarantees` | traceability rows (`T1`…`T28`, the numbers of `docs/spec/traceability.md`) and topics (`codec`, `timeouts`, `retries`, `cancellation`, `shutdown`, `recovery`, `clock`, `versioning`) it exercises; `coverage.md` must agree |
+| `guarantees` | traceability rows (`T1`…`T41`, the numbers of `docs/spec/traceability.md`) and topics (`codec`, `timeouts`, `retries`, `cancellation`, `shutdown`, `recovery`, `clock`, `versioning`) it exercises; `coverage.md` must agree |
 | `error_types` | every error type the handlers raise. A runner maps each to a native error class whose serialized type is that name (a Python exception class, a JavaScript `Error` with that `name`) |
 | `pending` | `{"waits_for", "reason"}`: the behaviour is decided but not built yet. The scenario is checked, listed, never run, and has no golden |
 | `requires` | features beyond the core instructions (reserved for later slices) |

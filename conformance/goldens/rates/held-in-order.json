@@ -1,0 +1,111 @@
+{
+  "scenario": "rates/held-in-order",
+  "tasks": {
+    "t1": {
+      "state": "succeeded",
+      "epoch": 1,
+      "failures": 0,
+      "losses": 0,
+      "payload": null,
+      "result": "done",
+      "error": null,
+      "transitions": [
+        "enqueued ready",
+        "ready → running (attempt 1)",
+        "running → succeeded"
+      ],
+      "attempts": [
+        {"attempt":1,"outcome":"succeeded"}
+      ],
+      "checkpoints": [],
+      "effects": [],
+      "producer_calls": [
+        {"call":"enqueue","args":{"options":{},"payload":null,"queue":"q","task":"job"},"result":"created"}
+      ],
+      "worker_calls": [
+        {"call":"claim","args":{"queue":"q"},"result":"t1@1"},
+        {"call":"complete","lease":"t1@1","args":{"result":"done"},"result":"ok"}
+      ]
+    },
+    "t2": {
+      "state": "succeeded",
+      "epoch": 1,
+      "failures": 0,
+      "losses": 0,
+      "payload": null,
+      "result": "done",
+      "error": null,
+      "transitions": [
+        "enqueued ready",
+        "ready → held",
+        "held → ready",
+        "ready → running (attempt 1)",
+        "running → succeeded"
+      ],
+      "attempts": [
+        {"attempt":1,"outcome":"succeeded"}
+      ],
+      "checkpoints": [],
+      "effects": [],
+      "producer_calls": [
+        {"call":"enqueue","args":{"options":{},"payload":null,"queue":"q","task":"job"},"result":"created"}
+      ],
+      "worker_calls": [
+        {"call":"claim","args":{"queue":"q"},"result":"t2@1"},
+        {"call":"complete","lease":"t2@1","args":{"result":"done"},"result":"ok"}
+      ]
+    },
+    "t3": {
+      "state": "succeeded",
+      "epoch": 1,
+      "failures": 0,
+      "losses": 0,
+      "payload": null,
+      "result": "done",
+      "error": null,
+      "transitions": [
+        "enqueued held",
+        "held → ready",
+        "ready → running (attempt 1)",
+        "running → succeeded"
+      ],
+      "attempts": [
+        {"attempt":1,"outcome":"succeeded"}
+      ],
+      "checkpoints": [],
+      "effects": [],
+      "producer_calls": [
+        {"call":"enqueue","args":{"options":{},"payload":null,"queue":"q","task":"job"},"result":"created"}
+      ],
+      "worker_calls": [
+        {"call":"claim","args":{"queue":"q"},"result":"t3@1"},
+        {"call":"complete","lease":"t3@1","args":{"result":"done"},"result":"ok"}
+      ]
+    },
+    "t4": {
+      "state": "succeeded",
+      "epoch": 1,
+      "failures": 0,
+      "losses": 0,
+      "payload": null,
+      "result": "done",
+      "error": null,
+      "transitions": [
+        "enqueued held",
+        "held → ready",
+        "ready → running (attempt 1)",
+        "running → succeeded"
+      ],
+      "attempts": [
+        {"attempt":1,"outcome":"succeeded"}
+      ],
+      "checkpoints": [],
+      "effects": [],
+      "producer_calls": [],
+      "worker_calls": [
+        {"call":"claim","args":{"queue":"q"},"result":"t4@1"},
+        {"call":"complete","lease":"t4@1","args":{"result":"done"},"result":"ok"}
+      ]
+    }
+  }
+}
