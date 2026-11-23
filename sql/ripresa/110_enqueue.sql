@@ -139,6 +139,11 @@ declare
 begin
   -- Only valid requests create queues.
   v_queue := ripresa.ensure_queue(r.queue);
+  -- The settings in force (contract section 3, "Snapshots"): the defaults the task takes, whether
+  -- max_outstanding counts it and which limits hold it. At REPEATABLE READ and SERIALIZABLE
+  -- queue_fresh raises 40001 when a put_queue changed the queue since the snapshot or is changing it,
+  -- and keeps one from committing until this transaction ends; READ COMMITTED locks nothing new.
+  perform ripresa.queue_fresh(r.queue);
   v_id := coalesce(p_reserved_for, ripresa.uuidv7());
 
   -- The task is inserted only once its key's reservation points to it, under the reservation's

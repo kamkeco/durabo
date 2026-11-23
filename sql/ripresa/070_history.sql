@@ -969,10 +969,17 @@ end $$;
 
 -- Step 0 (P1): a final update defers the check itself, inside the engine, so a caller's SET
 -- CONSTRAINTS ALL IMMEDIATE can't make it fire between the update and the move.
+-- Every final transition fixes expire_at from its queue's retention_ms (and the move routes by it),
+-- read in the same statement. At REPEATABLE READ and SERIALIZABLE that read is the snapshot's, so
+-- queue_fresh (100_queues.sql) makes it the retention in force: 40001 when a put_queue changed the
+-- queue since the snapshot or is changing it, and none can commit before this transaction ends
+-- (contract section 3, "Snapshots"). One place for every final transition: complete, fail, cancel,
+-- tick's jobs. READ COMMITTED only pays the isolation check.
 create function ripresa.tasks_final_defer() returns trigger
 language plpgsql
 as $$
 begin
+  perform ripresa.queue_fresh(new.queue);
   set constraints ripresa.tasks_final_moved deferred;
   return new;
 end $$;

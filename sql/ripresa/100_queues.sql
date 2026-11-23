@@ -290,7 +290,8 @@ begin
     v_lease := ripresa.json_int('options.default_lease_ms', v, 1000, 3600000);
   end if;
   -- E06's per-task bounds (500_waits.sql): unconsumed messages and children that aren't final.
-  -- send and spawn read them without a lock, so a change applies from their next call.
+  -- send and spawn read them at each call (queue_fresh at REPEATABLE READ and SERIALIZABLE), so a
+  -- change applies from their next call, or raises 40001 in a transaction whose snapshot predates it.
   -- Never removed: JSON null is refused, as a value out of range is.
   if jsonb_typeof(v_opts -> 'max_task_messages') = 'null' or jsonb_typeof(v_opts -> 'max_task_children') = 'null' then
     perform ripresa.invalid(case when jsonb_typeof(v_opts -> 'max_task_messages') = 'null'
@@ -305,8 +306,8 @@ begin
   if v is not null then
     v_task_children := ripresa.json_int('options.max_task_children', v, 1, 1000000);
   end if;
-  -- E22's bound on a log's entries (320_logs.sql, the column): log_append reads it at each call, so
-  -- a change applies from the next append; a log already past a lowered bound keeps its entries and
+  -- E22's bound on a log's entries (320_logs.sql, the column): log_append reads it at each call, as
+  -- send does, so a change applies from the next append; a log already past a lowered bound keeps its entries and
   -- takes no more. Never removed, as the per-task bounds above.
   if jsonb_typeof(v_opts -> 'max_log_entries') = 'null' then
     perform ripresa.invalid('options.max_log_entries', 'must be an integer from 1 to 10000000 (a per-log bound can''t be removed)');
