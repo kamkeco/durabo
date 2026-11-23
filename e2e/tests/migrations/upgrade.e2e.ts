@@ -14,9 +14,10 @@ import pg from 'pg';
 
 import { expect, test } from '../../fixtures/index.ts';
 import { REPO_ROOT } from '../../fixtures/db.ts';
-import { sleep } from '../../support/wait.ts';
-import { DEMO } from './helpers.ts';
-import { engineChanged, ENGINE_PATHS, MIGRATOR, runUpgradeJob, upgradeFrom, upgradeRefusal } from './upgrade.ts';
+import { sleep, waitUntil } from '../../support/wait.ts';
+import { finished, startCli } from '../cli/helpers.ts';
+import { DEMO, FINISH, bundleFile, bundleWith } from './helpers.ts';
+import { engineChanged, ENGINE_PATHS, runUpgradeJob, upgradeFrom, upgradeRefusal } from './upgrade.ts';
 
 const HEAVY = process.env.RIPRESA_E2E_HEAVY === '1';
 const LONG = HEAVY ? { workers: 2, warmMs: 30_000, mixedMs: 60_000, seed: 200_000 } : {};
@@ -104,7 +105,7 @@ test.describe('E17: the upgrade CI job', () => {
       ],
       warmMs: 1_000,
       mixedMs: 1_000,
-      alongside: async (url) => {
+      alongside: async (url, migrator) => {
         const c = new pg.Client({ connectionString: url, application_name: 'e17-blocker' });
         c.on('error', () => {});
         await c.connect();
@@ -116,7 +117,7 @@ test.describe('E17: the upgrade CI job', () => {
                 `select coalesce(max(1000 * extract(epoch from clock_timestamp() - l.waitstart)), 0)::float8 as ms
                    from pg_catalog.pg_locks as l join pg_catalog.pg_stat_activity as a on a.pid = l.pid
                   where a.application_name = $1 and l.locktype = 'advisory' and not l.granted and l.waitstart is not null`,
-                [MIGRATOR],
+                [migrator],
               )).rows[0]!.ms;
               if (ms >= 175) break;
             }
@@ -137,6 +138,52 @@ test.describe('E17: the upgrade CI job', () => {
     expect(step.waitMs).toBeGreaterThanOrEqual(100);
     expect(step.holdMs).toBeGreaterThanOrEqual(150);
     expect(step.holdMs).toBeLessThanOrEqual(300);
+  });
+
+  test('a step that holds its lock past its budget fails the job while another database\'s migrator waits at the same step: the sampler counts only this run\'s session', { timeout: 300_000 }, async ({ db, procs }) => {
+    // Final review D2-2: the sampler took every session named ripresa-migrate in the cluster, so
+    // another database's migrator, waiting 2.4 s at its own step 2.6, made this run's 2.6 (an
+    // AccessExclusiveLock held 1.2 s, budget 300 ms) a hold of 0, and the job passed.
+    const key = 774401;
+    const holder = await db.session();
+    await holder.query('select pg_advisory_lock($1)', [key]);
+    const noOp = { kind: 'tx', statement: 'select 1', locks: 'RowExclusiveLock', lock_budget_ms: 0, timeout_ms: 10_000 };
+    const file = bundleFile(await bundleWith(db, [{ name: 'D2 separate database migrator', steps: [
+      ...Array.from({ length: 5 }, () => noOp),
+      { kind: 'tx', statement: `select pg_advisory_xact_lock(${key})`, locks: 'AccessExclusiveLock', lock_budget_ms: 60_000, timeout_ms: 60_000 },
+      FINISH,
+    ] }]));
+    let competitor: Awaited<ReturnType<typeof startCli>> | undefined;
+    try {
+      const result = await runUpgradeJob({
+        procs, from: 'HEAD', warmMs: 1_000, mixedMs: 1_000,
+        extra: [
+          { kind: 'tx', statement: 'create table ripresa.rv_side (id int)', locks: 'RowExclusiveLock', lock_budget_ms: 0, timeout_ms: 5_000 },
+          { kind: 'tx', statement: 'alter table ripresa.rv_side add column late int; select pg_sleep(1.2)', locks: 'AccessExclusiveLock', lock_budget_ms: 300, timeout_ms: 10_000 },
+        ],
+        alongside: async () => {
+          competitor = await startCli(procs, db, ['migrate', '--json'], { env: { RIPRESA_BUNDLE: file.path } });
+          await waitUntil(async () => ((await db.query(`select 1 from pg_stat_activity where datname = current_database()
+            and application_name = 'ripresa-migrate' and wait_event_type = 'Lock' and query like '%migrate_done(2, 6)%'`)).length > 0 ? true : undefined),
+          'the other database\'s migrator never reached step 2.6', { timeoutMs: 30_000 });
+          return async () => {
+            await holder.query('select pg_advisory_unlock($1)', [key]);
+            const done = await finished(competitor!);
+            expect({ code: done.code, stderr: done.stderr }).toEqual({ code: 0, stderr: '' });
+          };
+        },
+      });
+      console.log(`upgrade job beside another database's migrator: ${JSON.stringify(result.stats)}`);
+      const own = (result.stats.holds as { step: string; messageMs: number; waitMs: number; holdMs: number }[]).find((h) => h.step === '2.6')!;
+      expect(own.messageMs).toBeGreaterThanOrEqual(1_200);
+      expect(own.waitMs).toBeLessThan(100);
+      expect(own.holdMs).toBeGreaterThanOrEqual(1_200);
+      expect(result.failures.join('\n')).toMatch(/step 2\.6 held its AccessExclusiveLock for \d{4,} ms, past its lock budget of 300 ms/);
+    } finally {
+      await holder.query('select pg_advisory_unlock_all()').catch(() => {});
+      if (competitor) await finished(competitor).catch(() => {});
+      file.cleanup();
+    }
   });
 
   test('a step whose result depends on the data an install holds fails the job: the upgraded schema differs from a fresh install plus the same migration', { timeout: 300_000 }, async ({ procs }) => {
