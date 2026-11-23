@@ -156,14 +156,10 @@ begin
   v_now := v_lock.o_now;
   if v_task.id is null then
     -- A repeat of the call that quarantined the task over a corrupt checkpoint gets that response
-    -- again. Its arguments, the value included, are hashed only when such a call ended the attempt.
-    if exists (select 1 from ripresa.attempts as a
-               where a.task_id = p_task_id and a.epoch = p_epoch and a.lease_token = p_lease_token
-                 and a.operation = 'put_checkpoint') then
-      status := (ripresa.recorded_response(p_task_id, p_epoch, p_lease_token, 'put_checkpoint',
-        ripresa.request_hash(jsonb_build_array(p_seq, p_kind, p_name, v_value)))).o_status;
-    end if;
-    status := coalesce(status, 'lease_lost');
+    -- again, read over both places (recorded_response, E17's LeaseCall): the attempt may have moved
+    -- with its task, so no guard on the live attempts alone (final review D3, log_append's twin).
+    status := coalesce((ripresa.recorded_response(p_task_id, p_epoch, p_lease_token, 'put_checkpoint',
+      ripresa.request_hash(jsonb_build_array(p_seq, p_kind, p_name, v_value)))).o_status, 'lease_lost');
     return next;
     return;
   end if;

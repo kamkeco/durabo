@@ -1,4 +1,19 @@
 // The reference for cron fire times: croner (https://github.com/Hexagon/croner, 11.0.0), an
+
+// The zones the fire-time comparisons cover: northern and southern daylight saving at 01:00, 02:00
+// and 03:00, at midnight (Havana, Santiago, Asuncion, Sao Paulo until 2019, Tehran until 2022,
+// Cairo), 30-minute (Lord Howe) and 2-hour (Troll) shifts, quarter-hour offsets, Ramadan
+// suspensions (Casablanca), zones that dropped daylight saving (Sao Paulo, Mexico City, Tehran,
+// Apia) or moved their offset (Volgograd, Almaty), and zones without any (Phoenix, Kolkata).
+export const ZONES = [
+  'America/New_York', 'America/Los_Angeles', 'America/Phoenix', 'America/Havana',
+  'America/Sao_Paulo', 'America/Santiago', 'America/Asuncion', 'America/St_Johns',
+  'America/Mexico_City', 'Europe/London', 'Europe/Berlin', 'Europe/Dublin', 'Europe/Volgograd',
+  'Asia/Tehran', 'Asia/Jerusalem', 'Asia/Almaty', 'Asia/Kolkata', 'Asia/Kathmandu',
+  'Australia/Sydney', 'Australia/Lord_Howe', 'Pacific/Chatham', 'Africa/Cairo', 'Antarctica/Troll',
+  'Africa/Casablanca',
+];
+
 // independent implementation on Node's own time-zone data (ICU), reconciled with Ripresa's rules
 // for daylight saving.
 //
