@@ -136,6 +136,8 @@ begin
   -- SERIALIZABLE instead of counting without the other's child, and under READ COMMITTED it
   -- counts in a new statement after the other committed. A retry counts again.
   update ripresa.tasks as t set wait_version = t.wait_version + 1 where t.id = p_task_id;
+  -- The bound itself is the one in force: queue_fresh, as send's (contract section 3, "Snapshots").
+  perform ripresa.queue_fresh(v_task.queue);
   perform ripresa.check_task_bound('children', p_task_id,
     (select count(*) from (select 1 from ripresa.tasks as c
                            where c.parent_id = p_task_id and c.state not in ('succeeded', 'failed', 'cancelled')

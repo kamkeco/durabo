@@ -6,7 +6,7 @@
 
 import { expect, test } from '../../fixtures/index.ts';
 import { callBuffers, claimSql, HEAVY, lit, T0 } from '../claims/helpers.ts';
-import { Engine } from '../engine/helpers.ts';
+import { Engine, sqlError } from '../engine/helpers.ts';
 import { enqueueKeyed } from './helpers.ts';
 
 /** Bucket (queue, key)'s shard 0: its id and held_due as ms after T0 (null: none); null before its first take. */
@@ -343,7 +343,11 @@ test.describe('rate limits: removing a rate', () => {
     expect((await bucket(e))?.id).not.toBe(b?.id);
   });
 
-  test('removal racing a late hold: enqueue with the old settings in its snapshot holds a task by the retired bucket; the next visit releases it, moving it to its key\'s bucket', async ({ db }) => {
+  // Until FD-A the late enqueue acted on its snapshot's settings and held the task by the retired
+  // bucket, which the next visit repaired. The queue's settings are now the ones in force at every
+  // level (contract section 3, "Snapshots"): the stale enqueue raises 40001, and its retry holds the
+  // task by its key's bucket at once.
+  test('removal racing a late hold: enqueue with the old settings in its snapshot raises 40001, and its retry holds the task by its key\'s bucket', async ({ db }) => {
     const e = await Engine.open(db);
     await spent(e);
     await e.enqueue('q', 'job', 'parked', { concurrency_key: 'k' });
@@ -357,10 +361,14 @@ test.describe('rate limits: removing a rate', () => {
     await e.putQueue('q', { rate_limit: null });
     expect((await e.tick()).report.flow).toMatchObject({ rates_released: 1, rates_retired: 1 });
     expect(await e.query("select 1 from ripresa.flow_rates where queue = 'q' and key = ''")).toEqual([]);
+    expect((await sqlError(p.enqueue('q', 'job', 'late', { concurrency_key: 'k' })))?.code).toBe('40001');
+    await p.query('rollback');
+    expect(await heldByNothing(e)).toBe(0);
+    await p.query('begin isolation level repeatable read');
     const late = await p.enqueue('q', 'job', 'late', { concurrency_key: 'k' });
     await p.query('commit');
-    expect(await task(e, late)).toEqual({ state: 'held', held_by: own, rate_admitted: false });
-    expect(await heldByNothing(e)).toBe(1);
+    expect(own).not.toBe(key);
+    expect(await task(e, late)).toEqual({ state: 'held', held_by: key, rate_admitted: false });
     await e.tick();
     expect(await task(e, late)).toEqual({ state: 'held', held_by: key, rate_admitted: false });
     expect(await heldByNothing(e)).toBe(0);

@@ -200,6 +200,9 @@ begin
   v_next := coalesce((select e.position + 1 from ripresa.log_entries as e
                       where e.task_id = p_task_id and e.log = p_log
                       order by e.position desc limit 1), 0);
+  -- The bound in force (review D2): under REPEATABLE READ or SERIALIZABLE queue_fresh raises 40001
+  -- when a put_queue changed the queue since the snapshot or is changing it now.
+  perform ripresa.queue_fresh(v_task.queue);
   v_max := (select q.max_log_entries from ripresa.queues as q where q.name = v_task.queue);
   if v_next + v_n > v_max then
     perform ripresa.log_bound(p_task_id, 'max_log_entries', v_max);
