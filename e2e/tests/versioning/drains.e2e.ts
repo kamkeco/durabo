@@ -239,9 +239,14 @@ test.describe('drain_status says empty only once nothing that could have missed 
   }) => {
     const e = await Engine.open(db);
     await e.putQueue('q', {});
+    await e.putQueue('other', {});
+    await e.enqueue('q', 'job', {});
     const producer = await sessionAt(sessions, 'producer', 'repeatable read');
     await producer.begin();
-    await producer.query(ENQUEUE_SQL, ['q', 'job', '{}', '{}']);
+    // Into another queue: a REPEATABLE READ enqueue into q itself holds q's row share-locked until it
+    // ends (the queue's settings in force, contract section 3, "Snapshots"), and the drain, which
+    // writes q's row, would wait for it instead of settling.
+    await producer.query(ENQUEUE_SQL, ['other', 'job', '{}', '{}']);
     const pxid = await xidOf(producer);
     expect(await drain(e, 'q', 'job', 1)).toBe('draining');
     const held = await drainStatus(e, 'q', 'job', 1);

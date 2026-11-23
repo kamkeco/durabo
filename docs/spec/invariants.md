@@ -253,10 +253,24 @@ WHERE u.unpaired > 0;
 -- A child wait's records that don't match its outcome: a value outcome whose rows aren't
 -- exactly idx 0..count-1 (mode all) or the one winner at its index (mode first); rows of no
 -- such outcome; a recorded child that is still a task but not the waiter's child; a
--- recorded failure without its error, or a result on a child that didn't succeed. For a
--- task whose deletion has begun, the outcome and its rows may each be partial: only rows
--- outside a surviving outcome, or an outcome out of shape.
-WITH cw AS (SELECT task_id, seq, value -> 'value' AS v FROM pg_temp.checkpoints
+-- recorded failure without its error, or a result on a child that didn't succeed. Every
+-- outcome is first checked alone, in the shape the engine validates (mode all with a whole
+-- count of 1 to 1,000; mode first with count 1 and a whole index of 0 to 999; no other key).
+-- For a task whose deletion has begun, the outcome and its rows may each be partial: only
+-- rows outside a surviving outcome, or an outcome out of shape.
+WITH cw AS (SELECT task_id, seq, value -> 'value' AS v,
+                   coalesce(CASE
+                     WHEN jsonb_typeof(value -> 'value') IS DISTINCT FROM 'object' THEN false
+                     WHEN (value -> 'value') - 'count' = '{"mode": "all"}'::jsonb THEN CASE
+                       WHEN jsonb_typeof(value -> 'value' -> 'count') IS DISTINCT FROM 'number' THEN false
+                       ELSE (value -> 'value' ->> 'count')::numeric BETWEEN 1 AND 1000
+                            AND (value -> 'value' ->> 'count')::numeric = trunc((value -> 'value' ->> 'count')::numeric) END
+                     WHEN (value -> 'value') - 'index' = '{"mode": "first", "count": 1}'::jsonb THEN CASE
+                       WHEN jsonb_typeof(value -> 'value' -> 'index') IS DISTINCT FROM 'number' THEN false
+                       ELSE (value -> 'value' ->> 'index')::numeric BETWEEN 0 AND 999
+                            AND (value -> 'value' ->> 'index')::numeric = trunc((value -> 'value' ->> 'index')::numeric) END
+                     ELSE false END, false) AS shaped
+            FROM pg_temp.checkpoints
             WHERE kind = 'wait' AND value ->> 'outcome' = 'value'),
      rs AS (SELECT task_id, seq, count(*) AS n, min(idx) AS lo, max(idx) AS hi
             FROM pg_temp.wait_results GROUP BY task_id, seq)
@@ -268,19 +282,17 @@ WHERE CASE WHEN coalesce((to_jsonb(t) ->> 'deleting')::boolean
                          AND to_jsonb(t) ->> 'place' IN ('bucket', 'overflow'), false) THEN
         rs.lo < 0
         OR (cw.task_id IS NOT NULL AND CASE
-              WHEN cw.v ->> 'mode' = 'all' AND jsonb_typeof(cw.v -> 'count') = 'number' THEN
+              WHEN NOT cw.shaped THEN false
+              WHEN cw.v ->> 'mode' = 'all' THEN
                 rs.n IS NULL OR (rs.n <= (cw.v ->> 'count')::numeric AND rs.hi < (cw.v ->> 'count')::numeric)
-              WHEN cw.v ->> 'mode' = 'first' AND jsonb_typeof(cw.v -> 'index') = 'number' THEN
-                cw.v -> 'count' = '1'::jsonb AND (rs.n IS NULL OR (rs.n = 1 AND rs.lo = (cw.v ->> 'index')::numeric))
-              ELSE false END IS NOT TRUE)
+              ELSE rs.n IS NULL OR (rs.n = 1 AND rs.lo = (cw.v ->> 'index')::numeric) END IS NOT TRUE)
       ELSE cw.task_id IS NULL
         OR CASE
-             WHEN cw.v ->> 'mode' = 'all' AND jsonb_typeof(cw.v -> 'count') = 'number' THEN
+             WHEN NOT cw.shaped THEN false
+             WHEN cw.v ->> 'mode' = 'all' THEN
                coalesce(rs.n, 0) = (cw.v ->> 'count')::numeric
                AND (rs.n IS NULL OR (rs.lo = 0 AND rs.hi = rs.n - 1))
-             WHEN cw.v ->> 'mode' = 'first' AND jsonb_typeof(cw.v -> 'index') = 'number' THEN
-               cw.v -> 'count' = '1'::jsonb AND rs.n = 1 AND rs.lo = (cw.v ->> 'index')::numeric
-             ELSE false END IS NOT TRUE END
+             ELSE rs.n = 1 AND rs.lo = (cw.v ->> 'index')::numeric END IS NOT TRUE END
 UNION ALL
 SELECT r.task_id, r.seq FROM pg_temp.wait_results r
 LEFT JOIN pg_temp.tasks ch ON ch.id = r.child_id
@@ -634,7 +646,7 @@ The engine at 93add9e accepted fractional numbers beyond 2⁵³ − 1 up to the 
 
 ## I9 · Retention is fixed when a task finishes (E17)
 
-**Statement.** A task in a final state (`succeeded`, `failed`, `cancelled`) has `expire_at` = `finished_at` + r, for some retention r ≥ 0: its queue's `retention_ms` at its final transition, which sets both in one statement (the sum saturates at the value profile's last instant, 9999-12-31, so r can be less there). "At its final transition" means as the engine call that makes it sees the queue: the call reads the queue without a lock, so a `put_queue` that commits while that call runs applies from the next call (under REPEATABLE READ and SERIALIZABLE, from the next transaction), the setting being documented to apply from the next call, an exception to the stale-snapshot rule (the coordinator's decision on the tick audit's B1; a lock on the queue row at every final transition would land on the busiest row of every queue). A task in any other state has no `expire_at`: whatever takes a task out of its final state (`resume`) clears it, and a transition to `waiting`, `quarantined`, `ready` or `scheduled` sets none. So a change of a queue's retention applies to the tasks that finish afterwards, and retention (T22) deletes a final task once its `expire_at` has passed, keep rules allowing, and never one whose `expire_at` is the profile's last instant (contract section 8, Retention).
+**Statement.** A task in a final state (`succeeded`, `failed`, `cancelled`) has `expire_at` = `finished_at` + r, for some retention r ≥ 0: its queue's `retention_ms` at its final transition, which sets both in one statement (the sum saturates at the value profile's last instant, 9999-12-31, so r can be less there). "At its final transition" means as the engine call that makes it sees the queue: under READ COMMITTED the call reads the queue without a lock, so a `put_queue` that commits while that call runs applies from the next call (the tick audit's B1: no lock on the busiest row of every queue at READ COMMITTED); under REPEATABLE READ and SERIALIZABLE the transition share-locks the queue's row, so a `put_queue` committed after the snapshot raises `40001` and the retention is the one in force (the coordinator's decision of 2026-11-23, FD-A). A task in any other state has no `expire_at`: whatever takes a task out of its final state (`resume`) clears it, and a transition to `waiting`, `quarantined`, `ready` or `scheduled` sets none. So a change of a queue's retention applies to the tasks that finish afterwards, and retention (T22) deletes a final task once its `expire_at` has passed, keep rules allowing, and never one whose `expire_at` is the profile's last instant (contract section 8, Retention).
 
 **Kind.** State.
 

@@ -166,6 +166,10 @@ begin
   -- The same update moves the ring's lower bound: to the start of the newest stream_keep, but by at
   -- most this append's count plus stream_trim_extra(), so that after the setting is lowered the
   -- excess drains over the next appends instead of in one statement (SET reads the old row).
+  -- The ring's size in force: at REPEATABLE READ and SERIALIZABLE queue_fresh raises 40001 when the
+  -- queue's row changed since the snapshot, so a stale smaller stream_keep never trims chunks the
+  -- setting in force keeps (contract section 3, "Snapshots").
+  perform ripresa.queue_fresh(v_task.queue);
   v_keep := (select q.stream_keep from ripresa.queues as q where q.name = v_task.queue);
   insert into ripresa.stream_heads as h (task_id, next_position, kept_from)
   values (p_task_id, v_n, greatest(v_n - v_keep, 0))

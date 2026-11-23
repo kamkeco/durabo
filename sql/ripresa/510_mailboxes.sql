@@ -46,6 +46,7 @@ language plpgsql
 as $$
 declare
   v_state text;
+  v_queue text;
   v_position bigint;
   v_wait ripresa.waits;
 begin
@@ -54,7 +55,7 @@ begin
   -- found by one statement over both places; nothing is stored, and its unreceived messages moved
   -- with it. One that moved back meanwhile (resume) is locked again (review F13).
   loop
-    select t.state into v_state from ripresa.tasks as t where t.id = p_task_id for no key update;
+    select t.state, t.queue into v_state, v_queue from ripresa.tasks as t where t.id = p_task_id for no key update;
     exit when found;
     case ripresa.history_place(p_task_id)
       when 'finished' then return 'finished';
@@ -80,7 +81,10 @@ begin
       return 'delivered';
     end if;
   end if;
-  -- The bound on unconsumed messages (RP003), per the target's queue.
+  -- The bound on unconsumed messages (RP003), per the target's queue: the bound in force, which
+  -- queue_fresh makes it at REPEATABLE READ and SERIALIZABLE (40001 when a put_queue changed the
+  -- queue since the snapshot or is changing it; contract section 3, "Snapshots").
+  perform ripresa.queue_fresh(v_queue);
   perform ripresa.check_task_bound('messages', p_task_id,
     (select count(*) from (select 1 from ripresa.messages as m where m.task_id = p_task_id
                            limit (select q.max_task_messages from ripresa.queues as q

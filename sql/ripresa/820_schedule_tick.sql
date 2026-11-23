@@ -27,33 +27,91 @@ create type ripresa.schedule_plan as (
   dropped int
 );
 
--- The last p_n fire times in [p_from, p_before), oldest first, where p_from is a fire time. It
--- searches back from p_before in windows that grow fourfold, so the cost follows p_n and the
--- schedule's density, not how long ago p_from was.
+-- The latest fire time before p_before and at or after p_from, where p_from is a fire time; NULL
+-- when p_from isn't before p_before. It uses only the forward search (fire_after, the first fire
+-- after an instant), so it is right wherever that is (fire-times.e2e.ts holds it to croner): a
+-- window, first p_hint long, doubles back from p_before until it holds a fire, a few steps go
+-- forward from the first fire in it, then bisection to the microsecond finds the last. So its
+-- calls follow the logarithm of the distance back to that fire, never how many fires lie between
+-- (design rule 4: a schedule firing every second of January, ticked in July, makes about 70 calls,
+-- not millions). Each step keeps v_cand a fire and no fire in [v_hi, p_before).
+create function ripresa.fire_before(p_s ripresa.schedules, p_from timestamptz, p_before timestamptz, p_hint interval)
+returns timestamptz
+language plpgsql stable
+as $$
+declare
+  v_window interval := greatest(p_hint, interval '1 microsecond');
+  v_cand timestamptz;
+  v_hi timestamptz := p_before;
+  v_t timestamptz;
+  v_f timestamptz;
+begin
+  if p_from >= p_before then
+    return null;
+  end if;
+  loop
+    if v_window >= p_before - p_from then
+      v_cand := p_from;
+      exit;
+    end if;
+    v_t := p_before - v_window;
+    v_f := ripresa.fire_after(p_s.cron, p_s.every_ms, p_s.anchor, p_s.time_zone, v_t);
+    if v_f < p_before then
+      v_cand := v_f;
+      exit;
+    end if;
+    -- None in (v_t, p_before).
+    v_hi := v_t + interval '1 microsecond';
+    v_window := v_window * 2;
+  end loop;
+  -- The window's fires are rarely many: a few steps forward usually reach the last.
+  for i in 1 .. 3 loop
+    v_f := ripresa.fire_after(p_s.cron, p_s.every_ms, p_s.anchor, p_s.time_zone, v_cand);
+    if v_f is null or v_f >= v_hi then
+      return v_cand;
+    end if;
+    v_cand := v_f;
+  end loop;
+  -- Bisection over the microseconds strictly between v_cand and v_hi: a fire after the middle one
+  -- moves v_cand past it, none moves v_hi down to it; either halves them.
+  while v_hi - v_cand > interval '1 microsecond' loop
+    v_t := v_cand + floor((extract(epoch from v_hi - v_cand) * 1000000 - 1) / 2)::bigint * interval '1 microsecond';
+    v_f := ripresa.fire_after(p_s.cron, p_s.every_ms, p_s.anchor, p_s.time_zone, v_t);
+    if v_f < v_hi then
+      v_cand := v_f;
+    else
+      v_hi := v_t + interval '1 microsecond';
+    end if;
+  end loop;
+  return v_cand;
+end $$;
+
+-- The last p_n fire times in [p_from, p_before), oldest first, where p_from is a fire time: one
+-- fire_before each, so the cost follows p_n (the fires the missed-run policy keeps, and the one
+-- before them it records as dropped), never the gap or the fires in it it drops. Each search
+-- starts from the spacing of the two fires found before it: two calls a fire on a regular
+-- schedule.
 create function ripresa.last_fires(p_s ripresa.schedules, p_from timestamptz, p_before timestamptz, p_n int)
 returns timestamptz[]
 language plpgsql stable
 as $$
 declare
-  v_window interval := interval '1 second';
-  v_start timestamptz;
+  v_fires timestamptz[] := '{}';
+  v_before timestamptz := p_before;
+  v_hint interval := interval '1 second';
   v_f timestamptz;
-  v_fires timestamptz[];
 begin
-  loop
-    v_start := greatest(p_before - v_window, p_from);
-    v_fires := '{}';
-    v_f := case when v_start = p_from then p_from
-                else ripresa.fire_after(p_s.cron, p_s.every_ms, p_s.anchor, p_s.time_zone, v_start) end;
-    while v_f is not null and v_f < p_before loop
-      v_fires := v_fires || v_f;
-      v_f := ripresa.fire_after(p_s.cron, p_s.every_ms, p_s.anchor, p_s.time_zone, v_f);
-    end loop;
-    if cardinality(v_fires) >= p_n or v_start = p_from then
-      return v_fires[greatest(cardinality(v_fires) - p_n + 1, 1):];
+  while cardinality(v_fires) < p_n loop
+    v_f := ripresa.fire_before(p_s, p_from, v_before, v_hint);
+    exit when v_f is null;
+    if cardinality(v_fires) > 0 then
+      -- In microseconds alone: a day in an interval would be a calendar day in the session's zone.
+      v_hint := (extract(epoch from v_before - v_f) * 1000000 + 1)::bigint * interval '1 microsecond';
     end if;
-    v_window := v_window * 4;
+    v_fires := v_f || v_fires;
+    v_before := v_f;
   end loop;
+  return v_fires;
 end $$;
 
 -- The occurrences one pass creates for a schedule at most: 10, or fewer if the rows they touch

@@ -1,12 +1,12 @@
-// A final transition fixes expire_at from its queue's retention as the engine call's own snapshot
-// sees it (contract section 8, Retention; invariant I9; the coordinator's decision on the tick
-// audit's B1): a put_queue that commits before a call starts applies to it, on every path that
-// makes a task final, whatever the caller's isolation level, and one that commits after the call's
-// snapshot applies from the next call.
+// A final transition fixes expire_at from its queue's retention in force (contract section 8,
+// Retention; invariant I9; the tick audit's B1 at READ COMMITTED, the coordinator's decision of
+// 2026-11-23 above it): a put_queue that commits before a call starts applies to it, on every path
+// that makes a task final, whatever the caller's isolation level; under REPEATABLE READ or
+// SERIALIZABLE a call whose snapshot predates the change raises 40001 instead of using the old one.
 
 import { expect, test } from '../../fixtures/index.ts';
 import type { Session, Sessions } from '../../fixtures/index.ts';
-import { BOOM, Engine } from '../engine/helpers.ts';
+import { BOOM, Engine, sqlError } from '../engine/helpers.ts';
 import { spawn, waitTasks } from '../waits/helpers.ts';
 
 const CAPS = [
@@ -40,21 +40,23 @@ async function caller(sessions: Sessions, e: Engine): Promise<Session> {
 const raise = (e: Engine) => e.putQueue('q', { retention_ms: NEW });
 
 test.describe("a final transition takes its queue's retention as its call sees it", () => {
-  test('complete, and a call whose snapshot predates the change keeps the earlier retention until its next call', async ({ db, sessions }) => {
+  test('complete, and a call whose snapshot predates the change raises 40001, its retry taking the new retention', async ({ db, sessions }) => {
     const e = await Engine.open(db);
     await e.putQueue('q', { retention_ms: OLD });
     const [a, b] = [await e.enqueue('q', 'job', {}), await e.enqueue('q', 'job', {})];
     const leases = await e.claim('q', { caps: CAPS, limit: 2 });
     const lease = (id: string) => leases.find((l) => l.task_id === id)!;
     const c = await caller(sessions, e);
-    // A transaction whose snapshot was taken before the change commits.
+    // A transaction whose snapshot was taken before the change commits: 40001, nothing changed.
     await c.begin();
     await c.query('select 1');
     await raise(e);
+    expect((await sqlError(c.query(COMPLETE_SQL, [a, lease(a).epoch, lease(a).lease_token, '1'])))?.code).toBe('40001');
+    await c.rollback();
+    expect((await e.one<{ state: string }>('select state from ripresa_test.tasks where id = $1', [a])).state).toBe('running');
+    // The retry, and the next call, see it.
     expect(await c.query(COMPLETE_SQL, [a, lease(a).epoch, lease(a).lease_token, '1'])).toEqual([{ s: 'ok' }]);
-    await c.commit();
-    expect(await retentionOf(e, a)).toEqual({ state: 'succeeded', ms: OLD });
-    // The next call sees it.
+    expect(await retentionOf(e, a)).toEqual({ state: 'succeeded', ms: NEW });
     expect(await c.query(COMPLETE_SQL, [b, lease(b).epoch, lease(b).lease_token, '1'])).toEqual([{ s: 'ok' }]);
     expect(await retentionOf(e, b)).toEqual({ state: 'succeeded', ms: NEW });
   });
