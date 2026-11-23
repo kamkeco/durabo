@@ -41,7 +41,12 @@ export const ENGINE_PATHS = ['sql/ripresa', 'sql/migrations'] as const;
 export const QUEUES = ['waits', 'kids'] as const;
 /** Tasks enqueued before the fleet starts on a queue no worker serves: the active set a step meets. */
 const IDLE_QUEUE = 'up_idle';
-/** The CLI's session, which holds the migration's locks: the sampler counts the waits behind it. */
+/**
+ * The name every migrate CLI gives its sessions (its fallback application_name). The job's run names
+ * its own after it and its database (`ripresa-migrate-<database>`, through PGAPPNAME), and the
+ * sampler reads only this database's sessions of that name: another migrator in the cluster, waiting
+ * at a step of the same number, never counts as this run's wait (final review D2-2).
+ */
 export const MIGRATOR = 'ripresa-migrate';
 /** lock_timeout's timer firing late, and the queued session waking, on a loaded machine (online.e2e.ts). */
 export const TIMER_SLACK_MS = 50;
@@ -298,10 +303,11 @@ export interface JobOptions {
   /** Where to write the dry run's JSON (`ripresa migrate --dry-run --json`), the upgrade guide's input. */
   readonly dryRunFile?: string;
   /**
-   * Started with the job's database URL just before the migration (a test's blocker); the function
-   * it resolves to is awaited once the migration has ended.
+   * Started with the job's database URL and the application_name of the run's migrator sessions just
+   * before the migration (a test's blocker); the function it resolves to is awaited once the
+   * migration has ended.
    */
-  readonly alongside?: (url: string) => Promise<() => Promise<void>>;
+  readonly alongside?: (url: string, migrator: string) => Promise<() => Promise<void>>;
 }
 
 interface Enqueue {
@@ -387,6 +393,9 @@ export async function runUpgradeJob(o: JobOptions): Promise<JobResult> {
       await installEngine(ref.directUrl, engineSql());
       const bundle = bundleFile(await jobBundle(ref.directUrl, o.extra ?? []));
       const env = { RIPRESA_BUNDLE: bundle.path };
+      // This run's migrator: the migrate CLI below names its sessions so (PGAPPNAME), and the
+      // sampler takes only this database's sessions of this name, within 63 bytes (NAMEDATALEN).
+      const migrator = `${MIGRATOR}-${job.name}`.slice(0, 63);
       const admin = await connect(job.directUrl, 'e17-job');
       const workers: ManagedProcess[] = [];
       let stopped = false;
@@ -455,8 +464,10 @@ export async function runUpgradeJob(o: JobOptions): Promise<JobResult> {
                     `select (1000 * extract(epoch from clock_timestamp() - l.waitstart))::float8 as ms, left(a.query, 200) as query
                        from pg_catalog.pg_locks as l join pg_catalog.pg_stat_activity as a on a.pid = l.pid
                       where not l.granted and l.waitstart is not null and a.application_name <> $1
-                        and exists (select 1 from pg_catalog.pg_stat_activity as m where m.application_name = $1 and m.pid = any (pg_catalog.pg_blocking_pids(l.pid)))`,
-                    [MIGRATOR],
+                        and exists (select 1 from pg_catalog.pg_stat_activity as m
+                                     where m.datname = pg_catalog.current_database() and m.application_name = $1
+                                       and m.pid = any (pg_catalog.pg_blocking_pids(l.pid)))`,
+                    [migrator],
                   )
                 ).rows;
                 for (const r of rows) if (r.ms > slowestWait.ms) slowestWait = { ms: r.ms, query: r.query };
@@ -465,10 +476,10 @@ export async function runUpgradeJob(o: JobOptions): Promise<JobResult> {
                     `select l.pid || ':' || l.waitstart::text as id, (pg_catalog.regexp_match(a.query, $2))[1] || '.' || (pg_catalog.regexp_match(a.query, $2))[2] as step,
                             extract(epoch from a.xact_start)::float8 as xact, (1000 * extract(epoch from clock_timestamp() - l.waitstart))::float8 as ms
                        from pg_catalog.pg_locks as l join pg_catalog.pg_stat_activity as a on a.pid = l.pid
-                      where a.application_name = $1 and not l.granted and l.waitstart is not null
+                      where a.datname = pg_catalog.current_database() and a.application_name = $1 and not l.granted and l.waitstart is not null
                         and not exists (select 1 from pg_catalog.pg_locks as g where g.pid = l.pid and g.granted and g.locktype = 'relation'
                                         and g.mode in ('ShareLock', 'ShareRowExclusiveLock', 'ExclusiveLock', 'AccessExclusiveLock'))`,
-                  [MIGRATOR, String.raw`migrate_done\((\d+), (\d+)\)`],
+                  [migrator, String.raw`migrate_done\((\d+), (\d+)\)`],
                   )
                 ).rows;
                 for (const r of own) {
@@ -506,9 +517,9 @@ export async function runUpgradeJob(o: JobOptions): Promise<JobResult> {
           }
         })();
         loops.push(reader);
-        const along = o.alongside === undefined ? undefined : await o.alongside(job.directUrl);
+        const along = o.alongside === undefined ? undefined : await o.alongside(job.directUrl, migrator);
         const t0 = Date.now();
-        const run = await cli(o.procs, job, ['migrate', '--json'], { env, timeoutMs: 600_000 });
+        const run = await cli(o.procs, job, ['migrate', '--json'], { env: { ...env, PGAPPNAME: migrator }, timeoutMs: 600_000 });
         const t1 = Date.now();
         await along?.();
         reading = false;
