@@ -618,7 +618,9 @@ and its cleanup (`migrate_cleanup`), and an error recorded (`migrate_fail`, with
 The `actor` is the login that connected (with `--role`, the member, not the owner); `on_behalf_of`
 is `RIPRESA_ON_BEHALF_OF`, else the operating system's user name (at most 255 bytes, else exit 2),
 which the CLI sets as the session's `ripresa.on_behalf_of` over any startup option. A step that
-fails leaves no row of its own, and a dry run writes none.
+fails leaves no row of its own, and a dry run writes none. Nor does the install into a database
+without Ripresa: the role that ran it owns the engine it created, and every migration after the
+base is audited.
 
 It prints what happens as it happens: the migrations by status (`installed`, `adopted`, `applied`,
 `in progress`, `replaced`, `registered`, then `newer` for those the database has beyond the bundle),
