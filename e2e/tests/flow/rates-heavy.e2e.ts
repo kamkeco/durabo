@@ -111,7 +111,7 @@ for (const s of SHAPES) {
   const backlog = Math.ceil(1.5 * s.seconds * s.rate);
   const title = `${s.rate} a second, burst ${s.burst}, ${s.workers} worker processes, ${s.seconds} s: `
     + 'the starts within 1% of the rate, every 1 s window within rate + burst, no held task without a due time';
-  test(title, { timeout: (s.seconds * 1000) + 300_000 + (backlog * 2 * 0.2) }, async ({ db, procs }) => {
+  test(title, { timeout: (s.seconds * 1000) + 300_000 + (backlog * 2 * 0.2) + (s.seconds > 60 ? 900_000 : 0) }, async ({ db, procs, invariants }) => {
     const e = await Engine.openRealClock(db);
     for (const q of QUEUES) {
       await e.putQueue(q.queue, q.settings(s));
@@ -176,6 +176,12 @@ for (const s of SHAPES) {
       expect(o.worst_1s, `${o.queue}: the worst 1 s window`).toBeLessThanOrEqual(o.window_bound);
       expect(o.held_without_due, `${o.queue}: held without a due time`).toBe(0);
       expect(o.left, `${o.queue}: demand above the rate throughout`).toBeGreaterThan(0);
+    }
+    if (s.seconds > 60) {
+      // The catalog on what the run left, every worker gone, with no time budget: the teardown's
+      // check (25 s) doesn't cover a few hundred thousand tasks (G1's first heavy run: S timed out).
+      await invariants.expectHold({ statementTimeoutMs: 900_000 });
+      invariants.optOut('checked in full just before, after the run, with a 15-minute statement timeout: the teardown budget does not cover this many tasks');
     }
   });
 }
