@@ -623,7 +623,9 @@ SQLSTATE only). The `actor` is the login that connected (with `--role`, the memb
 `on_behalf_of` is `RIPRESA_ON_BEHALF_OF`, else the operating system's user name (at most 255 bytes,
 else exit 2), which the CLI sets as the session's `ripresa.on_behalf_of` over any startup option. A
 step that fails leaves no row of its own. A dry run writes none: it tells the engine its transaction
-is a dry run's (`ripresa.migrate_dry_run`), so it changes no row and no sequence.
+is a dry run's (`ripresa.migrate_dry_run`), so it changes no row and no sequence. The engine ignores
+that setting when it comes from a startup option (`PGOPTIONS`, a pooler's options), so a real run is
+audited whatever the session was started with.
 
 It prints what happens as it happens: the migrations by status (`installed`, `adopted`, `applied`,
 `in progress`, `replaced`, `registered`, then `newer` for those the database has beyond the bundle),

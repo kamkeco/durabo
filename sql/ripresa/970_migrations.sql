@@ -73,7 +73,9 @@ end $$;
 -- so the dry run would change a sequence. The setting is the client's word that it rolls back, as
 -- every other call of the loop takes the client's word for its own transaction boundaries; a client
 -- that set it and committed would leave its records unaudited, which only the owner can do, and the
--- owner can write the audit too.
+-- owner can write the audit too. A session's own value never counts: migrate_lock (971), call 2,
+-- clears it at session level, so a startup option (a leftover PGOPTIONS, a pooler's options) can't
+-- silence a real run's audit (FD2c); only the transaction-local value set after call 2 does.
 create function ripresa.migration_record_audit(p_action text, p_details jsonb) returns void
 language plpgsql volatile
 set search_path = pg_catalog, pg_temp

@@ -99,8 +99,11 @@ begin
   perform ripresa.migration_owner_check();
   perform ripresa.migration_create_check();
   -- A run starts here: its first committed chunk of a batch step is audited (migrate_done, 973),
-  -- whatever the session's startup options said.
+  -- and only a dry run's own transaction-local ripresa.migrate_dry_run, set after its BEGIN,
+  -- silences the audit of its records (migration_record_audit, 970), whatever the session's
+  -- startup options said (a leftover PGOPTIONS or a pooler's options; FD2c).
   perform set_config('ripresa.migrate_batch_audited', '', false);
+  perform set_config('ripresa.migrate_dry_run', '', false);
   v_owner := ripresa.migration_owner();
   foreach v_key in array array[ripresa.migration_lock_key(), ripresa.maintenance_lock_key()] loop
     continue when exists (select 1 from pg_locks as l
