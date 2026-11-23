@@ -241,8 +241,10 @@ begin
   return greatest(least(p_n, v_free - v_owed - v_admitted), 0);
 end $$;
 
--- Admits up to p_n tasks held by limit p_key_id (T21): ready again, at the fence time, oldest in
--- claim order first, but no more than its room (flow_room). Takes held tasks without waiting.
+-- Admits up to p_n tasks held by limit p_key_id (T21): ready again, oldest in claim order first,
+-- but no more than its room (flow_room). Takes held tasks without waiting. An admitted task keeps
+-- its run_at, so its place in claim order (G1b, 2026-11-23): it was parked from the head of claim
+-- order, so it is ahead of any ready task a claim would still park, and the next claims reach it.
 -- Returns how many it admitted.
 create function ripresa.flow_admit(p_key_id bigint, p_n int) returns int
 language plpgsql
@@ -255,10 +257,10 @@ begin
   if v_room <= 0 then
     return 0;
   end if;
-  -- Read once for run_at and entered_at (E18): the update takes its rows SKIP LOCKED, never waiting,
-  -- so this is the fence time it read per row before.
+  -- Read once for entered_at (E18): the update takes its rows SKIP LOCKED, never waiting, so this is
+  -- the fence time it read per row before.
   v_now := ripresa.fence_now();
-  update ripresa.tasks as t set state = 'ready', run_at = v_now,
+  update ripresa.tasks as t set state = 'ready',
     entered_by = ripresa.entered_code('admit'), entered_at = v_now
   where t.id = any (array(
     select h.id from ripresa.tasks as h

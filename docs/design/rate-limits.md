@@ -568,8 +568,19 @@ from the text above or fills what it left open, with the reason:
 - *The visit admits a bucket only when it has no due time*; one with a due time costs a probe of
   `flow_rates` (section 6), and path 1 admits it at its time (round 2b: before it, the visit also
   admitted due buckets, and one that filled every batch held the visit's cursor).
-- *A released task is `ready` with `run_at = now`*, as every admission (T21) sets it: its place in
-  claim order is the time of its release. Moves keep it.
+- *An admitted or released task keeps its `run_at`*, as every admission (T21) does, and so its place
+  in claim order (coordinator's decision, 2026-11-23, G1b). A held task was ready, so its `run_at` is
+  past, and invariant I's "ready only when `run_at <= fence_now()`" holds. Claims park from the head
+  of claim order (no overtaking), so what a bucket admits is ahead of any ready task a claim would
+  still park: the next claims reach it, FIFO through the bucket. Before G1b an admission set
+  `run_at = now`, which put the admitted tasks behind a ready backlog enqueued before the bucket held
+  tasks: until claims, 100 a claim, had parked all of it, no admitted task was reached and the tokens
+  past the burst were lost (G1: 183 a second of 200 over 30 s with a 9,000-task backlog and 8
+  workers; `e2e/tests/flow/admitted-order.e2e.ts`). Moves keep `run_at` too. Not chosen: a separate
+  lookup of admitted tasks in every claim, an index probe on every claim of a rate-limited queue.
+  What reads `run_at` now counts an admitted task's time held: schedule-to-start, the oldest ready
+  task's age, `ready_versions`' `oldest_run_at` and explain's `waiting_ms` (observability.md 2.2,
+  2.3, 2.5); `entered_at` is the admission's time.
 - *An id that names neither a bucket nor a slot limit* is released by the visit through step 2 when
   its queue has a rate (a late hold), and as slice 5 releases a removed slot limit's tasks (ready, by
   the batch with its per-row error handling) when it has none.

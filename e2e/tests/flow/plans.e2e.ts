@@ -97,7 +97,7 @@ test("the flow job plans every statement as index probes over grown tables, in e
   expect({
     heldVisit: ran("where t.state = 'held' and t.held_by > v_after"),
     pay: ran('delete from ripresa.flow_free as f where f.key_id = v_key and f.slot = v_s'),
-    admit: ran('update ripresa.tasks as t set state = \'ready\', run_at = p_now'),
+    admit: ran('update ripresa.tasks as t set state = \'ready\', entered_by = ripresa.entered_code(\'admit\'), entered_at = p_now'),
     sweep: ran('delete from ripresa.flow_slots as s where s.key_id = v_key'),
     fold: ran('update ripresa.flow_counts as c set n = v_sum'),
     walkReady: ran("(t.task, t.handler_version, t.claim_rank, t.run_at, t.id) < (e.c_task"),

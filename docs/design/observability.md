@@ -839,7 +839,9 @@ both at 1M pending and 10M finished, and E16 certifies the 5 ms.
   with mixed priorities or more keys a lower bound (a task behind a higher-priority head, or of a
   key past the cap, may be older). Routing keys are a parameter of the envelope (Astra): the
   one-queue read stays flat as other queues' keys grow, but a queue's own keys cost a probe each
-  for this sample, which the cap bounds.
+  for this sample, which the cap bounds. The age is from the head's `run_at`: for a task a limit
+  admitted, that is when it was due before it was held (T21 keeps it, G1b), so the time held counts
+  (its `entered_at` is the admission). `ready_versions`' `oldest_run_at` is the same `run_at`.
 - Live workers: exact (workers seen within 30 s; their registrations are bounded by the fleet).
 - `tick` lag per job: `maintenance_lag()`'s answer, with its `capped`.
 
@@ -850,7 +852,7 @@ computes claim latency and step durations as OpenTelemetry histograms.**
 
 | Latency | Computed by | How | Cost |
 |---|---|---|---|
-| schedule-to-start: from when a task last became ready to its claim | the engine | the trigger reads the claimed row: `NEW.entered_at` (the claim's fence time) less `OLD.run_at` | none: it rides on the claim's delta |
+| schedule-to-start: from when a task was last due (its `run_at`: a release and a limit's admission keep it, so time held by a limit counts) to its claim | the engine | the trigger reads the claimed row: `NEW.entered_at` (the claim's fence time) less `OLD.run_at` | none: it rides on the claim's delta |
 | attempt duration: from the claim to the attempt's end, per outcome (`succeeded`, `failed` with lost and cancelled, `suspended` for sleeps, waits and releases) | the engine | the trigger reads `NEW.entered_at − OLD.entered_at`: on a transition out of `running` the old row's `entered_at` is the claim's time (2.1) | none: it rides on the attempt's last delta, with no read of `attempts` |
 | claim latency: a claim call's round trip | the SDK | `ripresa.client.operation.duration` with `ripresa.operation = claim` | a clock read per call |
 | step duration, and every call's round trip | the SDK | `ripresa.step.duration`; `ripresa.client.operation.duration` by operation | a clock read per step and call |
@@ -862,6 +864,8 @@ can't time its own call (section 1 allows the wall clock only in `tick`'s budget
 sees a step that hasn't checkpointed, so those two stay in the SDK. A released task keeps its
 `run_at` (section 7), so its next schedule-to-start includes the attempt that released it: the
 metric measures how long work waited since it was first ready, which is what an operator scales on.
+A task a concurrency or rate limit held and admitted keeps its `run_at` too (T21, G1b), so its
+schedule-to-start includes the time it was held: a rate-limited queue's backlog shows as latency.
 
 Alternatives: everything in the SDK costs the engine nothing, but an operator without the SDK's
 exporter sees nothing, a worker that crashes reports nothing about its attempt, workers' clocks
@@ -989,7 +993,7 @@ that are draining (`workers.draining`, as `ready_versions` already excludes them
 | | `ready.no_worker` | the scan of live, non-draining registrations of its queue ended under its cap, and none registers `(task, version)` | `task`, `version`, the versions live workers do serve (up to 10), `live_workers` |
 | | `ready.worker_unknown` | that scan reached its cap (1,000) without a match: absence unproven | `scanned`, `capped: true` |
 | | `ready.behind` | a serving worker is live and ready tasks of its routing key are ahead of it in claim order | `ahead` (`{"count", "capped"}`, counted to 1,000 along `tasks_ready`), `live_workers` |
-| | `ready.next` | nothing is ahead of it: the next claim of a serving worker takes it | `live_workers`, `waiting_ms` since `run_at`, `entered_by` (released, retried at once, woken, admitted, resumed, promoted) |
+| | `ready.next` | nothing is ahead of it: the next claim of a serving worker takes it | `live_workers`, `waiting_ms` since `run_at` (for an admitted task, held time included: T21 keeps `run_at`), `entered_by` (released, retried at once, woken, admitted, resumed, promoted) |
 | `held` | `held.past_deadline` | its start or total deadline has passed | `deadline`, `at`, the `deadlines` job's lag |
 | | `held.concurrency` | its limit exists (`task_detail`'s `flow`) | `limit` (`queue` or `key`), `key`, `max_running`, `in_use`, `owed`, `held` (each counted to its cap) |
 | | `held.rate_limit` | `held_by` names a rate bucket whose rate is set (E09, contract "Rate limits"): it waits for a token | `limit` (`queue` or `key`), `key`, `rate_limit`, `rate_interval_ms`, `rate_burst` (as a claim reads them: 1,000 ms and the limit by default), `tokens` now, `next_token_at` (null with a token now); `next.at` the bucket's next admission (`held_due`), else its next token |

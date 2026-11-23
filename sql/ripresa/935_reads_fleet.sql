@@ -328,8 +328,8 @@ end $$;
 
 -- The versions ready tasks need, a page of routing keys (queue, task, version) of the ready
 -- structure, found by skipping along tasks_ready one key at a time: at most p_limit (1 to 1,000).
--- ready counts the key's tasks (at most 1,000: capped when more), oldest_run_at is when its head
--- became ready, and workers counts the live workers (seen within p_live_ms, not draining) whose
+-- ready counts the key's tasks (at most 1,000: capped when more), oldest_run_at is its head's run_at
+-- (when it was last due: a task a limit admitted keeps the run_at it was held with), and workers counts the live workers (seen within p_live_ms, not draining) whose
 -- registration names the queue and the task at that version: none means nothing will claim them.
 -- The live workers are read once, at most half the call's budget of them (workers_capped says
 -- there are more, so workers is a lower bound); the keys share what's left, and a key whose count
