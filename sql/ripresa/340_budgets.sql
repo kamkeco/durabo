@@ -278,12 +278,20 @@ begin
     return next;
     return;
   end if;
-  -- A repeat: this seq's holds of this epoch, by unit (a later statement under the row lock). The
-  -- snapshot's holds are current: every change to them writes the task row lock_lease just locked,
-  -- which at REPEATABLE READ and SERIALIZABLE raises 40001 when one committed after the snapshot.
-  v_held := (select jsonb_object_agg(x.unit, h.amount) from ripresa.budget_holds as h
-             join ripresa.budgets as x on x.id = h.budget_id
-             where h.task_id = p_task_id and h.seq = p_seq and h.epoch = p_epoch);
+  -- A repeat: this seq's holds of this epoch, by unit (a later statement under the row lock), read
+  -- FOR SHARE (contract section 3, "Snapshots"; FD-A's re-review, RFD1). A hold inserted after a
+  -- REPEATABLE READ or SERIALIZABLE snapshot wrote the task row lock_lease just locked (below), and
+  -- one an attempt's end removed did too (the trigger runs on the row's own update); a hold a
+  -- budget_settle deleted after the snapshot is still visible to it, and locking it raises 40001
+  -- (concurrent delete) instead of answering exists with nothing held. The settle doesn't write the
+  -- task row for this, which would cost every settle a row update: the lock costs only a repeat,
+  -- which meets the rows; the first call finds none. It waits for no one a lease holder doesn't
+  -- already wait for: whatever deletes holds holds the task row lock_lease took first.
+  v_held := (select jsonb_object_agg(x.unit, h.amount)
+             from (select y.budget_id, y.amount from ripresa.budget_holds as y
+                   where y.task_id = p_task_id and y.seq = p_seq and y.epoch = p_epoch
+                   for share) as h
+             join ripresa.budgets as x on x.id = h.budget_id);
   if v_held is not null then
     if exists (select 1 from jsonb_each(v_held) as e where (p_amounts ->> e.key)::bigint is distinct from (e.value)::bigint) then
       perform ripresa.invalid('amounts', format('seq %s already holds another reservation', p_seq));
@@ -312,10 +320,9 @@ begin
     -- of the attempt's holds (contract section 3, "Snapshots"; review D5). budget_settle decides
     -- from which holds its seq has, and a hold inserted after a REPEATABLE READ or SERIALIZABLE
     -- settle's snapshot is invisible to it; its lock_lease locks this row FOR NO KEY UPDATE, which
-    -- raises 40001 when the row changed since the snapshot. Every removal writes it too: a settle
-    -- (budget_settle, RFD1) and the attempt's end (the trigger below runs on the task row's own
-    -- update), so the repeat check above never answers exists for a hold a later commit removed. A
-    -- HOT update (no index holds budget_held), one per reservation, under the row lock already held.
+    -- raises 40001 when the row changed since the snapshot. A removal is caught by the repeat check's
+    -- lock above (a settle's delete) or by this row (the attempt's end). A HOT update (no index holds
+    -- budget_held), one per reservation, under the row lock already held.
     update ripresa.tasks as t set budget_held = true where t.id = p_task_id;
   end if;
   status := 'reserved';
@@ -374,14 +381,9 @@ begin
     return 'settled';
   end if;
   perform ripresa.budgets_charge(v_ids, v_amounts, v_used);
+  -- A repeated budget_reserve whose snapshot predates this delete locks the deleted holds and
+  -- raises 40001 (its repeat check, RFD1).
   delete from ripresa.budget_holds as h where h.task_id = p_task_id and h.seq = p_seq and h.epoch = p_epoch;
-  -- The removal writes the task row too, as a reservation does: every change to a task's holds
-  -- advances that witness (contract section 3, "Snapshots"; FD-A's re-review, RFD1). A repeated
-  -- budget_reserve whose REPEATABLE READ or SERIALIZABLE snapshot predates this settle still sees
-  -- the hold and would answer exists with nothing held; its lock_lease locks this row FOR NO KEY
-  -- UPDATE and raises 40001 instead. A HOT update under the row lock lock_lease took; budget_held
-  -- stays true (the attempt-end charge then finds nothing left, as before).
-  update ripresa.tasks as t set budget_held = true where t.id = p_task_id;
   return 'settled';
 end $$;
 
