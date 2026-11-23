@@ -55,9 +55,11 @@ export interface StepEvent {
   readonly kind: Kind;
   readonly phase: Phase;
   readonly status: string;
+  /** The step's attempt in this run, from 1, which a step sent in one message names in its leading comment. */
+  readonly attempt: number;
   /** The whole step, from BEGIN or migrate_started to its report or COMMIT. */
   readonly ms: number;
-  /** A step sent in one message (its lock blocks writes): that message alone, the longest it held its lock. */
+  /** A step sent in one message (its lock blocks writes): that message alone, to its COMMIT or, failed, its ROLLBACK: the longest it held its lock. */
   readonly message_ms?: number;
 }
 
@@ -392,7 +394,7 @@ function rowCount(result: pg.QueryResult | pg.QueryResult[]): number {
  * step's runs are logged at most every 10 s, so a long backfill shows it is going on. `committed`
  * runs after every report whose transaction committed, a batch's `again` included (call 6).
  */
-async function runStep(client: pg.Client, row: NextRow, log: (line: string) => void, committed: () => void): Promise<{ answer: string; messageMs?: number }> {
+async function runStep(client: pg.Client, row: NextRow, log: (line: string) => void, committed: () => void, attempt: number, timing: { messageMs?: number }): Promise<{ answer: string; messageMs?: number }> {
   const ms = (n: number): number => Math.max(0, Math.trunc(n));
   if (row.phase === 'run' && row.kind !== 'nontx') {
     // tx, batch, check: migrate_begin first in the transaction, which it marks as the step's; the
@@ -402,6 +404,7 @@ async function runStep(client: pg.Client, row: NextRow, log: (line: string) => v
     let said = performance.now();
     for (;;) {
       await client.query('begin');
+      let rolledBack = false;
       try {
         await client.query('select ripresa.migrate_begin($1, $2)', [row.version, row.step]);
         await client.query(`set local lock_timeout = ${ms(row.lock_timeout_ms)}`);
@@ -409,13 +412,27 @@ async function runStep(client: pg.Client, row: NextRow, log: (line: string) => v
         if (row.lock_timeout_ms > 0) {
           // Its lock blocks writes, so it is a tx step and a catalog-only change: the statement,
           // its report and COMMIT in one message, holding the lock across no round trip. The
-          // newline ends a trailing line comment; version and step are integers.
+          // newline ends a trailing line comment; version, step and attempt are integers. The
+          // leading comment names the step and attempt (docs/cli.md, migrate), so
+          // pg_stat_activity.query says from its first byte which attempt holds or waits for the
+          // lock, and the upgrade job attributes each wait it samples to its attempt (re-review
+          // D2b-3). The message is timed to its COMMIT, or for a failed attempt to its ROLLBACK,
+          // which is when that attempt's lock goes (D2b-2).
           const t0 = performance.now();
-          const results = (await client.query(
-            `${row.statement}\n;\nselect ripresa.migrate_done(${int(row.version)}, ${int(row.step)}) as status;\ncommit`,
-          )) as unknown as Array<pg.QueryResult<{ status: string }>>;
+          let results: Array<pg.QueryResult<{ status: string }>>;
+          try {
+            results = (await client.query(
+              `/* ripresa-migrate ${int(row.version)}.${int(row.step)}#${int(attempt)} */\n${row.statement}\n;\nselect ripresa.migrate_done(${int(row.version)}, ${int(row.step)}) as status;\ncommit`,
+            )) as unknown as Array<pg.QueryResult<{ status: string }>>;
+          } catch (error) {
+            rolledBack = true;
+            await client.query('rollback').catch(() => undefined);
+            timing.messageMs = performance.now() - t0;
+            throw error;
+          }
+          timing.messageMs = performance.now() - t0;
           committed();
-          return { answer: (results.at(-2)?.rows[0] as { status: string }).status, messageMs: performance.now() - t0 };
+          return { answer: (results.at(-2)?.rows[0] as { status: string }).status, messageMs: timing.messageMs };
         }
         const rows = rowCount((await client.query(row.statement)) as unknown as pg.QueryResult | pg.QueryResult[]);
         const answer = await status(client, 'select ripresa.migrate_done($1, $2, $3) as status', [row.version, row.step, rows]);
@@ -430,7 +447,7 @@ async function runStep(client: pg.Client, row: NextRow, log: (line: string) => v
           log(`${row.version}.${row.step} ${row.kind} ${row.phase}: again, ${int(runs)} run(s) so far, ${int(changed)} row(s) changed`);
         }
       } catch (error) {
-        await client.query('rollback').catch(() => undefined);
+        if (!rolledBack) await client.query('rollback').catch(() => undefined);
         throw error;
       }
     }
@@ -494,22 +511,28 @@ export async function runLoop(client: pg.Client, target: Target, o: LoopOptions)
     failures = 0;
   };
   const maxFailures = Math.max(1, o.maxFailures ?? 20);
+  const attempts = new Map<string, number>();
   for (;;) {
     const row = await call('migrate_next', target, async () => (await client.query<NextRow>(
       'select version, step, kind, phase, statement, lock_timeout_ms, statement_timeout_ms from ripresa.migrate_next()')).rows[0]);
     if (row === undefined) break;
     const label = `${row.version}.${row.step} ${row.kind} ${row.phase}`;
+    // The step's attempt in this run, from 1: each row migrate_next hands out for it, a batch's
+    // agains within one attempt, whatever the phase.
+    const attempt = (attempts.get(`${row.version}.${row.step}`) ?? 0) + 1;
+    attempts.set(`${row.version}.${row.step}`, attempt);
+    const timing: { messageMs?: number } = {};
     const t0 = performance.now();
     try {
-      const { answer, messageMs } = await runStep(client, row, o.log, committed);
-      events.push({ ...pick(row), status: answer, ms: performance.now() - t0, ...(messageMs === undefined ? {} : { message_ms: messageMs }) });
+      const { answer, messageMs } = await runStep(client, row, o.log, committed, attempt, timing);
+      events.push({ ...pick(row), status: answer, attempt, ms: performance.now() - t0, ...(messageMs === undefined ? {} : { message_ms: messageMs }) });
       const held = messageMs === undefined ? '' : ` (its statement, report and COMMIT in one message of ${Math.round(messageMs)} ms, the longest it held its lock)`;
       o.log(`${label}: ${answer} in ${Math.round(performance.now() - t0)} ms${held}`);
     } catch (error) {
       const code = sqlstate(error);
       if (code === undefined) throw lost(error, target);
       const message = `${code}: ${(error as Error).message}`;
-      events.push({ ...pick(row), status: code, ms: performance.now() - t0 });
+      events.push({ ...pick(row), status: code, attempt, ms: performance.now() - t0, ...(timing.messageMs === undefined ? {} : { message_ms: timing.messageMs }) });
       try {
         await status(client, 'select ripresa.migrate_failed($1, $2, $3) as status', [row.version, row.step, message]);
       } catch (failure) {
@@ -530,7 +553,8 @@ export async function runLoop(client: pg.Client, target: Target, o: LoopOptions)
       }
       const first = o.backoffMs ?? 200;
       const pause = Math.min(first * 2 ** (failures - 1), first * 25) * (0.5 + Math.random());
-      o.log(`${label}: ${code} after ${Math.round(performance.now() - t0)} ms, again in ${Math.round(pause)} ms`);
+      const held = timing.messageMs === undefined ? '' : ` (attempt ${attempt}: its one message held its lock ${Math.round(timing.messageMs)} ms, to its ROLLBACK)`;
+      o.log(`${label}: ${code} after ${Math.round(performance.now() - t0)} ms${held}, again in ${Math.round(pause)} ms`);
       await sleep(pause);
     }
   }

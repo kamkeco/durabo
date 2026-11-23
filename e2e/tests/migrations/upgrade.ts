@@ -332,8 +332,18 @@ interface CliEvent {
   readonly version: number;
   readonly step: number;
   readonly status: string;
+  /** The step's attempt in this run, which the CLI names in its one message's leading comment. */
+  readonly attempt?: number;
+  /** A message step's one message, until its COMMIT or, for a failed attempt, its ROLLBACK. */
   readonly message_ms?: number;
 }
+
+/**
+ * The leading comment the CLI starts a message step's one message with (docs/cli.md, migrate):
+ * `/* ripresa-migrate <version>.<step>#<attempt> *\/`, which pg_stat_activity.query shows from its
+ * first byte whatever the statement's length.
+ */
+const ATTEMPT = String.raw`^/\* ripresa-migrate (\d+)\.(\d+)#(\d+) \*/`;
 
 interface CliMigrate {
   readonly result: { readonly plan: readonly CliPlanRow[]; readonly steps: readonly CliEvent[]; readonly schema_version: number } | null;
@@ -407,13 +417,15 @@ export async function runUpgradeJob(o: JobOptions): Promise<JobResult> {
       const errors: string[] = [];
       let slowestWait = { ms: 0, query: '' };
       // The migration session's own lock waits while it holds no lock that blocks writes, by wait
-      // (pid and waitstart): the step (from its message's migrate_done), the attempt (xact_start) and
-      // the longest it was seen waiting. A step's message is timed whole, so its hold is the message
-      // less these waits of its committed attempt. And every transaction of the migration session
-      // seen running a step's message, waiting or not (re-review D2-2), by step: its attempts, by
-      // xact_start, so the committed one is known as the step's last only when every attempt was seen.
-      const migratorWaits = new Map<string, { step: string; xact: number; ms: number }>();
-      const migratorXacts = new Map<string, Set<number>>();
+      // (pid and waitstart): the attempt it waits in, read from the leading comment of the message
+      // it waits in (ATTEMPT: `<version>.<step>#<attempt>`, an identity the CLI's events carry too,
+      // re-review D2b-2 and D2b-3), and the longest it was seen waiting. Each attempt's message is
+      // timed whole, so its hold is the message less these waits of that attempt.
+      const migratorWaits = new Map<string, { attempt: string; ms: number }>();
+      // The sampler's resolution: the longest gap between two of its looks while the migration ran.
+      let migrating = false;
+      let looked = 0;
+      let resolution = 0;
       const loops: Promise<void>[] = [];
       try {
         await admin.query(FX_DDL);
@@ -475,37 +487,26 @@ export async function runUpgradeJob(o: JobOptions): Promise<JobResult> {
                 ).rows;
                 for (const r of rows) if (r.ms > slowestWait.ms) slowestWait = { ms: r.ms, query: r.query };
                 const own = (
-                  await c.query<{ id: string; step: string | null; xact: number; ms: number }>(
-                    `select l.pid || ':' || l.waitstart::text as id, (pg_catalog.regexp_match(a.query, $2))[1] || '.' || (pg_catalog.regexp_match(a.query, $2))[2] as step,
-                            extract(epoch from a.xact_start)::float8 as xact, (1000 * extract(epoch from clock_timestamp() - l.waitstart))::float8 as ms
+                  await c.query<{ id: string; attempt: string; ms: number }>(
+                    `select l.pid || ':' || l.waitstart::text as id, m[1] || '.' || m[2] || '#' || m[3] as attempt,
+                            (1000 * extract(epoch from clock_timestamp() - l.waitstart))::float8 as ms
                        from pg_catalog.pg_locks as l join pg_catalog.pg_stat_activity as a on a.pid = l.pid
-                      where a.datname = pg_catalog.current_database() and a.application_name = $1 and not l.granted and l.waitstart is not null
-                        and not exists (select 1 from pg_catalog.pg_locks as g where g.pid = l.pid and g.granted and g.locktype = 'relation'
-                                        and g.mode in ('ShareLock', 'ShareRowExclusiveLock', 'ExclusiveLock', 'AccessExclusiveLock'))`,
-                  [migrator, String.raw`migrate_done\((\d+), (\d+)\)`],
-                  )
-                ).rows;
+                          cross join lateral pg_catalog.regexp_match(a.query, $2) as m
+                    where a.datname = pg_catalog.current_database() and a.application_name = $1 and not l.granted and l.waitstart is not null
+                      and m is not null
+                      and not exists (select 1 from pg_catalog.pg_locks as g where g.pid = l.pid and g.granted and g.locktype = 'relation'
+                                      and g.mode in ('ShareLock', 'ShareRowExclusiveLock', 'ExclusiveLock', 'AccessExclusiveLock'))`,
+                  [migrator, ATTEMPT],
+                )
+              ).rows;
+              const at = performance.now();
+              if (migrating && looked > 0) resolution = Math.max(resolution, at - looked);
+                looked = at;
                 for (const r of own) {
-                  if (r.step === null) continue;
                   const seen = migratorWaits.get(r.id);
-                  if (seen === undefined || r.ms > seen.ms) migratorWaits.set(r.id, { step: r.step, xact: r.xact, ms: r.ms });
-                }
-                const running = (
-                  await c.query<{ step: string; xact: number }>(
-                    `select m[1] || '.' || m[2] as step, extract(epoch from a.xact_start)::float8 as xact
-                       from pg_catalog.pg_stat_activity as a cross join lateral pg_catalog.regexp_match(a.query, $2) as m
-                      where a.datname = pg_catalog.current_database() and a.application_name = $1 and a.state <> 'idle'
-                        and a.xact_start is not null`,
-                    [migrator, String.raw`migrate_done\((\d+), (\d+)\)`],
-                  )
-                ).rows;
-                for (const r of [...running, ...own]) {
-                  if (r.step === null) continue;
-                  const xacts = migratorXacts.get(r.step) ?? new Set<number>();
-                  xacts.add(r.xact);
-                  migratorXacts.set(r.step, xacts);
-                }
-                await sleep(10);
+                if (seen === undefined || r.ms > seen.ms) migratorWaits.set(r.id, { attempt: r.attempt, ms: r.ms });
+              }
+              await sleep(10);
               }
             } finally {
               await c.end().catch(() => {});
@@ -537,7 +538,9 @@ export async function runUpgradeJob(o: JobOptions): Promise<JobResult> {
         loops.push(reader);
         const along = o.alongside === undefined ? undefined : await o.alongside(job.directUrl, migrator);
         const t0 = Date.now();
+        migrating = true;
         const run = await cli(o.procs, job, ['migrate', '--json'], { env: { ...env, PGAPPNAME: migrator }, timeoutMs: 600_000 });
+        migrating = false;
         const t1 = Date.now();
         await along?.();
         reading = false;
@@ -593,32 +596,39 @@ export async function runUpgradeJob(o: JobOptions): Promise<JobResult> {
         if (again.length > 0) failures.push(`effects run again in a later epoch without a lost lease: ${again.map((r) => `${r.effect} in ${r.epochs} epochs`).join(', ')}`);
 
         // Locks: each hold within its step's budget, and no wait behind the migration past the
-        // largest budget, plus the longest hold, plus the timer's lateness. A hold is the committed
-        // attempt's message (statement, report and COMMIT) less the lock waits in it while the session
-        // held nothing that blocks writes (behind the analytics reader, up to lock_timeout = the
-        // budget): those block no enqueue. The sampler records every transaction of the step's
-        // message, waiting or not; when it saw one per attempt (every failed one, whatever its
-        // SQLSTATE, and the committed one, the last), the committed one's waits are its own and
-        // subtracted; otherwise they are unknown and its whole message counts (re-review D2-2: a
-        // 40001 after a wait, uncounted, made the failed attempt's wait come off the retry's hold).
+        // largest budget, plus the longest hold, plus the timer's lateness. Every attempt of a step
+        // sent as one message counts, failed ones included (re-review D2b-2): a failed attempt holds
+        // its lock until its ROLLBACK, which its message_ms runs to. An attempt's hold is its message
+        // less the lock waits the sampler attributed to that same attempt (by the message's leading
+        // comment, never by counting transactions: D2b-3) while the session held nothing that blocks
+        // writes (behind the analytics reader, up to lock_timeout = the budget): those block no
+        // enqueue. The measurement's resolution is the sampler's interval (`resolution`, the longest
+        // gap between two looks during the migration, about 10 ms plus two queries): a wait shorter
+        // than that may go unseen, and a wait seen is seen up to that much before its end, so a hold
+        // is over-counted by less than that per wait, never under-counted.
         const budgets = plan.filter((p) => p.lock_budget_ms !== null && p.lock_budget_ms > 0);
         let maxHold = 0;
-        const holds: { step: string; messageMs: number; waitMs: number; holdMs: number }[] = [];
+        const holds: { step: string; attempt: number | null; status: string; messageMs: number; waitMs: number; holdMs: number }[] = [];
         for (const p of budgets) {
           const key = `${p.version}.${p.step}`;
-          const mine = events.filter((e) => e.version === p.version && e.step === p.step);
-          const message = Math.max(0, ...mine.filter((e) => e.status === 'done').map((e) => e.message_ms ?? 0));
-          // Every attempt is one transaction of the step's message, whatever its SQLSTATE when it
-          // failed (or a batch's again): only when the sampler saw each of them is the last one seen
-          // the committed attempt, and only that transaction's own waits are subtracted.
-          const xacts = [...(migratorXacts.get(key) ?? [])].sort((a, b) => a - b);
-          const committed = xacts.length >= mine.length && mine.length > 0 ? xacts.at(-1) : undefined;
-          const wait = [...migratorWaits.values()].filter((w) => w.step === key && w.xact === committed).reduce((sum, w) => sum + w.ms, 0);
-          const hold = Math.max(0, message - wait);
-          holds.push({ step: key, messageMs: message, waitMs: wait, holdMs: hold });
-          maxHold = Math.max(maxHold, hold);
-          if (hold > p.lock_budget_ms!) failures.push(`step ${key} held its ${p.locks} for ${hold.toFixed(0)} ms, past its lock budget of ${p.lock_budget_ms} ms (its message took ${message.toFixed(0)} ms, ${wait.toFixed(0)} of them waiting for a lock while holding none that blocks writes)`);
+          for (const e of events.filter((x) => x.version === p.version && x.step === p.step && x.message_ms !== undefined)) {
+            const id = `${key}#${e.attempt ?? '?'}`;
+            const message = e.message_ms!;
+            const wait = [...migratorWaits.values()].filter((w) => w.attempt === id).reduce((sum, w) => sum + w.ms, 0);
+            const hold = Math.max(0, message - wait);
+            holds.push({ step: key, attempt: e.attempt ?? null, status: e.status, messageMs: message, waitMs: wait, holdMs: hold });
+            maxHold = Math.max(maxHold, hold);
+            const how = /^[0-9A-Z]{5}$/.test(e.status) ? `which failed with ${e.status}` : `which committed (${e.status})`;
+            if (hold > p.lock_budget_ms!) {
+              failures.push(
+                `step ${key} held its ${p.locks} for ${hold.toFixed(0)} ms, past its lock budget of ${p.lock_budget_ms} ms, in attempt ${e.attempt ?? '?'}, ${how} ` +
+                  `(its message took ${message.toFixed(0)} ms, ${wait.toFixed(0)} of them waiting for a lock while holding none that blocks writes; ` +
+                  `the sampler looked every ${resolution.toFixed(0)} ms at most, the measurement's resolution)`,
+              );
+            }
+          }
         }
+        stats.resolutionMs = resolution;
         const maxBudget = Math.max(0, ...budgets.map((p) => p.lock_budget_ms!));
         const during = enqueues.filter((e) => e.at >= t0 && e.at <= t1);
         const slowestEnqueue = Math.max(0, ...during.map((e) => e.lockMs));
