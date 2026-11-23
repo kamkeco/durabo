@@ -154,6 +154,33 @@ begin
   return v_queue;
 end $$;
 
+-- Makes the queue's settings this transaction reads the ones in force, for a call that decides from
+-- them (contract section 3, "Snapshots"; the final review's A4 and D2). Under READ COMMITTED, nothing
+-- to do: each statement's snapshot has every put_queue committed before it, and one that commits
+-- meanwhile applies from the next call. Under REPEATABLE READ and SERIALIZABLE the row is the
+-- snapshot's, which can predate a put_queue. Every put_queue writes the row, so this locks it FOR
+-- SHARE (not FOR KEY SHARE: put_queue changes no key), which raises 40001 when it changed since the
+-- snapshot and keeps a change from committing until this transaction ends. SKIP LOCKED, so a worker's
+-- call never waits: a put_queue under way holds the row, its outcome unknown, and the call raises
+-- 40001 itself, to be retried in a new transaction. A queue the snapshot lacks takes no lock: the
+-- caller's own insert or read of it conflicts instead. Concurrent share locks make a MultiXact each,
+-- only at those levels; READ COMMITTED locks nothing new.
+create function ripresa.queue_fresh(p_queue text) returns void
+language plpgsql
+as $$
+begin
+  if current_setting('transaction_isolation') in ('read committed', 'read uncommitted') then
+    return;
+  end if;
+  perform 1 from ripresa.queues as q where q.name = p_queue for share skip locked;
+  if not found and exists (select 1 from ripresa.queues as q where q.name = p_queue) then
+    raise exception 'could not serialize access: queue %''s settings are being changed', p_queue
+      using errcode = 'serialization_failure',
+        detail = 'A put_queue of the queue is under way, and this call decides from the queue''s settings.',
+        hint = 'Retry the transaction.';
+  end if;
+end $$;
+
 -- A limit option: an integer from p_min to p_max, or JSON null to remove the limit (the default).
 create function ripresa.limit_option(
   p_opts jsonb, p_key text, p_current bigint, p_min bigint, p_max bigint) returns bigint

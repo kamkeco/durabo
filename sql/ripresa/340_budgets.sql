@@ -306,9 +306,14 @@ begin
     from unnest(v_ids, v_amounts) as u(id, amount) where x.id = u.id;
     insert into ripresa.budget_holds (task_id, seq, budget_id, epoch, amount)
     select p_task_id, p_seq, u.id, p_epoch, u.amount from unnest(v_ids, v_amounts) as u(id, amount);
-    if not v_task.budget_held then
-      update ripresa.tasks as t set budget_held = true where t.id = p_task_id;
-    end if;
+    -- Every reservation writes the task row, even with budget_held already true: it is the witness
+    -- of the attempt's holds (contract section 3, "Snapshots"; review D5). budget_settle decides
+    -- from which holds its seq has, and a hold inserted after a REPEATABLE READ or SERIALIZABLE
+    -- settle's snapshot is invisible to it; its lock_lease locks this row FOR NO KEY UPDATE, which
+    -- raises 40001 when the row changed since the snapshot. Settles, charges and the attempt's end
+    -- need no witness here: a settle that sees holds locks their budgets, which those change. A HOT
+    -- update (no index holds budget_held), one per reservation, under the row lock already held.
+    update ripresa.tasks as t set budget_held = true where t.id = p_task_id;
   end if;
   status := 'reserved';
   return next;
