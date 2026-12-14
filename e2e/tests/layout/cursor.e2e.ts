@@ -1,5 +1,5 @@
-// The row-delete cursor (E17, B3; docs/design/upgrades-and-history.md, B "Retention per queue
-// inside a bucket: the row-delete cursor" and "The horizon"; 430_tick_retention.sql): a finished task
+// The row-delete cursor (E17, B3; .ael/history.k, invariant.retention_fence and
+// operation.history::expire; 430_tick_retention.sql): a finished task
 // whose bucket ends more than its queue's own width after its expiry is in the due list
 // (ripresa.retention_due). The retention job seeks it from the cursor, but deletes nothing past the
 // settled fence: finding a due row past it, the job publishes the next fence (its xid the mark), and
@@ -12,7 +12,7 @@ import { expect, test } from '../../fixtures/index.ts';
 import { callBuffers } from '../claims/helpers.ts';
 import { cli, json } from '../cli/helpers.ts';
 import { Engine } from '../engine/helpers.ts';
-import { buckets, history, running } from './helpers.ts';
+import { buckets, history, place, running } from './helpers.ts';
 
 type Report = Record<string, Record<string, unknown>>;
 
@@ -99,6 +99,69 @@ test.describe('the row-delete cursor (B3, 430)', () => {
     const r = await tick(e);
     expect(r.seal!.fence).toMatchObject({ settled: true });
     expect(r.retention).toMatchObject({ deleted: 1 });
+  });
+
+  // T35, RetentionFence's core case (B, "The horizon": idle_no_xid_late_commit): a final transition
+  // fixes expire_at from its transaction's start and can commit long after. Its transaction begins
+  // before the fence is published, idle with no xid, so the seal's barrier doesn't wait for it; the
+  // cursor passes its expiry; then it commits, behind the cursor, which never goes back. Only its
+  // registration in ripresa.retention_deferred finds it.
+  test('a final transition that commits after the cursor passed its expiry registers a deferral, and the pass deletes the task through it, whole', async ({ db }) => {
+    const e = await Engine.open(db);
+    await e.putQueue('q', { retention_ms: 3_600_000 });
+    await e.putQueue('late', { retention_ms: 3_600_000 });
+    await earlyInBucket(e);
+    // The late task, ready in a queue of its own, with an attempt in its history (claimed, released).
+    const { id: late, lease } = await running(e, 0, 'late');
+    expect(await e.release(lease)).toBe('ok');
+    // Its final transition's transaction begins now, at READ COMMITTED, and stays idle: no xid, no
+    // snapshot. Its session's clock stays at the transaction's start, the time its expire_at is fixed from.
+    const s = await Engine.open(db, e.now.toISOString());
+    await s.query('begin isolation level read committed');
+    let open = true;
+    let early = '';
+    try {
+      // Another task finishes a second later, so its expiry lies after the late one's.
+      await e.advance(1000);
+      early = await finished(e, 1);
+      expect(await e.one('select row_delete from ripresa.finished where id = $1', [early])).toEqual({ row_delete: true });
+      await e.advance(3_600_000 + 1000);
+      // The pass publishes a fence, the seal settles it (the barrier passes the idle transaction) and
+      // the pass deletes the early task: the cursor is past both expiries. Another snapshot older than
+      // the publication (an autovacuum worker's) can hold the barrier a moment: tick again for up to 5 s.
+      for (let i = 0; i < 50 && (await e.query('select 1 from ripresa_test.tasks where id = $1', [early])).length > 0; i++) {
+        await tick(e);
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      }
+      expect(await place(e, early)).toMatchObject({ place: 'gone' });
+      const cursor = await e.one<{ at: Date; id: string; fence: Date }>(
+        'select cursor_expire_at as at, cursor_id::text as id, settled_fence as fence from ripresa.retention_cursor');
+      expect(cursor.id).toBe(early);
+      // Now the late transition: cancelled at its transaction's start, its expiry an hour after that,
+      // behind the cursor and at or before the published fence, so it registers a deferral with its row.
+      expect(await s.cancel(late)).toBe('cancelled');
+      const row = await s.one<{ expire_at: Date; row_delete: boolean }>('select expire_at, row_delete from ripresa.finished where id = $1', [late]);
+      expect(row.row_delete).toBe(true);
+      expect(row.expire_at.getTime()).toBeLessThan(cursor.at.getTime());
+      expect(row.expire_at.getTime()).toBeLessThanOrEqual(cursor.fence.getTime());
+      expect(await s.query('select 1 as one from ripresa.retention_deferred where task_id = $1', [late])).toEqual([{ one: 1 }]);
+      await s.query('commit');
+      open = false;
+    } finally {
+      if (open) await s.query('rollback');
+    }
+    // Committed behind the cursor: there, whole, until a pass takes its deferral; not before.
+    expect(await place(e, late)).toMatchObject({ place: 'bucket', state: 'cancelled' });
+    const attempts = (await history(e, late)).attempts!;
+    expect(attempts.live + attempts.finished).toBe(1);
+    const r = await tick(e);
+    expect(r.retention).toMatchObject({ deleted: 1, errors: 0 });
+    expect(await place(e, late)).toMatchObject({ place: 'gone' });
+    expect(await history(e, late)).toEqual({ attempts: NONE, checkpoints: NONE, messages: NONE, wait_results: NONE });
+    expect(await e.query('select 1 from ripresa.retention_deferred where task_id = $1', [late])).toEqual([]);
+    expect(await e.query('select 1 from ripresa.retention_due where task_id = $1', [late])).toEqual([]);
+    // The cursor didn't go back for it.
+    expect(await e.one('select cursor_id::text as id from ripresa.retention_cursor')).toEqual({ id: early });
   });
 
   test("a held fence, for operators: maintenance_lag's retention item and doctor name the fence's age and the backend it waits for", async ({ db, procs }) => {

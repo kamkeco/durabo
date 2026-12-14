@@ -177,6 +177,7 @@ ael.Operation(ref.component("history"), "finish") {
 impl.Bind(ref.component("history").operation("finish")) {
     code = [impl.file("sql/ripresa/070_history.sql")]
     verified_by = [
+        impl.file("e2e/tests/layout/cursor.e2e.ts")
         impl.file("e2e/tests/layout/statements.e2e.ts")
         impl.file("e2e/tests/layout/review.e2e.ts")
         impl.file("e2e/tests/layout/move.e2e.ts")
@@ -245,6 +246,7 @@ ael.Operation(ref.component("history"), "expire") {
 impl.Bind(ref.component("history").operation("expire")) {
     code = [impl.file("sql/ripresa/430_tick_retention.sql"), impl.file("sql/ripresa/435_purge.sql")]
     verified_by = [
+        impl.file("e2e/tests/layout/cursor.e2e.ts")
         impl.file("e2e/tests/maintenance/retention-oneway.e2e.ts")
         impl.file("e2e/tests/layout/purge.e2e.ts")
         impl.file("e2e/tests/waits/retention.e2e.ts")

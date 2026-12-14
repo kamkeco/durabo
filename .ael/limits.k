@@ -76,6 +76,7 @@ impl.Bind(ref.invariant("rate_spend")) {
         impl.file("e2e/tests/flow/rates-bucket.e2e.ts")
         impl.file("e2e/tests/flow/rates-model.e2e.ts")
         impl.file("e2e/tests/flow/rates.e2e.ts")
+        impl.file("conformance/scenarios/rates/burst-then-rate.json")
     ]
 }
 
@@ -299,6 +300,7 @@ ael.Operation(ref.component("flow"), "admit") {
 impl.Bind(ref.component("flow").operation("admit")) {
     code = [impl.file("sql/ripresa/750_flow.sql"), impl.file("sql/ripresa/760_flow_tick.sql"), impl.file("sql/ripresa/780_flow_rates.sql")]
     verified_by = [
+        impl.file("conformance/scenarios/rates/held-in-order.json")
         impl.file("e2e/tests/flow/live-frontier.e2e.ts")
         impl.file("e2e/tests/flow/rates-hold.e2e.ts")
         impl.file("e2e/tests/flow/rates-bounds.e2e.ts")

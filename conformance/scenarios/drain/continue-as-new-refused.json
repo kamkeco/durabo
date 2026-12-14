@@ -4,7 +4,7 @@
   "id": "drain/continue-as-new-refused",
   "title": "continuing into a drained version is refused as version_drained, the run's own version kept or given; continuing into version 2 succeeds",
   "description": "E11 (contract, \"Versions and drains\"): the drain lands while run 1 holds its step's checkpoint. Its continue_as_new keeps version 1, which is drained: refused with nothing written, and the handler goes on (continue_as_new takes no seq). Its next one gives handler_version 2, whose handler (loop@2) runs the new run and returns its payload.",
-  "guarantees": ["versioning"],
+  "guarantees": ["versioning", "T39"],
   "queues": { "q": {} },
   "handlers": {
     "loop": [

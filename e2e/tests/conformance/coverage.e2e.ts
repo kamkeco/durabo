@@ -18,9 +18,111 @@ import { SDK_ERROR_TYPES, SECRET_MARKER } from './harness/trace.ts';
  * (docs/spec/traceability.md, whose numbers coverage.md uses), and E14's topics.
  */
 const IN_SCOPE = ['T1', 'T2', 'T3', 'T4', 'T5', 'T6', 'T7', 'T8', 'T9', 'T10', 'T11', 'T12', 'T13', 'T14', 'T15', 'T16', 'T17', 'T18', 'T19', 'T20', 'T21', 'T22', 'T23', 'T24', 'T25', 'T26', 'T27', 'T28',
-  'codec', 'timeouts', 'retries', 'cancellation', 'shutdown', 'recovery', 'versioning'];
+          'T29', 'T30', 'T36', 'T38', 'T39', 'codec', 'timeouts', 'retries', 'cancellation', 'shutdown', 'recovery', 'versioning'];
 /** Rows that wait for another epic or round, or have no runner behaviour at all: none since T24 and T26 (S3). */
 const LATER: string[] = [];
+
+/**
+ * E14 Done-when 1: every guarantee names a scenario. Where no SDK can observe a guarantee, its scenario
+ * cell says so instead, in the words the coordinator's decision of 2026-11-17 gives, and only for the
+ * rows it names: storage, maintenance, migrations and metric rounds have no SDK behaviour; E22's
+ * budgets and positions have an SDK half that 1.1 brings (their engine half is 1.0). A guarantee an
+ * SDK can observe that no scenario plays yet says so too: **Pending** in the traceability table,
+ * "waits for E14's next round" in coverage.md.
+ */
+const ENGINE_ONLY = ['T31', 'T32', 'T33', 'T34', 'T35', 'T40', 'T41'];
+const ENGINE_ONLY_MARK = 'engine only: no SDK behaviour';
+const SDK_LATER = ['T36', 'T37'];
+const SDK_LATER_MARK = "1.1 (E22's SDK)";
+
+/** Whether a coverage.md cell carries the marker the decision gives row g. */
+function decidedMarker(g: string, cell: string): boolean {
+  return (ENGINE_ONLY.includes(g) && cell.startsWith(ENGINE_ONLY_MARK)) || (SDK_LATER.includes(g) && cell.startsWith(SDK_LATER_MARK));
+}
+
+/**
+ * What is wrong with row g's scenario cell (`where` names the table): it names nothing; it names a
+ * scenario that doesn't exist; it carries a marker the decision doesn't allow it, or lacks the one it
+ * gives it; or it says a guarantee has no scenario while one declares it. `declared` are the
+ * scenarios whose `guarantees` name g; `known` every scenario's id.
+ */
+function scenarioCellProblems(where: string, g: string, cell: string, known: ReadonlySet<string>, declared: readonly string[]): string[] {
+  const problems: string[] = [];
+  const named = [...cell.matchAll(/`([a-z0-9-]+\/(?:[a-z0-9-]+|\*))`/g)].map((m) => m[1]!);
+  const engineOnly = cell.includes(ENGINE_ONLY_MARK);
+  const later = /\b1\.1 \(/.test(cell);
+  const pending = /^(\*\*Pending\*\*|waits for E14's next round)/.test(cell.trim());
+  if (named.length === 0 && !engineOnly && !later && !pending) {
+    problems.push(`${where}: ${g}'s scenario cell names nothing: a scenario, or the decided "${ENGINE_ONLY_MARK}" or "${SDK_LATER_MARK}", or **Pending**`);
+  }
+  for (const id of named) {
+    const exists = id.endsWith('/*') ? [...known].some((k) => k.startsWith(id.slice(0, -1))) : known.has(id);
+    if (!exists) problems.push(`${where}: ${g} names ${id}, but there is no such scenario`);
+  }
+  if (engineOnly && !ENGINE_ONLY.includes(g)) {
+    problems.push(`${where}: ${g} says "${ENGINE_ONLY_MARK}", but an SDK can observe it: the decision allows that only for ${ENGINE_ONLY.join(', ')}`);
+  }
+  if (!engineOnly && ENGINE_ONLY.includes(g)) problems.push(`${where}: ${g} has no SDK behaviour (the decision of 2026-11-17), but its cell doesn't say "${ENGINE_ONLY_MARK}"`);
+  if (engineOnly && named.length + declared.length > 0) {
+    problems.push(`${where}: ${g} says "${ENGINE_ONLY_MARK}", but a scenario plays it: ${[...new Set([...named, ...declared])].join(', ')}`);
+  }
+  if (later && !SDK_LATER.includes(g)) problems.push(`${where}: ${g} puts its SDK half in 1.1, which the decision allows only for ${SDK_LATER.join(', ')}`);
+  if (SDK_LATER.includes(g) && !cell.includes(SDK_LATER_MARK)) problems.push(`${where}: ${g}'s SDK half is 1.1's (the decision of 2026-11-17), but its cell doesn't say "${SDK_LATER_MARK}"`);
+  if (pending && declared.length > 0) problems.push(`${where}: ${g} says no scenario plays it yet, but ${declared.join(', ')} declares it`);
+  return problems;
+}
+
+/** The traceability table's rows: number, status, workbench cell and conformance cell. */
+function traceabilityRows(text: string): Map<string, { status: string; workbench: string; conformance: string }> {
+  const rows = new Map<string, { status: string; workbench: string; conformance: string }>();
+  for (const line of text.split('\n')) {
+    if (!/^\| T[0-9]+ \|/.test(line)) continue;
+    const cells = line.slice(2, line.endsWith(' |') ? -2 : undefined).split(' | ');
+    rows.set(cells[0]!, { status: cells[2]!.trim(), workbench: cells[7] ?? '', conformance: (cells[8] ?? '').trim() });
+  }
+  return rows;
+}
+
+/** Every problem of the traceability table's and coverage.md's scenario cells for the guarantee rows. */
+function scenarioColumnProblems(traceability: string, coverage: Map<string, Row>, scenarios: readonly Scenario[]): string[] {
+  const known = new Set(scenarios.map((s) => s.id));
+  const declaring = (g: string): string[] => scenarios.filter((s) => s.guarantees.includes(g)).map((s) => s.id);
+  const problems: string[] = [];
+  const rows = traceabilityRows(traceability);
+  for (const [g, row] of rows) problems.push(...scenarioCellProblems('traceability.md', g, row.conformance, known, declaring(g)));
+  for (const [g, row] of coverage) if (/^T[0-9]+$/.test(g)) problems.push(...scenarioCellProblems('coverage.md', g, row.cell, known, declaring(g)));
+  for (const g of [...ENGINE_ONLY, ...SDK_LATER]) if (!rows.has(g)) problems.push(`the decision names ${g}, which the traceability table doesn't have`);
+  return problems;
+}
+
+/** The literal titles of a test file's test() and test.describe() calls (a template's text as written). */
+function literalTitles(file: string): string[] {
+  const call = /\btest(?:\.describe|\.skip|\.only|\.serial)?(?:\.\w+)?\(\s*('(?:[^'\\\n]|\\.)*'|"(?:[^"\\\n]|\\.)*"|`(?:[^`\\]|\\.)*`)/g;
+  return [...readFileSync(file, 'utf8').matchAll(call)].map((m) => m[1]!.slice(1, -1).replace(/\\(.)/g, '$1'));
+}
+
+/**
+ * The workbench column (E15 Done-when 1): every test file a cell names exists under e2e/tests, every
+ * title it quotes ("...") is the literal title of a test or group in one of those files, and from T29
+ * on a cell quotes at least one.
+ */
+function workbenchProblems(traceability: string): string[] {
+  const problems: string[] = [];
+  for (const [g, row] of traceabilityRows(traceability)) {
+    const files = [...row.workbench.matchAll(/`([a-z0-9-]+\/[a-z0-9._-]+\.e2e\.ts)`/g)].map((m) => m[1]!);
+    const titles = [...row.workbench.matchAll(/"([^"]+)"/g)].map((m) => m[1]!);
+    if (files.length === 0 && !row.workbench.includes('**Pending**')) problems.push(`${g}'s workbench cell names no test file`);
+    const found: string[] = [];
+    for (const f of files) {
+      const path = join(ROOT, 'e2e', 'tests', f);
+      if (existsSync(path)) found.push(...literalTitles(path));
+      else problems.push(`${g} names e2e/tests/${f}, which doesn't exist`);
+    }
+    for (const t of titles) if (!found.includes(t)) problems.push(`${g} quotes "${t}", which is no test's title in ${files.join(', ')}`);
+    if (Number(g.slice(1)) >= 29 && titles.length === 0) problems.push(`${g}'s workbench cell quotes no test title`);
+  }
+  return problems;
+}
 
 interface Row {
   running: string[];
@@ -335,7 +437,8 @@ test('conformance: coverage.md numbers the guarantees as the specification does'
     // round (E06's rows did until round 6, which wrote their scenarios for the SQL runner).
     const later = /^\*\*provisional, (E[0-9]+)\*\*$/.exec(status)?.[1];
     if (later !== undefined && !row.cell.startsWith(`waits for ${later}`)) problems.push(`the specification's ${g} is provisional for ${later}, but coverage.md doesn't say it waits for ${later}`);
-    if (later === undefined && !IN_SCOPE.includes(g) && !/^(no runner behaviour|waits for E14's next round)/.test(row.cell)) {
+    // A row without one says why, in the decided words (scenarioCellProblems checks where each may stand).
+    if (later === undefined && !IN_SCOPE.includes(g) && !/^(no runner behaviour|waits for E14's next round)/.test(row.cell) && !decidedMarker(g, row.cell)) {
       problems.push(`the specification's ${g} is core, but coverage.md leaves it out of scope`);
     }
     if (later !== undefined && IN_SCOPE.includes(g)) problems.push(`the specification's ${g} is provisional for ${later}, but coverage.md has it in scope`);
@@ -343,6 +446,43 @@ test('conformance: coverage.md numbers the guarantees as the specification does'
   for (const g of table.keys()) if (/^T[0-9]+$/.test(g) && !spec.has(g)) problems.push(`coverage.md has ${g}, which the specification's traceability table doesn't`);
   for (const g of [...IN_SCOPE, ...LATER]) if (/^T[0-9]+$/.test(g) && !spec.has(g)) problems.push(`${g} is listed in coverage.e2e.ts, but the specification has no such row`);
   expect(problems).toEqual([]);
+});
+
+test('conformance: every guarantee names a scenario, or says why it has none where the decision allows it', async () => {
+  const traceability = readFileSync(join(ROOT, 'docs', 'spec', 'traceability.md'), 'utf8');
+  const coverage = coverageTable();
+  const scenarios = loadScenarios();
+  // Not vacuous: a row whose cell names nothing fails, and so does the engine-only marker on a
+  // guarantee an SDK observes (T38, patches: scenarios declare it) or on one the decision doesn't name
+  // (T29, rate limits: an SDK sees them through its claims), and a 1.1 marker outside E22's rows.
+  const cell = (g: string, text: string, to: string): string => {
+    const line = text.split('\n').find((l) => l.startsWith(`| ${g} |`))!;
+    return text.replace(line, `${line.slice(0, line.lastIndexOf(' | ') + 3)}${to} |`);
+  };
+  const broken = (g: string, to: string): string[] => scenarioColumnProblems(cell(g, traceability, to), coverage, scenarios);
+  expect(broken('T38', ' ').join('\n')).toMatch(/traceability\.md: T38's scenario cell names nothing/);
+  expect(broken('T38', ENGINE_ONLY_MARK).join('\n')).toMatch(/T38 says "engine only: no SDK behaviour", but an SDK can observe it[^\n]*\n[^\n]*T38 says "engine only: no SDK behaviour", but a scenario plays it: patch\//);
+  expect(broken('T29', `${ENGINE_ONLY_MARK} (a rate limit)`).join('\n')).toMatch(/T29 says "engine only: no SDK behaviour", but an SDK can observe it/);
+  expect(broken('T31', '**Pending**').join('\n')).toMatch(/T31 has no SDK behaviour \(the decision of 2026-11-17\), but its cell doesn't say/);
+  expect(broken('T38', `${SDK_LATER_MARK}: later`).join('\n')).toMatch(/T38 puts its SDK half in 1\.1/);
+  expect(broken('T5', '`cancel/no-such-scenario`').join('\n')).toMatch(/T5 names cancel\/no-such-scenario, but there is no such scenario/);
+  const uncovered = new Map(coverage);
+  uncovered.set('T39', { running: [], pending: [], cell: '' });
+  expect(scenarioColumnProblems(traceability, uncovered, scenarios).join('\n')).toMatch(/coverage\.md: T39's scenario cell names nothing/);
+
+  expect(scenarioColumnProblems(traceability, coverage, scenarios)).toEqual([]);
+});
+
+test('traceability: every workbench cell names e2e tests that exist, by file and literal title', async () => {
+  const traceability = readFileSync(join(ROOT, 'docs', 'spec', 'traceability.md'), 'utf8');
+  // Not vacuous: a missing file, a title no test has, and a new row quoting no title each fail.
+  const t29 = traceability.split('\n').find((l) => l.startsWith('| T29 |'))!;
+  const wrong = traceability.replace('`flow/rates-model.e2e.ts`', '`flow/rates-models.e2e.ts`').replace('"hot key: 8 claimers', '"hot key: 9 claimers');
+  expect(workbenchProblems(wrong).join('\n')).toMatch(/T29 names e2e\/tests\/flow\/rates-models\.e2e\.ts, which doesn't exist/);
+  expect(workbenchProblems(wrong).join('\n')).toMatch(/T29 quotes "hot key: 9 claimers on an 8-shard bucket never exceed the bound", which is no test's title/);
+  expect(workbenchProblems(traceability.replace(t29, t29.replace(/"[^"]+"/g, 'a test'))).join('\n')).toMatch(/T29's workbench cell quotes no test title/);
+
+  expect(workbenchProblems(traceability)).toEqual([]);
 });
 
 /** The version an SDK's package file declares: package.json's `version`, pyproject.toml's `version = "..."`. */

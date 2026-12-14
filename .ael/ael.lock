@@ -6,7 +6,7 @@
           "content_hash": "960fc3bdf6c5a8be13eec5e0852837f675d03a4bb07dcb6df2ad7fd2b1a9b9a2"
         },
         "e2e/tests/conformance/coverage.e2e.ts": {
-          "content_hash": "ffd919defe0d77b5784acba55be9fdf526c5cfedb2263bce035f407fa587c553"
+          "content_hash": "8575bb7d9019c5c09c37c959680b4cb4334d01f25638098c39351325f7558ee8"
         },
         "e2e/tests/conformance/play.e2e.ts": {
           "content_hash": "e74657b0f1afaf188f929463895e8225b4afa7cf935d4099a6178dee5164983f"
@@ -178,7 +178,7 @@
     "invariant.budget_conservation": {
       "verifier_files": {
         "conformance/scenarios/agents/budget-crash-charged.json": {
-          "content_hash": "53b3faf9b1c5aa9604dbcf508896172441fa5bd97cbd07f1e0be87f37fabf32e"
+          "content_hash": "51316ced5dde8e96c3bcad7285cc6ea4d10297fb8b139557ccadfe881f13005c"
         },
         "e2e/tests/agents/budgets.e2e.ts": {
           "content_hash": "89d3876772293b8aa6dd83e75478855d52e242a7f9e60e6ef5531aad944d35cb"
@@ -633,7 +633,7 @@
     "invariant.patch_guard": {
       "verifier_files": {
         "conformance/scenarios/patch/old-history-keeps-old-path.json": {
-          "content_hash": "7604f1a39ac49416e62f9f14beb12d2b6828236dfcc1f38849bb8bf12cdda759"
+          "content_hash": "f611f1f0311abb4ccfc02276d827c3dfdd3295c5dee0f6c87185dae762656256"
         },
         "e2e/tests/sdk-python/versioning.e2e.ts": {
           "content_hash": "f0873e8dc8a17164c0bfb4bf790d8f13ac49f8b31109ed69d2064b7877472d91"
@@ -709,6 +709,9 @@
     },
     "invariant.rate_spend": {
       "verifier_files": {
+        "conformance/scenarios/rates/burst-then-rate.json": {
+          "content_hash": "f222cf63cd3352f6627f2c130a45198fac9d50a6b545acb1844b36fe1f547a0d"
+        },
         "e2e/tests/flow/rates-bucket.e2e.ts": {
           "content_hash": "ee84ecf73c9a01caf5a9dedfce839a8619dc0fad959ca109ed5c5c46e9379ea7"
         },
@@ -726,7 +729,7 @@
     "invariant.retention_fence": {
       "verifier_files": {
         "e2e/tests/layout/cursor.e2e.ts": {
-          "content_hash": "1146679a56b3cfa970ef416107fa2cc354bb601af151274774e415bc8fb0c490"
+          "content_hash": "6a39ebfd76a8052fea8c0cdfce78a9cce163a675e4a8ab25f903ef42c579cec5"
         },
         "e2e/tests/maintenance/retention-change.e2e.ts": {
           "content_hash": "a8b6b4f72a0bed83cc012811b417bf71f0bedbdb5b4d478f61a3708f41c21740"
@@ -1917,6 +1920,9 @@
     },
     "operation.flow::admit": {
       "verifier_files": {
+        "conformance/scenarios/rates/held-in-order.json": {
+          "content_hash": "40de7811a96a213c289eace327263c82ecbefc224c057fd8a14e42949ef15e57"
+        },
         "e2e/tests/flow/flow-windows.e2e.ts": {
           "content_hash": "9a2b61ed298fc2f36ae7f84161ace7d15d6cc930df12cb42a5604e6bfc964fee"
         },
@@ -1989,6 +1995,9 @@
     },
     "operation.history::expire": {
       "verifier_files": {
+        "e2e/tests/layout/cursor.e2e.ts": {
+          "content_hash": "6a39ebfd76a8052fea8c0cdfce78a9cce163a675e4a8ab25f903ef42c579cec5"
+        },
         "e2e/tests/layout/purge.e2e.ts": {
           "content_hash": "9251360ce980ceb1e9f6e0cc9b74cef09c1cfb7a9e42d3751be61e65a863f3dd"
         },
@@ -2005,6 +2014,9 @@
     },
     "operation.history::finish": {
       "verifier_files": {
+        "e2e/tests/layout/cursor.e2e.ts": {
+          "content_hash": "6a39ebfd76a8052fea8c0cdfce78a9cce163a675e4a8ab25f903ef42c579cec5"
+        },
         "e2e/tests/layout/move.e2e.ts": {
           "content_hash": "a44b12c1bd4865f697b6b58a6877d8c06a11f862be204d19b82a500354712f33"
         },
@@ -2045,7 +2057,7 @@
           "content_hash": "453d7655cf1ab02e0d338eaebc9281c9024ed4ae880f12baf7a377b6692a998e"
         },
         "e2e/tests/layout/cursor.e2e.ts": {
-          "content_hash": "1146679a56b3cfa970ef416107fa2cc354bb601af151274774e415bc8fb0c490"
+          "content_hash": "6a39ebfd76a8052fea8c0cdfce78a9cce163a675e4a8ab25f903ef42c579cec5"
         },
         "e2e/tests/layout/keep-moves.e2e.ts": {
           "content_hash": "f9085fe5bb94cbc91942bc1cf66c28a4dc83aa47d1c3ee872580375257435433"
@@ -3581,7 +3593,7 @@
     "flow.charged_crash": {
       "verifier_files": {
         "conformance/scenarios/agents/budget-crash-charged.json": {
-          "content_hash": "53b3faf9b1c5aa9604dbcf508896172441fa5bd97cbd07f1e0be87f37fabf32e"
+          "content_hash": "51316ced5dde8e96c3bcad7285cc6ea4d10297fb8b139557ccadfe881f13005c"
         }
       }
     },

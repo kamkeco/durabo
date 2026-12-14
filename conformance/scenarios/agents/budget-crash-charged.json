@@ -6,7 +6,8 @@
   "description": "E22's budgets (.ael/agents.k, flow.charged_crash): the call reserves 100 tokens on the task's own budget, the provider answers (its effect), and the worker dies before the settlement and the checkpoint commit together. tick reaps the expired lease, and the attempt's end charges the hold in full (100); the next attempt finds no checkpoint, reserves again, calls again and settles at the 60 the provider reported: 160 spent, nothing reserved, so a crash never spends for free.",
   "guarantees": [
     "recovery",
-    "T25"
+    "T25",
+    "T36"
   ],
   "needs": [
     "agents"

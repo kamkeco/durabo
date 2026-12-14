@@ -18,6 +18,20 @@ function skipping(check: WaitCheck): new () => SqlRunner {
   };
 }
 
+/** The SQL runner that sends `sql` behind the engine's back before each of its claims. */
+function beforeClaims(sql: string): new () => SqlRunner {
+  return class extends SqlRunner {
+    override claimLoop(): Promise<void> {
+      const query = this.pool.query.bind(this.pool) as (text: unknown, args?: unknown) => Promise<unknown>;
+      this.pool.query = (async (text: unknown, args?: unknown) => {
+        if (typeof text === 'string' && text.includes('ripresa_v1.claim(')) await query(sql);
+        return query(text, args);
+      }) as unknown as pg.Pool['query'];
+      return super.claimLoop();
+    }
+  };
+}
+
 const defects: Record<string, new () => SqlRunner> = {
   /** Writes step checkpoints with a lease token no claim returned. */
   'no-lease-token': class extends SqlRunner {
@@ -504,7 +518,7 @@ const defects: Record<string, new () => SqlRunner> = {
       return undefined;
     }
   },
-  // E11's conformance round (versioning.md 2.8): the broken runners its scenarios must catch.
+  // E11's conformance round (.ael/versioning.k): the broken runners its scenarios must catch.
   /** Lets a patch take a seq, as an operation would: an old history's later operations misalign. */
   'patch-takes-seq': class extends SqlRunner {
     override patchSeqs(): number {
@@ -542,6 +556,18 @@ const defects: Record<string, new () => SqlRunner> = {
       return this.decodeStored(text);
     }
   },
+  // Rate limits (T29, T30): the engine decides every start in the claim, so a runner can only break
+  // them as an engine bug would, behind the engine's back, just before each of its claims.
+  /** Refills every rate bucket before each claim: no start ever waits for a token (T29). */
+  'unlimited-bucket': beforeClaims('update ripresa.flow_rates set tat = 0'),
+  /**
+   * Admits the newest held task, at the head of the claim order, whenever its queue's bucket is full
+   * (burst 1: a token there), as a last-in-first-out admission would: a later task takes the token (T30).
+   */
+  'newest-held-first': beforeClaims(`update ripresa.tasks as t set state = 'ready', held_by = null, rate_admitted = true, priority = 3600
+    where t.id = (select h.id from ripresa.tasks as h where h.state = 'held' order by h.claim_rank desc, h.run_at desc, h.id desc limit 1)
+      and exists (select 1 from ripresa.flow_rates as r
+                   where r.queue = t.queue and r.key = '' and r.shard = 0 and r.tat <= extract(epoch from ripresa.now()) * 1000000)`),
 };
 
 const name = process.argv[2] ?? '';

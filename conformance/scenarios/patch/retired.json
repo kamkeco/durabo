@@ -4,7 +4,7 @@
   "id": "patch/retired",
   "title": "a retired patch: attempt 1 records it and fails; attempt 2's code has only the new branch and completes, its record unread",
   "description": "E11's SDK rule 5: retiring a patch is deleting the call and its old branch once no live task can take the old path. A run that recorded the patch replays the new branch's step from its record; the patch's row, outside the operations' numbering, is no history left unread.",
-  "guarantees": ["versioning", "T2"],
+  "guarantees": ["versioning", "T2", "T38"],
   "error_types": ["Flaky"],
   "queues": { "q": {} },
   "handlers": {
