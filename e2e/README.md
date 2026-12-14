@@ -1,7 +1,7 @@
-# Ripresa's end-to-end suite and fault-injection workbench
+# Durabo's end-to-end suite and fault-injection workbench
 
-Ripresa is tested end to end only, with the [e2e framework](https://e2e.tester.army): no unit tests,
-no other runner. A test drives the engine the way users do (`ripresa_v1` functions, an SDK, worker
+Durabo is tested end to end only, with the [e2e framework](https://e2e.tester.army): no unit tests,
+no other runner. A test drives the engine the way users do (`durabo_v1` functions, an SDK, worker
 processes), injects a fault, and checks what happened in the database and in the outside world.
 This directory holds the suite and the workbench (epic E15) that makes those faults easy to inject.
 
@@ -18,22 +18,22 @@ cd e2e && npm run typecheck           # type-check the tests and fixtures
 server, or stops the run with one line when the server can't be reached, and drops stale test
 databases. Any other argument goes to `e2e run`. The server is whatever answers at 127.0.0.1:55440,
 wherever it runs: a PostgreSQL installed on the machine, or a container. Only when nothing answers
-there and Docker is available does `scripts/dev-postgres.sh` start the `ripresa-dev-pg` container
-(PostgreSQL 17, user and password `ripresa`); with neither, the run stops and says so. Tests are
+there and Docker is available does `scripts/dev-postgres.sh` start the `durabo-dev-pg` container
+(PostgreSQL 17, user and password `durabo`); with neither, the run stops and says so. Tests are
 never retried: in a correctness project a flaky pass is a bug report.
 
 | Variable | Effect |
 |---|---|
-| `RIPRESA_TEST_ADMIN_URL` | An admin URL for another PostgreSQL 16+ server; nothing is looked for, or started, at 127.0.0.1:55440 |
-| `RIPRESA_DEV_PG_PORT` | Look for the default server on this port of 127.0.0.1 instead of 55440 (the container, when it's started, listens there) |
-| `RIPRESA_TEST_POOLER_URL` | A pooler (PgBouncer) in front of that server: `db.url`, which processes under test get, goes through it. Administration and the test's own connections stay direct |
-| `RIPRESA_E2E_KEEP_DB=1` | Keep each test's database after the test, for inspection; its name is printed. Its lease is given up, so the stale cleanup drops it after 6 hours |
-| `RIPRESA_E2E_LOGS=1` | Echo the output of every process a test starts, live |
-| `RIPRESA_E2E_SEED=<n>` | Replay a randomised scenario with this seed (decimal or `0x` hex) |
-| `RIPRESA_E2E_STEPS=<n>` | Run randomised scenarios for this many steps (soaks) |
-| `RIPRESA_E2E_HEAVY=1` | Also run the heavy variants: tests that build more than about 100k rows or run longer than about 60 s, such as the claim backlogs at 1M rows (`tests/claims`) and the idle `tick` at 2M (`tests/maintenance`). By default each of them checks the same property at a small scale. Run heavy files one at a time and never beside another heavy run: `RIPRESA_E2E_HEAVY=1 scripts/e2e.sh tests/claims/backlogs-due.e2e.ts --workers 1` |
+| `DURABO_TEST_ADMIN_URL` | An admin URL for another PostgreSQL 16+ server; nothing is looked for, or started, at 127.0.0.1:55440 |
+| `DURABO_DEV_PG_PORT` | Look for the default server on this port of 127.0.0.1 instead of 55440 (the container, when it's started, listens there) |
+| `DURABO_TEST_POOLER_URL` | A pooler (PgBouncer) in front of that server: `db.url`, which processes under test get, goes through it. Administration and the test's own connections stay direct |
+| `DURABO_E2E_KEEP_DB=1` | Keep each test's database after the test, for inspection; its name is printed. Its lease is given up, so the stale cleanup drops it after 6 hours |
+| `DURABO_E2E_LOGS=1` | Echo the output of every process a test starts, live |
+| `DURABO_E2E_SEED=<n>` | Replay a randomised scenario with this seed (decimal or `0x` hex) |
+| `DURABO_E2E_STEPS=<n>` | Run randomised scenarios for this many steps (soaks) |
+| `DURABO_E2E_HEAVY=1` | Also run the heavy variants: tests that build more than about 100k rows or run longer than about 60 s, such as the claim backlogs at 1M rows (`tests/claims`) and the idle `tick` at 2M (`tests/maintenance`). By default each of them checks the same property at a small scale. Run heavy files one at a time and never beside another heavy run: `DURABO_E2E_HEAVY=1 scripts/e2e.sh tests/claims/backlogs-due.e2e.ts --workers 1` |
 
-Every test gets a fresh database cloned from a template with `sql/ripresa` installed. A run holds a
+Every test gets a fresh database cloned from a template with `sql/durabo` installed. A run holds a
 lease on every database it uses: a shared advisory lock keyed by the database's name, on a
 connection to the admin database (`leaseDatabase` in `fixtures/db.ts`). A test database is leased
 from before it's created until it's dropped, and so is its template, from the check before the
@@ -81,7 +81,7 @@ test('a worker partitioned mid-step loses its lease and the step runs once', asy
   const proxy = await network.proxy();
   const env = { DATABASE_URL: proxy.url, FX_URL: fx.url };
   const a = await procs.spawn('worker-a', ['uv', 'run', 'worker.py'], { env, ready: /^ready$/ });
-  await db.query("select * from ripresa_v1.enqueue('q', 'job', '{}')");
+  await db.query("select * from durabo_v1.enqueue('q', 'job', '{}')");
   await fx.waitFor('job/s2', { phase: 'start' });
   proxy.blackhole();                                       // A goes silent, its lease runs out
   await procs.spawn('worker-b', ['uv', 'run', 'worker.py'], { env: { ...env, DATABASE_URL: db.url }, ready: /^ready$/ });
@@ -107,7 +107,7 @@ Rules of thumb:
   each session's lock waits, the virtual clock, and the latest ledger entries. A test that hits
   the test timeout gets none of this, which is one more reason to give every wait its own deadline.
 - Qualify the tables a test creates for itself (`create table public.orders`). The test role is
-  named `ripresa`, so the default search path (`"$user", public`) would put an unqualified table
+  named `durabo`, so the default search path (`"$user", public`) would put an unqualified table
   in the engine's own schema, where it can collide with the engine's tables: each test database
   is created with `search_path = public` (for the test's connections and for processes alike),
   but a qualified name still says what you mean, and a process may set a path of its own.
@@ -121,7 +121,7 @@ Rules of thumb:
 
 ```ts
 test('enqueue returns a task id', async ({ db }) => {
-  const row = await db.one<{ task_id: string }>("select task_id from ripresa_v1.enqueue('q', 'job', '{}')");
+  const row = await db.one<{ task_id: string }>("select task_id from durabo_v1.enqueue('q', 'job', '{}')");
   const session = await db.session();     // a dedicated pg.Client, closed at teardown
   await session.query('begin');
 });
@@ -143,11 +143,11 @@ connection, nothing was sent, and the call rejects at once with the signal's rea
 Every pool connection has an error listener, checked out or not, and teardown closes the
 connections a test still has checked out before its forced drop, so neither crashes the worker.
 
-With `RIPRESA_TEST_POOLER_URL` set (for example a PgBouncer in transaction mode), `db.url` reaches
+With `DURABO_TEST_POOLER_URL` set (for example a PgBouncer in transaction mode), `db.url` reaches
 the test database through the pooler: the pooler URL with the database name substituted, so the
 pooler must route any database name to the server (PgBouncer: `* = host=... port=...`). The admin
 work (template build and its advisory lock, CREATE and DROP DATABASE) always uses
-`RIPRESA_TEST_ADMIN_URL`, and the test's own connections (`db.query`, `db.one`, `db.session()`, the
+`DURABO_TEST_ADMIN_URL`, and the test's own connections (`db.query`, `db.one`, `db.session()`, the
 `sessions`, `fx` and `invariants` fixtures) use `db.directUrl`, so session semantics keep working.
 Without the variable, `db.url` and `db.directUrl` are the same. The preflight checks the pooler too.
 A test that compares the two must allow for both kinds of run: `tests/harness/pooler.e2e.ts` reruns
@@ -223,9 +223,9 @@ client vanish. `network.proxy({ url })` proxies another server; by default the p
 ```ts
 test('a stalled statement resumes after a takeover', async ({ db, sessions }) => {
   // Hold a session at a lock it will need: a row lock, or an uncommitted insert of the same key.
-  const holder = await sessions.holding('holder', 'select 1 from ripresa.tasks where id = $1 for update', [id]);
+  const holder = await sessions.holding('holder', 'select 1 from durabo.tasks where id = $1 for update', [id]);
   const stale = await sessions.open('stale');
-  const call = stale.start('select * from ripresa_v1.complete($1, $2, $3, $4)', [id, epoch, token, '{}']);
+  const call = stale.start('select * from durabo_v1.complete($1, $2, $3, $4)', [id, epoch, token, '{}']);
   await stale.expectBlocked({ by: holder, on: 'transactionid' });   // pg_stat_activity + pg_blocking_pids
   // ... expire the lease and claim again on db ...
   await holder.rollback();
@@ -234,7 +234,7 @@ test('a stalled statement resumes after a takeover', async ({ db, sessions }) =>
   // Or hold any session, or any process, at a gate (an advisory-lock barrier).
   const gate = await sessions.gate('before-commit');
   const runner = await sessions.open('runner');
-  const run = runner.start(`${gate.sql}; select ripresa_v1.tick()`);
+  const run = runner.start(`${gate.sql}; select durabo_v1.tick()`);
   await gate.waitForWaiters(1);
   await gate.open();                       // every waiter passes at once
   await run;
@@ -292,13 +292,13 @@ test('a retry waits for its backoff', async ({ clock, db, procs }) => {
   await clock.set('2030-01-01T00:00:00Z'); // every attached session follows
   await clock.advance(60_000);             // a minute later; negative values jump back
   await procs.spawn('worker', ['uv', 'run', 'worker.py'], {
-    env: { DATABASE_URL: db.url, ...clock.env() }, // PGOPTIONS='-c ripresa.fake_now=2030-01-01T00:01:00.000Z'
+    env: { DATABASE_URL: db.url, ...clock.env() }, // PGOPTIONS='-c durabo.fake_now=2030-01-01T00:01:00.000Z'
   });
   await clock.followDatabase();            // also the default of every session opened later
 });
 ```
 
-The engine reads time only from `ripresa.now()`, which returns `ripresa.fake_now` when the session
+The engine reads time only from `durabo.now()`, which returns `durabo.fake_now` when the session
 sets it (`docs/design/core-contract.md`, section 1). `support/clock.ts` has the same operations for
 one session (`setFakeNow`, `advanceFakeNow`, `clearFakeNow`, `readFakeNow`) and for URLs
 (`fakeNowUrl`). Virtual instants are UTC with millisecond precision. A process keeps the instant its
@@ -372,7 +372,7 @@ Each query of that check has 10 s, cut to what is left of a 25 s budget counted 
 the fixture's teardown, and waits at most 5 s for a lock (a `db.session()` the test left holding one
 is closed only later, by the db fixture: the first query that waits fails, and the rest aren't
 run). So the check ends inside the framework's 30 s cleanup budget, and fails naming each invariant
-it couldn't check. `RIPRESA_E2E_CATALOG_LOG=<file>` appends each check's time to the file, one JSON
+it couldn't check. `DURABO_E2E_CATALOG_LOG=<file>` appends each check's time to the file, one JSON
 line per test.
 
 Every query of a check has a deadline (`{ statementTimeoutMs }`, default 30 s): one still running
@@ -396,7 +396,7 @@ test('a step runs once', async ({ db, fx, python }) => {
 ```
 
 It runs the scripts in `e2e/workers/python` with the SDK's own virtualenv (`sdk/python/.venv`, made
-with `uv sync` on first use) through `procs`, with `RIPRESA_DSN` set to `db.url` and `FX_URL` to
+with `uv sync` on first use) through `procs`, with `DURABO_DSN` set to `db.url` and `FX_URL` to
 `fx.url`. `tasks.py` records effects as `<task_id>/<step>`, with the epoch as the attempt. Pass
 `{ python: '3.10' }` to run a script on another Python, in its own virtualenv under `e2e/.e2e`.
 
@@ -414,7 +414,7 @@ test('a step runs once', async ({ db, fx, typescript }) => {
 Runs the scripts in `workers/typescript` (`worker.ts`, `producer.ts`, the tasks in `tasks.ts`)
 with this Node, which strips the SDK's TypeScript types itself, as `procs` processes: logs,
 signals, partitions through `network` and cleanup are the `procs` fixture's. Each gets
-`RIPRESA_DSN` (the test database, or a proxy URL passed in `env`) and `FX_URL`; `tasks.ts` records
+`DURABO_DSN` (the test database, or a proxy URL passed in `env`) and `FX_URL`; `tasks.ts` records
 its effects as `<task id>/<step>` with the epoch as the attempt (`tests/sdk-typescript/support.ts`
 reads them back). The first use runs `npm ci` in `sdk/typescript` when its modules are missing or
 older than its lock file. `workers/typescript/crash-keeper.ts`, preloaded with `NODE_OPTIONS`, makes
@@ -441,7 +441,7 @@ test('random operations keep the model and the database in step', async ({ db, i
 
 The seed is printed when the scenario starts. A failure names the seed, the step and the last
 steps with their notes, and the command that replays it:
-`RIPRESA_E2E_SEED=<seed> scripts/e2e.sh --grep "<name>"`. Each step gets its own generator, so the
+`DURABO_E2E_SEED=<seed> scripts/e2e.sh --grep "<name>"`. Each step gets its own generator, so the
 choices replay exactly even when an operation draws a different number of values.
 
 ### The randomised soak
@@ -456,14 +456,14 @@ table sizes and growth, errors in the logs), then a quiet period lets everything
 check runs once more. The soak itself is heavy:
 
 ```sh
-RIPRESA_E2E_HEAVY=1 RIPRESA_SOAK_SECONDS=1800 scripts/e2e.sh --workers 1 tests/soak/soak.e2e.ts
+DURABO_E2E_HEAVY=1 DURABO_SOAK_SECONDS=1800 scripts/e2e.sh --workers 1 tests/soak/soak.e2e.ts
 ```
 
-`RIPRESA_SOAK_SECONDS` (default 300; the release gate's run is 86,400), `RIPRESA_E2E_SEED` (printed
-at the start and in the report) replays a run, `RIPRESA_SOAK_FAULT_SCALE` multiplies every fault's
-rate, `RIPRESA_SOAK_CLOCK_JUMPS=1` adds clock jumps (the catalog's I2 and I4 are left out then: they
-hold only on a clock that never runs backwards), `RIPRESA_SOAK_QUIET_SECONDS` bounds the quiet
-period (default 240) and `RIPRESA_SOAK_OUT` names the report's directory (default
+`DURABO_SOAK_SECONDS` (default 300; the release gate's run is 86,400), `DURABO_E2E_SEED` (printed
+at the start and in the report) replays a run, `DURABO_SOAK_FAULT_SCALE` multiplies every fault's
+rate, `DURABO_SOAK_CLOCK_JUMPS=1` adds clock jumps (the catalog's I2 and I4 are left out then: they
+hold only on a clock that never runs backwards), `DURABO_SOAK_QUIET_SECONDS` bounds the quiet
+period (default 240) and `DURABO_SOAK_OUT` names the report's directory (default
 `e2e/.e2e/soak/<time>-<seed>/`). The report, `report.json` and `report.md`, has the seed and the
 command that replays it, the counts by feature, fault, kill point and outcome, every check's runs
 over time, the table sizes, and each violation with its evidence; it is rewritten every minute, so
@@ -477,7 +477,7 @@ stay fast; the report says the most tasks the engine held at once.
 Write `fixtures/<name>.ts` exporting its definitions (`FixtureDefinitions<TestFixtures & DbFixture,
 { name: Type }>`) and its type, then add one `.extend<...>(...)` line to the chain in
 `fixtures/index.ts`; a fixture sees the ones above it, and teardown runs bottom-up. To show up in a
-failing test's error, its value implements `[Symbol.for('ripresa.e2e.evidence')](context)`
+failing test's error, its value implements `[Symbol.for('durabo.e2e.evidence')](context)`
 (`EVIDENCE` in `support/evidence.ts`) and returns a few lines.
 
 ## Not here yet

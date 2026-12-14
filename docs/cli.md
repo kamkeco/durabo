@@ -1,6 +1,6 @@
-# The Ripresa CLI
+# The Durabo CLI
 
-`ripresa` installs, upgrades, diagnoses, inspects and administers Ripresa without SQL (epic E19, first slice;
+`durabo` installs, upgrades, diagnoses, inspects and administers Durabo without SQL (epic E19, first slice;
 the web UI comes later). It's written in TypeScript on the TypeScript SDK's client (connection
 limits, protocol negotiation, SQLSTATE mapping, the value profile), and ships as one executable, as
 an npm package, as a container image and as a PyPI wheel per platform (see Installing).
@@ -11,7 +11,7 @@ flags, the exit codes, the environment variables and every `--json` document, as
 output isn't covered.
 
 ```{data-illustrative="placeholder: the synopsis, each command below"}
-ripresa <command> [arguments] [flags]
+durabo <command> [arguments] [flags]
 ```
 
 ## Installing
@@ -20,57 +20,57 @@ Three ways, none of them published yet: the package names below are placeholders
 release names them, and the release dry run (`.github/workflows/release.yml`) builds and
 smoke-tests all three without publishing anything. Until then, build them from a checkout (below).
 
-- **npm** (not yet published): the bundle, which needs Node 22 or later, as the package's `ripresa`
+- **npm** (not yet published): the bundle, which needs Node 22 or later, as the package's `durabo`
   bin. It carries everything it runs: no dependencies to fetch.
 
   ```sh {data-illustrative="placeholder: the package isn't published, so its version is the reader's"}
-  npm install --global ripresa-cli@<version>
+  npm install --global durabo-cli@<version>
   ```
 
 - **Container image** (not yet published): the single executable alone on a distroless base (no
   shell, no Node), for linux/amd64, running as an unprivileged user. Pass the database in
-  `RIPRESA_URL`; it must be reachable from the container.
+  `DURABO_URL`; it must be reachable from the container.
 
   ```sh {data-illustrative="needs-docker: the image runs with Docker"}
-  docker run --rm -e RIPRESA_URL=<url> <registry>/ripresa-cli:<version> doctor
+  docker run --rm -e DURABO_URL=<url> <registry>/durabo-cli:<version> doctor
   ```
 
 - **PyPI** (not yet published): a wheel per platform wrapping that platform's single executable, as
   ruff and uv ship theirs, for Linux x86_64 and aarch64 (glibc 2.28 or later, so no musl) and macOS
   13.5 or later on arm64 and x86_64 (Node 24's floor; the wheel's tag, `macosx_13_0`, names the
   major version only, so pip also installs it on 13.0 to 13.4, where the executable won't start).
-  It installs the executable as the environment's `ripresa`
-  script, and `python -m ripresa_cli` runs it too. It's `ripresa-cli`, not `ripresa`, which is the
+  It installs the executable as the environment's `durabo`
+  script, and `python -m durabo_cli` runs it too. It's `durabo-cli`, not `durabo`, which is the
   Python SDK: the two install side by side, sharing no file (the SDK installs no script, and its
-  import package is `ripresa`, the CLI's `ripresa_cli`), so `python -m ripresa migrate` stays the
-  SDK's and `ripresa` on PATH is this CLI.
+  import package is `durabo`, the CLI's `durabo_cli`), so `python -m durabo migrate` stays the
+  SDK's and `durabo` on PATH is this CLI.
 
   ```sh {data-illustrative="placeholder: the package isn't published, so its version is the reader's"}
-  pip install ripresa-cli==<version>
+  pip install durabo-cli==<version>
   ```
 
-**From a checkout, today.** `scripts/build-cli.sh` builds the single executable `cli/dist/ripresa`
+**From a checkout, today.** `scripts/build-cli.sh` builds the single executable `cli/dist/durabo`
 (with Node 24, on Linux or macOS), which runs on its own: copy it onto PATH. `cli/packaging/build.sh`
 builds the npm package and this machine's wheel from it, which install as the published ones will:
 
 ```sh {data-illustrative="placeholder: <out> is a directory the reader picks"}
 cli/packaging/build.sh <out>
-npm install --global <out>/npm/ripresa-cli-*.tgz
-pip install <out>/wheels/ripresa_cli-*.whl
+npm install --global <out>/npm/durabo-cli-*.tgz
+pip install <out>/wheels/durabo_cli-*.whl
 ```
 
 and the image builds from the repository root:
 
 ```sh {data-illustrative="needs-docker: the image builds and runs with Docker"}
-docker build -f cli/Dockerfile -t ripresa-cli .
-docker run --rm -e RIPRESA_URL=<url> ripresa-cli doctor
+docker build -f cli/Dockerfile -t durabo-cli .
+docker run --rm -e DURABO_URL=<url> durabo-cli doctor
 ```
 
 ## Connecting
 
-The database comes from `--url`, else `RIPRESA_URL`, else the standard PostgreSQL variables
+The database comes from `--url`, else `DURABO_URL`, else the standard PostgreSQL variables
 (`PGHOST`, `PGPORT`, `PGDATABASE`, `PGUSER`, `PGPASSWORD`, `PGSSLMODE`, `PGSSLROOTCERT`,
-`PGSSLCERT`, `PGSSLKEY`, `PGOPTIONS`) and `~/.pgpass`, with node-postgres's defaults for the rest. `--url` and `RIPRESA_URL` must be URLs
+`PGSSLCERT`, `PGSSLKEY`, `PGOPTIONS`) and `~/.pgpass`, with node-postgres's defaults for the rest. `--url` and `DURABO_URL` must be URLs
 (`postgresql://` or `postgres://`): a keyword=value string is refused with exit 2, unshown, since it
 may hold a password. Every message about a connection names the host, port, database and user,
 and where those settings came from; passwords are never shown.
@@ -86,7 +86,7 @@ wins over its variable, and the variable over the default. node-postgres gets a 
 parameters it resolves as libpq does (`host`, `port`, `user`, `password`), each once, at its last
 value; the CLI applies the others itself: the TLS settings below, `options` (else `PGOPTIONS`),
 `dbname` (over the URL's path), `application_name` (else `PGAPPNAME`, else the command's own name,
-`ripresa-cli` or `ripresa-migrate`, which is the CLI's fallback as `psql` is psql's, so the URL's
+`durabo-cli` or `durabo-migrate`, which is the CLI's fallback as `psql` is psql's, so the URL's
 `fallback_application_name` has no effect, as in psql), `connect_timeout` (else
 `PGCONNECT_TIMEOUT`; whole seconds, at least 2, 0 or less for no limit; 10 s when neither is given)
 and `client_encoding` (else `PGCLIENTENCODING`; `UTF8` only, which the CLI always asks for:
@@ -209,12 +209,12 @@ Reads need a role mapped to **observer** or **administrator**, but `tasks find`,
 engine's owner:
 
 ```sql {data-test="configure-grants"}
-select * from ripresa_v1.configure_grants('{"observer": ["ops_viewer"], "administrator": ["ops_admin"]}');
+select * from durabo_v1.configure_grants('{"observer": ["ops_viewer"], "administrator": ["ops_admin"]}');
 ```
 
 Administrative actions go through the engine's audited functions (`cancel`, `resume`,
 `pause_schedule`, `resume_schedule`), which record the connecting role (`session_user`) and who it
-says it acts for: `--on-behalf-of`, else `RIPRESA_ON_BEHALF_OF`, else the operating system's user
+says it acts for: `--on-behalf-of`, else `DURABO_ON_BEHALF_OF`, else the operating system's user
 name, with `--reason` if given. Nothing writes to a table directly. `migrate`'s actions are audited
 by the engine's migration loop, under the same names (`migrate`, below).
 
@@ -230,11 +230,11 @@ isn't draining prints its status on stdout and the error (exit 6) on stderr. Tim
 with microseconds in JSON, to the second in tables.
 
 Warnings, the CLI's own and those of Node and node-postgres (a password file it couldn't use),
-are printed once, at the end: a `ripresa: warning: ...` line
+are printed once, at the end: a `durabo: warning: ...` line
 each, or with `--json` the `"warnings"` of the one object on stderr (`{"warnings": [...]}` after a
 command that succeeded). With `--json`, stderr is empty or exactly one JSON object.
 
-Lists are pages by keyset over an index. A page ends with `more: ripresa ... --after <cursor>`
+Lists are pages by keyset over an index. A page ends with `more: durabo ... --after <cursor>`
 (`"next"` in JSON, `null` on the last page); the cursor is opaque and belongs to the listing that
 printed it (the same state, queue and task filters). A row whose ordering doesn't change is never
 missed or repeated across pages; live workers move up their list with each heartbeat, so that list
@@ -255,17 +255,17 @@ removes them; on a busy table, keep autovacuum keeping up.
 |---|---|
 | 0 | done; `doctor` found no problem (warnings allowed) |
 | 1 | `doctor` found at least one problem |
-| 2 | usage: no command (with `--json`), an unknown command or flag, a missing or invalid argument, a value the engine rejected (22023), a `--url` or `RIPRESA_URL` that isn't a `postgresql://` URL, a setting in the URL's `options` (or `PGOPTIONS`) that PostgreSQL refused at connect (22023, 22P02, 42704), a TLS setting or value the CLI doesn't implement, a root certificate file `verify-ca` or `verify-full` needs that doesn't exist, a private key others can read |
+| 2 | usage: no command (with `--json`), an unknown command or flag, a missing or invalid argument, a value the engine rejected (22023), a `--url` or `DURABO_URL` that isn't a `postgresql://` URL, a setting in the URL's `options` (or `PGOPTIONS`) that PostgreSQL refused at connect (22023, 22P02, 42704), a TLS setting or value the CLI doesn't implement, a root certificate file `verify-ca` or `verify-full` needs that doesn't exist, a private key others can read |
 | 3 | connection: refused, unknown host, authentication, no such database, TLS that failed (a server without it, a certificate that fails the check or doesn't name the host), a lock or statement timeout, a terminated backend, a connection lost during the command (for `migrate`, run it again: it resumes), a read-only server |
-| 4 | no Ripresa engine, a partial one, or one of another protocol (RP002); `migrate` refusing: a partial install, one from before migrations, a bundle the engine refuses |
-| 5 | permission denied (42501): the role's Ripresa mapping; for `migrate`, a role that isn't the engine's owner, or `CREATE` on its schemas granted to another role |
+| 4 | no Durabo engine, a partial one, or one of another protocol (RP002); `migrate` refusing: a partial install, one from before migrations, a bundle the engine refuses |
+| 5 | permission denied (42501): the role's Durabo mapping; for `migrate`, a role that isn't the engine's owner, or `CREATE` on its schemas granted to another role |
 | 6 | the task or schedule doesn't exist; for `migrate`, the migration lock stayed held by another session |
 | 7 | refused in the current state: cancelling a finished task, resuming one that isn't quarantined, failed or cancelled, undraining a version that isn't draining, `versions status --wait` timing out; for `migrate`, a migration step failed; for `export`, a task left out (its history changed while it was read, three times) |
 | 70 | internal: anything unexpected, an engine error with its SQLSTATE included |
 | 130 | interrupted (SIGINT, Ctrl-C), once the command's sessions have ended; or after 5 s, naming those that haven't; or saying it couldn't confirm their end, when a second connection to look can't be opened |
 | 143 | stopped by SIGTERM, likewise |
 
-Every error prints `ripresa: <what happened>` and `  fix: <what to do>` on stderr. No stack trace is
+Every error prints `durabo: <what happened>` and `  fix: <what to do>` on stderr. No stack trace is
 ever printed: a top-level handler maps every error, rejected promise and uncaught exception.
 
 ## Commands
@@ -279,14 +279,14 @@ fix. Exit 1 when a check found a problem.
 |---|---|---|
 | `postgres` | a server outside PostgreSQL 15 to 18 | not seeded: the suite runs on 15 to 18 only, where it must say ok |
 | `engine` | no engine, one schema of two, no `hello()`, missing functions (the SDKs' and the CLI's), a protocol range without 1 | yes: empty database, dropped function, dropped schema, `protocol_range` 2..2 |
-| `privileges` | a role mapped to nothing (no USAGE on ripresa_v1), grants that drifted from the role map (re-run `configure_grants('{}')`), a role without observer or administrator (warning); superuser or owner connections are a warning. Run as one of them (whoever can read the mapping), a mapping that still names a dropped role: a role created later under that name would get its Ripresa roles at the next `configure_grants` or install, so re-run `configure_grants('{}')`, which forgets it | yes: unmapped, revoked function, producer only, observer, a mapped role dropped |
-| `schema` | the engine's schema version (E17, `ripresa_v1.schema_migrations`) against the bundle this CLI carries (warnings): migrations a newer release registered that the bundle doesn't know, by version or checksum (upgrade the CLI before running `migrate`, which runs only its own bundle's migrations), migrations registered but not applied (finish them with `migrate`), a schema version below the bundle's (`migrate --dry-run`). An engine without the read is a warning | yes: a newer release's migration 2 registered, then applied; migration 1 with another checksum, seen by an observer |
+| `privileges` | a role mapped to nothing (no USAGE on durabo_v1), grants that drifted from the role map (re-run `configure_grants('{}')`), a role without observer or administrator (warning); superuser or owner connections are a warning. Run as one of them (whoever can read the mapping), a mapping that still names a dropped role: a role created later under that name would get its Durabo roles at the next `configure_grants` or install, so re-run `configure_grants('{}')`, which forgets it | yes: unmapped, revoked function, producer only, observer, a mapped role dropped |
+| `schema` | the engine's schema version (E17, `durabo_v1.schema_migrations`) against the bundle this CLI carries (warnings): migrations a newer release registered that the bundle doesn't know, by version or checksum (upgrade the CLI before running `migrate`, which runs only its own bundle's migrations), migrations registered but not applied (finish them with `migrate`), a schema version below the bundle's (`migrate --dry-run`). An engine without the read is a warning | yes: a newer release's migration 2 registered, then applied; migration 1 with another checksum, seen by an observer |
 | `listen` | LISTEN that never delivers a notification sent from another session within 3 s, or that fails (a standby) | yes, through a stand-in transaction-mode pooler; through PgBouncer in CI's pooler job |
 | `pooler` | transaction pooling, which breaks LISTEN and session advisory locks. How, on one connection: the server process (`pg_backend_pid()`) changes between transactions; a session setting is lost by the next transaction (a pooler handing out server connections in turn). Across doctor's two connections: one server process serves both; a session setting made on one is seen on the other (a pooler reusing the server connection released last, PgBouncer's default, which keeps the first two quiet). Weaker signs, a warning alone: the server listens on another port than the one connected to; port 6432 | yes, as for `listen`, with the stand-in pooler handing out connections in turn and LIFO |
 | `tick` | tick's jobs behind by more than 30 s: the oldest overdue scheduled task, expired lease, due schedule, passed deadline, timed-out wait or queued cancellation. The contract says to call `tick` at least once a second (section 6, item 4), so an install that calls it from a once-a-minute cron is unhealthy, and doctor says so whenever it runs more than 30 s after something fell due. A probe the call's budget stopped before it found anything due (a running set larger than the 2,500 tasks one call reads) is a warning: whether tick keeps up is unknown, never "nothing is overdue" | yes: a scheduled task 9 min overdue on the virtual clock, and 45 s, as a minute cron leaves it; 3,001 running tasks with only the last lease expired |
 | `quarantine` | quarantined tasks (up to 5 listed) and schedules, read by name in pages of 1,000 up to 10,000: with more schedules than that and none quarantined among them, a warning that it is unknown beyond 10,000, never "none" | yes: a quarantined schedule at position 1,001; 10,001 schedules |
-| `versions` | live tasks (ready, scheduled, sleeping, held, waiting or running: `ripresa_v1.version_inventory`, E11) whose (queue, task, version) no live worker (seen within 30 s, not draining) has registered, proven by reading every live worker; when more live workers exist than one call reads (2,500), a warning that it is unknown | yes: version 2 ready and version 3 scheduled, worker of version 1; the worker going quiet |
-| `workers` | on the database clock, through `ripresa_v1.worker_health` (warnings, up to 10 of each listed, each count to 1,000): silent workers, registered but not seen within 30 s (six missed heartbeats) though within an hour (check the process: it hangs, was stopped without draining, or can't reach the database; tick takes its tasks back when its leases run out); draining live workers (nothing to do unless one stays draining), counted among the 1,001 most recently seen: with more live and none of those draining, a warning that whether any is draining is unknown beyond them, never "none" (`ripresa workers --all` shows each one's state); stale registrations, not seen for an hour, which exited processes left (harmless, and nothing to do: tick's retention deletes each a week after it was last seen, at its first call after, and doctor says from when; a live worker registers again at its next heartbeat) | yes: a live, a draining, a silent and a stale worker; then the silent one back and the others silent; none; a draining worker behind 1,001 live ones, then seen again, then 1,002 draining |
+| `versions` | live tasks (ready, scheduled, sleeping, held, waiting or running: `durabo_v1.version_inventory`, E11) whose (queue, task, version) no live worker (seen within 30 s, not draining) has registered, proven by reading every live worker; when more live workers exist than one call reads (2,500), a warning that it is unknown | yes: version 2 ready and version 3 scheduled, worker of version 1; the worker going quiet |
+| `workers` | on the database clock, through `durabo_v1.worker_health` (warnings, up to 10 of each listed, each count to 1,000): silent workers, registered but not seen within 30 s (six missed heartbeats) though within an hour (check the process: it hangs, was stopped without draining, or can't reach the database; tick takes its tasks back when its leases run out); draining live workers (nothing to do unless one stays draining), counted among the 1,001 most recently seen: with more live and none of those draining, a warning that whether any is draining is unknown beyond them, never "none" (`durabo workers --all` shows each one's state); stale registrations, not seen for an hour, which exited processes left (harmless, and nothing to do: tick's retention deletes each a week after it was last seen, at its first call after, and doctor says from when; a live worker registers again at its next heartbeat) | yes: a live, a draining, a silent and a stale worker; then the silent one back and the others silent; none; a draining worker behind 1,001 live ones, then seen again, then 1,002 draining |
 | `retention` | finished tasks outliving their queue's retention by more than an hour (a problem; when the oldest waits for the retention fence, the backend the fence waits for: its pid, type and transaction age, and the fix names it); `retention_ms` 0 or over 90 days (warnings); a probe that couldn't see, the 20 finished tasks that expire first all set aside by retention (a warning: whether retention keeps up is unknown, never "keeps up") | yes: 8 days after a finish with 7 days' retention; `retention_ms` 0; twenty heads set aside with an overdue task behind them |
 
 Checks that need the engine or the observer role say `skip` when they can't run. JSON:
@@ -333,8 +333,8 @@ first 1,111 of the running set, read once a page.
 ### `queues pause <queue>`, `queues resume <queue>` and `queues set <queue> <setting>=<value>...` `[--on-behalf-of <who>]`
 
 An administrator's changes to a queue, each through `put_queue`, which audits every setting it
-changes, from and to; `--on-behalf-of` (default `RIPRESA_ON_BEHALF_OF`, else the OS user, 1 to 255
-bytes) is who the audit names, through the transaction's `ripresa.on_behalf_of` (`put_queue` takes
+changes, from and to; `--on-behalf-of` (default `DURABO_ON_BEHALF_OF`, else the OS user, 1 to 255
+bytes) is who the audit names, through the transaction's `durabo.on_behalf_of` (`put_queue` takes
 no reason). `pause` stops claims from the queue until `resume`; `set` changes flow control's limits,
 retention and the per-task bounds: `max_running`, `max_running_per_key` and `max_outstanding` (a
 whole number, or `none` to remove the limit), `keep_slots` and `keep_slots_per_key` (`true` or
@@ -347,7 +347,7 @@ these thirteen of the settings `put_queue` accepts as they are now: `paused`, `r
 `default_max_attempts`, `default_retry`, `default_lease_ms`, the five flow-control settings above,
 the two per-task bounds and `max_log_entries`. An unknown setting, a value of the wrong kind, a setting given twice or a value out
 of the engine's range is refused with exit 2, changing nothing. `put_queue` creates a queue it
-doesn't find, so an unknown queue is refused with exit 6, read first with `ripresa_v1.queue(name)`.
+doesn't find, so an unknown queue is refused with exit 6, read first with `durabo_v1.queue(name)`.
 What changed is exact: in one READ COMMITTED transaction, a `put_queue` that changes nothing reads
 the settings and locks the queue's row, then the change is made, so no other change comes between.
 
@@ -363,7 +363,7 @@ Each heartbeat moves a live worker to the top of the live list, so a worker that
 between two pages would move ahead of the cursor and be missed: the live list is one page. When
 more workers are live than it shows, `workers` says the list is capped (`"capped": true`) and
 prints no `more:` line; `--all` pages through every registration by worker id, which never
-changes, so its pages miss and repeat no one (`more: ripresa workers --all --after <cursor>`).
+changes, so its pages miss and repeat no one (`more: durabo workers --all --after <cursor>`).
 
 JSON: `{"workers": [{"worker_id", "queues", "capabilities", "sdk", "host", "pid", "draining",
 "registered_at", "last_seen_at", "seen_ms_ago", "live", "running"}], "next", "capped",
@@ -406,7 +406,7 @@ nondeterminism quarantine is rendered from its reason (contract, "Changing workf
 `diverged: at seq 4 the code ran step 'charge-cents'; the history has step 'charge'` (or `the
 handler returned`), with what to do: deploy code that replays the history (`ctx.patched` around the
 change, or the old version's handler), then resume the task, or cancel it. Exit 6 when it doesn't exist or retention deleted it.
-JSON: `{"task": {...}}`, as `ripresa_v1.task_detail` returns it. A task whose deletion retention
+JSON: `{"task": {...}}`, as `durabo_v1.task_detail` returns it. A task whose deletion retention
 has begun (a batch deleted part of its history and left its row for the next) shows `deleting:
 being deleted by retention; resume and rerun treat it as gone, and its attempts and checkpoints may
 be partial` (JSON: `"deleting": true`).
@@ -414,7 +414,7 @@ be partial` (JSON: `"deleting": true`).
 For a task that looks stuck, it says why (E19's walkthrough, each case a test in
 e2e/tests/cli/walkthrough.e2e.ts): a lease that expired on the database clock (its worker stopped
 renewing it; tick takes the task back), a paused queue (nothing in it is claimed until an
-administrator resumes it with `ripresa queues resume <queue>`), the children a wait is for (the first 10, by id), the
+administrator resumes it with `durabo queues resume <queue>`), the children a wait is for (the first 10, by id), the
 sleep a scheduled task is in and until when, a quarantined task's error, and the limit holding a held
 task (below). JSON: `lease_expired`, `queue_paused`, `wait.child_ids`, `sleep` (`{"name", "seq",
 "wake_at"}` or null).
@@ -423,8 +423,8 @@ A task held by flow control (E09) shows its concurrency key and, under `held by:
 it: its key's (`max_running_per_key`) or its queue's own (`max_running`), at most how many run, the
 slots in use, those a lowered limit still owes and the tasks held for it (each counted to 1,000),
 whether suspended tasks keep their slots, and what an operator can do: wait for a holder to finish
-(`ripresa tasks list --state running --queue <q>`), raise the limit as an administrator
-(`ripresa queues set <q> max_running=<n>`, or `max_running_per_key=<n>` for a key's), or cancel the task. JSON: `concurrency_key`, and `flow`: `{"limit": "queue" or "key",
+(`durabo tasks list --state running --queue <q>`), raise the limit as an administrator
+(`durabo queues set <q> max_running=<n>`, or `max_running_per_key=<n>` for a key's), or cancel the task. JSON: `concurrency_key`, and `flow`: `{"limit": "queue" or "key",
 "queue", "key", "max_running", "keep_slots", "in_use", "owed", "held"}`, null for a task that isn't
 held. It's read from that limit's own rows by their keys, never `flow_status` over every key.
 
@@ -438,7 +438,7 @@ from business identifiers. Who may see a result is judged by the role the CLI lo
 ### `tasks find --key <key> [--queue <queue>] [--after <cursor>]`
 
 The task an idempotency key names (keys are scoped to a queue), through
-`ripresa_v1.find_tasks_by_key`: with `--queue`, one lookup of that queue's reservation; without,
+`durabo_v1.find_tasks_by_key`: with `--queue`, one lookup of that queue's reservation; without,
 each queue's in name order, within the read budget, every lookup charged as it happens (a queue's,
 its reservation's, its task's): up to 5,000 queues a call, 3,333 when each has the key, after which
 it prints a cursor to go on from (`--after`, with the same `--key`). Each match shows the task as
@@ -483,7 +483,7 @@ that version runs it, and the drain reports `draining` again until it is gone.
 ### `tasks rerun <task-id> [--reason <text>] [--on-behalf-of <who>]`
 
 Runs a finished task (succeeded, failed or cancelled) again as a new task, through the engine's
-`ripresa_v1.rerun` (contract, section 5, "Administration"), and prints the new task's id. The new
+`durabo_v1.rerun` (contract, section 5, "Administration"), and prints the new task's id. The new
 task has what the original was asked to do: its queue, task, version, payload, headers (but the
 engine's own, a schedule occurrence's), priority, `max_attempts` and retry policy, per-attempt
 deadlines and concurrency key. It is ready now, a task of its own (no parent), without the
@@ -511,7 +511,7 @@ instead), and of an error only its type. `schedules show` has the whole definiti
 
 One schedule with its policies, counters, error and next five fire times (UTC and local). Exit 6
 when it doesn't exist. JSON: `{"schedule": {...}, "next_fire_times": [{"fire_at", "local_time"}]}`,
-the schedule as `ripresa_v1.schedule` returns it: its whole definition, payload and headers
+the schedule as `durabo_v1.schedule` returns it: its whole definition, payload and headers
 included, and its whole error.
 
 ### `schedules pause <name>` and `schedules resume <name>` `[--reason <text>] [--on-behalf-of <who>]`
@@ -530,11 +530,11 @@ The next fire times (10 by default, at most 1,000) of a stored schedule, or of a
 The [version inventory](../.ael/versioning.k) (contract, "Changing workflow code (E11)") shows
 each (queue, task, version) with live tasks or a drain, its tasks by state (ready,
 scheduled, sleeping, held, waiting, running, quarantined), the oldest (the lowest id), the live
-workers that register it and its drain, through `ripresa_v1.version_inventory`, a page of keys at a
+workers that register it and its drain, through `durabo_v1.version_inventory`, a page of keys at a
 time until the keys and the running set are both read. Every field says what it knows: a capped count
 prints with `+`, an unknown one as `?`, a running count met only in the running set's later pages as
 a lower bound (`1+`), and an oldest that isn't proven as `≥ <time>`, which authorizes nothing (to
-retire a patch, `ripresa export --live` and `python -m ripresa replay`). A `stranded:` line names
+retire a patch, `durabo export --live` and `python -m durabo replay`). A `stranded:` line names
 each version with live tasks and, proven by reading every live worker, no worker that registers it;
 `unknown` when there are more live workers than one call reads. Observer or administrator. JSON:
 `{"versions": [{"queue", "task", "version", "ready", "scheduled", "sleeping", "held", "waiting",
@@ -543,7 +543,7 @@ each version with live tasks and, proven by reading every live worker, no worker
 
 ### `versions drain`, `versions undrain` `<queue> <task> <version> [--reason <text>] [--on-behalf-of <who>]`
 
-`drain` stops new tasks of a version (`ripresa_v1.drain_version`): every enqueue, `enqueue_many`,
+`drain` stops new tasks of a version (`durabo_v1.drain_version`): every enqueue, `enqueue_many`,
 spawn, schedule occurrence and `continue_as_new` into it raises `RP004` (the SDKs' `VersionDrained`),
 while workers of the version go on claiming its live tasks. `undrain` undoes it. Administrator,
 audited. Exit 0 draining (or already draining) and undrained, 7 undrain of a version that isn't
@@ -551,7 +551,7 @@ draining. JSON: `{"queue", "task", "version", "status"}`.
 
 ### `versions status <queue> <task> <version> [--wait] [--interval-ms <ms>] [--timeout-ms <ms>]`
 
-A drain's state (`ripresa_v1.drain_status`, at READ COMMITTED, each call its own transaction):
+A drain's state (`durabo_v1.drain_status`, at READ COMMITTED, each call its own transaction):
 `settling` while a transaction that may have missed the drain is open (it names the backend's pid and
 its snapshot or xid, or a prepared transaction), `draining` while live tasks of the version remain
 (each state's yes or no), `empty` once none is left and no enqueue that missed the drain can still
@@ -567,7 +567,7 @@ undrained meanwhile. JSON: `{"queue", "task", "version", "status": {"state", "ge
 ### `export [--queue <q>] [--task <name>] [--version <n>] [--live|--finished|--all] [--ids <file>] [--limit <n>] [--no-results] [--snapshot task|whole] [--out <file>]`
 
 Writes tasks' recorded histories in [export format 1](../.ael/versioning.k) for
-`python -m ripresa replay`: a header line (`{"type": "export", "format": 1, "protocol": 1,
+`python -m durabo replay`: a header line (`{"type": "export", "format": 1, "protocol": 1,
 "exported_at", "source_hash", "snapshot", "filter"}`), then each task's lines together, its task,
 attempts, checkpoints (patches first), children's rows and its `end` line with their counts. Live
 tasks by default (every state but the final three; `--finished`, `--all`), up to `--limit` tasks
@@ -591,10 +591,10 @@ stderr; with `--json`, which needs `--out`, to stdout as `{"file", "tasks", "lin
 ### `migrate [--dry-run] [--role <owner>] [--takeover] [--lock-wait-ms <ms>]`
 
 Runs E17's migration loop (contract, "Upgrades and history (E17)"), of which the CLI is the default
-runner. A database without Ripresa is first installed from the SQL files the CLI carries, in one
+runner. A database without Durabo is first installed from the SQL files the CLI carries, in one
 transaction under an advisory lock; the role that runs it (or `--role`'s) owns the engine, and the
 install records the bundle's base migration. Then, as on any install, the loop runs over the
-migration bundle the CLI carries (sql/migrations/bundle.json, byte for byte; `RIPRESA_BUNDLE`
+migration bundle the CLI carries (sql/migrations/bundle.json, byte for byte; `DURABO_BUNDLE`
 replaces it with a file's): the engine plans and records every step, and the CLI runs each one on
 the one session that holds the migration lock. A `tx`, `batch` or `check` step runs in a
 transaction that `migrate_begin` marks as the step's, and commits with its report; a step whose
@@ -605,14 +605,14 @@ doubles with each failure in a row, up to 5 s. Every report that commits (`migra
 `again` included, or `migrate_cleaned`) sets the count and the back-off back to none, and the run
 stops (exit 7) when 20 attempts in a row have failed, saying how many.
 
-Only the owner of the ripresa and ripresa_v1 schemas migrates: connect as the owner, or as a login
+Only the owner of the durabo and durabo_v1 schemas migrates: connect as the owner, or as a login
 that is a member of it with `--role <owner>`. A run stopped anywhere (killed, its connection lost, a
 step failing) resumes with the next run: a `nontx` step that was interrupted gets its cleanup
 first. An install from before migrations is refused (exit 4) with how to adopt it: run the release's
-sql/ripresa/970 to 974 on it once, as the owner, in one transaction.
+sql/durabo/970 to 974 on it once, as the owner, in one transaction.
 
 The engine audits each migration action it commits, in the action's own transaction (contract,
-"Upgrades and history (E17)", "The audit"): the install into a database without Ripresa
+"Upgrades and history (E17)", "The audit"): the install into a database without Durabo
 (`migrate_install`), an install adopted as the base (`migrate_adopt`), a migration registered
 (`migrate_register`) or replaced (`migrate_replace`), a step done (`migrate_step`), the migration
 applied (`migrate_apply`), a `nontx` step started (`migrate_start`, its `attempt` above 1 on a
@@ -622,10 +622,10 @@ its author, and the run that resumes is audited too), and an error recorded (`mi
 SQLSTATE only), and a takeover (`migrate_takeover`, naming the session it ends: its pid, login,
 application, start and state, and which lock it held), committed before that session is signalled.
 The `actor` is the login that connected (with `--role`, the member, not the owner);
-`on_behalf_of` is `RIPRESA_ON_BEHALF_OF`, else the operating system's user name (at most 255 bytes,
-else exit 2), which the CLI sets as the session's `ripresa.on_behalf_of` over any startup option. A
+`on_behalf_of` is `DURABO_ON_BEHALF_OF`, else the operating system's user name (at most 255 bytes,
+else exit 2), which the CLI sets as the session's `durabo.on_behalf_of` over any startup option. A
 step that fails leaves no row of its own. A dry run writes none: it tells the engine its transaction
-is a dry run's (`ripresa.migrate_dry_run`), so it changes no row and no sequence. The engine ignores
+is a dry run's (`durabo.migrate_dry_run`), so it changes no row and no sequence. The engine ignores
 that setting when it comes from a startup option (`PGOPTIONS`, a pooler's options), so a real run is
 audited whatever the session was started with.
 
@@ -638,7 +638,7 @@ For a step sent in one message, it also reports the message duration through `CO
 the run takes them, with its kind, what the run would do with it now (`run`, `cleanup` or `done`),
 the locks it takes, its lock budget (`-` when its lock lets writes through), its statement timeout,
 its estimate, its earlier attempts and its statement, and writes nothing: it loads the bundle in a
-transaction it rolls back, and releases the lock. For a database without Ripresa it lists the
+transaction it rolls back, and releases the lock. For a database without Durabo it lists the
 install's files.
 
 JSON: `{"dry_run", "plan": {"action": "install"|"migrate"|"refuse", "summary", "steps": [{"id",
@@ -657,10 +657,10 @@ If the command reports an error after collecting step events, the JSON error doc
 includes those events in a top-level `steps` array, including a failed attempt with a SQLSTATE.
 
 A step whose lock blocks writes starts its single message with the comment
-`/* ripresa-migrate <version>.<step>#<attempt> <run_id> */`. This identifies the invocation and
+`/* durabo-migrate <version>.<step>#<attempt> <run_id> */`. This identifies the invocation and
 attempt even when PostgreSQL truncates the end of `pg_stat_activity.query`. The upgrade job
 subtracts only waits sampled during that invocation for that attempt while it held no lock that
-blocks writes. The session keeps its `application_name` (`ripresa-migrate` or `PGAPPNAME`).
+blocks writes. The session keeps its `application_name` (`durabo-migrate` or `PGAPPNAME`).
 
 Exit 0 migrated or nothing to run, 3 the connection failed or was lost, 4 a database it can't migrate
 (a partial install, one from before migrations, a bundle the engine refuses), 5 not the owner (or
@@ -743,7 +743,7 @@ migration, step, kind, SQLSTATE and message) keeps the database at the migration
 the previous release's workers keep running. When its cause can be fixed (data a check gates on,
 disk space, a lock held for good), fix it and run `migrate` again. When it can't (a gate on data
 that never clears, a unique index meeting duplicates), the fix is a release whose migration
-`replaces` the broken one's checksum: run that release's `ripresa migrate`, which reports the
+`replaces` the broken one's checksum: run that release's `durabo migrate`, which reports the
 migration `replaced` and runs the new steps (those done or started here must be the same, member for
 member). An applied migration is never replaced: a release fixes it forward with a new one. A
 bundle whose migration a later release replaced here is refused (exit 4): use that release's CLI
@@ -755,8 +755,8 @@ maintainer's sidecar will drive the same loop.
 
 ### `help [<command>]`, `--help`
 
-The commands, a group's (`ripresa tasks --help`) or one command's arguments, flags, output and exit
-codes (`ripresa tasks list --help`, `ripresa help tasks list`); exit 0. `ripresa` alone prints the
+The commands, a group's (`durabo tasks --help`) or one command's arguments, flags, output and exit
+codes (`durabo tasks list --help`, `durabo help tasks list`); exit 0. `durabo` alone prints the
 command list and exits 2; with `--json` it's a usage error like any other. With `--json`, help is
 `{"commands": [...], "global_flags": [...]}`, or `{"command": {...}}` for one command, each command
 `{"command", "usage", "summary", "args": [{"name", "help", "optional"}], "flags": [{"name", "type",
@@ -765,15 +765,15 @@ command list and exits 2; with `--json` it's a usage error like any other. With 
 ### `version`
 
 The CLI's version, its protocol, the SDK and Node versions, and the source hash of the engine it
-installs; with `--url` or `RIPRESA_URL`, the server's version and installed protocols too. Needs no
-database otherwise. `RIPRESA_SQL_DIR` replaces the carried SQL files with a directory's,
-`RIPRESA_BUNDLE` the carried migration bundle with a file's, and `RIPRESA_MIGRATE_BACKOFF_MS`
+installs; with `--url` or `DURABO_URL`, the server's version and installed protocols too. Needs no
+database otherwise. `DURABO_SQL_DIR` replaces the carried SQL files with a directory's,
+`DURABO_BUNDLE` the carried migration bundle with a file's, and `DURABO_MIGRATE_BACKOFF_MS`
 (0 to 60,000) `migrate`'s first back-off after a retryable error, its cap 25 times that (tests use
 them; an operator runs what the CLI carries, with the default back-off).
 
 ## The read functions
 
-The CLI and the UI read through these `ripresa_v1` functions (sql/ripresa/930 to 940), granted to
+The CLI and the UI read through these `durabo_v1` functions (sql/durabo/930 to 940), granted to
 observer and administrator, but `find_tasks_by_key` to producer alone and `role_map` to every role. Every one is SECURITY DEFINER with the fixed
 search_path; every one but `role_map`, which reads only the role map and the catalogs, keeps to its
 indexes whatever the statistics say (sequential scans, bitmap scans, sorts and incremental sorts
@@ -804,28 +804,28 @@ quarantined, failed and cancelled tasks (claims, renewals and immediate enqueues
 
 ## Building and packaging
 
-- `cd cli && npm ci && npm run build`: typechecks the CLI with the SDK's sources (the `ripresa/admin`
+- `cd cli && npm ci && npm run build`: typechecks the CLI with the SDK's sources (the `durabo/admin`
   subpath, mapped by cli/tsconfig.json) and bundles it, the SDK's client parts, node-postgres and the
-  engine's SQL into `cli/dist/ripresa.cjs` (Node 22 or later). That file is the npm package's `bin`.
+  engine's SQL into `cli/dist/durabo.cjs` (Node 22 or later). That file is the npm package's `bin`.
   The SDK's dependencies must be installed (`npm ci` in sdk/typescript) for the typecheck.
-- `scripts/build-cli.sh [--smoke]`: the single executable `cli/dist/ripresa`, Node 24 with the bundle
+- `scripts/build-cli.sh [--smoke]`: the single executable `cli/dist/durabo`, Node 24 with the bundle
   injected (Linux and macOS), and its smoke test. CI runs the CLI's e2e tests against it. It carries
   no V8 code cache, which differs from one build to the next: two builds of one commit with the same
   Node are identical byte for byte, and so are the wheels and the image made from them.
-- `docker build -f cli/Dockerfile -t ripresa-cli .` from the repository root: the container image,
+- `docker build -f cli/Dockerfile -t durabo-cli .` from the repository root: the container image,
   the executable on `gcr.io/distroless/cc-debian12:nonroot`, both bases pinned by digest. The
   executable is PID 1 and handles SIGINT and SIGTERM itself.
 - `cli/packaging/build.sh [--wheel-only] <out>`: the npm package (`npm pack`, into `<out>/npm`) and
   this platform's wheel (`cli/packaging/wheel.py`, into `<out>/wheels`). `.github/scripts/build-packages.sh`
   calls it with the other packages. `cli/packaging/smoke.sh npm|wheel|image <package>` installs one
   as a user would (a scratch npm prefix, a scratch virtualenv, `docker run`) and runs
-  `version --json`, and with `RIPRESA_URL` set `migrate` and `doctor`. The release dry run builds
+  `version --json`, and with `DURABO_URL` set `migrate` and `doctor`. The release dry run builds
   every package twice from two checkouts and compares the checksums (the image by digest), builds the
   wheels for linux aarch64 and macOS on runners of those platforms, smoke-tests them all, writes
   SBOMs, and lists every artifact's checksum; it signs only when asked to, and publishes nothing.
 - Tests: `scripts/e2e.sh tests/cli` builds the bundle when it's older than its sources and runs it;
-  `RIPRESA_CLI_BIN=<path>` runs another build, the single executable say. The TLS tests
+  `DURABO_CLI_BIN=<path>` runs another build, the single executable say. The TLS tests
   (tls.e2e.ts, tls-crl.e2e.ts, channel-binding.e2e.ts) start their own PostgreSQL with `initdb` and
-  `pg_ctl`: from `RIPRESA_E2E_PG_BIN` when it is set (that directory alone), else `pg_config
+  `pg_ctl`: from `DURABO_E2E_PG_BIN` when it is set (that directory alone), else `pg_config
   --bindir` or the usual Homebrew and Debian places. Without them they skip, except with `CI` set,
   where they fail; CI's CLI job installs PostgreSQL 16's server package for them.

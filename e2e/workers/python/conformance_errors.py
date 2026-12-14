@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from ripresa import NonRetryable
+from durabo import NonRetryable
 
 import conformance_errors_final
 

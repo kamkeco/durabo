@@ -41,17 +41,17 @@ test.describe('version_inventory: exact fields', () => {
     await e.enqueue('h', 'job', {});
     await e.claim('h', { caps });
     expect((await e.task(await e.enqueue('h', 'job', {}))).state).toBe('held');
-    await e.query(`select ripresa_v1.register_worker('00000000-0000-4000-8000-0000000000aa', '{"queues": ["q"], "capabilities": [{"task": "job", "version": 1}]}')`);
+    await e.query(`select durabo_v1.register_worker('00000000-0000-4000-8000-0000000000aa', '{"queues": ["q"], "capabilities": [{"task": "job", "version": 1}]}')`);
 
     const page = await inventory(e);
     expect(page).toMatchObject({ capped: false, running_exact: true, workers_exact: true, next: null });
     expect(page.versions.map((v) => [v.queue, v.task, v.version])).toEqual([['h', 'job', 1], ['q', 'job', 1], ['q', 'job', 2]]);
     // The oldest is the lowest id of the key's live tasks: the running one, unless one of the four first
     // enqueues shared its millisecond (ids within one are random). The head in claim order is the priority-5 task.
-    const oldest = await e.one<{ id: string; state: string; at: string }>(`select id::text, state, ripresa.iso(enqueued_at) as at from ripresa.tasks
+    const oldest = await e.one<{ id: string; state: string; at: string }>(`select id::text, state, durabo.iso(enqueued_at) as at from durabo.tasks
                                                                           where id = any($1::uuid[]) order by id limit 1`, [ids]);
     expect(oldest.id).toBe([...ids].sort().at(0) ?? '');
-    const head = (await e.one<{ at: string }>('select ripresa.iso(run_at) as at from ripresa.tasks where id = $1', [ready[1]])).at;
+    const head = (await e.one<{ at: string }>('select durabo.iso(run_at) as at from durabo.tasks where id = $1', [ready[1]])).at;
     expect(row(page, 'q', 'job')).toEqual({
       queue: 'q', task: 'job', version: 1,
       ready: 2, scheduled: 1, sleeping: 1, held: 0, waiting: 1, running: 1, quarantined: 1, capped: [],
@@ -115,7 +115,7 @@ test.describe('version_inventory: capped sources (round 2, S2; round 3, S4)', ()
     const big = (await inventory(e, 'big')).versions[0] as InventoryRow;
     expect(big).toMatchObject({ ready: 1000, capped: ['ready'], oldest: { task_id: seriesIdText(1, 2), state: 'ready', exact: false } });
     const small = (await inventory(e, 'small')).versions[0] as InventoryRow;
-    const head = (await e.one<{ at: string }>(`select ripresa.iso(run_at) as at from ripresa.tasks where id = ${seriesId(2, '2')}`)).at;
+    const head = (await e.one<{ at: string }>(`select durabo.iso(run_at) as at from durabo.tasks where id = ${seriesId(2, '2')}`)).at;
     expect(small).toMatchObject({ ready: 10, capped: [], oldest: { task_id: seriesIdText(2, 1), exact: true }, ready_since: head });
   });
 
@@ -191,18 +191,18 @@ test.describe('version_inventory: capped sources (round 2, S2; round 3, S4)', ()
     await e.putQueue('w', {});
     await grow(e, { queue: 'w', state: 'ready', series: 40, to: 1 });
     // 2,500 live workers of another key, seen more recently than the one that registers w's.
-    await e.query(`insert into ripresa.workers (id, queues, capabilities, registered_at, last_seen_at)
+    await e.query(`insert into durabo.workers (id, queues, capabilities, registered_at, last_seen_at)
                    select ${seriesId(41, 'g')}, '{w}', '[{"task": "other", "version": 1}]', $1::timestamptz, $1::timestamptz - g * interval '1 ms'
                    from generate_series(1, 2500) as g`, [AT_T0]);
-    await e.query(`insert into ripresa.workers (id, queues, capabilities, registered_at, last_seen_at)
+    await e.query(`insert into durabo.workers (id, queues, capabilities, registered_at, last_seen_at)
                    values (${seriesId(42, '1')}, '{w}', '[{"task": "job", "version": 1}]', $1::timestamptz, $1::timestamptz - interval '5 s')`, [AT_T0]);
     expect(await inventory(e)).toMatchObject({ workers_exact: false, versions: [expect.objectContaining({ workers: 0, stranded: null })] });
-    await e.query(`delete from ripresa.workers where id = ${seriesId(41, '2500')}`);
+    await e.query(`delete from durabo.workers where id = ${seriesId(41, '2500')}`);
     expect(await inventory(e)).toMatchObject({ workers_exact: true, versions: [expect.objectContaining({ workers: 1, stranded: false })] });
     // A draining worker doesn't count, nor does one not seen within p_live_ms.
-    await e.query(`update ripresa.workers set draining = true where id = ${seriesId(42, '1')}`);
+    await e.query(`update durabo.workers set draining = true where id = ${seriesId(42, '1')}`);
     expect(await inventory(e)).toMatchObject({ workers_exact: true, versions: [expect.objectContaining({ workers: 0, stranded: true })] });
-    await e.query(`update ripresa.workers set draining = false where id = ${seriesId(42, '1')}`);
+    await e.query(`update durabo.workers set draining = false where id = ${seriesId(42, '1')}`);
     expect((await inventory(e, null, null, 100, 4000)).versions[0]).toMatchObject({ workers: 0, stranded: true });
   });
 

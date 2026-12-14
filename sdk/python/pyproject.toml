@@ -1,7 +1,7 @@
 [project]
-name = "ripresa"
+name = "durabo"
 version = "0.0.1"
-description = "Durable execution on plain PostgreSQL: producers and workers for the Ripresa engine"
+description = "Durable execution on plain PostgreSQL: producers and workers for the Durabo engine"
 readme = "README.md"
 license = "Apache-2.0"
 requires-python = ">=3.11"
@@ -28,12 +28,12 @@ sqlalchemy = [
 django = [
     "django>=4.2",
 ]
-# ripresa.encryption.AesGcmSiv, the reference encryption hook (AES-GCM-SIV is in cryptography 42+).
+# durabo.encryption.AesGcmSiv, the reference encryption hook (AES-GCM-SIV is in cryptography 42+).
 encryption = [
     "cryptography>=42",
 ]
-# ripresa.testing.pytest, the opt-in pytest plugin (-p ripresa.testing.pytest): never a pytest11 entry
-# point, so installing ripresa changes no project's pytest run.
+# durabo.testing.pytest, the opt-in pytest plugin (-p durabo.testing.pytest): never a pytest11 entry
+# point, so installing durabo changes no project's pytest run.
 testing = [
     "pytest>=8",
     "pytest-asyncio>=0.24",

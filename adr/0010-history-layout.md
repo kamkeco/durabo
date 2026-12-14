@@ -6,7 +6,7 @@ stands
 
 ## Context
 
-ADR 0006 keeps every task in `ripresa.tasks` and deletes a finished task and its history row by
+ADR 0006 keeps every task in `durabo.tasks` and deletes a finished task and its history row by
 row once its queue's retention has passed. Measured on a model of that layout at 2M finished tasks
 (see [history placement](../.ael/history.k)), removing one expired day of 250,000 tasks took 376 s and
 1.8 GiB of WAL, its vacuum 42 s and 1.6 GiB more, and the next pass with nothing to delete read
@@ -17,7 +17,7 @@ that goes with its task.
 
 ## Decision
 
-- `ripresa.tasks` holds only tasks that aren't final, unpartitioned, with the partial indexes
+- `durabo.tasks` holds only tasks that aren't final, unpartitioned, with the partial indexes
   claims and `tick` use; attempts, checkpoints, waits, wait results and messages of those tasks stay
   in unpartitioned tables beside it.
 - A task's final transition fixes `expire_at` = `finished_at` + its queue's retention (0.1 already
@@ -25,14 +25,14 @@ that goes with its task.
   `expire_at`, in the same transaction under the task's row lock, with as much of its history as
   fits 1 MiB and 500 rows; `tick`'s job 72 moves the rest in batches of at most 8 MiB, each under
   the finished task's row lock. The move passes the retention guard by a transaction-local marker,
-  and the foreign keys from the history tables to `ripresa.tasks` go.
+  and the foreign keys from the history tables to `durabo.tasks` go.
 - Readers look a finished task up in one statement over both places, so a task that moves is found
   exactly once. Reads under a lease read only the live tables.
 - `tick` creates partitions a horizon ahead (`CREATE TABLE (LIKE ...)` and `ATTACH PARTITION`, SHARE
   UPDATE EXCLUSIVE on the parent) and drops partitions already detached, with statements the engine
   composes from a bucket's id and bounds only: `tick`'s entry points run as the owner. The owner's
   maintenance loop (the migration client's twin, outside any transaction) only detaches an expired
-  partition, `DETACH PARTITION ... CONCURRENTLY` or `... FINALIZE`, once `ripresa.xact_barrier`
+  partition, `DETACH PARTITION ... CONCURRENTLY` or `... FINALIZE`, once `durabo.xact_barrier`
   shows no transaction can still route a task into it and no snapshot older than its last move out
   survives (see [bucket retirement](../.ael/history.k)).
 - A bucket is sealed, then every task in it that E06's keep rule may still need is moved once to the
@@ -61,14 +61,14 @@ that goes with its task.
   the shared lock table on a cold, custom-planned read (24 to 31 of 40 to 47 on 17 at six
   partitions; a long-lived session's generic plan of the lookup takes 17), which the benchmark
   measures.
-- The move runs as triggers on the final `UPDATE` of `ripresa.tasks` (as built: the deferral of
+- The move runs as triggers on the final `UPDATE` of `durabo.tasks` (as built: the deferral of
   `tasks_final_moved` before it, the move as the last `AFTER ROW UPDATE` trigger by name), not as a
   call in each writer: every final transition, set-based or added later, moves its task after the
   other triggers on the update have seen it; the move's statements are generated static functions
   rebuilt at each install and upgrade, so it plans once a session and reads no catalog. Measured at
   the bench gate: a completion reads 81 buffers against 44 on 0.1's layout (a final `fail` 82
   against 46). Like any trigger it doesn't run for a superuser session with
-  `session_replication_role = replica`, which leaves the final row in `ripresa.tasks` for E18's
+  `session_replication_role = replica`, which leaves the final row in `durabo.tasks` for E18's
   invariant M1 to report.
 - Retention policies are fixed when a task finishes: a change applies to tasks finishing afterwards.
   The bucket width is global, set by the longest retention and the cap, so a task goes with its

@@ -23,7 +23,7 @@ export const MIGRATE_SCRIPT = join(SCRIPTS_DIR, 'migrate.ts');
 export type Step = Readonly<Record<string, unknown>>;
 
 /** The last step of every migration. */
-export const FINISH: Step = { kind: 'tx', statement: 'select ripresa.migration_finish()', locks: 'RowExclusiveLock', lock_budget_ms: 0, timeout_ms: 60_000 };
+export const FINISH: Step = { kind: 'tx', statement: 'select durabo.migration_finish()', locks: 'RowExclusiveLock', lock_budget_ms: 0, timeout_ms: 60_000 };
 
 /** A report's 42501 for a step that wrote these cluster-wide catalogs (migration_cluster_check, 973). */
 export const clusterRefusal = (catalogs: string): string =>
@@ -43,8 +43,8 @@ export const TRACK_COUNTS =
 export const DEMO: readonly Step[] = [
   {
     kind: 'tx',
-    statement: 'alter table ripresa.tasks add column e17_bucket int',
-    verify: { column: ['ripresa.tasks', 'e17_bucket'] },
+    statement: 'alter table durabo.tasks add column e17_bucket int',
+    verify: { column: ['durabo.tasks', 'e17_bucket'] },
     locks: 'AccessExclusiveLock',
     lock_budget_ms: 300,
     timeout_ms: 5_000,
@@ -52,27 +52,27 @@ export const DEMO: readonly Step[] = [
   },
   {
     kind: 'nontx',
-    statement: 'create index concurrently e17_tasks_bucket on ripresa.tasks (e17_bucket, id) where e17_bucket is not null',
-    verify: { index_valid: 'ripresa.e17_tasks_bucket' },
-    cleanup: 'drop index concurrently if exists ripresa.e17_tasks_bucket',
+    statement: 'create index concurrently e17_tasks_bucket on durabo.tasks (e17_bucket, id) where e17_bucket is not null',
+    verify: { index_valid: 'durabo.e17_tasks_bucket' },
+    cleanup: 'drop index concurrently if exists durabo.e17_tasks_bucket',
     cleanup_effect: 'undoes',
     locks: 'ShareUpdateExclusiveLock',
     lock_budget_ms: 0,
     timeout_ms: 600_000,
-    estimate: { rows_of: 'ripresa.tasks', us_per_row: 3, fixed_ms: 50 },
+    estimate: { rows_of: 'durabo.tasks', us_per_row: 3, fixed_ms: 50 },
   },
   {
     kind: 'batch',
     statement:
-      'update ripresa.tasks as t set e17_bucket = 0 where t.id = any (array(select t2.id from ripresa.tasks as t2 where t2.e17_bucket is null limit 500 for update skip locked))',
+      'update durabo.tasks as t set e17_bucket = 0 where t.id = any (array(select t2.id from durabo.tasks as t2 where t2.e17_bucket is null limit 500 for update skip locked))',
     locks: 'RowExclusiveLock',
     lock_budget_ms: 0,
     timeout_ms: 10_000,
-    estimate: { rows_of: 'ripresa.tasks', us_per_row: 20 },
+    estimate: { rows_of: 'durabo.tasks', us_per_row: 20 },
   },
   {
     kind: 'check',
-    statement: 'select 1 where not exists (select 1 from ripresa.tasks where e17_bucket is null)',
+    statement: 'select 1 where not exists (select 1 from durabo.tasks where e17_bucket is null)',
     message: 'the backfill left tasks without a bucket',
     locks: 'AccessShareLock',
     lock_budget_ms: 0,
@@ -81,10 +81,10 @@ export const DEMO: readonly Step[] = [
   {
     kind: 'tx',
     statement:
-      "create function ripresa_v1.e17_ping() returns text language sql stable security definer set search_path = pg_catalog, ripresa, pg_temp as $$ select 'pong' $$; " +
-      "insert into ripresa.role_functions (role, signature) values ('producer', 'e17_ping()'), ('worker', 'e17_ping()'); " +
-      'create or replace function ripresa_v1.protocol_range() returns table (min int, max int) language sql stable security definer set search_path = pg_catalog, ripresa, pg_temp as $$ select 1, 2 $$',
-    verify: { function: 'ripresa_v1.e17_ping()' },
+      "create function durabo_v1.e17_ping() returns text language sql stable security definer set search_path = pg_catalog, durabo, pg_temp as $$ select 'pong' $$; " +
+      "insert into durabo.role_functions (role, signature) values ('producer', 'e17_ping()'), ('worker', 'e17_ping()'); " +
+      'create or replace function durabo_v1.protocol_range() returns table (min int, max int) language sql stable security definer set search_path = pg_catalog, durabo, pg_temp as $$ select 1, 2 $$',
+    verify: { function: 'durabo_v1.e17_ping()' },
     locks: 'RowExclusiveLock',
     lock_budget_ms: 0,
     timeout_ms: 5_000,
@@ -104,7 +104,7 @@ export function releaseBundle(): Bundle {
 
 /** The engine's checksum of a migration, as the release build computes it. */
 export async function checksum(db: TestDb, migration: Readonly<Record<string, unknown>>): Promise<string> {
-  return (await db.one<{ sum: string }>('select ripresa.migration_checksum($1::jsonb) as sum', [JSON.stringify(migration)])).sum;
+  return (await db.one<{ sum: string }>('select durabo.migration_checksum($1::jsonb) as sum', [JSON.stringify(migration)])).sum;
 }
 
 /** The release bundle followed by `migrations`, numbered after it and checksummed. */
@@ -121,7 +121,7 @@ export async function bundleWith(db: TestDb, migrations: readonly { name: string
 
 /** A bundle as a file, for the client as a process; removed with the directory by `cleanup`. */
 export function bundleFile(bundle: Bundle | string): { path: string; cleanup: () => void } {
-  const dir = mkdtempSync(join(tmpdir(), 'ripresa-e17-'));
+  const dir = mkdtempSync(join(tmpdir(), 'durabo-e17-'));
   const path = join(dir, 'bundle.json');
   writeFileSync(path, typeof bundle === 'string' ? bundle : JSON.stringify(bundle, null, 1));
   return { path, cleanup: () => rmSync(dir, { recursive: true, force: true }) };
@@ -139,7 +139,7 @@ export interface StepState {
 export async function steps(db: TestDb, version: number): Promise<StepState[]> {
   return db.query<StepState>(
     `select step, started_at is not null as started, done_at is not null as done, attempts, cleanups
-       from ripresa.migration_steps where version = $1 order by step`,
+       from durabo.migration_steps where version = $1 order by step`,
     [version],
   );
 }
@@ -210,7 +210,7 @@ export async function withLoginRoles<T>(
  * loses. `copying` settles once the COPY ends.
  */
 export async function lingering(session: pg.Client, admin: pg.Client, seconds: number): Promise<{ copying: Promise<unknown> }> {
-  const marker = `/tmp/ripresa-e17-lingers-${process.pid}-${Date.now()}-${Math.floor(Math.random() * 1e9)}`;
+  const marker = `/tmp/durabo-e17-lingers-${process.pid}-${Date.now()}-${Math.floor(Math.random() * 1e9)}`;
   const copying = session
     .query(`copy (select repeat('x', 1000) from generate_series(1, 2000)) to program 'trap "" TERM; : > ${marker}; sleep ${seconds}; rm -f ${marker}'`)
     .catch(() => undefined);

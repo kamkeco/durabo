@@ -23,15 +23,15 @@ import json
 import sys
 from typing import Any
 
+import durabo
 import psycopg
-import ripresa
 from psycopg import sql
 from psycopg.conninfo import make_conninfo
 from psycopg_pool import AsyncConnectionPool, ConnectionPool
 
 WHERE = sys.argv[1]
 LEVEL = "show transaction_isolation"
-app = ripresa.App()
+app = durabo.App()
 DSN = app.dsn
 if WHERE == "dsn":
     app.dsn = make_conninfo(app.dsn, options="-c default_transaction_isolation=serializable")
@@ -48,7 +48,7 @@ def _where() -> str:
         if isinstance(owner, (ConnectionPool, AsyncConnectionPool)):
             return f"pool:{owner.name}"
         module = str(frame.f_globals.get("__name__", ""))
-        if module.startswith("ripresa."):
+        if module.startswith("durabo."):
             return module
         frame = frame.f_back  # type: ignore[assignment]
     return "unknown"
@@ -90,7 +90,7 @@ async def _level(conn: psycopg.AsyncConnection[Any]) -> str:
 
 
 @app.task("iso_async", queue="iso")
-async def iso_async(ctx: ripresa.Context, p: dict[str, Any]) -> dict[str, str]:
+async def iso_async(ctx: durabo.Context, p: dict[str, Any]) -> dict[str, str]:
     out = {
         "default": await ctx.transaction("default", _level),
         "serializable": await ctx.transaction("serializable", _level, isolation="serializable"),
@@ -99,14 +99,14 @@ async def iso_async(ctx: ripresa.Context, p: dict[str, Any]) -> dict[str, str]:
         out["lent_step"] = await ctx.transaction("lent", _level, connection=lent)
         out["lent_after"] = await _level(lent)
     for _ in range(300):  # until the renewal connection opens, at the first renewal (lease / 3)
-        if any(c["where"] == "ripresa._lease" for c in connections):
+        if any(c["where"] == "durabo._lease" for c in connections):
             break
         await asyncio.sleep(0.05)
     return out
 
 
 @app.task("iso_sync", queue="iso")
-def iso_sync(ctx: ripresa.SyncContext, p: dict[str, Any]) -> dict[str, str]:
+def iso_sync(ctx: durabo.SyncContext, p: dict[str, Any]) -> dict[str, str]:
     def level(conn: psycopg.Connection[Any]) -> str:
         row = conn.execute(LEVEL).fetchone()
         return str(row[0]) if row else ""
@@ -133,7 +133,7 @@ async def main() -> None:
     try:
         await app.migrate(dry_run=True)
         migrated = "ok"
-    except ripresa.RipresaError as exc:
+    except durabo.DuraboError as exc:
         migrated = type(exc).__name__  # the session opened all the same
     refs: list[Any] = [await iso_async.enqueue({}), await asyncio.to_thread(iso_sync.sync.enqueue, {})]
     lent: dict[str, str] = {}

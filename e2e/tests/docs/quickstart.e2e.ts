@@ -7,7 +7,7 @@
 // The page's 30-second sleep passes on the virtual clock: the database default moves on, and the
 // second worker's sessions start there.
 //
-// Step 4 runs twice. First as the reader runs it, on a database without Ripresa (a scratch one,
+// Step 4 runs twice. First as the reader runs it, on a database without Durabo (a scratch one,
 // dropped at the end): its output is the page's, and a second run there installs nothing. Then on
 // the test database, whose engine is installed already (a test install), where it installs nothing
 // either and the rest of the page runs.
@@ -51,21 +51,21 @@ test.describe('docs: the Python quickstart', () => {
   test("followed literally, a SIGKILLed worker's workflow finishes on another worker with each effect once", { timeout: 290_000 }, async ({ clock, db, fx, procs }) => {
     const began = Date.now();
     const page = docPage('get-started/quickstart.md');
-    const home = mkdtempSync(join(tmpdir(), 'ripresa-quickstart-'));
+    const home = mkdtempSync(join(tmpdir(), 'durabo-quickstart-'));
     try {
-      // Step 1: "a checkout of the repository, in a directory named ripresa".
-      symlinkSync(REPO_ROOT, join(home, 'ripresa'));
+      // Step 1: "a checkout of the repository, in a directory named durabo".
+      symlinkSync(REPO_ROOT, join(home, 'durabo'));
       await clock.set('2030-01-01T00:00:00.000Z');
       await clock.followDatabase();
       // A reader's shell: nothing of the harness's own Python or database settings.
-      const env = { RIPRESA_DSN: undefined, PGOPTIONS: undefined, VIRTUAL_ENV: undefined, UV_PROJECT_ENVIRONMENT: undefined, PYTHONPATH: undefined };
+      const env = { DURABO_DSN: undefined, PGOPTIONS: undefined, VIRTUAL_ENV: undefined, UV_PROJECT_ENVIRONMENT: undefined, PYTHONPATH: undefined };
       const dsn = withDatabaseUrl(page.sample('dsn').code, db.url);
       expect(dsn).not.toBe(page.sample('dsn').code);
 
       const first = await Terminal.open(procs, 'terminal-1', home, env);
       await first.run(dsn);
       await first.run(page.sample('project').code, { timeoutMs: 240_000 });
-      // Step 4 on a database without Ripresa, as the reader's of step 2: it installs the engine and
+      // Step 4 on a database without Durabo, as the reader's of step 2: it installs the engine and
       // says so as the page shows; run again, it finds nothing left to do.
       const migrateOutput = trimmed(page.sample('migrate-output').code);
       expect(migrateOutput.split('\n')[0]).toBe('installed the engine');
@@ -83,7 +83,7 @@ test.describe('docs: the Python quickstart', () => {
       const project = join(home, 'quickstart');
       writeSample(project, page.sample('workflow'));
       const worker1 = first.start(page.sample('worker-1').code);
-      await first.proc.waitForLine(/ripresa\.worker: worker \S+ started/, { after: worker1.from, timeoutMs: 120_000 });
+      await first.proc.waitForLine(/durabo\.worker: worker \S+ started/, { after: worker1.from, timeoutMs: 120_000 });
 
       // The ledger watches the outside world of the page: every row a step writes to
       // public.effects (the worker has created the table) is recorded as an effect.
@@ -105,11 +105,11 @@ test.describe('docs: the Python quickstart', () => {
       // The first worker runs two steps; the workflow sleeps, held by no worker.
       await first.proc.waitForLine(/^order-1: reserve$/, { after: worker1.from, timeoutMs: 60_000 });
       const task = await waitUntil(
-        async () => (await db.query<{ id: string; state: string }>("select id, state from ripresa.tasks where task = 'checkout'"))[0],
+        async () => (await db.query<{ id: string; state: string }>("select id, state from durabo.tasks where task = 'checkout'"))[0],
         'the checkout task',
         { timeoutMs: 10_000 },
       );
-      await expect.poll(async () => (await db.one<{ state: string }>('select state from ripresa_v1.task($1)', [task.id])).state, { timeout: 30_000 }).toBe('scheduled');
+      await expect.poll(async () => (await db.one<{ state: string }>('select state from durabo_v1.task($1)', [task.id])).state, { timeout: 30_000 }).toBe('scheduled');
       expect(trimmed(first.outputSince(worker1.from))).toBe(trimmed(page.sample('worker-1-output').code));
 
       // Step 8, typed in the second terminal: SIGKILL, no cleanup.
@@ -134,7 +134,7 @@ test.describe('docs: the Python quickstart', () => {
       await clock.advance(31_000);
       const worker2 = first.start(page.sample('worker-2').code);
       await first.proc.waitForLine(/^order-1: done$/, { after: worker2.from, timeoutMs: 120_000 });
-      await expect.poll(async () => (await db.one<{ state: string }>('select state from ripresa_v1.task($1)', [task.id])).state, { timeout: 30_000 }).toBe('succeeded');
+      await expect.poll(async () => (await db.one<{ state: string }>('select state from durabo_v1.task($1)', [task.id])).state, { timeout: 30_000 }).toBe('succeeded');
       expect(trimmed(first.outputSince(worker2.from).replace(/^.*__sample_\d+_done__.*$/gm, ''))).toBe(trimmed(page.sample('worker-2-output').code));
       expect(Number(readFileSync(join(project, 'worker.pid'), 'utf8'))).not.toBe(pid);
 

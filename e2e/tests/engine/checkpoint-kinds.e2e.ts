@@ -1,9 +1,9 @@
 // The checkpoint-kind convention (review 6, R6-7). Every lease-owned call holds a stored checkpoint
-// to its kind's schema with ripresa.corrupt_checkpoint before it returns it or acts on it, and the
+// to its kind's schema with durabo.corrupt_checkpoint before it returns it or acts on it, and the
 // epics that add kinds each replace a function to check theirs: E06's 500_waits.sql replaces
 // check_checkpoint_value, E08's 700_transactions.sql replaces corrupt_checkpoint. A later file that
 // replaced either one without the kinds before it would stop checking them, and no structural check
-// would notice. So this reads the kinds from the ripresa.checkpoints CHECK constraint and, for each,
+// would notice. So this reads the kinds from the durabo.checkpoints CHECK constraint and, for each,
 // stores a valid sample and one that passes the value profile but not the kind's own schema:
 // corrupt_checkpoint must answer null for the first and an error for the second. A kind this table
 // doesn't list fails the test: give it its samples here, and its schema in the engine.
@@ -45,14 +45,14 @@ test.describe('checkpoint kinds', () => {
     invariants.optOut('stores a valid and a corrupt sample of every checkpoint kind directly, on tasks without the attempts or waits the engine would write behind them', ['I2', 'I3', 'I4', 'I8']);
     const constraints = await db.query<{ def: string }>(
       // The list of kinds (E11's checkpoints_seq_check names kind too, for patch's seqs).
-      "select pg_get_constraintdef(oid) as def from pg_constraint where conrelid = 'ripresa.checkpoints'::regclass and contype = 'c' and pg_get_constraintdef(oid) ~ '\\mkind = ANY'",
+      "select pg_get_constraintdef(oid) as def from pg_constraint where conrelid = 'durabo.checkpoints'::regclass and contype = 'c' and pg_get_constraintdef(oid) ~ '\\mkind = ANY'",
     );
     expect(constraints).toHaveLength(1);
     const allowed = [...(constraints[0]?.def ?? '').matchAll(/'([^']+)'::text/g)].map((m) => m[1] ?? '').sort();
     // A kind the constraint allows and this table doesn't list (or the reverse) fails here.
     expect(allowed).toEqual(Object.keys(KINDS).sort());
 
-    const { task_id: id } = await db.one<{ task_id: string }>("select task_id from ripresa_v1.enqueue('q', 'job', '{}', '{}')");
+    const { task_id: id } = await db.one<{ task_id: string }>("select task_id from durabo_v1.enqueue('q', 'job', '{}', '{}')");
     const samples: { kind: string; which: Which; value: string }[] = [];
     for (const kind of allowed) {
       const of = KINDS[kind];
@@ -68,15 +68,15 @@ test.describe('checkpoint kinds', () => {
     for (const [i, { kind, which, value }] of samples.entries()) {
       if (which === 'invalid') {
         // In the value profile, so only the kind's own schema can refuse it (this raises otherwise).
-        await db.query("select ripresa.check_json('value', $1::jsonb)", [value]);
+        await db.query("select durabo.check_json('value', $1::jsonb)", [value]);
       }
       await db.query(
-        'insert into ripresa.checkpoints (task_id, seq, kind, name, value, epoch, created_at) values ($1, $2, $3, $4, $5::jsonb, 1, clock_timestamp())',
+        'insert into durabo.checkpoints (task_id, seq, kind, name, value, epoch, created_at) values ($1, $2, $3, $4, $5::jsonb, 1, clock_timestamp())',
         [id, seqs[i], kind, `${kind} ${which}`, value],
       );
     }
     const found = await db.query<{ seq: number; error: unknown }>(
-      'select c.seq, ripresa.corrupt_checkpoint(c) as error from ripresa.checkpoints as c where c.task_id = $1',
+      'select c.seq, durabo.corrupt_checkpoint(c) as error from durabo.checkpoints as c where c.task_id = $1',
       [id],
     );
     const bySeq = new Map(found.map(({ seq, error }) => [seq, error]));

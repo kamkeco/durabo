@@ -85,7 +85,7 @@ function fatal(what: string): void {
 /** An error line on stderr, written synchronously: the main thread may be blocked. */
 function say(line: string): void {
   try {
-    writeSync(2, `${new Date().toISOString()} ERROR ripresa.worker: ${line}\n`);
+    writeSync(2, `${new Date().toISOString()} ERROR durabo.worker: ${line}\n`);
   } catch {
     // stderr is gone: exit all the same
   }

@@ -4,8 +4,8 @@
   {
    "version": 1,
    "name": "base: the protocol 1 install",
-   "checksum": "13419337695b62aac14a6232a3c5246d8c56e1529e92b1ec4ae919423beaeb11",
-   "adopt": {"protocol": 1, "requires": [{"relation": "ripresa.installation"}, {"function": "ripresa_v1.hello(integer,jsonb)"}, {"column": ["ripresa.tasks", "expire_at"]}]},
+   "checksum": "4c6030dfd8b57b717fb72b733f9cb584a6c3f137c15bb6a02326fd2c328415e1",
+   "adopt": {"protocol": 1, "requires": [{"relation": "durabo.installation"}, {"function": "durabo_v1.hello(integer,jsonb)"}, {"column": ["durabo.tasks", "expire_at"]}]},
    "steps": []
   }
  ]

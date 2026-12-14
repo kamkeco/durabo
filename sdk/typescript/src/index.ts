@@ -1,4 +1,4 @@
-// Ripresa: durable execution on plain PostgreSQL. The TypeScript SDK (epic E13), first slice.
+// Durabo: durable execution on plain PostgreSQL. The TypeScript SDK (epic E13), first slice.
 //
 //   const app = connect(process.env.DATABASE_URL);
 //   const charge = app.task<Order, Receipt>('charge', { queue: 'orders' }, async (ctx, order) => { ... });
@@ -19,7 +19,7 @@ export type {
 export { registerError } from './step-errors.ts';
 export {
   Abandoned, Cancelled, ContinuedAsNew, ControlFlow, isControlFlow, LeaseLost, Nondeterminism, NonRetryableError, ProtocolMismatchError,
-  Quarantined, ResultTimeoutError, rethrowControlFlow, RipresaError, StepError, StepTimeoutError, Suspended, TaskBoundError,
+  Quarantined, ResultTimeoutError, rethrowControlFlow, DuraboError, StepError, StepTimeoutError, Suspended, TaskBoundError,
   TaskCancelledError, TaskFailedError, ValueProfileError, WaitCancelledError, WorkerStopping,
 } from './errors.ts';
 export { ConsoleLogger, type ConsoleLoggerOptions, type LogFields, type Logger, type LogLevel } from './log.ts';

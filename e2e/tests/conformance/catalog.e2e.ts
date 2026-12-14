@@ -3,7 +3,7 @@
 // the invariant, its query and the rows, unless the test opted out of that invariant, saying why.
 //
 // A fixture's teardown can't be watched from inside its own test, so the probes below run in a
-// nested e2e run (RIPRESA_E2E_CATALOG_PROBE=1, the only run that defines them), and the test that
+// nested e2e run (DURABO_E2E_CATALOG_PROBE=1, the only run that defines them), and the test that
 // starts it reads the nested run's report.
 
 import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
@@ -24,14 +24,14 @@ import {
 import { E2E_DIR } from '../../support/paths.ts';
 import { rejection, waitUntil, within } from '../../support/wait.ts';
 
-const PROBE_ENV = 'RIPRESA_E2E_CATALOG_PROBE';
+const PROBE_ENV = 'DURABO_E2E_CATALOG_PROBE';
 /** The e2e CLI, run on this Node (scripts/e2e.sh picked a version the framework supports). */
 const E2E_CLI = join(E2E_DIR, 'node_modules', 'e2e', 'dist', 'cli', 'bin.js');
 
 /** A ready task whose failures no failed attempt accounts for: the second check of I5 returns it. */
 async function overcount(db: TestDb): Promise<string> {
-  const { task_id: id } = await db.one<{ task_id: string }>("select task_id from ripresa_v1.enqueue('catalog-probe', 'probe', '{}', '{}')");
-  await db.query('update ripresa.tasks set failures = 2 where id = $1', [id]);
+  const { task_id: id } = await db.one<{ task_id: string }>("select task_id from durabo_v1.enqueue('catalog-probe', 'probe', '{}', '{}')");
+  await db.query('update durabo.tasks set failures = 2 where id = $1', [id]);
   return id;
 }
 
@@ -48,7 +48,7 @@ if (process.env[PROBE_ENV] === '1') {
   test('probe: a test opted out of the whole catalog', async ({ db, invariants }) => {
     invariants.optOut('the probe leaves I5 and I8 violations on purpose');
     const id = await overcount(db);
-    await db.query(`update ripresa.tasks set headers = '[]' where id = $1`, [id]);
+    await db.query(`update durabo.tasks set headers = '[]' where id = $1`, [id]);
   });
 } else {
   interface NestedResult {
@@ -112,7 +112,7 @@ if (process.env[PROBE_ENV] === '1') {
   test("the teardown check doesn't wait on a lock a session still holds", async ({ db }) => {
     const holder = await db.session();
     await holder.query('begin');
-    await holder.query('lock table ripresa.tasks in access exclusive mode');
+    await holder.query('lock table durabo.tasks in access exclusive mode');
     const started = Date.now();
     const error = await rejection(within(new InvariantChecks(db).verifyCatalog(), 4 * TEARDOWN_LOCK_TIMEOUT_MS, 'the teardown check'));
     // The first query that waits fails its invariant; the rest aren't waited for one by one, and
@@ -204,16 +204,16 @@ if (process.env[PROBE_ENV] === '1') {
   });
 
   test("at teardown an invariant whose relation is missing fails the check, as one it couldn't check; during a test it is skipped", async ({ db }) => {
-    const nope: Invariant = { id: 'M', title: 'reads a relation the engine lacks', violations: 'select 1 as x from ripresa.nope', requires: ['ripresa.nope'] };
+    const nope: Invariant = { id: 'M', title: 'reads a relation the engine lacks', violations: 'select 1 as x from durabo.nope', requires: ['durabo.nope'] };
     const client = await db.pool.connect();
     try {
       const atTeardown = await checkInvariants(client, [nope], teardownCheckOptions());
-      expect(atTeardown.results).toEqual([{ id: 'M', title: nope.title, status: 'error', rows: [], reason: 'missing ripresa.nope' }]);
+      expect(atTeardown.results).toEqual([{ id: 'M', title: nope.title, status: 'error', rows: [], reason: 'missing durabo.nope' }]);
       expect(atTeardown.ok).toBe(false);
-      expect(new InvariantViolation([atTeardown], 'at teardown').message).toContain('M could not be checked: reads a relation the engine lacks\n    missing ripresa.nope');
+      expect(new InvariantViolation([atTeardown], 'at teardown').message).toContain('M could not be checked: reads a relation the engine lacks\n    missing durabo.nope');
       // During a test the spec may name tables before the engine has them.
       const during = await checkInvariants(client, [nope]);
-      expect(during.results).toEqual([{ id: 'M', title: nope.title, status: 'skipped', rows: [], reason: 'missing ripresa.nope' }]);
+      expect(during.results).toEqual([{ id: 'M', title: nope.title, status: 'skipped', rows: [], reason: 'missing durabo.nope' }]);
       expect(during.ok).toBe(true);
     } finally {
       client.release();
@@ -222,13 +222,13 @@ if (process.env[PROBE_ENV] === '1') {
 
   test("the teardown check fails on a database without the engine, naming every invariant it couldn't check", async ({ db, invariants }) => {
     invariants.optOut('the test drops the engine to see the teardown check fail on a database without it');
-    await db.query('drop schema ripresa_v1 cascade');
-    await db.query('drop schema ripresa cascade');
+    await db.query('drop schema durabo_v1 cascade');
+    await db.query('drop schema durabo cascade');
     const error = await rejection(new InvariantChecks(db).verifyCatalog());
     expect(error instanceof InvariantViolation, error.message).toBe(true);
     const report = (error as InvariantViolation).reports[0];
     expect(report?.failures.map((r) => r.id)).toEqual(INVARIANTS.map((inv) => inv.id));
-    for (const r of report?.failures ?? []) expect(r).toMatchObject({ status: 'error', reason: expect.stringMatching(/^missing ripresa\.[a-z_]+(, ripresa\.[a-z_]+)*$/) });
+    for (const r of report?.failures ?? []) expect(r).toMatchObject({ status: 'error', reason: expect.stringMatching(/^missing durabo\.[a-z_]+(, durabo\.[a-z_]+)*$/) });
     expect(error.message).toContain('could not be checked');
   });
 }

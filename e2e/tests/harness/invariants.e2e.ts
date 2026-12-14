@@ -109,15 +109,15 @@ test('an invariant over missing tables is skipped, and a broken one fails', asyn
     {
       id: 'LATER-1',
       title: 'reads a table that does not exist yet',
-      violations: 'select 1 from ripresa_spec_later.tasks',
-      requires: ['ripresa_spec_later.tasks'],
+      violations: 'select 1 from durabo_spec_later.tasks',
+      requires: ['durabo_spec_later.tasks'],
     },
     { id: 'BROKEN-1', title: 'a typo', violations: 'select nope from nowhere' },
     { id: 'FINE-1', title: 'checked after the broken one', violations: 'select 1 where false' },
   );
   const report = await invariants.check();
   expect(report.results.filter((r) => r.id.includes('-')).map((r) => [r.id, r.status, r.reason])).toEqual([
-    ['LATER-1', 'skipped', 'missing ripresa_spec_later.tasks'],
+    ['LATER-1', 'skipped', 'missing durabo_spec_later.tasks'],
     ['BROKEN-1', 'error', 'relation "nowhere" does not exist'],
     ['FINE-1', 'holds', undefined],
   ]);

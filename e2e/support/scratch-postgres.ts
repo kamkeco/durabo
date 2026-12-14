@@ -3,7 +3,7 @@
 // horizon back. Nothing here touches the shared servers: the dev standby of :55440 is retired.
 //
 // startScratchPrimary: initdb into a mkdtemp directory under /tmp (the socket's path must stay
-// short), user ripresa with password ripresa, wal_level = replica, a pg_hba.conf that trusts the
+// short), user durabo with password durabo, wal_level = replica, a pg_hba.conf that trusts the
 // socket (ordinary and replication connections) and takes 127.0.0.1 by SCRAM, started on a free
 // port. withScratch builds on it: a database with the engine installed exactly as
 // e2e/fixtures/db.ts installs it into a test database (installEngine), optionally a standby made
@@ -19,7 +19,7 @@
 // down. sweepScratch, at the start of every e2e run, removes a directory whose guardian was killed
 // too. Nothing here or there signals a process that isn't its own child.
 //
-// The binaries, as e2e/tests/cli/tls-server.ts finds them: RIPRESA_E2E_PG_BIN, else Homebrew's and
+// The binaries, as e2e/tests/cli/tls-server.ts finds them: DURABO_E2E_PG_BIN, else Homebrew's and
 // Debian's places. Without them a test skips (skipWithoutPg), but not with CI set: there it runs
 // and fails, saying why, as the TLS tests do. tls-server.ts can adopt this helper in its next slice.
 
@@ -56,10 +56,10 @@ const FREE_PORT_MS = 10_000;
 /**
  * How long one of sqlOn's statements (CREATE DATABASE among them) may run on the server, its
  * connection's statement_timeout; the client gives up SQL_ANSWER_MS later, for a server that doesn't
- * answer at all (round 1j, Astra's follow-up). RIPRESA_E2E_SCRATCH_SQL_MS shortens it for
+ * answer at all (round 1j, Astra's follow-up). DURABO_E2E_SCRATCH_SQL_MS shortens it for
  * scratch.e2e.ts's regression.
  */
-const SQL_MS = Number(process.env.RIPRESA_E2E_SCRATCH_SQL_MS) || 60_000;
+const SQL_MS = Number(process.env.DURABO_E2E_SCRATCH_SQL_MS) || 60_000;
 const SQL_ANSWER_MS = SQL_MS + 5_000;
 
 /**
@@ -185,12 +185,12 @@ const NEEDED = ['initdb', 'postgres', 'pg_basebackup'];
 const hasPg = (d: string | undefined): d is string => d !== undefined && d !== '' && NEEDED.every((b) => existsSync(join(d, b)));
 
 /**
- * A directory with initdb, postgres and pg_basebackup, or undefined: RIPRESA_E2E_PG_BIN when it is
+ * A directory with initdb, postgres and pg_basebackup, or undefined: DURABO_E2E_PG_BIN when it is
  * set (alone: a directory without them isn't replaced by another), else Homebrew's and Debian's
  * places, 17 first.
  */
 export function pgBin(): string | undefined {
-  const given = process.env.RIPRESA_E2E_PG_BIN;
+  const given = process.env.DURABO_E2E_PG_BIN;
   if (given) return hasPg(given) ? given : undefined;
   const candidates: string[] = [];
   for (const v of ['17', '18', '16', '15']) candidates.push(`/opt/homebrew/opt/postgresql@${v}/bin`, `/usr/local/opt/postgresql@${v}/bin`, `/usr/lib/postgresql/${v}/bin`);
@@ -203,7 +203,7 @@ export function pgBin(): string | undefined {
  * didn't run.
  */
 export function skipWithoutPg(bin: string | undefined): string | false {
-  return bin === undefined && !process.env.CI ? 'no initdb, postgres and pg_basebackup found: set RIPRESA_E2E_PG_BIN' : false;
+  return bin === undefined && !process.env.CI ? 'no initdb, postgres and pg_basebackup found: set DURABO_E2E_PG_BIN' : false;
 }
 
 /** A port nothing listens on, on 127.0.0.1; rejects if its listen and close take over FREE_PORT_MS. */
@@ -236,11 +236,11 @@ const run = (bin: string, cmd: string, args: string[]): Promise<void> =>
   });
 
 /**
- * Runs one statement on a new connection over the socket in `host`, as ripresa: for at most SQL_MS on
+ * Runs one statement on a new connection over the socket in `host`, as durabo: for at most SQL_MS on
  * the server (statement_timeout), and SQL_ANSWER_MS in all (round 1j, Astra's follow-up).
  */
 async function sqlOn<R extends pg.QueryResultRow>(host: string, port: number, database: string, text: string, values: unknown[] = []): Promise<R[]> {
-  const client = new pg.Client({ host, port, user: 'ripresa', database, connectionTimeoutMillis: 10_000, statement_timeout: SQL_MS, query_timeout: SQL_ANSWER_MS });
+  const client = new pg.Client({ host, port, user: 'durabo', database, connectionTimeoutMillis: 10_000, statement_timeout: SQL_MS, query_timeout: SQL_ANSWER_MS });
   client.on('error', () => {});
   await client.connect();
   try {
@@ -257,9 +257,9 @@ export interface ScratchPrimary {
   readonly port: number;
   /** Its directory under /tmp: the data directory is `data` in it, its socket and log are here. */
   readonly dir: string;
-  /** A URL for `database` over 127.0.0.1, as ripresa with its password. */
+  /** A URL for `database` over 127.0.0.1, as durabo with its password. */
   url(database?: string): string;
-  /** Runs SQL as ripresa, over the socket, in database `postgres`. */
+  /** Runs SQL as durabo, over the socket, in database `postgres`. */
   sql<R extends pg.QueryResultRow = Record<string, unknown>>(text: string, values?: unknown[]): Promise<R[]>;
   /**
    * Has the guardian stop every server in `dir` (standbys first) and remove `dir`, and waits; rejects,
@@ -269,9 +269,9 @@ export interface ScratchPrimary {
 }
 
 function missingBin(): Error {
-  const given = process.env.RIPRESA_E2E_PG_BIN;
+  const given = process.env.DURABO_E2E_PG_BIN;
   return new Error(
-    `no initdb, postgres and pg_basebackup ${given ? `in RIPRESA_E2E_PG_BIN (${given})` : 'found'}, and CI is set, so this test must run, not skip: point RIPRESA_E2E_PG_BIN at the directory of a PostgreSQL server's binaries`,
+    `no initdb, postgres and pg_basebackup ${given ? `in DURABO_E2E_PG_BIN (${given})` : 'found'}, and CI is set, so this test must run, not skip: point DURABO_E2E_PG_BIN at the directory of a PostgreSQL server's binaries`,
   );
 }
 
@@ -297,8 +297,8 @@ export async function startScratchPrimary(bin: string | undefined): Promise<Scra
     guardian = spawnGuardian(dir, bin);
     await guardianListening(guardian, dir);
     const port = await freePort();
-    writeFileSync(join(dir, 'password'), 'ripresa\n');
-    await run(bin, 'initdb', ['-D', data, '-U', 'ripresa', `--pwfile=${join(dir, 'password')}`, '--auth-local=trust', '--auth-host=scram-sha-256', '-E', 'UTF8', '--no-sync', '--no-instructions']);
+    writeFileSync(join(dir, 'password'), 'durabo\n');
+    await run(bin, 'initdb', ['-D', data, '-U', 'durabo', `--pwfile=${join(dir, 'password')}`, '--auth-local=trust', '--auth-host=scram-sha-256', '-E', 'UTF8', '--no-sync', '--no-instructions']);
     writeFileSync(join(data, 'postgresql.auto.conf'), [
       `port = ${port}`, "listen_addresses = '127.0.0.1'", `unix_socket_directories = '${dir}'`,
       // synchronous_commit stays on: a commit has then reached pg_current_wal_lsn() when it returns,
@@ -309,14 +309,14 @@ export async function startScratchPrimary(bin: string | undefined): Promise<Scra
     writeFileSync(join(data, 'pg_hba.conf'), [
       'local all all trust',
       'local replication all trust',
-      'host all ripresa 127.0.0.1/32 scram-sha-256',
-      'host replication ripresa 127.0.0.1/32 scram-sha-256', '',
+      'host all durabo 127.0.0.1/32 scram-sha-256',
+      'host replication durabo 127.0.0.1/32 scram-sha-256', '',
     ].join('\n'));
     await startServer(dir, 'data');
     const primary: ScratchPrimary = {
       port,
       dir,
-      url: (database = 'postgres') => `postgresql://ripresa:ripresa@127.0.0.1:${port}/${database}`,
+      url: (database = 'postgres') => `postgresql://durabo:durabo@127.0.0.1:${port}/${database}`,
       sql: (text, values) => sqlOn(dir, port, 'postgres', text, values),
       stop,
     };
@@ -331,7 +331,7 @@ export async function startScratchPrimary(bin: string | undefined): Promise<Scra
 
 /** A TestDb on a scratch server's database: Engine.open and `new Sessions(db)` take it as they take the fixture's. */
 function scratchDb(host: string, port: number, name: string): TestDb & { quiet(): void; end(): Promise<void> } {
-  const config = { host, port, user: 'ripresa', database: name, connectionTimeoutMillis: 10_000 };
+  const config = { host, port, user: 'durabo', database: name, connectionTimeoutMillis: 10_000 };
   const pool = new pg.Pool({ ...config, max: 4 });
   pool.on('error', () => {});
   // The pool listens for errors on an idle client only: one checked out when its server stops would
@@ -353,7 +353,7 @@ function scratchDb(host: string, port: number, name: string): TestDb & { quiet()
     options.signal?.throwIfAborted();
     return (await pool.query<R>(text, params)).rows;
   };
-  const url = `postgresql://ripresa:ripresa@127.0.0.1:${port}/${name}`;
+  const url = `postgresql://durabo:durabo@127.0.0.1:${port}/${name}`;
   return {
     name,
     url,
@@ -401,10 +401,10 @@ export interface Scratch {
   readonly madeInMs: number;
 }
 
-export const SCRATCH_DB = 'ripresa_scratch';
+export const SCRATCH_DB = 'durabo_scratch';
 
 /**
- * Runs `fn` on a scratch primary with the engine installed in database ripresa_scratch, and with
+ * Runs `fn` on a scratch primary with the engine installed in database durabo_scratch, and with
  * `standby` a streaming hot standby of it that answers pg_is_in_recovery(); then stops both and
  * removes their directory, whether `fn` passed or failed, before anything else (round 1i): the
  * pools and clients on them are ended after, each for at most END_MS.
@@ -427,7 +427,7 @@ export async function withScratch<T>(bin: string | undefined, options: { standby
       const sdata = join(primary.dir, 'standby');
       mkdirSync(sdata, { mode: 0o700 });
       standbyPort = await freePort();
-      await run(pgbin, 'pg_basebackup', ['-h', primary.dir, '-p', String(primary.port), '-U', 'ripresa', '-D', sdata, '-R', '-X', 'stream', '-c', 'fast', '-C', '-S', 'scratch_standby', '--no-sync']);
+      await run(pgbin, 'pg_basebackup', ['-h', primary.dir, '-p', String(primary.port), '-U', 'durabo', '-D', sdata, '-R', '-X', 'stream', '-c', 'fast', '-C', '-S', 'scratch_standby', '--no-sync']);
       // The copy carries the primary's settings: later lines win.
       appendFileSync(join(sdata, 'postgresql.auto.conf'), `port = ${standbyPort}\nhot_standby = on\n`);
       await startServer(primary.dir, 'standby');
@@ -448,7 +448,7 @@ export async function withScratch<T>(bin: string | undefined, options: { standby
       standbyPort,
       madeInMs: Date.now() - began,
       standby: async () => {
-        const client = new pg.Client({ host: primary.dir, port: needStandby(), user: 'ripresa', database: SCRATCH_DB, connectionTimeoutMillis: 10_000 });
+        const client = new pg.Client({ host: primary.dir, port: needStandby(), user: 'durabo', database: SCRATCH_DB, connectionTimeoutMillis: 10_000 });
         client.on('error', () => {});
         await client.connect();
         ends.push(() => client.end());

@@ -1,6 +1,6 @@
 """Enqueue a task in the same SQLAlchemy transaction as the application's own rows (E08).
 
-    RIPRESA_DSN=postgresql://... python examples/sqlalchemy_orders.py commit|rollback [sync|async]
+    DURABO_DSN=postgresql://... python examples/sqlalchemy_orders.py commit|rollback [sync|async]
 
 places an order and enqueues the task that charges it in one transaction, then commits it or rolls
 it back (a declined payment, say): after a rollback there is neither the order nor the task. The
@@ -19,11 +19,11 @@ from sqlalchemy import Integer, String, create_engine, func, select
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column
 
-import ripresa
-import ripresa.adapters.sqlalchemy as ripresa_sa
+import durabo
+import durabo.adapters.sqlalchemy as durabo_sa
 
-DSN = os.environ.get("RIPRESA_DSN") or "postgresql://localhost/orders"
-app = ripresa.App(DSN)
+DSN = os.environ.get("DURABO_DSN") or "postgresql://localhost/orders"
+app = durabo.App(DSN)
 
 
 class Base(DeclarativeBase):
@@ -43,19 +43,19 @@ class Charge:
 
 
 @app.task("charge-order", queue="orders")
-async def charge_order(ctx: ripresa.Context, charge: Charge) -> int:
+async def charge_order(ctx: durabo.Context, charge: Charge) -> int:
     return charge.amount_cents
 
 
-def place_order(session: Session, order_id: str, amount_cents: int) -> ripresa.SyncTaskRef[int]:
+def place_order(session: Session, order_id: str, amount_cents: int) -> durabo.SyncTaskRef[int]:
     """The order and its charge task, in the session's transaction."""
     session.add(Order(order_id=order_id, amount_cents=amount_cents))
-    return charge_order.sync.enqueue(Charge(order_id, amount_cents), conn=ripresa_sa.connection(session))
+    return charge_order.sync.enqueue(Charge(order_id, amount_cents), conn=durabo_sa.connection(session))
 
 
-async def place_order_async(session: AsyncSession, order_id: str, amount_cents: int) -> ripresa.TaskRef[int]:
+async def place_order_async(session: AsyncSession, order_id: str, amount_cents: int) -> durabo.TaskRef[int]:
     session.add(Order(order_id=order_id, amount_cents=amount_cents))
-    conn = await ripresa_sa.async_connection(session)
+    conn = await durabo_sa.async_connection(session)
     return await charge_order.enqueue(Charge(order_id, amount_cents), conn=conn)
 
 

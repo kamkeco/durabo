@@ -1,4 +1,4 @@
-// The errors Ripresa throws, and the control-flow signals a handler must let through.
+// The errors Durabo throws, and the control-flow signals a handler must let through.
 //
 // JavaScript can't make an error uncatchable, so control flow is enforced differently from the
 // Python SDK (where it derives from BaseException): once a run has been suspended, cancelled,
@@ -7,11 +7,11 @@
 // that is ignored. Catching a signal therefore can't run a later step early or turn a suspension
 // into a failure; rethrow it anyway (`rethrowControlFlow(err)`), so the handler stops at once.
 
-const CONTROL_FLOW = Symbol.for('ripresa.controlFlow');
+const CONTROL_FLOW = Symbol.for('durabo.controlFlow');
 
-/** The base class of every error Ripresa raises itself. */
-export class RipresaError extends Error {
-  override name = 'RipresaError';
+/** The base class of every error Durabo raises itself. */
+export class DuraboError extends Error {
+  override name = 'DuraboError';
 }
 
 /**
@@ -19,7 +19,7 @@ export class RipresaError extends Error {
  * trip, or rejected by the engine or PostgreSQL (`sqlstate` 22023, 22P02, 22P05, 22021, 22003,
  * 22007 or 22008).
  */
-export class ValueProfileError extends RipresaError {
+export class ValueProfileError extends DuraboError {
   override name = 'ValueProfileError';
   /** The field, with the path to the bad value: `payload.items[3].price`. */
   readonly field: string;
@@ -36,12 +36,12 @@ export class ValueProfileError extends RipresaError {
 }
 
 /** The database speaks a protocol this SDK doesn't, or has no usable engine. */
-export class ProtocolMismatchError extends RipresaError {
+export class ProtocolMismatchError extends DuraboError {
   override name = 'ProtocolMismatchError';
 }
 
 /** `result()` found the task failed for good. `error` is the error object the engine stored. */
-export class TaskFailedError extends RipresaError {
+export class TaskFailedError extends DuraboError {
   override name = 'TaskFailedError';
   readonly taskId: string;
   readonly error: unknown;
@@ -55,7 +55,7 @@ export class TaskFailedError extends RipresaError {
 }
 
 /** `result()` found the task cancelled. */
-export class TaskCancelledError extends RipresaError {
+export class TaskCancelledError extends DuraboError {
   override name = 'TaskCancelledError';
   readonly taskId: string;
 
@@ -66,7 +66,7 @@ export class TaskCancelledError extends RipresaError {
 }
 
 /** `result()` gave up waiting; the task goes on. `state` is the last state seen. */
-export class ResultTimeoutError extends RipresaError {
+export class ResultTimeoutError extends DuraboError {
   override name = 'ResultTimeoutError';
   readonly taskId: string;
   readonly state: string | null;
@@ -83,7 +83,7 @@ export class ResultTimeoutError extends RipresaError {
  * thrown symbol or plain object, a property JSON can't carry exactly...): the handler gets this in
  * its place on the first run and on every replay, so both take the same branch.
  */
-export class StepError extends RipresaError {
+export class StepError extends DuraboError {
   override name = 'StepError';
   /** The original's type: an error's name, an object's class, or `typeof` (`symbol`, `function`). */
   readonly type: string;
@@ -98,7 +98,7 @@ export class StepError extends RipresaError {
 }
 
 /** A step attempt that ran longer than its `timeoutMs`. Retried like any other step failure. */
-export class StepTimeoutError extends RipresaError {
+export class StepTimeoutError extends DuraboError {
   override name = 'StepTimeoutError';
 }
 
@@ -116,7 +116,7 @@ export class NonRetryableError extends Error {
  * its queue allows (`max_task_children`); both 10,000 by default. Raised by `app.send`, `ctx.send`
  * and `ctx.spawn`. In a handler it ends what the attempt can do (see README, Waits and children).
  */
-export class TaskBoundError extends RipresaError {
+export class TaskBoundError extends DuraboError {
   override name = 'TaskBoundError';
   readonly sqlstate = 'RP003';
   /**

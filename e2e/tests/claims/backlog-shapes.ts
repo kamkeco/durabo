@@ -1,6 +1,6 @@
 // E04: a claim costs the same whatever waits behind it. The backlog shapes of
 // research/pgtask/p1_claims.py, each grown to 0, 1k and 10k rows (and 1M with
-// RIPRESA_E2E_HEAVY=1) once with generate_series inserts and measured at each size: claims of 1 and
+// DURABO_E2E_HEAVY=1) once with generate_series inserts and measured at each size: claims of 1 and
 // of 10 return the right tasks, no statement they run scans a table, sorts what it read or
 // compiles, the buffers they touch stay within a small constant, and they grow by at most one
 // B-tree level from one nonzero size to the next (1k to 10k by default). p50s are recorded
@@ -24,7 +24,7 @@ import {
   T0,
 } from './helpers.ts';
 
-// 1M only with RIPRESA_E2E_HEAVY=1. By default 0, 1k and 10k: the growth check compares the nonzero
+// 1M only with DURABO_E2E_HEAVY=1. By default 0, 1k and 10k: the growth check compares the nonzero
 // sizes, so 1k against 10k, across which the index gains a level, all a backlog-dependent cost
 // needs to show.
 const SIZES = HEAVY ? [0, 1_000, 10_000, 1_000_000] : [0, 1_000, 10_000];
@@ -85,12 +85,12 @@ export function backlogTests(names: readonly string[]): void {
       if (out !== undefined) invariants.optOut('grows its backlog with generate_series inserts, without the attempts or waits the engine would write', out);
       const s = await db.session();
       const fault = await db.session();
-      await s.query(`set ripresa.fake_now = ${lit(T0)}`);
-      await s.query("select ripresa_v1.put_queue('cp', '{}')");
+      await s.query(`set durabo.fake_now = ${lit(T0)}`);
+      await s.query("select durabo_v1.put_queue('cp', '{}')");
       let due10: string[] = [];
       if (shape.due10) {
         const { rows } = await s.query<{ task_id: string }>(`
-          select task_id from ripresa_v1.enqueue_many((
+          select task_id from durabo_v1.enqueue_many((
             select jsonb_agg(jsonb_build_object('queue', 'cp', 'task', 'job', 'payload', i,
                                                 'options', jsonb_build_object('handler_version', 2)))
             from generate_series(1, 10) as i))`);
@@ -103,7 +103,7 @@ export function backlogTests(names: readonly string[]): void {
       for (const target of SIZES) {
         await growBacklog(s, backlog, size, target);
         size = target;
-        await s.query('vacuum analyze ripresa.tasks');
+        await s.query('vacuum analyze durabo.tasks');
 
         const expected = shape.due10
           ? due10
@@ -126,7 +126,7 @@ export function backlogTests(names: readonly string[]): void {
         // A plan invalidation just before the measurement, as autovacuum's analyze of the table
         // brings at any moment (FT, item 3: a claim of 1 read 406 buffers on 15, its replanning):
         // the bound is on the claim's steady cost, which a replanning's one-off reads don't change.
-        await fault.query('analyze ripresa.tasks');
+        await fault.query('analyze durabo.tasks');
         const buffers1 = await steadyBuffers(s, one);
         const buffers10 = await steadyBuffers(s, ten);
         measured.push({ size, buffers1, buffers10 });

@@ -8,11 +8,11 @@ Durable execution needs history: every attempt, every durable operation's result
 
 ## Decision
 
-- `ripresa.tasks` holds each task's current state in one row, updated in place by each transition.
-- `ripresa.leases` holds the lease expiry of running tasks, one narrow row each, at `fillfactor = 10` and in no index, so a renewal is a HOT update of a small row.
-- `ripresa.attempts` (one row per claim, keyed by `(task_id, epoch)`) and `ripresa.checkpoints` (one row per durable operation, keyed by `(task_id, seq)`, first write wins) are append-only; an attempt's outcome is written once when it ends.
-- `ripresa.audit` is the append-only record of administrative actions. `ripresa.maintenance_errors` is the append-only record of rows `tick` could neither process nor quarantine; a successful maintenance quarantine is recorded on the task itself (its `error`), in a warning and in the tick report's counters.
-- Retention (`tick`) deletes a finished task with its attempts and checkpoints once its queue's `retention_ms` has passed; its idempotency reservation outlives it by another `retention_ms`. With child workflows (E06) it keeps a finished task while its parent isn't final and no resolved wait of the parent has recorded it, and while it has any descendant, so a live descendant or an unresolved wait never loses what it needs; a child wait's per-child records (`ripresa.wait_results`) are immutable snapshots, which is what lets the child be deleted after its parent recorded it.
+- `durabo.tasks` holds each task's current state in one row, updated in place by each transition.
+- `durabo.leases` holds the lease expiry of running tasks, one narrow row each, at `fillfactor = 10` and in no index, so a renewal is a HOT update of a small row.
+- `durabo.attempts` (one row per claim, keyed by `(task_id, epoch)`) and `durabo.checkpoints` (one row per durable operation, keyed by `(task_id, seq)`, first write wins) are append-only; an attempt's outcome is written once when it ends.
+- `durabo.audit` is the append-only record of administrative actions. `durabo.maintenance_errors` is the append-only record of rows `tick` could neither process nor quarantine; a successful maintenance quarantine is recorded on the task itself (its `error`), in a warning and in the tick report's counters.
+- Retention (`tick`) deletes a finished task with its attempts and checkpoints once its queue's `retention_ms` has passed; its idempotency reservation outlives it by another `retention_ms`. With child workflows (E06) it keeps a finished task while its parent isn't final and no resolved wait of the parent has recorded it, and while it has any descendant, so a live descendant or an unresolved wait never loses what it needs; a child wait's per-child records (`durabo.wait_results`) are immutable snapshots, which is what lets the child be deleted after its parent recorded it.
 
 ## Consequences
 

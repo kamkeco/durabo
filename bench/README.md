@@ -1,8 +1,8 @@
 # Benchmarks
 
-Ripresa's benchmark suite ([E16](../epics/E16-performance-envelope.md)) and its CI regression gate.
-Benchmarks normally drive the engine through its SQL API (`ripresa_v1.*`), installed from
-`sql/ripresa` into a database of its own that is dropped when the run ends, so it measures the
+Durabo's benchmark suite ([E16](../epics/E16-performance-envelope.md)) and its CI regression gate.
+Benchmarks normally drive the engine through its SQL API (`durabo_v1.*`), installed from
+`sql/durabo` into a database of its own that is dropped when the run ends, so it measures the
 engine on whatever commit is checked out. The SDK wake benchmarks also run Python workers. It grew out of the research scripts in
 [`research/pgtask`](../research/pgtask) and [`research/opus/bench`](../research/opus/bench) and keeps
 their language and driver, Python with psycopg 3.
@@ -15,24 +15,24 @@ reference environment (E16), and every result file says which environment it cam
 - [uv](https://docs.astral.sh/uv/). `uv sync --project bench` creates `bench/.venv` with the one
   dependency, psycopg 3, at the version `bench/uv.lock` pins (Python 3.11 or newer).
 - A PostgreSQL 15 to 18 server and a superuser, since each run creates and drops its own database.
-  `RIPRESA_BENCH_ADMIN_URL` names it; the default is the durable dev server,
-  `postgresql://ripresa:ripresa@127.0.0.1:55442/postgres`.
+  `DURABO_BENCH_ADMIN_URL` names it; the default is the durable dev server,
+  `postgresql://durabo:durabo@127.0.0.1:55442/postgres`.
 
 ## Running
 
 ```sh
 scripts/bench.sh                                   # every benchmark, one at a time, then the tables
 scripts/bench.sh claims tick                       # some of them
-RIPRESA_BENCH_CLAIMS_ARGS='--sizes 10000,100000' scripts/bench.sh claims
+DURABO_BENCH_CLAIMS_ARGS='--sizes 10000,100000' scripts/bench.sh claims
 uv run --project bench python bench/drain.py --help
 uv run --project bench python bench/render.py      # the newest result of each benchmark, as markdown
 scripts/bench-gate.sh                              # the regression gate
 ```
 
-Each run writes `bench/results/<time>-<benchmark>.json` (`RIPRESA_BENCH_OUT` moves it; the
+Each run writes `bench/results/<time>-<benchmark>.json` (`DURABO_BENCH_OUT` moves it; the
 directory isn't committed: documents copy the files they cite under `docs/performance/results/`).
-`RIPRESA_BENCH_ENV` (`dev`, the default, `ci` or `reference`) is recorded with it, and
-`RIPRESA_BENCH_SQL_DIR` measures another engine (a directory of `NNN_area.sql` files) for
+`DURABO_BENCH_ENV` (`dev`, the default, `ci` or `reference`) is recorded with it, and
+`DURABO_BENCH_SQL_DIR` measures another engine (a directory of `NNN_area.sql` files) for
 before-and-after runs.
 
 On the shared dev machine:
@@ -62,7 +62,7 @@ On the shared dev machine:
 | `wake_sdk.py` | enqueue-to-start and send-to-resume with Python workers (below) | 200 samples per shape | depends on mode |
 | `wake_cost.py` | warmed comparison of three fleets and fan-out by offered load (below) | 8 producers, 4 and 16 workers | depends on mode |
 | `flow_rates.py` | a rate limit under sustained demand (E09's third "done when", the shape of `e2e/tests/flow/rates-heavy.e2e.ts`): a queue's own rate and one key's at `--rate` with `--burst`, a backlog held from the start (or `--backlog ready`), `--workers` processes claiming 100 at a time; the achieved rate, the worst 1 s window and whether the bounds hold. The Done-when is `--seconds 600`, then `--rate 1000 --burst 1000` and `--workers 32` | 200 a second, 8 workers, 60 s | 2 min (10 min for the Done-when) |
-| `reads.py` | reads of finished tasks by id (`ripresa_v1.task`, the SDKs' read), pgbench `-M prepared` at 16 and 32 clients: reads/s, the share of active backend samples waiting on `LWLock:LockManager` and `Lock:*`, and the relation locks one read takes (in and out of the fast path). E17's acceptance of the history layout: run it again with `RIPRESA_BENCH_SQL_DIR` at main's last pre-layout engine for L1's numbers ([`docs/performance/history-reads.md`](../docs/performance/history-reads.md)). Needs `pgbench` on PATH or `RIPRESA_BENCH_PGBENCH` | 200k finished, 20k pending, 20 s a shape | 3 min |
+| `reads.py` | reads of finished tasks by id (`durabo_v1.task`, the SDKs' read), pgbench `-M prepared` at 16 and 32 clients: reads/s, the share of active backend samples waiting on `LWLock:LockManager` and `Lock:*`, and the relation locks one read takes (in and out of the fast path). E17's acceptance of the history layout: run it again with `DURABO_BENCH_SQL_DIR` at main's last pre-layout engine for L1's numbers ([`docs/performance/history-reads.md`](../docs/performance/history-reads.md)). Needs `pgbench` on PATH or `DURABO_BENCH_PGBENCH` | 200k finished, 20k pending, 20 s a shape | 3 min |
 | `gate.py` | the CI regression gate (below) | 2k and 100k pending | 20 to 40 s |
 
 The times grow with the machine's load: a run that's cut short (Ctrl-C or SIGTERM) still drops
@@ -78,7 +78,7 @@ Method, common to all:
   from `EXPLAIN (ANALYZE, BUFFERS)`: the median of 5, after 10 warm-up calls, because PL/pgSQL plans
   a statement afresh for its first five calls before it settles on a generic plan (an idle tick
   touches 2,211 buffers on a session's first call, 112 to 185 on the next five, and 73 from then on).
-- Shapes that need a given state of `ripresa.tasks` vacuum it explicitly and turn its autovacuum
+- Shapes that need a given state of `durabo.tasks` vacuum it explicitly and turn its autovacuum
   off for the run; throughput runs leave autovacuum on, as in production.
 - Most backlogs use `enqueue_many`, 1,000 tasks per call on 4 connections. The comparison uses
   each engine's single-task API. The scale and held-key fixtures use bounded inserts for the
@@ -176,7 +176,7 @@ size, and measures:
 | `metrics_queue_buffers` | `metrics(queue)` on L, one queue's default read | baseline + 10% |
 | `metrics_fresh_buffers`, `metrics_fresh_queue_buffers` | `metrics` with `p_fresh` on L, all queues and one: the newest cut, the pending rows and the unfolded deltas (none here) | baseline + 10% |
 | `demand_buffers` | `demand(queue)` on L, the autoscalers' read (E18) | baseline + 10% |
-| `metric_key_now_buffers` | `ripresa.metric_key_now` on L, the per-key read of E11's drain count (E18) | baseline + 10% |
+| `metric_key_now_buffers` | `durabo.metric_key_now` on L, the per-key read of E11's drain count (E18) | baseline + 10% |
 | `tick_idle_buffers` | an idle tick on L, the metrics job's idle check included: nothing unfolded, the cut published within 10 s | baseline + 10% |
 | `tick_idle_buffers_growth` | that over an idle tick on S | baseline + 10%, ceiling 1.5 |
 | `fold_buffers_per_delta` | on S, the tick whose metrics job folds exactly 1,000 committed deltas (one per task enqueued, every older delta folded first), its flush, apply and publication included, per delta; the gate checks the report says 1,000 folded and the round published. The rest of the tick is an idle tick's, about 0.1 a delta (E18, [metric publication](../.ael/telemetry.k)) | baseline + 10% |
@@ -200,7 +200,7 @@ How it stays steady on shared CI runners:
   same job, alternating call by call between the two databases, so a slow or busy runner slows
   both sides alike; its ceiling is a design limit with room for noise rather than a baseline.
 - **The same sequence every time.** Each database is vacuumed right before it's measured, with
-  autovacuum off on `ripresa.tasks`, and every buffer count follows the same warm-up.
+  autovacuum off on `durabo.tasks`, and every buffer count follows the same warm-up.
 - **Margins where time is unavoidable.** Recovery's overshoot is 10 to 100 ms against a 1,000 ms
   criterion. A failed timing check is measured once more before the gate fails.
 - **Counts with their tail cut off.** The burst's claims are counted, not timed. While more than
@@ -233,7 +233,7 @@ lists the commands printed by `python3 bench/reference.py --plan`. A manual run 
 [reference.yml](../.github/workflows/reference.yml) runs them serially. A `v*` tag repeats
 the run. Provide a quiet Linux runner labelled `self-hosted` and `reference`, local durable
 PostgreSQL 17 and 18, `pgbench`, Git, and enough disk for the 10M-row fixtures. Set
-`RIPRESA_BENCH_ADMIN_URL` (17) and `RIPRESA_BENCH_PG18_URL` (18) in the runner service's
+`DURABO_BENCH_ADMIN_URL` (17) and `DURABO_BENCH_PG18_URL` (18) in the runner service's
 environment. The B6 reads use both versions. Every other measurement uses 17. Keep the
 server settings and instance types fixed between releases.
 

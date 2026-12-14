@@ -21,14 +21,14 @@ from common import call_buffers, connect, log, pct, run_benchmark, time_calls
 
 CAPS = json.dumps([{"task": "job", "version": 1}])
 WORKER = str(uuid.uuid4())
-CLAIM = "select * from ripresa_v1.claim(%s, 'fq', %s::jsonb, %s, 30000)"
+CLAIM = "select * from durabo_v1.claim(%s, 'fq', %s::jsonb, %s, 30000)"
 
 
 def grow_held(conn, key_id: int, start: int, stop: int) -> None:
     for lo in range(start, stop, 25_000):
         hi = min(stop, lo + 25_000)
         conn.execute(
-            """insert into ripresa.tasks (id, queue, task, state, run_at, payload, max_attempts, retry,
+            """insert into durabo.tasks (id, queue, task, state, run_at, payload, max_attempts, retry,
                                           enqueued_at, root_id, flow_key, held_by)
                select x.id, 'fq', 'job', 'held', now() - interval '1 hour' + g * interval '1 ms', '{}', 1,
                       '{"kind": "none"}', now() - interval '1 hour', x.id, 'hot', %s
@@ -40,23 +40,23 @@ def grow_held(conn, key_id: int, start: int, stop: int) -> None:
 
 def body(run, url: str, held: int, reps: int) -> None:
     conn = connect(url)
-    conn.execute("""select ripresa_v1.put_queue('fq', '{"max_running_per_key": 1}')""")
-    conn.execute("select ripresa_v1.enqueue('fq', 'job', '{}', '{\"concurrency_key\": \"hot\"}')")
+    conn.execute("""select durabo_v1.put_queue('fq', '{"max_running_per_key": 1}')""")
+    conn.execute("select durabo_v1.enqueue('fq', 'job', '{}', '{\"concurrency_key\": \"hot\"}')")
     assert conn.execute(CLAIM, (WORKER, CAPS, 1)).fetchone()[0] is not None
     # cold's limit, made by a first claim; then its ready work.
-    conn.execute("select ripresa_v1.enqueue('fq', 'job', '{}', '{\"concurrency_key\": \"cold\"}')")
+    conn.execute("select durabo_v1.enqueue('fq', 'job', '{}', '{\"concurrency_key\": \"cold\"}')")
     row = conn.execute(CLAIM, (WORKER, CAPS, 1)).fetchone()
-    conn.execute("select ripresa_v1.complete(%s, %s, %s, 'null'::jsonb)", (row[0], row[1], row[2]))
+    conn.execute("select durabo_v1.complete(%s, %s, %s, 'null'::jsonb)", (row[0], row[1], row[2]))
     for i in range(1000):
         conn.execute(
-            "select ripresa_v1.enqueue('fq', 'job', %s::jsonb, '{\"concurrency_key\": \"cold\"}')", (json.dumps(i),)
+            "select durabo_v1.enqueue('fq', 'job', %s::jsonb, '{\"concurrency_key\": \"cold\"}')", (json.dumps(i),)
         )
-    key_id = conn.execute("select id from ripresa.flow_keys where key = 'hot'").fetchone()[0]
+    key_id = conn.execute("select id from durabo.flow_keys where key = 'hot'").fetchone()[0]
     for n in (0, held):
         if n:
             grow_held(conn, key_id, 0, n)
-        conn.execute("vacuum (analyze) ripresa.tasks")
-        held_now = conn.execute("select count(*) from ripresa.tasks where state = 'held'").fetchone()[0]
+        conn.execute("vacuum (analyze) durabo.tasks")
+        held_now = conn.execute("select count(*) from durabo.tasks where state = 'held'").fetchone()[0]
         samples, rows = time_calls(conn, CLAIM, (WORKER, CAPS, 1), reps)
         assert rows == 1, rows
         buffers = call_buffers(conn, CLAIM, (WORKER, CAPS, 1))

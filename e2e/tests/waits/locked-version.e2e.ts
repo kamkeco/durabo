@@ -20,24 +20,24 @@ const CAPS = [
   { task: 'child', version: 1 },
   { task: 'job', version: 1 },
 ];
-const TICK_SQL = 'select * from ripresa_v1.tick(null, 60000)';
+const TICK_SQL = 'select * from durabo_v1.tick(null, 60000)';
 const at = (ms: number) => new Date(Date.parse(T0) + ms).toISOString();
 
 /**
  * Makes the test database's cascade_victims wait at `gate` in its branch for deferred ids, in the
  * lateral that locks a child's parent: after the statement's snapshot, before the lock. That lateral
  * is the one whose probe has no parentheses and ends in a lock, before and after the fix. A final
- * parent is locked by its ripresa.final_parents row (E17's history layout: the parent has moved).
+ * parent is locked by its durabo.final_parents row (E17's history layout: the parent has moved).
  */
 async function gateParentLock(db: TestDb, gate: Gate): Promise<void> {
   await db.query(`create function public.at_gate(uuid) returns boolean language plpgsql volatile as $$
                   begin perform pg_advisory_xact_lock_shared(${gate.key[0]}, ${gate.key[1]}); return true; end $$`);
-  const { def } = await db.one<{ def: string }>("select pg_get_functiondef('ripresa.cascade_victims(uuid[], uuid[], boolean)'::regprocedure) as def");
+  const { def } = await db.one<{ def: string }>("select pg_get_functiondef('durabo.cascade_victims(uuid[], uuid[], boolean)'::regprocedure) as def");
   const deferred = def.slice(def.indexOf('if p_ids is not null then'), def.indexOf('elsif p_parents is not null then'));
-  const locks = [...deferred.matchAll(/from ripresa\.final_parents as (\w+)(\s+where [^()]*?)(\s+offset 0 for no key update skip locked)/g)];
+  const locks = [...deferred.matchAll(/from durabo\.final_parents as (\w+)(\s+where [^()]*?)(\s+offset 0 for no key update skip locked)/g)];
   expect(locks.map((m) => m[0].replace(/\s+/g, ' '))).toHaveLength(1);
   const [lock, alias, where, rest] = locks[0]!;
-  const gated = deferred.replace(lock, () => `from ripresa.final_parents as ${alias}${where} and public.at_gate(${alias}.task_id)${rest}`);
+  const gated = deferred.replace(lock, () => `from durabo.final_parents as ${alias}${where} and public.at_gate(${alias}.task_id)${rest}`);
   await db.query(def.replace(deferred, () => gated));
 }
 
@@ -45,7 +45,7 @@ async function gateParentLock(db: TestDb, gate: Gate): Promise<void> {
 async function gateWaitsSelector(db: TestDb, gate: Gate): Promise<void> {
   await db.query(`create function public.at_gate(uuid) returns boolean language plpgsql volatile as $$
                   begin perform pg_advisory_xact_lock_shared(${gate.key[0]}, ${gate.key[1]}); return true; end $$`);
-  const { def } = await db.one<{ def: string }>("select pg_get_functiondef('ripresa.tick_waits(timestamptz, timestamptz, int)'::regprocedure) as def");
+  const { def } = await db.one<{ def: string }>("select pg_get_functiondef('durabo.tick_waits(timestamptz, timestamptz, int)'::regprocedure) as def");
   const due = /(where w\.deadline_at <= p_now)(\s+and \(w\.deadline_at, w\.task_id\) > \(v_after_due, v_after_id\))/g;
   expect([...def.matchAll(due)]).toHaveLength(1);
   await db.query(def.replace(due, (_, where: string, rest: string) => `${where} and public.at_gate(t.id)${rest}`));
@@ -66,7 +66,7 @@ test('the waits job admits a timeout by the wait its task has once both are held
   const gate = await sessions.gate('waits selector');
   await gateWaitsSelector(db, gate);
   const ticker = await sessionAt(sessions, 'ticker', 'read committed');
-  await ticker.query("select set_config('ripresa.fake_now', $1, false)", [at(2_000)]);
+  await ticker.query("select set_config('durabo.fake_now', $1, false)", [at(2_000)]);
   await ticker.begin();
   const pending = ticker.start<{ report: Record<string, Record<string, unknown>> }>(TICK_SQL);
   await gate.waitForWaiters(1);
@@ -96,7 +96,7 @@ test.describe("the deferred cascade decides on the parent's version it locked", 
       const c = await e.claimOne('kids', { caps: CAPS });
       expect((await receive(e, c, 0, 'r', 't')).status).toBe('waiting');
       // Another transaction holds the child's wait: the cascade sets the child aside for a second.
-      const holder = await sessions.holding('holder', 'select 1 from ripresa.waits where task_id = $1 for update', [child]);
+      const holder = await sessions.holding('holder', 'select 1 from durabo.waits where task_id = $1 for update', [child]);
       expect((await e.tick(60_000)).report.cascade).toMatchObject({ cancelled: 0, locked: 1, errors: 0 });
       await holder.rollback();
 
@@ -104,23 +104,23 @@ test.describe("the deferred cascade decides on the parent's version it locked", 
       const gate = await sessions.gate('parent lock');
       await gateParentLock(db, gate);
       const ticker = await sessionAt(sessions, 'ticker', level);
-      await ticker.query("select set_config('ripresa.fake_now', $1, false)", [at(2_000)]);
+      await ticker.query("select set_config('durabo.fake_now', $1, false)", [at(2_000)]);
       await ticker.begin();
       const pending = ticker.start<{ report: Record<string, Record<string, unknown>> }>(TICK_SQL);
       await gate.waitForWaiters(1);
       const admin = await sessions.open('admin');
-      await admin.query("select set_config('ripresa.fake_now', $1, false)", [at(2_000)]);
-      expect(await admin.query('select ripresa_v1.resume($1) as s', [parent])).toEqual([{ s: 'resumed' }]);
+      await admin.query("select set_config('durabo.fake_now', $1, false)", [at(2_000)]);
+      expect(await admin.query('select durabo_v1.resume($1) as s', [parent])).toEqual([{ s: 'resumed' }]);
       await gate.open();
       const [tick] = await settle(level, ticker, pending, TICK_SQL, []);
 
       expect(tick!.report.cascade).toMatchObject({ cancelled: 0, errors: 0, quarantined: 0 });
       const rows = await e.query<{ id: string; state: string; error: unknown }>(
-        'select id, state, error from ripresa_test.tasks where id = any ($1::uuid[])',
+        'select id, state, error from durabo_test.tasks where id = any ($1::uuid[])',
         [[parent, child]],
       );
       expect(Object.fromEntries(rows.map((r) => [r.id, r.state]))).toEqual({ [parent]: 'ready', [child]: 'waiting' });
-      expect(await e.query('select seq, kind from ripresa.waits where task_id = $1', [child])).toEqual([{ seq: 0, kind: 'receive' }]);
+      expect(await e.query('select seq, kind from durabo.waits where task_id = $1', [child])).toEqual([{ seq: 0, kind: 'receive' }]);
     });
   }
 });

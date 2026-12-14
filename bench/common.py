@@ -1,7 +1,7 @@
-"""Shared helpers for the Ripresa benchmarks.
+"""Shared helpers for the Durabo benchmarks.
 
 Every benchmark runs in a database of its own, created for the run and dropped after it, with the
-engine installed from sql/ripresa, and drives the engine through its SQL API (ripresa_v1.*). Setup
+engine installed from sql/durabo, and drives the engine through its SQL API (durabo_v1.*). Setup
 the API can't express (VACUUM, reading plans and results) uses plain SQL.
 
 A run holds the bench lock, an advisory lock taken in a dedicated session to the server's
@@ -36,13 +36,13 @@ from sql_image import sql_hash
 
 ROOT = Path(__file__).resolve().parents[1]
 # Another engine to measure, for before-and-after runs: a directory of NNN_area.sql files.
-SQL_DIR = Path(os.environ.get("RIPRESA_BENCH_SQL_DIR", str(ROOT / "sql" / "ripresa")))
-RESULTS_DIR = Path(os.environ.get("RIPRESA_BENCH_OUT", str(ROOT / "bench" / "results")))
+SQL_DIR = Path(os.environ.get("DURABO_BENCH_SQL_DIR", str(ROOT / "sql" / "durabo")))
+RESULTS_DIR = Path(os.environ.get("DURABO_BENCH_OUT", str(ROOT / "bench" / "results")))
 
 # The durable server, which is for timings only. CI points this at its own service.
-ADMIN_URL = os.environ.get("RIPRESA_BENCH_ADMIN_URL", "postgresql://ripresa:ripresa@127.0.0.1:55442/postgres")
+ADMIN_URL = os.environ.get("DURABO_BENCH_ADMIN_URL", "postgresql://durabo:durabo@127.0.0.1:55442/postgres")
 # Where the numbers come from: "dev" (a shared machine: indicative only), "ci" or "reference".
-ENVIRONMENT = os.environ.get("RIPRESA_BENCH_ENV", "dev")
+ENVIRONMENT = os.environ.get("DURABO_BENCH_ENV", "dev")
 # The bench lock (epics/STATUS.md, "Where numbers come from").
 BENCH_LOCK_SQL = "select pg_advisory_lock(20261028, 1)"
 BENCH_UNLOCK_SQL = "select pg_advisory_unlock(20261028, 1)"
@@ -88,7 +88,7 @@ def server_label() -> str:
 
 def connect(url: str, **kwargs) -> psycopg.Connection:
     kwargs.setdefault("autocommit", True)
-    kwargs.setdefault("application_name", "ripresa-bench")
+    kwargs.setdefault("application_name", "durabo-bench")
     return psycopg.connect(url, **kwargs)
 
 
@@ -105,13 +105,13 @@ def engine_hash() -> str:
 
 
 def install_engine(url: str) -> None:
-    """Installs every file of sql/ripresa, in lexical order, in one transaction."""
+    """Installs every file of sql/durabo, in lexical order, in one transaction."""
     with psycopg.connect(url) as conn:
         for f in engine_files():
             try:
                 conn.execute(f.read_text(encoding="utf-8"))
             except psycopg.Error as error:
-                raise RuntimeError(f"sql/ripresa/{f.name}: {error}") from error
+                raise RuntimeError(f"sql/durabo/{f.name}: {error}") from error
 
 
 # --- the bench lock and the database ----------------------------------------------------------
@@ -120,7 +120,7 @@ def install_engine(url: str) -> None:
 @contextlib.contextmanager
 def bench_lock(wait_s: float = 1800.0):
     """Holds the bench lock in a dedicated session to `postgres`, waiting up to wait_s for it."""
-    conn = connect(url_for("postgres"), application_name="ripresa-bench-lock")
+    conn = connect(url_for("postgres"), application_name="durabo-bench-lock")
     try:
         if not conn.execute("select pg_try_advisory_lock(20261028, 1)").fetchone()[0]:
             holder = conn.execute(
@@ -145,7 +145,7 @@ def bench_lock(wait_s: float = 1800.0):
 @contextlib.contextmanager
 def bench_database(tag: str, *, install=install_engine):
     """A new database with the engine installed, dropped afterwards whatever happens."""
-    name = f"ripresa_bench_{tag}_{os.getpid()}_{uuid.uuid4().hex[:6]}"
+    name = f"durabo_bench_{tag}_{os.getpid()}_{uuid.uuid4().hex[:6]}"
     with connect(url_for("postgres")) as admin:
         admin.execute(f'create database "{name}"')
     log(f"created database {name}")
@@ -254,7 +254,7 @@ def summarize(samples_ms: list[float]) -> dict:
 
 WARMUP = 10
 
-ENQUEUE_MANY = """select count(*) from ripresa_v1.enqueue_many(
+ENQUEUE_MANY = """select count(*) from durabo_v1.enqueue_many(
   (select jsonb_agg(jsonb_build_object('queue', %(queue)s::text, 'task', %(task)s::text,
                                        'payload', jsonb_build_object('i', g), 'options', %(options)s::jsonb))
    from generate_series(1, %(n)s) as g))"""

@@ -1,7 +1,7 @@
-// The offline replay, `python -m ripresa replay` (docs/design/versioning.md, section 2.4, "Replay"):
+// The offline replay, `python -m durabo replay` (docs/design/versioning.md, section 2.4, "Replay"):
 // histories a worker recorded under the old code (e2e/workers/python/versioning.py, deploy "old"),
 // exported in format 1 (export_histories.py, the engine's export_page in one REPEATABLE READ READ ONLY
-// transaction), replayed by the new code with no engine connection (RIPRESA_DSN points nowhere). Each
+// transaction), replayed by the new code with no engine connection (DURABO_DSN points nowhere). Each
 // status of the report, the end line's counts checked (a task whose lines don't match is skipped),
 // --task, --fail-on, --workers, --json and the text form, and the exit statuses.
 
@@ -24,9 +24,9 @@ async function settled(db: TestDb, id: string, state: string): Promise<void> {
 
 test.describe('python sdk: the offline replay (E11)', () => {
   test('each status of the report against exported histories, with no engine connection', { timeout: 180_000 }, async ({ db, python }) => {
-    const dir = mkdtempSync(join(tmpdir(), 'ripresa-replay-'));
+    const dir = mkdtempSync(join(tmpdir(), 'durabo-replay-'));
     try {
-      const worker = await python.spawn('versioning.py', ['worker', 'old'], { name: 'deploy-old', ready: /ripresa\.worker: worker \S+ started/ });
+      const worker = await python.spawn('versioning.py', ['worker', 'old'], { name: 'deploy-old', ready: /durabo\.worker: worker \S+ started/ });
       const checkout = await enqueue(db, Q, 'checkout', {});
       const reorder = await enqueue(db, Q, 'reorder', {});
       const boom = await enqueue(db, Q, 'boom', {});
@@ -44,7 +44,7 @@ test.describe('python sdk: the offline replay (E11)', () => {
 
       const replay = async (args: string[], name: string): Promise<{ code: number | null; lines: Line[]; out: string }> => {
         const done = await python.run('replay_cli.py', ['--app', 'versioning:app', ...args], {
-          name, env: { RIPRESA_DSN: NOWHERE, FX_URL: NOWHERE, RIPRESA_E2E_DEPLOY: 'new' },
+          name, env: { DURABO_DSN: NOWHERE, FX_URL: NOWHERE, DURABO_E2E_DEPLOY: 'new' },
         });
         const out = done.stdout.trim();
         const lines = args.includes('--json') ? out.split('\n').map((l) => JSON.parse(l) as Line) : [];

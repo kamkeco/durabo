@@ -22,7 +22,7 @@ interface Ran {
 
 /** Runs a program to its end, with this Node first on PATH (the npm package's `node`). */
 function run(file: string, args: readonly string[], options: { cwd?: string; env?: Record<string, string | undefined> } = {}): Promise<Ran> {
-  const env: Record<string, string | undefined> = { ...process.env, PATH: `${dirname(process.execPath)}${delimiter}${process.env.PATH ?? ''}`, RIPRESA_URL: undefined, ...options.env };
+  const env: Record<string, string | undefined> = { ...process.env, PATH: `${dirname(process.execPath)}${delimiter}${process.env.PATH ?? ''}`, DURABO_URL: undefined, ...options.env };
   return new Promise((resolve) => {
     execFile(file, [...args], { cwd: options.cwd, env, timeout: 300_000, maxBuffer: 16 << 20 }, (error, stdout, stderr) => {
       const code = error === null ? 0 : typeof error.code === 'number' ? error.code : -1;
@@ -32,7 +32,7 @@ function run(file: string, args: readonly string[], options: { cwd?: string; env
 }
 
 const DOCKERFILE = join(CLI_DIR, 'Dockerfile');
-const HEAVY = process.env.RIPRESA_E2E_HEAVY === '1';
+const HEAVY = process.env.DURABO_E2E_HEAVY === '1';
 
 test('CLI slice 7, item 2: the image holds the single executable alone on a distroless base, both bases pinned by digest, no Node or shell at run time', async () => {
   const text = readFileSync(DOCKERFILE, 'utf8');
@@ -41,8 +41,8 @@ test('CLI slice 7, item 2: the image holds the single executable alone on a dist
   for (const from of froms) expect(from).toMatch(/@sha256:[0-9a-f]{64}$/);
   expect(froms[1]).toMatch(/^gcr\.io\/distroless\/cc-debian\d+:nonroot@/);
   const runtime = text.slice(text.lastIndexOf('\nFROM '));
-  expect(runtime).toContain('COPY --from=build /src/cli/dist/ripresa /usr/local/bin/ripresa');
-  expect(runtime).toMatch(/^ENTRYPOINT \["\/usr\/local\/bin\/ripresa"\]$/m);
+  expect(runtime).toContain('COPY --from=build /src/cli/dist/durabo /usr/local/bin/durabo');
+  expect(runtime).toMatch(/^ENTRYPOINT \["\/usr\/local\/bin\/durabo"\]$/m);
   expect(runtime).not.toMatch(/^(RUN|USER)\b/m);
   expect(runtime).not.toMatch(/node(?!:)|tini/i);
   expect(readFileSync(join(CLI_DIR, 'Dockerfile.dockerignore'), 'utf8')).toMatch(/^!scripts\/build-cli\.sh$/m);
@@ -53,12 +53,12 @@ async function dockerReady(): Promise<boolean> {
   return (await run('docker', ['info', '--format', '{{.ServerVersion}}'])).code === 0;
 }
 
-test('CLI slice 7, item 2 (heavy): the image built from the checkout runs version --json, migrate and doctor against the test database', { timeout: 900_000, skip: HEAVY ? false : 'RIPRESA_E2E_HEAVY=1 builds the image' }, async ({ db }) => {
+test('CLI slice 7, item 2 (heavy): the image built from the checkout runs version --json, migrate and doctor against the test database', { timeout: 900_000, skip: HEAVY ? false : 'DURABO_E2E_HEAVY=1 builds the image' }, async ({ db }) => {
   if (!(await dockerReady())) {
     expect(process.env.CI, 'CI runs this test where Docker is available').toBeUndefined();
     return;
   }
-  const tag = `ripresa-cli:e2e-${process.pid}-${Date.now()}`;
+  const tag = `durabo-cli:e2e-${process.pid}-${Date.now()}`;
   try {
     const built = await run('docker', ['build', '-q', '-f', DOCKERFILE, '-t', tag, join(CLI_DIR, '..')]);
     expect(built.code, built.stderr).toBe(0);
@@ -67,7 +67,7 @@ test('CLI slice 7, item 2 (heavy): the image built from the checkout runs versio
     const url = new URL(db.directUrl);
     const desktop = process.platform === 'darwin';
     if (desktop && (url.hostname === '127.0.0.1' || url.hostname === 'localhost')) url.hostname = 'host.docker.internal';
-    const smoke = await run(SMOKE, ['image', tag], { env: { RIPRESA_URL: url.toString(), RIPRESA_DOCKER_RUN_ARGS: desktop ? '' : '--network host' } });
+    const smoke = await run(SMOKE, ['image', tag], { env: { DURABO_URL: url.toString(), DURABO_DOCKER_RUN_ARGS: desktop ? '' : '--network host' } });
     expect(smoke.code, smoke.stdout + smoke.stderr).toBe(0);
     expect(smoke.stdout).toContain('image: migrate and doctor passed');
   } finally {
@@ -88,13 +88,13 @@ test('CLI slice 7, item 4: the release dry run builds every CLI package (a wheel
     return workflow.slice(start, next < 0 ? undefined : start + 1 + next);
   };
   const packages = job('packages');
-  expect(packages).toContain('cli/packaging/smoke.sh npm dist/npm/ripresa-cli-*.tgz');
-  expect(packages).toContain('cli/packaging/smoke.sh wheel dist/wheels/ripresa_cli-*-manylinux_2_28_x86_64.whl');
-  expect(packages).toContain('output-file: dist/sbom/ripresa-cli.spdx.json');
+  expect(packages).toContain('cli/packaging/smoke.sh npm dist/npm/durabo-cli-*.tgz');
+  expect(packages).toContain('cli/packaging/smoke.sh wheel dist/wheels/durabo_cli-*-manylinux_2_28_x86_64.whl');
+  expect(packages).toContain('output-file: dist/sbom/durabo-cli.spdx.json');
   const image = job('cli-image');
   expect(image.match(/file: (build|rebuild)\/cli\/Dockerfile/g)).toHaveLength(3);
   expect(image).toContain('oci-image-digests.sh');
-  expect(image).toContain('smoke.sh image ripresa-cli:dry-run');
+  expect(image).toContain('smoke.sh image durabo-cli:dry-run');
   expect(image).not.toMatch(/push: true/);
   const wheels = job('cli-wheels');
   // linux x86_64 from the packages job (ubuntu-24.04), the other platforms each on its own runner.
@@ -120,12 +120,12 @@ const sha = (text: string): string => createHash('sha256').update(text).digest('
 
 /** As the packages job leaves its artifact after the SBOMs' step, and an image artifact whose list marks its file binary. */
 const ARTIFACTS: Record<string, string> = {
-  'release-dry-run/wheels/x.whl': 'wheel', 'release-dry-run/npm/y.tgz': 'tarball', 'release-dry-run/sbom/ripresa-cli.spdx.json': '{"spdxVersion": "SPDX-2.3"}',
-  'release-dry-run-cli-image/ripresa-cli.oci.tar': 'image',
+  'release-dry-run/wheels/x.whl': 'wheel', 'release-dry-run/npm/y.tgz': 'tarball', 'release-dry-run/sbom/durabo-cli.spdx.json': '{"spdxVersion": "SPDX-2.3"}',
+  'release-dry-run-cli-image/durabo-cli.oci.tar': 'image',
 };
 const LISTS: Record<string, string> = {
-  'release-dry-run/SHA256SUMS': `${sha('wheel')}  wheels/x.whl\n${sha('tarball')}  npm/y.tgz\n${sha(ARTIFACTS['release-dry-run/sbom/ripresa-cli.spdx.json'] ?? '')}  sbom/ripresa-cli.spdx.json\n`,
-  'release-dry-run-cli-image/SHA256SUMS': `${sha('image')} *ripresa-cli.oci.tar\n`,
+  'release-dry-run/SHA256SUMS': `${sha('wheel')}  wheels/x.whl\n${sha('tarball')}  npm/y.tgz\n${sha(ARTIFACTS['release-dry-run/sbom/durabo-cli.spdx.json'] ?? '')}  sbom/durabo-cli.spdx.json\n`,
+  'release-dry-run-cli-image/SHA256SUMS': `${sha('image')} *durabo-cli.oci.tar\n`,
 };
 
 /** Runs collect-checksums.sh on the artifacts above, changed by `change` in their directory first. */
@@ -144,10 +144,10 @@ test('CLI slice 8b, item 1 (CLI Astra review 6, B1): the inventory holds exactly
   const collected = await collect();
   expect(collected.code, collected.stderr).toBe(0);
   expect(collected.stdout).toBe([
-    'release-dry-run/npm/y.tgz', 'release-dry-run/sbom/ripresa-cli.spdx.json', 'release-dry-run/wheels/x.whl', 'release-dry-run-cli-image/ripresa-cli.oci.tar',
+    'release-dry-run/npm/y.tgz', 'release-dry-run/sbom/durabo-cli.spdx.json', 'release-dry-run/wheels/x.whl', 'release-dry-run-cli-image/durabo-cli.oci.tar',
   ].map((name) => `${sha(ARTIFACTS[name] ?? '')}  ${name}\n`).join(''));
   // A leading "./" in the list names the same file.
-  const dotted = await collect((dir) => writeFileSync(join(dir, 'release-dry-run-cli-image', 'SHA256SUMS'), `${sha('image')}  ./ripresa-cli.oci.tar\n`));
+  const dotted = await collect((dir) => writeFileSync(join(dir, 'release-dry-run-cli-image', 'SHA256SUMS'), `${sha('image')}  ./durabo-cli.oci.tar\n`));
   expect(dotted.stdout, dotted.stderr).toBe(collected.stdout);
 
   const list = 'release-dry-run/SHA256SUMS';
@@ -159,7 +159,7 @@ test('CLI slice 8b, item 1 (CLI Astra review 6, B1): the inventory holds exactly
     "release-dry-run/wheels/x.whl is listed in its job's SHA256SUMS but isn't there": (dir) => rmSync(join(dir, 'release-dry-run', 'wheels', 'x.whl')),
     "release-dry-run/npm/y.tgz is listed twice in its job's SHA256SUMS": (dir) => append(dir, `${sha('tarball')} *npm/y.tgz`),
     'release-dry-run/SHA256SUMS lists an unsafe name, /etc/passwd': (dir) => append(dir, `${sha('x')}  /etc/passwd`),
-    'release-dry-run/SHA256SUMS lists an unsafe name, ../release-dry-run-cli-image/ripresa-cli.oci.tar': (dir) => append(dir, `${sha('image')}  ../release-dry-run-cli-image/ripresa-cli.oci.tar`),
+    'release-dry-run/SHA256SUMS lists an unsafe name, ../release-dry-run-cli-image/durabo-cli.oci.tar': (dir) => append(dir, `${sha('image')}  ../release-dry-run-cli-image/durabo-cli.oci.tar`),
     'release-dry-run/SHA256SUMS lists an unsafe name, npm/../npm/y.tgz': (dir) => append(dir, `${sha('tarball')}  npm/../npm/y.tgz`),
     "release-dry-run/link.tgz isn't a regular file (a symlink, say)": (dir) => symlinkSync('npm/y.tgz', join(dir, 'release-dry-run', 'link.tgz')),
     "release-dry-run-elsewhere isn't an artifact's directory": (dir) => symlinkSync('release-dry-run', join(dir, 'release-dry-run-elsewhere')),
@@ -181,7 +181,7 @@ test('CLI slice 7, item 5: docs/cli.md\'s Installing section gives the three way
   // CLI slice 8, item 2 (CLI Astra review 5, S2): Node 24's macOS floor, 13.5, which the wheel's tag can't say.
   expect(section.replace(/\s+/g, ' ')).toContain('macOS 13.5 or later on arm64 and x86_64');
   expect(readFileSync(WHEEL, 'utf8')).toContain('its macOS builds macOS 13.5');
-  for (const command of ['npm install --global ripresa-cli@<version>', 'pip install ripresa-cli==<version>', 'cli/packaging/build.sh <out>', 'docker build -f cli/Dockerfile -t ripresa-cli .']) expect(section).toContain(command);
+  for (const command of ['npm install --global durabo-cli@<version>', 'pip install durabo-cli==<version>', 'cli/packaging/build.sh <out>', 'docker build -f cli/Dockerfile -t durabo-cli .']) expect(section).toContain(command);
   const fences = [...section.matchAll(/^ *```(.*)$/gm)].map((m) => m[1] ?? '');
   const openings = fences.filter((_, i) => i % 2 === 0);
   expect(openings.length).toBeGreaterThanOrEqual(5);
@@ -190,14 +190,14 @@ test('CLI slice 7, item 5: docs/cli.md\'s Installing section gives the three way
 
 
 
-test('CLI slice 7, item 3: the wheel carries the executable as its ripresa script, twice identically, beside the SDK\'s ripresa package, and installed into a virtualenv it runs version, migrate and doctor', { timeout: 300_000 }, async ({ db }) => {
+test('CLI slice 7, item 3: the wheel carries the executable as its durabo script, twice identically, beside the SDK\'s durabo package, and installed into a virtualenv it runs version, migrate and doctor', { timeout: 300_000 }, async ({ db }) => {
   const bundle = await cliBundle();
   await withTemp(async (dir) => {
     // The single executable when the run has one (CI's CLI job), else a stand-in that runs the
     // bundle with this Node: the wheel carries whichever it's given, byte for byte.
-    let exe = process.env.RIPRESA_CLI_BIN ?? '';
+    let exe = process.env.DURABO_CLI_BIN ?? '';
     if (exe === '') {
-      exe = join(dir, 'ripresa');
+      exe = join(dir, 'durabo');
       writeFileSync(exe, `#!/bin/sh\nexec '${process.execPath}' '${bundle}' "$@"\n`, { mode: 0o755 });
     }
     const wheels: string[] = [];
@@ -206,7 +206,7 @@ test('CLI slice 7, item 3: the wheel carries the executable as its ripresa scrip
       expect(built.code, built.stderr).toBe(0);
       wheels.push(built.stdout.trim());
     }
-    expect(wheels[0]).toMatch(/\/ripresa_cli-\d+\.\d+\.\d+-py3-none-(manylinux_2_28_(x86_64|aarch64)|macosx_13_0_(arm64|x86_64))\.whl$/);
+    expect(wheels[0]).toMatch(/\/durabo_cli-\d+\.\d+\.\d+-py3-none-(manylinux_2_28_(x86_64|aarch64)|macosx_13_0_(arm64|x86_64))\.whl$/);
     expect(sha256(wheels[1] ?? '')).toBe(sha256(wheels[0] ?? ''));
 
     const listed = await run('python3', ['-c', 'import sys, zipfile; z = zipfile.ZipFile(sys.argv[1]); [print(i.filename, oct(i.external_attr >> 16)) for i in z.infolist()]', wheels[0] ?? '']);
@@ -214,14 +214,14 @@ test('CLI slice 7, item 3: the wheel carries the executable as its ripresa scrip
     const entries = listed.stdout.trim().split('\n').map((line) => line.split(' '));
     const names = entries.map(([name]) => name);
     // Nothing of the SDK's import package: the two distributions share no file.
-    expect(names.filter((n) => n?.startsWith('ripresa/'))).toEqual([]);
-    expect(entries.filter(([n]) => /^ripresa_cli-[^/]+\.data\/scripts\/ripresa$/.test(n ?? '')).map(([, mode]) => mode)).toEqual(['0o100755']);
-    expect(names).toEqual(expect.arrayContaining(['ripresa_cli/__init__.py', 'ripresa_cli/__main__.py']));
+    expect(names.filter((n) => n?.startsWith('durabo/'))).toEqual([]);
+    expect(entries.filter(([n]) => /^durabo_cli-[^/]+\.data\/scripts\/durabo$/.test(n ?? '')).map(([, mode]) => mode)).toEqual(['0o100755']);
+    expect(names).toEqual(expect.arrayContaining(['durabo_cli/__init__.py', 'durabo_cli/__main__.py']));
     expect(names.at(-1)).toMatch(/\.dist-info\/RECORD$/);
-    // The SDK installs no script of its own, so the CLI's `ripresa` script is the only one.
+    // The SDK installs no script of its own, so the CLI's `durabo` script is the only one.
     expect(readFileSync(join(CLI_DIR, '..', 'sdk', 'python', 'pyproject.toml'), 'utf8')).not.toMatch(/^\[project\.(scripts|gui-scripts)\]/m);
 
-    const smoke = await run(SMOKE, ['wheel', wheels[0] ?? ''], { env: { RIPRESA_URL: db.directUrl } });
+    const smoke = await run(SMOKE, ['wheel', wheels[0] ?? ''], { env: { DURABO_URL: db.directUrl } });
     expect(smoke.code, smoke.stdout + smoke.stderr).toBe(0);
     expect(smoke.stdout).toMatch(/^wheel: \{ "cli": "\d+\.\d+\.\d+", "protocol": 1, .*"engine_sources": "[0-9a-f]+"/m);
     expect(smoke.stdout).toContain('wheel: migrate and doctor passed');
@@ -231,7 +231,7 @@ test('CLI slice 7, item 3: the wheel carries the executable as its ripresa scrip
 
 
 async function withTemp<T>(fn: (dir: string) => Promise<T>): Promise<T> {
-  const dir = mkdtempSync(join(tmpdir(), 'ripresa-packages-'));
+  const dir = mkdtempSync(join(tmpdir(), 'durabo-packages-'));
   try {
     return await fn(dir);
   } finally {
@@ -251,19 +251,19 @@ test('CLI slice 7, item 1: the npm package packs the bundle as its bin with the 
       const packed = await run('npm', ['pack', '--silent', '--json', '--pack-destination', dest], { cwd: CLI_DIR, env: { npm_config_dry_run: undefined } });
       expect(packed.code, packed.stderr).toBe(0);
       const [info] = JSON.parse(packed.stdout) as { filename: string; files: { path: string; mode: number }[] }[];
-      expect(info?.files.map((f) => f.path).sort()).toEqual(['LICENSE', 'NOTICE', 'README.md', 'dist/ripresa.cjs', 'package.json']);
-      expect(info?.files.find((f) => f.path === 'dist/ripresa.cjs')?.mode).toBe(0o755);
+      expect(info?.files.map((f) => f.path).sort()).toEqual(['LICENSE', 'NOTICE', 'README.md', 'dist/durabo.cjs', 'package.json']);
+      expect(info?.files.find((f) => f.path === 'dist/durabo.cjs')?.mode).toBe(0o755);
       expect(readdirSync(dest)).toEqual([info?.filename]);
       packs.push(join(dest, info?.filename ?? ''));
     }
     expect(sha256(packs[1] ?? '')).toBe(sha256(packs[0] ?? ''));
     const manifest = JSON.parse(readFileSync(join(CLI_DIR, 'package.json'), 'utf8')) as { bin: Record<string, string>; private?: boolean; dependencies?: object };
-    expect(manifest.bin).toEqual({ ripresa: 'dist/ripresa.cjs' });
+    expect(manifest.bin).toEqual({ durabo: 'dist/durabo.cjs' });
     // The bundle carries everything it runs: nothing for npm to fetch, and no publishing by accident.
     expect(manifest.dependencies).toBeUndefined();
     expect(manifest.private).toBe(true);
 
-    const smoke = await run(SMOKE, ['npm', packs[0] ?? ''], { env: { RIPRESA_URL: db.directUrl } });
+    const smoke = await run(SMOKE, ['npm', packs[0] ?? ''], { env: { DURABO_URL: db.directUrl } });
     expect(smoke.code, smoke.stdout + smoke.stderr).toBe(0);
     expect(smoke.stdout).toMatch(/^npm: \{ "cli": "\d+\.\d+\.\d+", "protocol": 1, .*"engine_sources": "[0-9a-f]+"/m);
     expect(smoke.stdout).toContain('npm: migrate and doctor passed');

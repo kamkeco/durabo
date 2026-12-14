@@ -1,4 +1,4 @@
-// The lifetime of a scratch directory /tmp/ripresa-scratch-* (scratch-postgres.ts), E11 engine
+// The lifetime of a scratch directory /tmp/durabo-scratch-* (scratch-postgres.ts), E11 engine
 // round 1g. Nothing here asks whether a pid, or a directory, still belongs to its owner (round 1f's
 // owner record and `ps` start times could be wrong, and `pg_ctl stop` signals whatever pid a stale
 // postmaster.pid names): liveness is a socket, and only a parent signals, only its own children.
@@ -31,7 +31,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 
 export const SCRATCH_ROOT = '/tmp';
-export const SCRATCH_PREFIX = 'ripresa-scratch-';
+export const SCRATCH_PREFIX = 'durabo-scratch-';
 /** The guardian's socket, in its directory. */
 export const SOCKET_FILE = 'guardian.sock';
 /** The guardian's pid, written by the owner for tests: nothing reads it to signal. */

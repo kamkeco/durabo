@@ -21,9 +21,9 @@ const CAPS = [
 // What the current transaction has written so far, triggers included, less the metric deltas,
 // which rule (f) doesn't count (contract section 8; one append a transition, E18).
 const WRITTEN_SQL = `select coalesce(sum(n_tup_ins + n_tup_upd + n_tup_del), 0)::int as n
-  from pg_stat_xact_user_tables where schemaname = 'ripresa' and relname <> 'metric_deltas'`;
+  from pg_stat_xact_user_tables where schemaname = 'durabo' and relname <> 'metric_deltas'`;
 // One call of a job whose budget is spent from the start: it runs one batch, then stops.
-const ONE_BATCH = (job: string) => `select ripresa.tick_${job}(ripresa.now(), clock_timestamp(), 40) as r`;
+const ONE_BATCH = (job: string) => `select durabo.tick_${job}(durabo.now(), clock_timestamp(), 40) as r`;
 type Job = { r: Record<string, number> };
 
 /** Runs sql in its own transaction on e; returns its rows and how many rows the transaction wrote. */
@@ -46,7 +46,7 @@ async function measured(e: Engine, sql: string): Promise<{ r: Record<string, num
 async function spawnMany(e: Engine, p: Claimed, n: number, options: Record<string, unknown>): Promise<string[]> {
   const rows = await e.query<{ id: string }>(
     `select s.child_id as id from generate_series(0, $4 - 1) as g,
-       lateral ripresa_v1.spawn($1, $2, $3, g, 'spawn-' || g, 'child', '{}', $5) as s`,
+       lateral durabo_v1.spawn($1, $2, $3, g, 'spawn-' || g, 'child', '{}', $5) as s`,
     [p.task_id, p.epoch, p.lease_token, n, JSON.stringify(options)],
   );
   return rows.map((r) => r.id);
@@ -66,7 +66,7 @@ test.describe("tick's running and deadlines jobs admit a batch by the rows it wr
     expect(kids).toHaveLength(250);
     const waiting = await e.query<{ status: string }>(
       `select r.status from unnest($1::uuid[], $2::bigint[], $3::uuid[]) as c(t, e, l),
-         lateral ripresa_v1.receive(c.t, c.e, c.l, 0, 'r', 't', null) as r`,
+         lateral durabo_v1.receive(c.t, c.e, c.l, 0, 'r', 't', null) as r`,
       leases(kids),
     );
     expect(new Set(waiting.map((w) => w.status))).toEqual(new Set(['waiting']));
@@ -86,7 +86,7 @@ test.describe("tick's running and deadlines jobs admit a batch by the rows it wr
       { failed: 71, written: 497 },
       { failed: 37, written: 259 },
     ]);
-    expect(await e.one("select count(*)::int as n from ripresa.finished where state = 'failed' and not history_pending")).toEqual({ n: 250 });
+    expect(await e.one("select count(*)::int as n from durabo.finished where state = 'failed' and not history_pending")).toEqual({ n: 250 });
   });
 
   test('deadlines: a failure whose history would take the batch past 500 rows keeps it pending, and moves that fit are reserved before they are written', async ({ db }) => {
@@ -100,11 +100,11 @@ test.describe("tick's running and deadlines jobs admit a batch by the rows it wr
       const c = await e.claimOne('h', { caps: CAPS, leaseMs: 60_000 });
       expect(c.task_id).toBe(id);
       await e.query(
-        `insert into ripresa.checkpoints (task_id, seq, kind, name, value, epoch, created_at)
-         select $1, g, 'step', 's', '{"outcome": "value", "value": 1}', $2, ripresa.now() from generate_series(0, $3::int - 1) as g`,
+        `insert into durabo.checkpoints (task_id, seq, kind, name, value, epoch, created_at)
+         select $1, g, 'step', 's', '{"outcome": "value", "value": 1}', $2, durabo.now() from generate_series(0, $3::int - 1) as g`,
         [id, c.epoch, n],
       );
-      expect((await e.one<{ status: string }>(`select (ripresa_v1.receive($1, $2, $3, $4, 'r', 't', null)).status`, [id, c.epoch, c.lease_token, n])).status).toBe('waiting');
+      expect((await e.one<{ status: string }>(`select (durabo_v1.receive($1, $2, $3, $4, 'r', 't', null)).status`, [id, c.epoch, c.lease_token, n])).status).toBe('waiting');
       ids.push(id);
     }
     const [a, b, c] = ids as [string, string, string];
@@ -119,7 +119,7 @@ test.describe("tick's running and deadlines jobs admit a batch by the rows it wr
     expect({ failed: second.r.failed, written: second.written }).toEqual({ failed: 1, written: 406 });
     expect(await place(e, a)).toEqual({ place: 'bucket', state: 'failed', pending: true });
     expect(await history(e, a)).toMatchObject({ attempts: { live: 1, finished: 0 }, checkpoints: { live: 300, finished: 0 } });
-    expect(await e.one('select bucket > 0 as b from ripresa.history_moves where task_id = $1', [a])).toEqual({ b: true });
+    expect(await e.one('select bucket > 0 as b from durabo.history_moves where task_id = $1', [a])).toEqual({ b: true });
     for (const [id, n] of [[b, 100], [c, 200]] as const) {
       expect(await place(e, id)).toEqual({ place: 'bucket', state: 'failed', pending: false });
       expect(await history(e, id)).toMatchObject({ attempts: { live: 0, finished: 1 }, checkpoints: { live: 0, finished: n } });
@@ -138,7 +138,7 @@ test.describe("tick's running and deadlines jobs admit a batch by the rows it wr
     const claimed = await e.claim('kids', { caps: CAPS, limit: 600, leaseMs: 1_000 });
     expect(claimed).toHaveLength(600);
     const [last, ...done] = claimed;
-    await e.query(`select ripresa_v1.complete(c.t, c.e, c.l, '1') from unnest($1::uuid[], $2::bigint[], $3::uuid[]) as c(t, e, l)`, leases(done));
+    await e.query(`select durabo_v1.complete(c.t, c.e, c.l, '1') from unnest($1::uuid[], $2::bigint[], $3::uuid[]) as c(t, e, l)`, leases(done));
     // And an unrelated task whose lease expires too: three rows (the task, its lease, its attempt).
     await e.enqueue('other', 'job', {});
     await e.claimOne('other', { caps: CAPS, leaseMs: 1_000 });
@@ -156,6 +156,6 @@ test.describe("tick's running and deadlines jobs admit a batch by the rows it wr
     expect((await e.task(last!.task_id)).state).toBe('failed');
     expect(await place(e, last!.task_id)).toEqual({ place: 'bucket', state: 'failed', pending: true });
     expect(await history(e, last!.task_id)).toMatchObject({ attempts: { live: 1, finished: 0 } });
-    expect((await e.one<{ n: number }>('select count(*)::int as n from ripresa.wait_results where task_id = $1', [p.task_id])).n).toBe(600);
+    expect((await e.one<{ n: number }>('select count(*)::int as n from durabo.wait_results where task_id = $1', [p.task_id])).n).toBe(600);
   });
 });

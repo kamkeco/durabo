@@ -9,7 +9,7 @@ const WORKER = ['--queues', 'flow', '--lease', '10000', '--poll', '100'];
 const EXPIRING = ['--queues', 'flow', '--lease', '4000', '--poll', '100'];
 
 async function history(db: TestDb, id: string): Promise<unknown[]> {
-  const rows = await db.query<{ seq: number; name: string; value: Record<string, unknown> }>('select seq, name, value from ripresa_v1.checkpoints($1) order by seq', [id]);
+  const rows = await db.query<{ seq: number; name: string; value: Record<string, unknown> }>('select seq, name, value from durabo_v1.checkpoints($1) order by seq', [id]);
   return rows.map((c) => [c.seq, c.name, Object.keys(c.value)]);
 }
 
@@ -22,7 +22,7 @@ test.describe('typescript sdk: outcomes', () => {
     expect(await history(db, id)).toEqual([[0, 'a', ['error']]]); // re-review R3-2: was empty
 
     // Resumed, the replay throws the step's failure again instead of running the step.
-    expect((await db.one<{ s: string }>('select ripresa_v1.resume($1) as s', [id])).s).toBe('resumed');
+    expect((await db.one<{ s: string }>('select durabo_v1.resume($1) as s', [id])).s).toBe('resumed');
     await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('succeeded');
     expect(await fxSummary(fx, id)).toEqual({ 'a/done@1': 1 });
   });
@@ -30,15 +30,15 @@ test.describe('typescript sdk: outcomes', () => {
   test("a task whose survived step failures can't be checkpointed isn't released at shutdown: its lease runs out", { timeout: 60_000 }, async ({ db, fx, typescript }) => {
     // put_checkpoint fails once, with an internal error, when it records a step failure.
     await db.query('create sequence public.injected_flush_failures');
-    await db.query('alter function ripresa_v1.put_checkpoint(uuid, bigint, uuid, int, text, text, jsonb) rename to put_checkpoint_unwrapped');
+    await db.query('alter function durabo_v1.put_checkpoint(uuid, bigint, uuid, int, text, text, jsonb) rename to put_checkpoint_unwrapped');
     await db.query(`
-      create function ripresa_v1.put_checkpoint(p_task_id uuid, p_epoch bigint, p_lease_token uuid, p_seq int, p_kind text, p_name text, p_value jsonb)
-      returns table (status text, value jsonb) language plpgsql security definer set search_path = pg_catalog, ripresa, pg_temp as $$
+      create function durabo_v1.put_checkpoint(p_task_id uuid, p_epoch bigint, p_lease_token uuid, p_seq int, p_kind text, p_name text, p_value jsonb)
+      returns table (status text, value jsonb) language plpgsql security definer set search_path = pg_catalog, durabo, pg_temp as $$
       begin
         if p_value ? 'error' and nextval('public.injected_flush_failures') = 1 then
           raise exception 'injected failed checkpoint flush' using errcode = 'XX000';
         end if;
-        return query select * from ripresa_v1.put_checkpoint_unwrapped(p_task_id, p_epoch, p_lease_token, p_seq, p_kind, p_name, p_value);
+        return query select * from durabo_v1.put_checkpoint_unwrapped(p_task_id, p_epoch, p_lease_token, p_seq, p_kind, p_name, p_value);
       end $$`);
     const a = await typescript.worker([...EXPIRING, '--grace', '0'], { name: 'ts-stopping' });
     const id = await enqueue(db, 'flow', 'survive_then_fail', { wait: true });
@@ -63,7 +63,7 @@ test.describe('typescript sdk: outcomes', () => {
 
     expect(await taskRow(db, id)).toMatchObject({ result: 'bg' });
     expect(await fxSummary(fx, id)).toEqual({ 'bg/start@1': 1 });
-    const rows = await db.query<{ seq: number; name: string; value: unknown; created_at: Date }>('select seq, name, value, created_at from ripresa_test.checkpoints where task_id = $1 order by seq', [id]);
+    const rows = await db.query<{ seq: number; name: string; value: unknown; created_at: Date }>('select seq, name, value, created_at from durabo_test.checkpoints where task_id = $1 order by seq', [id]);
     expect(rows.map((c) => [c.seq, c.name, c.value])).toEqual([[0, 'bg', { ok: 'bg' }], [1, 'sleep', rows[1]?.value]]);
     expect((rows[0]?.created_at as Date).getTime()).toBeLessThanOrEqual((rows[1]?.created_at as Date).getTime());
     expect(await attempts(db, id)).toEqual([{ epoch: 1, outcome: 'suspended' }, { epoch: 2, outcome: 'succeeded' }]);
@@ -88,7 +88,7 @@ test.describe('typescript sdk: outcomes', () => {
     const id = await enqueue(db, 'flow', 'race_stuck', {});
     await expect.poll(() => taskState(db, id), { timeout: 15_000 }).toBe('succeeded');
     expect((await taskRow(db, id)).result).toMatch(/^ValueProfileError: ctx\.race calls\[0\]: is a sleep/);
-    expect((await history(db, id)).filter((c) => (c as unknown[])[1] === 'ripresa:race')).toEqual([]);
+    expect((await history(db, id)).filter((c) => (c as unknown[])[1] === 'durabo:race')).toEqual([]);
   });
 
   test("errors the SDK makes are stored with the shared snake_case types, and replay as the SDK's classes", { timeout: 60_000 }, async ({ db, fx, typescript }) => {
@@ -97,7 +97,7 @@ test.describe('typescript sdk: outcomes', () => {
     await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('failed');
 
     // STATUS, SDK round 3: step_timeout in the step's record, value_profile as the task's error.
-    const record = (await db.one<{ value: { error: Record<string, unknown> } }>('select value from ripresa_v1.checkpoints($1) where seq = 0', [id])).value.error;
+    const record = (await db.one<{ value: { error: Record<string, unknown> } }>('select value from durabo_v1.checkpoints($1) where seq = 0', [id])).value.error;
     expect(record).toMatchObject({ type: 'step_timeout', class: 'StepTimeoutError', message: 'step attempt timed out after 50 ms' });
     expect((await taskRow(db, id)).error).toMatchObject({
       type: 'value_profile', message: expect.stringMatching(/^ctx\.race: takes a non-empty array/),

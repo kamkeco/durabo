@@ -27,13 +27,13 @@ try {
     let got = 0;
     for (const q of queues) {
       const { rows } = await db.query<{ task_id: string; epoch: string; lease_token: string }>(
-        'select task_id, epoch, lease_token from ripresa_v1.claim($1, $2, $3, $4, 600000) where task_id is not null',
+        'select task_id, epoch, lease_token from durabo_v1.claim($1, $2, $3, $4, 600000) where task_id is not null',
         [WORKER, q, CAPS, batch]);
       if (rows.length === 0) continue;
       got += rows.length;
       await db.query(
         `select count(*) from unnest($1::uuid[], $2::bigint[], $3::uuid[]) as c (id, epoch, token),
-           lateral ripresa_v1.complete(c.id, c.epoch, c.token, 'null'::jsonb) as s`,
+           lateral durabo_v1.complete(c.id, c.epoch, c.token, 'null'::jsonb) as s`,
         [rows.map((r) => r.task_id), rows.map((r) => r.epoch), rows.map((r) => r.lease_token)]);
     }
     if (got === 0) await new Promise((r) => setTimeout(r, 2 + Math.random() * 8));

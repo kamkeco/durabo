@@ -1,6 +1,6 @@
 # ADR 0009 · Migrations: the engine decides, a thin client executes
 
-**Status:** accepted (the coordinator, after the E17 design review), built in `sql/ripresa/970`–`974` · **Date:** 2026-10-29, revised 2026-10-30 · **Epic:** E17 · **Contract:** "Upgrades and history (E17)" · **Model:** `specs/MigrationLoop.tla`
+**Status:** accepted (the coordinator, after the E17 design review), built in `sql/durabo/970`–`974` · **Date:** 2026-10-29, revised 2026-10-30 · **Epic:** E17 · **Contract:** "Upgrades and history (E17)" · **Model:** `specs/MigrationLoop.tla`
 
 ## Context
 
@@ -20,9 +20,9 @@ upgrade path at all.
   outside any transaction), the lock it takes and its lock budget, its timeout, and for `nontx` a
   postcondition, a cleanup, whether the cleanup undoes or completes the step, and optionally when
   the cleanup is needed (`cleanup_if`), from a fixed vocabulary the engine checks from the catalogs
-  with every name schema-qualified in Ripresa's two schemas.
-- The engine keeps the migrations and their progress in `ripresa.migrations` and
-  `ripresa.migration_steps`, checks every bundle strictly (format 1, no member it doesn't know), and
+  with every name schema-qualified in Durabo's two schemas.
+- The engine keeps the migrations and their progress in `durabo.migrations` and
+  `durabo.migration_steps`, checks every bundle strictly (format 1, no member it doesn't know), and
   requires every migration's checksum: the SHA-256 of the migration without its checksum, as
   `jsonb` text, which covers every member. It hands out one statement at a time with
   `migrate_next()` and never executes SQL text it is given.
@@ -45,7 +45,7 @@ upgrade path at all.
   and a client killed during `DROP INDEX CONCURRENTLY` left a step that rebuilt over the invalid
   index).
 - Only the owner migrates: every `migrate_*` function checks `current_user` against the owner of
-  `ripresa`, and every one that changes something checks that its session holds the lock. Every
+  `durabo`, and every one that changes something checks that its session holds the lock. Every
   migration ends with `migration_finish()`, the install's lock-down, as its last step, which the
   engine requires: PUBLIC revoked, the stored role mapping converged onto the role map, the result
   asserted. Only the owner creates objects in the schemas while a migration runs: `migrate_lock`,
@@ -53,7 +53,7 @@ upgrade path at all.
   either, and conditions count only the owner's objects.
 - No committed step leaves a function callable beyond its roles (Astra's E17 B2): every report
   (`migrate_done`, a batch's `again` included, and `migrate_cleaned`) converges the privileges on
-  Ripresa's objects to the role map and asserts them in the step's own transaction, after taking
+  Durabo's objects to the role map and asserts them in the step's own transaction, after taking
   `configure_grants`' lock within the step's `lock_timeout`. PostgreSQL gives PUBLIC `EXECUTE` on a
   new function and the database-wide default stays the operator's choice (a schema's default
   privileges can't take it away), so without this a function would be callable by every mapped
@@ -83,14 +83,14 @@ upgrade path at all.
 - `protocol_range().max` rises with the migration that adds a protocol version; `min` stays 1 for
   all of 1.x. An SDK picks the highest version both sides support and stops at once, naming both
   ranges, when there is none.
-- 1.x adds functions, options and internals; it never removes or changes what a `ripresa_v1`
+- 1.x adds functions, options and internals; it never removes or changes what a `durabo_v1`
   signature means or returns. Every 1.x migration is a compatible one (contract, "What 1.x may
   change"): new functions and optional option keys; no changed signatures, result columns or
   result types; no new value in a set an SDK decodes strictly; `protocol_range()`'s minimum fixed;
   storage changes that are new tables, nullable or defaulted columns, concurrent indexes, batched
   backfills and declared contractions only; run online under the lock budgets.
 - Expand, then contract a release later (round 9, the coordinator's decision): a 1.x migration may
-  drop a table, column, index or function in `ripresa`, never `ripresa_v1`, when no function of
+  drop a table, column, index or function in `durabo`, never `durabo_v1`, when no function of
   the release before it reads or writes it, as a catalog-only step within its lock budget. The
   release declares each drop in `sql/migrations/contractions.json` (the object, and the release
   that stopped using it), outside the bundle, whose format 1 members are exact; the release build's
@@ -124,7 +124,7 @@ session: a deployment whose migrators log in as different roles ends a stuck one
 Why not prevent it: PostgreSQL has no session-level lock a privilege guards. Advisory locks need
 none, and revoking `pg_advisory_lock` and its kin from PUBLIC takes a superuser and breaks every
 other user of advisory locks in the database. Locks that a privilege does guard (a row or a table
-in `ripresa`) last only as long as a transaction, which a `nontx` step can't run inside, and holding
+in `durabo`) last only as long as a transaction, which a `nontx` step can't run inside, and holding
 one on a second connection would hold a transaction open across every `CREATE INDEX
 CONCURRENTLY`. A key known only to the owner shows in `pg_locks`, which every role reads, while the
 owner holds it. And any role that can connect can stop a migration anyway by holding an old
@@ -146,7 +146,7 @@ the same, to find the session and end it, so the client's job is to make that qu
   for the change: its corrected migration lists the recorded checksum in `replaces`, which its own
   checksum covers, and `migrate_load` accepts it only while the recorded migration isn't applied
   and every step done or started there is the same in the replacement; each replacement leaves a
-  row in `ripresa.migration_replacements`. This ships in format 1 and the 1.0 machinery because a
+  row in `durabo.migration_replacements`. This ships in format 1 and the 1.0 machinery because a
   repair path added later couldn't reach a database stuck behind a broken migration (the machinery
   is upgraded only by migrations, which run in order). An applied migration is never replaced: a
   release fixes it forward with a new migration. No operator edits the records by hand.

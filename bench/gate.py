@@ -35,7 +35,7 @@ Two databases: S with 2,000 ready tasks and L with 100,000, so each has an index
                                  the unfolded deltas (none: the gate folds every delta first)
   metrics_fresh_queue_buffers    the same for one queue
   demand_buffers                 buffers of demand(queue) on L, the autoscalers' read (E18)
-  metric_key_now_buffers         buffers of ripresa.metric_key_now on L, E11's per-key read (E18)
+  metric_key_now_buffers         buffers of durabo.metric_key_now on L, E11's per-key read (E18)
   tick_idle_buffers              buffers of an idle tick on L, the metrics job's idle check included,
                                  every delta folded and the cut published within 10 s
   tick_idle_buffers_growth       that over an idle tick on S
@@ -145,7 +145,7 @@ BURST_TASKS, BURST_CLAIMERS = 1_000, 32
 FOLD_DELTAS, PROMOTED = 1_000, 5_000
 # How far ahead promotion's own tasks fall due: time to fold their enqueues' deltas first.
 PROMOTE_LEAD_S = 20
-LONG_TICK = "select * from ripresa_v1.tick(null, 60000)"
+LONG_TICK = "select * from durabo_v1.tick(null, 60000)"
 
 
 def claim_p50_ratio(conn_s, conn_l, reps: int = 300) -> float:
@@ -162,12 +162,12 @@ def claim_p50_ratio(conn_s, conn_l, reps: int = 300) -> float:
 
 
 def tick_buffers(conn) -> float:
-    return call_buffers(conn, "select * from ripresa_v1.tick(null, 100)", None, rollback=False)
+    return call_buffers(conn, "select * from durabo_v1.tick(null, 100)", None, rollback=False)
 
 
 METRIC_TABLES = (
-    "ripresa.metric_deltas, ripresa.metric_pending, ripresa.metric_key_dir, ripresa.metric_key_cut, "
-    "ripresa.metric_queue_cut, ripresa.metric_published, ripresa.metric_fold"
+    "durabo.metric_deltas, durabo.metric_pending, durabo.metric_key_dir, durabo.metric_key_cut, "
+    "durabo.metric_queue_cut, durabo.metric_published, durabo.metric_fold"
 )
 
 
@@ -176,11 +176,11 @@ def fold_all(conn) -> int:
     published, then vacuums its tables, so that the scrape and the idle tick are measured in the
     steady state: nothing unfolded and no dead entries. Returns the ticks it took."""
     for ticks in range(1, 5001):
-        report = conn.execute("select report from ripresa_v1.tick(null, 1000)").fetchone()[0]
+        report = conn.execute("select report from durabo_v1.tick(null, 1000)").fetchone()[0]
         left = conn.execute(
-            """select f.phase <> 's' or exists (select 1 from ripresa.metric_deltas as d where d.id >= coalesce(
-                 (select pb.low from ripresa.metric_published as pb order by pb.gen desc limit 1), 0))
-               from ripresa.metric_fold as f where f.id"""
+            """select f.phase <> 's' or exists (select 1 from durabo.metric_deltas as d where d.id >= coalesce(
+                 (select pb.low from durabo.metric_published as pb order by pb.gen desc limit 1), 0))
+               from durabo.metric_fold as f where f.id"""
         ).fetchone()[0]
         if not left and not (report.get("metrics") or {}).get("more"):
             conn.execute(f"vacuum (analyze) {METRIC_TABLES}")
@@ -191,8 +191,8 @@ def fold_all(conn) -> int:
 def unfolded_deltas(conn) -> int:
     """Deltas the published round hasn't folded: those from its low mark on."""
     return conn.execute(
-        """select count(*)::int from ripresa.metric_deltas as d where d.id >= coalesce(
-             (select pb.low from ripresa.metric_published as pb order by pb.gen desc limit 1), 0)"""
+        """select count(*)::int from durabo.metric_deltas as d where d.id >= coalesce(
+             (select pb.low from durabo.metric_published as pb order by pb.gen desc limit 1), 0)"""
     ).fetchone()[0]
 
 
@@ -224,7 +224,7 @@ def promote_all(conn, queue: str) -> None:
     """Ticks, committed, until no task of the queue is left scheduled."""
     for _ in range(100):
         if not conn.execute(
-            "select exists (select 1 from ripresa.tasks where queue = %s and state = 'scheduled')", (queue,)
+            "select exists (select 1 from durabo.tasks where queue = %s and state = 'scheduled')", (queue,)
         ).fetchone()[0]:
             return
         conn.execute(LONG_TICK).fetchall()
@@ -238,7 +238,7 @@ def fold_and_promote(url_s: str, s) -> tuple[dict, dict]:
     # Folding alone: exactly FOLD_DELTAS committed deltas, one for each task enqueued (ready, so the
     # tick's other jobs have nothing to do), folded by one tick whose metrics job seals, folds,
     # flushes, applies and publishes. The rest of that tick is an idle tick's, about 0.1 a delta.
-    s.execute("select ripresa_v1.put_queue('fold', '{}')")
+    s.execute("select durabo_v1.put_queue('fold', '{}')")
     fold_all(s)
     enqueue_backlog(url_s, "fold", FOLD_DELTAS)
     if (n := unfolded_deltas(s)) != FOLD_DELTAS:
@@ -250,7 +250,7 @@ def fold_and_promote(url_s: str, s) -> tuple[dict, dict]:
     # Both at once, as round 1c measured them: PROMOTED due tasks and their enqueues' deltas.
     due_at = s.execute("select clock_timestamp() + interval '3 seconds'").fetchone()[0]
     enqueue_backlog(url_s, "sched", PROMOTED, options={"run_at": due_at.isoformat()})
-    s.execute("vacuum (analyze) ripresa.tasks")
+    s.execute("vacuum (analyze) durabo.tasks")
     sleep_until(s, due_at)
     expect_tick(long_tick_report(s), "tick_promote_fold_buffers_per_task", PROMOTED, PROMOTED)
     numbers["tick_promote_fold_buffers_per_task"] = call_buffers(s, LONG_TICK, None, reps=3, warmup=1) / PROMOTED
@@ -264,16 +264,16 @@ def fold_and_promote(url_s: str, s) -> tuple[dict, dict]:
     enqueue_backlog(url_s, "sched_alone", PROMOTED, options={"run_at": due_at.isoformat()})
     fold_all(s)
     waiting, future = s.execute(
-        """select count(*)::int, clock_timestamp() < %s from ripresa.tasks
+        """select count(*)::int, clock_timestamp() < %s from durabo.tasks
            where queue = 'sched_alone' and state = 'scheduled'""",
         (due_at,),
     ).fetchone()
     if waiting != PROMOTED or not future or unfolded_deltas(s) != 0:
         raise RuntimeError("promotion's tasks fell due before their deltas were folded: raise PROMOTE_LEAD_S")
-    s.execute("vacuum (analyze) ripresa.tasks")
+    s.execute("vacuum (analyze) durabo.tasks")
     sleep_until(s, due_at)
     with connect(url_s) as holder, holder.transaction(force_rollback=True):
-        if not holder.execute("select ripresa.tick_lock(80)").fetchone()[0]:
+        if not holder.execute("select durabo.tick_lock(80)").fetchone()[0]:
             raise RuntimeError("couldn't take the metrics job's lock")
         expect_tick(long_tick_report(s), "tick_promote_buffers_per_task", PROMOTED, None)
         numbers["tick_promote_buffers_per_task"] = call_buffers(s, LONG_TICK, None, reps=3, warmup=1) / PROMOTED
@@ -283,18 +283,18 @@ def fold_and_promote(url_s: str, s) -> tuple[dict, dict]:
 def scrape_buffers(conn) -> dict:
     """The counts' reads (E18) on one database, every delta folded."""
     version = conn.execute(
-        "select k.version from ripresa.metric_key_dir as k where k.queue = %s and k.task = 'job'", (claims.QUEUE,)
+        "select k.version from durabo.metric_key_dir as k where k.queue = %s and k.task = 'job'", (claims.QUEUE,)
     ).fetchone()[0]
     return {
-        "metrics_buffers": call_buffers(conn, "select * from ripresa_v1.metrics()", None),
-        "metrics_queue_buffers": call_buffers(conn, "select * from ripresa_v1.metrics(%s)", (claims.QUEUE,)),
-        "metrics_fresh_buffers": call_buffers(conn, "select * from ripresa_v1.metrics(null, true, true)", None),
+        "metrics_buffers": call_buffers(conn, "select * from durabo_v1.metrics()", None),
+        "metrics_queue_buffers": call_buffers(conn, "select * from durabo_v1.metrics(%s)", (claims.QUEUE,)),
+        "metrics_fresh_buffers": call_buffers(conn, "select * from durabo_v1.metrics(null, true, true)", None),
         "metrics_fresh_queue_buffers": call_buffers(
-            conn, "select * from ripresa_v1.metrics(%s, true, true)", (claims.QUEUE,)
+            conn, "select * from durabo_v1.metrics(%s, true, true)", (claims.QUEUE,)
         ),
-        "demand_buffers": call_buffers(conn, "select * from ripresa_v1.demand(%s)", (claims.QUEUE,)),
+        "demand_buffers": call_buffers(conn, "select * from durabo_v1.demand(%s)", (claims.QUEUE,)),
         "metric_key_now_buffers": call_buffers(
-            conn, "select * from ripresa.metric_key_now(%s, 'job', %s)", (claims.QUEUE, version)
+            conn, "select * from durabo.metric_key_now(%s, 'job', %s)", (claims.QUEUE, version)
         ),
     }
 
@@ -305,7 +305,7 @@ def expect_states(conn, queue: str, query: str, params, expected: dict) -> None:
     with conn.transaction(force_rollback=True):
         conn.execute(query, params).fetchall()
         rows = conn.execute(
-            "select state::text, count(*)::int from ripresa.tasks where queue = %s group by state", (queue,)
+            "select state::text, count(*)::int from durabo.tasks where queue = %s group by state", (queue,)
         ).fetchall()
     if dict(rows) != expected:
         raise RuntimeError(f"{query} left {queue}'s tasks {dict(rows)}, not {expected}")
@@ -321,14 +321,14 @@ def burst_setup(conn) -> None:
             {"queue": queue, "task": "job", "payload": i, "options": {"concurrency_key": f"{prefix}{i}"}}
             for i in range(BURST_TASKS)
         ]
-        conn.execute("select count(*) from ripresa_v1.enqueue_many(%s::jsonb)", (json.dumps(items),))
+        conn.execute("select count(*) from durabo_v1.enqueue_many(%s::jsonb)", (json.dumps(items),))
 
     for queue in ("burst_existing", "burst_fresh"):
-        conn.execute("select ripresa_v1.put_queue(%s, '{\"max_running_per_key\": 1}')", (queue,))
+        conn.execute("select durabo_v1.put_queue(%s, '{\"max_running_per_key\": 1}')", (queue,))
     enqueue("burst_existing", "k")
     conn.execute(claims.CLAIM, (claims.WORKER, "burst_existing", claims.CAPS, BURST_TASKS, 3600000)).fetchall()
     conn.execute(
-        """select count(ripresa_v1.complete(t.id, t.epoch, t.lease_token, 'null')) from ripresa.tasks as t
+        """select count(durabo_v1.complete(t.id, t.epoch, t.lease_token, 'null')) from durabo.tasks as t
            where t.queue = 'burst_existing' and t.state = 'running'"""
     )
     enqueue("burst_existing", "k")
@@ -407,10 +407,10 @@ def measure(url_s: str, url_l: str) -> tuple[dict, dict]:
     s, l_ = connect(url_s), connect(url_l)
     empty_tick = tick_buffers(s)
     for url, conn, n in ((url_s, s, SMALL), (url_l, l_, LARGE)):
-        conn.execute("select ripresa_v1.put_queue(%s, '{}')", (claims.QUEUE,))
+        conn.execute("select durabo_v1.put_queue(%s, '{}')", (claims.QUEUE,))
         enqueue_backlog(url, claims.QUEUE, n)
-        conn.execute("vacuum (analyze) ripresa.tasks")
-        conn.execute("alter table ripresa.tasks set (autovacuum_enabled = off)")
+        conn.execute("vacuum (analyze) durabo.tasks")
+        conn.execute("alter table durabo.tasks set (autovacuum_enabled = off)")
     # The counts' reads (E18), before anything else writes: the backlog's deltas folded first.
     folds = {"s": fold_all(s), "l": fold_all(l_)}
     scrape_s = scrape_buffers(s)
@@ -429,27 +429,27 @@ def measure(url_s: str, url_l: str) -> tuple[dict, dict]:
     # already. Each measured call rolls back, so without this every call would also create the
     # queue and assign its shard (E07), which a name pays once. That first enqueue is measured apart,
     # under a name no call ever commits.
-    s.execute("select ripresa_v1.put_queue('other', '{}')")
-    numbers["enqueue_buffers"] = call_buffers(s, "select * from ripresa_v1.enqueue('other', 'job', '{}')", None)
+    s.execute("select durabo_v1.put_queue('other', '{}')")
+    numbers["enqueue_buffers"] = call_buffers(s, "select * from durabo_v1.enqueue('other', 'job', '{}')", None)
     numbers["enqueue_new_queue_buffers"] = call_buffers(
-        s, "select * from ripresa_v1.enqueue('first_of_its_name', 'job', '{}')", None
+        s, "select * from durabo_v1.enqueue('first_of_its_name', 'job', '{}')", None
     )
     # A scheduled task: tasks_scheduled and the CLI's tasks_listed (E19) each take an entry.
     numbers["enqueue_delayed_buffers"] = call_buffers(
-        s, "select * from ripresa_v1.enqueue('other', 'job', '{}', '{\"delay_ms\": 3600000}')", None
+        s, "select * from durabo_v1.enqueue('other', 'job', '{}', '{\"delay_ms\": 3600000}')", None
     )
     items = json.dumps([{"queue": "other", "task": "job", "payload": {"i": i}} for i in range(100)])
     numbers["enqueue_many_buffers_per_task"] = (
-        call_buffers(s, "select count(*) from ripresa_v1.enqueue_many(%s::jsonb)", (items,)) / 100
+        call_buffers(s, "select count(*) from durabo_v1.enqueue_many(%s::jsonb)", (items,)) / 100
     )
     # The CLI's workers_seen (E19) indexes last_seen_at, so a heartbeat is no longer HOT.
     workers = [str(uuid.uuid4()) for _ in range(WORKERS)]
     info = json.dumps({"queues": ["other"], "capabilities": [{"task": "job", "version": 1}]})
     for worker in workers:
-        s.execute("select ripresa_v1.register_worker(%s::uuid, %s::jsonb)", (worker, info))
-    s.execute("vacuum (analyze) ripresa.workers")
+        s.execute("select durabo_v1.register_worker(%s::uuid, %s::jsonb)", (worker, info))
+    s.execute("vacuum (analyze) durabo.workers")
     numbers["heartbeat_buffers"] = call_buffers(
-        s, "select ripresa_v1.heartbeat_worker(%s::uuid)", (workers[WORKERS // 2],)
+        s, "select durabo_v1.heartbeat_worker(%s::uuid)", (workers[WORKERS // 2],)
     )
     numbers["tick_idle_buffers"] = tick_buffers(l_)
     numbers["tick_idle_buffers_growth"] = numbers["tick_idle_buffers"] / tick_buffers(s)
@@ -459,29 +459,29 @@ def measure(url_s: str, url_l: str) -> tuple[dict, dict]:
     # A final transition: one complete of a task claimed in a queue that exists, the same claim each
     # time, since each measured call rolls back; then completed for good, so no lease runs out under
     # what is measured next.
-    s.execute("select * from ripresa_v1.enqueue('other', 'job', '{}')")
+    s.execute("select * from durabo_v1.enqueue('other', 'job', '{}')")
     claimed = s.execute(
-        "select task_id, epoch, lease_token from ripresa_v1.claim(%s, 'other', %s::jsonb, 1, 600000)",
+        "select task_id, epoch, lease_token from durabo_v1.claim(%s, 'other', %s::jsonb, 1, 600000)",
         (claims.WORKER, claims.CAPS),
     ).fetchone()
     numbers["complete_buffers"] = call_buffers(s, claims.COMPLETE, claimed)
     # A durable sleep of the same claim: the task becomes scheduled (tasks_scheduled, tasks_listed and
     # E11's tasks_versions each take an entry) and its attempt is suspended.
     numbers["sleep_buffers"] = call_buffers(
-        s, "select * from ripresa_v1.sleep(%s, %s, %s, 0, 'nap', null, 3600000)", claimed
+        s, "select * from durabo_v1.sleep(%s, %s, %s, 0, 'nap', null, 3600000)", claimed
     )
     s.execute(claims.COMPLETE, claimed)
     # Failures (E18 rewrote them into one update of the task): each measured call rolls back.
-    fail = 'select * from ripresa_v1.fail(%s, %s, %s, \'{"type": "Boom", "message": "x"}\'::jsonb, %s)'
+    fail = 'select * from durabo_v1.fail(%s, %s, %s, \'{"type": "Boom", "message": "x"}\'::jsonb, %s)'
     for name, delay_ms, retryable in (
         ("fail_retry_buffers", 60000, True),
         ("fail_retry_now_buffers", 0, True),
         ("fail_final_buffers", 60000, False),
     ):
         options = json.dumps({"retry": {"kind": "fixed", "delay_ms": delay_ms}, "max_attempts": 5})
-        s.execute("select * from ripresa_v1.enqueue('other', 'job', '{}', %s::jsonb)", (options,))
+        s.execute("select * from durabo_v1.enqueue('other', 'job', '{}', %s::jsonb)", (options,))
         t = s.execute(
-            "select task_id, epoch, lease_token from ripresa_v1.claim(%s, 'other', %s::jsonb, 1, 600000)",
+            "select task_id, epoch, lease_token from durabo_v1.claim(%s, 'other', %s::jsonb, 1, 600000)",
             (claims.WORKER, claims.CAPS),
         ).fetchone()
         numbers[name] = call_buffers(s, fail, (*t, retryable))
@@ -497,10 +497,10 @@ def measure(url_s: str, url_l: str) -> tuple[dict, dict]:
     # ready task beside it. An enqueue there is held, and a claim parks the ready task: each is a
     # transition into held, which the CLI's tasks_listed (E19) and E11's tasks_versions each index.
     # Each measured call rolls back, so both meet the same state every time; the queue is emptied after.
-    s.execute("select ripresa_v1.put_queue('limited', '{\"max_running\": 1}')")
-    claim_one = "select task_id, epoch, lease_token from ripresa_v1.claim(%s, %s, %s::jsonb, %s, %s)"
+    s.execute("select durabo_v1.put_queue('limited', '{\"max_running\": 1}')")
+    claim_one = "select task_id, epoch, lease_token from durabo_v1.claim(%s, %s, %s::jsonb, %s, %s)"
     limited = (claims.WORKER, "limited", claims.CAPS, 1, 600000)
-    held_enqueue = "select * from ripresa_v1.enqueue('limited', 'job', '{}')"
+    held_enqueue = "select * from durabo_v1.enqueue('limited', 'job', '{}')"
     s.execute(held_enqueue)
     s.execute(held_enqueue)
     taken = s.execute(claim_one, limited).fetchone()
@@ -530,12 +530,12 @@ def log_buffers(conn) -> tuple[float, float]:
     """E22's message log: a claimed task whose log holds 500 entries of 20 KB (incompressible text,
     so each is TOASTed out of line, as a conversation's messages are). An append of one more entry,
     and a turn's window, the last 40 read with their values, each rolled back."""
-    conn.execute("select * from ripresa_v1.enqueue('other', 'job', '{}')")
+    conn.execute("select * from durabo_v1.enqueue('other', 'job', '{}')")
     claimed = conn.execute(
-        "select task_id, epoch, lease_token from ripresa_v1.claim(%s, 'other', %s::jsonb, 1, 600000)",
+        "select task_id, epoch, lease_token from durabo_v1.claim(%s, 'other', %s::jsonb, 1, 600000)",
         (claims.WORKER, claims.CAPS),
     ).fetchone()
-    append = "select status from ripresa_v1.log_append(%s, %s, %s, %s, 'chat', %s::jsonb)"
+    append = "select status from durabo_v1.log_append(%s, %s, %s, %s, 'chat', %s::jsonb)"
 
     def entry() -> dict:
         return {"role": "user", "text": os.urandom(10_000).hex()}
@@ -543,11 +543,11 @@ def log_buffers(conn) -> tuple[float, float]:
     for seq in range(5):
         batch = json.dumps([entry() for _ in range(100)])
         assert conn.execute(append, (*claimed, seq, batch)).fetchone()[0] == "stored"
-    conn.execute("vacuum (analyze) ripresa.log_entries")
+    conn.execute("vacuum (analyze) durabo.log_entries")
     appended = call_buffers(conn, append, (*claimed, 5, json.dumps([entry()])))
     window = call_buffers(
         conn,
-        "select count(*), sum(octet_length(value::text)) from ripresa_v1.log_tail(%s, 'chat', 40)",
+        "select count(*), sum(octet_length(value::text)) from durabo_v1.log_tail(%s, 'chat', 40)",
         (claimed[0],),
     )
     conn.execute(claims.COMPLETE, claimed)
@@ -559,28 +559,28 @@ def stream_buffers(conn) -> tuple[float, float, float]:
     200-byte chunk (a model's text delta batch) to its stream of 400, unwatched; then with the ring
     full (600 appended, 500 kept), when the append also deletes the oldest chunk; then watched too.
     Each rolled back."""
-    conn.execute("select ripresa_v1.put_queue('streams', '{}')")
-    conn.execute("update ripresa.queues set stream_keep = 500 where name = 'streams'")
-    conn.execute("select * from ripresa_v1.enqueue('streams', 'job', '{}')")
+    conn.execute("select durabo_v1.put_queue('streams', '{}')")
+    conn.execute("update durabo.queues set stream_keep = 500 where name = 'streams'")
+    conn.execute("select * from durabo_v1.enqueue('streams', 'job', '{}')")
     claimed = conn.execute(
-        "select task_id, epoch, lease_token from ripresa_v1.claim(%s, 'streams', %s::jsonb, 1, 600000)",
+        "select task_id, epoch, lease_token from durabo_v1.claim(%s, 'streams', %s::jsonb, 1, 600000)",
         (claims.WORKER, claims.CAPS),
     ).fetchone()
-    append = "select status from ripresa_v1.stream_append(%s, %s, %s, 0, 1, %s::jsonb)"
+    append = "select status from durabo_v1.stream_append(%s, %s, %s, 0, 1, %s::jsonb)"
 
     def chunks(n: int) -> str:
         return json.dumps([{"type": "text_delta", "text": os.urandom(80).hex()} for _ in range(n)])
 
     def fill(n: int) -> None:
         assert conn.execute(append, (*claimed, chunks(n))).fetchone()[0] == "stored"
-        conn.execute("vacuum (analyze) ripresa.stream_chunks")
-        conn.execute("vacuum (analyze) ripresa.stream_heads")
+        conn.execute("vacuum (analyze) durabo.stream_chunks")
+        conn.execute("vacuum (analyze) durabo.stream_heads")
 
     fill(400)
     unwatched = call_buffers(conn, append, (*claimed, chunks(1)))
     fill(200)
     full = call_buffers(conn, append, (*claimed, chunks(1)))
-    conn.execute("select ripresa_v1.watch_stream(%s, 600000)", (claimed[0],))
+    conn.execute("select durabo_v1.watch_stream(%s, 600000)", (claimed[0],))
     watched = call_buffers(conn, append, (*claimed, chunks(1)))
     conn.execute(claims.COMPLETE, claimed)
     return unwatched, full, watched
@@ -590,17 +590,17 @@ def budget_buffers(conn) -> tuple[float, float]:
     """E22's budgets: a claimed task under its own tokens budget and the key budget 'gate'. A
     reservation of 100 tokens on both, rolled back; then the settle of one that committed, rolled
     back."""
-    conn.execute("select * from ripresa_v1.put_budget('gate', 'tokens', '{\"limit\": 1000000000}')")
+    conn.execute("select * from durabo_v1.put_budget('gate', 'tokens', '{\"limit\": 1000000000}')")
     budgets = json.dumps({"budgets": [{"scope": "task", "unit": "tokens", "limit": 1000000000}]})
-    conn.execute("select * from ripresa_v1.enqueue('other', 'job', '{}', %s::jsonb)", (budgets,))
+    conn.execute("select * from durabo_v1.enqueue('other', 'job', '{}', %s::jsonb)", (budgets,))
     claimed = conn.execute(
-        "select task_id, epoch, lease_token from ripresa_v1.claim(%s, 'other', %s::jsonb, 1, 600000)",
+        "select task_id, epoch, lease_token from durabo_v1.claim(%s, 'other', %s::jsonb, 1, 600000)",
         (claims.WORKER, claims.CAPS),
     ).fetchone()
-    reserve = "select status from ripresa_v1.budget_reserve(%s, %s, %s, %s, '{\"tokens\": 100}'::jsonb, array['gate'])"
+    reserve = "select status from durabo_v1.budget_reserve(%s, %s, %s, %s, '{\"tokens\": 100}'::jsonb, array['gate'])"
     reserved = call_buffers(conn, reserve, (*claimed, 0))
     assert conn.execute(reserve, (*claimed, 1)).fetchone()[0] == "reserved"
-    settle = "select ripresa_v1.budget_settle(%s, %s, %s, 1, '{\"tokens\": 60}'::jsonb)"
+    settle = "select durabo_v1.budget_settle(%s, %s, %s, 1, '{\"tokens\": 60}'::jsonb)"
     settled = call_buffers(conn, settle, claimed)
     conn.execute(claims.COMPLETE, claimed)
     return reserved, settled
@@ -608,7 +608,7 @@ def budget_buffers(conn) -> tuple[float, float]:
 
 def recovery_overshoot(conn, url: str, trials: int = 3) -> float:
     conn.execute(
-        "select ripresa_v1.put_queue(%s, %s::jsonb)",
+        "select durabo_v1.put_queue(%s, %s::jsonb)",
         (recovery.QUEUE, json.dumps({"default_lease_ms": 1000, "default_retry": {"kind": "fixed", "delay_ms": 0}})),
     )
     return max(recovery.trial(None, conn, url, 1000, 100, 1000)["overshoot_ms"] for _ in range(trials))
@@ -647,7 +647,7 @@ def summary(verdicts: list[dict], note: str) -> str:
     for v in verdicts:
         status = v["status"] + (" (improved: update the baseline)" if v["improved"] else "")
         lines.append(f"| {v['name']} | {v['value']} | {v['baseline']} | {v['limit']} | {status} |")
-    return "\n".join([f"Ripresa bench gate: {note}", "", *lines, ""])
+    return "\n".join([f"Durabo bench gate: {note}", "", *lines, ""])
 
 
 def main() -> int:

@@ -20,12 +20,12 @@ test.describe('fence clock', () => {
 
       // While A's lease is live, another session holds the task row, and A's call waits for it.
       await holder.query('begin');
-      await holder.query('select 1 from ripresa.tasks where id = $1 for update', [id]);
+      await holder.query('select 1 from durabo.tasks where id = $1 for update', [id]);
       const pending = call(e, a);
       await waitUntilBlocked(db, pidA);
       // The lease now runs out 200 ms after A's call started waiting, so A's statement began while
       // it was live however slowly this runs. The database clock passes it; nothing reaps it.
-      await holder.query("update ripresa.leases set expires_at = clock_timestamp() + interval '200 milliseconds' where task_id = $1", [
+      await holder.query("update durabo.leases set expires_at = clock_timestamp() + interval '200 milliseconds' where task_id = $1", [
         id,
       ]);
       const before = await snapshot(holder, id);
@@ -47,7 +47,7 @@ test.describe('fence clock', () => {
     /** Runs `call` while the holder keeps the task row for 300 ms; returns its result and when the holder let go. */
     const stalled = async <T>(id: string, call: () => Promise<T>) => {
       await holder.query('begin');
-      await holder.query('select 1 from ripresa.tasks where id = $1 for update', [id]);
+      await holder.query('select 1 from durabo.tasks where id = $1 for update', [id]);
       const pending = call();
       await waitUntilBlocked(db, pidE);
       await pause(300);
@@ -66,17 +66,17 @@ test.describe('fence clock', () => {
     };
     const times = (id: string) =>
       e.one<{ ended_at: Date | null; finished_at: Date | null; progress_at: Date | null; created_at: Date | null }>(
-        `select (select max(a.ended_at) from ripresa_test.attempts as a where a.task_id = $1) as ended_at,
+        `select (select max(a.ended_at) from durabo_test.attempts as a where a.task_id = $1) as ended_at,
                 t.finished_at, t.progress_at,
-                (select max(c.created_at) from ripresa_test.checkpoints as c where c.task_id = $1) as created_at
-         from ripresa_test.tasks as t where t.id = $1`,
+                (select max(c.created_at) from durabo_test.checkpoints as c where c.task_id = $1) as created_at
+         from durabo_test.tasks as t where t.id = $1`,
         [id],
       );
 
     // renew doesn't wait for the row (E03): it answers busy and changes nothing.
     let l = await claimed();
     await holder.query('begin');
-    await holder.query('select 1 from ripresa.tasks where id = $1 for update', [l.id]);
+    await holder.query('select 1 from durabo.tasks where id = $1 for update', [l.id]);
     expect((await e.renew([l], 10_000)).map((r) => [r.status, r.lease_expires_at])).toEqual([['busy', null]]);
     await holder.query('commit');
 

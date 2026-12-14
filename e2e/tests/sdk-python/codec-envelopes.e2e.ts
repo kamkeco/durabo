@@ -71,15 +71,15 @@ test.describe('python sdk: codec envelopes (E11)', () => {
   });
 
   test('a value a codec the SDK lacks wrote, or a malformed envelope, quarantines its task naming the id, never the data', { timeout: 90_000 }, async ({ db, python }) => {
-    await python.spawn('versioning.py', ['worker', 'new'], { name: 'deploy-new', ready: /ripresa\.worker: worker \S+ started/ });
+    await python.spawn('versioning.py', ['worker', 'new'], { name: 'deploy-new', ready: /durabo\.worker: worker \S+ started/ });
     const unknown = await enqueue(db, Q, 'echo', { $codec: 'zz/9', data: 's3cr3t' });
     const malformed = await enqueue(db, Q, 'echo', { $codec: 'Plain/1', data: 's3cr3t' });
     const envelope = await enqueue(db, Q, 'echo', { $codec: 'plain/1', data: 's3cr3t', x: 2 });
     // A step value: recorded plain, rewritten while the task waits, as a later SDK's codec would write it.
     const step = await enqueue(db, Q, 'echo', {});
     await expect.poll(() => taskState(db, step), { timeout: 20_000 }).toBe('waiting');
-    await db.query(`update ripresa.checkpoints set value = '{"ok": {"$codec": "zz/9", "data": "s3cr3t"}}' where task_id = $1 and seq = 0`, [step]);
-    await db.query(`select ripresa_v1.send($1::jsonb, 'go', '{}'::jsonb)`, [JSON.stringify({ task_id: step })]);
+    await db.query(`update durabo.checkpoints set value = '{"ok": {"$codec": "zz/9", "data": "s3cr3t"}}' where task_id = $1 and seq = 0`, [step]);
+    await db.query(`select durabo_v1.send($1::jsonb, 'go', '{}'::jsonb)`, [JSON.stringify({ task_id: step })]);
     for (const id of [unknown, malformed, envelope, step]) await settled(db, id, 'quarantined');
 
     const error = async (id: string): Promise<unknown> => (await taskRow(db, id)).error;
@@ -91,17 +91,17 @@ test.describe('python sdk: codec envelopes (E11)', () => {
   });
 
   test('values whose top level has a "$codec" member round-trip exactly, stored escaped as plain/1', { timeout: 60_000 }, async ({ db, python }) => {
-    await python.spawn('versioning.py', ['worker', 'new'], { name: 'deploy-new', ready: /ripresa\.worker: worker \S+ started/ });
+    await python.spawn('versioning.py', ['worker', 'new'], { name: 'deploy-new', ready: /durabo\.worker: worker \S+ started/ });
     const done = await python.run('versioning.py', ['roundtrip'], { name: 'roundtrip' });
     expect(done.code, done.process.output()).toBe(0);
     const out = JSON.parse(done.stdout.trim().split('\n').at(-1) ?? '{}') as { task_id: string; result: unknown };
     // What the handler and the producer saw: the application's own objects, exactly.
     expect(out.result).toEqual({ $codec: 'zz/9', data: [{ $codec: 'anything' }, { $codec: 'plain/1', data: 1 }] });
     // What the database holds: each escaped once.
-    const row = await db.one<{ payload: unknown; result: unknown }>('select payload, result from ripresa_test.tasks where id = $1', [out.task_id]);
+    const row = await db.one<{ payload: unknown; result: unknown }>('select payload, result from durabo_test.tasks where id = $1', [out.task_id]);
     expect(row.payload).toEqual({ $codec: 'plain/1', data: { $codec: 'anything' } });
     expect(row.result).toEqual({ $codec: 'plain/1', data: { $codec: 'zz/9', data: [{ $codec: 'anything' }, { $codec: 'plain/1', data: 1 }] } });
-    const value = await db.one<{ value: unknown }>('select value from ripresa_test.checkpoints where task_id = $1 and seq = 0', [out.task_id]);
+    const value = await db.one<{ value: unknown }>('select value from durabo_test.checkpoints where task_id = $1 and seq = 0', [out.task_id]);
     expect(value.value).toEqual({ ok: { $codec: 'plain/1', data: { $codec: 'plain/1', data: 1 } } });
   });
 });

@@ -13,7 +13,7 @@ import { clientConfig, isConnectionError, SDK_NAME, SDK_VERSION, workerLimits } 
 import { Context } from './context.ts';
 import { isTransient, mapDbError, sqlstate, TRANSIENT_RETRIES, transientDelay } from './dberrors.ts';
 import {
-  Cancelled, type ControlFlow, isControlFlow, LeaseLost, NonRetryableError, Quarantined, RipresaError, StepError, Suspended, ValueProfileError, WorkerStopping,
+  Cancelled, type ControlFlow, isControlFlow, LeaseLost, NonRetryableError, Quarantined, DuraboError, StepError, Suspended, ValueProfileError, WorkerStopping,
 } from './errors.ts';
 import { Leases } from './lease.ts';
 import { exitMarginMs, monoUs, type Reason, type StuckHandler } from './lease-shared.ts';
@@ -144,7 +144,7 @@ export class Worker implements Runtime {
     if (this.#started) throw new Error('a worker runs once');
     this.#started = true;
     const limits = workerLimits(this.leaseMs);
-    const pool = new pg.Pool({ ...clientConfig(this.app.url, limits, 'ripresa-worker'), ...this.app.pgConfig, max: this.poolSize });
+    const pool = new pg.Pool({ ...clientConfig(this.app.url, limits, 'durabo-worker'), ...this.app.pgConfig, max: this.poolSize });
     pool.on('error', (err) => this.logger.warn(`an idle worker connection failed; it will be replaced: ${describe(err, this.debugValues)}`));
     this.#pool = pool;
     const onSignal = (): void => this.stop();
@@ -156,7 +156,7 @@ export class Worker implements Runtime {
       const info = { queues: this.queues, capabilities: this.#caps, sdk: `${SDK_NAME}/${SDK_VERSION}`, host: truncate(hostname() || 'unknown', 255), pid: process.pid };
       await this.fetch(REGISTER_WORKER, [this.workerId, JSON.stringify(info)]);
       this.#leases = new Leases({
-        config: { ...clientConfig(this.app.url, limits, 'ripresa-worker-leases'), ...this.app.pgConfig },
+        config: { ...clientConfig(this.app.url, limits, 'durabo-worker-leases'), ...this.app.pgConfig },
         workerId: this.workerId,
         leaseMs: this.leaseMs,
         slots: this.concurrency * 2 + 8,
@@ -404,7 +404,7 @@ export class Worker implements Runtime {
       } else if (!outcome.ok) {
         await this.#fail(run, outcome.error, true);
       } else if (encoded === undefined || 'refused' in encoded) {
-        await this.#fail(run, encoded === undefined ? new RipresaError('the result was not encoded') : encoded.refused);
+        await this.#fail(run, encoded === undefined ? new DuraboError('the result was not encoded') : encoded.refused);
       } else {
         const result = encoded.json;
         await run.checkReplayed(); // returning before the end of its history is nondeterminism

@@ -1,4 +1,4 @@
-// Task lists carry no values (contract, "Operator reads (E19)"): list_tasks and `ripresa tasks
+// Task lists carry no values (contract, "Operator reads (E19)"): list_tasks and `durabo tasks
 // list` show a task's identity, state, timing and error type, never its payload, headers, result,
 // error message or idempotency key. CLI Astra review 1, S5: a mutation that added the payload to
 // list_tasks' items passed every CLI and security test. Here distinct markers seeded into each of
@@ -36,12 +36,12 @@ async function seed(db: TestDb, queue: string): Promise<void> {
   let n = 0;
   const put = async (task: string, options: Record<string, unknown> = {}): Promise<string> => {
     const opts = { headers: HEADERS, idempotency_key: `ik-5a1e-${queue}-${n++}`, ...options };
-    const rows = await db.query<{ task_id: string }>('select task_id from ripresa_v1.enqueue($1, $2, $3::jsonb, $4::jsonb)', [queue, task, JSON.stringify(PAYLOAD), JSON.stringify(opts)]);
+    const rows = await db.query<{ task_id: string }>('select task_id from durabo_v1.enqueue($1, $2, $3::jsonb, $4::jsonb)', [queue, task, JSON.stringify(PAYLOAD), JSON.stringify(opts)]);
     return rows[0]?.task_id as string;
   };
   const lease = async (task: string): Promise<[string, string, string]> => {
     const rows = await db.query<{ task_id: string; epoch: string; lease_token: string }>(
-      'select task_id, epoch, lease_token from ripresa_v1.claim($1, $2, $3::jsonb, 1, 3600000)', [WORKER_ID, queue, JSON.stringify([{ task, version: 1 }])]);
+      'select task_id, epoch, lease_token from durabo_v1.claim($1, $2, $3::jsonb, 1, 3600000)', [WORKER_ID, queue, JSON.stringify([{ task, version: 1 }])]);
     const l = rows[0];
     if (l === undefined) throw new Error(`no ${task} to claim in ${queue}`);
     return [l.task_id, l.epoch, l.lease_token];
@@ -53,12 +53,12 @@ async function seed(db: TestDb, queue: string): Promise<void> {
   await put('hold', { concurrency_key: 'k' });
   for (const task of ['run', 'wait', 'quar', 'ok', 'fail', 'retry']) await put(task, task === 'retry' ? { max_attempts: 3 } : {});
   await lease('run');
-  await db.query("select * from ripresa_v1.receive($1, $2, $3, 0, 'mail', 'topic', 3600000)", await lease('wait'));
-  await db.query('select ripresa_v1.quarantine($1, $2, $3, $4::jsonb)', [...(await lease('quar')), JSON.stringify({ ...ERROR, type: 'undecodable_checkpoint' })]);
-  await db.query('select ripresa_v1.complete($1, $2, $3, $4::jsonb)', [...(await lease('ok')), JSON.stringify(RESULT)]);
-  await db.query('select * from ripresa_v1.fail($1, $2, $3, $4::jsonb, false)', [...(await lease('fail')), JSON.stringify(ERROR)]);
-  await db.query('select * from ripresa_v1.fail($1, $2, $3, $4::jsonb, true)', [...(await lease('retry')), JSON.stringify(ERROR)]);
-  await db.query(`select ripresa_v1.cancel($1, '{"reason": "drop it"}')`, [await put('drop')]);
+  await db.query("select * from durabo_v1.receive($1, $2, $3, 0, 'mail', 'topic', 3600000)", await lease('wait'));
+  await db.query('select durabo_v1.quarantine($1, $2, $3, $4::jsonb)', [...(await lease('quar')), JSON.stringify({ ...ERROR, type: 'undecodable_checkpoint' })]);
+  await db.query('select durabo_v1.complete($1, $2, $3, $4::jsonb)', [...(await lease('ok')), JSON.stringify(RESULT)]);
+  await db.query('select * from durabo_v1.fail($1, $2, $3, $4::jsonb, false)', [...(await lease('fail')), JSON.stringify(ERROR)]);
+  await db.query('select * from durabo_v1.fail($1, $2, $3, $4::jsonb, true)', [...(await lease('retry')), JSON.stringify(ERROR)]);
+  await db.query(`select durabo_v1.cancel($1, '{"reason": "drop it"}')`, [await put('drop')]);
 }
 
 /** Every page of a listing through list_tasks, `limit` at a time. */
@@ -66,7 +66,7 @@ async function walk(c: pg.Client, queue: string | null, state: string | null, li
   const pages: Page[] = [];
   let after: unknown = null;
   do {
-    const { rows } = await c.query<{ page: Page }>('select ripresa_v1.list_tasks($1, $2, null, $3::jsonb, $4) as page',
+    const { rows } = await c.query<{ page: Page }>('select durabo_v1.list_tasks($1, $2, null, $3::jsonb, $4) as page',
       [queue, state, after === null ? null : JSON.stringify(after), limit]);
     const page = rows[0]?.page as Page;
     pages.push(page);
@@ -81,17 +81,17 @@ const misshapen = (items: Item[]): Array<[unknown, string[]]> =>
   items.flatMap((t) => (JSON.stringify(Object.keys(t).sort()) === JSON.stringify(ITEM) ? [] : [[t.task_id, Object.keys(t).sort()]]));
 
 test('task lists carry no values: no payload, headers, result, error message or idempotency key in any state, on any page, for an observer or an administrator, and each item has exactly the published fields (CLI Astra review 1, S5)', { timeout: 180_000 }, async ({ db, procs }) => {
-  await db.query('select ripresa_v1.register_worker($1, $2)', [WORKER_ID, JSON.stringify({ queues: ['va', 'vb'], capabilities: [{ task: 'job', version: 1 }] })]);
+  await db.query('select durabo_v1.register_worker($1, $2)', [WORKER_ID, JSON.stringify({ queues: ['va', 'vb'], capabilities: [{ task: 'job', version: 1 }] })]);
   for (const queue of ['va', 'vb']) {
-    await db.query(`select ripresa_v1.put_queue($1, '{"max_running_per_key": 1}')`, [queue]);
+    await db.query(`select durabo_v1.put_queue($1, '{"max_running_per_key": 1}')`, [queue]);
     await seed(db, queue);
   }
-  const counts = Object.fromEntries((await db.query<{ state: string; n: number }>('select state, count(*)::int as n from ripresa_test.tasks group by state')).map((r) => [r.state, r.n]));
+  const counts = Object.fromEntries((await db.query<{ state: string; n: number }>('select state, count(*)::int as n from durabo_test.tasks group by state')).map((r) => [r.state, r.n]));
   for (const state of STATES) expect(counts[state] ?? 0, state).toBeGreaterThanOrEqual(2);
-  const ids = (await db.query<{ id: string }>('select id from ripresa_test.tasks order by id')).map((r) => r.id);
-  const stateOf = new Map((await db.query<{ id: string; state: string }>('select id, state from ripresa_test.tasks')).map((r) => [r.id, r.state]));
+  const ids = (await db.query<{ id: string }>('select id from durabo_test.tasks order by id')).map((r) => r.id);
+  const stateOf = new Map((await db.query<{ id: string; state: string }>('select id, state from durabo_test.tasks')).map((r) => [r.id, r.state]));
   // The markers are there to find: task_detail shows the error message, and the result to an observer.
-  const detail = (await db.query<{ t: unknown }>("select ripresa_v1.task_detail(id) as t from ripresa_test.tasks where state in ('succeeded', 'failed')")).map((r) => r.t);
+  const detail = (await db.query<{ t: unknown }>("select durabo_v1.task_detail(id) as t from durabo_test.tasks where state in ('succeeded', 'failed')")).map((r) => r.t);
   expect(leaks(detail)).toEqual(expect.arrayContaining(['rv-5a1e', 'em-5a1e', 'ik-5a1e']));
 
   await withLoginRoles(db, { watcher: ['observer'], admin: ['administrator'] }, async (urls) => {
@@ -143,7 +143,7 @@ test('task lists carry no values: no payload, headers, result, error message or 
       } while (after !== null);
       expect(seen.sort()).toEqual(ids);
       const firstPage = await cli(procs, null, ['tasks', 'list', '--limit', '7'], as);
-      expect({ code: firstPage.code, leaks: leaks(firstPage.stdout), more: firstPage.stdout.includes('more: ripresa tasks list --limit 7 --after ') }).toEqual({ code: 0, leaks: [], more: true });
+      expect({ code: firstPage.code, leaks: leaks(firstPage.stdout), more: firstPage.stdout.includes('more: durabo tasks list --limit 7 --after ') }).toEqual({ code: 0, leaks: [], more: true });
     }
   });
 });

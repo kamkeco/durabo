@@ -15,7 +15,7 @@ import { Scheduler } from '../schedules/helpers.ts';
 import { continueAsNew, receive, sessionAt, spawn } from '../waits/helpers.ts';
 import { DRAIN_STATUS_SQL, drain, drainRow, drainStatus, drainsOf, undrain, xid32, xidOf } from './helpers.ts';
 
-const ENQUEUE_SQL = 'select * from ripresa_v1.enqueue($1, $2, $3, $4)';
+const ENQUEUE_SQL = 'select * from durabo_v1.enqueue($1, $2, $3, $4)';
 /** The binaries for a scratch primary and standby of the test's own (e2e/support/scratch-postgres.ts). */
 const BIN = pgBin();
 const DRAINED = 'version drained: queue q task job version 1 takes no new tasks';
@@ -27,7 +27,7 @@ const BOTH = [
 ];
 
 function counts(e: Engine) {
-  return e.one('select (select count(*)::int from ripresa.tasks) as tasks, (select count(*)::int from ripresa.idempotency_keys) as keys');
+  return e.one('select (select count(*)::int from durabo.tasks) as tasks, (select count(*)::int from durabo.idempotency_keys) as keys');
 }
 
 async function claimed(e: Engine, queue: string, ids: string[], caps: unknown = BOTH): Promise<Lease[]> {
@@ -53,7 +53,7 @@ test.describe('a drained version takes no new task (RP004), whichever way it wou
       { queue: 'q', task: 'job', payload: {}, options: { handler_version: 2 } },
       { queue: 'q', task: 'job', payload: {} },
     ];
-    expect((await sqlError(e.query('select * from ripresa_v1.enqueue_many($1)', [JSON.stringify(batch)])))?.code).toBe('RP004');
+    expect((await sqlError(e.query('select * from durabo_v1.enqueue_many($1)', [JSON.stringify(batch)])))?.code).toBe('RP004');
     expect(await counts(e)).toEqual(before);
     // A repeat of an existing task returns it, as admission's RP001 does.
     expect(await e.one(ENQUEUE_SQL, ['q', 'job', '{}', JSON.stringify({ idempotency_key: 'k1' })])).toEqual({ task_id: kept, created: false });
@@ -77,7 +77,7 @@ test.describe('a drained version takes no new task (RP004), whichever way it wou
     const err = await sqlError(spawn(e, l, 1, 'b', 'child', {}));
     expect([err?.code, err?.message]).toEqual(['RP004', 'version drained: queue q task child version 1 takes no new tasks']);
     expect((await e.checkpoints(parent)).map((c) => c.seq)).toEqual([0]);
-    expect(await e.one("select count(*)::int as n from ripresa.tasks where task = 'child'")).toEqual({ n: 1 });
+    expect(await e.one("select count(*)::int as n from durabo.tasks where task = 'child'")).toEqual({ n: 1 });
     expect(await spawn(e, l, 1, 'b', 'child', {}, { handler_version: 2 })).toMatchObject({ status: 'stored', created: true });
   });
 
@@ -90,12 +90,12 @@ test.describe('a drained version takes no new task (RP004), whichever way it wou
     expect(await e.complete(l, 'ok')).toBe('ok');
     expect(await drain(e, 'q', 'job', 1)).toBe('draining');
     const before = await counts(e);
-    const err = await sqlError(e.query('select * from ripresa_v1.rerun($1)', [done]));
+    const err = await sqlError(e.query('select * from durabo_v1.rerun($1)', [done]));
     expect([err?.code, err?.message]).toEqual(['RP004', DRAINED]);
     expect(await counts(e)).toEqual(before);
-    expect(await e.one("select count(*)::int as n from ripresa.audit where action = 'rerun'")).toEqual({ n: 0 });
+    expect(await e.one("select count(*)::int as n from durabo.audit where action = 'rerun'")).toEqual({ n: 0 });
     expect(await undrain(e, 'q', 'job', 1)).toBe('undrained');
-    expect(await e.one<{ status: string }>('select * from ripresa_v1.rerun($1)', [done])).toMatchObject({ status: 'rerun' });
+    expect(await e.one<{ status: string }>('select * from durabo_v1.rerun($1)', [done])).toMatchObject({ status: 'rerun' });
   });
 
   test('continue_as_new into it, the version kept or given, is refused after the cancellation check; into another it continues', async ({ db }) => {
@@ -107,13 +107,13 @@ test.describe('a drained version takes no new task (RP004), whichever way it wou
     expect([kept?.code, kept?.message]).toEqual(['RP004', DRAINED]);
     expect((await sqlError(continueAsNew(e, l2, { n: 1 }, { handler_version: 1 })))?.code).toBe('RP004');
     // Refused, the attempts are still live.
-    expect(await e.query('select state, run, handler_version from ripresa.tasks where id = any ($1) order by handler_version', [ids.slice(0, 2)])).toEqual([
+    expect(await e.query('select state, run, handler_version from durabo.tasks where id = any ($1) order by handler_version', [ids.slice(0, 2)])).toEqual([
       { state: 'running', run: 1, handler_version: 1 },
       { state: 'running', run: 1, handler_version: 2 },
     ]);
     expect(await continueAsNew(e, l1, { n: 1 }, { handler_version: 2 })).toMatchObject({ status: 'continued' });
     expect(await continueAsNew(e, l2, { n: 1 })).toMatchObject({ status: 'continued' });
-    expect(await e.query('select handler_version, run, state from ripresa.tasks where id = any ($1)', [ids.slice(0, 2)])).toEqual([
+    expect(await e.query('select handler_version, run, state from durabo.tasks where id = any ($1)', [ids.slice(0, 2)])).toEqual([
       { handler_version: 2, run: 2, state: 'ready' },
       { handler_version: 2, run: 2, state: 'ready' },
     ]);
@@ -139,7 +139,7 @@ test.describe('a drained version takes no new task (RP004), whichever way it wou
     expect((await s.get('every-second')).state).toBe('active');
     await s.advance(1000);
     expect(await s.drain()).toBeGreaterThan(0);
-    expect(await s.e.query("select distinct handler_version from ripresa.tasks where headers ->> 'ripresa-schedule' = 'every-second'")).toEqual([
+    expect(await s.e.query("select distinct handler_version from durabo.tasks where headers ->> 'durabo-schedule' = 'every-second'")).toEqual([
       { handler_version: 2 },
     ]);
     expect((await drainStatus(s.e, 'q', 'job', 1)).schedules).toBe(0);
@@ -163,8 +163,8 @@ test.describe('drain_version and undrain_version', () => {
     expect(await drainRow(e, 'q', 'job', 1)).toMatchObject({ on_behalf_of: 'alice', reason: 'v2 rollout' });
     expect(await drainsOf(e, 'q')).toBe(3);
     expect((await sqlError(e.enqueue('q', 'job', {})))?.code).toBe('RP004');
-    // The session's ripresa.on_behalf_of attributes a call without the option.
-    await e.query("select set_config('ripresa.on_behalf_of', 'bob', false)");
+    // The session's durabo.on_behalf_of attributes a call without the option.
+    await e.query("select set_config('durabo.on_behalf_of', 'bob', false)");
     expect(await undrain(e, 'q', 'job', 1, { reason: 'rolled back' })).toBe('undrained');
     expect(await undrain(e, 'q', 'job', 1)).toBe('not_draining');
     expect(await drainsOf(e, 'q')).toBe(2);
@@ -180,7 +180,7 @@ test.describe('drain_version and undrain_version', () => {
     });
     expect((await e.one<{ created: boolean }>(ENQUEUE_SQL, ['q', 'job', '{}', '{}'])).created).toBe(true);
     const audit = await e.query(
-      `select action, actor = session_user as by_caller, on_behalf_of, details from ripresa.audit
+      `select action, actor = session_user as by_caller, on_behalf_of, details from durabo.audit
         where action in ('drain_version', 'undrain_version') order by action, (details ->> 'version')::int`,
     );
     const details = (version: number, reason: string | null) => ({ queue: 'q', task: 'job', version, reason });
@@ -194,7 +194,7 @@ test.describe('drain_version and undrain_version', () => {
 
   test('arguments are checked before anything (22023)', async ({ db }) => {
     const e = await Engine.open(db);
-    for (const sql of ['drain_version', 'undrain_version', 'drain_status'].map((f) => `select ripresa_v1.${f}($1, $2, $3)`)) {
+    for (const sql of ['drain_version', 'undrain_version', 'drain_status'].map((f) => `select durabo_v1.${f}($1, $2, $3)`)) {
       for (const args of [
         ['no spaces', 'job', 1],
         [null, 'job', 1],
@@ -358,7 +358,7 @@ test.describe("drain_status's refusals", () => {
       await scratch.replayed();
       const standby = await scratch.standby();
       expect((await standby.query('select pg_is_in_recovery() as r')).rows[0]).toEqual({ r: true });
-      expect((await standby.query("select count(*)::int as n from ripresa.version_drains where queue = 'q' and task = 'job' and version = 1")).rows[0]).toEqual({ n: 1 });
+      expect((await standby.query("select count(*)::int as n from durabo.version_drains where queue = 'q' and task = 'job' and version = 1")).rows[0]).toEqual({ n: 1 });
       expect((await sqlError(standby.query(DRAIN_STATUS_SQL, ['q', 'job', 1])))?.code).toBe('25006');
     });
   });
@@ -382,7 +382,7 @@ async function interleaving(db: TestDb, sessions: Sessions): Promise<void> {
     // A drain_status call for D1 reads its row once, without a lock, at READ COMMITTED.
     const call = await sessionAt(sessions, 'call', 'read committed');
     await call.begin('isolation level read committed');
-    expect(await call.one("select (ripresa.drain_read('q', 'job', 1)).mark::text as mark")).toEqual({ mark: d1 });
+    expect(await call.one("select (durabo.drain_read('q', 'job', 1)).mark::text as mark")).toEqual({ mark: d1 });
     expect(await undrain(e, 'q', 'job', 1)).toBe('undrained');
     // Once no transaction of the cluster older than D1's mark runs, every snapshot's xmin is after it:
     // on the scratch primary only autovacuum's can hold it back, briefly.
@@ -395,7 +395,7 @@ async function interleaving(db: TestDb, sessions: Sessions): Promise<void> {
     // come before the re-drain, and a share lock on tasks, which assigns no xid, holds its insert.
     const blocker = await sessionAt(sessions, 'blocker', 'read committed');
     await blocker.begin();
-    await blocker.query('lock table ripresa.tasks in share mode');
+    await blocker.query('lock table durabo.tasks in share mode');
     const producer = await sessionAt(sessions, 'producer', 'read committed');
     await producer.begin();
     const enqueued = producer.start<{ task_id: string; created: boolean }>(ENQUEUE_SQL, ['q', 'job', '{}', '{}']);
@@ -404,12 +404,12 @@ async function interleaving(db: TestDb, sessions: Sessions): Promise<void> {
     const d2 = ((await drainRow(e, 'q', 'job', 1)) as { mark: string }).mark;
     // D1's barrier passes: the producer's snapshot is after D1's mark, and it holds no xid yet.
     const barrier = await call.one<{ horizon: string; passed: boolean }>(
-      'select horizon::text as horizon, passed from ripresa.xact_barrier($1::xid8, null, true)',
+      'select horizon::text as horizon, passed from durabo.xact_barrier($1::xid8, null, true)',
       [d1],
     );
     expect(barrier.passed).toBe(true);
     // The compare-and-set on D1's mark finds D2's row: 40001, and the call records nothing.
-    const err = await sqlError(call.query("select ripresa.drain_settle('q', 'job', 1, $1::xid8, $2::xid8)", [d1, barrier.horizon]));
+    const err = await sqlError(call.query("select durabo.drain_settle('q', 'job', 1, $1::xid8, $2::xid8)", [d1, barrier.horizon]));
     expect([err?.code, err?.message]).toEqual([
       '40001',
       expect.stringContaining('the drain of queue q task job version 1 changed during drain_status: call it again'),
@@ -417,19 +417,19 @@ async function interleaving(db: TestDb, sessions: Sessions): Promise<void> {
     await call.rollback();
     expect(await drainRow(e, 'q', 'job', 1)).toMatchObject({ mark: d2, horizon: null, settled_at: null });
     for (const step of ['drain_record_horizon', 'drain_settle']) {
-      expect((await sqlError(e.query(`select ripresa.${step}('q', 'job', 1, $1::xid8, $2::xid8)`, [d1, barrier.horizon])))?.code).toBe('40001');
+      expect((await sqlError(e.query(`select durabo.${step}('q', 'job', 1, $1::xid8, $2::xid8)`, [d1, barrier.horizon])))?.code).toBe('40001');
     }
-    expect((await e.one<{ c: Record<string, unknown> }>("select ripresa.drain_count('q', 'job', 1, $1::xid8) as c", [d1])).c.fenced).toBe(false);
+    expect((await e.one<{ c: Record<string, unknown> }>("select durabo.drain_count('q', 'job', 1, $1::xid8) as c", [d1])).c.fenced).toBe(false);
     // Round 2's write, by the key and `horizon is null`, settles D2 in the same steps, and the count
     // that follows finds nothing: empty, with the producer's task still to come.
     await e.query('begin isolation level read committed');
     const settled = await e.query(
-      `update ripresa.version_drains set horizon = $1::xid8, settled_at = now()
+      `update durabo.version_drains set horizon = $1::xid8, settled_at = now()
         where queue = 'q' and task = 'job' and version = 1 and horizon is null returning mark::text as mark`,
       [barrier.horizon],
     );
     expect(settled).toEqual([{ mark: d2 }]);
-    expect((await e.one("select ripresa.drain_count('q', 'job', 1, $1::xid8) as c", [d2])).c).toEqual({ fenced: true, ...NOTHING });
+    expect((await e.one("select durabo.drain_count('q', 'job', 1, $1::xid8) as c", [d2])).c).toEqual({ fenced: true, ...NOTHING });
     await e.query('rollback');
     // D2 stays settling: on the producer's snapshot while its call runs, then on its xid.
     expect(await drainStatus(e, 'q', 'job', 1)).toMatchObject({ state: 'settling', generation: d2, waiting_for: { pid: producer.pid, xid: null } });
@@ -445,7 +445,7 @@ async function interleaving(db: TestDb, sessions: Sessions): Promise<void> {
     });
     await producer.commit();
     // The task the enqueue made of the drained version is counted.
-    expect(await e.one('select handler_version from ripresa.tasks where id = $1', [row.task_id])).toEqual({ handler_version: 1 });
+    expect(await e.one('select handler_version from durabo.tasks where id = $1', [row.task_id])).toEqual({ handler_version: 1 });
     expect(await drainStatus(e, 'q', 'job', 1)).toMatchObject({ state: 'draining', generation: d2, live: { ...NOTHING, ready: true } });
   }
 }

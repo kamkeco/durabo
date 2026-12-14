@@ -1,6 +1,6 @@
 // Virtual time for the Python SDK (E12's testing kit, E15; Python rounds 15 and 18):
-// ripresa.testing.VirtualClock on one App, in the test's own process (e2e/workers/python/virtual_time.py).
-// The engine follows it through ripresa.fake_now on each of the app's connections (this is a test
+// durabo.testing.VirtualClock on one App, in the test's own process (e2e/workers/python/virtual_time.py).
+// The engine follows it through durabo.fake_now on each of the app's connections (this is a test
 // install). A durable sleep of a day, a receive's hour-long timeout, a start deadline and a schedule's
 // next hourly occurrence each come in under a second of wall time once the clock moves, and none of
 // them before. Round 15's lease-expiry and renewal-cadence scenarios are gone: since round 18 the SDK's

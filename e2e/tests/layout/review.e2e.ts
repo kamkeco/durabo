@@ -40,7 +40,7 @@ for (const path of ['tick', 'claim'] as const) {
     }
     expect(await place(e, id)).toMatchObject({ place: 'bucket', state: 'failed', pending: false });
     const [key] = await e.query<{ bucket: string | null }>(
-      'select bucket::text as bucket from ripresa.idempotency_keys where queue = $1 and key = $2 and task_id = $3',
+      'select bucket::text as bucket from durabo.idempotency_keys where queue = $1 and key = $2 and task_id = $3',
       ['q', 'key', id],
     );
     expect(Number(key?.bucket)).toBeGreaterThan(0);
@@ -55,12 +55,12 @@ import { buckets, history, place, running } from './helpers.ts';
 import { spawn, waitTasks, tickWatched } from '../waits/helpers.ts';
 
 const WRITES = `select relname, (n_tup_ins + n_tup_upd + n_tup_del)::int as n from pg_stat_xact_user_tables
-                 where schemaname = 'ripresa' and relname <> 'metric_deltas'`;
+                 where schemaname = 'durabo' and relname <> 'metric_deltas'`;
 const WRITTEN = `select coalesce(sum(n_tup_ins + n_tup_upd + n_tup_del), 0)::int as n from pg_stat_xact_user_tables
-                  where schemaname = 'ripresa' and relname <> 'metric_deltas'`;
-const SETTINGS = `select coalesce(current_setting('ripresa.move_allowance', true), '') as a,
-                         coalesce(current_setting('ripresa.move_hold', true), '') as h,
-                         coalesce(current_setting('ripresa.move_nowait', true), '') as n`;
+                  where schemaname = 'durabo' and relname <> 'metric_deltas'`;
+const SETTINGS = `select coalesce(current_setting('durabo.move_allowance', true), '') as a,
+                         coalesce(current_setting('durabo.move_hold', true), '') as h,
+                         coalesce(current_setting('durabo.move_nowait', true), '') as n`;
 
 /** I5's status now, from a connection of its own. */
 async function i5(db: TestDb): Promise<string | undefined> {
@@ -113,7 +113,7 @@ test('rule c: a tick job never waits on history another transaction holds; the h
   await e.advance(2000);
   const holder = await db.session();
   await holder.query('begin');
-  await holder.query('select 1 from ripresa.checkpoints where task_id = $1 and seq = 1 for update', [id]);
+  await holder.query('select 1 from durabo.checkpoints where task_id = $1 and seq = 1 for update', [id]);
   let observed: Awaited<ReturnType<typeof tickWatched>>;
   try {
     observed = await tickWatched(db, e);
@@ -123,7 +123,7 @@ test('rule c: a tick job never waits on history another transaction holds; the h
   expect(observed.blocked).toBe(null);
   expect(await place(e, id)).toMatchObject({ place: 'bucket', state: 'failed', pending: true });
   expect(await history(e, id)).toMatchObject({ checkpoints: { live: 2, finished: 0 } });
-  expect(await e.one('select count(*)::int as n from ripresa.history_moves where task_id = $1', [id])).toEqual({ n: 1 });
+  expect(await e.one('select count(*)::int as n from durabo.history_moves where task_id = $1', [id])).toEqual({ n: 1 });
 });
 
 // Coordinator (r3): rule c names claim's deadline transition too, whose move ran without an
@@ -141,7 +141,7 @@ test('rule c: claim failing a task past its deadline never waits on history anot
   await e.advance(2000);
   const holder = await db.session();
   await holder.query('begin');
-  await holder.query('select 1 from ripresa.checkpoints where task_id = $1 and seq = 1 for update', [id]);
+  await holder.query('select 1 from durabo.checkpoints where task_id = $1 and seq = 1 for update', [id]);
   let observed: Awaited<ReturnType<typeof watched>>;
   try {
     observed = await watched(db, e, () => e.claim('q'));
@@ -151,7 +151,7 @@ test('rule c: claim failing a task past its deadline never waits on history anot
   expect(observed).toEqual({ blocked: null, value: [] });
   expect(await place(e, id)).toMatchObject({ place: 'bucket', state: 'failed', pending: true });
   expect(await history(e, id)).toMatchObject({ checkpoints: { live: 2, finished: 0 } });
-  expect(await e.one('select count(*)::int as n from ripresa.history_moves where task_id = $1', [id])).toEqual({ n: 1 });
+  expect(await e.one('select count(*)::int as n from durabo.history_moves where task_id = $1', [id])).toEqual({ n: 1 });
   expect((await e.query(SETTINGS))[0]).toEqual({ a: '', h: '', n: '' });
 });
 
@@ -179,7 +179,7 @@ test('claim failing a task past its deadline moves its whole history when nothin
 test('caller move settings, as the worker role: none raises what a move writes, none reaches another session, none outlives the transaction', async ({ db }) => {
   await withRoles(db, ['worker'], async (roles) => {
     const worker = roles.worker as string;
-    await db.query('select * from ripresa_v1.configure_grants($1)', [JSON.stringify({ worker: [worker] })]);
+    await db.query('select * from durabo_v1.configure_grants($1)', [JSON.stringify({ worker: [worker] })]);
     const e = await Engine.open(db);
     await buckets(e);
     const w = await db.session();
@@ -190,18 +190,18 @@ test('caller move settings, as the worker role: none raises what a move writes, 
       )
     ).rows[0];
     expect(who).toMatchObject({ u: worker, s: false });
-    await w.query("select set_config('ripresa.fake_now', $1, false)", [e.now.toISOString()]);
+    await w.query("select set_config('durabo.fake_now', $1, false)", [e.now.toISOString()]);
 
     const finish = async (sets: Record<string, string>) => {
       const t = await running(e, 3);
       await w.query('begin');
       for (const [k, v] of Object.entries(sets)) await w.query('select set_config($1, $2, true)', [k, v === '<own>' ? t.id : v]);
       const before = (await w.query<{ n: number }>(WRITTEN)).rows[0]?.n ?? 0;
-      const s = (await w.query<{ s: string }>('select ripresa_v1.complete($1, $2, $3, $4) as s', [t.lease.task_id, t.lease.epoch, t.lease.lease_token, 'null'])).rows[0]?.s;
+      const s = (await w.query<{ s: string }>('select durabo_v1.complete($1, $2, $3, $4) as s', [t.lease.task_id, t.lease.epoch, t.lease.lease_token, 'null'])).rows[0]?.s;
       const writes = ((await w.query<{ n: number }>(WRITTEN)).rows[0]?.n ?? 0) - before;
       await w.query('commit');
       const after = (await w.query(SETTINGS)).rows[0];
-      const moves = (await e.one<{ n: number }>('select count(*)::int as n from ripresa.history_moves where task_id = $1', [t.id])).n;
+      const moves = (await e.one<{ n: number }>('select count(*)::int as n from durabo.history_moves where task_id = $1', [t.id])).n;
       return { s, writes, after, at: await place(e, t.id), rows: await history(e, t.id), moves };
     };
 
@@ -209,14 +209,14 @@ test('caller move settings, as the worker role: none raises what a move writes, 
     expect(none).toMatchObject({ s: 'ok', at: { place: 'bucket', pending: false }, rows: { checkpoints: { live: 0, finished: 3 } }, moves: 0 });
     const probes: Record<string, unknown> = { role: who, none: none.writes };
     for (const sets of [
-      { 'ripresa.move_allowance': 'not-a-count' },
-      { 'ripresa.move_allowance': '-1' },
-      { 'ripresa.move_allowance': '99999999999' },
-      { 'ripresa.move_allowance': '999999999' },
-      { 'ripresa.move_hold': '<own>' },
-      { 'ripresa.move_hold': 'x'.repeat(100_000) },
-      { 'ripresa.move_nowait': 'on' },
-      { 'ripresa.move_nowait': 'garbage' },
+      { 'durabo.move_allowance': 'not-a-count' },
+      { 'durabo.move_allowance': '-1' },
+      { 'durabo.move_allowance': '99999999999' },
+      { 'durabo.move_allowance': '999999999' },
+      { 'durabo.move_hold': '<own>' },
+      { 'durabo.move_hold': 'x'.repeat(100_000) },
+      { 'durabo.move_nowait': 'on' },
+      { 'durabo.move_nowait': 'garbage' },
     ]) {
       const label = JSON.stringify(sets).slice(0, 80);
       const r = await finish(sets);
@@ -227,7 +227,7 @@ test('caller move settings, as the worker role: none raises what a move writes, 
     }
     // A zero allowance, or a hold with an allowance: only this task's history stays pending: its
     // four rows (an attempt, three checkpoints) not moved, eight writes fewer, one history_moves row.
-    for (const sets of [{ 'ripresa.move_allowance': '0' }, { 'ripresa.move_allowance': '999999999', 'ripresa.move_hold': '<own>' }]) {
+    for (const sets of [{ 'durabo.move_allowance': '0' }, { 'durabo.move_allowance': '999999999', 'durabo.move_hold': '<own>' }]) {
       const label = JSON.stringify(sets);
       const r = await finish(sets);
       probes[label] = r.writes;
@@ -238,9 +238,9 @@ test('caller move settings, as the worker role: none raises what a move writes, 
 
     // Another session's settings, its whole session long, reach none of this session's moves.
     const other = await running(e, 3);
-    await w.query("set ripresa.move_allowance = '0'");
-    await w.query(`set ripresa.move_hold = '${other.id}'`);
-    await w.query("set ripresa.move_nowait = 'on'");
+    await w.query("set durabo.move_allowance = '0'");
+    await w.query(`set durabo.move_hold = '${other.id}'`);
+    await w.query("set durabo.move_nowait = 'on'");
     expect(await e.complete(other.lease)).toBe('ok');
     expect(await place(e, other.id)).toMatchObject({ place: 'bucket', pending: false });
     expect(await history(e, other.id)).toMatchObject({ checkpoints: { live: 0, finished: 3 } });
@@ -252,9 +252,9 @@ test('caller move settings, as the worker role: none raises what a move writes, 
     const lease = await e.claimOne();
     await e.putCheckpoint(lease, 0, 'step', 's', { ok: 1 });
     await e.advance(2000);
-    await w.query("select set_config('ripresa.fake_now', $1, false)", [e.now.toISOString()]);
+    await w.query("select set_config('durabo.fake_now', $1, false)", [e.now.toISOString()]);
     await w.query('begin');
-    await w.query('select * from ripresa_v1.tick(null, 60000)');
+    await w.query('select * from durabo_v1.tick(null, 60000)');
     expect((await w.query(SETTINGS)).rows[0]).toEqual({ a: '', h: '', n: '' });
     await w.query('commit');
     expect((await w.query(SETTINGS)).rows[0]).toEqual({ a: '0', h: other.id, n: 'on' });
@@ -280,14 +280,14 @@ test('I5: an acknowledged cancellation (no lost attempt) and a resume allow no u
   const c = await e.claimOne();
   await e.cancel(id);
   await e.acknowledgeCancel(c);
-  await e.query('select ripresa_v1.resume($1)', [id]);
+  await e.query('select durabo_v1.resume($1)', [id]);
   await e.fail(await e.claimOne());
   try {
     expect(await i5(db)).toBe('holds');
-    await e.query('update ripresa.tasks set failures = 0 where id = $1', [id]);
+    await e.query('update durabo.tasks set failures = 0 where id = $1', [id]);
     expect(await i5(db)).toBe('violated');
   } finally {
-    await e.query('update ripresa.tasks set failures = 1 where id = $1', [id]);
+    await e.query('update durabo.tasks set failures = 1 where id = $1', [id]);
   }
 });
 
@@ -317,22 +317,22 @@ test('cascade: queue entries that are final parents keep their flag for cascade_
     const c = (await spawn(e, k, 0, 's', 'job', {}, { queue: 'grand' })).child_id as string;
     await e.cancel(c);
     await e.release(k);
-    await e.query("update ripresa.tasks set run_at = ripresa.now() + interval '1 day', state = 'scheduled' where id = $1", [id]);
+    await e.query("update durabo.tasks set run_at = durabo.now() + interval '1 day', state = 'scheduled' where id = $1", [id]);
   }
   await waitTasks(e, p, 22, 'abandon', kids, 'all', 0);
-  const ab = await e.one<{ id: string }>('select id from ripresa.abandoned where owner_id = $1', [owner]);
-  await e.query('select ripresa.cascade_expand_rows(array[$1::uuid], array[22], ripresa.now())', [ab.id]);
+  const ab = await e.one<{ id: string }>('select id from durabo.abandoned where owner_id = $1', [owner]);
+  await e.query('select durabo.cascade_expand_rows(array[$1::uuid], array[22], durabo.now())', [ab.id]);
   const more: string[] = [];
   for (let i = 0; i < 48; i++) more.push((await spawn(e, p, 23 + i, `c${i}`, 'job', {}, { queue: 'more' })).child_id as string);
   await waitTasks(e, p, 71, 'abandon2', more, 'all', 0);
   await e.query('begin');
   const before = new Map((await e.query<{ relname: string; n: number }>(WRITES)).map((r) => [r.relname, r.n]));
-  const result = await e.one<{ r: Record<string, number> }>('select ripresa.tick_cascade(ripresa.now(), clock_timestamp(), 40) as r');
+  const result = await e.one<{ r: Record<string, number> }>('select durabo.tick_cascade(durabo.now(), clock_timestamp(), 40) as r');
   const total = (await e.query<{ relname: string; n: number }>(WRITES)).reduce((s, r) => s + r.n - (before.get(r.relname) ?? 0), 0);
   await e.query('commit');
   expect(total).toBeLessThanOrEqual(300);
   // The queued parents' flags wait for a later batch's cascade_done; none is lost.
   expect(result.r.parents_done).toBeLessThanOrEqual(25);
   for (let i = 0; i < 5; i++) await e.tick(60000);
-  expect(await e.one('select count(*)::int as n from ripresa.final_parents')).toEqual({ n: 0 });
+  expect(await e.one('select count(*)::int as n from durabo.final_parents')).toEqual({ n: 0 });
 });

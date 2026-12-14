@@ -1,4 +1,4 @@
-// RP005 maps to ripresa.WaitDeadlock (Python round 18, item 4; core contract, "Flow control (E09)",
+// RP005 maps to durabo.WaitDeadlock (Python round 18, item 4; core contract, "Flow control (E09)",
 // "Keeping slots while waiting for children"; e2e/workers/python/wait_deadlock.py). A parent keeping
 // the only slot of its queue's limit waits without a timeout for a child that needs that slot: the
 // engine refuses the wait before storing anything. The coordinator's decision (STATUS, "Flow

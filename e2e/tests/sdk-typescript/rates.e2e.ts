@@ -2,7 +2,7 @@
 // clock: a worker whose capacity is well above the rate keeps a rate-limited queue at its rate, and
 // never above it. The fake-clock tests (tests/flow/rates*.e2e.ts) prove the engine's bound; this
 // measures the utilization a real worker's cadence of claims and ticks reaches (the rate build's
-// review, R2-B3). Wall-clock assertions, so RIPRESA_E2E_HEAVY=1 only (rules: never assert on
+// review, R2-B3). Wall-clock assertions, so DURABO_E2E_HEAVY=1 only (rules: never assert on
 // wall-clock timing in the default suite).
 //
 // Each case enqueues more than the window can start, starts one worker of concurrency 8, and counts
@@ -21,13 +21,13 @@ import type { TestDb } from '../../fixtures/index.ts';
 import { HEAVY } from '../claims/helpers.ts';
 import { test } from './support.ts';
 
-const RUN = { timeout: 120_000, skip: HEAVY ? false : 'heavy: set RIPRESA_E2E_HEAVY=1 (wall-clock utilization)' };
+const RUN = { timeout: 120_000, skip: HEAVY ? false : 'heavy: set DURABO_E2E_HEAVY=1 (wall-clock utilization)' };
 const WINDOW_S = 10;
 const WORKER = ['--queues', 'rated', '--lease', '30000', '--concurrency', '8', '--poll', '100'];
 
 async function backlog(db: TestDb, n: number): Promise<void> {
   await db.query(
-    `select ripresa_v1.enqueue('rated', 'quick', '{}') from generate_series(1, $1)`,
+    `select durabo_v1.enqueue('rated', 'quick', '{}') from generate_series(1, $1)`,
     [n],
   );
 }
@@ -35,7 +35,7 @@ async function backlog(db: TestDb, n: number): Promise<void> {
 /** Attempts started in [first, first + WINDOW_S s), and the most in any 1 s sliding window. */
 async function starts(db: TestDb): Promise<{ total: number; peak: number }> {
   return db.one<{ total: number; peak: number }>(
-    `with s as (select a.started_at as at from ripresa.attempts as a),
+    `with s as (select a.started_at as at from durabo.attempts as a),
           w as (select s.at from s where s.at < (select min(at) from s) + make_interval(secs => $1))
      select (select count(*)::int from w) as total,
             (select coalesce(max((select count(*) from w as y where y.at >= x.at and y.at < x.at + interval '1 second')), 0)::int from w as x) as peak`,
@@ -47,7 +47,7 @@ async function waitWindow(db: TestDb): Promise<void> {
   await expect
     .poll(
       async () => (await db.one<{ done: boolean }>(
-        `select coalesce(ripresa.now() >= min(started_at) + make_interval(secs => $1 + 1), false) as done from ripresa.attempts`, [WINDOW_S])).done,
+        `select coalesce(durabo.now() >= min(started_at) + make_interval(secs => $1 + 1), false) as done from durabo.attempts`, [WINDOW_S])).done,
       { timeout: (WINDOW_S + 30) * 1000, interval: 500 },
     )
     .toBe(true);
@@ -66,12 +66,12 @@ test.describe('typescript sdk: rate limits on the real clock (heavy)', () => {
   for (const [n, burst] of [[20, 1], [20, 20], [50, 5]] as const) {
     const full = burst >= n;
     test(`rate ${n} a second, burst ${burst}: ${full ? 'starts at the rate within 10%, ' : ''}never above it in the window or any second`, RUN, async ({ db, typescript }) => {
-      await db.query(`select * from ripresa_v1.put_queue('rated', $1::jsonb)`, [JSON.stringify({ rate_limit: n, rate_burst: burst })]);
+      await db.query(`select * from durabo_v1.put_queue('rated', $1::jsonb)`, [JSON.stringify({ rate_limit: n, rate_burst: burst })]);
       await backlog(db, 2 * n * WINDOW_S);
       await typescript.worker(WORKER);
       await waitWindow(db);
       const s = await starts(db);
-      const held = await db.one<{ n: number }>("select count(*)::int as n from ripresa.tasks where state = 'held'");
+      const held = await db.one<{ n: number }>("select count(*)::int as n from durabo.tasks where state = 'held'");
       console.log('measurement', JSON.stringify({ n, burst, window_s: WINDOW_S, ...s, held_now: held.n }));
       expect({ n, burst, total: (!full || s.total >= Math.floor(0.9 * n * WINDOW_S)) && s.total <= n * WINDOW_S + burst, peak: s.peak <= n + burst }).toEqual({
         n, burst, total: true, peak: true,

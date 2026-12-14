@@ -20,7 +20,7 @@ const appSpin = process.env.E2E_APP_SPIN_LOG;
 export const app = connect(appSpin ? { logger: new ConsoleLogger({ write: spinningWrite(JSON.parse(appSpin) as SpinSpec) }) } : {});
 
 const FX_URL = process.env.FX_URL ?? app.url;
-const fxPool = new pg.Pool({ connectionString: FX_URL, max: 4, application_name: 'ripresa-ts-fx' });
+const fxPool = new pg.Pool({ connectionString: FX_URL, max: 4, application_name: 'durabo-ts-fx' });
 fxPool.on('error', () => undefined);
 
 export async function closeFx(): Promise<void> {
@@ -585,7 +585,7 @@ export const raceRefusals = app.task<Record<string, never>, string[]>('race_refu
       refused.push(`${(err as Error).name}: ${(err as Error).message}`);
     }
   };
-  await tryIt(() => ctx.step('ripresa:mine', () => 1));
+  await tryIt(() => ctx.step('durabo:mine', () => 1));
   await tryIt(() => ctx.race([]));
   await tryIt(() => ctx.race([Promise.resolve(1)]));
   await tryIt(() => ctx.race('not an array' as unknown as []));

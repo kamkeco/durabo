@@ -13,9 +13,9 @@ const CAPS = [
   { task: 'parent', version: 1 },
   { task: 'child', version: 1 },
 ];
-const SEND_SQL = 'select * from ripresa_v1.send($1, $2, $3, $4, $5, $6::jsonb, $7, $8::jsonb)';
-const WAIT_SQL = 'select * from ripresa_v1.wait_tasks($1, $2, $3, $4, $5, $6::uuid[], $7, $8, $9)';
-const SPAWN_SQL = 'select * from ripresa_v1.spawn($1, $2, $3, $4, $5, $6, $7, $8)';
+const SEND_SQL = 'select * from durabo_v1.send($1, $2, $3, $4, $5, $6::jsonb, $7, $8::jsonb)';
+const WAIT_SQL = 'select * from durabo_v1.wait_tasks($1, $2, $3, $4, $5, $6::uuid[], $7, $8, $9)';
+const SPAWN_SQL = 'select * from durabo_v1.spawn($1, $2, $3, $4, $5, $6, $7, $8)';
 
 for (const kind of ['receive', 'send', 'wait', 'spawn'] as const) {
   for (const level of LEVELS) {

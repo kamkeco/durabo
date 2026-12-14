@@ -12,8 +12,8 @@ import time
 from collections.abc import Coroutine
 from typing import Any
 
-import ripresa
-from ripresa import Child, Context, NonRetryable, StepTimeout, SyncContext, TaskBound
+import durabo
+from durabo import Child, Context, NonRetryable, StepTimeout, SyncContext, TaskBound
 
 from tasks import app, fx
 
@@ -56,19 +56,19 @@ async def _spawn_all(ctx: Context, p: dict[str, Any]) -> list[Child[int]]:
 
 def _outcome(value: Any) -> Any:
     """A wait's outcome as JSON, the way the TypeScript tasks return theirs."""
-    if isinstance(value, ripresa.TimedOut):
+    if isinstance(value, durabo.TimedOut):
         return {"outcome": "timeout"}
-    if isinstance(value, ripresa.AllDone):
+    if isinstance(value, durabo.AllDone):
         return {"outcome": "value", "children": [_child(c) for c in value.children]}
-    if isinstance(value, ripresa.FirstDone):
+    if isinstance(value, durabo.FirstDone):
         return {"outcome": "value", "index": value.index, "child": _child(value.child)}
-    if isinstance(value, ripresa.Received):
+    if isinstance(value, durabo.Received):
         return {"outcome": "value", "value": value.value}
     raise TypeError(type(value))
 
 
-def _child(c: ripresa.ChildOutcome[Any]) -> dict[str, Any]:
-    if isinstance(c, ripresa.ChildSucceeded):
+def _child(c: durabo.ChildOutcome[Any]) -> dict[str, Any]:
+    if isinstance(c, durabo.ChildSucceeded):
         return {"task_id": str(c.task_id), "state": c.state, "result": c.result}
     return {"task_id": str(c.task_id), "state": c.state, "error": c.error}
 
@@ -91,16 +91,16 @@ async def fanout(ctx: Context, p: dict[str, Any]) -> Any:
         outcome = await ctx.wait_first(children, **options)
     else:
         outcome = await ctx.wait_all(children, **options)
-    if p.get("rewait") and isinstance(outcome, ripresa.TimedOut):
+    if p.get("rewait") and isinstance(outcome, durabo.TimedOut):
         return {"first": _outcome(outcome), "then": _outcome(await ctx.wait_all(children, name="rewait"))}
     await ctx.step("after", lambda: fx(ctx, "after"))
-    if not p.get("summary") or not isinstance(outcome, ripresa.AllDone):
+    if not p.get("summary") or not isinstance(outcome, durabo.AllDone):
         return _outcome(outcome)
     states: dict[str, int] = {}
     total = 0
     for i, c in enumerate(outcome.children):
         states[c.state] = states.get(c.state, 0) + 1
-        if isinstance(c, ripresa.ChildSucceeded):
+        if isinstance(c, durabo.ChildSucceeded):
             total += int(c.result)
         if c.task_id != children[i].task_id:
             raise RuntimeError(f"child {i} is out of order")
@@ -314,7 +314,7 @@ async def race_refuses_e06(ctx: Context, p: dict[str, Any]) -> dict[str, Any]:
         try:
             ctx.race(call)
             refused[what] = None
-        except ripresa.ValueProfileError as exc:
+        except durabo.ValueProfileError as exc:
             refused[what] = str(exc)
         finally:
             call.close()  # never awaited
@@ -326,6 +326,6 @@ async def race_refuses_e06(ctx: Context, p: dict[str, Any]) -> dict[str, Any]:
 async def spawn_deadlines(ctx: Context, p: dict[str, Any]) -> str:
     """Spawns a kid with deadlines (the enqueue option, contract section 5) on a queue no worker
     serves, so its start deadline stays on its row, and returns its id."""
-    deadlines = ripresa.Deadlines(start=1.5, run=2.0005, total=60, progress=0.25)
+    deadlines = durabo.Deadlines(start=1.5, run=2.0005, total=60, progress=0.25)
     child = await ctx.spawn(kid, {"n": 1}, queue="deadlines_nobody", deadlines=deadlines)
     return str(child.task_id)

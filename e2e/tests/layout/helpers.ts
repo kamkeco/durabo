@@ -14,11 +14,11 @@ import { CAPS, type Engine } from '../engine/helpers.ts';
  */
 export async function settlePublished(db: TestDb, e: Engine): Promise<void> {
   const job4 = await db.session();
-  await job4.query('select pg_advisory_lock(ripresa.lock_space(), 4)');
+  await job4.query('select pg_advisory_lock(durabo.lock_space(), 4)');
   try {
     for (let i = 0; i < 50; i++) {
       const { done } = await e.one<{ done: boolean }>(
-        'select coalesce(c.settled_fence = c.published_fence, false) as done from ripresa.retention_cursor as c',
+        'select coalesce(c.settled_fence = c.published_fence, false) as done from durabo.retention_cursor as c',
       );
       if (done) return;
       await e.tick();
@@ -26,7 +26,7 @@ export async function settlePublished(db: TestDb, e: Engine): Promise<void> {
     }
     throw new Error('the retention fence did not settle within five seconds');
   } finally {
-    await job4.query('select pg_advisory_unlock(ripresa.lock_space(), 4)');
+    await job4.query('select pg_advisory_unlock(durabo.lock_space(), 4)');
   }
 }
 
@@ -34,15 +34,15 @@ export type Place = 'active' | 'bucket' | 'overflow' | 'gone';
 
 /** Buckets for the fake clock's day to the horizon, so final transitions land in a bucket. */
 export async function buckets(e: Engine): Promise<void> {
-  await e.query('select ripresa.history_ensure_buckets(ripresa.now())');
+  await e.query('select durabo.history_ensure_buckets(durabo.now())');
 }
 
 /** Where task id is: its place, its state there, and whether it is in exactly one place. */
 export async function place(e: Engine, id: string): Promise<{ place: Place; state: string | null; pending: boolean }> {
   const rows = await e.query<{ place: Place; state: string; pending: boolean }>(
-    `select 'active' as place, state, history_pending as pending from ripresa.tasks where id = $1
-     union all select 'bucket', state, history_pending from ripresa.finished where id = $1
-     union all select 'overflow', state, history_pending from ripresa.finished_overflow where id = $1`,
+    `select 'active' as place, state, history_pending as pending from durabo.tasks where id = $1
+     union all select 'bucket', state, history_pending from durabo.finished where id = $1
+     union all select 'overflow', state, history_pending from durabo.finished_overflow where id = $1`,
     [id],
   );
   expect(rows.length).toBeLessThanOrEqual(1);
@@ -54,8 +54,8 @@ export async function history(e: Engine, id: string): Promise<Record<string, { l
   const out: Record<string, { live: number; finished: number }> = {};
   for (const m of ['attempts', 'checkpoints', 'messages', 'wait_results']) {
     const r = await e.one<{ live: number; finished: number }>(
-      `select (select count(*) from ripresa.${m} where task_id = $1)::int as live,
-              (select count(*) from ripresa.finished_${m} where task_id = $1)::int as finished`,
+      `select (select count(*) from durabo.${m} where task_id = $1)::int as live,
+              (select count(*) from durabo.finished_${m} where task_id = $1)::int as finished`,
       [id],
     );
     out[m] = r;
@@ -66,7 +66,7 @@ export async function history(e: Engine, id: string): Promise<Record<string, { l
 /** E18's deltas of transitions (kind m) so far, as from>to:op. */
 export async function deltas(e: Engine): Promise<string[]> {
   return (
-    await e.query<{ d: string }>(`select from_state || '>' || to_state || ':' || op::text as d from ripresa.metric_deltas where kind = 'm' order by id`)
+    await e.query<{ d: string }>(`select from_state || '>' || to_state || ':' || op::text as d from durabo.metric_deltas where kind = 'm' order by id`)
   ).map((r) => r.d);
 }
 
@@ -77,8 +77,8 @@ export async function running(e: Engine, n: number, queue = 'q') {
   expect(lease.task_id).toBe(id);
   if (n > 0) {
     await e.query(
-      `insert into ripresa.checkpoints (task_id, seq, kind, name, value, epoch, created_at)
-       select $1, g, 'step', 's', '{"outcome": "value", "value": 1}', $2, ripresa.now() from generate_series(0, $3::int - 1) as g`,
+      `insert into durabo.checkpoints (task_id, seq, kind, name, value, epoch, created_at)
+       select $1, g, 'step', 's', '{"outcome": "value", "value": 1}', $2, durabo.now() from generate_series(0, $3::int - 1) as g`,
       [id, lease.epoch, n],
     );
   }

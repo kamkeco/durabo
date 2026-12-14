@@ -39,7 +39,7 @@ const FIFTY = [
  * commits, and a probe visits the heap page of each head whose page isn't all-visible).
  */
 async function settle(s: pg.Client): Promise<void> {
-  await s.query('alter table ripresa.tasks set (autovacuum_enabled = off)');
+  await s.query('alter table durabo.tasks set (autovacuum_enabled = off)');
   await s.query('set synchronous_commit = on');
 }
 
@@ -48,8 +48,8 @@ test.describe('capabilities', () => {
     db,
   }) => {
     const s = await db.session();
-    await s.query(`set ripresa.fake_now = ${lit(T0)}`);
-    await s.query("select ripresa_v1.put_queue('cp', '{}')");
+    await s.query(`set durabo.fake_now = ${lit(T0)}`);
+    await s.query("select durabo_v1.put_queue('cp', '{}')");
     await settle(s);
     const warm = await warmClaim(s, 950);
     const at = `${lit(T0)}::timestamptz - interval '1 hour' + g * interval '1 ms'`;
@@ -60,11 +60,11 @@ test.describe('capabilities', () => {
       { queue: 'cp', series: 3, state: 'ready', version: 99, runAt: at },
       { queue: 'cp', series: 4, state: 'ready', version: 1, runAt: at, task: 'mmm' },
     ];
-    // 100k a routing key with RIPRESA_E2E_HEAVY=1, 10k by default.
+    // 100k a routing key with DURABO_E2E_HEAVY=1, 10k by default.
     const rows = HEAVY ? 100_000 : 10_000;
     await growBacklog(s, served, 0, rows);
     for (const b of unserved) await growBacklog(s, b, 0, rows);
-    await s.query('vacuum analyze ripresa.tasks');
+    await s.query('vacuum analyze durabo.tasks');
 
     const expected = Array.from({ length: 10 }, (_, i) => backlogId(1, i + 1));
     const variants = (['1 capability', '50 capabilities'] as const).flatMap((name) =>
@@ -97,8 +97,8 @@ test.describe('capabilities', () => {
 
   test('a worker whose 50 routing keys all have work takes them in one claim order', { timeout: 120_000 }, async ({ db }) => {
     const s = await db.session();
-    await s.query(`set ripresa.fake_now = ${lit(T0)}`);
-    await s.query("select ripresa_v1.put_queue('cp', '{}')");
+    await s.query(`set durabo.fake_now = ${lit(T0)}`);
+    await s.query("select durabo_v1.put_queue('cp', '{}')");
     await settle(s);
     const warm = await warmClaim(s, 950);
     const caps = Array.from({ length: 50 }, (_, i) => ({ task: `t${String(i).padStart(2, '0')}`, version: 1 }));
@@ -119,9 +119,9 @@ test.describe('capabilities', () => {
         200,
       );
     }
-    await s.query('vacuum analyze ripresa.tasks');
+    await s.query('vacuum analyze durabo.tasks');
     const order = await s.query<{ id: string }>(`
-      select id from ripresa.tasks where state = 'ready' and queue = 'cp' order by claim_rank, run_at, id limit 25`);
+      select id from durabo.tasks where state = 'ready' and queue = 'cp' order by claim_rank, run_at, id limit 25`);
     const sql = claimSql('cp', caps, 25);
     await rolledBack(s, sql);
     const got = await rolledBack<{ task_id: string }>(s, sql);

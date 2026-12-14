@@ -1,4 +1,4 @@
-// Golden traces: the ripresa_v1 calls a runner made for each task, as recorded on the wire, with
+// Golden traces: the durabo_v1 calls a runner made for each task, as recorded on the wire, with
 // everything that legitimately varies between runs or SDKs taken out. Each rule below is listed,
 // with its reason, in conformance/normalization.md; keep the two in step.
 
@@ -46,7 +46,7 @@ function withoutDefaults(fn: string, value: Json, callerQueue: string | undefine
 }
 
 /**
- * An option's `run_at` is an instant, and compares as one (rule 6): written as ripresa.iso() writes
+ * An option's `run_at` is an instant, and compares as one (rule 6): written as durabo.iso() writes
  * it, however the SDK wrote it (`2029-12-31T23:59:59Z` from the scenario, `...59.000Z` from a Date).
  */
 function instantsCanonical(fn: string, value: Json): Json {
@@ -158,7 +158,7 @@ function typed(type: string, text: string | null, ctx: TraceContext, leases: Map
 
 /**
  * A timestamptz as PostgreSQL or a runner wrote it ("2030-01-01 02:00:00.123456+02", ISO 8601 with
- * Z or an offset) in ripresa.iso()'s form, exact to the microsecond (review F9); undefined if it
+ * Z or an offset) in durabo.iso()'s form, exact to the microsecond (review F9); undefined if it
  * isn't one.
  */
 export function isoMicros(text: string): string | undefined {
@@ -409,11 +409,11 @@ export const LOST_GRACE_MS = 1_000;
  */
 export const SECRET_MARKER = 's3cr3t';
 const SECRET_MIN_LENGTH = 12;
-/** Session statements an SDK may send besides ripresa_v1 calls. Anything else is SQL the contract doesn't offer it. */
+/** Session statements an SDK may send besides durabo_v1 calls. Anything else is SQL the contract doesn't offer it. */
 const SESSION_SQL = /^\s*(set|reset|show|begin|start\s+transaction|commit|end|rollback|savepoint|release|listen|unlisten|discard|deallocate|select\s+1)\b|^\s*$|^\s*select\s+current_setting\('default_transaction_isolation'\)\s+as\s+isolation\s*,/i;
 // The last alternative is the session-settings check (core contract, section 6, item 2): a read of
 // the session's isolation and timeouts, which an SDK makes before its first call (the Python SDK's
-// SESSION_SETTINGS, sdk/python/src/ripresa/_conn.py).
+// SESSION_SETTINGS, sdk/python/src/durabo/_conn.py).
 /**
  * E08: a transactional step's own statements, which the contract has the SDK send (its transaction's
  * id, contract "Transactional steps (E08)" rule 3) and the scenario's step write (scenario-format.md,
@@ -425,12 +425,12 @@ const STEP_SQL = /^\s*select\s+pg_current_xact_id\s*\(\s*\)(::text)?(\s+as\s+\w+
  * to drop the notifications it sent, and its start time, to pay a lost listener's handovers once the
  * old backend has ended. Reads of pg_backend_pid() and pg_stat_activity only.
  */
-const LISTENER_SQL = /^\s*select\s(?:(?!\bripresa)[^;])*\b(?:pg_backend_pid\s*\(\s*\)|backend_start)\b(?:(?!\bripresa)[^;])*;?\s*$/is;
+const LISTENER_SQL = /^\s*select\s(?:(?!\bdurabo)[^;])*\b(?:pg_backend_pid\s*\(\s*\)|backend_start)\b(?:(?!\bdurabo)[^;])*;?\s*$/is;
 
 /**
  * The safety audit, apart from equality (coordinator's decision on review F6 and F8): every lease
  * tuple a runner sent, renewals included, is one a claim returned; it sends no SQL outside
- * ripresa_v1 but session statements; after an answer it received saying the attempt ended (a
+ * durabo_v1 but session statements; after an answer it received saying the attempt ended (a
  * terminal answer, lease_lost, or a renewal's lost) it sends nothing more for that attempt but renewals, except calls
  * already in flight and repeats of a call whose reply was lost; once it reported an attempt's
  * handler_done (`handlerDone`: when the suite read it, by task@epoch), it sends nothing more for
@@ -458,7 +458,7 @@ export function auditCalls(
   };
   for (const call of [...calls].sort((a, b) => a.n - b.n)) {
     const parsed = parseCalls(call, signatures);
-    if (parsed.length === 0 && !SESSION_SQL.test(call.sql) && !STEP_SQL.test(call.sql) && !LISTENER_SQL.test(call.sql)) out.push(`the runner sent SQL outside ripresa_v1: ${call.sql.slice(0, 100)}`);
+    if (parsed.length === 0 && !SESSION_SQL.test(call.sql) && !STEP_SQL.test(call.sql) && !LISTENER_SQL.test(call.sql)) out.push(`the runner sent SQL outside durabo_v1: ${call.sql.slice(0, 100)}`);
     for (const { fn, args } of parsed) {
       const text = (k: string): string | null | undefined => textOf(args.get(k));
       const result = call.results.at(-1);

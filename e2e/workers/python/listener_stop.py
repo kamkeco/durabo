@@ -17,7 +17,7 @@ there, the worker is asked to stop, and the lock is let go.
 Prints one JSON object: ``after``, the listener calls started after the stop; ``calls``, how many
 there were in all.
 
-RIPRESA_DSN names the database, as its owner.
+DURABO_DSN names the database, as its owner.
 """
 
 from __future__ import annotations
@@ -28,26 +28,26 @@ import os
 import sys
 from typing import Any
 
+import durabo
 import psycopg
-import ripresa
-from ripresa._listener import Listener
+from durabo._listener import Listener
 
 LOCK = 18_743_121
 BLOCKED = {
-    "startup": ("register_worker", "p_worker_id uuid, p_info jsonb", "void", "perform ripresa_v1.{held}($1, $2)"),
+    "startup": ("register_worker", "p_worker_id uuid, p_info jsonb", "void", "perform durabo_v1.{held}($1, $2)"),
     "ping": (
         "ping_listener",
         "p_channel text",
         "table (channel text, queue_usage double precision)",
-        "return query select * from ripresa_v1.{held}($1)",
+        "return query select * from durabo_v1.{held}($1)",
     ),
     "check": (
         "wake_check",
         "p_channels text[], p_work jsonb",
         "table (channel text, state text)",
-        "return query select * from ripresa_v1.{held}($1, $2)",
+        "return query select * from durabo_v1.{held}($1, $2)",
     ),
-    "pay": ("wake_handover", "p_channels text[]", "setof text", "return query select * from ripresa_v1.{held}($1)"),
+    "pay": ("wake_handover", "p_channels text[]", "setof text", "return query select * from durabo_v1.{held}($1)"),
 }
 
 
@@ -60,22 +60,22 @@ async def until(test: Any, seconds: float = 30.0) -> None:
 
 
 async def main(mode: str) -> dict[str, Any]:
-    dsn = os.environ["RIPRESA_DSN"]
+    dsn = os.environ["DURABO_DSN"]
     name, args, returns, body = BLOCKED[mode]
     held = f"{name}_held"
-    app = ripresa.App(dsn)
+    app = durabo.App(dsn)
 
     @app.task("stop_probe", queue="s1")
-    async def probe(ctx: ripresa.Context, payload: dict[str, Any]) -> int:
+    async def probe(ctx: durabo.Context, payload: dict[str, Any]) -> int:
         return 0
 
     async with (
         await psycopg.AsyncConnection.connect(dsn, autocommit=True, application_name="stop-test") as db,
         await psycopg.AsyncConnection.connect(dsn, autocommit=True, application_name="stop-test-lock") as holder,
     ):
-        await db.execute(f"alter function ripresa_v1.{name}({args}) rename to {held}")
+        await db.execute(f"alter function durabo_v1.{name}({args}) rename to {held}")
         await db.execute(
-            f"create function ripresa_v1.{name}({args}) returns {returns} language plpgsql as $$"
+            f"create function durabo_v1.{name}({args}) returns {returns} language plpgsql as $$"
             f" begin perform pg_advisory_xact_lock({LOCK}); {body.format(held=held)}; end $$"
         )
         seen: list[tuple[str, bool]] = []
@@ -100,7 +100,7 @@ async def main(mode: str) -> dict[str, Any]:
             await holder.execute("select pg_advisory_lock(%s)", (LOCK,))
             await db.execute(
                 "select pg_terminate_backend(pid) from pg_stat_activity"
-                " where datname = current_database() and application_name = 'ripresa-listener'"
+                " where datname = current_database() and application_name = 'durabo-listener'"
             )
 
         async def waiting() -> bool:

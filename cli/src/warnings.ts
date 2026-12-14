@@ -1,6 +1,6 @@
 // Warnings, the CLI's own and those Node and the libraries under it emit, collected for main.ts to
 // print once at the end: with --json, a "warnings" array in the one JSON object stderr holds; else
-// one `ripresa: warning:` line each. Nothing else writes to stderr.
+// one `durabo: warning:` line each. Nothing else writes to stderr.
 
 const pending: string[] = [];
 

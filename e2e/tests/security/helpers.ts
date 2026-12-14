@@ -34,7 +34,7 @@ export function quoteIdent(name: string): string {
 }
 
 async function withAdmin<T>(fn: (admin: pg.Client) => Promise<T>): Promise<T> {
-  const admin = new pg.Client({ connectionString: ADMIN_URL, application_name: 'ripresa-e2e-security' });
+  const admin = new pg.Client({ connectionString: ADMIN_URL, application_name: 'durabo-e2e-security' });
   admin.on('error', () => {});
   await admin.connect();
   try {
@@ -92,7 +92,7 @@ export interface Scratch {
   readonly name: string;
   readonly directUrl: string;
   readonly owner: string;
-  /** Installs sql/ripresa as the owner in one transaction, with these install settings. */
+  /** Installs sql/durabo as the owner in one transaction, with these install settings. */
   install(settings?: Record<string, string>): Promise<void>;
   /** A session as the test role (a superuser); `asOwner` switches it to the owner role. */
   session(asOwner?: boolean): Promise<pg.Client>;
@@ -110,7 +110,7 @@ export async function createScratch(): Promise<Scratch> {
   });
   const clients: pg.Client[] = [];
   const session = async (asOwner = false): Promise<pg.Client> => {
-    const client = new pg.Client({ connectionString: directUrl, application_name: 'ripresa-e2e-scratch' });
+    const client = new pg.Client({ connectionString: directUrl, application_name: 'durabo-e2e-scratch' });
     client.on('error', () => {});
     await client.connect();
     clients.push(client);

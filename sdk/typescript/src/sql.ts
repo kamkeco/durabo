@@ -1,50 +1,50 @@
-// The ripresa_v1 calls this SDK makes (protocol 1) and the rows they return. Static SQL only:
+// The durabo_v1 calls this SDK makes (protocol 1) and the rows they return. Static SQL only:
 // every value is a bound parameter, JSON travels as text cast to jsonb, so what the server parses
 // is exactly what the value-profile checks saw.
 
-export const PROTOCOL_RANGE = 'select min, max from ripresa_v1.protocol_range()';
-export const ENQUEUE = 'select task_id, created from ripresa_v1.enqueue($1, $2, $3::jsonb, $4::jsonb)';
-export const ENQUEUE_MANY = 'select idx, task_id, created from ripresa_v1.enqueue_many($1::jsonb) order by idx';
-export const CANCEL = 'select ripresa_v1.cancel($1) as status';
-export const TASK = 'select * from ripresa_v1.task($1)';
-export const REGISTER_WORKER = 'select ripresa_v1.register_worker($1, $2::jsonb)';
-export const HEARTBEAT_WORKER = 'select ripresa_v1.heartbeat_worker($1, $2)';
-export const CLAIM = 'select * from ripresa_v1.claim($1, $2, $3::jsonb, $4, $5)';
-export const RENEW = 'select task_id, status, lease_expires_at from ripresa_v1.renew($1, $2::jsonb, $3)';
-export const COMPLETE = 'select ripresa_v1.complete($1, $2, $3, $4::jsonb) as status';
-export const FAIL = 'select status, retry_at from ripresa_v1.fail($1, $2, $3, $4::jsonb, $5)';
-export const RELEASE = 'select ripresa_v1.release($1, $2, $3) as status';
-export const ACKNOWLEDGE_CANCEL = 'select ripresa_v1.acknowledge_cancel($1, $2, $3) as status';
-export const QUARANTINE = 'select ripresa_v1.quarantine($1, $2, $3, $4::jsonb) as status';
-export const CHECKPOINTS = 'select seq, kind, name, value from ripresa_v1.checkpoints($1, $2, $3)';
-export const PUT_CHECKPOINT = 'select status, value from ripresa_v1.put_checkpoint($1, $2, $3, $4, $5, $6, $7::jsonb)';
-export const SLEEP = 'select status, wake_at from ripresa_v1.sleep($1, $2, $3, $4, $5, $6::timestamptz, $7)';
+export const PROTOCOL_RANGE = 'select min, max from durabo_v1.protocol_range()';
+export const ENQUEUE = 'select task_id, created from durabo_v1.enqueue($1, $2, $3::jsonb, $4::jsonb)';
+export const ENQUEUE_MANY = 'select idx, task_id, created from durabo_v1.enqueue_many($1::jsonb) order by idx';
+export const CANCEL = 'select durabo_v1.cancel($1) as status';
+export const TASK = 'select * from durabo_v1.task($1)';
+export const REGISTER_WORKER = 'select durabo_v1.register_worker($1, $2::jsonb)';
+export const HEARTBEAT_WORKER = 'select durabo_v1.heartbeat_worker($1, $2)';
+export const CLAIM = 'select * from durabo_v1.claim($1, $2, $3::jsonb, $4, $5)';
+export const RENEW = 'select task_id, status, lease_expires_at from durabo_v1.renew($1, $2::jsonb, $3)';
+export const COMPLETE = 'select durabo_v1.complete($1, $2, $3, $4::jsonb) as status';
+export const FAIL = 'select status, retry_at from durabo_v1.fail($1, $2, $3, $4::jsonb, $5)';
+export const RELEASE = 'select durabo_v1.release($1, $2, $3) as status';
+export const ACKNOWLEDGE_CANCEL = 'select durabo_v1.acknowledge_cancel($1, $2, $3) as status';
+export const QUARANTINE = 'select durabo_v1.quarantine($1, $2, $3, $4::jsonb) as status';
+export const CHECKPOINTS = 'select seq, kind, name, value from durabo_v1.checkpoints($1, $2, $3)';
+export const PUT_CHECKPOINT = 'select status, value from durabo_v1.put_checkpoint($1, $2, $3, $4, $5, $6, $7::jsonb)';
+export const SLEEP = 'select status, wake_at from durabo_v1.sleep($1, $2, $3, $4, $5, $6::timestamptz, $7)';
 // E06 (core contract, section "Waits, mailboxes and child workflows (E06)").
-export const SPAWN = 'select status, child_id, created from ripresa_v1.spawn($1, $2, $3, $4, $5, $6, $7::jsonb, $8::jsonb)';
-export const SEND = 'select status, value from ripresa_v1.send($1, $2, $3, $4, $5, $6::jsonb, $7, $8::jsonb)';
-export const PRODUCER_SEND = 'select status, task_id from ripresa_v1.send($1::jsonb, $2, $3::jsonb)';
-export const RECEIVE = 'select status, outcome, deadline_at from ripresa_v1.receive($1, $2, $3, $4, $5, $6, $7)';
-export const WAIT_TASKS = 'select status, outcome, deadline_at from ripresa_v1.wait_tasks($1, $2, $3, $4, $5, $6::uuid[], $7, $8, $9::jsonb)';
-export const WAIT_RESULTS = 'select idx, task_id, state, result, error from ripresa_v1.wait_results($1, $2, $3, $4)';
-export const CONTINUE_AS_NEW = 'select status, run_at from ripresa_v1.continue_as_new($1, $2, $3, $4::jsonb, $5::jsonb)';
+export const SPAWN = 'select status, child_id, created from durabo_v1.spawn($1, $2, $3, $4, $5, $6, $7::jsonb, $8::jsonb)';
+export const SEND = 'select status, value from durabo_v1.send($1, $2, $3, $4, $5, $6::jsonb, $7, $8::jsonb)';
+export const PRODUCER_SEND = 'select status, task_id from durabo_v1.send($1::jsonb, $2, $3::jsonb)';
+export const RECEIVE = 'select status, outcome, deadline_at from durabo_v1.receive($1, $2, $3, $4, $5, $6, $7)';
+export const WAIT_TASKS = 'select status, outcome, deadline_at from durabo_v1.wait_tasks($1, $2, $3, $4, $5, $6::uuid[], $7, $8, $9::jsonb)';
+export const WAIT_RESULTS = 'select idx, task_id, state, result, error from durabo_v1.wait_results($1, $2, $3, $4)';
+export const CONTINUE_AS_NEW = 'select status, run_at from durabo_v1.continue_as_new($1, $2, $3, $4::jsonb, $5::jsonb)';
 // E10 (core contract, section "Schedules (E10)").
-export const PUT_SCHEDULE = 'select name, status, next_fire_at from ripresa_v1.put_schedule($1, $2::jsonb)';
-export const RECONCILE_SCHEDULES = 'select name, status, next_fire_at from ripresa_v1.reconcile_schedules($1, $2::jsonb) order by name';
-export const DELETE_SCHEDULE = 'select ripresa_v1.delete_schedule($1, $2::jsonb) as status';
-export const SCHEDULE = 'select * from ripresa_v1.schedule($1)';
-export const SCHEDULES = 'select * from ripresa_v1.schedules($1) order by name';
-export const PREVIEW_SCHEDULE = 'select fire_at, local_time from ripresa_v1.preview_schedule($1::jsonb, $2, $3::timestamptz)';
-export const NEXT_FIRE_TIMES = 'select fire_at, local_time from ripresa_v1.next_fire_times($1, $2)';
+export const PUT_SCHEDULE = 'select name, status, next_fire_at from durabo_v1.put_schedule($1, $2::jsonb)';
+export const RECONCILE_SCHEDULES = 'select name, status, next_fire_at from durabo_v1.reconcile_schedules($1, $2::jsonb) order by name';
+export const DELETE_SCHEDULE = 'select durabo_v1.delete_schedule($1, $2::jsonb) as status';
+export const SCHEDULE = 'select * from durabo_v1.schedule($1)';
+export const SCHEDULES = 'select * from durabo_v1.schedules($1) order by name';
+export const PREVIEW_SCHEDULE = 'select fire_at, local_time from durabo_v1.preview_schedule($1::jsonb, $2, $3::timestamptz)';
+export const NEXT_FIRE_TIMES = 'select fire_at, local_time from durabo_v1.next_fire_times($1, $2)';
 // How long until the next item falls due, on the database clock: next_due_at minus the `now` tick
-// used (its report says), which honours ripresa.fake_now. The worker never compares clocks.
+// used (its report says), which honours durabo.fake_now. The worker never compares clocks.
 export const TICK =
   "select t.next_due_at, t.report, (extract(epoch from t.next_due_at - (t.report ->> 'now')::timestamptz) * 1000)::float8 as due_in_ms" +
-  ' from ripresa_v1.tick($1, $2) t';
+  ' from durabo_v1.tick($1, $2) t';
 
 export type TaskState = 'scheduled' | 'ready' | 'held' | 'running' | 'waiting' | 'quarantined' | 'succeeded' | 'failed' | 'cancelled';
 export type CancelOutcome = 'cancelled' | 'cancel_requested' | 'already_finished' | 'not_found';
 
-/** What `ripresa_v1.task` says about a task. `result` and `error` are plain JSON. */
+/** What `durabo_v1.task` says about a task. `result` and `error` are plain JSON. */
 export interface TaskInfo {
   readonly taskId: string;
   readonly queue: string;
@@ -79,7 +79,7 @@ export function taskInfo(row: Record<string, unknown>): TaskInfo {
   };
 }
 
-/** One row of `ripresa_v1.claim`. */
+/** One row of `durabo_v1.claim`. */
 export interface ClaimedTask {
   readonly taskId: string;
   readonly epoch: number;

@@ -4,10 +4,10 @@ import ael.impl
 
 impl.Bind(ref.interface("observability")) {
     code = [
-        impl.file("sql/ripresa/905_metrics_read.sql")
-        impl.file("sql/ripresa/910_explain.sql")
-        impl.symbol("Telemetry", file="sdk/python/src/ripresa/_otel.py")
-        impl.symbol("Correlate", file="sdk/python/src/ripresa/_otel.py")
+        impl.file("sql/durabo/905_metrics_read.sql")
+        impl.file("sql/durabo/910_explain.sql")
+        impl.symbol("Telemetry", file="sdk/python/src/durabo/_otel.py")
+        impl.symbol("Correlate", file="sdk/python/src/durabo/_otel.py")
     ]
     verified_by = [
         impl.file("e2e/tests/stable/inventory.e2e.ts")
@@ -96,13 +96,13 @@ impl.Bind(ref.measure("fresh_span")) {
 
 ael.Config(ref.component("telemetry"), "metrics_k") {
     title = "Exact-now budget"
-    statement = "Clamp ripresa.metrics_k to 1–20000. At a larger span, metrics falls back to the published generation and metric_key_now returns unknown."
+    statement = "Clamp durabo.metrics_k to 1–20000. At a larger span, metrics falls back to the published generation and metric_key_now returns unknown."
     default = "20000"
     set_at = "dynamic"
 }
 
 impl.Bind(ref.component("telemetry").config("metrics_k")) {
-    code = [impl.file("sql/ripresa/905_metrics_read.sql")]
+    code = [impl.file("sql/durabo/905_metrics_read.sql")]
     verified_by = [impl.file("e2e/tests/metrics/scrape.e2e.ts")]
 }
 
@@ -130,7 +130,7 @@ ael.State(ref.component("telemetry"), "deltas") {
 }
 
 impl.Bind(ref.component("telemetry").state("deltas")) {
-    code = [impl.file("sql/ripresa/900_metrics_counts.sql")]
+    code = [impl.file("sql/durabo/900_metrics_counts.sql")]
 }
 
 ael.State(ref.component("telemetry"), "round") {
@@ -149,7 +149,7 @@ ael.State(ref.component("telemetry"), "round") {
 }
 
 impl.Bind(ref.component("telemetry").state("round")) {
-    code = [impl.file("sql/ripresa/901_metrics_fold.sql")]
+    code = [impl.file("sql/durabo/901_metrics_fold.sql")]
 }
 
 ael.Operation(ref.component("telemetry"), "capture") {
@@ -161,7 +161,7 @@ ael.Operation(ref.component("telemetry"), "capture") {
 }
 
 impl.Bind(ref.component("telemetry").operation("capture")) {
-    code = [impl.file("sql/ripresa/050_tables.sql"), impl.file("sql/ripresa/900_metrics_counts.sql")]
+    code = [impl.file("sql/durabo/050_tables.sql"), impl.file("sql/durabo/900_metrics_counts.sql")]
     verified_by = [impl.file("e2e/tests/metrics/provenance.e2e.ts"), impl.file("e2e/tests/metrics/counts.e2e.ts")]
 }
 
@@ -174,7 +174,7 @@ ael.Operation(ref.component("telemetry"), "fold") {
 }
 
 impl.Bind(ref.component("telemetry").operation("fold")) {
-    code = [impl.file("sql/ripresa/401_tick_run.sql"), impl.file("sql/ripresa/901_metrics_fold.sql")]
+    code = [impl.file("sql/durabo/401_tick_run.sql"), impl.file("sql/durabo/901_metrics_fold.sql")]
     verified_by = [
         impl.file("specs/MetricRounds.tla")
         impl.file("e2e/tests/metrics/tick.e2e.ts")
@@ -184,7 +184,7 @@ impl.Bind(ref.component("telemetry").operation("fold")) {
 
 ael.Operation(ref.component("telemetry"), "scrape") {
     title = "Serve metrics from one statement snapshot"
-    statement = "metrics defaults to all queues, histograms enabled, p_fresh false. Probe published counts without reading pending or deltas. On request combine the newest cuts, pending and visible tail within K. An overrun sets ripresa_metrics_exact to zero. metric_key_now instead yields false and NULL counts. Histograms are cumulative through inclusive le, +Inf, sum and count."
+    statement = "metrics defaults to all queues, histograms enabled, p_fresh false. Probe published counts without reading pending or deltas. On request combine the newest cuts, pending and visible tail within K. An overrun sets durabo_metrics_exact to zero. metric_key_now instead yields false and NULL counts. Histograms are cumulative through inclusive le, +Inf, sum and count."
     effects = ["io"]
     interface = ref.interface("observability")
     reads = [ref.component("telemetry").state("round"), ref.component("telemetry").state("deltas")]
@@ -196,7 +196,7 @@ ael.Operation(ref.component("telemetry"), "scrape") {
 }
 
 impl.Bind(ref.component("telemetry").operation("scrape")) {
-    code = [impl.file("sql/ripresa/901_metrics_fold.sql"), impl.file("sql/ripresa/905_metrics_read.sql")]
+    code = [impl.file("sql/durabo/901_metrics_fold.sql"), impl.file("sql/durabo/905_metrics_read.sql")]
     verified_by = [impl.file("e2e/tests/metrics/scrape.e2e.ts")]
 }
 
@@ -213,7 +213,7 @@ ael.Operation(ref.component("telemetry"), "demand") {
 }
 
 impl.Bind(ref.component("telemetry").operation("demand")) {
-    code = [impl.file("sql/ripresa/905_metrics_read.sql")]
+    code = [impl.file("sql/durabo/905_metrics_read.sql")]
     verified_by = [impl.file("e2e/tests/metrics/demand.e2e.ts")]
 }
 
@@ -231,7 +231,7 @@ ael.Operation(ref.component("telemetry"), "recount") {
 }
 
 impl.Bind(ref.component("telemetry").operation("recount")) {
-    code = [impl.file("sql/ripresa/915_metrics_repair.sql")]
+    code = [impl.file("sql/durabo/915_metrics_repair.sql")]
     verified_by = [impl.file("e2e/tests/metrics/repair.e2e.ts")]
 }
 
@@ -249,7 +249,7 @@ ael.Operation(ref.component("telemetry"), "explain") {
 }
 
 impl.Bind(ref.component("telemetry").operation("explain")) {
-    code = [impl.file("sql/ripresa/910_explain.sql"), impl.file("sql/ripresa/932_reads_task_detail.sql")]
+    code = [impl.file("sql/durabo/910_explain.sql"), impl.file("sql/durabo/932_reads_task_detail.sql")]
     verified_by = [impl.file("e2e/tests/metrics/explain.e2e.ts"), impl.file("e2e/tests/engine/audit-order.e2e.ts")]
 }
 
@@ -262,7 +262,7 @@ ael.Operation(ref.component("telemetry"), "lag") {
 }
 
 impl.Bind(ref.component("telemetry").operation("lag")) {
-    code = [impl.file("sql/ripresa/940_reads_health.sql"), impl.file("sql/ripresa/905_metrics_read.sql")]
+    code = [impl.file("sql/durabo/940_reads_health.sql"), impl.file("sql/durabo/905_metrics_read.sql")]
     verified_by = [
         impl.file("e2e/tests/metrics/scrape.e2e.ts")
         impl.file("e2e/tests/maintenance/idle-jobs.e2e.ts")
@@ -297,15 +297,15 @@ ael.Config(ref.component("python"), "tracing") {
 
 impl.Bind(ref.component("python").config("tracing")) {
     code = [
-        impl.symbol("ENABLED", file="sdk/python/src/ripresa/_otel.py")
-        impl.symbol("SEMCONV_VERSION", file="sdk/python/src/ripresa/_otel.py")
+        impl.symbol("ENABLED", file="sdk/python/src/durabo/_otel.py")
+        impl.symbol("SEMCONV_VERSION", file="sdk/python/src/durabo/_otel.py")
     ]
     verified_by = [impl.file("e2e/tests/sdk-python/otel.e2e.ts")]
 }
 
 ael.Operation(ref.component("python"), "instrument") {
     title = "Propagate trace context and correlate logs"
-    statement = "Inject W3C traceparent and tracestate, dropping added state then parent with warning and counter if headers exceed 16 KiB. Attempts are siblings. A continued run starts a root linked to the producer. Record replay and timings, suppress topic names, and attach only error.type, optional ripresa.error.code and an exception.type event on failure. LogRecord correlation includes nonrecording trace IDs and zero IDs when absent."
+    statement = "Inject W3C traceparent and tracestate, dropping added state then parent with warning and counter if headers exceed 16 KiB. Attempts are siblings. A continued run starts a root linked to the producer. Record replay and timings, suppress topic names, and attach only error.type, optional durabo.error.code and an exception.type event on failure. LogRecord correlation includes nonrecording trace IDs and zero IDs when absent."
     effects = ["io"]
     interface = ref.interface("observability")
     preserves = [ref.invariant("telemetry_privacy")]
@@ -313,14 +313,14 @@ ael.Operation(ref.component("python"), "instrument") {
 
 impl.Bind(ref.component("python").operation("instrument")) {
     code = [
-        impl.symbol("Telemetry::inject", file="sdk/python/src/ripresa/_otel.py")
-        impl.symbol("Telemetry::attempt_parent", file="sdk/python/src/ripresa/_otel.py")
-        impl.symbol("Telemetry::span", file="sdk/python/src/ripresa/_otel.py")
-        impl.symbol("Span::failed", file="sdk/python/src/ripresa/_otel.py")
-        impl.symbol("Correlate::filter", file="sdk/python/src/ripresa/_otel.py")
-        impl.symbol("op_name", file="sdk/python/src/ripresa/_otel.py")
-        impl.symbol("trace_ids", file="sdk/python/src/ripresa/_otel.py")
-        impl.symbol("Worker::_fetch_measured", file="sdk/python/src/ripresa/_worker.py")
+        impl.symbol("Telemetry::inject", file="sdk/python/src/durabo/_otel.py")
+        impl.symbol("Telemetry::attempt_parent", file="sdk/python/src/durabo/_otel.py")
+        impl.symbol("Telemetry::span", file="sdk/python/src/durabo/_otel.py")
+        impl.symbol("Span::failed", file="sdk/python/src/durabo/_otel.py")
+        impl.symbol("Correlate::filter", file="sdk/python/src/durabo/_otel.py")
+        impl.symbol("op_name", file="sdk/python/src/durabo/_otel.py")
+        impl.symbol("trace_ids", file="sdk/python/src/durabo/_otel.py")
+        impl.symbol("Worker::_fetch_measured", file="sdk/python/src/durabo/_worker.py")
     ]
     verified_by = [impl.file("e2e/tests/sdk-python/logs.e2e.ts"), impl.file("e2e/tests/sdk-python/otel.e2e.ts")]
 }
@@ -335,10 +335,10 @@ ael.Operation(ref.component("python"), "health") {
 
 impl.Bind(ref.component("python").operation("health")) {
     code = [
-        impl.symbol("serve", file="sdk/python/src/ripresa/_health.py")
-        impl.symbol("Health::to_json", file="sdk/python/src/ripresa/_health.py")
-        impl.symbol("Worker::health", file="sdk/python/src/ripresa/_worker.py")
-        impl.symbol("Worker::run", file="sdk/python/src/ripresa/_worker.py")
+        impl.symbol("serve", file="sdk/python/src/durabo/_health.py")
+        impl.symbol("Health::to_json", file="sdk/python/src/durabo/_health.py")
+        impl.symbol("Worker::health", file="sdk/python/src/durabo/_worker.py")
+        impl.symbol("Worker::run", file="sdk/python/src/durabo/_worker.py")
     ]
     verified_by = [impl.file("e2e/tests/sdk-python/health.e2e.ts"), impl.file("e2e/tests/sdk-python/otel.e2e.ts")]
 }

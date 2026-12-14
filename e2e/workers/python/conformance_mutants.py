@@ -1,6 +1,6 @@
 """Mutation controls for the Python runner (e2e/tests/conformance/mutants.e2e.ts): one SDK guard
 patched in the runner's own process by monkeypatching, never in the SDK's files, switched on by
-``RIPRESA_CONFORMANCE_MUTANT``. Each checks its anchor first, the source text of the code it
+``DURABO_CONFORMANCE_MUTANT``. Each checks its anchor first, the source text of the code it
 replaces: a missing anchor stops the process at once (exit 71), so a refactor can't quietly disable
 a control. Each application prints ``conformance mutant <mode>: applied to <what>`` on stderr, which
 the control checks before it reads the scenario's verdict.
@@ -35,8 +35,8 @@ def _applied(mode: str, what: str) -> None:
 def install(mode: str | None) -> None:
     if mode is None:
         return
-    from ripresa import _context, _run
-    from ripresa._errors import LeaseLost
+    from durabo import _context, _run
+    from durabo._errors import LeaseLost
 
     if mode == "sdk-fence":
         # Review B3: the lost-lease guard no longer raises, so the run goes on with its next operation.
@@ -78,7 +78,7 @@ def install(mode: str | None) -> None:
 
         def init(self: Any, rt: Any, claimed: Any, lease: Any) -> None:
             original_init(self, rt, claimed, lease)
-            logging.getLogger("ripresa.worker").warning(
+            logging.getLogger("durabo.worker").warning(
                 "payload %s",
                 json.dumps(claimed.payload, default=str),
                 extra={"sdk_specific": {"payload": claimed.payload}},
@@ -96,7 +96,7 @@ def install(mode: str | None) -> None:
 
         def init(self: Any, rt: Any, claimed: Any, lease: Any) -> None:
             original_init(self, rt, claimed, lease)
-            log = logging.getLogger("ripresa.worker")
+            log = logging.getLogger("durabo.worker")
             if mode == "sdk-log-scalar":
                 order = claimed.payload["order"]
                 log.warning("RV numeric payload %s", order, extra={"payload_order": order})
@@ -118,7 +118,7 @@ def install(mode: str | None) -> None:
             ok = value.get("ok") if kind == "step" and isinstance(value, dict) else None
             if isinstance(ok, dict):
                 fields = {k: v for k, v in ok.items() if isinstance(v, str)}
-                logging.getLogger("ripresa.worker").info("step stored", extra=fields)
+                logging.getLogger("durabo.worker").info("step stored", extra=fields)
             return await original_store(self, seq, kind, name, value, **kwargs)
 
         _run.Run.store = store  # type: ignore[method-assign]
@@ -129,14 +129,14 @@ def install(mode: str | None) -> None:
         # name (transactions/values-stay-out-of-logs: the lost COMMIT's and the live step's values).
         # Since Python round 13's encryption hook a transaction seals its value through the App's
         # codec (Codec.step), no longer through a module-level encode.
-        from ripresa import _encryption, _transaction
+        from durabo import _encryption, _transaction
 
         _anchor(mode, _transaction._attempt, 'plain = run.codec.step(value, f"transaction {name!r}")')
         original_step = _encryption.Codec.step
 
         def step(self: Any, value: Any, label: str) -> Any:
             if label.startswith("transaction "):
-                log = logging.getLogger("ripresa.worker")
+                log = logging.getLogger("durabo.worker")
 
                 def leaves(v: Any) -> None:
                     if isinstance(v, dict):
@@ -160,7 +160,7 @@ def install(mode: str | None) -> None:
         _anchor(mode, original_sleep, 'delay_ms = duration_ms("duration", duration)')
 
         def sleep(self: Any, duration: Any, *, name: str = "sleep") -> Any:
-            logging.getLogger("ripresa.worker").warning("RV duration sleep %s", duration, extra={"unrelated": duration})
+            logging.getLogger("durabo.worker").warning("RV duration sleep %s", duration, extra={"unrelated": duration})
             return original_sleep(self, duration, name=name)
 
         _context.Context.sleep = sleep  # type: ignore[method-assign]

@@ -12,9 +12,9 @@ import { Engine } from '../engine/helpers.ts';
 /** Inserts n entries of about `bytes` bytes of incompressible-ish text into a task's log. */
 async function grow(s: pg.Client, taskId: string, log: string, n: number, bytes: number): Promise<void> {
   const chunks = Math.ceil(bytes / 32);
-  await s.query('insert into ripresa.logs (task_id, log) values ($1, $2) on conflict do nothing', [taskId, log]);
+  await s.query('insert into durabo.logs (task_id, log) values ($1, $2) on conflict do nothing', [taskId, log]);
   await s.query(
-    `insert into ripresa.log_entries (task_id, log, position, run, seq, value, created_at)
+    `insert into durabo.log_entries (task_id, log, position, run, seq, value, created_at)
      select $1, $2, g, 1, 0,
             jsonb_build_object('role', 'user', 'text', (select string_agg(md5(g::text || ':' || k::text), '') from generate_series(1, $4) as k)),
             now()
@@ -34,16 +34,16 @@ test.describe("the log's reads under rule (g)", () => {
     const others: string[] = [];
     for (let i = 0; i < 20; i++) others.push(await e.enqueue('q', 'job', {}));
     // Statistics taken while the table is empty, then frozen: the stale case.
-    await s.query('alter table ripresa.log_entries set (autovacuum_enabled = off)');
-    await s.query('analyze ripresa.log_entries');
+    await s.query('alter table durabo.log_entries set (autovacuum_enabled = off)');
+    await s.query('analyze durabo.log_entries');
     await grow(s, big, 'chat', 500, 20_000);
     await grow(s, small, 'chat', 50, 20_000);
     for (const id of others) await grow(s, id, 'chat', 1000, 64);
 
     const calls = {
-      tail: (id: string) => `ripresa_v1.log_tail(${lit(id)}, 'chat', 40)`,
-      entries: (id: string) => `ripresa_v1.log_entries(${lit(id)}, 'chat', 9, 40)`,
-      head: (id: string) => `(select ripresa_v1.log_head(${lit(id)}, 'chat') as value) as h`,
+      tail: (id: string) => `durabo_v1.log_tail(${lit(id)}, 'chat', 40)`,
+      entries: (id: string) => `durabo_v1.log_entries(${lit(id)}, 'chat', 9, 40)`,
+      head: (id: string) => `(select durabo_v1.log_head(${lit(id)}, 'chat') as value) as h`,
     };
     const check = async (label: string): Promise<Record<string, number>> => {
       const p = await db.session();
@@ -69,7 +69,7 @@ test.describe("the log's reads under rule (g)", () => {
       return buffers;
     };
     const stale = await check('stale');
-    await s.query('analyze ripresa.log_entries');
+    await s.query('analyze durabo.log_entries');
     const fresh = await check('fresh');
 
     for (const b of [stale, fresh]) {

@@ -19,13 +19,13 @@ const KIDS = ['--queues', 'kids', '--concurrency', '8', '--poll', '0.2'];
 
 async function children(db: TestDb, parent: string): Promise<Array<{ id: string; n: number; state: string }>> {
   return db.query<{ id: string; n: number; state: string }>(
-    "select id::text, (payload ->> 'n')::int as n, state from ripresa_test.tasks where parent_id = $1 order by (payload ->> 'n')::int, task",
+    "select id::text, (payload ->> 'n')::int as n, state from durabo_test.tasks where parent_id = $1 order by (payload ->> 'n')::int, task",
     [parent],
   );
 }
 
 async function checkpoints(db: TestDb, task: string): Promise<Array<{ seq: number; kind: string; name: string; value: unknown }>> {
-  return db.query('select seq, kind, name, value from ripresa_test.checkpoints where task_id = $1 order by seq', [task]);
+  return db.query('select seq, kind, name, value from durabo_test.checkpoints where task_id = $1 order by seq', [task]);
 }
 
 test.describe('python sdk: waits, mailboxes and child workflows (E06)', () => {
@@ -53,7 +53,7 @@ test.describe('python sdk: waits, mailboxes and child workflows (E06)', () => {
   });
 
   test('wait_first: the first child to finish wins, with its index, whatever the others do later', { timeout: 90_000 }, async ({ db, python }) => {
-    const hold = join(mkdtempSync(join(tmpdir(), 'ripresa-first-')), 'go');
+    const hold = join(mkdtempSync(join(tmpdir(), 'durabo-first-')), 'go');
     const id = await enqueue(db, 'waits', 'fanout', { kids: [{ n: 1, hold }, { n: 2 }], mode: 'first' });
     await python.worker(PARENTS, { name: 'py-parents' });
     await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('waiting');
@@ -65,13 +65,13 @@ test.describe('python sdk: waits, mailboxes and child workflows (E06)', () => {
     // winner stays recorded.
     writeFileSync(hold, 'go');
     await expect.poll(async () => (await children(db, id))[0]?.state, { timeout: 20_000 }).toMatch(/^(succeeded|cancelled)$/);
-    expect(await db.query('select idx, child_id::text as child from ripresa_test.wait_results where task_id = $1', [id])).toEqual([{ idx: 1, child: kids[1]?.id }]);
+    expect(await db.query('select idx, child_id::text as child from durabo_test.wait_results where task_id = $1', [id])).toEqual([{ idx: 1, child: kids[1]?.id }]);
   });
 
   test('a child wait that times out: the outcome timeout, and its children cancelled unless cancel_on_timeout is False', { timeout: 90_000 }, async ({ db, python }) => {
     // Each parent waits for its child again after the timeout, without one, so it outlives the
     // timeout (a final parent's open children are cancelled anyway, by the cascade).
-    const dir = mkdtempSync(join(tmpdir(), 'ripresa-timeout-'));
+    const dir = mkdtempSync(join(tmpdir(), 'durabo-timeout-'));
     const cancelled = await enqueue(db, 'waits', 'fanout', { kids: [{ n: 1, hold: join(dir, 'one') }], timeout: 1.5, rewait: true });
     const kept = await enqueue(db, 'waits', 'fanout', { kids: [{ n: 2, hold: join(dir, 'two') }], timeout: 1.5, cancel_on_timeout: false, rewait: true });
     await python.worker(KIDS, { name: 'py-kids' });
@@ -100,7 +100,7 @@ test.describe('python sdk: waits, mailboxes and child workflows (E06)', () => {
     await expect.poll(() => taskState(db, first), { timeout: 30_000 }).toBe('succeeded');
     // The undecodable child, spawned first, was quarantined before the other finished: it didn't win.
     expect((await taskRow(db, first)).result).toMatchObject({ outcome: 'value', index: 1, child: { state: 'succeeded', result: 4 } });
-    expect(['quarantined', 'cancelled']).toContain((await db.one<{ state: string }>("select state from ripresa_test.tasks where parent_id = $1 and task = 'bad_kid'", [first])).state);
+    expect(['quarantined', 'cancelled']).toContain((await db.one<{ state: string }>("select state from durabo_test.tasks where parent_id = $1 and task = 'bad_kid'", [first])).state);
   });
 
   for (const task of ['inbox', 'inbox_sync']) {
@@ -143,7 +143,7 @@ test.describe('python sdk: waits, mailboxes and child workflows (E06)', () => {
   // maps Received to {"outcome": "value", "value": ...} and TimedOut to {"outcome": "timeout"}.
   for (const task of ['inbox', 'inbox_sync'] as const) {
     test(`a received null message and a receive's timeout are told apart (${task})`, { timeout: 90_000 }, async ({ db, python }) => {
-      const send = (id: string): Promise<unknown> => db.one("select status from ripresa_v1.send(jsonb_build_object('task_id', $1::uuid), 'n', 'null'::jsonb)", [id]);
+      const send = (id: string): Promise<unknown> => db.one("select status from durabo_v1.send(jsonb_build_object('task_id', $1::uuid), 'n', 'null'::jsonb)", [id]);
       const queued = await enqueue(db, 'waits', task, { topic: 'n', timeout: 30 });
       expect(await send(queued)).toEqual({ status: 'queued' });
       const woken = await enqueue(db, 'waits', task, { topic: 'n', timeout: 30 });
@@ -173,7 +173,7 @@ test.describe('python sdk: waits, mailboxes and child workflows (E06)', () => {
     // Two attempts recorded what the send did; the second replayed it.
     const sends = (await fx.entries(`${id}/sent`, { phase: 'done' })).map((e) => [e.attempt, e.detail]);
     expect(sends).toEqual([[1, { task_id: target, delivery: 'delivered' }], [2, { task_id: target, delivery: 'delivered' }]]);
-    expect(await db.one('select count(*)::int as n from ripresa_test.messages where task_id = $1', [target])).toEqual({ n: 0 });
+    expect(await db.one('select count(*)::int as n from durabo_test.messages where task_id = $1', [target])).toEqual({ n: 0 });
   });
 
   test('a send to a task that has finished: the delivery finished, nothing stored, from the producer and from a workflow', { timeout: 60_000 }, async ({ db, python }) => {
@@ -185,24 +185,24 @@ test.describe('python sdk: waits, mailboxes and child workflows (E06)', () => {
     const id = await enqueue(db, 'waits', 'sender', { target: done, topic: 'x', value: 2 });
     await expect.poll(() => taskState(db, id), { timeout: 30_000 }).toBe('succeeded');
     expect((await taskRow(db, id)).result).toEqual({ task_id: done, delivery: 'finished' });
-    expect(await db.one('select count(*)::int as n from ripresa_test.messages where task_id = $1', [done])).toEqual({ n: 0 });
+    expect(await db.one('select count(*)::int as n from durabo_test.messages where task_id = $1', [done])).toEqual({ n: 0 });
   });
 
   test('cancelling a waiting parent cancels it at once, and the cascade cancels its running children', { timeout: 90_000 }, async ({ db, python }) => {
-    const hold = join(mkdtempSync(join(tmpdir(), 'ripresa-cascade-')), 'never');
+    const hold = join(mkdtempSync(join(tmpdir(), 'durabo-cascade-')), 'never');
     const id = await enqueue(db, 'waits', 'fanout', { kids: [{ n: 1, hold }, { n: 2, hold }] });
     await python.worker(KIDS, { name: 'py-kids' });
     await python.worker(PARENTS, { name: 'py-parents' });
     await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('waiting');
     await expect.poll(async () => (await children(db, id)).map((k) => k.state), { timeout: 20_000 }).toEqual(['running', 'running']);
-    expect(await db.one('select ripresa_v1.cancel($1) as status', [id])).toEqual({ status: 'cancelled' });
+    expect(await db.one('select durabo_v1.cancel($1) as status', [id])).toEqual({ status: 'cancelled' });
     expect(await taskState(db, id)).toBe('cancelled');
     await expect.poll(async () => (await children(db, id)).map((k) => k.state), { timeout: 30_000 }).toEqual(['cancelled', 'cancelled']);
     expect((await checkpoints(db, id)).at(-1)).toMatchObject({ kind: 'wait', value: { outcome: 'cancelled' } });
   });
 
   test('a wait called while cancellation is requested cancels the task instead of waiting', { timeout: 60_000 }, async ({ db, fx, python }) => {
-    const go = join(mkdtempSync(join(tmpdir(), 'ripresa-cancel-wait-')), 'go');
+    const go = join(mkdtempSync(join(tmpdir(), 'durabo-cancel-wait-')), 'go');
     const id = await enqueue(db, 'waits', 'inbox', { topic: 'never', go });
     // A 30 s lease renews every 10 s, but the renewer's first renewal comes within moments of the
     // claim. Wait for that one, so the request below reaches the receive before any renewal reports
@@ -210,10 +210,10 @@ test.describe('python sdk: waits, mailboxes and child workflows (E06)', () => {
     const worker = await python.worker([...PARENTS, '--lease', '30'], { name: 'py-parents' });
     await waitForEffect(fx, id, 'before');
     const leaseExpiry = async (): Promise<string> =>
-      (await db.one<{ e: string }>('select expires_at::text as e from ripresa.leases where task_id = $1', [id])).e;
+      (await db.one<{ e: string }>('select expires_at::text as e from durabo.leases where task_id = $1', [id])).e;
     const claimed = await leaseExpiry();
     await expect.poll(leaseExpiry, { timeout: 15_000, interval: 25 }).not.toBe(claimed);
-    expect(await db.one('select ripresa_v1.cancel($1) as status', [id])).toEqual({ status: 'cancel_requested' });
+    expect(await db.one('select durabo_v1.cancel($1) as status', [id])).toEqual({ status: 'cancel_requested' });
     writeFileSync(go, 'go');
     await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('cancelled');
     expect((await checkpoints(db, id))[1]).toMatchObject({ seq: 1, kind: 'receive', name: 'never', value: { outcome: 'cancelled' } });
@@ -225,7 +225,7 @@ test.describe('python sdk: waits, mailboxes and child workflows (E06)', () => {
   test('continue_as_new starts a fresh history and keeps the mailbox: messages queued before it reach the next runs, in order', { timeout: 60_000 }, async ({ db, fx, python }) => {
     const id = await enqueue(db, 'waits', 'counter', { n: 0, seen: [], upto: 3 });
     for (const n of [1, 2, 3]) {
-      expect(await db.one("select status from ripresa_v1.send(jsonb_build_object('task_id', $1::uuid), 'inc', $2::jsonb)", [id, String(n)])).toEqual({ status: 'queued' });
+      expect(await db.one("select status from durabo_v1.send(jsonb_build_object('task_id', $1::uuid), 'inc', $2::jsonb)", [id, String(n)])).toEqual({ status: 'queued' });
     }
     await python.worker(PARENTS, { name: 'py-parents' });
     await expect.poll(() => taskState(db, id), { timeout: 30_000 }).toBe('succeeded');
@@ -238,7 +238,7 @@ test.describe('python sdk: waits, mailboxes and child workflows (E06)', () => {
 
   test('RP003 is a TaskBound: from a spawn beyond the children bound (no durable call may follow it) and from a send beyond the message bound', { timeout: 60_000 }, async ({ db, fx, python }) => {
     const id = await enqueue(db, 'waits', 'bounded', { n: 3 });
-    await db.query("update ripresa.queues set max_task_children = 2, max_task_messages = 1 where name = 'waits'");
+    await db.query("update durabo.queues set max_task_children = 2, max_task_messages = 1 where name = 'waits'");
     await python.worker(PARENTS, { name: 'py-parents' });
     await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('succeeded');
     expect((await taskRow(db, id)).result).toBe(2);
@@ -254,13 +254,13 @@ test.describe('python sdk: waits, mailboxes and child workflows (E06)', () => {
   });
 
   test("RP003 names its bound in the error's CONSTRAINT field (max_task_children, max_task_messages), and the SDK reads the bound there, never in the message", { timeout: 60_000 }, async ({ db, fx, python }) => {
-    const raised = (what: string): Promise<unknown> => db.query('select ripresa.check_task_bound($1, $2, 2, 2)', [what, randomUUID()])
+    const raised = (what: string): Promise<unknown> => db.query('select durabo.check_task_bound($1, $2, 2, 2)', [what, randomUUID()])
       .then(() => null, (err: { code?: string; constraint?: string }) => ({ code: err.code, constraint: err.constraint }));
     expect(await raised('children')).toEqual({ code: 'RP003', constraint: 'max_task_children' });
     expect(await raised('messages')).toEqual({ code: 'RP003', constraint: 'max_task_messages' });
 
     // The same CONSTRAINT under a message that names neither bound: the SDK still tells them apart.
-    await db.query(`create or replace function ripresa.check_task_bound(p_what text, p_task_id uuid, p_count bigint, p_max int)
+    await db.query(`create or replace function durabo.check_task_bound(p_what text, p_task_id uuid, p_count bigint, p_max int)
       returns void language plpgsql as $f$
       begin
         if p_count >= p_max then
@@ -268,7 +268,7 @@ test.describe('python sdk: waits, mailboxes and child workflows (E06)', () => {
         end if;
       end $f$`);
     const id = await enqueue(db, 'waits', 'bounded', { n: 3 });
-    await db.query("update ripresa.queues set max_task_children = 2, max_task_messages = 1 where name = 'waits'");
+    await db.query("update durabo.queues set max_task_children = 2, max_task_messages = 1 where name = 'waits'");
     await python.worker(PARENTS, { name: 'py-parents' });
     await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('succeeded');
     expect((await fx.entries(`${id}/bound`, { phase: 'done' }))[0]?.detail).toEqual({ name: 'TaskBound', bound: 'children' });
@@ -281,14 +281,14 @@ test.describe('python sdk: waits, mailboxes and child workflows (E06)', () => {
   test('the stored types of section 6 item 17: task_bound for an RP003 the handler lets through, wait_cancelled (not retried) for a replayed recorded cancellation', { timeout: 60_000 }, async ({ db, python }) => {
     const bound = await enqueue(db, 'waits', 'bound_fails', {}, { max_attempts: 1 });
     const waiting = await enqueue(db, 'waits', 'inbox', { topic: 'never' });
-    await db.query("update ripresa.queues set max_task_children = 2 where name = 'waits'");
+    await db.query("update durabo.queues set max_task_children = 2 where name = 'waits'");
     await python.worker(PARENTS, { name: 'py-parents' });
     await expect.poll(() => taskState(db, bound), { timeout: 20_000 }).toBe('failed');
     expect((await taskRow(db, bound)).error).toMatchObject({ type: 'task_bound', message: expect.stringMatching(/at most 2 children/) });
 
     await expect.poll(() => taskState(db, waiting), { timeout: 20_000 }).toBe('waiting');
-    expect(await db.one('select ripresa_v1.cancel($1) as status', [waiting])).toEqual({ status: 'cancelled' });
-    expect(await db.one('select ripresa_v1.resume($1) as status', [waiting])).toEqual({ status: 'resumed' });
+    expect(await db.one('select durabo_v1.cancel($1) as status', [waiting])).toEqual({ status: 'cancelled' });
+    expect(await db.one('select durabo_v1.resume($1) as status', [waiting])).toEqual({ status: 'resumed' });
     await expect.poll(() => taskState(db, waiting), { timeout: 20_000 }).toBe('failed');
     expect((await taskRow(db, waiting)).error).toMatchObject({ type: 'wait_cancelled', message: expect.stringMatching(/receive 'never' \(seq 1\) recorded the outcome cancelled/) });
     expect(await attempts(db, waiting)).toEqual([{ epoch: 1, outcome: 'waiting' }, { epoch: 2, outcome: 'failed' }]);
@@ -296,7 +296,7 @@ test.describe('python sdk: waits, mailboxes and child workflows (E06)', () => {
 
   test('an attempt whose spawn failed with RP003 may still continue as new (rule 9): the next run starts afresh', { timeout: 60_000 }, async ({ db, python }) => {
     const id = await enqueue(db, 'waits', 'spent_continue', { n: 0 });
-    await db.query("update ripresa.queues set max_task_children = 2 where name = 'waits'");
+    await db.query("update durabo.queues set max_task_children = 2 where name = 'waits'");
     await python.worker(PARENTS, { name: 'py-parents' });
     await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toMatch(/^(succeeded|failed|quarantined)$/);
     expect(await taskRow(db, id)).toMatchObject({ state: 'succeeded', result: { run: 2, n: 1 } });
@@ -330,7 +330,7 @@ test.describe('python sdk: waits, mailboxes and child workflows (E06)', () => {
     await python.worker(['--queues', 'kids', '--concurrency', '32', '--poll', '0.2'], { name: 'py-kids' });
     await expect.poll(() => taskState(db, id), { timeout: 150_000, interval: 500 }).toBe('succeeded');
     expect((await taskRow(db, id)).result).toEqual({ count: 1000, states: { succeeded: 1000 }, sum: 999 * 1000 });
-    expect(await db.one("select count(*)::int as n, count(distinct payload ->> 'n')::int as distinct_n from ripresa_test.tasks where parent_id = $1", [id])).toEqual({ n: 1000, distinct_n: 1000 });
+    expect(await db.one("select count(*)::int as n, count(distinct payload ->> 'n')::int as distinct_n from durabo_test.tasks where parent_id = $1", [id])).toEqual({ n: 1000, distinct_n: 1000 });
     const pages = [...parents.output().matchAll(/loaded (\d+) results of the child wait at seq 1001 after idx (-?\d+)/g)].map((m) => [Number(m[1]), Number(m[2])]);
     expect(pages).toEqual([[250, -1], [250, 249], [250, 499], [250, 749]]);
   });
@@ -348,7 +348,7 @@ test.describe('python sdk: waits, mailboxes and child workflows (E06)', () => {
     await python.worker(KIDS, { name: 'py-kids' });
     await expect.poll(() => taskState(db, id), { timeout: 60_000 }).toBe('succeeded');
     expect((await taskRow(db, id)).result).toEqual({ count: 100, states: { succeeded: 100 }, sum: 99 * 100 });
-    expect(await db.one("select count(*)::int as n, count(distinct payload ->> 'n')::int as distinct_n from ripresa_test.tasks where parent_id = $1", [id])).toEqual({ n: 100, distinct_n: 100 });
+    expect(await db.one("select count(*)::int as n, count(distinct payload ->> 'n')::int as distinct_n from durabo_test.tasks where parent_id = $1", [id])).toEqual({ n: 100, distinct_n: 100 });
     expect((await fxSummary(fx, id))['before/done@1']).toBe(1);
     expect((await attempts(db, id)).map((a) => a.outcome)).toEqual(['lost', 'waiting', 'succeeded']);
   });
@@ -367,6 +367,6 @@ test.describe('python sdk: waits, mailboxes and child workflows (E06)', () => {
     expect((await taskRow(db, id)).result).toEqual({ count: 20, states: { succeeded: 20 }, sum: 19 * 20 });
     expect(await attempts(db, id)).toEqual([{ epoch: 1, outcome: 'waiting' }, { epoch: 2, outcome: 'succeeded' }]);
     expect(await fxSummary(fx, id)).toEqual({ 'before/done@1': 1, 'after/done@2': 1 });
-    expect(await db.one('select count(*)::int as n, count(distinct child_id)::int as distinct_n from ripresa_test.wait_results where task_id = $1', [id])).toEqual({ n: 20, distinct_n: 20 });
+    expect(await db.one('select count(*)::int as n, count(distinct child_id)::int as distinct_n from durabo_test.wait_results where task_id = $1', [id])).toEqual({ n: 20, distinct_n: 20 });
   });
 });

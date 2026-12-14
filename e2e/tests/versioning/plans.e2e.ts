@@ -27,23 +27,23 @@ test('version_inventory keeps to indexes and to its budget over 100,000 tasks in
   await grow(e, { queue: 'big', state: 'ready', series: 1, to: 100_000 });
   await grow(e, { queue: 'big', task: 'run', state: 'running', series: 2, to: 1_500 });
   // 1,000 keys, one task each, in every state but running in turn.
-  await e.query(`insert into ripresa.tasks (id, queue, task, state, run_at, payload, max_attempts, retry, enqueued_at, root_id)
+  await e.query(`insert into durabo.tasks (id, queue, task, state, run_at, payload, max_attempts, retry, enqueued_at, root_id)
                  select ${seriesId(3, 'g')}, 'keys', 'k' || lpad(g::text, 4, '0'), (array[${STATES.map((s) => `'${s}'`).join(', ')}])[g % 5 + 1],
                         '2030-01-01T00:00:00Z'::timestamptz - interval '1 hour', '{}', 1, '{"kind": "none"}',
                         '2030-01-01T00:00:00Z'::timestamptz - interval '1 hour', ${seriesId(3, 'g')}
                  from generate_series(1, 1000) as g`);
   for (let k = 1; k <= 5; k++) expect(await drain(e, 'keys', `d${k}`, 1)).toBe('draining');
-  await e.query(`insert into ripresa.workers (id, queues, capabilities, registered_at, last_seen_at)
+  await e.query(`insert into durabo.workers (id, queues, capabilities, registered_at, last_seen_at)
                  select ${seriesId(4, 'g')}, '{keys}', jsonb_build_array(jsonb_build_object('task', 'k' || lpad(g::text, 4, '0'), 'version', 1)),
                         '2030-01-01T00:00:00Z', '2030-01-01T00:00:00Z'::timestamptz - g * interval '1 ms'
                  from generate_series(1, 3000) as g`);
-  await e.query('analyze ripresa.tasks, ripresa.workers, ripresa.version_drains');
+  await e.query('analyze durabo.tasks, durabo.workers, durabo.version_drains');
 
   const calls: string[] = [];
   const keys: string[] = [];
   let after: unknown = null;
   for (let page = 0; page < 30; page++) {
-    const sql = `select ripresa_v1.version_inventory(null, 30000, ${after === null ? 'null' : `'${JSON.stringify(after)}'`}::jsonb, ${LIMIT})`;
+    const sql = `select durabo_v1.version_inventory(null, 30000, ${after === null ? 'null' : `'${JSON.stringify(after)}'`}::jsonb, ${LIMIT})`;
     calls.push(sql);
     const { v } = await e.one<{ v: Inventory }>(`${sql} as v`);
     keys.push(...v.versions.map((r) => `${r.queue}/${r.task}`));
@@ -53,7 +53,7 @@ test('version_inventory keeps to indexes and to its budget over 100,000 tasks in
   // Every key once: big's two, the 1,000 and the five drained ones with nothing.
   expect(new Set(keys).size).toBe(keys.length);
   expect(keys.length).toBe(1_007);
-  calls.push(`select ripresa_v1.version_inventory('keys', 30000, '{"key": ["keys", "k0500", 1], "running_after": null}', ${LIMIT})`);
+  calls.push(`select durabo_v1.version_inventory('keys', 30000, '{"key": ["keys", "k0500", 1], "running_after": null}', ${LIMIT})`);
   const problems: string[] = [];
   for (const sql of calls) {
     const plans = await statementPlans(e.client, sql);
@@ -73,21 +73,21 @@ test('export_page keeps to indexes and to its budget over 100,000 live tasks in 
   await grow(e, { queue: 'big', state: 'ready', series: 1, to: 100_000 });
   await grow(e, { queue: 'big', state: 'scheduled', series: 2, to: 2_000 });
   await grow(e, { queue: 'big', state: 'running', series: 3, to: 1_500 });
-  await e.query(`insert into ripresa.tasks (id, queue, task, state, run_at, payload, max_attempts, retry, enqueued_at, root_id, epoch, finished_at, expire_at, result)
+  await e.query(`insert into durabo.tasks (id, queue, task, state, run_at, payload, max_attempts, retry, enqueued_at, root_id, epoch, finished_at, expire_at, result)
                  select ${seriesId(4, 'g')}, 'big', 'job', 'succeeded', '2030-01-01T00:00:00Z', '{}', 1, '{"kind": "none"}', '2030-01-01T00:00:00Z',
                         ${seriesId(4, 'g')}, 1, '2030-01-01T00:00:00Z', '2030-02-01T00:00:00Z', '1'
                  from generate_series(1, 20000) as g`);
   // A history for each: one attempt and three checkpoints, the newest 500 with 30 checkpoints.
-  await e.query(`insert into ripresa.attempts (task_id, epoch, worker_id, started_at, ended_at, outcome)
+  await e.query(`insert into durabo.attempts (task_id, epoch, worker_id, started_at, ended_at, outcome)
                  select ${seriesId(4, 'g')}, 1, '00000000-0000-4000-8000-0000000000c1', '2030-01-01T00:00:00Z', '2030-01-01T00:00:00Z', 'succeeded'
                  from generate_series(1, 20000) as g`);
-  await e.query(`insert into ripresa.checkpoints (task_id, seq, kind, name, value, epoch, created_at)
+  await e.query(`insert into durabo.checkpoints (task_id, seq, kind, name, value, epoch, created_at)
                  select ${seriesId(4, 'g')}, s, 'step', 's', '{"ok": 1}', 1, '2030-01-01T00:00:00Z'
                  from generate_series(1, 20000) as g, generate_series(0, 2) as s`);
-  await e.query(`insert into ripresa.checkpoints (task_id, seq, kind, name, value, epoch, created_at)
+  await e.query(`insert into durabo.checkpoints (task_id, seq, kind, name, value, epoch, created_at)
                  select ${seriesId(4, 'g')}, s, 'step', 's', '{"ok": 1}', 1, '2030-01-01T00:00:00Z'
                  from generate_series(19501, 20000) as g, generate_series(3, 29) as s`);
-  await e.query('analyze ripresa.tasks, ripresa.attempts, ripresa.checkpoints, ripresa.wait_results');
+  await e.query('analyze durabo.tasks, durabo.attempts, durabo.checkpoints, durabo.wait_results');
 
   const ids = Array.from({ length: 1000 }, (_, i) => `00000000-0000-7000-0004-${(20_000 - i * 7).toString(16).padStart(12, '0')}`);
   const filters: unknown[] = [
@@ -97,9 +97,9 @@ test('export_page keeps to indexes and to its budget over 100,000 live tasks in 
   const calls: string[] = [];
   for (const filter of filters) {
     const f = JSON.stringify(filter);
-    calls.push(`select * from ripresa_v1.export_page('${f}', null, ${LIMIT})`);
+    calls.push(`select * from durabo_v1.export_page('${f}', null, ${LIMIT})`);
     const { page } = await exportPage(e, filter, null, LIMIT);
-    if (page.next !== null) calls.push(`select * from ripresa_v1.export_page('${f}', '${JSON.stringify(page.next)}', ${LIMIT})`);
+    if (page.next !== null) calls.push(`select * from durabo_v1.export_page('${f}', '${JSON.stringify(page.next)}', ${LIMIT})`);
   }
   const problems: string[] = [];
   for (const sql of calls) {

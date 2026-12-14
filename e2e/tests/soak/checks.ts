@@ -92,7 +92,7 @@ export const EXPECTED_ERRORS: readonly ExpectedError[] = [
   {
     // Its outcome, its step failures or a call of the attempt (a page of history, say) failed on a
     // connection the fault cut: "...; its lease will expire" (sdk/typescript/src/worker.ts).
-    pattern: /^\S+Z ERROR ripresa\.worker: task \S+(:| failed \(| \().*(the|its) lease will (expire|run out)/s,
+    pattern: /^\S+Z ERROR durabo\.worker: task \S+(:| failed \(| \().*(the|its) lease will (expire|run out)/s,
     faults: RENEWAL_FAULTS,
     why: "TypeScript's worker unable to write an attempt's outcome, or to make a call of it, over connections a fault cut or held up: it lets the lease run out and the task is recovered (sdk/typescript/src/worker.ts)",
   },
@@ -121,7 +121,7 @@ export interface SizeSample {
   readonly maintenanceErrors: number;
   readonly ledgerBytes: number;
   /**
-   * E17's history layout (ripresa_v1.history_status() and the cursor's tables): buckets attached and
+   * E17's history layout (durabo_v1.history_status() and the cursor's tables): buckets attached and
    * the cap, the overflow table's rows (to 1,000), buckets due for a maintainer's detach, tasks the
    * row-delete cursor set aside (retention_deferred) and finished tasks with history still to move.
    */
@@ -299,7 +299,7 @@ export class Checks {
 
   async metrics(): Promise<boolean> {
     for (const queue of this.#options.queues) {
-      const corrections = await this.#db.query(`select * from ripresa_v1.recount_metrics($1, '{"reason": "soak"}')`, [queue]);
+      const corrections = await this.#db.query(`select * from durabo_v1.recount_metrics($1, '{"reason": "soak"}')`, [queue]);
       if (corrections.length > 0) {
         this.#journal.violate('metrics', `recount_metrics corrected queue ${queue}'s gauges`, corrections);
         return false;
@@ -311,11 +311,11 @@ export class Checks {
   async bounds(): Promise<boolean> {
     const overdue = await this.#db.query(
       `select t.id, t.queue, t.task, t.state, l.expires_at, t.run_at, t.epoch
-         from ripresa.tasks t join ripresa.leases l on l.task_id = t.id
+         from durabo.tasks t join durabo.leases l on l.task_id = t.id
         where t.state = 'running' and l.expires_at < clock_timestamp() - $1::int * interval '1 millisecond'
        union all
        select t.id, t.queue, t.task, t.state, null, t.run_at, t.epoch
-         from ripresa.tasks t
+         from durabo.tasks t
         where t.state = 'scheduled' and t.run_at < clock_timestamp() - $1::int * interval '1 millisecond'
        limit 20`,
       [this.#options.overdueMs],
@@ -325,7 +325,7 @@ export class Checks {
       return false;
     }
     const errors = await this.#db.query<{ id: string; at: Date; job: string; task_id: string | null; sqlstate: string | null; message: string | null }>(
-      'select id, at, job, task_id, sqlstate, message from ripresa.maintenance_errors order by at limit 20',
+      'select id, at, job, task_id, sqlstate, message from durabo.maintenance_errors order by at limit 20',
     );
     if (errors.length > 0) {
       this.#journal.violate('bounds', `${errors.length} maintenance error(s)`, errors);
@@ -344,25 +344,25 @@ export class Checks {
 
   async sizes(): Promise<boolean> {
       // E17's history layout: a finished task's row and history live in bucket partitions of
-      // ripresa.finished and of each member's twin, created and dropped with their buckets; each
-      // partition counts toward its tree's root, so the judgement sees ripresa.finished, not a bucket.
+      // durabo.finished and of each member's twin, created and dropped with their buckets; each
+      // partition counts toward its tree's root, so the judgement sees durabo.finished, not a bucket.
       const rows = await this.#db.query<{ relname: string; bytes: string; live: string | null; dead: string | null }>(
         `select coalesce(r.relname, c.relname) as relname, sum(pg_total_relation_size(c.oid))::bigint as bytes,
           sum(s.n_live_tup)::bigint as live, sum(s.n_dead_tup)::bigint as dead
      from pg_class c join pg_namespace n on n.oid = c.relnamespace
      left join pg_stat_user_tables s on s.relid = c.oid
      left join pg_class r on r.oid = pg_partition_root(c.oid)
-    where n.nspname = 'ripresa' and c.relkind in ('r', 'p')
+    where n.nspname = 'durabo' and c.relkind in ('r', 'p')
     group by 1`,
       );
       const [extra] = await this.#db.query<{ connections: number; deferrals: number; errors: number; ledger: string; status: Record<string, unknown>; deferred: number; moves: number }>(
         `select (select count(*)::int from pg_stat_activity where datname = current_database()) as connections,
-          (select count(*)::int from ripresa.tick_deferrals) as deferrals,
-          (select count(*)::int from ripresa.maintenance_errors) as errors,
+          (select count(*)::int from durabo.tick_deferrals) as deferrals,
+          (select count(*)::int from durabo.maintenance_errors) as errors,
           pg_total_relation_size('e2e.fx') as ledger,
-          ripresa_v1.history_status() as status,
-          (select count(*)::int from ripresa.retention_deferred) as deferred,
-          (select count(*)::int from ripresa.history_moves) as moves`,
+          durabo_v1.history_status() as status,
+          (select count(*)::int from durabo.retention_deferred) as deferred,
+          (select count(*)::int from durabo.history_moves) as moves`,
       );
       const status = extra?.status ?? {};
       const sample: SizeSample = {

@@ -93,7 +93,7 @@ test("a sentinel's handover reaches its covered worker, and its own copy, which 
 
 test('claim first (section 7, step 5): a woken sentinel claims holding the arm, so an enqueue meanwhile still notifies; its release after the claim hands over', async ({ db }) => {
   const { e, ch } = await setup(db);
-  const arm = `${1000 + Number(ch.replace('ripresa_wake_', ''))}:ExclusiveLock`;
+  const arm = `${1000 + Number(ch.replace('durabo_wake_', ''))}:ExclusiveLock`;
   const a = await WakeListener.open(db, Q, [ch]);
   expect(await a.arm([ch])).toEqual([{ channel: ch, key: 'arm', state: 'armed' }]);
   const first = await e.enqueue('q', 'job', {});
@@ -194,7 +194,7 @@ test('S1: wake_arm and wake_check refuse every isolation level but READ COMMITTE
   sdk.on('error', () => {});
   await sdk.connect();
   try {
-    const { rows } = await sdk.query('select * from ripresa_v1.wake_arm($1, $2)', [[ch], JSON.stringify(Q)]);
+    const { rows } = await sdk.query('select * from durabo_v1.wake_arm($1, $2)', [[ch], JSON.stringify(Q)]);
     expect(rows).toEqual([{ channel: ch, key: 'arm', state: 'work' }]);
   } finally {
     await sdk.end();
@@ -254,18 +254,18 @@ test('N3: the SKIP LOCKED test gives up after 100 locked rows and reports locked
   const { e, ch } = await setup(db);
   const w = await WakeListener.open(db, Q, [ch]);
   const items = Array.from({ length: 1000 }, (_, i) => ({ queue: 'q', task: 'job', payload: { i } }));
-  await e.query('select * from ripresa_v1.enqueue_many($1)', [JSON.stringify(items)]);
+  await e.query('select * from durabo_v1.enqueue_many($1)', [JSON.stringify(items)]);
   // An open transaction locks every ready row (a bulk cancellation, say).
   const l = await db.session();
   await l.query('begin');
-  await l.query("select count(*) from (select 1 from ripresa.tasks where state = 'ready' for no key update) as x");
+  await l.query("select count(*) from (select 1 from durabo.tasks where state = 'ready' for no key update) as x");
   expect(await w.arm([ch])).toEqual([{ channel: ch, key: 'arm', state: 'locked' }]);
-  // What one check reads: the rows its index scans fetch from ripresa.tasks (PostgreSQL counts them
+  // What one check reads: the rows its index scans fetch from durabo.tasks (PostgreSQL counts them
   // on each index), from the backend's pending counts, compared inside one transaction block.
   const fetched = async () =>
     (
       await w.client.query<{ n: number }>(
-        "select coalesce(sum(pg_stat_get_xact_tuples_fetched(i.indexrelid)), 0)::int as n from pg_index as i where i.indrelid = 'ripresa.tasks'::regclass",
+        "select coalesce(sum(pg_stat_get_xact_tuples_fetched(i.indexrelid)), 0)::int as n from pg_index as i where i.indrelid = 'durabo.tasks'::regclass",
       )
     ).rows[0]?.n ?? 0;
   await w.client.query('begin');
@@ -283,13 +283,13 @@ test('N3: the SKIP LOCKED test gives up after 100 locked rows and reports locked
 test('wake_arm, wake_check and wake_release validate their input', async ({ db }) => {
   const work = JSON.stringify(Q);
   const cases: [string, unknown[], string][] = [
-    ['select * from ripresa_v1.wake_arm($1, $2)', [['ripresa_wake_64'], work], 'channels[0]: must match ^ripresa_wake_([0-9]|[1-5][0-9]|6[0-3])$'],
-    ['select * from ripresa_v1.wake_arm($1, $2)', [['ripresa_wake_1', 'ripresa_wake_1'], work], 'channels[1]: must not repeat a channel'],
-    ['select * from ripresa_v1.wake_arm($1, $2)', [null, work], 'channels: must be an array of at most 64 wake channels'],
-    ['select * from ripresa_v1.wake_arm($1, $2)', [['ripresa_wake_1'], '{}'], 'work: must be a JSON array of at most 1000 {"queue", "capabilities"}'],
-    ['select * from ripresa_v1.wake_check($1, $2)', [['ripresa_wake_1'], JSON.stringify([{ queue: 'q' }])], 'work[0].capabilities: must be a JSON array of {"task", "version"}'],
-    ['select * from ripresa_v1.wake_check($1, $2)', [['ripresa_wake_1'], JSON.stringify([{ queue: 'q', capabilities: [], extra: 1 }])], 'work[0].extra: is not a known option (known: queue, capabilities)'],
-    ['select * from ripresa_v1.wake_release($1, $2)', [['ripresa_wake_1'], ['x']], 'covered[0]: must match ^ripresa_wake_([0-9]|[1-5][0-9]|6[0-3])$'],
+    ['select * from durabo_v1.wake_arm($1, $2)', [['durabo_wake_64'], work], 'channels[0]: must match ^durabo_wake_([0-9]|[1-5][0-9]|6[0-3])$'],
+    ['select * from durabo_v1.wake_arm($1, $2)', [['durabo_wake_1', 'durabo_wake_1'], work], 'channels[1]: must not repeat a channel'],
+    ['select * from durabo_v1.wake_arm($1, $2)', [null, work], 'channels: must be an array of at most 64 wake channels'],
+    ['select * from durabo_v1.wake_arm($1, $2)', [['durabo_wake_1'], '{}'], 'work: must be a JSON array of at most 1000 {"queue", "capabilities"}'],
+    ['select * from durabo_v1.wake_check($1, $2)', [['durabo_wake_1'], JSON.stringify([{ queue: 'q' }])], 'work[0].capabilities: must be a JSON array of {"task", "version"}'],
+    ['select * from durabo_v1.wake_check($1, $2)', [['durabo_wake_1'], JSON.stringify([{ queue: 'q', capabilities: [], extra: 1 }])], 'work[0].extra: is not a known option (known: queue, capabilities)'],
+    ['select * from durabo_v1.wake_release($1, $2)', [['durabo_wake_1'], ['x']], 'covered[0]: must match ^durabo_wake_([0-9]|[1-5][0-9]|6[0-3])$'],
   ];
   for (const [sql, params, message] of cases) {
     expect(await sqlError(db.query(sql, params))).toMatchObject({ code: '22023', message });
@@ -297,7 +297,7 @@ test('wake_arm, wake_check and wake_release validate their input', async ({ db }
   // Nothing was taken by the refused calls.
   expect(
     await db.query(
-      "select 1 from pg_locks where locktype = 'advisory' and classid = ripresa.lock_space()::oid and database = (select oid from pg_database where datname = current_database())",
+      "select 1 from pg_locks where locktype = 'advisory' and classid = durabo.lock_space()::oid and database = (select oid from pg_database where datname = current_database())",
     ),
   ).toEqual([]);
 });
@@ -361,12 +361,12 @@ test('A4 and C2: a wake_release refused before its body runs unlocks nothing, an
   const ch2 = (await wakeChannels(db, ['q2'])).get('q2') ?? '';
   const a = await WakeListener.open(db, Q, [ch, ch2]);
   // The arm of ch, as WakeListener.locks names it.
-  const arm = `${1000 + Number(ch.slice('ripresa_wake_'.length))}:ExclusiveLock`;
+  const arm = `${1000 + Number(ch.slice('durabo_wake_'.length))}:ExclusiveLock`;
   const held = async () => (await a.locks(db)).filter((l) => l === arm);
   await withRoles(db, ['listener'], async (roles) => {
     const role = quoteIdent(roles.listener ?? '');
-    await db.query(`grant usage on schema ripresa_v1 to ${role}`);
-    await db.query(`grant execute on function ripresa_v1.wake_arm(text[], jsonb), ripresa_v1.wake_check(text[], jsonb), ripresa_v1.wake_release(text[], text[]) to ${role}`);
+    await db.query(`grant usage on schema durabo_v1 to ${role}`);
+    await db.query(`grant execute on function durabo_v1.wake_arm(text[], jsonb), durabo_v1.wake_check(text[], jsonb), durabo_v1.wake_release(text[], text[]) to ${role}`);
     await a.client.query(`set role ${role}`);
     expect(await a.arm([ch])).toEqual([{ channel: ch, key: 'arm', state: 'armed' }]);
     expect(await held()).toHaveLength(1);
@@ -380,9 +380,9 @@ test('A4 and C2: a wake_release refused before its body runs unlocks nothing, an
     await a.client.query('reset default_transaction_isolation');
     // A4: EXECUTE revoked, the release is refused before its body runs (42501), on a session that
     // still answers; so is a call PostgreSQL can't resolve (42883). Neither unlocks anything.
-    await db.query(`revoke execute on function ripresa_v1.wake_release(text[], text[]) from ${role}`);
-    expect(await sqlError(a.client.query('select * from ripresa_v1.wake_release($1, $2)', [[ch], []]))).toMatchObject({ code: '42501' });
-    expect(await sqlError(a.client.query('select * from ripresa_v1.wake_release($1::text[])', [[ch]]))).toMatchObject({ code: '42883' });
+    await db.query(`revoke execute on function durabo_v1.wake_release(text[], text[]) from ${role}`);
+    expect(await sqlError(a.client.query('select * from durabo_v1.wake_release($1, $2)', [[ch], []]))).toMatchObject({ code: '42501' });
+    expect(await sqlError(a.client.query('select * from durabo_v1.wake_release($1::text[])', [[ch]]))).toMatchObject({ code: '42883' });
     expect((await a.client.query('select 1 as one')).rows).toEqual([{ one: 1 }]);
     expect(await held()).toHaveLength(1);
     await a.client.query('reset role');
@@ -439,8 +439,8 @@ test("wake_release and wake_handover commit with the session's synchronous_commi
     return plan?.Plan['WAL Records'];
   };
   expect(await a.arm([ch])).toEqual([{ channel: ch, key: 'arm', state: 'armed' }]);
-  expect(await wal(`select * from ripresa_v1.wake_release(array['${ch}'], '{}')`)).toBe(0);
-  expect(await wal(`select * from ripresa_v1.wake_handover(array['${ch}'])`)).toBe(0);
+  expect(await wal(`select * from durabo_v1.wake_release(array['${ch}'], '{}')`)).toBe(0);
+  expect(await wal(`select * from durabo_v1.wake_handover(array['${ch}'])`)).toBe(0);
   await b.settle(e.client);
   expect(b.heard.slice(-2)).toEqual([
     { channel: ch, payload: 'handover', pid: a.pid },

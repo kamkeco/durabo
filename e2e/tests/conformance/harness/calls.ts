@@ -1,4 +1,4 @@
-// Finds the ripresa_v1 calls in a recorded statement and gives each argument its parameter name
+// Finds the durabo_v1 calls in a recorded statement and gives each argument its parameter name
 // and type, whatever way a runner wrote the call: positional or named arguments, $n parameters,
 // casts, or inline literals in a simple query.
 
@@ -14,13 +14,13 @@ export interface Signature {
 
 export type Signatures = Map<string, Signature[]>;
 
-/** The ripresa_v1 functions of the installed engine, read from the catalog. */
+/** The durabo_v1 functions of the installed engine, read from the catalog. */
 export async function loadSignatures(client: pg.Client | pg.Pool): Promise<Signatures> {
   const { rows } = await client.query<{ fn: string; names: string[] | null; modes: string[] | null; types: string[] }>(`
     select p.proname as fn, p.proargnames as names, p.proargmodes::text[] as modes,
            array(select format_type(t, null) from unnest(p.proargtypes::oid[]) as t) as types
     from pg_proc as p join pg_namespace as n on n.oid = p.pronamespace
-          where n.nspname = 'ripresa_v1'
+          where n.nspname = 'durabo_v1'
       order by p.proname, p.pronargs, p.oid`);
   const out: Signatures = new Map();
   for (const row of rows) {
@@ -156,7 +156,7 @@ function readArg(expr: string, params: Array<string | null>): ArgText {
   return { raw: expr };
 }
 
-/** Every ripresa_v1 call in the statement, with its arguments named by the engine's signatures. */
+/** Every durabo_v1 call in the statement, with its arguments named by the engine's signatures. */
 export function parseCalls(call: WireCall, signatures: Signatures): ParsedCall[] {
   const out: ParsedCall[] = [];
   const sql = call.sql;
@@ -166,7 +166,7 @@ export function parseCalls(call: WireCall, signatures: Signatures): ParsedCall[]
       i = skipped;
       continue;
     }
-    const m = /^"?ripresa_v1"?\s*\.\s*"?([a-z_][a-z0-9_]*)"?\s*\(/i.exec(sql.slice(i, i + 80));
+    const m = /^"?durabo_v1"?\s*\.\s*"?([a-z_][a-z0-9_]*)"?\s*\(/i.exec(sql.slice(i, i + 80));
     if (m === null || (i > 0 && /[\w.]/.test(sql[i - 1]!))) {
       i = skipped !== i ? skipped : i + 1;
       continue;

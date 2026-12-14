@@ -33,7 +33,7 @@ export interface WorkerProc {
   readonly proc: ManagedProcess;
   readonly proxy: FaultProxy;
   readonly deploy: number;
-  /** RIPRESA_FAULTS it was started with (Python), if any. */
+  /** DURABO_FAULTS it was started with (Python), if any. */
   readonly faults?: string;
   /** A stop fault (SIGSTOP) has struck it. */
   stopped: boolean;
@@ -143,7 +143,7 @@ export class Fleet {
     const proc =
       sdk === 'py'
         ? await this.#python.spawn('soak.py', ['produce'], { name: 'py-producer', ready: /soak producer ready/, stdin: true })
-        : await this.#typescript.spawn('soak.ts', ['produce'], { name: 'ts-producer', ready: /soak producer ready/, stdin: true, env: { RIPRESA_LOG_LEVEL: 'warn' } });
+        : await this.#typescript.spawn('soak.ts', ['produce'], { name: 'ts-producer', ready: /soak producer ready/, stdin: true, env: { DURABO_LOG_LEVEL: 'warn' } });
     const producer = new Producer(sdk, proc);
     this.#producers.set(sdk, producer);
     this.#scanned.set(proc, { cursor: 0, sdk: 'producer' });
@@ -211,7 +211,7 @@ export class Fleet {
     });
     const url = new URL(proxy.url);
     url.searchParams.set('sslmode', 'disable'); // a TLS connection's notifications can't be shaped
-    const env = { RIPRESA_DSN: url.toString(), ...this.onStart(sdk) };
+    const env = { DURABO_DSN: url.toString(), ...this.onStart(sdk) };
     const lease = this.#options.leaseMs;
     let proc: ManagedProcess;
     try {
@@ -225,7 +225,7 @@ export class Fleet {
           : await this.#typescript.spawn(
               'soak.ts',
               ['worker', '--lease', String(lease), '--concurrency', String(this.#options.concurrency)],
-              { name: 'ts-worker', env: { ...env, RIPRESA_LOG_LEVEL: 'warn' }, ready: /soak worker ready/ },
+              { name: 'ts-worker', env: { ...env, DURABO_LOG_LEVEL: 'warn' }, ready: /soak worker ready/ },
             );
     } catch (error) {
       await proxy.close();
@@ -234,7 +234,7 @@ export class Fleet {
       if (!this.#stopping) this.#later(this.#rng.int(500, this.#options.restartMaxMs), () => this.#startWorker(sdk));
       return;
     }
-    const faults = 'RIPRESA_FAULTS' in env ? String((env as Record<string, string>).RIPRESA_FAULTS) : undefined;
+    const faults = 'DURABO_FAULTS' in env ? String((env as Record<string, string>).DURABO_FAULTS) : undefined;
     const worker: WorkerProc = { name: proc.name, sdk, proc, proxy, deploy: this.#deploy, stopped: false, ...(faults === undefined ? {} : { faults }) };
     this.#workers.add(worker);
     this.#scanned.set(proc, { cursor: 0, sdk });
@@ -245,7 +245,7 @@ export class Fleet {
   #exited(worker: WorkerProc, status: { code: number | null; signal: NodeJS.Signals | null }): void {
     const how = status.signal ?? `exit ${status.code}`;
     this.#journal.count(`fleet:exit:${worker.sdk}:${how}`);
-    // The Python SDK's faulthandler backstop (sdk/python/src/ripresa/_lease.py): a process stopped
+    // The Python SDK's faulthandler backstop (sdk/python/src/durabo/_lease.py): a process stopped
     // past its local lease deadline wakes with the watchdog's exit (70) and the backstop's (status
     // 1, a "Timeout (h:mm:ss)!" dump of every thread) both overdue, and either may end it first.
     const backstop = status.code === 1 && worker.sdk === 'py' && worker.stopped && /^Timeout \(\d+:\d\d:\d\d/m.test(worker.proc.output('err'));

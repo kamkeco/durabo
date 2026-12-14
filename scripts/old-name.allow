@@ -1,0 +1,13 @@
+# scripts/lint.sh checks tracked paths and text, excluding this file.
+# Use a path (a trailing / means a directory) or <path>:<the exact line>.
+# Historical records and pinned evidence
+research/
+.empryo/
+HANDOFF.md
+epics/STATUS.md
+BACKUP_RESTORE.md
+# Strip the original owner's name from the pinned pgtask dump.
+bench/compare/drain.py:    ddl = re.sub(r"^(?:\\(?:un)?restrict .*|ALTER .* OWNER TO ripresa;)$", "", dump.decode(), flags=re.M)
+# Project name history
+README.md:**Durabo** is the project's name (formerly **Ripresa**). The canonical repository is
+AGENTS.md:Durabo (formerly the working name Ripresa) is an open-source durable-execution library on Postgres, a DBOS/Absurd competitor that Duy is building as a personal project. It has nothing to do with his employer. Never bring employer code, data, credentials or internal names into this repo.

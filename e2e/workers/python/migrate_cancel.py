@@ -19,7 +19,7 @@ returned; then, once migrate() returned, ``backends`` (the session's, by its app
 ``lock`` (what another session's migrate_lock() says) and ``ticks`` (the batch's runs, counted by
 public.e17_cancel_seq).
 
-RIPRESA_DSN names the database, as the owner, with an application_name of its own.
+DURABO_DSN names the database, as the owner, with an application_name of its own.
 """
 
 from __future__ import annotations
@@ -37,10 +37,10 @@ from psycopg.conninfo import conninfo_to_dict
 
 def main() -> int:
     mode, bundle = sys.argv[1], sys.argv[2]
-    import ripresa
+    import durabo
 
-    ripresa.enable_logging()
-    dsn = os.environ["RIPRESA_DSN"]
+    durabo.enable_logging()
+    dsn = os.environ["DURABO_DSN"]
     application = conninfo_to_dict(dsn)["application_name"]
     paused, resume, cancelled = threading.Event(), threading.Event(), threading.Event()
     after: list[str] = []
@@ -68,7 +68,7 @@ def main() -> int:
         return result
 
     psycopg.Cursor.execute = execute  # type: ignore[method-assign]
-    app = ripresa.App(dsn)
+    app = durabo.App(dsn)
 
     async def scenario() -> dict[str, Any]:
         loop = asyncio.get_running_loop()
@@ -105,10 +105,10 @@ def main() -> int:
                 report["outcome"] = "cancelled"
             report["after"] = after
             report["backends"] = await backends()
-            row = await (await observer.execute("select status from ripresa.migrate_lock()")).fetchone()
+            row = await (await observer.execute("select status from durabo.migrate_lock()")).fetchone()
             report["lock"] = row[0] if row else None
             if report["lock"] == "acquired":
-                await observer.execute("select ripresa.migrate_unlock()")
+                await observer.execute("select durabo.migrate_unlock()")
             query = "select case when is_called then last_value else 0 end from public.e17_cancel_seq"
             row = await (await observer.execute(query)).fetchone()
             report["ticks"] = row[0] if row else None

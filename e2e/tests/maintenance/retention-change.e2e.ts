@@ -14,15 +14,15 @@ const CAPS = [
   { task: 'child', version: 1 },
   { task: 'job', version: 1 },
 ];
-const COMPLETE_SQL = 'select ripresa_v1.complete($1, $2, $3, $4) as s';
-const TICK_SQL = 'select * from ripresa_v1.tick(null, 60000)';
+const COMPLETE_SQL = 'select durabo_v1.complete($1, $2, $3, $4) as s';
+const TICK_SQL = 'select * from durabo_v1.tick(null, 60000)';
 const OLD = 10_000;
 const NEW = 100_000;
 
 /** expire_at - finished_at of a task, in milliseconds, and its state. */
 async function retentionOf(e: Engine, id: string) {
   return e.one<{ state: string; ms: number }>(
-    'select state, (extract(epoch from expire_at - finished_at) * 1000)::int as ms from ripresa_test.tasks where id = $1',
+    'select state, (extract(epoch from expire_at - finished_at) * 1000)::int as ms from durabo_test.tasks where id = $1',
     [id],
   );
 }
@@ -30,7 +30,7 @@ async function retentionOf(e: Engine, id: string) {
 /** A REPEATABLE READ session on e's clock: each statement its own transaction, unless it begins one. */
 async function caller(sessions: Sessions, e: Engine): Promise<Session> {
   const s = await sessions.open('caller');
-  await s.query("select set_config('ripresa.fake_now', $1, false), set_config('default_transaction_isolation', 'repeatable read', false)", [
+  await s.query("select set_config('durabo.fake_now', $1, false), set_config('default_transaction_isolation', 'repeatable read', false)", [
     e.now.toISOString(),
   ]);
   return s;
@@ -53,7 +53,7 @@ test.describe("a final transition takes its queue's retention as its call sees i
     await raise(e);
     expect((await sqlError(c.query(COMPLETE_SQL, [a, lease(a).epoch, lease(a).lease_token, '1'])))?.code).toBe('40001');
     await c.rollback();
-    expect((await e.one<{ state: string }>('select state from ripresa_test.tasks where id = $1', [a])).state).toBe('running');
+    expect((await e.one<{ state: string }>('select state from durabo_test.tasks where id = $1', [a])).state).toBe('running');
     // The retry, and the next call, see it.
     expect(await c.query(COMPLETE_SQL, [a, lease(a).epoch, lease(a).lease_token, '1'])).toEqual([{ s: 'ok' }]);
     expect(await retentionOf(e, a)).toEqual({ state: 'succeeded', ms: NEW });
@@ -68,7 +68,7 @@ test.describe("a final transition takes its queue's retention as its call sees i
     const l = await e.claimOne('q', { caps: CAPS });
     const c = await caller(sessions, e);
     await raise(e);
-    expect(await c.query('select status from ripresa_v1.fail($1, $2, $3, $4, false)', [id, l.epoch, l.lease_token, JSON.stringify(BOOM)])).toEqual([
+    expect(await c.query('select status from durabo_v1.fail($1, $2, $3, $4, false)', [id, l.epoch, l.lease_token, JSON.stringify(BOOM)])).toEqual([
       { status: 'failed' },
     ]);
     expect(await retentionOf(e, id)).toEqual({ state: 'failed', ms: NEW });
@@ -81,7 +81,7 @@ test.describe("a final transition takes its queue's retention as its call sees i
     await e.advance(2_000);
     const c = await caller(sessions, e);
     await raise(e);
-    await c.query("select * from ripresa_v1.claim('00000000-0000-4000-8000-00000000000a', 'q', $1, 10, 10000)", [JSON.stringify(CAPS)]);
+    await c.query("select * from durabo_v1.claim('00000000-0000-4000-8000-00000000000a', 'q', $1, 10, 10000)", [JSON.stringify(CAPS)]);
     expect(await retentionOf(e, id)).toEqual({ state: 'failed', ms: NEW });
   });
 

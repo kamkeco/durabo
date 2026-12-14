@@ -11,8 +11,8 @@ const CAPS = [
   { task: 'parent', version: 1 },
   { task: 'child', version: 1 },
 ];
-const SEND_SQL = 'select * from ripresa_v1.send($1, $2, $3, $4, $5, $6::jsonb, $7, $8::jsonb)';
-const COMPLETE_SQL = 'select ripresa_v1.complete($1, $2, $3, $4) as s';
+const SEND_SQL = 'select * from durabo_v1.send($1, $2, $3, $4, $5, $6::jsonb, $7, $8::jsonb)';
+const COMPLETE_SQL = 'select durabo_v1.complete($1, $2, $3, $4) as s';
 
 async function parentAndChild(e: Engine) {
   await e.enqueue('q', 'parent', {});
@@ -31,7 +31,7 @@ test.describe('a durable send to a child that is finishing', () => {
     const { p, c, child } = await parentAndChild(e);
     // The child's row is held, so the completion and then the send queue up behind it, in that
     // order: the completion will want the parent next.
-    const holder = await sessions.holding('holder', 'select 1 from ripresa.tasks where id = $1 for update', [child]);
+    const holder = await sessions.holding('holder', 'select 1 from durabo.tasks where id = $1 for update', [child]);
     const finisher = await sessionAt(sessions, 'finisher', 'read committed');
     const sender = await sessionAt(sessions, 'sender', 'read committed');
     const completing = finisher.start(COMPLETE_SQL, completeArgs(c));
@@ -63,7 +63,7 @@ test.describe('a durable send to a child that is finishing', () => {
       const delivery = sent[0]!.value.delivery;
       deliveries.set(delivery, (deliveries.get(delivery) ?? 0) + 1);
       // A message that arrived before the child finished is kept; one after is refused.
-      const kept = await db.query('select 1 from ripresa.messages where task_id = $1', [child]);
+      const kept = await db.query('select 1 from durabo.messages where task_id = $1', [child]);
       expect(kept.length).toBe(delivery === 'queued' ? 1 : 0);
       expect(['queued', 'finished']).toContain(delivery);
       expect(await e.complete(p, null)).toBe('ok');

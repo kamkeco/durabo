@@ -20,7 +20,7 @@ const BIN = pgBin();
 test('CLI Astra review 2, B2: by default and with channel_binding=prefer the CLI authenticates with SCRAM-SHA-256-PLUS when the TLS server offers it, with disable or without TLS with SCRAM-SHA-256; require binds, and refuses SCRAM without TLS, trust and a password request, sending no password', { timeout: 180_000, skip: skipWithoutPg(BIN) }, async ({ procs }) => {
   const server = await startTlsServer(BIN);
   const recorder = await startRecorder(server.port, server.serverCert, server.serverKey);
-  const home = mkdtempSync('/tmp/ripresa-binding-home-');
+  const home = mkdtempSync('/tmp/durabo-binding-home-');
   const url = (user: string, query: string): string => `postgresql://${user}:${PASSWORD}@127.0.0.1:${recorder.port}/postgres?${query}`;
   const at = async (u: string, env: Record<string, string> = {}) => {
     recorder.reset();
@@ -42,7 +42,7 @@ test('CLI Astra review 2, B2: by default and with channel_binding=prefer the CLI
     expect(await at(url('scramuser', 'sslmode=disable&channel_binding=require'))).toMatchObject({
       code: 3, mechanisms: [], message: expect.stringContaining('channel binding is required, but the server did not offer an authentication method that supports channel binding at 127.0.0.1:'),
     });
-    expect(await at(url('ripresa', 'sslmode=require&channel_binding=require'))).toMatchObject({
+    expect(await at(url('durabo', 'sslmode=require&channel_binding=require'))).toMatchObject({
       code: 3, mechanisms: [], message: expect.stringContaining('channel binding required, but the server authenticated the client without channel binding'),
     });
     const refused = await at(url('pwuser', 'sslmode=require&channel_binding=require'));
@@ -72,7 +72,7 @@ test('CLI Astra review 2, B2: by default and with channel_binding=prefer the CLI
 test('CLI Astra review 3, S13: with node-postgres\'s MD5 handler renamed, or its listener calling another method, channel_binding=require fails the connection before sending anything, naming the handler, while the mutated copies without require still answer the MD5 request', { timeout: 180_000, skip: skipWithoutPg(BIN) }, async ({ procs }) => {
   const server = await startTlsServer(BIN);
   const recorder = await startRecorder(server.port, server.serverCert, server.serverKey);
-  const dir = mkdtempSync('/tmp/ripresa-binding-mutants-');
+  const dir = mkdtempSync('/tmp/durabo-binding-mutants-');
   const bundle = readFileSync(await cliBundle(), 'utf8');
   // Each edit must be found exactly once: a node-postgres that changed fails here, never mutating nothing.
   const mutant = (name: string, edits: Array<[string, string]>): string => {

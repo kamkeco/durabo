@@ -111,7 +111,7 @@ for (const k of KINDS) {
     }
     // Mode all over a blocked child and another is refused; mode first, which the other resolves, waits.
     expect((await sqlError(waitTasks(e, lease(p), 2, 'w', [child, other])))?.code).toBe('RP005');
-    expect(await e.query('select seq from ripresa.checkpoints where task_id = $1 and seq = 2', [parent])).toEqual([]);
+    expect(await e.query('select seq from durabo.checkpoints where task_id = $1 and seq = 2', [parent])).toEqual([]);
     expect(await states(e, [parent])).toEqual(['running']);
     expect((await waitTasks(e, lease(p), 2, 'w', [child, other], 'first')).status).toBe('waiting');
     expect((await e.claimOne('elsewhere')).task_id).toBe(other);
@@ -178,14 +178,14 @@ test("the flow job sweeps the slot a sleeping task kept of a removed limit, and 
   const of = (id: string) => lease(claimed.find((c) => c.task_id === id) as never);
   expect((await e.sleep(of(sleeper), 0, 'nap', { delayMs: 600_000 })).status).toBe('suspended');
   expect((await receive(e, of(waiter), 0, 'r', 'go')).status).toBe('waiting');
-  const [{ id: key }] = await e.query<{ id: string }>("select id from ripresa.flow_keys where key = 'k'") as [{ id: string }];
+  const [{ id: key }] = await e.query<{ id: string }>("select id from durabo.flow_keys where key = 'k'") as [{ id: string }];
   await e.putQueue('q', { max_running_per_key: null });
   await e.tick();
-  expect(await e.query('select task_id from ripresa.flow_slots where key_id = $1', [key])).toEqual([{ task_id: waiter }]);
-  expect(await e.query('select 1 from ripresa.flow_removed where key_id = $1', [key])).toHaveLength(1);
+  expect(await e.query('select task_id from durabo.flow_slots where key_id = $1', [key])).toEqual([{ task_id: waiter }]);
+  expect(await e.query('select 1 from durabo.flow_removed where key_id = $1', [key])).toHaveLength(1);
   await send(e, waiter, 'go', 1);
   expect((await e.claimOne('q')).task_id).toBe(waiter);
   await e.tick();
-  expect(await e.query('select 1 from ripresa.flow_slots where key_id = $1', [key])).toEqual([]);
-  expect(await e.query('select 1 from ripresa.flow_removed where key_id = $1', [key])).toEqual([]);
+  expect(await e.query('select 1 from durabo.flow_slots where key_id = $1', [key])).toEqual([]);
+  expect(await e.query('select 1 from durabo.flow_removed where key_id = $1', [key])).toEqual([]);
 });

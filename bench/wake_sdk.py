@@ -17,18 +17,18 @@ import time
 
 from common import connect, parallel, run_benchmark
 
-ENQUEUE = "select task_id from ripresa_v1.enqueue(%s, 'job', '{}', '{}')"
-SEND = "select status from ripresa_v1.send(jsonb_build_object('task_id', %s::uuid), 'go', '{}')"
+ENQUEUE = "select task_id from durabo_v1.enqueue(%s, 'job', '{}', '{}')"
+SEND = "select status from durabo_v1.send(jsonb_build_object('task_id', %s::uuid), 'go', '{}')"
 
 
 def worker(url, queue, resume, push, stop, barrier, out):
-    import ripresa
+    import durabo
 
-    app = ripresa.App(url)
+    app = durabo.App(url)
     starts = []
 
     @app.task("job", queue=queue)
-    async def job(ctx: ripresa.Context, payload: object) -> None:
+    async def job(ctx: durabo.Context, payload: object) -> None:
         if resume:
             await ctx.receive("go")
         started = time.monotonic()
@@ -52,7 +52,7 @@ def worker(url, queue, resume, push, stop, barrier, out):
 
 def producer(url, queue, resume, n, max_gap, stop, barrier, out):
     commits = {}
-    with connect(url, application_name="ripresa-bench-producer") as conn:
+    with connect(url, application_name="durabo-bench-producer") as conn:
         barrier.wait()
         try:
             # Prepare all receivers up front. Sending the next message never depends on how
@@ -60,7 +60,7 @@ def producer(url, queue, resume, n, max_gap, stop, barrier, out):
             if resume:
                 tasks = [conn.execute(ENQUEUE, (queue,)).fetchone()[0] for _ in range(n)]
                 deadline = time.monotonic() + 60
-                waiting = "select count(*) from ripresa.tasks where queue = %s and state = 'waiting'"
+                waiting = "select count(*) from durabo.tasks where queue = %s and state = 'waiting'"
                 while conn.execute(waiting, (queue,)).fetchone()[0] != n:
                     if time.monotonic() > deadline:
                         raise TimeoutError("receivers did not all suspend")
@@ -96,8 +96,8 @@ def body(run, url, params):
         for resume, push in shapes:
             queue = f"wq_{workers}_{int(resume)}_{int(push)}"
             with connect(url) as conn:
-                conn.execute("select ripresa_v1.put_queue(%s, '{}')", (queue,))
-                channel = conn.execute("select channel from ripresa_v1.queue_channels(array[%s])", (queue,)).fetchone()[
+                conn.execute("select durabo_v1.put_queue(%s, '{}')", (queue,))
+                channel = conn.execute("select channel from durabo_v1.queue_channels(array[%s])", (queue,)).fetchone()[
                     0
                 ]
             stop = multiprocessing.get_context("spawn").Event()

@@ -35,7 +35,7 @@ export class WakeListener {
   readonly handover = new Set<string>();
   /** Everything delivered, unfiltered, in order. */
   readonly heard: Heard[] = [];
-  readonly fence = `ripresa_ping_${randomBytes(6).toString('hex')}`;
+  readonly fence = `durabo_ping_${randomBytes(6).toString('hex')}`;
   pid = 0;
   private fences = 0;
 
@@ -69,7 +69,7 @@ export class WakeListener {
   /** wake_arm on `channels`; records the keys it took. */
   async arm(channels: string[]): Promise<{ channel: string; key: Key | null; state: string }[]> {
     const { rows } = await this.client.query<{ channel: string; key: Key | null; state: string }>(
-      'select * from ripresa_v1.wake_arm($1, $2)',
+      'select * from durabo_v1.wake_arm($1, $2)',
       [channels, JSON.stringify(this.set)],
     );
     for (const r of rows) {
@@ -80,7 +80,7 @@ export class WakeListener {
   }
 
   async check(channels: string[]): Promise<{ channel: string; state: string }[]> {
-    return (await this.client.query<{ channel: string; state: string }>('select * from ripresa_v1.wake_check($1, $2)', [channels, JSON.stringify(this.set)])).rows;
+    return (await this.client.query<{ channel: string; state: string }>('select * from durabo_v1.wake_check($1, $2)', [channels, JSON.stringify(this.set)])).rows;
   }
 
   /** wake_release of `channels` (every channel holding a key by default); the channels handed over. */
@@ -88,13 +88,13 @@ export class WakeListener {
     const armed = channels.filter((c) => this.keys.get(c) === 'arm');
     const covered = channels.filter((c) => this.keys.get(c) === 'cover');
     for (const c of channels) this.keys.delete(c);
-    const { rows } = await this.client.query<{ wake_release: string }>('select * from ripresa_v1.wake_release($1, $2)', [armed, covered]);
+    const { rows } = await this.client.query<{ wake_release: string }>('select * from durabo_v1.wake_release($1, $2)', [armed, covered]);
     return rows.map((r) => r.wake_release);
   }
 
   /** wake_handover: the handover alone, for channels whose arm this session gave up without one. */
   async handOver(channels: string[]): Promise<string[]> {
-    const { rows } = await this.client.query<{ wake_handover: string }>('select * from ripresa_v1.wake_handover($1)', [channels]);
+    const { rows } = await this.client.query<{ wake_handover: string }>('select * from durabo_v1.wake_handover($1)', [channels]);
     return rows.map((r) => r.wake_handover);
   }
 
@@ -109,14 +109,14 @@ export class WakeListener {
   /** Waits until every notification committed before this call has arrived: pings the fence through `via`. */
   async settle(via: { query(text: string, params?: unknown[]): Promise<unknown> }): Promise<void> {
     const before = this.fences;
-    await via.query('select * from ripresa_v1.ping_listener($1)', [this.fence]);
+    await via.query('select * from durabo_v1.ping_listener($1)', [this.fence]);
     await waitUntil(() => (this.fences > before ? true : undefined), `the fence notification on ${this.fence}`, { timeoutMs: 20_000, intervalMs: 5 });
   }
 
   /** The wake keys this session holds, as "objid:mode" (1000 + s is s's arm, 1100 + s its cover), from pg_locks. */
   async locks(db: TestDb): Promise<string[]> {
     const rows = await db.query<{ lock: string }>(
-      "select objid || ':' || mode as lock from pg_locks where locktype = 'advisory' and pid = $1 and classid = ripresa.lock_space()::oid order by 1",
+      "select objid || ':' || mode as lock from pg_locks where locktype = 'advisory' and pid = $1 and classid = durabo.lock_space()::oid order by 1",
       [this.pid],
     );
     return rows.map((r) => r.lock);
@@ -128,12 +128,12 @@ export class WakeListener {
  * shared memory): renames it away and puts a stub that raises in its place. Returns the undo.
  */
 export async function failing(db: TestDb, name: string, args: string, returns: string): Promise<() => Promise<void>> {
-  await db.query(`alter function ripresa.${name}(${args}) rename to ${name}_real`);
+  await db.query(`alter function durabo.${name}(${args}) rename to ${name}_real`);
   await db.query(
-    `create function ripresa.${name}(${args}) returns ${returns} language plpgsql as $$ begin raise exception 'out of shared memory' using errcode = '53200'; end $$`,
+    `create function durabo.${name}(${args}) returns ${returns} language plpgsql as $$ begin raise exception 'out of shared memory' using errcode = '53200'; end $$`,
   );
   return async () => {
-    await db.query(`drop function ripresa.${name}(${args})`);
-    await db.query(`alter function ripresa.${name}_real(${args}) rename to ${name}`);
+    await db.query(`drop function durabo.${name}(${args})`);
+    await db.query(`alter function durabo.${name}_real(${args}) rename to ${name}`);
   };
 }

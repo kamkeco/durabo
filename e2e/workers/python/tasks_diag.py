@@ -8,10 +8,10 @@ from __future__ import annotations
 import os
 from typing import Any
 
+import durabo
 import psycopg
-import ripresa
+from durabo import Context
 from pydantic import BaseModel, field_validator
-from ripresa import Context
 
 from tasks import app
 
@@ -22,7 +22,7 @@ SECRET_SQL = (
 
 
 def _db_error() -> None:
-    with psycopg.connect(os.environ["RIPRESA_DSN"], autocommit=True) as conn:
+    with psycopg.connect(os.environ["DURABO_DSN"], autocommit=True) as conn:
         conn.execute(SECRET_SQL)
 
 
@@ -48,7 +48,7 @@ async def long_message(ctx: Context, p: dict[str, Any]) -> None:
 async def step_db_error(ctx: Context, p: dict[str, Any]) -> str:
     try:
         await ctx.step("query", _db_error)
-    except ripresa.StepError as exc:
+    except durabo.StepError as exc:
         return f"StepError: {exc}"
     return "no error"
 
@@ -68,13 +68,13 @@ async def validator_quotes(ctx: Context, p: Secretive) -> str:
 
 
 def _inline_db_error() -> None:
-    with psycopg.connect(os.environ["RIPRESA_DSN"], autocommit=True) as conn:
+    with psycopg.connect(os.environ["DURABO_DSN"], autocommit=True) as conn:
         # One line: a traceback quotes only a statement's first line before Python 3.13.
         conn.execute("do $$ begin raise exception using errcode = 'P0001', message = 'safe message', detail = 'RV_SECRET_INLINE'; end $$")  # fmt: skip
 
 
 def _decoding_db_error() -> None:
-    with psycopg.connect(os.environ["RIPRESA_DSN"], autocommit=True) as conn:
+    with psycopg.connect(os.environ["DURABO_DSN"], autocommit=True) as conn:
         conn.execute("select %s::uuid", ("RV_SECRET_UUID",))
 
 

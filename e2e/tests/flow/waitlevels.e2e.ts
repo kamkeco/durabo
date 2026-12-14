@@ -90,7 +90,7 @@ for (const k of KINDS) {
     const b = await Engine.open(db);
     const { p, child } = await setup(a, 'u');
     await b.query('begin');
-    await b.query('select 1 from ripresa.tasks where id = $1 for no key update', [child]);
+    await b.query('select 1 from durabo.tasks where id = $1 for no key update', [child]);
     expect((await waitTasks(a, lease(p), 1, 'w', [child])).status).toBe('waiting');
     await b.query('rollback');
   });

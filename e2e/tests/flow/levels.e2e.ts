@@ -14,9 +14,9 @@ const LEVELS = ['read committed', 'repeatable read', 'serializable'] as const;
 /** The count's rows and their sum for queue q, and the outstanding tasks it should equal. */
 async function count(e: Engine): Promise<{ rows: number; sum: number; outstanding: number }> {
   return e.one(`
-    select (select count(*)::int from ripresa.flow_counts where queue = 'q') as rows,
-           (select coalesce(sum(n), 0)::int from ripresa.flow_counts where queue = 'q') as sum,
-           (select count(*)::int from ripresa.tasks
+    select (select count(*)::int from durabo.flow_counts where queue = 'q') as rows,
+           (select coalesce(sum(n), 0)::int from durabo.flow_counts where queue = 'q') as sum,
+           (select count(*)::int from durabo.tasks
             where queue = 'q' and state not in ('succeeded', 'failed', 'cancelled')) as outstanding`);
 }
 
@@ -35,7 +35,7 @@ test.describe('the admission count at every isolation level', () => {
       for (let i = 0; i < 3; i++) {
         await a.client.query(`begin isolation level ${level}`);
         // a's snapshot, then another producer's enqueue commits, updating the count's row.
-        await a.query('select count(*) from ripresa.tasks');
+        await a.query('select count(*) from durabo.tasks');
         await other.client.query('begin isolation level read committed');
         await other.enqueue('q', 'job', `other${i}`);
         await other.client.query('commit');
@@ -82,7 +82,7 @@ test.describe('the admission count at every isolation level', () => {
     const items = JSON.stringify(Array.from({ length: 750 }, () => ({ queue: 'q', task: 'job', payload: null })));
     for (let round = 1; round <= 4; round++) {
       await w.client.query('begin isolation level repeatable read');
-      for (let batch = 0; batch < 2; batch++) await w.query('select * from ripresa_v1.enqueue_many($1)', [items]);
+      for (let batch = 0; batch < 2; batch++) await w.query('select * from durabo_v1.enqueue_many($1)', [items]);
       await w.client.query('commit');
       expect((await count(e)).rows, `round ${round}`).toBeGreaterThanOrEqual(1500);
       // The tick runner: one tick, and again at once while the flow job has more.
@@ -99,13 +99,13 @@ test.describe('the admission count at every isolation level', () => {
     const e = await Engine.open(db);
     await e.putQueue('big', { max_outstanding: 1_000_000_000 });
     await e.tick();
-    const admit = "select ripresa.flow_count_admit('big', 1000000000)";
-    const rows = async () => (await e.one<{ n: number }>("select count(*)::int as n from ripresa.flow_counts where queue = 'big'")).n;
-    await e.query('vacuum analyze ripresa.flow_counts');
+    const admit = "select durabo.flow_count_admit('big', 1000000000)";
+    const rows = async () => (await e.one<{ n: number }>("select count(*)::int as n from durabo.flow_counts where queue = 'big'")).n;
+    await e.query('vacuum analyze durabo.flow_counts');
     const small = await callBuffers(e.client, admit);
-    await e.query("insert into ripresa.flow_counts (queue, n) select 'big', 0 from generate_series(1, $1::int)", [10_000 - (await rows())]);
+    await e.query("insert into durabo.flow_counts (queue, n) select 'big', 0 from generate_series(1, $1::int)", [10_000 - (await rows())]);
     expect(await rows()).toBe(10_000);
-    await e.query('vacuum analyze ripresa.flow_counts');
+    await e.query('vacuum analyze durabo.flow_counts');
     const big = await callBuffers(e.client, admit);
     record({ test: 'admission at unfolded count rows', rows: 10_000, buffers: big, buffers_at_one_row: small });
     // Admission sums every row: its cost grows with the backlog the fold hasn't reached, which is why

@@ -1,13 +1,13 @@
 # The failure model
 
-What Ripresa guarantees when things break, what it doesn't, and the test that proves each
+What Durabo guarantees when things break, what it doesn't, and the test that proves each
 guarantee. This page is for users; the [specification's failure model](reference/spec/failure-model.md)
 is the precise statement, and its [traceability table](reference/spec/traceability.md) maps each
 guarantee to its models and tests. Every test named here runs in CI.
 
 ## In one paragraph
 
-**Delivery is at least once, with retries; effects outside the database are at least once.** Ripresa
+**Delivery is at least once, with retries; effects outside the database are at least once.** Durabo
 records each step's result exactly once, and only the worker that currently holds a task can record
 anything for it. It can't make the code inside a step run once: an email, an HTTP call or a payment
 made in a step happens again if the worker dies after making it and before the step's result is
@@ -16,7 +16,7 @@ lost. Give such effects an idempotency key (`ctx.idempotency_key(step)`, built f
 the step's place in it), or, for writes to the same PostgreSQL database, use a transactional step
 (`ctx.transaction`), whose writes commit together with its result.
 
-## What Ripresa assumes
+## What Durabo assumes
 
 The guarantees hold while these do; the sections below say what breaks when one doesn't.
 
@@ -24,7 +24,7 @@ The guarantees hold while these do; the sections below say what breaks when one 
   if you fail over. An acknowledged commit survives a crash.
 - **PostgreSQL behaves as documented:** transactions are atomic and row locks exclusive, at READ
   COMMITTED.
-- **The database server's clock moves forward at roughly real rate.** Every time Ripresa uses is the
+- **The database server's clock moves forward at roughly real rate.** Every time Durabo uses is the
   database's: run times, sleeps, leases. Workers' clocks don't matter.
 - **Workers follow the SDK's rules:** they renew leases every third of the lease, abort a handler
   whose lease hasn't been renewed for two thirds of it, and keep their database timeouts below a
@@ -148,7 +148,7 @@ an attempt) without running anything, so that budget can run out before any hand
 - **A silent partition** (packets dropped, no reset) makes a renewal hang instead of fail. The SDK
   aborts the handler on its local deadline whether or not the renewal returned. Measured: behind a
   silent partition pgtask's worker ran its handler for 6.8 s after another worker had taken over;
-  Ripresa's overlap is zero, provided the handler can be interrupted
+  Durabo's overlap is zero, provided the handler can be interrupted
   ([a hanging renew: the local deadline aborts the handler before the lease expires](../../e2e/tests/sdk-python/fencing.e2e.ts)).
   Code that blocks where the SDK can't interrupt it runs on, and the SDK then ends the process.
 - **A lost reply still costs a loss.** A worker that dies after its claim commits and before it

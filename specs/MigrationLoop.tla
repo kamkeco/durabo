@@ -1,7 +1,7 @@
 ---------------------------- MODULE MigrationLoop ----------------------------
 (***************************************************************************)
 (* The migration loop (E17, .ael/upgrades.k, flow.resume_migration).       *)
-(* The engine (sql/ripresa/970-974) plans and records every step, and      *)
+(* The engine (sql/durabo/970-974) plans and records every step, and      *)
 (* thin clients run the statements it hands out, as the owner, holding the *)
 (* migration lock (advisory key 70) for their whole run.                    *)
 (*                                                                          *)
@@ -288,7 +288,7 @@ Next(c) ==
             /\ skips' = IF started[s] THEN skips + 1 ELSE skips
             /\ UNCHANGED <<left, errs, open, foreign, streak, badStop, effect, done, applied, holder, runs, faults, commits, cleanups, cutClean>>
 
-\* The marker migrate_begin sets (ripresa.step, transaction-local) names the
+\* The marker migrate_begin sets (durabo.step, transaction-local) names the
 \* step for exactly as long as the transaction it ran in: from migrate_begin
 \* to COMMIT, ROLLBACK or the session's end.
 Marked(c) == pc[c] \in {"txstmt", "txdone", "txowner", "txmember"}

@@ -1,7 +1,7 @@
 // Counts maintained incrementally (E18 round 1a, contract "Observability (E18)", design 2.1 and
 // 2.9): every transition of a task writes one delta from the row trigger of 900_metrics_counts.sql.
 // The fold and metrics() are round 1b's, so every gauge and event here is summed from
-// ripresa.metric_deltas directly (helpers.ts) and compared with the tasks table, the attempts and
+// durabo.metric_deltas directly (helpers.ts) and compared with the tasks table, the attempts and
 // what each call answered.
 import { expect, test } from '../../fixtures/index.ts';
 import { type Claimed, Engine, type Lease, Rng, seedFromEnv } from '../engine/helpers.ts';
@@ -15,7 +15,7 @@ const CAPS = [
 const RETRY0 = { max_attempts: 3, retry: { kind: 'fixed', delay_ms: 0 } };
 
 async function continueAsNew(e: Engine, l: Lease, options: Record<string, unknown>): Promise<string> {
-  const sql = 'select status from ripresa_v1.continue_as_new($1, $2, $3, $4, $5)';
+  const sql = 'select status from durabo_v1.continue_as_new($1, $2, $3, $4, $5)';
   return (await e.one<{ status: string }>(sql, [l.task_id, l.epoch, l.lease_token, JSON.stringify({ next: true }), JSON.stringify(options)])).status;
 }
 
@@ -79,7 +79,7 @@ test.describe("B1's cases, as deltas", () => {
     const id = await e.enqueue('q', 'job', {});
     const l = await e.claimOne();
     expect((await patched(e, l, 1, 'p')).status).toBe('stored');
-    await e.query(`update ripresa.checkpoints set value = '{"seq": "one"}' where task_id = $1 and seq = -1`, [id]);
+    await e.query(`update durabo.checkpoints set value = '{"seq": "one"}' where task_id = $1 and seq = -1`, [id]);
     await e.advance(40);
     const mark = await lastDeltaId(e.client);
     expect((await patched(e, l, 1, 'p')).status).toBe('quarantined');
@@ -107,7 +107,7 @@ test.describe("B1's cases, as deltas", () => {
     const id = await e.enqueue('q', 'job', {});
     await e.claimOne();
     const mark = await lastDeltaId(e.client);
-    await e.query("update ripresa.tasks set state = 'ready', worker_id = null, lease_token = null where id = $1", [id]);
+    await e.query("update durabo.tasks set state = 'ready', worker_id = null, lease_token = null where id = $1", [id]);
     expect(await deltasSince(e.client, mark)).toMatchObject([{ from_state: 'running', to_state: 'ready', op: 'unknown' }]);
   });
 });
@@ -120,7 +120,7 @@ test.describe('what the trigger counts', () => {
     const b = await e.enqueue('q', 'job', { b: 1 });
     let mark = await lastDeltaId(e.client);
     // Not a transition: a flag, a progress time, the wait version.
-    await e.query('update ripresa.tasks set wait_version = wait_version + 1, progress_at = now() where id = $1', [a]);
+    await e.query('update durabo.tasks set wait_version = wait_version + 1, progress_at = now() where id = $1', [a]);
     await e.query('begin');
     await e.enqueue('q', 'job', { rolled: 'back' });
     await e.query('rollback');
@@ -130,21 +130,21 @@ test.describe('what the trigger counts', () => {
     expect(await e.complete(l)).toBe('ok');
     mark = await lastDeltaId(e.client);
     // E17's history layout: the finished task has moved; purge deletes it from its partition.
-    expect(await e.query("select status from ripresa_v1.purge(array[$1]::uuid[], 'test')", [l.task_id])).toEqual([{ status: 'purged' }]);
+    expect(await e.query("select status from durabo_v1.purge(array[$1]::uuid[], 'test')", [l.task_id])).toEqual([{ status: 'purged' }]);
     expect(await deltasSince(e.client, mark)).toEqual([]);
     // A live task's delete keeps the gauges exact.
     const live = l.task_id === a ? b : a;
-    await e.query('delete from ripresa.tasks where id = $1', [live]);
+    await e.query('delete from durabo.tasks where id = $1', [live]);
     expect(await deltasSince(e.client, mark)).toMatchObject([{ kind: 'm', from_state: 'ready', to_state: '-', op: 'delete' }]);
     expect(await gaugeDiffs(e.client)).toEqual([]);
   });
 
-  test('TRUNCATE ripresa.tasks truncates the deltas', async ({ db }) => {
+  test('TRUNCATE durabo.tasks truncates the deltas', async ({ db }) => {
     const e = await Engine.open(db);
     await e.enqueue('q', 'job', {});
     expect(await lastDeltaId(e.client)).toBeGreaterThan(0);
-    await e.query('truncate ripresa.tasks cascade');
-    expect((await e.one<{ n: string }>('select count(*) as n from ripresa.metric_deltas')).n).toBe('0');
+    await e.query('truncate durabo.tasks cascade');
+    expect((await e.one<{ n: string }>('select count(*) as n from durabo.metric_deltas')).n).toBe('0');
     expect(await gaugeDiffs(e.client)).toEqual([]);
   });
 });
@@ -153,12 +153,12 @@ test.describe('what the trigger counts', () => {
 test('a randomized workload of every transition: every gauge equals the table and every event its ground truth', { timeout: 280_000 }, async ({ db, invariants }) => {
   const seed = seedFromEnv();
   const rng = new Rng(seed);
-  const steps = Number(process.env.RIPRESA_E2E_STEPS ?? 400);
+  const steps = Number(process.env.DURABO_E2E_STEPS ?? 400);
   const e = await Engine.open(db);
   const producer = await Engine.open(db);
   await e.putQueue('q', {});
   await e.putQueue('f', { max_running_per_key: 1 });
-  await e.query(`select * from ripresa_v1.put_schedule('every', '{"cron": "* * * * *", "queue": "q", "task": "job"}')`);
+  await e.query(`select * from durabo_v1.put_schedule('every', '{"cron": "* * * * *", "queue": "q", "task": "job"}')`);
   const note = `seed ${seed}`;
 
   const running = new Map<string, Claimed>();
@@ -180,7 +180,7 @@ test('a randomized workload of every transition: every gauge equals the table an
 
   const claim = async (queue: string) => {
     const before = new Map(
-      (await e.query<{ id: string; run_at: Date }>("select id, run_at from ripresa.tasks where queue = $1 and state = 'ready'", [queue])).map((r) => [r.id, r.run_at.getTime()]),
+      (await e.query<{ id: string; run_at: Date }>("select id, run_at from durabo.tasks where queue = $1 and state = 'ready'", [queue])).map((r) => [r.id, r.run_at.getTime()]),
     );
     for (const c of await e.claim(queue, { caps: CAPS, limit: rng.int(1, 3), leaseMs: 5_000 })) {
       const readyAt = before.get(c.task_id);
@@ -221,7 +221,7 @@ test('a randomized workload of every transition: every gauge equals the table an
         break;
       case 'receive': {
         const topic = `t-${id}`;
-        const r = await e.one<{ status: string }>('select * from ripresa_v1.receive($1, $2, $3, $4, $5, $6, $7)', [
+        const r = await e.one<{ status: string }>('select * from durabo_v1.receive($1, $2, $3, $4, $5, $6, $7)', [
           id, l.epoch, l.lease_token, nextSeq(id), 'r', topic, rng.pick([null, 1_000]),
         ]);
         status = r.status;
@@ -230,14 +230,14 @@ test('a randomized workload of every transition: every gauge equals the table an
         break;
       }
       case 'spawn': {
-        const s = await e.one<{ status: string; child_id: string }>('select * from ripresa_v1.spawn($1, $2, $3, $4, $5, $6, $7, $8)', [
+        const s = await e.one<{ status: string; child_id: string }>('select * from durabo_v1.spawn($1, $2, $3, $4, $5, $6, $7, $8)', [
           id, l.epoch, l.lease_token, nextSeq(id), 'c', 'job', '{}', '{}',
         ]);
         if (s.status !== 'stored') {
           status = s.status;
           break;
         }
-        const w = await e.one<{ status: string }>('select * from ripresa_v1.wait_tasks($1, $2, $3, $4, $5, $6::uuid[], $7, $8, $9)', [
+        const w = await e.one<{ status: string }>('select * from durabo_v1.wait_tasks($1, $2, $3, $4, $5, $6::uuid[], $7, $8, $9)', [
           id, l.epoch, l.lease_token, nextSeq(id), 'w', [s.child_id], 'all', rng.pick([null, 3_000]), '{}',
         ]);
         status = w.status;
@@ -264,11 +264,11 @@ test('a randomized workload of every transition: every gauge equals the table an
     // tasks as they were before the tick, whatever later jobs of the same tick do to them. A lost
     // lease is charged to the recovery budget (revised OI-14).
     const before = await e.query<{ id: string; epoch: string; retry: boolean }>(
-      "select id, epoch, not cancel_requested and losses + 1 < max_losses as retry from ripresa.tasks where state = 'running'",
+      "select id, epoch, not cancel_requested and losses + 1 < max_losses as retry from durabo.tasks where state = 'running'",
     );
     await e.tick();
     const lost = new Set(
-      (await e.query<{ k: string }>("select task_id || '/' || epoch as k from ripresa_test.attempts where outcome = 'lost'")).map((r) => r.k),
+      (await e.query<{ k: string }>("select task_id || '/' || epoch as k from durabo_test.attempts where outcome = 'lost'")).map((r) => r.k),
     );
     for (const r of before) {
       const k = `${r.id}/${r.epoch}`;
@@ -278,11 +278,11 @@ test('a randomized workload of every transition: every gauge equals the table an
       }
     }
     const still = new Set(
-      (await e.query<{ id: string }>("select id from ripresa.tasks where state = 'running' and id = any ($1::uuid[])", [[...running.keys()]])).map((r) => r.id),
+      (await e.query<{ id: string }>("select id from durabo.tasks where state = 'running' and id = any ($1::uuid[])", [[...running.keys()]])).map((r) => r.id),
     );
     for (const id of running.keys()) if (!still.has(id)) running.delete(id);
     const stillWaiting = new Set(
-      (await e.query<{ id: string }>("select id from ripresa.tasks where state = 'waiting' and id = any ($1::uuid[])", [[...waiting.keys()]])).map((r) => r.id),
+      (await e.query<{ id: string }>("select id from durabo.tasks where state = 'waiting' and id = any ($1::uuid[])", [[...waiting.keys()]])).map((r) => r.id),
     );
     for (const id of waiting.keys()) if (!stillWaiting.has(id)) waiting.delete(id);
   };
@@ -304,24 +304,24 @@ test('a randomized workload of every transition: every gauge equals the table an
       const ls = [...running.values()];
       if (ls.length > 0) await act(rng.pick(ls));
     } else if (r < 0.75) {
-      const t = await e.query<{ id: string }>('select id from ripresa_test.tasks order by random() limit 1');
+      const t = await e.query<{ id: string }>('select id from durabo_test.tasks order by random() limit 1');
       if (t[0]) await e.cancel(t[0].id);
     } else if (r < 0.8) {
       const ws = [...waiting.entries()];
       if (ws.length > 0) {
         const [id, topic] = rng.pick(ws);
         await producer.setNow(e.now);
-        await producer.one('select * from ripresa_v1.send($1::jsonb, $2, $3::jsonb)', [JSON.stringify({ task_id: id }), topic, '{"m": 1}']);
+        await producer.one('select * from durabo_v1.send($1::jsonb, $2, $3::jsonb)', [JSON.stringify({ task_id: id }), topic, '{"m": 1}']);
       }
     } else if (r < 0.8 + 0.05 * 0.3) {
       // The CLI's rerun (950_admin.sql): a new task through enqueue_checked, entered by create.
-      const t = await e.query<{ id: string }>("select id from ripresa_test.tasks where state in ('succeeded', 'failed', 'cancelled') order by random() limit 1");
-      if (t[0]) expect((await e.one<{ status: string }>('select status from ripresa_v1.rerun($1)', [t[0].id])).status).toBe('rerun');
+      const t = await e.query<{ id: string }>("select id from durabo_test.tasks where state in ('succeeded', 'failed', 'cancelled') order by random() limit 1");
+      if (t[0]) expect((await e.one<{ status: string }>('select status from durabo_v1.rerun($1)', [t[0].id])).status).toBe('rerun');
     } else if (r < 0.85) {
       const t = await e.query<{ id: string; state: string }>(
-        "select id, state from ripresa_test.tasks where state in ('quarantined', 'failed', 'cancelled') order by random() limit 1",
+        "select id, state from durabo_test.tasks where state in ('quarantined', 'failed', 'cancelled') order by random() limit 1",
       );
-      if (t[0] && (await e.one<{ s: string }>('select ripresa_v1.resume($1) as s', [t[0].id])).s === 'resumed') {
+      if (t[0] && (await e.one<{ s: string }>('select durabo_v1.resume($1) as s', [t[0].id])).s === 'resumed') {
         resumes++;
         bump(resumedFrom, t[0].state);
       }
@@ -340,7 +340,7 @@ test('a randomized workload of every transition: every gauge equals the table an
   expect(await events(e.client, "op_name = 'unknown'"), note).toEqual({});
   // Attempts by outcome, durations included: every transition out of running, as attempts.outcome.
   const ended = await e.query<{ outcome: string; n: string; ms: string }>(
-    `select outcome, count(*) as n, sum(ripresa.ms_between(started_at, ended_at)) as ms from ripresa_test.attempts
+    `select outcome, count(*) as n, sum(durabo.ms_between(started_at, ended_at)) as ms from durabo_test.attempts
      where outcome <> 'running' group by 1 order by 1`,
   );
   const OUT = "from_state = 'running' and kind in ('m', 'o')";
@@ -349,23 +349,23 @@ test('a randomized workload of every transition: every gauge equals the table an
   // The scrape, exact now (metrics(p_fresh)): attempts by outcome and their durations' histogram,
   // claims and their waits' (schedule-to-start), each +Inf bucket its _count.
   const now = await scrape(e.client, { fresh: true });
-  expect(total(now, 'ripresa_metrics_exact'), note).toBe(1);
-  expect(byLabel(now, 'ripresa_attempts_total'), note).toEqual(byOutcome);
-  expect(total(now, 'ripresa_attempt_duration_seconds_count'), note).toBe(ended.reduce((s, a) => s + Number(a.n), 0));
-  expect(Math.round(total(now, 'ripresa_attempt_duration_seconds_sum') * 1000), note).toBe(ended.reduce((s, a) => s + Number(a.ms), 0));
-  expect(total(now, 'ripresa_schedule_to_start_seconds_count'), note).toBe(Number((await e.one<{ n: string }>('select count(*) as n from ripresa_test.attempts')).n));
-  expect(Math.round(total(now, 'ripresa_schedule_to_start_seconds_sum') * 1000), note).toBe(claimWaitMs);
-  for (const h of ['ripresa_attempt_duration_seconds', 'ripresa_schedule_to_start_seconds']) {
+  expect(total(now, 'durabo_metrics_exact'), note).toBe(1);
+  expect(byLabel(now, 'durabo_attempts_total'), note).toEqual(byOutcome);
+  expect(total(now, 'durabo_attempt_duration_seconds_count'), note).toBe(ended.reduce((s, a) => s + Number(a.n), 0));
+  expect(Math.round(total(now, 'durabo_attempt_duration_seconds_sum') * 1000), note).toBe(ended.reduce((s, a) => s + Number(a.ms), 0));
+  expect(total(now, 'durabo_schedule_to_start_seconds_count'), note).toBe(Number((await e.one<{ n: string }>('select count(*) as n from durabo_test.attempts')).n));
+  expect(Math.round(total(now, 'durabo_schedule_to_start_seconds_sum') * 1000), note).toBe(claimWaitMs);
+  for (const h of ['durabo_attempt_duration_seconds', 'durabo_schedule_to_start_seconds']) {
     const inf = now.filter((s) => s.name === `${h}_bucket` && s.le === Number.POSITIVE_INFINITY).reduce((a, s) => a + s.value, 0);
     expect(inf, `${note}, ${h}`).toBe(total(now, `${h}_count`));
   }
   // Enqueued: the tasks created, never a key move.
-  expect(await events(e.client, "op_name = 'create'"), note).toEqual({ '': Number((await e.one<{ n: string }>('select count(*) as n from ripresa_test.tasks')).n) });
+  expect(await events(e.client, "op_name = 'create'"), note).toEqual({ '': Number((await e.one<{ n: string }>('select count(*) as n from durabo_test.tasks')).n) });
   // Retries by cause, as the calls answered and tick reaped.
   expect(await events(e.client, "op_name in ('failed', 'lost') and from_state = 'running' and to_state in ('scheduled', 'ready') and kind in ('m', 'o')", 'cause'), note).toEqual(retries);
   // Finished by state: what is final now, and what resume took out of it.
   const finals = await e.query<{ state: string; n: string }>(
-    "select state, count(*) as n from ripresa_test.tasks where state in ('succeeded', 'failed', 'cancelled') group by 1",
+    "select state, count(*) as n from durabo_test.tasks where state in ('succeeded', 'failed', 'cancelled') group by 1",
   );
   const finished = Object.fromEntries(finals.map((f) => [f.state, Number(f.n) + (resumedFrom[f.state] ?? 0)]));
   for (const s of ['succeeded', 'failed', 'cancelled']) if (!(s in finished) && resumedFrom[s]) finished[s] = resumedFrom[s] as number;
@@ -373,14 +373,14 @@ test('a randomized workload of every transition: every gauge equals the table an
   expect(await events(e.client, "op_name = 'resume'"), note).toEqual(resumes > 0 ? { '': resumes } : {});
   // Quarantines by cause: every one in this workload ends an attempt, whose error has the type.
   const q = await e.query<{ cause: string; n: string }>(
-    "select ripresa.metric_cause(error ->> 'type') as cause, count(*) as n from ripresa_test.attempts where outcome = 'quarantined' group by 1",
+    "select durabo.metric_cause(error ->> 'type') as cause, count(*) as n from durabo_test.attempts where outcome = 'quarantined' group by 1",
   );
   expect(await events(e.client, "op_name = 'quarantined'", 'cause'), note).toEqual(Object.fromEntries(q.map((x) => [x.cause, Number(x.n)])));
 
   // Retention's and purge's deletes of finished tasks count nothing.
   const mark = await lastDeltaId(e.client);
   await e.query(
-    "select * from ripresa_v1.purge(array(select id from ripresa_test.tasks where state in ('succeeded', 'failed', 'cancelled')), 'test')",
+    "select * from durabo_v1.purge(array(select id from durabo_test.tasks where state in ('succeeded', 'failed', 'cancelled')), 'test')",
   );
   for (let i = 0; i < 5; i++) await tick();
   expect(await deltasSince(e.client, mark), note).toEqual(
@@ -429,7 +429,7 @@ for (const level of ['read committed', 'repeatable read', 'serializable']) {
     const b = await Engine.open(db);
     await a.enqueue('q', 'job', 'first');
     await a.query(`begin isolation level ${level}`);
-    await a.query('select count(*) from ripresa.metric_deltas');
+    await a.query('select count(*) from durabo.metric_deltas');
     await b.enqueue('q', 'job', 'between');
     const l = await b.claimOne();
     expect(await b.complete(l)).toBe('ok');
@@ -450,7 +450,7 @@ test('no new wait: with transitions left open in another session, worker-facing 
   const held = await open.claimOne();
   await w.query("set lock_timeout = '1ms'");
   await w.enqueue('q', 'job', 'c');
-  await w.one("select count(*) from ripresa_v1.enqueue_many($1)", [JSON.stringify([{ queue: 'q', task: 'job', payload: 1 }, { queue: 'q', task: 'job', payload: 2 }])]);
+  await w.one("select count(*) from durabo_v1.enqueue_many($1)", [JSON.stringify([{ queue: 'q', task: 'job', payload: 1 }, { queue: 'q', task: 'job', payload: 2 }])]);
   const ls = await w.claim('q', { limit: 3 });
   expect(ls.length).toBeGreaterThanOrEqual(2);
   const [x, y, z] = ls as [Claimed, Claimed, Claimed | undefined];

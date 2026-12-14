@@ -1,5 +1,5 @@
 // docs/spec/research-faults.md (E15, Done-when 3) lists every fault the research reproduced in
-// pgtask and Absurd, each with the Ripresa tests that show Ripresa doesn't have it. Every row links
+// pgtask and Absurd, each with the Durabo tests that show Durabo doesn't have it. Every row links
 // at least one test, and every link names a file under e2e/tests that holds a test of that title
 // (or, for a title built from a template, the template as written), so a renamed or deleted test
 // fails here, as the failure-model page's links do (failure-model.e2e.ts).
@@ -45,7 +45,7 @@ function links(markdown: string): [string, string][] {
 }
 
 test.describe('docs: the research faults', () => {
-  test('every fault the research reproduced names a Ripresa test, and every test it names exists with that title', () => {
+  test('every fault the research reproduced names a Durabo test, and every test it names exists with that title', () => {
     const page = readFileSync(PAGE, 'utf8');
     const table = rows(page);
     const problems: string[] = [];

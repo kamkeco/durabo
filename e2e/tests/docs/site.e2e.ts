@@ -60,7 +60,7 @@ function decode(html: string): string {
 
 /** A copy of the site's configuration, hooks and pages in a scratch directory, built against this repository. */
 function siteCopy(): { dir: string; build: (strict?: boolean) => Promise<{ code: number; output: string }> } {
-  const dir = mkdtempSync(join(tmpdir(), 'ripresa-site-copy-'));
+  const dir = mkdtempSync(join(tmpdir(), 'durabo-site-copy-'));
   for (const part of ['mkdocs.yml', 'hooks', 'docs']) cpSync(join(SITE_DIR, part), join(dir, part), { recursive: true });
   const config = readFileSync(join(dir, 'mkdocs.yml'), 'utf8').replace('paths: [../sdk/python/src]', `paths: [${JSON.stringify(join(REPO_ROOT, 'sdk', 'python', 'src'))}]`);
   writeFileSync(join(dir, 'mkdocs.yml'), config);
@@ -70,7 +70,7 @@ function siteCopy(): { dir: string; build: (strict?: boolean) => Promise<{ code:
       const { stdout, stderr } = await promisify(execFile)(
         'uv',
         ['run', '--project', SITE_DIR, '--frozen', '--offline', '--no-sync', 'mkdocs', 'build', ...(strict ? ['--strict'] : []), '-f', join(dir, strict ? 'mkdocs.yml' : 'mkdocs-lax.yml'), '--site-dir', join(dir, 'build')],
-        { env: { ...process.env, RIPRESA_REPO: REPO_ROOT, NO_MKDOCS_2_WARNING: '1', UV_OFFLINE: '1' }, maxBuffer: 64 * 1024 * 1024, timeout: 240_000 },
+        { env: { ...process.env, DURABO_REPO: REPO_ROOT, NO_MKDOCS_2_WARNING: '1', UV_OFFLINE: '1' }, maxBuffer: 64 * 1024 * 1024, timeout: 240_000 },
       );
       return { code: 0, output: stdout + stderr };
     } catch (error) {
@@ -83,7 +83,7 @@ function siteCopy(): { dir: string; build: (strict?: boolean) => Promise<{ code:
 
 test.describe('docs: the site', () => {
   test('builds offline and strictly, with every nav page, and fetches nothing when read', { timeout: 280_000 }, async () => {
-    const out = mkdtempSync(join(tmpdir(), 'ripresa-site-'));
+    const out = mkdtempSync(join(tmpdir(), 'durabo-site-'));
     try {
       const build = await buildSite(out);
       expect(build.output, build.output).not.toMatch(/WARNING|ERROR/);
@@ -109,11 +109,11 @@ test.describe('docs: the site', () => {
 
       // The Python API reference comes from the SDK's docstrings.
       const api = decode(htmlFor(out, 'reference/python.md'));
-      const appDoc = /class App\b[^\n]*\n\s*"""([\s\S]*?)"""/.exec(readFileSync(join(REPO_ROOT, 'sdk', 'python', 'src', 'ripresa', '_app.py'), 'utf8'))?.[1] ?? '';
+      const appDoc = /class App\b[^\n]*\n\s*"""([\s\S]*?)"""/.exec(readFileSync(join(REPO_ROOT, 'sdk', 'python', 'src', 'durabo', '_app.py'), 'utf8'))?.[1] ?? '';
       const firstSentence = (appDoc.trim().split(/\n\s*\n/)[0] ?? '').replace(/``/g, '').replace(/\s+/g, ' ').trim();
       expect(firstSentence.length).toBeGreaterThan(10);
       expect(api.replace(/\s+/g, ' ')).toContain(firstSentence);
-      for (const name of ['ripresa.App', 'ripresa.Context', 'ripresa.SyncContext', 'ripresa.NonRetryable']) {
+      for (const name of ['durabo.App', 'durabo.Context', 'durabo.SyncContext', 'durabo.NonRetryable']) {
         expect(htmlFor(out, 'reference/python.md')).toContain(`id="${name}"`);
       }
     } finally {
@@ -126,7 +126,7 @@ test.describe('docs: the site', () => {
     expect(mounted.map(([repo]) => repo)).toEqual(
       expect.arrayContaining(['docs/cli.md', 'docs/versioning.md', 'docs/design/core-contract.md', 'docs/spec/failure-model.md', 'docs/spec/traceability.md', 'docs/spec/sql-protocol.md', 'docs/spec/state-machine.md', 'sdk/python/README.md']),
     );
-    const out = mkdtempSync(join(tmpdir(), 'ripresa-site-'));
+    const out = mkdtempSync(join(tmpdir(), 'durabo-site-'));
     try {
       const build = await buildSite(out);
       expect(build.code, build.output).toBe(0);
@@ -170,8 +170,8 @@ test.describe('docs: the site', () => {
   // Review B1: a link was enough to publish any file under source/, symlinks followed.
   test('a link publishes only public files: private trees, research, symlinks and the outside world fail the build', { timeout: 280_000 }, async () => {
     await syncSite();
-    const id = `ripresa-docs-canary-${process.pid}-${Date.now()}`;
-    const outside = mkdtempSync(join(tmpdir(), 'ripresa-outside-'));
+    const id = `durabo-docs-canary-${process.pid}-${Date.now()}`;
+    const outside = mkdtempSync(join(tmpdir(), 'durabo-outside-'));
     writeFileSync(join(outside, 'secret.txt'), `CANARY outside ${id}\n`);
     const made: string[] = [];
     const dirsMade: string[] = [];
@@ -233,7 +233,7 @@ test.describe('docs: the site', () => {
   // node_modules past a case-sensitive check, and a hard link gave a private file a public name.
   test('no alias publishes a private file: a private name in another case, a hard link', { timeout: 280_000 }, async () => {
     await syncSite();
-    const id = `ripresa-docs-alias-${process.pid}-${Date.now()}`;
+    const id = `durabo-docs-alias-${process.pid}-${Date.now()}`;
     const docsTests = join(REPO_ROOT, 'e2e', 'tests', 'docs');
     const made: string[] = [];
     const write = (path: string): void => {
@@ -280,7 +280,7 @@ test.describe('docs: the site', () => {
   // hook makes that replacement after every page's links are checked and before MkDocs copies.
   test('the site publishes the bytes it checked: a file swapped for a symlink to a private one after the check', { timeout: 280_000 }, async () => {
     await syncSite();
-    const id = `ripresa-docs-race-${process.pid}-${Date.now()}`;
+    const id = `durabo-docs-race-${process.pid}-${Date.now()}`;
     const publicFile = join(REPO_ROOT, 'e2e', 'tests', 'docs', `${id}.txt`);
     const privateFile = join(REPO_ROOT, '.empryo', `${id}.txt`);
     const made = [publicFile, existsSync(join(REPO_ROOT, '.empryo')) ? privateFile : join(REPO_ROOT, '.empryo')];
@@ -323,11 +323,11 @@ test.describe('docs: the site', () => {
 
   // Review S1 (slice 4), Astra's snapshot probe: a writer overwriting a public file in place after
   // the hook read its first MiB made _snapshot return one MiB of the old version and the rest of the
-  // new. The probe drives the hook itself (RIPRESA_REPO is a scratch repository), wrapping os.read to
+  // new. The probe drives the hook itself (DURABO_REPO is a scratch repository), wrapping os.read to
   // rewrite the whole file, same size, after the first chunk of a read: once, or at every read.
   test('a file rewritten in place while the hook reads it is read again or refused, never mixed; one above 16 MiB is refused', { timeout: 280_000 }, async () => {
     await syncSite();
-    const root = mkdtempSync(join(tmpdir(), 'ripresa-docs-snapshot-'));
+    const root = mkdtempSync(join(tmpdir(), 'durabo-docs-snapshot-'));
     const probe = join(root, 'probe.py');
     writeFileSync(
       probe,
@@ -336,8 +336,8 @@ test.describe('docs: the site', () => {
         "spec = importlib.util.spec_from_file_location('repository_hook', sys.argv[1])",
         'hook = importlib.util.module_from_spec(spec)',
         'spec.loader.exec_module(hook)',
-        "os.makedirs(os.path.join(os.environ['RIPRESA_REPO'], 'sdk'))",
-        "path = os.path.join(os.environ['RIPRESA_REPO'], 'sdk', 'sample.txt')",
+        "os.makedirs(os.path.join(os.environ['DURABO_REPO'], 'sdk'))",
+        "path = os.path.join(os.environ['DURABO_REPO'], 'sdk', 'sample.txt')",
         'MIB = 1 << 20',
         'real_read = os.read',
         'def case(size, rewrites):',
@@ -369,7 +369,7 @@ test.describe('docs: the site', () => {
       const { stdout } = await promisify(execFile)(
         'uv',
         ['run', '--project', SITE_DIR, '--frozen', '--offline', '--no-sync', 'python', probe, join(SITE_DIR, 'hooks', 'repository.py')],
-        { env: { ...process.env, RIPRESA_REPO: repo, UV_OFFLINE: '1' }, maxBuffer: 16 * 1024 * 1024, timeout: 240_000 },
+        { env: { ...process.env, DURABO_REPO: repo, UV_OFFLINE: '1' }, maxBuffer: 16 * 1024 * 1024, timeout: 240_000 },
       );
       const r = JSON.parse(stdout.trim().split('\n').at(-1) ?? '{}') as Record<string, { bytes?: number; letters?: string[]; refused?: string }>;
       expect(r.steady).toEqual({ bytes: 4 << 20, letters: ['A'] });
@@ -386,7 +386,7 @@ test.describe('docs: the site', () => {
 
   test('a strict build fails on a link to a file above 16 MiB, naming the file and the limit', { timeout: 280_000 }, async () => {
     await syncSite();
-    const id = `ripresa-docs-large-${process.pid}-${Date.now()}`;
+    const id = `durabo-docs-large-${process.pid}-${Date.now()}`;
     const large = join(REPO_ROOT, 'e2e', 'tests', 'docs', `${id}.txt`);
     const { dir: copy, build: run } = siteCopy();
     try {

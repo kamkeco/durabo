@@ -18,15 +18,15 @@ from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-import ripresa
+import durabo
+from durabo import NonRetryable, StepError, StepTimeout, ValueProfileError
 from psycopg.types.json import Jsonb
-from ripresa import NonRetryable, StepError, StepTimeout, ValueProfileError
 
 import conformance_errors
 
 Emit = Callable[[dict[str, Any]], None]
 # E11's drained-version error, on an SDK that has it.
-DRAINED: type[Exception] = getattr(ripresa, "VersionDrained", type("_NoDrains", (Exception,), {}))
+DRAINED: type[Exception] = getattr(durabo, "VersionDrained", type("_NoDrains", (Exception,), {}))
 
 
 def native(value: Any) -> Any:
@@ -61,7 +61,7 @@ def milliseconds(value: Any) -> Any:
 
 
 def timestamp_text(text: str) -> str:
-    """A timestamp inside a value as both SDKs keep it, a string in ``ripresa.iso()``'s form (STATUS,
+    """A timestamp inside a value as both SDKs keep it, a string in ``durabo.iso()``'s form (STATUS,
     "Conformance numbering and timestamps"): UTC, six fractional digits, Z, exact to the microsecond.
     Text that isn't a timestamp with Z or an offset stays as it is."""
     try:
@@ -84,14 +84,14 @@ def instant(value: Any) -> Any:
         return text
 
 
-def retry_policy(value: Any) -> ripresa.RetryPolicy:
+def retry_policy(value: Any) -> durabo.RetryPolicy:
     """The contract's retry JSON as the SDK's RetryPolicy, its durations in milliseconds."""
     kind = value.get("kind")
     if kind == "none":
-        return ripresa.RetryPolicy.none()
+        return durabo.RetryPolicy.none()
     if kind == "fixed":
-        return ripresa.RetryPolicy.fixed(milliseconds(value.get("delay_ms", 0)))
-    return ripresa.RetryPolicy.exponential(
+        return durabo.RetryPolicy.fixed(milliseconds(value.get("delay_ms", 0)))
+    return durabo.RetryPolicy.exponential(
         milliseconds(value.get("base_ms", 1000)),
         factor=float(value.get("factor", 2)),
         max_delay=milliseconds(value.get("max_ms", 300_000)),
@@ -113,10 +113,10 @@ def enqueue_options(options: Any) -> dict[str, Any]:
             out["retry"] = retry_policy(value)
         elif key in ("priority", "max_attempts", "idempotency_key", "headers", "queue", "handler_version"):
             out[key] = native(value)
-        elif key == "deadlines" and hasattr(ripresa, "Deadlines"):
+        elif key == "deadlines" and hasattr(durabo, "Deadlines"):
             # The SDK's Deadlines (Python round 12, 799512b): each *_ms member a duration, a null one absent.
             members = {k.removesuffix("_ms"): milliseconds(v) for k, v in native(value).items() if v is not None}
-            out["deadlines"] = ripresa.Deadlines(**members)  # type: ignore[attr-defined]
+            out["deadlines"] = durabo.Deadlines(**members)  # type: ignore[attr-defined]
         else:
             raise conformance_errors.Unsupported(f"the Python SDK has no enqueue option {key}")
     return out
@@ -170,7 +170,7 @@ class Runtime:
         self.spawned = spawned  # a child this handler spawned, and its parent: boundary() names no parent
 
 
-def applies(ins: dict[str, Any], ctx: ripresa.Context) -> bool:
+def applies(ins: dict[str, Any], ctx: durabo.Context) -> bool:
     if isinstance(ins.get("on_attempts"), list) and ctx.epoch not in ins["on_attempts"]:
         return False
     # A handler that differs by run (E06's continue_as_new): the claim's run, 1 before the SDK has runs.
@@ -184,7 +184,7 @@ async def _forever() -> None:
 
 # E06 (contract, "Waits, mailboxes and child workflows"): mapped when the SDK has them (Python round 10).
 E06 = ("spawn", "send", "receive", "wait", "continue_as_new")
-HAS_E06 = hasattr(ripresa.Context, "spawn")
+HAS_E06 = hasattr(durabo.Context, "spawn")
 
 
 def _error_shape(error: Any) -> Any:
@@ -214,10 +214,10 @@ def _seconds(value: Any) -> Any:
     return ms / 1000 if isinstance(ms, (int, float)) else ms
 
 
-def handler_for(instructions: list[dict[str, Any]], rt: Runtime) -> Callable[[ripresa.Context, Any], Awaitable[Any]]:
+def handler_for(instructions: list[dict[str, Any]], rt: Runtime) -> Callable[[durabo.Context, Any], Awaitable[Any]]:
     """The handler of one task name: its instruction list run against the SDK's Context."""
 
-    async def handler(ctx: ripresa.Context, payload: Any) -> Any:
+    async def handler(ctx: durabo.Context, payload: Any) -> Any:
         task_id = str(ctx.task_id)
         state = rt.attempt(task_id)
         if state is None or state.epoch != ctx.epoch:
@@ -256,7 +256,7 @@ def handler_for(instructions: list[dict[str, Any]], rt: Runtime) -> Callable[[ri
                             # suite continues it, whatever cancellations come meanwhile (the SDK repeats its
                             # own every 100 ms): a script holds it there, to see nothing ends the attempt
                             # meanwhile. The hold is untracked, so the SDK cancels only the body itself.
-                            with ripresa.untracked():
+                            with durabo.untracked():
                                 hold = asyncio.ensure_future(rt.kill_point("after_effect", state, op, name))
                             while not hold.done():
                                 try:
@@ -502,7 +502,7 @@ async def e06(
                 options["cancel_on_timeout"] = bool(ins["cancel_on_timeout"])
             outcome = await (ctx.wait_first if ins.get("mode") == "first" else ctx.wait_all)(handles, **options)
             values[name] = _wait_shape(outcome)
-    except ripresa.TaskBound as exc:  # type: ignore[attr-defined]
+    except durabo.TaskBound as exc:  # type: ignore[attr-defined]
         if not rejected:
             raise
         rt.emit({"event": "op_rejected", "task_id": task_id, "attempt": attempt, "op": op, "error": "task_bound",
@@ -519,7 +519,7 @@ async def e06(
 
 
 async def keep_going(
-    ctx: ripresa.Context, ins: dict[str, Any], op: int, rt: Runtime, state: Any, children: dict[str, Any]
+    ctx: durabo.Context, ins: dict[str, Any], op: int, rt: Runtime, state: Any, children: dict[str, Any]
 ) -> None:
     """Review B3: an adversarial handler. It holds at its kill point however often asyncio cancels it
     (a lost lease, a cancellation), then makes each durable call of ``then``, catching and ignoring

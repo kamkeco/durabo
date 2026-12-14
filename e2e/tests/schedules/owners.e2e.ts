@@ -10,19 +10,19 @@ import { sqlError } from './helpers.ts';
 
 const job = { every_ms: 60_000, queue: 'q', task: 'job' };
 const items = (...names: string[]) => JSON.stringify(names.map((name) => ({ name, ...job })));
-const RECONCILE = 'select name, status from ripresa_v1.reconcile_schedules($1, $2) order by name';
-const PUT = 'select name, status from ripresa_v1.put_schedule($1, $2)';
+const RECONCILE = 'select name, status from durabo_v1.reconcile_schedules($1, $2) order by name';
+const PUT = 'select name, status from durabo_v1.put_schedule($1, $2)';
 
 /**
  * The queue exists beforehand, as in a running application: otherwise the first declaration's
  * uncommitted queue would make the others wait for it, and serialize them by accident.
  */
 async function withQueue(db: TestDb): Promise<void> {
-  await db.query("select from ripresa_v1.put_queue('q')");
+  await db.query("select from durabo_v1.put_queue('q')");
 }
 
 async function owned(db: TestDb, owner: string): Promise<string[]> {
-  const rows = await db.query<{ name: string }>('select name from ripresa_v1.schedules($1) order by name', [owner]);
+  const rows = await db.query<{ name: string }>('select name from durabo_v1.schedules($1) order by name', [owner]);
   return rows.map((r) => r.name);
 }
 
@@ -90,7 +90,7 @@ test.describe("an owner's schedules", () => {
 
     // A deletion, not yet committed: the reconcile waits, then declares the schedule again.
     await a.begin();
-    expect(await a.query("select ripresa_v1.delete_schedule('a') as s")).toEqual([{ s: 'deleted' }]);
+    expect(await a.query("select durabo_v1.delete_schedule('a') as s")).toEqual([{ s: 'deleted' }]);
     const again = b.start(RECONCILE, ['app', items('a')]);
     await b.expectBlocked({ by: a, on: 'transactionid' });
     await a.commit();
@@ -116,7 +116,7 @@ test.describe("an owner's schedules", () => {
       ['reconcile, first declaration', RECONCILE, ['app', items('a')]],
       ['reconcile', RECONCILE, ['app', items('a')]],
       ['put', PUT, ['c', JSON.stringify({ ...job, owner: 'app' })]],
-      ['delete', 'select ripresa_v1.delete_schedule($1)', ['b']],
+      ['delete', 'select durabo_v1.delete_schedule($1)', ['b']],
     ];
     for (const [what, sql, params] of calls) {
       await stale.begin('isolation level repeatable read');

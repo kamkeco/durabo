@@ -25,7 +25,7 @@ test.describe('the schedules job in tick', () => {
     const s = await Scheduler.open(db, T0);
     await s.put('soon', { every_ms: 60_000, anchor: iso(30_000), queue: 'q', task: 'job' });
     const holder = await db.session();
-    await holder.query('select pg_advisory_lock(1380536402, 50)');
+    await holder.query('select pg_advisory_lock(1146442305, 50)');
 
     const first = await tick(s);
     expect(first.report.schedules).toEqual({ skipped: true, next_due_at: iso(30_000) });
@@ -39,7 +39,7 @@ test.describe('the schedules job in tick', () => {
     expect(overdue.next_due_at).toEqual(at(32_000));
     expect(overdue.report.due_in_ms).toBe(0);
 
-    await holder.query('select pg_advisory_unlock(1380536402, 50)');
+    await holder.query('select pg_advisory_unlock(1146442305, 50)');
     const { report } = await s.tick();
     expect(report).toMatchObject({ fired: 1, next_due_at: iso(90_000) });
   });
@@ -62,19 +62,19 @@ test.describe('the schedules job in tick', () => {
         end if;
         return new;
       end $$`);
-    await s.e.query('create trigger curse before update on ripresa.schedules for each row execute function public.curse()');
+    await s.e.query('create trigger curse before update on durabo.schedules for each row execute function public.curse()');
     await s.advance(1000);
     const parked = await tick(s);
     expect(parked.report.schedules).toMatchObject({ parked: 1, deferred: 1, next_due_at: iso(2000) });
     expect([parked.next_due_at, parked.report.due_in_ms]).toEqual([at(2000), 1000]);
-    await s.e.query('drop trigger curse on ripresa.schedules');
+    await s.e.query('drop trigger curse on durabo.schedules');
     await s.remove('cursed');
 
     // A due schedule another transaction holds is passed over and stays due: now.
     await s.setNow(at(45_000));
     const holder = await db.session();
     await holder.query('begin');
-    await holder.query("select 1 from ripresa.schedules where name = 'later' for update");
+    await holder.query("select 1 from durabo.schedules where name = 'later' for update");
     const held = await tick(s);
     expect(held.report.schedules).toMatchObject({ fired: 0, next_due_at: iso(45_000) });
     expect([held.next_due_at, held.report.due_in_ms]).toEqual([at(45_000), 0]);
@@ -118,12 +118,12 @@ type JobReport = { subxacts?: number; more?: boolean; fired?: number; parked?: n
 async function sustainedLoad(db: TestDb, total: number, poisoned: number, budget = 48): Promise<void> {
   if (budget !== 48) {
     // Before any session plans tick: the function is immutable, so a cached plan may have it inlined.
-    await db.query(`create or replace function ripresa.tick_max_subxacts() returns int language sql immutable as $$ select ${Number(budget)} $$`);
+    await db.query(`create or replace function durabo.tick_max_subxacts() returns int language sql immutable as $$ select ${Number(budget)} $$`);
   }
   const s = await Scheduler.open(db, T0);
-  await s.e.query("select ripresa_v1.put_queue('load', '{}')");
+  await s.e.query("select durabo_v1.put_queue('load', '{}')");
   await s.e.query(
-    `select ripresa_v1.put_schedule(format('s%s', lpad(i::text, 3, '0')), '{"every_ms": 1000, "queue": "q", "task": "job"}')
+    `select durabo_v1.put_schedule(format('s%s', lpad(i::text, 3, '0')), '{"every_ms": 1000, "queue": "q", "task": "job"}')
        from generate_series(1, $1::int) as i`,
     [total],
   );
@@ -135,10 +135,10 @@ async function sustainedLoad(db: TestDb, total: number, poisoned: number, budget
       end if;
       return new;
     end $$`);
-  await s.e.query('create trigger curse before update on ripresa.schedules for each row execute function public.curse()');
+  await s.e.query('create trigger curse before update on durabo.schedules for each row execute function public.curse()');
   // Promote's whole share: what the jobs after it leave of the 48 (running has nothing to do).
   const { later } = await s.e.one<{ later: number }>(
-    "select cardinality(ripresa.tick_jobs()) - array_position(ripresa.tick_jobs(), 'promote') as later",
+    "select cardinality(durabo.tick_jobs()) - array_position(durabo.tick_jobs(), 'promote') as later",
   );
   const promoteShare = budget - 4 * later;
   expect(promoteShare).toBeGreaterThan(4);
@@ -166,8 +166,8 @@ async function sustainedLoad(db: TestDb, total: number, poisoned: number, budget
   }
   const { healthy, fired, parked } = await s.e.one<{ healthy: number; fired: number; parked: number }>(
     `select count(*) filter (where s.fired = 1)::int as healthy, sum(s.fired)::int as fired,
-            (select count(*)::int from ripresa.schedule_parked) as parked
-       from ripresa.schedules as s`,
+            (select count(*)::int from durabo.schedule_parked) as parked
+       from durabo.schedules as s`,
   );
   expect({ healthy, fired, parked }).toEqual({ healthy: total - poisoned, fired: total - poisoned, parked: poisoned });
 }
@@ -182,7 +182,7 @@ test.describe('the schedules job under sustained load', () => {
   });
 
   test('the same at the real budget of 48 scopes, with 30 poisoned schedules of 100 (heavy)', { timeout: 600_000 }, async ({ db }) => {
-    test.skip(!HEAVY, 'heavy: set RIPRESA_E2E_HEAVY=1');
+    test.skip(!HEAVY, 'heavy: set DURABO_E2E_HEAVY=1');
     await sustainedLoad(db, 100, 30);
   });
 });

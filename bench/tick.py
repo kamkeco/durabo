@@ -13,7 +13,7 @@
   retention      the --backlog/5 finished tasks pass their retention (their expire_at moved back
                  to their finished_at, then vacuumed); tick runs until it has deleted them all.
 
-Every tick is ripresa_v1.tick(null, 100), autocommit, timed on the client, as an SDK's ticker calls
+Every tick is durabo_v1.tick(null, 100), autocommit, timed on the client, as an SDK's ticker calls
 it. For the idle shapes, buffers are the shared buffers one tick touches, nested statements
 included; for the backlog shapes, rows per tick and per second come from tick's own report.
 """
@@ -27,7 +27,7 @@ import uuid
 
 from common import call_buffers, connect, enqueue_backlog, log, run_benchmark, time_calls
 
-TICK = "select next_due_at, report from ripresa_v1.tick(null, 100)"
+TICK = "select next_due_at, report from durabo_v1.tick(null, 100)"
 CAPS = json.dumps([{"task": "job", "version": 1}])
 FINISHED = ["succeeded", "failed", "cancelled"]
 
@@ -46,7 +46,7 @@ def until_done(run, conn, shape: str, job: str, expected: int, labels: dict, que
     and, apart, how many did none."""
     samples, job_ms, rows = [], [], []
     idle_ticks = 0
-    left_sql = "select count(*) from ripresa.tasks where queue = %s and state = any(%s)"
+    left_sql = "select count(*) from durabo.tasks where queue = %s and state = any(%s)"
     t0 = time.perf_counter()
     while True:
         t = time.perf_counter()
@@ -83,7 +83,7 @@ def until_done(run, conn, shape: str, job: str, expected: int, labels: dict, que
         job_duration_ms_max=max(job_ms, default=0),
         elapsed_s=round(elapsed, 3),
         left=dict(
-            conn.execute("select state, count(*) from ripresa.tasks where queue = %s group by 1", (queue,)).fetchall()
+            conn.execute("select state, count(*) from durabo.tasks where queue = %s group by 1", (queue,)).fetchall()
         ),
         last_report=report[job],
     )
@@ -100,10 +100,10 @@ def body(run, url: str, backlog: int, reps: int) -> None:
     elapsed = enqueue_backlog(url, "ready", backlog)
     enqueue_backlog(url, "later", small, options={"delay_ms": 86_400_000})
     enqueue_backlog(url, "ret", small)
-    ids = [r[0] for r in conn.execute("select id from ripresa.tasks where queue = 'ret'").fetchall()]
+    ids = [r[0] for r in conn.execute("select id from durabo.tasks where queue = 'ret'").fetchall()]
     for i in range(0, len(ids), 1000):
-        conn.execute("select count(ripresa_v1.cancel(x)) from unnest(%s::uuid[]) as x", (ids[i : i + 1000],))
-    conn.execute("vacuum (analyze) ripresa.tasks")
+        conn.execute("select count(durabo_v1.cancel(x)) from unnest(%s::uuid[]) as x", (ids[i : i + 1000],))
+    conn.execute("vacuum (analyze) durabo.tasks")
     idle(run, conn, "idle-backlog", reps, labels)
 
     # Due half as long again as the ready tasks took to enqueue, and 5 s more. A task whose time
@@ -111,20 +111,20 @@ def body(run, url: str, backlog: int, reps: int) -> None:
     due_at = conn.execute("select clock_timestamp() + %s * interval '1 second'", (1.5 * elapsed + 5,)).fetchone()[0]
     enqueue_backlog(url, "sched", backlog, options={"run_at": due_at.isoformat()})
     scheduled = conn.execute(
-        "select count(*) from ripresa.tasks where queue = 'sched' and state = 'scheduled'"
+        "select count(*) from durabo.tasks where queue = 'sched' and state = 'scheduled'"
     ).fetchone()[0]
     wait = conn.execute("select extract(epoch from %s - clock_timestamp())", (due_at,)).fetchone()[0]
     log(f"{scheduled} scheduled; waiting {max(0.0, float(wait)):.1f} s for them to fall due")
     time.sleep(max(0.0, float(wait)) + 0.2)
     until_done(run, conn, "promote", "promote", scheduled, {"rows": scheduled}, "sched", ["scheduled"])
 
-    conn.execute("""select ripresa_v1.put_queue('reap', '{"default_retry": {"kind": "fixed", "delay_ms": 0}}')""")
+    conn.execute("""select durabo_v1.put_queue('reap', '{"default_retry": {"kind": "fixed", "delay_ms": 0}}')""")
     enqueue_backlog(url, "reap", small)
     worker = str(uuid.uuid4())
     expires = None
     for _ in range(0, small, 1000):
         rows = conn.execute(
-            "select lease_expires_at from ripresa_v1.claim(%s, 'reap', %s::jsonb, 1000, 1000)", (worker, CAPS)
+            "select lease_expires_at from durabo_v1.claim(%s, 'reap', %s::jsonb, 1000, 1000)", (worker, CAPS)
         ).fetchall()
         expires = rows[-1][0]
     wait = conn.execute("select extract(epoch from %s - clock_timestamp())", (expires,)).fetchone()[0]
@@ -134,8 +134,8 @@ def body(run, url: str, backlog: int, reps: int) -> None:
     # A task's retention is fixed when it finishes (E17): a put_queue now would only change the
     # tasks that finish afterwards. So the finished tasks get the expire_at a retention of 0 would
     # have given them, and a vacuum clears the dead entries that leaves.
-    conn.execute("update ripresa.tasks set expire_at = finished_at where queue = 'ret'")
-    conn.execute("vacuum (analyze) ripresa.tasks")
+    conn.execute("update durabo.tasks set expire_at = finished_at where queue = 'ret'")
+    conn.execute("vacuum (analyze) durabo.tasks")
     until_done(run, conn, "retention", "retention", small, {"rows": small}, "ret", FINISHED)
     conn.close()
 

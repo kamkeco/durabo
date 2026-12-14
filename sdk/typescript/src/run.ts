@@ -8,7 +8,7 @@
 import type { Lease } from './lease.ts';
 import { ABANDONED, IDLE, WORKING } from './lease-shared.ts';
 import {
-  Abandoned, Cancelled, ContinuedAsNew, type ControlFlow, isControlFlow, LeaseLost, Nondeterminism, Quarantined, RipresaError, SDK_TYPES, Suspended,
+  Abandoned, Cancelled, ContinuedAsNew, type ControlFlow, isControlFlow, LeaseLost, Nondeterminism, Quarantined, DuraboError, SDK_TYPES, Suspended,
   WorkerStopping,
 } from './errors.ts';
 import type { Logger } from './log.ts';
@@ -271,7 +271,7 @@ export class Run {
 
   /** Before a call that ends the attempt: one at a time, the others throw what ended it. */
   #takeFinal(): void {
-    if (this.#final) throw this.halt ?? this.#ending ?? new RipresaError(`task ${this.taskId}: the attempt is ending`);
+    if (this.#final) throw this.halt ?? this.#ending ?? new DuraboError(`task ${this.taskId}: the attempt is ending`);
     this.#final = true;
   }
 
@@ -359,7 +359,7 @@ export class Run {
     let result: Promise<T>;
     let done = (): void => undefined;
     if (this.#closed) {
-      result = Promise.reject(new RipresaError(`task ${this.taskId}: a durable call started after the handler returned; await every durable call inside the handler`));
+      result = Promise.reject(new DuraboError(`task ${this.taskId}: a durable call started after the handler returned; await every durable call inside the handler`));
     } else {
       this.#count(kind, 1);
       // begin, which op calls synchronously, sets call.seq when the call takes its seq.
@@ -553,7 +553,7 @@ export class Run {
   #checkSpent(): void {
     if (this.#spent === null) return;
     const { seq, what, err } = this.#spent;
-    throw new RipresaError(
+    throw new DuraboError(
       `task ${this.taskId}: ${what} at seq ${seq} failed without a record (${describeThrown(err, 300, this.rt.debugValues)}); this attempt can make no durable call after it`,
       { cause: err },
     );
@@ -624,7 +624,7 @@ export class Run {
       case 'lease_lost':
         return this.lose('put_checkpoint');
       default:
-        throw new RipresaError(`put_checkpoint returned ${String(row?.status)}`);
+        throw new DuraboError(`put_checkpoint returned ${String(row?.status)}`);
     }
   }
 
@@ -633,7 +633,7 @@ export class Run {
     const rows = await this.rt.fetch<{ seq: number; value: unknown }>(CHECKPOINTS, [this.taskId, seq - 1, 1]);
     const row = rows[0];
     if (row === undefined || Number(row.seq) !== seq || row.value === null || row.value === undefined) {
-      throw new RipresaError(`task ${this.taskId}: put_checkpoint stored seq ${seq} without returning it, and it can't be read back`);
+      throw new DuraboError(`task ${this.taskId}: put_checkpoint stored seq ${seq} without returning it, and it can't be read back`);
     }
     return row.value;
   }
@@ -680,7 +680,7 @@ export class Run {
       case 'lease_lost':
         return this.lose('sleep');
       default:
-        throw new RipresaError(`sleep returned ${String(row?.status)}`);
+        throw new DuraboError(`sleep returned ${String(row?.status)}`);
     }
   }
 
@@ -714,7 +714,7 @@ export class Run {
       case 'lease_lost':
         return this.lose(kind);
       default:
-        throw new RipresaError(`${kind} returned ${String(row?.status)}`);
+        throw new DuraboError(`${kind} returned ${String(row?.status)}`);
     }
   }
 
@@ -762,7 +762,7 @@ export class Run {
       case 'lease_lost':
         return this.lose(kind);
       default:
-        throw new RipresaError(`${kind} returned ${String(row?.status)}`);
+        throw new DuraboError(`${kind} returned ${String(row?.status)}`);
     }
   }
 
@@ -794,7 +794,7 @@ export class Run {
       case 'lease_lost':
         return this.lose('continue_as_new');
       default:
-        throw new RipresaError(`continue_as_new returned ${String(row?.status)}`);
+        throw new DuraboError(`continue_as_new returned ${String(row?.status)}`);
     }
   }
 

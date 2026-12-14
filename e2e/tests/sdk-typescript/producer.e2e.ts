@@ -17,7 +17,7 @@ test.describe('typescript sdk: producers', () => {
     expect(run.code).toBe(0);
     const out = lastJson(run.stdout) as { taskId: string; inside: string; outside: string | null; after: string | null };
     expect(out).toMatchObject({ inside: 'ready', outside: null, after: null });
-    expect(await db.query('select 1 from ripresa_test.tasks where id = $1', [out.taskId])).toEqual([]);
+    expect(await db.query('select 1 from durabo_test.tasks where id = $1', [out.taskId])).toEqual([]);
   });
 
   test("enqueue inside the caller's transaction, then commit: the task runs", { timeout: 60_000 }, async ({ db, typescript }) => {
@@ -107,7 +107,7 @@ test.describe('typescript sdk: producers', () => {
     // The client's measure of 1e-300 (302 bytes as jsonb text) matches the engine's.
     const row = await db.one<{ n: number }>("select octet_length('[1e-300]'::jsonb::text) as n");
     expect(row.n).toBe(304);
-    const max = await db.one<{ ok: unknown }>("select ripresa.check_json('x', '[9007199254740991, -9007199254740991, 0.5]') as ok");
+    const max = await db.one<{ ok: unknown }>("select durabo.check_json('x', '[9007199254740991, -9007199254740991, 0.5]') as ok");
     expect(max.ok).toEqual([9007199254740991, -9007199254740991, 0.5]);
   });
 
@@ -139,43 +139,43 @@ test.describe('typescript sdk: producers', () => {
   test('a serialization failure inside an engine file reruns the whole install', { timeout: 90_000 }, async ({ db, typescript }) => {
     // The engine's files, after one that fails with 40001 the first time (a sequence counts: it
     // isn't rolled back with the install).
-    const dir = mkdtempSync(join(tmpdir(), 'ripresa-sql-'));
+    const dir = mkdtempSync(join(tmpdir(), 'durabo-sql-'));
     try {
-      cpSync(join(REPO_ROOT, 'sql', 'ripresa'), dir, { recursive: true });
+      cpSync(join(REPO_ROOT, 'sql', 'durabo'), dir, { recursive: true });
       writeFileSync(join(dir, '0000_flaky.sql'), "do $$ begin if nextval('public.rv_flaky') = 1 then raise exception 'injected serialization failure' using errcode = '40001'; end if; end $$;\n");
-      await db.query('drop schema ripresa_v1 cascade');
-      await db.query('drop schema ripresa cascade');
+      await db.query('drop schema durabo_v1 cascade');
+      await db.query('drop schema durabo cascade');
       await db.query('create sequence public.rv_flaky');
-      const run = await typescript.run('producer.ts', ['migrate'], { env: { RIPRESA_SQL_DIR: dir } });
+      const run = await typescript.run('producer.ts', ['migrate'], { env: { DURABO_SQL_DIR: dir } });
       expect(lastJson(run.stdout)).toEqual({ installed: true });
       expect(await db.one('select last_value::int as n from public.rv_flaky')).toEqual({ n: 2 });
-      expect(await db.one('select protocol from ripresa.installation')).toEqual({ protocol: 1 });
+      expect(await db.one('select protocol from durabo.installation')).toEqual({ protocol: 1 });
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
   });
 
-  // Re-review R3-5: input an engine file's SQL rejects was a RipresaError with its SQLSTATE only on
+  // Re-review R3-5: input an engine file's SQL rejects was a DuraboError with its SQLSTATE only on
   // `cause`. It stays a ValueProfileError with the SQLSTATE, named after the file.
   for (const code of ['22023', '22P02']) {
     test(`input an engine file rejects is a ValueProfileError with its SQLSTATE (${code})`, { timeout: 90_000 }, async ({ db, typescript, invariants }) => {
       invariants.optOut('drops the engine to see a refused install leave none behind: the catalog has no relation left to check');
-      const dir = mkdtempSync(join(tmpdir(), 'ripresa-sql-'));
+      const dir = mkdtempSync(join(tmpdir(), 'durabo-sql-'));
       try {
-        cpSync(join(REPO_ROOT, 'sql', 'ripresa'), dir, { recursive: true });
+        cpSync(join(REPO_ROOT, 'sql', 'durabo'), dir, { recursive: true });
         writeFileSync(join(dir, '0000_rejects.sql'), `do $$ begin raise exception 'injected rejected input' using errcode = '${code}'; end $$;\n`);
-        await db.query('drop schema ripresa_v1 cascade');
-        await db.query('drop schema ripresa cascade');
-        const run = await typescript.run('producer.ts', ['migrate'], { env: { RIPRESA_SQL_DIR: dir } });
+        await db.query('drop schema durabo_v1 cascade');
+        await db.query('drop schema durabo cascade');
+        const run = await typescript.run('producer.ts', ['migrate'], { env: { DURABO_SQL_DIR: dir } });
         // 22P02's message is PostgreSQL's, which may quote a value: its fixed description instead.
         const problem = code === '22023' ? 'injected rejected input' : 'invalid text representation';
         expect(lastJson(run.stdout)).toEqual({
-          error: { name: 'ValueProfileError', message: `sql/ripresa/0000_rejects.sql: input: ${problem} (SQLSTATE ${code})` },
-          ripresa: true,
+          error: { name: 'ValueProfileError', message: `sql/durabo/0000_rejects.sql: input: ${problem} (SQLSTATE ${code})` },
+          durabo: true,
           sqlstate: code,
         });
         // Rolled back whole: nothing installed.
-        expect(await db.one("select count(*)::int as n from pg_namespace where nspname in ('ripresa', 'ripresa_v1')")).toEqual({ n: 0 });
+        expect(await db.one("select count(*)::int as n from pg_namespace where nspname in ('durabo', 'durabo_v1')")).toEqual({ n: 0 });
       } finally {
         rmSync(dir, { recursive: true, force: true });
       }
@@ -186,20 +186,20 @@ test.describe('typescript sdk: producers', () => {
     const migrate = async (): Promise<unknown> => lastJson((await typescript.run('producer.ts', ['migrate'])).stdout);
     expect(await migrate()).toEqual({ installed: false });
 
-    await db.query('drop function ripresa_v1.sleep');
-    expect(await migrate()).toMatchObject({ error: { name: 'ProtocolMismatchError', message: expect.stringMatching(/lacks ripresa_v1\.sleep: a partial or foreign install/) } });
+    await db.query('drop function durabo_v1.sleep');
+    expect(await migrate()).toMatchObject({ error: { name: 'ProtocolMismatchError', message: expect.stringMatching(/lacks durabo_v1\.sleep: a partial or foreign install/) } });
 
-    await db.query('delete from ripresa.installation');
-    expect(await migrate()).toMatchObject({ error: { message: expect.stringMatching(/ripresa\.installation has no row/) } });
+    await db.query('delete from durabo.installation');
+    expect(await migrate()).toMatchObject({ error: { message: expect.stringMatching(/durabo\.installation has no row/) } });
 
-    await db.query('drop schema ripresa_v1 cascade');
-    expect(await migrate()).toMatchObject({ error: { message: expect.stringMatching(/only one of the ripresa and ripresa_v1 schemas exists/) } });
+    await db.query('drop schema durabo_v1 cascade');
+    expect(await migrate()).toMatchObject({ error: { message: expect.stringMatching(/only one of the durabo and durabo_v1 schemas exists/) } });
 
-    await db.query('drop schema ripresa cascade');
+    await db.query('drop schema durabo cascade');
     expect(await migrate()).toEqual({ installed: true });
-    expect(await db.one('select protocol, source_hash is not null as hashed from ripresa.installation')).toEqual({ protocol: 1, hashed: true });
+    expect(await db.one('select protocol, source_hash is not null as hashed from durabo.installation')).toEqual({ protocol: 1, hashed: true });
 
-    await db.query('create or replace function ripresa_v1.protocol_range() returns table (min int, max int) language sql as $$ select 2, 2 $$');
+    await db.query('create or replace function durabo_v1.protocol_range() returns table (min int, max int) language sql as $$ select 2, 2 $$');
     expect(await migrate()).toMatchObject({ error: { name: 'ProtocolMismatchError', message: 'the database speaks protocols 2..2; this SDK speaks 1' } });
   });
 
@@ -222,10 +222,10 @@ test.describe('typescript sdk: producers', () => {
     const password = decodeURIComponent(url.password);
     url.password = '';
     const id = await enqueue(db, 'slots', 'hold', { ms: 30_000 });
-    await typescript.worker(['--queues', 'slots', '--lease', '4000'], { env: { RIPRESA_DSN: url.toString(), PGPASSWORD: password } });
+    await typescript.worker(['--queues', 'slots', '--lease', '4000'], { env: { DURABO_DSN: url.toString(), PGPASSWORD: password } });
     await waitForEffect(fx, id, 'hold', { phase: 'start' });
-    const first = await db.one<{ expires_at: Date }>('select expires_at from ripresa.leases where task_id = $1', [id]);
-    await expect.poll(async () => (await db.one<{ expires_at: Date }>('select expires_at from ripresa.leases where task_id = $1', [id])).expires_at.getTime(), { timeout: 15_000 })
+    const first = await db.one<{ expires_at: Date }>('select expires_at from durabo.leases where task_id = $1', [id]);
+    await expect.poll(async () => (await db.one<{ expires_at: Date }>('select expires_at from durabo.leases where task_id = $1', [id])).expires_at.getTime(), { timeout: 15_000 })
       .toBeGreaterThan(first.expires_at.getTime());
   });
 });

@@ -23,13 +23,13 @@ async function tickCalls(s: Scheduler, at: string): Promise<{ calls: number; rep
   await s.e.query('begin');
   const calls = async () =>
     Number((await s.e.one<{ calls: string | null }>(
-      `select (select calls from pg_stat_xact_user_functions where schemaname = 'ripresa' and funcname = 'cron_next_fire') as calls`,
+      `select (select calls from pg_stat_xact_user_functions where schemaname = 'durabo' and funcname = 'cron_next_fire') as calls`,
     )).calls ?? 0);
   try {
     const before = await calls();
     const { report } = await s.tick();
     const after = await calls();
-    const schedule = (await s.e.query<Record<string, unknown>>('select * from ripresa_v1.schedules(null)'))[0] ?? {};
+    const schedule = (await s.e.query<Record<string, unknown>>('select * from durabo_v1.schedules(null)'))[0] ?? {};
     return { calls: after - before, report, schedule };
   } finally {
     await s.e.query('rollback');

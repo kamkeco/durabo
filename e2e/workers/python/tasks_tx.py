@@ -16,7 +16,7 @@ from typing import Any
 
 import psycopg
 import psycopg.errors
-from ripresa import Context, RetryPolicy, StepError, StepTimeout, SyncContext, WrongDatabase
+from durabo import Context, RetryPolicy, StepError, StepTimeout, SyncContext, WrongDatabase
 
 from tasks import FX_URL, app, fx, ledger
 
@@ -137,7 +137,7 @@ def tx_rerun_sync(ctx: SyncContext, p: dict[str, Any]) -> int:
 @app.task("tx_connections", queue="tx")
 async def tx_connections(ctx: Context, p: dict[str, Any]) -> dict[str, Any]:
     """Transactional steps on the application's own connections: one to the engine's database
-    commits; one to another Ripresa database and one to a database without Ripresa raise
+    commits; one to another Durabo database and one to a database without Durabo raise
     WrongDatabase before anything runs on them."""
     out: dict[str, Any] = {}
 
@@ -145,7 +145,7 @@ async def tx_connections(ctx: Context, p: dict[str, Any]) -> dict[str, Any]:
         await conn.execute(LEDGER, (ctx.task_id, ctx.epoch, 1))
         return conn.info.dbname
 
-    for label, url in (("engine", os.environ["RIPRESA_DSN"]), ("other", p["other"]), ("plain", p["plain"])):
+    for label, url in (("engine", os.environ["DURABO_DSN"]), ("other", p["other"]), ("plain", p["plain"])):
         async with await psycopg.AsyncConnection.connect(url, autocommit=True) as conn:
             try:
                 out[label] = {"ok": await ctx.transaction(f"write {label}", write, connection=conn)}
@@ -193,7 +193,7 @@ def _saw(exc: BaseException) -> dict[str, Any]:
 
 
 def _duplicate() -> None:
-    with psycopg.connect(os.environ["RIPRESA_DSN"], autocommit=True) as conn:
+    with psycopg.connect(os.environ["DURABO_DSN"], autocommit=True) as conn:
         conn.execute(DUPLICATE)
 
 
@@ -220,7 +220,7 @@ async def tx_unique(ctx: Context, p: dict[str, Any]) -> dict[str, Any]:
         seen["transaction"] = _saw(exc)
 
     def malformed() -> None:  # the step's own SQL: 22P02, whose message quotes the value
-        with psycopg.connect(os.environ["RIPRESA_DSN"], autocommit=True) as conn:
+        with psycopg.connect(os.environ["DURABO_DSN"], autocommit=True) as conn:
             conn.execute("select 'abc'::int")
 
     try:
@@ -258,7 +258,7 @@ async def tx_aborted(ctx: Context, p: dict[str, Any]) -> dict[str, Any]:
 async def _signalled(ctx: Context) -> None:
     """Waits for the test's row in public.tx_signal, on a connection of its own: a step's snapshot
     wouldn't see it."""
-    async with await psycopg.AsyncConnection.connect(os.environ["RIPRESA_DSN"], autocommit=True) as conn:
+    async with await psycopg.AsyncConnection.connect(os.environ["DURABO_DSN"], autocommit=True) as conn:
         for _ in range(400):
             cur = await conn.execute("select 1 from public.tx_signal where task_id = %s", (ctx.task_id,))
             if await cur.fetchone():
@@ -375,7 +375,7 @@ async def tx_survived(ctx: Context, p: dict[str, Any]) -> str:
         outcome = "caught"
     if ctx.epoch == 1:
         fx(ctx, "debit", "survived", fenced=False)
-        async with await psycopg.AsyncConnection.connect(os.environ["RIPRESA_DSN"], autocommit=True) as conn:
+        async with await psycopg.AsyncConnection.connect(os.environ["DURABO_DSN"], autocommit=True) as conn:
             for _ in range(400):
                 cur = await conn.execute("select 1 from public.tx_signal where task_id = %s", (ctx.task_id,))
                 if await cur.fetchone():
@@ -398,7 +398,7 @@ async def tx_refused(ctx: Context, p: dict[str, Any]) -> dict[str, str]:
         return "ran"
 
     out["nested"] = await ctx.transaction("outer", nested)
-    async with await psycopg.AsyncConnection.connect(os.environ["RIPRESA_DSN"]) as conn:
+    async with await psycopg.AsyncConnection.connect(os.environ["DURABO_DSN"]) as conn:
         await conn.execute("select 1")  # not autocommit: a transaction is open now
         try:
             await ctx.transaction("busy", lambda c: 1, connection=conn)
@@ -483,7 +483,7 @@ async def _trace(ctx: Context, step: int, phase: str) -> None:
     stays whatever becomes of the step's transaction: the fault test classifies each kill by it."""
     global _trace_conn
     if _trace_conn is None or _trace_conn.closed:
-        _trace_conn = await psycopg.AsyncConnection.connect(os.environ["RIPRESA_DSN"], autocommit=True)
+        _trace_conn = await psycopg.AsyncConnection.connect(os.environ["DURABO_DSN"], autocommit=True)
     await _trace_conn.execute(TRACE, (ctx.task_id, ctx.epoch, step, phase, os.getpid()))
 
 
@@ -539,7 +539,7 @@ async def tx_timeout(ctx: Context, p: dict[str, Any]) -> dict[str, Any]:
     one's write before it reports). With ``app`` it runs
     on an autocommit connection of the handler's own: a rollback sent before the function settled
     would let row 2 commit. Then a second step on the same connection writes row 3."""
-    own = await psycopg.AsyncConnection.connect(os.environ["RIPRESA_DSN"], autocommit=True) if p.get("app") else None
+    own = await psycopg.AsyncConnection.connect(os.environ["DURABO_DSN"], autocommit=True) if p.get("app") else None
 
     async def slow(conn: psycopg.AsyncConnection[Any]) -> str:
         tried = _tried(ctx, "slow")
@@ -570,7 +570,7 @@ async def tx_timeout(ctx: Context, p: dict[str, Any]) -> dict[str, Any]:
 def tx_timeout_sync(ctx: SyncContext, p: dict[str, Any]) -> dict[str, Any]:
     """``tx_timeout`` for a sync handler: the function, in a helper thread, can't be interrupted; it
     writes row 1, sleeps 1.5 s through its 0.5 s timeout, then writes row 2."""
-    own = psycopg.connect(os.environ["RIPRESA_DSN"], autocommit=True) if p.get("app") else None
+    own = psycopg.connect(os.environ["DURABO_DSN"], autocommit=True) if p.get("app") else None
 
     def slow(conn: psycopg.Connection[Any]) -> str:
         tried = _tried(ctx, "slow")

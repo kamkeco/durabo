@@ -1,4 +1,4 @@
-// The `clock` fixture: virtual time through ripresa.fake_now. Nothing happens until the test sets it.
+// The `clock` fixture: virtual time through durabo.fake_now. Nothing happens until the test sets it.
 
 import type { FixtureDefinitions, TestFixtures } from 'e2e';
 

@@ -48,25 +48,25 @@ const at = (point: HookPoint, step: number, phase: 'run' | 'cleanup' = 'run', nt
 const outcome = (run: MigrateResult): string[] => run.events.map((e) => `${e.step} ${e.phase} ${e.status}`);
 
 async function column(db: TestDb): Promise<boolean> {
-  return (await db.query("select 1 from pg_attribute where attrelid = 'ripresa.tasks'::regclass and attname = 'e17_bucket' and not attisdropped")).length === 1;
+  return (await db.query("select 1 from pg_attribute where attrelid = 'durabo.tasks'::regclass and attname = 'e17_bucket' and not attisdropped")).length === 1;
 }
 
 /** Every effect of the demo migration in place, once. */
 async function expectMigrated(db: TestDb): Promise<void> {
   expect(await column(db)).toBe(true);
-  expect(await indexState(db, 'ripresa.e17_tasks_bucket')).toBe('valid');
-  expect(await db.query('select count(*)::int as n from ripresa.tasks where e17_bucket is null')).toEqual([{ n: 0 }]);
-  expect(await db.query("select count(*)::int as n from ripresa.role_functions where signature = 'e17_ping()'")).toEqual([{ n: 2 }]);
-  expect(await db.query('select min, max from ripresa_v1.protocol_range()')).toEqual([{ min: 1, max: 2 }]);
-  expect(await db.query('select ripresa.schema_version() as v')).toEqual([{ v: 2 }]);
+  expect(await indexState(db, 'durabo.e17_tasks_bucket')).toBe('valid');
+  expect(await db.query('select count(*)::int as n from durabo.tasks where e17_bucket is null')).toEqual([{ n: 0 }]);
+  expect(await db.query("select count(*)::int as n from durabo.role_functions where signature = 'e17_ping()'")).toEqual([{ n: 2 }]);
+  expect(await db.query('select min, max from durabo_v1.protocol_range()')).toEqual([{ min: 1, max: 2 }]);
+  expect(await db.query('select durabo.schema_version() as v')).toEqual([{ v: 2 }]);
   expect((await steps(db, 2)).every((s) => s.done)).toBe(true);
 }
 
 async function demo(db: TestDb, tasks = 1_200): Promise<string> {
-  await db.query("select ripresa_v1.put_queue('e17')");
+  await db.query("select durabo_v1.put_queue('e17')");
   for (let left = tasks; left > 0; left -= 1_000) {
     await db.query(
-      "select count(*) from ripresa_v1.enqueue_many((select jsonb_agg(jsonb_build_object('queue', 'e17', 'task', 'job', 'payload', '{}'::jsonb)) from generate_series(1, $1)))",
+      "select count(*) from durabo_v1.enqueue_many((select jsonb_agg(jsonb_build_object('queue', 'e17', 'task', 'job', 'payload', '{}'::jsonb)) from generate_series(1, $1)))",
       [Math.min(left, 1_000)],
     );
   }
@@ -96,7 +96,7 @@ test('a tx step killed inside its transaction, before or after its statement, ro
 test('a batch step killed in its second run keeps its first run\'s rows and goes on from them', async ({ db }) => {
   const bundle = await demo(db);
   await killedRun(db, bundle, at('report', 3, 'run', 2));
-  expect(await db.query('select count(*)::int as n from ripresa.tasks where e17_bucket = 0')).toEqual([{ n: 500 }]);
+  expect(await db.query('select count(*)::int as n from durabo.tasks where e17_bucket = 0')).toEqual([{ n: 500 }]);
   expect((await steps(db, 2))[2]).toEqual({ step: 3, started: false, done: false, attempts: 1, cleanups: 0 });
   const run = await migrate({ url: db.directUrl, bundle });
   // 500 and 200 more rows, then a run that changes none.
@@ -111,68 +111,68 @@ test('a check step killed before or after its query runs again; one whose query 
   await killedRun(db, bundle, at('report', 4));
   expect((await steps(db, 2))[3]).toEqual({ step: 4, started: false, done: false, attempts: 0, cleanups: 0 });
   // A task enqueued since the backfill has no bucket: the check stops every run, and records why.
-  await db.query("select ripresa_v1.enqueue('e17', 'job', '{}')");
+  await db.query("select durabo_v1.enqueue('e17', 'job', '{}')");
   const stopped = await sqlError(migrate({ url: db.directUrl, bundle }));
   expect([stopped?.code, stopped?.message]).toEqual(['55000', 'migration 2 step 4 (check, run) failed: 55000: migration 2 step 4: the backfill left tasks without a bucket']);
-  expect(await db.query('select attempts, last_error from ripresa.migration_steps where version = 2 and step = 4')).toEqual([
+  expect(await db.query('select attempts, last_error from durabo.migration_steps where version = 2 and step = 4')).toEqual([
     { attempts: 1, last_error: '55000: migration 2 step 4: the backfill left tasks without a bucket' },
   ]);
-  await db.query('update ripresa.tasks set e17_bucket = 0 where e17_bucket is null');
+  await db.query('update durabo.tasks set e17_bucket = 0 where e17_bucket is null');
   expect(outcome(await migrate({ url: db.directUrl, bundle }))[0]).toBe('4 run done');
   await expectMigrated(db);
 });
 
 test('a tx step\'s report counts only in the transaction migrate_begin marked as the step\'s: refused in autocommit, after BEGIN and once that transaction ended; accepted in one message with its statement and after a retry (review R3)', async ({ db }) => {
-  await db.query('create sequence ripresa.e17_once');
+  await db.query('create sequence durabo.e17_once');
   const tx = (statement: string): Step => ({ kind: 'tx', statement, locks: 'RowExclusiveLock', lock_budget_ms: 0, timeout_ms: 5_000 });
   const steps3: Step[] = [
     // No postcondition, as in the review's probe: only the marker stands between a report and a
     // statement that never ran.
-    tx('create table ripresa.e17_r3_a (k int)'),
-    tx('create table ripresa.e17_r3_b (k int)'),
+    tx('create table durabo.e17_r3_a (k int)'),
+    tx('create table durabo.e17_r3_b (k int)'),
     // A serialization failure the first time it runs.
-    tx("do $$ begin if nextval('ripresa.e17_once') = 1 then raise exception using errcode = '40001', message = 'e17: a serialization failure, once'; end if; end $$"),
+    tx("do $$ begin if nextval('durabo.e17_once') = 1 then raise exception using errcode = '40001', message = 'e17: a serialization failure, once'; end if; end $$"),
     FINISH,
   ];
   const bundle = JSON.stringify(await bundleWith(db, [{ name: 'reports', steps: steps3 }]));
   const s = await db.session();
-  await s.query('select ripresa.migrate_lock()');
-  await s.query('select ripresa.migrate_adopt($1::jsonb)', [bundle]);
-  await s.query('select * from ripresa.migrate_load($1::jsonb)', [bundle]);
-  expect((await s.query('select version, step, kind, phase from ripresa.migrate_next()')).rows).toEqual([{ version: 2, step: 1, kind: 'tx', phase: 'run' }]);
+  await s.query('select durabo.migrate_lock()');
+  await s.query('select durabo.migrate_adopt($1::jsonb)', [bundle]);
+  await s.query('select * from durabo.migrate_load($1::jsonb)', [bundle]);
+  expect((await s.query('select version, step, kind, phase from durabo.migrate_next()')).rows).toEqual([{ version: 2, step: 1, kind: 'tx', phase: 'run' }]);
   // The review's P3: (i) a report in autocommit; (ii) one after BEGIN, in a transaction of its own,
   // as a driver outside autocommit sends it after a failed statement and its ROLLBACK.
-  const autocommit = await sqlError(s.query('select ripresa.migrate_done(2, 1, 0)'));
+  const autocommit = await sqlError(s.query('select durabo.migrate_done(2, 1, 0)'));
   await s.query('begin');
-  const begun = await sqlError(s.query('select ripresa.migrate_done(2, 1, 0)'));
+  const begun = await sqlError(s.query('select durabo.migrate_done(2, 1, 0)'));
   await s.query('rollback');
   expect([autocommit?.code, begun?.code]).toEqual(['55000', '55000']);
   // The marker ends with the transaction migrate_begin ran in, and that transaction can't commit
   // before its report (review S2): its COMMIT fails, and rolls it back.
   await s.query('begin');
-  expect((await s.query('select ripresa.migrate_begin(2, 1) as status')).rows).toEqual([{ status: 'begun' }]);
+  expect((await s.query('select durabo.migrate_begin(2, 1) as status')).rows).toEqual([{ status: 'begun' }]);
   expect((await sqlError(s.query('commit')))?.code).toBe('2D000');
   await s.query('begin');
-  const later = await sqlError(s.query('select ripresa.migrate_done(2, 1, 0)'));
+  const later = await sqlError(s.query('select durabo.migrate_done(2, 1, 0)'));
   await s.query('rollback');
-  const refused = 'migrations: migration 2 step 1: a tx step reports with migrate_done in its own transaction, which select ripresa.migrate_begin(2, 1) began, after its statement';
+  const refused = 'migrations: migration 2 step 1: a tx step reports with migrate_done in its own transaction, which select durabo.migrate_begin(2, 1) began, after its statement';
   expect([autocommit, begun, later].map((e) => [e?.code, e?.message])).toEqual([['55000', refused], ['55000', refused], ['55000', refused]]);
   expect((await steps(db, 2))[0]).toEqual({ step: 1, started: false, done: false, attempts: 0, cleanups: 0 });
 
   // (iii) migrate_begin, the statement and the report in one simple-query message, so one implicit
   // transaction: accepted, and committed with the statement.
   const one = (await s.query(
-    'select ripresa.migrate_begin(2, 1); create table ripresa.e17_r3_a (k int); select ripresa.migrate_done(2, 1, 0) as status',
+    'select durabo.migrate_begin(2, 1); create table durabo.e17_r3_a (k int); select durabo.migrate_done(2, 1, 0) as status',
   )) as unknown as pg.QueryResult[];
   expect(one.at(-1)?.rows).toEqual([{ status: 'done' }]);
-  expect(await db.query("select to_regclass('ripresa.e17_r3_a') is not null as created")).toEqual([{ created: true }]);
+  expect(await db.query("select to_regclass('durabo.e17_r3_a') is not null as created")).toEqual([{ created: true }]);
   // The loop's way: a message each, one transaction. The report uses the marker up.
   await s.query('begin');
-  await s.query('select ripresa.migrate_begin(2, 2)');
-  await s.query('create table ripresa.e17_r3_b (k int)');
-  expect((await s.query('select ripresa.migrate_done(2, 2, 0) as status')).rows).toEqual([{ status: 'done' }]);
+  await s.query('select durabo.migrate_begin(2, 2)');
+  await s.query('create table durabo.e17_r3_b (k int)');
+  expect((await s.query('select durabo.migrate_done(2, 2, 0) as status')).rows).toEqual([{ status: 'done' }]);
   await s.query('commit');
-  await s.query('select ripresa.migrate_unlock()');
+  await s.query('select durabo.migrate_unlock()');
 
   // (iv) A retry after 40001: ROLLBACK, migrate_failed, migrate_next, and a transaction begun again.
   const run = await migrate({ url: db.directUrl, bundle, backoffMs: 10 });
@@ -199,7 +199,7 @@ test('a nontx step killed before it is started, after, while its statement waits
   const bundle = await demo(db);
   const state = async (): Promise<unknown[]> => {
     const step = (await steps(db, 2))[1]!;
-    return [await indexState(db, 'ripresa.e17_tasks_bucket'), step.started, step.done, step.attempts, step.cleanups];
+    return [await indexState(db, 'durabo.e17_tasks_bucket'), step.started, step.done, step.attempts, step.cleanups];
   };
   // Before migrate_started: nothing recorded, nothing built.
   await killedRun(db, bundle, at('started', 2));
@@ -225,7 +225,7 @@ test('a nontx step\'s cleanup killed before it runs, or after it ran and before 
   await killedBuild(db, bundle);
   const state = async (): Promise<unknown[]> => {
     const step = (await steps(db, 2))[1]!;
-    return [await indexState(db, 'ripresa.e17_tasks_bucket'), step.started, step.attempts, step.cleanups];
+    return [await indexState(db, 'durabo.e17_tasks_bucket'), step.started, step.attempts, step.cleanups];
   };
   expect(await state()).toEqual(['invalid', true, 1, 0]);
   await killedRun(db, bundle, at('statement', 2, 'cleanup'));

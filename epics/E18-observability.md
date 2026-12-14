@@ -23,7 +23,7 @@ Operators can see what every workflow is doing, and why it isn't moving, through
   - claim and schedule-to-start latency, and run time;
   - retries, failures, lost leases, recoveries and quarantined rows;
   - `tick` lag, flow-control saturation and listener health.
-- **`ripresa_v1.explain(task)`:** why a task is where it is. For example:
+- **`durabo_v1.explain(task)`:** why a task is where it is. For example:
   - waiting for a message on topic X since T;
   - held by key K, 10 of 10 in use;
   - no live worker registered for version 2, or the queue is paused;

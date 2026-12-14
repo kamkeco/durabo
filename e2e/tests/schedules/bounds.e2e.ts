@@ -1,4 +1,4 @@
-// Every time a schedule computes is saturated at the value profile's last instant (ripresa.max_ts,
+// Every time a schedule computes is saturated at the value profile's last instant (durabo.max_ts,
 // 9999-12-31T00:00:00Z), and every time it stores is checked to be within the profile. A waiting
 // occurrence (queue_one) at the end of time stays due then: its recheck isn't pushed past the
 // profile, where nobody could decode it.
@@ -21,7 +21,7 @@ test.describe('schedule times at the end of the profile', () => {
     expect(report.schedules).toMatchObject({ fired: 0, quarantined: 0, errors: 0, next_due_at: '9999-12-31T00:00:00.000000Z' });
     expect(next_due_at).toEqual(new Date(LAST));
     expect(await s.get('upper')).toMatchObject({ state: 'active', next_fire_at: null, pending_fire_at: new Date(LAST) });
-    expect(await s.e.one("select due_at from ripresa.schedules where name = 'upper'")).toEqual({ due_at: new Date(LAST) });
+    expect(await s.e.one("select due_at from durabo.schedules where name = 'upper'")).toEqual({ due_at: new Date(LAST) });
 
     // Once the first finishes, the waiting one is created, at the last instant.
     const [first] = await s.occurrences('upper');
@@ -36,7 +36,7 @@ test.describe('schedule times at the end of the profile', () => {
     await s.put('x', { every_ms: 1000, queue: 'q', task: 'job' });
     for (const column of ['next_fire_at', 'pending_fire_at', 'pending_since', 'due_at', 'last_fire_at', 'handled_through', 'missed_through', 'anchor', 'updated_at']) {
       for (const at of ['9999-12-31T00:00:00.000001Z', '1969-12-31T23:59:59Z']) {
-        const error = await sqlError(s.e.query(`update ripresa.schedules set ${column} = $1 where name = 'x'`, [at]));
+        const error = await sqlError(s.e.query(`update durabo.schedules set ${column} = $1 where name = 'x'`, [at]));
         expect([column, at, error?.code]).toEqual([column, at, '23514']);
       }
     }

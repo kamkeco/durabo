@@ -14,7 +14,7 @@ test.describe('python sdk: connections', () => {
     url.searchParams.set('application_name', application);
     const concurrency = 8;
     const bound = Math.min(concurrency, 4) + 1 + 1 + 1;
-    await python.worker(['--queues', 'slots', '--concurrency', String(concurrency), '--lease', '3', '--poll', '0.1'], { env: { RIPRESA_DSN: url.toString() } });
+    await python.worker(['--queues', 'slots', '--concurrency', String(concurrency), '--lease', '3', '--poll', '0.1'], { env: { DURABO_DSN: url.toString() } });
     const ids: string[] = [];
     for (let i = 0; i < 64; i += 1) ids.push(await enqueue(db, 'slots', 'hold', { name: `B${i}`, secs: 0.3 }));
     let most = 0;

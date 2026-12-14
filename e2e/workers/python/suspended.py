@@ -14,7 +14,7 @@ Prints one JSON object, by call: ``raised`` (the exception's type, or ``returned
 (what the call sent), ``effects`` (what its function did), ``state`` (how the task ended) and
 ``control``, what the first attempt's sleep sent, recorded the same way.
 
-RIPRESA_DSN names the database.
+DURABO_DSN names the database.
 """
 
 from __future__ import annotations
@@ -28,9 +28,9 @@ from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+import durabo
 import psycopg
-import ripresa
-from ripresa import Context, SyncContext
+from durabo import Context, SyncContext
 
 FACADE = sys.argv[1]
 CALLS = ["step", "transaction", "sleep", "sleep_until", "send", "receive", "spawn", "wait_all", "wait_first",
@@ -39,7 +39,7 @@ WATCHED: dict[uuid.UUID, str] = {}  # the tasks whose watched call runs now: the
 STATEMENTS: dict[tuple[str, str], list[str]] = {}
 EFFECTS: dict[str, list[str]] = {}
 RAISED: dict[str, str] = {}
-app = ripresa.App(os.environ["RIPRESA_DSN"])
+app = durabo.App(os.environ["DURABO_DSN"])
 
 
 def _record(query: Any, params: Any) -> None:
@@ -146,10 +146,10 @@ async def main() -> dict[str, Any]:
     worker = app.worker(queues=["sus"], concurrency=4, lease=10, poll_interval=0.1, handle_signals=False)
     running = asyncio.ensure_future(worker.run())
     states: dict[str, str] = {}
-    async with await psycopg.AsyncConnection.connect(os.environ["RIPRESA_DSN"], autocommit=True) as db:
+    async with await psycopg.AsyncConnection.connect(os.environ["DURABO_DSN"], autocommit=True) as db:
         deadline = asyncio.get_running_loop().time() + 60
         while asyncio.get_running_loop().time() < deadline:
-            query = "select id, state from ripresa_test.tasks where id = any(%s)"
+            query = "select id, state from durabo_test.tasks where id = any(%s)"
             rows = await (await db.execute(query, ([ref.task_id for ref in refs.values()],))).fetchall()
             states = {str(row[0]): str(row[1]) for row in rows}
             if all(state in ("succeeded", "failed", "quarantined") for state in states.values()):

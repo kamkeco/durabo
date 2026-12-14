@@ -145,8 +145,8 @@ test('a line that never comes times out with the output kept so far', async ({ p
 });
 
 test('a command that cannot start fails clearly', async ({ procs }) => {
-  const error = await rejection(procs.spawn('ghost', ['/nonexistent/ripresa-command', '--flag']));
-  expect(error.message).toContain('cannot start ghost (/nonexistent/ripresa-command --flag)');
+  const error = await rejection(procs.spawn('ghost', ['/nonexistent/durabo-command', '--flag']));
+  expect(error.message).toContain('cannot start ghost (/nonexistent/durabo-command --flag)');
   expect(error.message).toContain('ENOENT');
 });
 

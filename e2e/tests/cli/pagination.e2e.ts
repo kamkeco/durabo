@@ -51,7 +51,7 @@ test('tasks list pages through 10,000 tasks by keyset, newest first or in claim 
   const human = await cli(procs, db, ['tasks', 'list', '--state', 'ready', '--limit', '1000']);
   const rows = human.stdout.split('\n').filter((l) => /^[0-9a-f]{8}-/.test(l));
   expect(rows).toHaveLength(1000);
-  expect(human.stdout).toMatch(/\nmore: ripresa tasks list --state ready --limit 1000 --after [A-Za-z0-9_-]+$/);
+  expect(human.stdout).toMatch(/\nmore: durabo tasks list --state ready --limit 1000 --after [A-Za-z0-9_-]+$/);
 });
 
 test('counts stop at their cap and say so: 10,000+ tasks ready', async ({ db, procs }) => {
@@ -72,7 +72,7 @@ test('workers: --all walks every registration by id, so a heartbeat between page
   const registered = Array.from({ length: WORKERS }, (_, i) => idOf(i + 1));
   // One after another, in id order, so each is seen a little later than the one before.
   await db.query(`do $$ begin for g in 1 .. ${WORKERS} loop
-    perform ripresa_v1.register_worker(('00000000-0000-4000-8000-' || lpad(to_hex(g), 12, '0'))::uuid, '{"queues": ["q"]}');
+    perform durabo_v1.register_worker(('00000000-0000-4000-8000-' || lpad(to_hex(g), 12, '0'))::uuid, '{"queues": ["q"]}');
   end loop; end $$`);
   type WorkersPage = { workers: Array<{ worker_id: string }>; next: string | null; capped: boolean };
 
@@ -81,7 +81,7 @@ test('workers: --all walks every registration by id, so a heartbeat between page
   const first = json<WorkersPage>(await cli(procs, db, ['workers', '--all', '--limit', '1000', '--json']));
   const shown = new Set(first.workers.map((w) => w.worker_id));
   const unseen = registered.find((id) => !shown.has(id)) as string;
-  await db.query('select ripresa_v1.heartbeat_worker($1)', [unseen]);
+  await db.query('select durabo_v1.heartbeat_worker($1)', [unseen]);
   const second = first.next === null ? null : json<WorkersPage>(await cli(procs, db, ['workers', '--all', '--limit', '1000', '--after', first.next, '--json']));
   const walked = [...first.workers, ...(second?.workers ?? [])].map((w) => w.worker_id);
   expect({
@@ -92,14 +92,14 @@ test('workers: --all walks every registration by id, so a heartbeat between page
     repeated: walked.length - new Set(walked).size,
   }).toEqual({ pages: [1000, 1, null], byId: true, heartbeatShown: 1, missing: [], repeated: 0 });
   const human = await cli(procs, db, ['workers', '--all']);
-  expect(human.stdout).toMatch(/\nmore: ripresa workers --all --after [A-Za-z0-9_-]+\n?$/);
+  expect(human.stdout).toMatch(/\nmore: durabo workers --all --after [A-Za-z0-9_-]+\n?$/);
 
   // The live list is one page, up to 1,000 by default, and says when more workers are live.
   const live = json<WorkersPage>(await cli(procs, db, ['workers', '--live-ms', '3600000', '--json']));
   expect({ n: live.workers.length, capped: live.capped }).toEqual({ n: 1000, capped: true });
   const liveText = await cli(procs, db, ['workers', '--live-ms', '3600000']);
   expect(liveText.stdout).toContain('more than 1,000 workers are live');
-  expect(liveText.stdout).toContain('ripresa workers --all');
+  expect(liveText.stdout).toContain('durabo workers --all');
 });
 
 test('listings by state go by queue descending; a name cursor resumes after any name, and a cursor object of another listing fails with 22023 (CLI review 2, N3 and N4)', async ({ db, procs }) => {
@@ -109,15 +109,15 @@ test('listings by state go by queue descending; a name cursor resumes after any 
   expect(scheduled.tasks.map((t) => t.queue)).toEqual(['z9', 'z9', 'a1', 'a1']);
   // Name cursors: any name will do, a queue's or schedule's or not.
   const page = async (sql: string, args: unknown[]) => (await db.query<{ page: Record<string, unknown> }>(`${sql} as page`, args))[0]?.page;
-  expect(await page('select ripresa_v1.list_queues($1, 5)', ['zz-not-a-queue'])).toEqual({ queues: [], next: null, capped: false });
-  expect(((await page('select ripresa_v1.list_queues($1, 5)', ['b-not-a-queue']))?.queues as Array<{ queue: string }>).map((q) => q.queue)).toEqual(['z9']);
-  expect(await page('select ripresa_v1.list_schedules($1, 5)', ['zz-not-a-schedule'])).toEqual({ schedules: [], next: null });
+  expect(await page('select durabo_v1.list_queues($1, 5)', ['zz-not-a-queue'])).toEqual({ queues: [], next: null, capped: false });
+  expect(((await page('select durabo_v1.list_queues($1, 5)', ['b-not-a-queue']))?.queues as Array<{ queue: string }>).map((q) => q.queue)).toEqual(['z9']);
+  expect(await page('select durabo_v1.list_schedules($1, 5)', ['zz-not-a-schedule'])).toEqual({ schedules: [], next: null });
   // Cursor objects: one of another listing is refused.
   const workers = '{"all": false, "key": ["2030-01-01T00:00:00.000000Z", "00000000-0000-4000-8000-000000000001"]}';
   for (const [sql, after] of [
-    ['select ripresa_v1.list_tasks(null, null, null, $1::jsonb, 5)', workers],
-    ['select ripresa_v1.list_workers(true, 30000, $1::jsonb, 5)', workers],
-    ['select ripresa_v1.ready_versions(30000, 5, $1::jsonb)', workers],
+    ['select durabo_v1.list_tasks(null, null, null, $1::jsonb, 5)', workers],
+    ['select durabo_v1.list_workers(true, 30000, $1::jsonb, 5)', workers],
+    ['select durabo_v1.ready_versions(30000, 5, $1::jsonb)', workers],
   ] as const) {
     expect(await sqlError(db.query(sql, [after])), sql).toMatchObject({ code: '22023' });
   }
@@ -136,7 +136,7 @@ test('a filter the index can\'t apply ends a page at its scan bound, and the cur
   const human = await cli(procs, db, ['tasks', 'list', '--queue', 'rare']);
   expect(human.stdout).toContain('no matching tasks in the entries this page read');
   expect(human.stdout).toContain('(this page read 10,000 index entries, its bound, and stopped early)');
-  expect(human.stdout).toMatch(/more: ripresa tasks list --queue rare --after \S+/);
+  expect(human.stdout).toMatch(/more: durabo tasks list --queue rare --after \S+/);
   // With a state, the queue is an index condition: one page, no scan beyond the matches.
   const indexed = json<Page>(await cli(procs, db, ['tasks', 'list', '--queue', 'rare', '--state', 'ready', '--json']));
   expect({ n: indexed.tasks.length, scanned: indexed.scanned, next: indexed.next }).toEqual({ n: 3, scanned: 3, next: null });

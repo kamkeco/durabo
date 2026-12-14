@@ -412,7 +412,7 @@ def check_drains(m):
         if steps:
             m.timing(m.row("drain", "drain_put_latency", **labels, tasks=5000), 5000 * steps)
         if [steps, workers, batch] in comparisons:
-            for engine in ("ripresa", "pgtask", "absurd"):
+            for engine in ("durabo", "pgtask", "absurd"):
                 r = m.row("compare", "drain", engine=engine, **labels)
                 positive(r)
                 require(count(r["done"]) == 5000 and number(r["elapsed_s"]) > 0, "incomplete comparison")
@@ -446,10 +446,10 @@ def check(result, engine):
 
 
 def measure(plan):
-    require(os.environ.get("RIPRESA_BENCH_ENV") == "reference", "use the reference environment")
-    require(not os.environ.get("RIPRESA_BENCH_SQL_DIR"), "reference runs use the checked-out engine")
-    pg18 = os.environ.get("RIPRESA_BENCH_PG18_URL")
-    require(pg18 and os.environ.get("RIPRESA_BENCH_ADMIN_URL"), "set both reference server URLs")
+    require(os.environ.get("DURABO_BENCH_ENV") == "reference", "use the reference environment")
+    require(not os.environ.get("DURABO_BENCH_SQL_DIR"), "reference runs use the checked-out engine")
+    pg18 = os.environ.get("DURABO_BENCH_PG18_URL")
+    require(pg18 and os.environ.get("DURABO_BENCH_ADMIN_URL"), "set both reference server URLs")
     engine = plan["engine_sql_hash"]
     runs = {}
     raw = ROOT / "bench/results"
@@ -461,9 +461,9 @@ def measure(plan):
     for key, command in COMMANDS.items():
         print(f"Running {key}: {command}", flush=True)
         directory = output / key
-        env = {**os.environ, "RIPRESA_BENCH_OUT": str(directory)}
+        env = {**os.environ, "DURABO_BENCH_OUT": str(directory)}
         if key == "reads18":
-            env["RIPRESA_BENCH_ADMIN_URL"] = pg18
+            env["DURABO_BENCH_ADMIN_URL"] = pg18
         subprocess.run([sys.executable, *command.split()], cwd=ROOT, env=env, check=True)
         (path,) = directory.glob("*.json")
         run = json.loads(path.read_text())
@@ -501,7 +501,7 @@ def main():
     mode.add_argument("--check", action="store_true", help="require passing results in HEAD")
     mode.add_argument("--check-stdin", action="store_true", help="check a downloaded JSON file before committing")
     args = parser.parse_args()
-    engine = sql_hash(ROOT / "sql/ripresa")
+    engine = sql_hash(ROOT / "sql/durabo")
     plan = {"engine_sql_hash": engine, "commands": COMMANDS}
     if args.plan:
         print(json.dumps(plan, indent=2))

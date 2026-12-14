@@ -1,5 +1,5 @@
 // Ports of research/pgtask/p4_waits.py (a) to (c): timeouts are recorded outcomes, so replays
-// take the same branch. Driven on the database clock (ripresa.fake_now) with tick called by hand.
+// take the same branch. Driven on the database clock (durabo.fake_now) with tick called by hand.
 
 import { expect, test } from '../../fixtures/index.ts';
 import { Engine } from '../engine/helpers.ts';

@@ -14,13 +14,13 @@ import sys
 import time
 from typing import Any
 
-import ripresa
+import durabo
 
-app = ripresa.App()
+app = durabo.App()
 
 
 @app.task("exit_unclosed", queue="exit-unclosed")
-async def exit_unclosed(ctx: ripresa.Context, p: dict[str, Any]) -> None:
+async def exit_unclosed(ctx: durabo.Context, p: dict[str, Any]) -> None:
     return None
 
 

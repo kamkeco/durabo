@@ -1,5 +1,5 @@
 // What the bundle test compares (E17, round 6; definitions since round 7, Astra's S1-R6): every
-// object of a database outside Ripresa's two schemas and the system's (pg_catalog,
+// object of a database outside Durabo's two schemas and the system's (pg_catalog,
 // information_schema, pg_toast, and the temporary schemas the server makes for sessions), with its
 // owner, its ACL and what it is. That is the other schemas and what is in them, and the objects of
 // no schema: the database itself and its settings, extensions, languages, casts, transforms, access
@@ -20,10 +20,10 @@
 // 8, Astra's S1-R7): a sequence's owning column, in its definition (ALTER SEQUENCE ... OWNED BY, a
 // serial's, deptype a; an identity column's, deptype i), and a row of its own for each extension
 // membership (deptype e: ALTER EXTENSION ... ADD) and ALTER ... DEPENDS ON EXTENSION (deptype x), and
-// for each sequence's ownership, whenever either side is outside the two schemas, so a Ripresa
+// for each sequence's ownership, whenever either side is outside the two schemas, so a Durabo
 // object tied to an outside extension or column is seen too. An extension membership or DEPENDS ON
 // EXTENSION row is listed as well when its extension is outside the two schemas, wherever that
-// extension lives (round 9, Astra's B1-R8): pg_catalog's included, so a Ripresa function tied to
+// extension lives (round 9, Astra's B1-R8): pg_catalog's included, so a Durabo function tied to
 // the always-present plpgsql, or made a member of an extension installed in pg_catalog, is seen,
 // as is every member of an extension created after initdb. The system's own rows (plpgsql's
 // functions in pg_catalog, members of a built-in extension) stay out. Every other kind of pg_depend row is
@@ -37,7 +37,7 @@ import type pg from 'pg';
 const OUTSIDE = `
 with outside as (
   select n.oid, n.nspname from pg_namespace as n
-  where n.nspname not in ('ripresa', 'ripresa_v1', 'pg_catalog', 'information_schema', 'pg_toast')
+  where n.nspname not in ('durabo', 'durabo_v1', 'pg_catalog', 'information_schema', 'pg_toast')
     and n.nspname !~ '^pg_(toast_)?temp_'
 )
 select x.kind, x.name, x.owner, x.acl, x.definition from (
@@ -154,7 +154,7 @@ select x.kind, x.name, x.owner, x.acl, x.definition from (
   union all
   select 'extension', e.extname, pg_get_userbyid(e.extowner), null, (to_jsonb(e) - array['oid', 'extname', 'extowner'])::text
     from pg_extension as e join pg_namespace as n on n.oid = e.extnamespace
-    where n.nspname not in ('ripresa', 'ripresa_v1')
+    where n.nspname not in ('durabo', 'durabo_v1')
   union all
   select 'dependency', x.dependent || ' on ' || x.referenced, null, null, x.what
     from (select pg_describe_object(d.classid, d.objid, d.objsubid) as dependent, pg_describe_object(d.refclassid, d.refobjid, d.refobjsubid) as referenced,
@@ -175,11 +175,11 @@ select x.kind, x.name, x.owner, x.acl, x.definition from (
                    and d.refclassid = 'pg_class'::regclass and d.refobjsubid > 0
                    and exists (select 1 from pg_class as s where s.oid = d.objid and s.relkind = 'S'))) as x
     where exists (select 1 from unnest(x.schemas) as s (name)
-                  where s.name not in ('ripresa', 'ripresa_v1', 'pg_catalog', 'information_schema', 'pg_toast') and s.name !~ '^pg_(toast_)?temp_')
+                  where s.name not in ('durabo', 'durabo_v1', 'pg_catalog', 'information_schema', 'pg_toast') and s.name !~ '^pg_(toast_)?temp_')
          -- e and x rows reference the extension (schemas[2] is its schema): an extension outside the
-         -- two schemas, in pg_catalog too, with a Ripresa object or any object of a post-initdb extension.
-         or (x.deptype in ('e', 'x') and x.schemas[2] not in ('ripresa', 'ripresa_v1')
-             and (x.schemas[1] in ('ripresa', 'ripresa_v1') or x.refobjid >= 16384))
+         -- two schemas, in pg_catalog too, with a Durabo object or any object of a post-initdb extension.
+         or (x.deptype in ('e', 'x') and x.schemas[2] not in ('durabo', 'durabo_v1')
+             and (x.schemas[1] in ('durabo', 'durabo_v1') or x.refobjid >= 16384))
   union all
   select 'database', d.datname, pg_get_userbyid(d.datdba), d.datacl::text,
          concat_ws(' | ', (to_jsonb(d) - array['oid', 'datname', 'datdba', 'datacl', 'datfrozenxid', 'datminmxid'])::text,
@@ -235,7 +235,7 @@ select x.kind, x.name, x.owner, x.acl, x.definition from (
   select 'default privileges', coalesce(n.nspname::text, 'every schema') || ' ' || a.defaclobjtype::text, pg_get_userbyid(a.defaclrole),
          a.defaclacl::text, null
     from pg_default_acl as a left join pg_namespace as n on n.oid = a.defaclnamespace
-    where n.nspname is null or n.nspname not in ('ripresa', 'ripresa_v1')
+    where n.nspname is null or n.nspname not in ('durabo', 'durabo_v1')
   union all
   select 'large object', l.oid::text, pg_get_userbyid(l.lomowner), l.lomacl::text,
          -- A page holds LOBLKSIZE (block_size / 4) bytes, so the last page's end is the length.
@@ -247,7 +247,7 @@ select x.kind, x.name, x.owner, x.acl, x.definition from (
   select 'comment', pg_describe_object(d.classoid, d.objoid, d.objsubid), null, null, d.description
     from pg_description as d cross join lateral pg_identify_object(d.classoid, d.objoid, d.objsubid) as i
     where coalesce(i.schema, case when d.classoid = 'pg_namespace'::regclass then i.name end, '')
-            not in ('ripresa', 'ripresa_v1', 'pg_catalog', 'information_schema', 'pg_toast')
+            not in ('durabo', 'durabo_v1', 'pg_catalog', 'information_schema', 'pg_toast')
       and coalesce(i.schema, case when d.classoid = 'pg_namespace'::regclass then i.name end, '') !~ '^pg_(toast_)?temp_'
 ) as x
 order by x.kind, x.name, x.owner, x.acl, x.definition`;

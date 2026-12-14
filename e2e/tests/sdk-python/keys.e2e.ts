@@ -37,7 +37,7 @@ test.describe('python sdk: idempotency keys across runs', () => {
   });
 
   test('within run 2, a worker killed while the step runs: the retried step gets the same key', { timeout: 90_000 }, async ({ db, fx, python }) => {
-    const hold = join(mkdtempSync(join(tmpdir(), 'ripresa-keys-')), 'go');
+    const hold = join(mkdtempSync(join(tmpdir(), 'durabo-keys-')), 'go');
     const id = await enqueue(db, 'waits', 'again', { n: 0, keys: [], hold });
     const first = await python.worker([...PARENTS, '--lease', '4'], { name: 'py-again-killed' });
     await expect.poll(async () => (await taskEffects(fx, id)).length, { timeout: 30_000, interval: 20 }).toBe(2);

@@ -4,8 +4,8 @@
 import { expect, test } from '../../fixtures/index.ts';
 import { callBuffers, growBacklog, HEAVY, lit, p50, planProblems, record, statementPlans, T0 } from '../claims/helpers.ts';
 
-const TICK = 'select * from ripresa_v1.tick()';
-// 1M ready and 1M finished with RIPRESA_E2E_HEAVY=1; 10k of each by default.
+const TICK = 'select * from durabo_v1.tick()';
+// 1M ready and 1M finished with DURABO_E2E_HEAVY=1; 10k of each by default.
 const ROWS = HEAVY ? 1_000_000 : 10_000;
 const LABEL = HEAVY ? '1M' : '10k';
 
@@ -15,13 +15,13 @@ test(`an idle tick and next_due_at touch a small constant number of buffers with
 }) => {
   invariants.optOut('grows its finished tasks with generate_series inserts, without the attempts the engine would write', ['I5']);
   const s = await db.session();
-  await s.query(`set ripresa.fake_now = ${lit(T0)}`);
-  await s.query("select ripresa_v1.put_queue('q', '{}')");
+  await s.query(`set durabo.fake_now = ${lit(T0)}`);
+  await s.query("select durabo_v1.put_queue('q', '{}')");
 
   const measure = async (rows: number) => {
     // The metrics job (E18) folds the grown tasks' deltas first, until it has nothing to do.
     for (let i = 0; i < 100_000; i++) {
-      const { rows: r } = await s.query<{ report: { metrics: { batches?: number } } }>('select report from ripresa_v1.tick(null, 1000)');
+      const { rows: r } = await s.query<{ report: { metrics: { batches?: number } } }>('select report from durabo_v1.tick(null, 1000)');
       if (r[0]?.report.metrics.batches === 0) break;
     }
     await s.query(TICK);
@@ -36,7 +36,7 @@ test(`an idle tick and next_due_at touch a small constant number of buffers with
   const empty = await measure(0);
   await growBacklog(s, { queue: 'q', series: 1, state: 'ready', version: 1, runAt: `${lit(T0)}::timestamptz - interval '1 hour'` }, 0, ROWS);
   await growBacklog(s, { queue: 'q', series: 2, state: 'succeeded', version: 1, runAt: `${lit(T0)}::timestamptz - interval '2 hours'` }, 0, ROWS);
-  await s.query('vacuum analyze ripresa.tasks');
+  await s.query('vacuum analyze durabo.tasks');
   const full = await measure(2 * ROWS);
 
   expect(empty.problems).toEqual([]);
@@ -69,18 +69,18 @@ test('each hot-path job plans its statements once: after warming up, its idle ca
 }) => {
   invariants.optOut('grows its finished tasks with generate_series inserts, without the attempts the engine would write', ['I5']);
   const s = await db.session();
-  await s.query(`set ripresa.fake_now = ${lit(T0)}`);
-  await s.query("select ripresa_v1.put_queue('q', '{}')");
+  await s.query(`set durabo.fake_now = ${lit(T0)}`);
+  await s.query("select durabo_v1.put_queue('q', '{}')");
   await growBacklog(s, { queue: 'q', series: 1, state: 'ready', version: 1, runAt: `${lit(T0)}::timestamptz - interval '1 hour'` }, 0, 10_000);
   await growBacklog(s, { queue: 'q', series: 2, state: 'succeeded', version: 1, runAt: `${lit(T0)}::timestamptz - interval '2 hours'` }, 0, 10_000);
-  await s.query('alter table ripresa.tasks set (autovacuum_enabled = off)');
-  await s.query('vacuum analyze ripresa.tasks');
+  await s.query('alter table durabo.tasks set (autovacuum_enabled = off)');
+  await s.query('vacuum analyze durabo.tasks');
   // Each job alone, under tick's planner settings, after warming up.
   for (const setting of ['jit = off', 'enable_seqscan = off', 'enable_bitmapscan = off', 'enable_sort = off']) await s.query(`set ${setting}`);
   const measure = async () => {
     const out: Record<string, number> = {};
     for (const job of ['running', 'promote', 'deadlines', 'retention']) {
-      const sql = `select ripresa.tick_${job}(ripresa.now(), clock_timestamp() + interval '100 milliseconds', 4)`;
+      const sql = `select durabo.tick_${job}(durabo.now(), clock_timestamp() + interval '100 milliseconds', 4)`;
       for (let i = 0; i < 8; i++) await s.query(sql);
       out[job] = await callBuffers(s, sql);
     }
@@ -104,17 +104,17 @@ test('an idle tick at the partition cap costs the same early and late in its buc
 }) => {
   const s = await db.session();
   const { rows: [b] } = await s.query<{ lo: Date; hi: Date; attached: number; cap: number }>(
-    `select b.lo, b.hi, ripresa.history_attached() as attached, ripresa.history_cap() as cap
-     from ripresa.history_buckets as b where b.id > 0 and b.state = 'open' order by b.lo limit 1`,
+    `select b.lo, b.hi, durabo.history_attached() as attached, durabo.history_cap() as cap
+     from durabo.history_buckets as b where b.id > 0 and b.state = 'open' order by b.lo limit 1`,
   );
   // The default max_locks_per_transaction, 64: a cap of 6 two-day buckets, all made by the install.
   test.skip(b!.attached < b!.cap, `the install is below its partition cap (${b!.attached} of ${b!.cap})`);
   const median = (xs: number[]) => [...xs].sort((x, y) => x - y)[Math.floor(xs.length / 2)] as number;
   const at = async (when: Date) => {
-    await s.query(`set ripresa.fake_now = ${lit(when.toISOString())}`);
+    await s.query(`set durabo.fake_now = ${lit(when.toISOString())}`);
     // The metrics job (E18) publishes its cut for the new time first, until it has nothing to do.
     for (let i = 0; i < 100; i++) {
-      const { rows: r } = await s.query<{ report: { metrics: { batches?: number } } }>('select report from ripresa_v1.tick(null, 1000)');
+      const { rows: r } = await s.query<{ report: { metrics: { batches?: number } } }>('select report from durabo_v1.tick(null, 1000)');
       if (r[0]?.report.metrics.batches === 0) break;
     }
     // Warmed up as bench/gate.py's call_buffers is, then the median of five.
@@ -122,7 +122,7 @@ test('an idle tick at the partition cap costs the same early and late in its buc
     const samples: number[] = [];
     for (let i = 0; i < 5; i++) samples.push(await callBuffers(s, TICK));
     await s.query('begin');
-    const { rows: r } = await s.query<{ report: { buckets: Record<string, unknown> } }>('select report from ripresa_v1.tick(null, 100)');
+    const { rows: r } = await s.query<{ report: { buckets: Record<string, unknown> } }>('select report from durabo_v1.tick(null, 100)');
     await s.query('rollback');
     return { buffers: median(samples), buckets: r[0]!.report.buckets };
   };

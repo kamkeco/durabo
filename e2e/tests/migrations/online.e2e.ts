@@ -75,7 +75,7 @@ class Workload {
     try {
       while (!this.stopped) {
         const at = Date.now();
-        // Timed on the server, where the lock wait is: e17_probe.enqueue wraps ripresa_v1.enqueue.
+        // Timed on the server, where the lock wait is: e17_probe.enqueue wraps durabo_v1.enqueue.
         await c.query<{ lock_ms: number; ms: number }>("select lock_ms, ms from e17_probe.enqueue('e17')").then(
           ({ rows }) => this.calls.push({ at, kind: 'enqueue', ms: rows[0]!.ms, lockMs: rows[0]!.lock_ms }),
           (error: unknown) => this.failed('enqueue', error),
@@ -95,12 +95,12 @@ class Workload {
         try {
           let t = performance.now();
           let at = Date.now();
-          await c.query('select min, max from ripresa_v1.hello(1)');
+          await c.query('select min, max from durabo_v1.hello(1)');
           this.calls.push({ at, kind: 'hello', ms: performance.now() - t });
           t = performance.now();
           at = Date.now();
           const { rows } = await c.query<{ task_id: string | null; epoch: string; lease_token: string }>(
-            'select task_id, epoch, lease_token from ripresa_v1.claim($1, $2, $3::jsonb, 5, 30000)',
+            'select task_id, epoch, lease_token from durabo_v1.claim($1, $2, $3::jsonb, 5, 30000)',
             [id, 'e17', CAPS],
           );
           this.calls.push({ at, kind: 'claim', ms: performance.now() - t });
@@ -108,7 +108,7 @@ class Workload {
           // its bound of 100 heads it couldn't take, here rows a batch step holds, with nothing claimed.
           const claimed = rows.filter((row): row is { task_id: string; epoch: string; lease_token: string } => row.task_id !== null);
           for (const row of claimed) {
-            const { rows: done } = await c.query<{ status: string }>("select ripresa_v1.complete($1, $2, $3, '{}') as status", [row.task_id, row.epoch, row.lease_token]);
+            const { rows: done } = await c.query<{ status: string }>("select durabo_v1.complete($1, $2, $3, '{}') as status", [row.task_id, row.epoch, row.lease_token]);
             if (done[0]?.status !== 'ok') this.errors.push(`complete: ${done[0]?.status}`);
             this.completed.push(row.task_id);
           }
@@ -125,23 +125,23 @@ class Workload {
 
 test('the previous release\'s workers and producers run through every expand step: no call fails, no task runs twice, an enqueue waits for its lock at most the lock budget, plus the timer\'s lateness, plus the step\'s one message, and protocol_range moves to (1, 2)', async ({ db }) => {
   await withLoginRoles(db, ['producer', 'worker'], async ({ producer, worker }) => {
-    await db.query('select * from ripresa_v1.configure_grants($1::jsonb)', [JSON.stringify({ producer: [producer!.name], worker: [worker!.name] })]);
-    await db.query("select ripresa_v1.put_queue('e17')");
+    await db.query('select * from durabo_v1.configure_grants($1::jsonb)', [JSON.stringify({ producer: [producer!.name], worker: [worker!.name] })]);
+    await db.query("select durabo_v1.put_queue('e17')");
     await db.query(
-      "select count(*) from ripresa_v1.enqueue_many((select jsonb_agg(jsonb_build_object('queue', 'e17', 'task', 'job', 'payload', jsonb_build_object('i', g))) from generate_series(1, 1000) as g))",
+      "select count(*) from durabo_v1.enqueue_many((select jsonb_agg(jsonb_build_object('queue', 'e17', 'task', 'job', 'payload', jsonb_build_object('i', g))) from generate_series(1, 1000) as g))",
     );
-    // The producer's enqueue, timed on the server (a test schema, outside Ripresa's): first its
+    // The producer's enqueue, timed on the server (a test schema, outside Durabo's): first its
     // lock on the tasks table, the one the ALTER takes, alone (lock_tasks is the owner's, since
       // the producer has no privilege on the table); then the enqueue, as the producer.
       await db.query(`create schema e17_probe;
       create function e17_probe.lock_tasks() returns void language plpgsql security definer
-          set search_path = pg_catalog, pg_temp as $$ begin lock table ripresa.tasks in row exclusive mode; end $$;
+          set search_path = pg_catalog, pg_temp as $$ begin lock table durabo.tasks in row exclusive mode; end $$;
       create function e17_probe.enqueue(p_queue text, out lock_ms double precision, out ms double precision) language plpgsql as $$
       declare t0 timestamptz := clock_timestamp(); t1 timestamptz;
       begin
         perform e17_probe.lock_tasks();
         t1 := clock_timestamp();
-        perform ripresa_v1.enqueue(p_queue, 'job', '{}');
+        perform durabo_v1.enqueue(p_queue, 'job', '{}');
         lock_ms := 1000 * extract(epoch from t1 - t0);
         ms := 1000 * extract(epoch from clock_timestamp() - t0);
       end $$;
@@ -158,7 +158,7 @@ test('the previous release\'s workers and producers run through every expand ste
       }
     };
     // Before: protocol 1 only. A newer protocol gets RP002.
-    expect((await sqlError(asWorker('select * from ripresa_v1.hello(2)')))?.code).toBe('RP002');
+    expect((await sqlError(asWorker('select * from durabo_v1.hello(2)')))?.code).toBe('RP002');
 
     // The check step gates on data the workload keeps adding: left out here (loop.e2e.ts has it).
     const steps = DEMO.filter((s) => s.kind !== 'check');
@@ -176,7 +176,7 @@ test('the previous release\'s workers and producers run through every expand ste
     ]);
     expect(Number(dry.plan[1]?.estimate_ms)).toBeGreaterThanOrEqual(50);
     expect(dry.loaded.map((m) => `${m.version} ${m.status}`)).toEqual(['1 installed', '2 registered']);
-    expect(await db.query('select version from ripresa.migrations')).toEqual([{ version: 1 }]);
+    expect(await db.query('select version from durabo.migrations')).toEqual([{ version: 1 }]);
 
     const work = new Workload(producer!.url, worker!.url);
     work.start();
@@ -186,7 +186,7 @@ test('the previous release\'s workers and producers run through every expand ste
       // gives up, backs off and tries again, until the reader is done.
       const reader = await db.session();
       await reader.query('begin');
-      await reader.query('select count(*) from ripresa.tasks');
+      await reader.query('select count(*) from durabo.tasks');
       const lines: string[] = [];
       const t0 = Date.now();
       const run = migrate({ url: db.directUrl, bundle, log: (line) => lines.push(line) });
@@ -223,14 +223,14 @@ test('the previous release\'s workers and producers run through every expand ste
       await work.stop();
     }
 
-    expect(await db.query("select count(*)::int as n from (select task_id from ripresa.attempts group by 1 having count(*) > 1) as x")).toEqual([{ n: 0 }]);
+    expect(await db.query("select count(*)::int as n from (select task_id from durabo.attempts group by 1 having count(*) > 1) as x")).toEqual([{ n: 0 }]);
     // Grants survived, and reach the new function; PUBLIC holds nothing.
-    expect(await asWorker('select ripresa_v1.e17_ping() as pong')).toEqual([{ pong: 'pong' }]);
-    expect(await asWorker('select min, max from ripresa_v1.hello(1)')).toEqual([{ min: 1, max: 2 }]);
-    expect(await asWorker('select min, max from ripresa_v1.hello(2)')).toEqual([{ min: 1, max: 2 }]);
-    expect((await sqlError(asWorker('select * from ripresa_v1.hello(3)')))?.code).toBe('RP002');
+    expect(await asWorker('select durabo_v1.e17_ping() as pong')).toEqual([{ pong: 'pong' }]);
+    expect(await asWorker('select min, max from durabo_v1.hello(1)')).toEqual([{ min: 1, max: 2 }]);
+    expect(await asWorker('select min, max from durabo_v1.hello(2)')).toEqual([{ min: 1, max: 2 }]);
+    expect((await sqlError(asWorker('select * from durabo_v1.hello(3)')))?.code).toBe('RP002');
     expect(
-      await db.query(`select count(*)::int as n from pg_proc where pronamespace in ('ripresa'::regnamespace, 'ripresa_v1'::regnamespace)
+      await db.query(`select count(*)::int as n from pg_proc where pronamespace in ('durabo'::regnamespace, 'durabo_v1'::regnamespace)
                         and has_function_privilege('public', oid, 'execute')`),
     ).toEqual([{ n: 0 }]);
   });
@@ -246,7 +246,7 @@ test('a step whose lock blocks writes holds it across no round trip: its stateme
     hook: async (point, client, row) => {
       const locks = await db.query<{ mode: string; relation: string }>(
         `select l.mode, l.relation::regclass::text as relation from pg_locks as l join pg_class as c on c.oid = l.relation
-          where l.pid = $1 and l.granted and c.relnamespace in ('ripresa'::regnamespace, 'ripresa_v1'::regnamespace)
+          where l.pid = $1 and l.granted and c.relnamespace in ('durabo'::regnamespace, 'durabo_v1'::regnamespace)
             and l.mode in ('ShareLock', 'ShareRowExclusiveLock', 'ExclusiveLock', 'AccessExclusiveLock')`,
         [backendPidOf(client)],
       );

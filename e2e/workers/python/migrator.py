@@ -8,11 +8,11 @@ migrator.py [--options JSON] [--async] [--fast-backoff] [--cancel-after S] [--cl
 --async          App.migrate() instead of app.sync.migrate()
 --fast-backoff   call 6's pauses 10 ms (a streak of 20 errors waits about a minute otherwise)
 --cancel-after   App.migrate(), cancelled after S seconds: prints {"outcome": "cancelled" or "finished"}
---cli            python -m ripresa with the arguments that follow, as the README documents it
---packaged DIR   import ripresa from DIR (a wheel's contents) instead of the SDK's source tree
+--cli            python -m durabo with the arguments that follow, as the README documents it
+--packaged DIR   import durabo from DIR (a wheel's contents) instead of the SDK's source tree
 --time-lock      adds "lock_s": how long call 2's loop (_Loop.lock, which sets the deadline first) ran
 
-RIPRESA_DSN names the database, as the owner (or a member of it, with "role").
+DURABO_DSN names the database, as the owner (or a member of it, with "role").
 """
 
 from __future__ import annotations
@@ -49,14 +49,14 @@ def main() -> int:
     args = parser.parse_args()
     if args.packaged:
         sys.path.insert(0, args.packaged)
-    import ripresa
-    import ripresa._migrate as migrate_module
+    import durabo
+    import durabo._migrate as migrate_module
 
-    ripresa.enable_logging()
+    durabo.enable_logging()
     if args.cli is not None:
-        sys.argv = ["python -m ripresa", *args.cli]
+        sys.argv = ["python -m durabo", *args.cli]
         try:
-            runpy.run_module("ripresa", run_name="__main__", alter_sys=True)
+            runpy.run_module("durabo", run_name="__main__", alter_sys=True)
         except SystemExit as exit_:
             return int(exit_.code or 0)
         return 0
@@ -74,9 +74,9 @@ def main() -> int:
                 timed["lock_s"] = time.monotonic() - start
 
         migrate_module._Loop.lock = timed_lock  # type: ignore[method-assign]
-    app = ripresa.App(os.environ["RIPRESA_DSN"])
+    app = durabo.App(os.environ["DURABO_DSN"])
     if args.virtual_clock:
-        from ripresa import testing
+        from durabo import testing
 
         testing.install_clock(app, testing.VirtualClock())
     options = json.loads(args.options)
@@ -97,7 +97,7 @@ def main() -> int:
         return 0
     try:
         result = asyncio.run(app.migrate(**options)) if args.use_async else app.sync.migrate(**options)
-    except ripresa.RipresaError as exc:
+    except durabo.DuraboError as exc:
         print(json.dumps({**_error(exc), **timed}))
         return 1
     print(json.dumps({**dataclasses.asdict(result), "module": migrate_module.__file__, **timed}))

@@ -1,12 +1,12 @@
 """Structured logs (.ael/telemetry.k; logs.e2e.ts), in one process with the tests'
 OpenTelemetry SDK (otel_export.py; spans to $SPANS).
 
-otel_logs.py QUEUE   records on every Ripresa logger inside a span, inside a valid non-recording span
+otel_logs.py QUEUE   records on every Durabo logger inside a span, inside a valid non-recording span
                      context, outside any span, and with a record factory that sets the otel* fields
                      to values of its own; then, under OpenTelemetry's real logging instrumentation
                      (opentelemetry-instrumentation-logging, whose record factory sets the otel* fields
                      and otelServiceName), one record inside a span and a worker running one task of
-                     QUEUE; then ripresa.enable_logging(json=True) and one record inside a span to
+                     QUEUE; then durabo.enable_logging(json=True) and one record inside a span to
                      stderr. Prints {"span", "instrumented_span", "json_span", "worker_id", "task_id",
                      "records"}.
 
@@ -29,16 +29,16 @@ import otel_export
 
 otel_export.install()
 
-import ripresa
+import durabo
 from opentelemetry import trace
 from opentelemetry.instrumentation.logging import LoggingInstrumentor
 from opentelemetry.trace import NonRecordingSpan, SpanContext, TraceFlags
 
 FIELDS = (
-    "ripresa_task_id", "ripresa_epoch", "ripresa_queue", "ripresa_task", "ripresa_version", "ripresa_worker_id",
+    "durabo_task_id", "durabo_epoch", "durabo_queue", "durabo_task", "durabo_version", "durabo_worker_id",
     "otelTraceID", "otelSpanID", "otelTraceSampled", "otelServiceName",
 )  # fmt: skip
-LOGGERS = ["ripresa", "ripresa.worker", "ripresa.client", "ripresa.listener", "ripresa.migrate"]
+LOGGERS = ["durabo", "durabo.worker", "durabo.client", "durabo.listener", "durabo.migrate"]
 QUEUE = sys.argv[1]
 records: list[dict[str, Any]] = []
 
@@ -55,8 +55,8 @@ def ids(span: Any) -> dict[str, str]:
 
 
 async def main() -> dict[str, Any]:
-    logging.getLogger("ripresa").addHandler(Keep())
-    logging.getLogger("ripresa").setLevel(logging.INFO)
+    logging.getLogger("durabo").addHandler(Keep())
+    logging.getLogger("durabo").setLevel(logging.INFO)
     tracer = trace.get_tracer("otel-e2e-logs")
     with tracer.start_as_current_span("outer") as span:
         for name in LOGGERS:
@@ -66,8 +66,8 @@ async def main() -> dict[str, Any]:
         0x11111111111111111111111111111111, 0x2222222222222222, is_remote=True, trace_flags=TraceFlags(0)
     )
     with trace.use_span(NonRecordingSpan(remote)):
-        logging.getLogger("ripresa.worker").info("not recording")
-    logging.getLogger("ripresa.client").info("no span")
+        logging.getLogger("durabo.worker").info("not recording")
+    logging.getLogger("durabo.client").info("no span")
     previous = logging.getLogRecordFactory()
 
     def factory(*args: Any, **kwargs: Any) -> logging.LogRecord:
@@ -78,7 +78,7 @@ async def main() -> dict[str, Any]:
     logging.setLogRecordFactory(factory)
     try:
         with tracer.start_as_current_span("factory"):
-            logging.getLogger("ripresa.worker").info("factory")
+            logging.getLogger("durabo.worker").info("factory")
     finally:
         logging.setLogRecordFactory(previous)
 
@@ -91,13 +91,13 @@ async def main() -> dict[str, Any]:
     instrumentor.instrument(inject_trace_context=True, enable_log_auto_instrumentation=False)
     try:
         with tracer.start_as_current_span("instrumented") as span:
-            logging.getLogger("ripresa.client").info("instrumented")
+            logging.getLogger("durabo.client").info("instrumented")
             out["instrumented_span"] = ids(span)
 
-        app = ripresa.App(os.environ["RIPRESA_DSN"])
+        app = durabo.App(os.environ["DURABO_DSN"])
 
         @app.task("otel_logged", queue=QUEUE)
-        async def logged(ctx: ripresa.Context, p: dict[str, Any]) -> dict[str, Any]:
+        async def logged(ctx: durabo.Context, p: dict[str, Any]) -> dict[str, Any]:
             return {}
 
         worker = app.worker(queues=[QUEUE], poll_interval=0.1, lease=10)
@@ -113,9 +113,9 @@ async def main() -> dict[str, Any]:
         instrumentor.uninstrument()
     out.update({"worker_id": str(worker.worker_id), "task_id": str(ref.task_id), "records": records})
 
-    ripresa.enable_logging(json=True)
+    durabo.enable_logging(json=True)
     with tracer.start_as_current_span("json") as span:
-        logging.getLogger("ripresa.client").warning("as JSON")
+        logging.getLogger("durabo.client").warning("as JSON")
         out["json_span"] = ids(span)
     return out
 

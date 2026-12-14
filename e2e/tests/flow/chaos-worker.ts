@@ -31,7 +31,7 @@ console.log('ready');
 
 for (;;) {
   const { rows } = await db.query<{ task_id: string | null; epoch: string; lease_token: string }>(
-    'select task_id, epoch, lease_token from ripresa_v1.claim($1, $2, $3, 1, 2000)', [WORKER, 'q', CAPS]);
+    'select task_id, epoch, lease_token from durabo_v1.claim($1, $2, $3, 1, 2000)', [WORKER, 'q', CAPS]);
   const c = rows[0];
   if (c === undefined || c.task_id === null) {
     await new Promise((r) => setTimeout(r, 5 + rand() * 20));
@@ -42,13 +42,13 @@ for (;;) {
   const roll = rand();
   const l = [c.task_id, c.epoch, c.lease_token];
   if (roll < 0.8) {
-    const { rows: done } = await db.query<{ s: string }>("select ripresa_v1.complete($1, $2, $3, 'null'::jsonb) as s", l);
+    const { rows: done } = await db.query<{ s: string }>("select durabo_v1.complete($1, $2, $3, 'null'::jsonb) as s", l);
     if (done[0]?.s === 'ok') await fx.query("select e2e.fx_record($1, 'done', $2, $3, $4)", [`run:${c.task_id}`, c.task_id, c.epoch, process.pid]);
   } else if (roll < 0.88) {
-    await db.query("select * from ripresa_v1.fail($1, $2, $3, '{\"type\": \"Boom\", \"message\": \"boom\"}'::jsonb, true)", l);
+    await db.query("select * from durabo_v1.fail($1, $2, $3, '{\"type\": \"Boom\", \"message\": \"boom\"}'::jsonb, true)", l);
   } else if (roll < 0.94) {
-    await db.query('select * from ripresa_v1.release($1, $2, $3)', l);
+    await db.query('select * from durabo_v1.release($1, $2, $3)', l);
   } else {
-    await db.query("select * from ripresa_v1.sleep($1, $2, $3, 0, 'nap', null, 100)", l).catch(() => undefined);
+    await db.query("select * from durabo_v1.sleep($1, $2, $3, 0, 'nap', null, 100)", l).catch(() => undefined);
   }
 }

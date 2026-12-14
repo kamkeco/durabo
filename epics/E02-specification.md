@@ -4,7 +4,7 @@
 
 ## Goal
 
-Write down what Ripresa guarantees before building it: the task state machine, the invariants, the failure model and the SQL protocol, with model-checked specs of the concurrent protocols.
+Write down what Durabo guarantees before building it: the task state machine, the invariants, the failure model and the SQL protocol, with model-checked specs of the concurrent protocols.
 
 ## Why
 
@@ -13,7 +13,7 @@ Write down what Ripresa guarantees before building it: the task state machine, t
   - Absurd writes checkpoints without checking the lease.
   - pgtask checks its checkpoint fence without locking the task row ([pgtask report §2](../research/pgtask-report.md#2-leases-and-fencing)).
   - pgtask's protection against lost wake-ups rests on a foreign-key lock that nothing documents ([§3](../research/pgtask-report.md#3-waits-and-timeouts)).
-- pgtask added TLA+ models, a linearizability checker and SQL mutation testing in September and October 2026, alongside fixes for a lost wake-up (#23) and a task stranded on its final attempt (#28). The same discipline belongs in Ripresa from the start.
+- pgtask added TLA+ models, a linearizability checker and SQL mutation testing in September and October 2026, alongside fixes for a lost wake-up (#23) and a task stranded on its final attempt (#28). The same discipline belongs in Durabo from the start.
 
 ## Scope
 
@@ -33,7 +33,7 @@ Write down what Ripresa guarantees before building it: the task state machine, t
   - lost notifications, a clock jump, a failover, a pooler restart.
 
   External side effects are at least once, and the spec says so plainly.
-- **SQL protocol** for `ripresa_v1`:
+- **SQL protocol** for `durabo_v1`:
   - every public function, with its arguments, its errors (with SQLSTATE codes) and its guarantees;
   - the value profile: JSON depth and size, number ranges, timestamp bounds and string limits.
 - **ADRs** for the founding choices:

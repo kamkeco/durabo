@@ -3,7 +3,7 @@
 In about ten minutes you'll write a workflow of three steps and a sleep, run it on a worker, kill
 that worker with `SIGKILL` in the middle of the workflow, and watch a second worker finish it, with
 each step's effect made exactly once. You need [uv](https://docs.astral.sh/uv/), a checkout of the
-Ripresa repository, and a PostgreSQL 15 to 18 you can create tables in.
+Durabo repository, and a PostgreSQL 15 to 18 you can create tables in.
 
 ## What a crash can and can't do
 
@@ -26,13 +26,13 @@ Read this first: it is what the rest of the page shows.
 The [failure model](../failure-model.md) has every guarantee, every exception, and the test that
 proves each one.
 
-## 1. Get Ripresa
+## 1. Get Durabo
 
 Nothing is published yet: install from a checkout of the repository. The commands below expect it
-in a directory named `ripresa`, and work in a directory beside it.
+in a directory named `durabo`, and work in a directory beside it.
 
 ```{.sh data-illustrative="placeholder: the repository's address"}
-git clone <repository> ripresa
+git clone <repository> durabo
 ```
 
 ## 2. Get a PostgreSQL
@@ -41,13 +41,13 @@ Any PostgreSQL 15 to 18 works, as a role that may create tables. Without one at 
 container:
 
 ```{.sh data-illustrative="needs-docker: the tests bring their own PostgreSQL"}
-docker run -d --name ripresa-pg -e POSTGRES_PASSWORD=ripresa -p 5432:5432 postgres:17
+docker run -d --name durabo-pg -e POSTGRES_PASSWORD=durabo -p 5432:5432 postgres:17
 ```
 
-Tell Ripresa where it is. Every program on this page reads `RIPRESA_DSN`:
+Tell Durabo where it is. Every program on this page reads `DURABO_DSN`:
 
 ```{.sh data-test="dsn"}
-export RIPRESA_DSN=postgresql://postgres:ripresa@localhost:5432/postgres
+export DURABO_DSN=postgresql://postgres:durabo@localhost:5432/postgres
 ```
 
 ## 3. Make a project
@@ -55,7 +55,7 @@ export RIPRESA_DSN=postgresql://postgres:ripresa@localhost:5432/postgres
 ```{.sh data-test="project"}
 mkdir quickstart && cd quickstart
 uv init --bare --python 3.13
-uv add --editable ../ripresa/sdk/python
+uv add --editable ../durabo/sdk/python
 uv add 'psycopg[binary]'
 ```
 
@@ -67,10 +67,10 @@ ships; in a database that has the engine already, it runs only the migrations it
 again is safe: it finds nothing left to do.
 
 ```{.sh data-test="migrate"}
-uv run python -m ripresa migrate
+uv run python -m durabo migrate
 ```
 
-In the database of step 2, which has no Ripresa yet, it says what it did:
+In the database of step 2, which has no Durabo yet, it says what it did:
 
 ```{.text data-test="migrate-output" data-output="migrate"}
 installed the engine
@@ -93,14 +93,14 @@ from pathlib import Path
 
 import psycopg
 
-import ripresa
+import durabo
 
-app = ripresa.App()  # connects to RIPRESA_DSN
+app = durabo.App()  # connects to DURABO_DSN
 
 
 def effect(order_id: str, step: str, key: str) -> None:
     """The step's work, outside the workflow: one row in public.effects."""
-    with psycopg.connect(os.environ["RIPRESA_DSN"], autocommit=True) as conn:
+    with psycopg.connect(os.environ["DURABO_DSN"], autocommit=True) as conn:
         conn.execute(
             "insert into public.effects (order_id, step, idempotency_key) values (%s, %s, %s)",
             (order_id, step, key),
@@ -109,7 +109,7 @@ def effect(order_id: str, step: str, key: str) -> None:
 
 
 @app.task("checkout", queue="quickstart")
-def checkout(ctx: ripresa.SyncContext, order_id: str) -> None:
+def checkout(ctx: durabo.SyncContext, order_id: str) -> None:
     key = ctx.idempotency_key("charge")
     ctx.step("charge", lambda: effect(order_id, "charge", key))
     key = ctx.idempotency_key("reserve")
@@ -121,14 +121,14 @@ def checkout(ctx: ripresa.SyncContext, order_id: str) -> None:
 
 
 if __name__ == "__main__":
-    with psycopg.connect(os.environ["RIPRESA_DSN"], autocommit=True) as conn:
+    with psycopg.connect(os.environ["DURABO_DSN"], autocommit=True) as conn:
         conn.execute(
             "create table if not exists public.effects ("
             " order_id text not null, step text not null, idempotency_key text not null,"
             " at timestamptz not null default now())"
         )
     Path("worker.pid").write_text(str(os.getpid()))  # so another terminal can kill this worker
-    ripresa.enable_logging()  # the worker's log, on stderr
+    durabo.enable_logging()  # the worker's log, on stderr
     asyncio.run(app.worker().run())
 ```
 
@@ -147,7 +147,7 @@ It logs that it has started, and waits for work. Leave it running.
 
 ## 7. Start the workflow
 
-In a second terminal, in the `quickstart` directory, set `RIPRESA_DSN` again (the `export` of step
+In a second terminal, in the `quickstart` directory, set `DURABO_DSN` again (the `export` of step
 2), and save this as `enqueue.py`:
 
 ```{.python title="enqueue.py" data-test="enqueue-py"}
@@ -215,7 +215,7 @@ import os
 
 import psycopg
 
-with psycopg.connect(os.environ["RIPRESA_DSN"]) as conn:
+with psycopg.connect(os.environ["DURABO_DSN"]) as conn:
     rows = conn.execute(
         "select step, count(*) from public.effects group by step order by min(at)"
     ).fetchall()

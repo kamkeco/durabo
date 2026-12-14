@@ -54,7 +54,7 @@ interface Burst {
 async function enqueueKeys(e: Engine, queue: string, prefix: string): Promise<void> {
   const items = Array.from({ length: TASKS }, (_, i) => ({ queue, task: 'job', payload: i, options: { concurrency_key: `${prefix}${i}` } }));
   for (let i = 0; i < items.length; i += 1000) {
-    await e.query('select * from ripresa_v1.enqueue_many($1)', [JSON.stringify(items.slice(i, i + 1000))]);
+    await e.query('select * from durabo_v1.enqueue_many($1)', [JSON.stringify(items.slice(i, i + 1000))]);
   }
 }
 
@@ -127,7 +127,7 @@ test.describe('a burst of new concurrency keys', () => {
     /** Completes every running task of `queue`, in one statement. */
     const completeAll = (queue: string) =>
       e.query(
-        `select ripresa_v1.complete(t.id, t.epoch, t.lease_token, 'null') from ripresa.tasks as t
+        `select durabo_v1.complete(t.id, t.epoch, t.lease_token, 'null') from durabo.tasks as t
          where t.queue = $1 and t.state = 'running'`,
         [queue],
       );
@@ -145,7 +145,7 @@ test.describe('a burst of new concurrency keys', () => {
       const after = await burst(claimers, fresh, mode);
       for (const b of [before, after]) record({ test: 'a burst of new concurrency keys', mode: mode.name, claimers: CLAIMERS, ...b });
       bursts[mode.name] = { existing: before, fresh: after };
-      const [keys] = await e.query<{ n: number }>('select count(*)::int as n from ripresa.flow_keys where queue = $1', [fresh]);
+      const [keys] = await e.query<{ n: number }>('select count(*)::int as n from durabo.flow_keys where queue = $1', [fresh]);
       for (const queue of [existing, fresh]) await completeAll(queue);
       seen[mode.name] = {
         claimed: [before.claimed, after.claimed],

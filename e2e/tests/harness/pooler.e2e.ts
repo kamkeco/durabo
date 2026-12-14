@@ -1,4 +1,4 @@
-// A run whose processes go through a pooler (RIPRESA_TEST_POOLER_URL): the harness's own tests must
+// A run whose processes go through a pooler (DURABO_TEST_POOLER_URL): the harness's own tests must
 // pass there too, not only in a run without one. This one runs the pooler test of suite.e2e.ts in
 // a nested e2e run, with a pass-through proxy standing in for the pooler.
 
@@ -22,8 +22,8 @@ test('the pooler test passes in a run whose processes go through a pooler', asyn
   try {
     const run = await procs.spawn(
       'pooled-run',
-      [process.execPath, E2E_CLI, 'run', 'tests/harness/suite.e2e.ts', '--grep', '^with RIPRESA_TEST_POOLER_URL, ', '--output', output, '--reporter', 'list', '--workers', '1'],
-      { cwd: E2E_DIR, env: { RIPRESA_TEST_POOLER_URL: pooler.url, E2E_TELEMETRY_DISABLED: '1' } },
+      [process.execPath, E2E_CLI, 'run', 'tests/harness/suite.e2e.ts', '--grep', '^with DURABO_TEST_POOLER_URL, ', '--output', output, '--reporter', 'list', '--workers', '1'],
+      { cwd: E2E_DIR, env: { DURABO_TEST_POOLER_URL: pooler.url, E2E_TELEMETRY_DISABLED: '1' } },
     );
     const exit = await run.waitForExit({ timeoutMs: 120_000 });
     expect(exit, run.output()).toEqual({ code: 0, signal: null });

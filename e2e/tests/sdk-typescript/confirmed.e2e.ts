@@ -12,10 +12,10 @@ test.describe('typescript sdk: confirmed behaviour', () => {
 
     const told = (await taskRow(db, id)).result as string[];
     expect(told).toHaveLength(3);
-    expect(told[0]).toMatch(/^RipresaError: ctx\.step can't be called inside a step's function/);
-    expect(told[1]).toMatch(/^RipresaError: ctx\.sleep can't be called inside a step's function/);
-    expect(told[2]).toMatch(/^RipresaError: ctx\.sleep can't be called inside a step's function/);
-    const history = await db.query<{ seq: number; name: string }>('select seq, name from ripresa_v1.checkpoints($1) order by seq', [id]);
+    expect(told[0]).toMatch(/^DuraboError: ctx\.step can't be called inside a step's function/);
+    expect(told[1]).toMatch(/^DuraboError: ctx\.sleep can't be called inside a step's function/);
+    expect(told[2]).toMatch(/^DuraboError: ctx\.sleep can't be called inside a step's function/);
+    const history = await db.query<{ seq: number; name: string }>('select seq, name from durabo_v1.checkpoints($1) order by seq', [id]);
     expect(history).toEqual([{ seq: 0, name: 'outer' }]);
   });
 

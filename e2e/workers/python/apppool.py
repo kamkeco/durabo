@@ -24,9 +24,9 @@ JSON object per line.
 ``untracked``: an application object (``Ticker``: a background task that counts, and a job on the
 loop's default executor that waits until this script lets it go), created by a handler:
 
-* tracked: without ``ripresa.untracked()``, the control. Its task completes only once the job has
+* tracked: without ``durabo.untracked()``, the control. Its task completes only once the job has
   ended, and the completion cancels the ticker;
-* untracked: inside ``ripresa.untracked()``. Its task completes while the job still waits, and the
+* untracked: inside ``durabo.untracked()``. Its task completes while the job still waits, and the
   ticker runs on: two later handlers read it, and its count went on between them;
 * stop: whether ``run()`` returned after ``stop()`` with the ticker still running.
 
@@ -43,23 +43,23 @@ import threading
 import time
 from typing import Any
 
+import durabo
 import psycopg
-import ripresa
 
 MODE = sys.argv[1]
 TERMINAL = ("succeeded", "failed", "quarantined", "cancelled")
 ONCE = '{"max_attempts": 1}'
 
-app = ripresa.App()
+app = durabo.App()
 
 
 @app.task("apppool_child", queue="apppool_children")
-async def apppool_child(ctx: ripresa.Context, p: dict[str, Any]) -> None:
+async def apppool_child(ctx: durabo.Context, p: dict[str, Any]) -> None:
     return None
 
 
 @app.task("apppool_enqueue", queue="apppool")
-async def apppool_enqueue(ctx: ripresa.Context, p: dict[str, Any]) -> dict[str, Any]:
+async def apppool_enqueue(ctx: durabo.Context, p: dict[str, Any]) -> dict[str, Any]:
     errors: list[str] = []
     for tries in range(1, 5):
         try:
@@ -92,16 +92,16 @@ objects: dict[str, Ticker] = {}
 
 
 @app.task("apppool_ticker", queue="apppool")
-async def apppool_ticker(ctx: ripresa.Context, p: dict[str, Any]) -> None:
+async def apppool_ticker(ctx: durabo.Context, p: dict[str, Any]) -> None:
     if p["untracked"]:
-        with ripresa.untracked():
+        with durabo.untracked():
             objects["untracked"] = Ticker()
     else:
         objects["tracked"] = Ticker()
 
 
 @app.task("apppool_read", queue="apppool")
-async def apppool_read(ctx: ripresa.Context, p: dict[str, Any]) -> dict[str, Any]:
+async def apppool_read(ctx: durabo.Context, p: dict[str, Any]) -> dict[str, Any]:
     ticker = objects["untracked"]
     return {"ticks": ticker.ticks, "ticker": ticker.state()}
 
@@ -112,7 +112,7 @@ def say(**fields: Any) -> None:
 
 async def enqueue(db: psycopg.AsyncConnection[Any], task: str, payload: dict[str, Any]) -> Any:
     cur = await db.execute(
-        "select task_id from ripresa_v1.enqueue('apppool', %s, %s, %s)", (task, json.dumps(payload), ONCE)
+        "select task_id from durabo_v1.enqueue('apppool', %s, %s, %s)", (task, json.dumps(payload), ONCE)
     )
     row = await cur.fetchone()
     assert row is not None
@@ -124,7 +124,7 @@ async def settle(db: psycopg.AsyncConnection[Any], ids: list[Any], within: float
     deadline = time.monotonic() + within
     while True:
         cur = await db.execute(
-            "select state, result, error->>'type' from ripresa_test.tasks where id = any(%s) order by id", (ids,)
+            "select state, result, error->>'type' from durabo_test.tasks where id = any(%s) order by id", (ids,)
         )
         rows = await cur.fetchall()
         if all(r[0] in TERMINAL for r in rows) or time.monotonic() > deadline:
@@ -201,5 +201,5 @@ async def main() -> None:
 
 
 if __name__ == "__main__":
-    ripresa.enable_logging(logging.INFO)
+    durabo.enable_logging(logging.INFO)
     asyncio.run(main())

@@ -16,7 +16,7 @@ interface CheckpointRow {
 }
 
 function checkpoints(db: TestDb, id: string): Promise<CheckpointRow[]> {
-  return db.query<CheckpointRow>('select seq, kind, name, value from ripresa_v1.checkpoints($1) order by seq', [id]);
+  return db.query<CheckpointRow>('select seq, kind, name, value from durabo_v1.checkpoints($1) order by seq', [id]);
 }
 
 test.describe('python sdk: replay', () => {
@@ -38,10 +38,10 @@ test.describe('python sdk: replay', () => {
     }
   });
 
-  test('durable calls inside a step function and step names starting ripresa: are refused before taking a number', { timeout: 60_000 }, async ({ db, python }) => {
+  test('durable calls inside a step function and step names starting durabo: are refused before taking a number', { timeout: 60_000 }, async ({ db, python }) => {
     await python.worker(WORKER);
     const inside = (what: string, step: string) =>
-      `RipresaError: ${what} can't be called inside the function of step '${step}': durable calls belong to the handler, and a replay returns the step's checkpoint without running its function`;
+      `DuraboError: ${what} can't be called inside the function of step '${step}': durable calls belong to the handler, and a replay returns the step's checkpoint without running its function`;
 
     const id = await enqueue(db, 'flow', 'nested_durable', {});
     await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('succeeded');
@@ -73,7 +73,7 @@ test.describe('python sdk: replay', () => {
 });
 
 test.describe('python sdk: ctx.race', () => {
-  test('the winner is recorded as ripresa:race and a replay waits for it; a failed winner raises', { timeout: 60_000 }, async ({ db, fx, python }) => {
+  test('the winner is recorded as durabo:race and a replay waits for it; a failed winner raises', { timeout: 60_000 }, async ({ db, fx, python }) => {
     await python.worker(WORKER);
     const id = await enqueue(db, 'flow', 'race', { secs: 0.3 });
     await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('succeeded');
@@ -86,7 +86,7 @@ test.describe('python sdk: ctx.race', () => {
     expect(await fxSummary(fx, id)).toEqual({ 'slow/done@1': 1, 'fast/done@1': 1, 'late/done@1': 1, 'boom/done@1': 1 });
     const rows = await checkpoints(db, id);
     expect(rows.map((c) => `${c.seq} ${c.kind} ${c.name}`)).toEqual([
-      '0 step slow', '1 step fast', '2 step ripresa:race', '3 step late', '4 step boom', '5 step ripresa:race', '6 sleep sleep',
+      '0 step slow', '1 step fast', '2 step durabo:race', '3 step late', '4 step boom', '5 step durabo:race', '6 sleep sleep',
     ]);
     expect(rows[2]?.value).toEqual({ ok: 1 });
     expect(rows[4]?.value).toMatchObject({ error: { type: 'ValueError', message: 'boom' } });
@@ -115,9 +115,9 @@ test.describe('python sdk: ctx.race', () => {
     expect(row.error).toEqual({
       type: 'nondeterminism',
       seq: 2,
-      replayed: { kind: 'step', name: 'ripresa:race' },
-      recorded: { kind: 'step', name: 'ripresa:race' },
-      message: "replay diverged at seq 2 (step 'ripresa:race'): the race recorded call 1 as its winner, and the code passes 1 calls",
+      replayed: { kind: 'step', name: 'durabo:race' },
+      recorded: { kind: 'step', name: 'durabo:race' },
+      message: "replay diverged at seq 2 (step 'durabo:race'): the race recorded call 1 as its winner, and the code passes 1 calls",
     });
   });
 });
@@ -145,12 +145,12 @@ test.describe('python sdk: exact step failures', () => {
     expect(row.epoch).toBe('2');
     const { first, replay } = row.result as { first: Record<string, Record<string, unknown>>; replay: Record<string, Record<string, unknown>> };
     expect(replay).toEqual(first);
-    const stepError = (type: string) => ({ type: 'ripresa._errors.StepError', exact: true, step_error: true, str: expect.stringContaining(`${type}: `) });
+    const stepError = (type: string) => ({ type: 'durabo._errors.StepError', exact: true, step_error: true, str: expect.stringContaining(`${type}: `) });
     expect(first.tuple_args).toMatchObject({ ...stepError('builtins.ValueError'), str: "builtins.ValueError: ('x', 'y')" });
     expect(first.neg_zero).toMatchObject({ ...stepError('builtins.ValueError'), str: 'builtins.ValueError: -0.0' });
     expect(first.hostile_args).toMatchObject({ ...stepError('tasks_replay.BrokenArgs'), str: 'tasks_replay.BrokenArgs: (the exception could not be read)' });
     expect(first.hostile_str).toMatchObject(stepError('tasks_replay.BrokenStr'));
-    expect(first.open_missing).toMatchObject({ type: 'builtins.FileNotFoundError', exact: true, filename: "'/nonexistent/ripresa-e2e'", step_error: false });
+    expect(first.open_missing).toMatchObject({ type: 'builtins.FileNotFoundError', exact: true, filename: "'/nonexistent/durabo-e2e'", step_error: false });
     expect(first.chained).toMatchObject({ type: 'builtins.ValueError', exact: true, str: 'outer', cause: "KeyError: 'missing'", context_is_cause: true, step_error: false });
     // Review 3, R3-3: a constructor that can't build the exception again gave the replay a look-alike
     // subclass, and an implicit context was lost on the replay. Now: exactly the class on both runs
@@ -165,8 +165,8 @@ test.describe('python sdk: exact step failures', () => {
     expect(await fxSummary(fx, id)).toEqual(Object.fromEntries(names.map((n) => [`${n}/done@1`, 1])));
     const rows = await checkpoints(db, id);
     expect(rows.slice(0, names.length).map((c) => `${c.seq} ${c.name}`)).toEqual(names.map((n, i) => `${i} ${n}`));
-    expect(rows[4]?.value).toMatchObject({ error: { type: 'StepError', module: 'ripresa._errors', args: ['tasks_replay.BrokenArgs', '(the exception could not be read)'] } });
-    expect(rows[2]?.value).toMatchObject({ error: { type: 'FileNotFoundError', slots: expect.arrayContaining([['filename', '/nonexistent/ripresa-e2e']]) } });
+    expect(rows[4]?.value).toMatchObject({ error: { type: 'StepError', module: 'durabo._errors', args: ['tasks_replay.BrokenArgs', '(the exception could not be read)'] } });
+    expect(rows[2]?.value).toMatchObject({ error: { type: 'FileNotFoundError', slots: expect.arrayContaining([['filename', '/nonexistent/durabo-e2e']]) } });
     expect(rows[3]?.value).toMatchObject({ error: { type: 'ValueError', cause: { type: 'KeyError', args: ['missing'] }, context: 'cause', suppress_context: true } });
     expect(rows[7]?.value).toMatchObject({ error: { type: 'ValueError', context: { type: 'KeyError', args: ['inner'] } } });
   });
@@ -180,7 +180,7 @@ test.describe('python sdk: engine answers', () => {
     await waitForEffect(fx, id, 'started');
     // The sleep's seq (0) now holds a sleep whose stored value is corrupt.
     await db.query(
-      `insert into ripresa.checkpoints (task_id, seq, kind, name, value, epoch, created_at)
+      `insert into durabo.checkpoints (task_id, seq, kind, name, value, epoch, created_at)
        values ($1, 0, 'sleep', 'sleep', '{"wake_at": "not a time"}', 1, now())`,
       [id],
     );
@@ -198,7 +198,7 @@ test.describe('python sdk: engine answers', () => {
     await waitForEffect(fx, id, 'started');
     // The step's seq (0) now holds a step whose stored value is no step envelope.
     await db.query(
-      `insert into ripresa.checkpoints (task_id, seq, kind, name, value, epoch, created_at)
+      `insert into durabo.checkpoints (task_id, seq, kind, name, value, epoch, created_at)
        values ($1, 0, 'step', 'slow', '{"not": "an envelope"}', 1, now())`,
       [id],
     );
@@ -216,7 +216,7 @@ test.describe('python sdk: engine answers', () => {
     await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('scheduled');
     // Due at once, before its wake time, as after an early resume: epoch 2 replays the sleep after
     // that time, by when the engine's clock says it is over.
-    await db.query('update ripresa.tasks set run_at = now() where id = $1', [id]);
+    await db.query('update durabo.tasks set run_at = now() where id = $1', [id]);
     await expect.poll(() => taskState(db, id), { timeout: 30_000 }).toBe('succeeded');
     expect(await taskRow(db, id)).toMatchObject({ result: 2, epoch: '2', failures: 0 });
     expect(await fxSummary(fx, id)).toEqual({ 'started/done@1': 1, 'started/done@2': 1 });
@@ -253,19 +253,19 @@ test.describe('python sdk: stored values read back', () => {
       await python.worker(WORKER);
       const id = await enqueue(db, 'flow', 'stored_corrupt', { kind });
       const target = JSON.stringify({ task_id: id });
-      if (kind === 'receive') await db.query("select * from ripresa_v1.send($1::jsonb, 'first', '1')", [target]);
+      if (kind === 'receive') await db.query("select * from durabo_v1.send($1::jsonb, 'first', '1')", [target]);
       await waitForEffect(fx, id, 'saw');
       await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('waiting');
       const before = await fxSummary(fx, id);
       const text = typeof corrupt === 'string' ? corrupt : JSON.stringify(corrupt);
       if (kind === 'child') {
-        expect((await db.query('update ripresa.wait_results set result = $2::jsonb where task_id = $1 returning idx', [id, text])).length).toBe(1);
+        expect((await db.query('update durabo.wait_results set result = $2::jsonb where task_id = $1 returning idx', [id, text])).length).toBe(1);
       } else {
         const name = kind === 'receive' ? 'first' : 'saved';
-        const changed = await db.query('update ripresa.checkpoints set value = $4::jsonb where task_id = $1 and kind = $2 and name = $3 returning seq', [id, kind, name, text]);
+        const changed = await db.query('update durabo.checkpoints set value = $4::jsonb where task_id = $1 and kind = $2 and name = $3 returning seq', [id, kind, name, text]);
         expect(changed.length).toBe(1);
       }
-      await db.query("select * from ripresa_v1.send($1::jsonb, 'go', '1')", [target]);
+      await db.query("select * from durabo_v1.send($1::jsonb, 'go', '1')", [target]);
       await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('quarantined');
       const error = (await taskRow(db, id)).error as Record<string, unknown>;
       expect(error).toMatchObject({ type: 'undecodable_checkpoint' });
@@ -278,7 +278,7 @@ test.describe('python sdk: stored values read back', () => {
     test(`a payload holding ${what} is quarantined as undecodable before the handler starts`, { timeout: 60_000 }, async ({ db, fx, python, invariants }) => {
       invariants.optOut('stores a payload outside the profile straight into its row, to see it quarantined', ['I4', 'I8', 'I8w']);
       const id = await enqueue(db, 'flow', 'stored_corrupt', { kind: 'step' });
-      await db.query(`update ripresa.tasks set payload = ('{"kind": "step", "n": ' || $2 || '}')::jsonb where id = $1`, [id, n]);
+      await db.query(`update durabo.tasks set payload = ('{"kind": "step", "n": ' || $2 || '}')::jsonb where id = $1`, [id, n]);
       await python.worker(WORKER);
       await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('quarantined');
       const error = (await taskRow(db, id)).error as Record<string, unknown>;
@@ -300,11 +300,11 @@ test.describe('python sdk: stored values read back', () => {
       const cases: { id: string; kind: string; n: string }[] = [];
       for (const n of BEYOND) {
         const id = await enqueue(db, 'flow', 'stored_corrupt', { kind: 'step' });
-        await db.query(`update ripresa.tasks set payload = ('{"kind": "step", "n": ' || $2 || '}')::jsonb where id = $1`, [id, n]);
+        await db.query(`update durabo.tasks set payload = ('{"kind": "step", "n": ' || $2 || '}')::jsonb where id = $1`, [id, n]);
         cases.push({ id, kind: 'payload', n });
         for (const kind of ['step', 'receive', 'child']) {
           const stored = await enqueue(db, 'flow', 'stored_corrupt', { kind });
-          if (kind === 'receive') await db.query("select * from ripresa_v1.send($1::jsonb, 'first', '1')", [JSON.stringify({ task_id: stored })]);
+          if (kind === 'receive') await db.query("select * from durabo_v1.send($1::jsonb, 'first', '1')", [JSON.stringify({ task_id: stored })]);
           cases.push({ id: stored, kind, n });
         }
       }
@@ -316,14 +316,14 @@ test.describe('python sdk: stored values read back', () => {
         await expect.poll(() => taskState(db, id), { timeout: 30_000 }).toBe('waiting');
         before.set(id, await fxSummary(fx, id));
         if (kind === 'child') {
-          expect((await db.query('update ripresa.wait_results set result = $2::jsonb where task_id = $1 returning idx', [id, `{"n": ${n}}`])).length).toBe(1);
+          expect((await db.query('update durabo.wait_results set result = $2::jsonb where task_id = $1 returning idx', [id, `{"n": ${n}}`])).length).toBe(1);
         } else {
           const text = kind === 'step' ? `{"ok": ${n}}` : `{"outcome": "value", "value": ${n}}`;
           const name = kind === 'receive' ? 'first' : 'saved';
-          const changed = await db.query('update ripresa.checkpoints set value = $4::jsonb where task_id = $1 and kind = $2 and name = $3 returning seq', [id, kind, name, text]);
+          const changed = await db.query('update durabo.checkpoints set value = $4::jsonb where task_id = $1 and kind = $2 and name = $3 returning seq', [id, kind, name, text]);
           expect(changed.length).toBe(1);
         }
-        await db.query("select * from ripresa_v1.send($1::jsonb, 'go', '1')", [JSON.stringify({ task_id: id })]);
+        await db.query("select * from durabo_v1.send($1::jsonb, 'go', '1')", [JSON.stringify({ task_id: id })]);
       }
       for (const { id, kind, n } of cases) {
         await expect.poll(() => taskState(db, id), { timeout: 30_000, message: `${kind} holding ${n}` }).toBe('quarantined');
@@ -354,10 +354,10 @@ test.describe('python sdk: StepError retryability', () => {
     // Epoch 2 caught both again, rebuilt from their records as the SDK's classes.
     expect(await taskRow(db, ok)).toMatchObject({ epoch: '2', result: { timeout: 'StepTimeout', profile: 'ValueProfileError' } });
     const rows = await checkpoints(db, ok);
-    expect(rows[0]?.value).toMatchObject({ error: { type: 'step_timeout', module: 'ripresa._errors', message: 'step timed out after 0.1 s' } });
-    expect(rows[1]?.value).toMatchObject({ error: { type: 'value_profile', module: 'ripresa._errors' } });
+    expect(rows[0]?.value).toMatchObject({ error: { type: 'step_timeout', module: 'durabo._errors', message: 'step timed out after 0.1 s' } });
+    expect(rows[1]?.value).toMatchObject({ error: { type: 'value_profile', module: 'durabo._errors' } });
 
     await expect.poll(() => taskState(db, failing), { timeout: 20_000 }).toBe('failed');
-    expect((await taskRow(db, failing)).error).toMatchObject({ type: 'step_timeout', message: 'step timed out after 0.1 s', module: 'ripresa._errors' });
+    expect((await taskRow(db, failing)).error).toMatchObject({ type: 'step_timeout', message: 'step timed out after 0.1 s', module: 'durabo._errors' });
   });
 });

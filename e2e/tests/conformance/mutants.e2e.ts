@@ -5,7 +5,7 @@
 //
 // TypeScript: a Node load hook (mutants/typescript.mjs). Python: monkeypatching in the runner's own
 // process (e2e/workers/python/conformance_mutants.py). Both are switched on by
-// RIPRESA_CONFORMANCE_MUTANT.
+// DURABO_CONFORMANCE_MUTANT.
 
 import { expect, test } from '../../fixtures/index.ts';
 import { judge } from './harness/known.ts';
@@ -125,7 +125,7 @@ const CONTROLS: Control[] = [
 
 /** The runner with its mutation switched on: TypeScript's through the load hook, Python's through its own switch. */
 function mutated(spec: RunnerSpec, mode: string): RunnerSpec {
-  const env = { ...spec.env, RIPRESA_CONFORMANCE_MUTANT: mode };
+  const env = { ...spec.env, DURABO_CONFORMANCE_MUTANT: mode };
   if (spec.name !== 'typescript') return { ...spec, name: `${spec.name}-mutant`, env };
   const [node, ...rest] = spec.command;
   return { ...spec, name: 'typescript-mutant', env, command: [node!, '--import=./e2e/tests/conformance/mutants/typescript.mjs', ...rest] };

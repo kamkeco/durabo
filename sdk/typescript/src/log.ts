@@ -23,16 +23,16 @@ export interface Logger {
 const RANK: Readonly<Record<LogLevel, number>> = { debug: 10, info: 20, warn: 30, error: 40 };
 
 export interface ConsoleLoggerOptions {
-  /** Records below this level are dropped. Default: `RIPRESA_LOG_LEVEL`, or `info`. */
+  /** Records below this level are dropped. Default: `DURABO_LOG_LEVEL`, or `info`. */
   readonly level?: LogLevel;
-  /** The logger's name in each line. Default `ripresa`. */
+  /** The logger's name in each line. Default `durabo`. */
   readonly name?: string;
   /** Where lines go. Default: process.stderr. */
   readonly write?: (line: string) => void;
 }
 
 /**
- * One line per record on stderr: `2026-10-28T13:05:49.360Z WARN ripresa.worker: message {fields}`,
+ * One line per record on stderr: `2026-10-28T13:05:49.360Z WARN durabo.worker: message {fields}`,
  * then a `stack` field's frames, if any, on the lines after it.
  */
 export class ConsoleLogger implements Logger {
@@ -42,7 +42,7 @@ export class ConsoleLogger implements Logger {
 
   constructor(options: ConsoleLoggerOptions = {}) {
     this.level = options.level ?? envLevel() ?? 'info';
-    this.name = options.name ?? 'ripresa';
+    this.name = options.name ?? 'durabo';
     this.#write = options.write ?? ((line) => process.stderr.write(`${line}\n`));
   }
 
@@ -77,7 +77,7 @@ export class ConsoleLogger implements Logger {
 }
 
 function envLevel(): LogLevel | undefined {
-  const value = process.env.RIPRESA_LOG_LEVEL?.toLowerCase();
+  const value = process.env.DURABO_LOG_LEVEL?.toLowerCase();
   return value === 'debug' || value === 'info' || value === 'warn' || value === 'error' ? value : undefined;
 }
 
@@ -132,7 +132,7 @@ export function userLogger(logger: Logger, around: (log: () => void) => void): L
       if (failed) return;
       failed = true;
       try {
-        process.stderr.write(`${new Date().toISOString()} ERROR ripresa: the logger threw; the records it throws on are lost\n`);
+        process.stderr.write(`${new Date().toISOString()} ERROR durabo: the logger threw; the records it throws on are lost\n`);
       } catch {
         // stderr is gone too
       }
@@ -141,7 +141,7 @@ export function userLogger(logger: Logger, around: (log: () => void) => void): L
   return { debug: at('debug'), info: at('info'), warn: at('warn'), error: at('error') };
 }
 
-/** Names a logger's records (`ripresa.worker`) when it's the console default; others are kept. */
+/** Names a logger's records (`durabo.worker`) when it's the console default; others are kept. */
 export function childLogger(logger: Logger, name: string): Logger {
   return logger instanceof ConsoleLogger ? logger.child(name) : logger;
 }

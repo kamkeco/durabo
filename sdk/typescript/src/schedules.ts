@@ -160,7 +160,7 @@ function copy(to: Json, as: string, from: Json, key: string, type: 'string' | 'n
   if (typeof value === type) to[as] = value;
 }
 
-/** A stored retry policy (`ripresa.check_retry`'s form) as putSchedule takes it. */
+/** A stored retry policy (`durabo.check_retry`'s form) as putSchedule takes it. */
 function retryPolicy(stored: Json): RetryPolicy | undefined {
   const out: Json = { kind: stored.kind };
   if (stored.kind === 'fixed') copy(out, 'delayMs', stored, 'delay_ms', 'number');

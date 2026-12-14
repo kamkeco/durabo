@@ -1,6 +1,6 @@
 # Invariants
 
-Status: reviewed core specification, epic E02; the E06 parts (I2's resolver rows, I3, I8w) are core since E06 merged and was checked against them, and the E09 part (I7) since flow control merged and its checks joined the catalog (E14 round 6). These are the properties Ripresa guarantees, stated precisely enough to check. Each one has:
+Status: reviewed core specification, epic E02; the E06 parts (I2's resolver rows, I3, I8w) are core since E06 merged and was checked against them, and the E09 part (I7) since flow control merged and its checks joined the catalog (E14 round 6). These are the properties Durabo guarantees, stated precisely enough to check. Each one has:
 
 - a **statement**, in terms of the [state machine](state-machine.md);
 - its **kind**: a *state* invariant holds in every committed snapshot; a *step* invariant constrains every transition; a *history* invariant needs a record of past events;
@@ -9,9 +9,9 @@ Status: reviewed core specification, epic E02; the E06 parts (I2's resolver rows
 
 **Executable form.** Every check that needs nothing but the engine's tables and one snapshot is also in [`invariant-catalog.ts`](invariant-catalog.ts), with ids `I1`, `I2`, `I4`, `I5`, `I8`, `I9` and `S`, E06's `I2r`, `I3` and `I8w`, E09's `I7`, and E11's `I10`. The workbench runs it with every test: `e2e/support/invariant-catalog.ts` re-exports it, and the `invariants` fixture checks each test's database against it at teardown, so a violation fails the test (a test that leaves such data on purpose opts out of named invariants, saying why). [`catalog-evidence.sh`](catalog-evidence.sh) runs them against real installs of `main` on PostgreSQL 15, 16, 17 and 18 (the engine core with the hot path, E06 since 7e510b7 and flow control since E14 round 6, each workload on an install of its own), with the core before the hot path merged (a870110) as the claim race's negative control: legal workloads (claim, checkpoints, sleep, reclaim, complete, fail, resume, an open and a resolved receive, a step committed before an earlier receive registers, a drop and a resume at one fixed clock reading, a child wait opened and resolved, a queued message, a retry followed by `continue_as_new`; flow-control holders under a queue's limit and two keys' with a task held, slots kept through a sleep and a wait, a limit lowered below its holders, and a woken task taking its kept slot over and paying the debt) leave every query empty (20 legal snapshots), and each of 33 kinds of injected corruption (42 injections in all) makes its query return rows, with no query raising. E17's `I9` was run the same way on PostgreSQL 15, 16, 17 and 18 against the branch that adds `expire_at` (ws/e17-machinery, 8293d9f), whose three corruptions (a final task without `expire_at`, one before `finished_at`, and one kept by a task that isn't final) each return a row; on an engine without the column the script skips them, and `I9` finds nothing. The claim race that made `I4` check 1 report a legal claim on the core before the hot path merged leaves it empty on `main` (I4). Run with `CATALOG` set to f691437's catalog, the same script fails 24 of its expectations: every reproduction of the re-review's F3, F6 and F11. Left out of the catalog: checks that need the workbench's records (I1's call log, I2 immutability, I3's message cardinality, I6), checks that compare with the checking session's clock (the first I4 query), and I7's conditional checks (the flow tests' `I7_QUERIES`, I7).
 
-Table and column names follow the engine core's schema on `main` (`sql/ripresa/050_tables.sql`, `055_attempt_responses.sql`): `ripresa.tasks (id, state, epoch, failures, max_attempts, run_at, lease_token, worker_id, cancel_requested, result, error, finished_at, …)`, `ripresa.leases (task_id, expires_at)`, `ripresa.attempts (task_id, epoch, worker_id, started_at, ended_at, outcome, error, and the response record: lease_token, operation, request_hash, response_status, response_at)`, `ripresa.checkpoints (task_id, seq, kind, name, value, epoch, created_at)`, with E06's `written_by` (I2), and `ripresa.audit (id, seq, at, actor, on_behalf_of, action, task_id, details)`. E06's are `main`'s (`sql/ripresa/500_waits.sql`); E09's are placeholders. Every SQL check assumes retention (T22) hasn't deleted rows since the scenario started.
+Table and column names follow the engine core's schema on `main` (`sql/durabo/050_tables.sql`, `055_attempt_responses.sql`): `durabo.tasks (id, state, epoch, failures, max_attempts, run_at, lease_token, worker_id, cancel_requested, result, error, finished_at, …)`, `durabo.leases (task_id, expires_at)`, `durabo.attempts (task_id, epoch, worker_id, started_at, ended_at, outcome, error, and the response record: lease_token, operation, request_hash, response_status, response_at)`, `durabo.checkpoints (task_id, seq, kind, name, value, epoch, created_at)`, with E06's `written_by` (I2), and `durabo.audit (id, seq, at, actor, on_behalf_of, action, task_id, details)`. E06's are `main`'s (`sql/durabo/500_waits.sql`); E09's are placeholders. Every SQL check assumes retention (T22) hasn't deleted rows since the scenario started.
 
-**Over both places (E17).** A final transition moves its task out of `ripresa.tasks` into `ripresa.finished` (or its overflow table, `ripresa.finished_overflow`), and its history out of each history table (`ripresa.checkpoints`, `ripresa.attempts`, `ripresa.messages`, `ripresa.wait_results`) into that table's finished twin, partly at once and the rest through `tick`'s history job ([history placement and moves](../../.ael/history.k)). Several invariants bite exactly on finished tasks, so every check on this page reads those five through views over both places in the session's temporary schema, `pg_temp.tasks` and one for each history table (`pg_temp.checkpoints`, ...), which the block below creates from the engine's own list of history tables (`ripresa.history_tables`), with the live tables' columns in order. Run it once in the session that runs the checks, as a role that may read the `ripresa` schema's tables and create temporary objects (the engine's owner, say: the checks read engine tables directly, which no `ripresa_v1` role may); a check run without it fails on the missing view instead of silently reading the live tables alone. The tables a check reads by their own names (`ripresa.waits`, `ripresa.leases`, the flow tables, `ripresa.audit`, `ripresa.queues`) hold no finished task's rows. The e2e harness reads the catalog's queries over both places the same way, through views of its own (`ripresa_test`, `e2e/fixtures/db.ts`).
+**Over both places (E17).** A final transition moves its task out of `durabo.tasks` into `durabo.finished` (or its overflow table, `durabo.finished_overflow`), and its history out of each history table (`durabo.checkpoints`, `durabo.attempts`, `durabo.messages`, `durabo.wait_results`) into that table's finished twin, partly at once and the rest through `tick`'s history job ([history placement and moves](../../.ael/history.k)). Several invariants bite exactly on finished tasks, so every check on this page reads those five through views over both places in the session's temporary schema, `pg_temp.tasks` and one for each history table (`pg_temp.checkpoints`, ...), which the block below creates from the engine's own list of history tables (`durabo.history_tables`), with the live tables' columns in order. Run it once in the session that runs the checks, as a role that may read the `durabo` schema's tables and create temporary objects (the engine's owner, say: the checks read engine tables directly, which no `durabo_v1` role may); a check run without it fails on the missing view instead of silently reading the live tables alone. The tables a check reads by their own names (`durabo.waits`, `durabo.leases`, the flow tables, `durabo.audit`, `durabo.queues`) hold no finished task's rows. The e2e harness reads the catalog's queries over both places the same way, through views of its own (`durabo_test`, `e2e/fixtures/db.ts`).
 
 ```sql {data-test="both-places"}
 -- Every task, live or finished, and every row of each history table, live or moved.
@@ -21,21 +21,21 @@ DECLARE
   v_m record;
 BEGIN
   SELECT string_agg(format('%I', a.attname), ', ' ORDER BY a.attnum) INTO v_cols
-    FROM pg_attribute a WHERE a.attrelid = 'ripresa.tasks'::regclass AND a.attnum > 0 AND NOT a.attisdropped;
-  EXECUTE format('CREATE OR REPLACE TEMP VIEW tasks AS SELECT %s, ''active''::text AS place FROM ripresa.tasks'
-    || ' UNION ALL SELECT %s, ''bucket'' FROM ripresa.finished UNION ALL SELECT %s, ''overflow'' FROM ripresa.finished_overflow',
+    FROM pg_attribute a WHERE a.attrelid = 'durabo.tasks'::regclass AND a.attnum > 0 AND NOT a.attisdropped;
+  EXECUTE format('CREATE OR REPLACE TEMP VIEW tasks AS SELECT %s, ''active''::text AS place FROM durabo.tasks'
+    || ' UNION ALL SELECT %s, ''bucket'' FROM durabo.finished UNION ALL SELECT %s, ''overflow'' FROM durabo.finished_overflow',
     v_cols, v_cols, v_cols);
-  FOR v_m IN SELECT h.live, l.relname AS live_name, t.relname AS twin_name FROM ripresa.history_tables h
+  FOR v_m IN SELECT h.live, l.relname AS live_name, t.relname AS twin_name FROM durabo.history_tables h
              JOIN pg_class l ON l.oid = h.live JOIN pg_class t ON t.oid = h.twin LOOP
     SELECT string_agg(format('%I', a.attname), ', ' ORDER BY a.attnum) INTO v_cols
       FROM pg_attribute a WHERE a.attrelid = v_m.live AND a.attnum > 0 AND NOT a.attisdropped;
-    EXECUTE format('CREATE OR REPLACE TEMP VIEW %I AS SELECT %s FROM ripresa.%I UNION ALL SELECT %s FROM ripresa.%I',
+    EXECUTE format('CREATE OR REPLACE TEMP VIEW %I AS SELECT %s FROM durabo.%I UNION ALL SELECT %s FROM durabo.%I',
       v_m.live_name, v_cols, v_m.live_name, v_cols, v_m.twin_name);
   END LOOP;
 END $views$;
 ```
 
-**A task whose deletion has begun.** Retention and `purge` mark a task `deleting` (B4-R3) once they have deleted part of its history and left its row for a later batch, and they mark only a final task's finished row, in `ripresa.finished` or its overflow table (`430_tick_retention.sql`, `435_purge.sql`): through the views, a task whose `place` is `bucket` or `overflow`. Such a task is gone for every action, and any part of its history may be left (contract section 8, "Retention"): a batch deletes what fits, checkpoints first, and a purge passes over rows other sessions hold. So the checks of how its rows relate to each other (an attempt for every epoch and every checkpoint, a wait's outcome for its child rows, the patches' numbering: I2, I3, I5, I10) leave such a task out, read as `coalesce((to_jsonb(t) ->> 'deleting')::boolean AND t.state IN ('succeeded', 'failed', 'cancelled') AND to_jsonb(t) ->> 'place' IN ('bucket', 'overflow'), false)` (`deleting` is E17's column, read through `to_jsonb` as `place` is), and every surviving row's own checks still apply. No other task is left out: S fails a mark on any other, so a mark set by mistake can't hide a live task's lost history.
+**A task whose deletion has begun.** Retention and `purge` mark a task `deleting` (B4-R3) once they have deleted part of its history and left its row for a later batch, and they mark only a final task's finished row, in `durabo.finished` or its overflow table (`430_tick_retention.sql`, `435_purge.sql`): through the views, a task whose `place` is `bucket` or `overflow`. Such a task is gone for every action, and any part of its history may be left (contract section 8, "Retention"): a batch deletes what fits, checkpoints first, and a purge passes over rows other sessions hold. So the checks of how its rows relate to each other (an attempt for every epoch and every checkpoint, a wait's outcome for its child rows, the patches' numbering: I2, I3, I5, I10) leave such a task out, read as `coalesce((to_jsonb(t) ->> 'deleting')::boolean AND t.state IN ('succeeded', 'failed', 'cancelled') AND to_jsonb(t) ->> 'place' IN ('bucket', 'overflow'), false)` (`deleting` is E17's column, read through `to_jsonb` as `place` is), and every surviving row's own checks still apply. No other task is left out: S fails a mark on any other, so a mark set by mistake can't hide a live task's lost history.
 
 ## Summary
 
@@ -59,7 +59,7 @@ END $views$;
 **Statement.** For every task, at every commit:
 
 1. at most one attempt has outcome `running`, and one does exactly when the task is `running`; its epoch is the task's `epoch`;
-2. every write that requires the lease (state-machine §5: a transition, a checkpoint, a renewal) commits only if the whole fence holds at one sample: under the task row lock, `state = 'running'`, the caller's epoch and token equal the row's, and the lease expiry (`ripresa.leases.expires_at`) is later than `ripresa.fence_now()`, the database time sampled after that lock was taken. A call whose statement began while the lease was live, but which got the lock after the expiry, fails like one that began after it. Time that passes after a sample that passed doesn't revoke the transaction: it holds the row lock that any takeover needs;
+2. every write that requires the lease (state-machine §5: a transition, a checkpoint, a renewal) commits only if the whole fence holds at one sample: under the task row lock, `state = 'running'`, the caller's epoch and token equal the row's, and the lease expiry (`durabo.leases.expires_at`) is later than `durabo.fence_now()`, the database time sampled after that lock was taken. A call whose statement began while the lease was live, but which got the lock after the expiry, fails like one that began after it. Time that passes after a sample that passed doesn't revoke the transaction: it holds the row lock that any takeover needs;
 3. a takeover (a claim at epoch `e + 1`) is only possible after a transition out of `running` for epoch `e` has committed;
 4. on a database clock that doesn't run backwards, expired authority never revives: once `fence_now()` has passed a lease's expiry, no renewal extends it and no call writes under it again. Every lease-owned call whose fence fails returns `lease_lost` (`lost` in `renew`) and writes nothing, with one exception (OI-15): an exact repeat of a call that ended the attempt before the expiry (the same task, epoch, token and operation, with arguments equal as `jsonb`) gets that call's recorded answer, a read-only acknowledgement that writes nothing and grants no authority. Any other call, a repeat with other arguments included, gets `lease_lost`.
 
@@ -90,14 +90,14 @@ For (2) the workbench logs every lease-owned call with its `(task_id, epoch, lea
 
 **Statement.** Every checkpoint row `(task_id, seq)` records who wrote it, in `written_by`, and with which `epoch`. There are exactly two writers:
 
-1. **Holder rows** (`written_by = 'holder'`): `put_checkpoint`, `sleep`, and every durable operation the lease holder records itself (a `spawn`, a `send`, a wait that resolves at once). Such a row commits only in a transaction that holds the task's row lock and, under it, passed the fence of I1(2). Its `epoch` is the epoch of the attempt that was `running` at that moment, and its `created_at` is `ripresa.fence_now()` sampled under that lock, so it falls within that attempt's lifetime.
+1. **Holder rows** (`written_by = 'holder'`): `put_checkpoint`, `sleep`, and every durable operation the lease holder records itself (a `spawn`, a `send`, a wait that resolves at once). Such a row commits only in a transaction that holds the task's row lock and, under it, passed the fence of I1(2). Its `epoch` is the epoch of the attempt that was `running` at that moment, and its `created_at` is `durabo.fence_now()` sampled under that lock, so it falls within that attempt's lifetime.
 2. **Resolver rows** (`written_by = 'resolver'`, E06): the outcome of a wait that an attempt registered when it ended `waiting` (T10). The wait's resolver (a `send`, a child's final transition, `tick`'s wait-deadline job, or `cancel`: T11a, T11b, T11c) writes it in a transaction that holds the *waiting* task's row lock and finds that registration still open, and closes the registration in the same transaction. The row carries the registering attempt's epoch, not the resolver's, and is written after that attempt ended. Each registration `(task_id, seq, epoch)` is resolved by at most one row, and each resolver row resolves exactly one registration. A registration dropped without an outcome (quarantine, a start or total deadline: T13, T18) gets no row; the resumed task registers the wait again at the same `seq` under a new epoch.
 
 Once committed, a row never changes (first write wins): a later holder write to the same `seq` with the same kind and name returns `exists` with the stored value, and with a different kind or name returns `conflict`. Rows are deleted only with their task (retention, T22, or `purge`, over one or more batches, the task marked `deleting` from the first until its row goes too) or by `continue_as_new` (E06), never one by one.
 
 **Kind.** Step (the fence; the resolution); history (immutability).
 
-**SQL check.** Every timestamp involved is a `ripresa.fence_now()` sample taken under the task's row lock (state-machine §5), and transactions on one task take that lock one at a time, so on a database clock that doesn't run backwards their samples are in commit order. A backward clock jump breaks that order, and these queries can then report rows that were written correctly (failure-model, clock jumps).
+**SQL check.** Every timestamp involved is a `durabo.fence_now()` sample taken under the task's row lock (state-machine §5), and transactions on one task take that lock one at a time, so on a database clock that doesn't run backwards their samples are in commit order. A backward clock jump breaks that order, and these queries can then report rows that were written correctly (failure-model, clock jumps).
 
 ```sql {data-test="i2"}
 -- A holder row whose epoch has no attempt (unless its task's deletion has begun), or written
@@ -137,7 +137,7 @@ WHERE c.written_by = 'resolver'
        OR EXISTS (SELECT 1 FROM pg_temp.checkpoints r
                   WHERE r.task_id = c.task_id AND r.epoch = c.epoch
                     AND r.written_by = 'resolver' AND r.seq <> c.seq)
-       OR EXISTS (SELECT 1 FROM ripresa.waits w
+       OR EXISTS (SELECT 1 FROM durabo.waits w
                   WHERE w.task_id = c.task_id AND (w.epoch = c.epoch OR w.seq = c.seq)));
 
 -- Any other provenance.
@@ -145,7 +145,7 @@ SELECT task_id, seq, written_by FROM pg_temp.checkpoints
 WHERE written_by IS NULL OR written_by NOT IN ('holder', 'resolver');
 ```
 
-The resolver query reads E06's `ripresa.waits (task_id, seq, epoch, …)`, which holds a wait exactly while it is open, and the response record E06 leaves on the registering attempt (`operation`, OI-15, and the registration's `wait_seq` and `wait_name`, written by the update that ends the attempt `waiting`). It checks "exactly one registration" whole: the kind against the operation that registered it, the `seq` and name against the registration's, which the attempt keeps after the wait row is deleted (until S2 they were kept nowhere, and a resolver row moved to another `seq` of the same kind passed), the epoch, that the row was written at or after that attempt ended, and at most one resolver row per registering epoch. It makes no assumption about the holder rows of that epoch: concurrent durable calls get their `seq` in program order but commit in any order (coordinator, concurrent durable calls), so a step at `seq` 1 can commit before the receive at `seq` 0 registers. On an engine without the `written_by` column (the core, before E06), every row is a holder row; the catalog reads the column as `coalesce(to_jsonb(c)->>'written_by', 'holder')` so that the same query runs on both. A row of a task whose deletion has begun may outlive its attempt (a purge passes over the row another session holds and deletes the attempt), so for such a task the attempt's absence alone isn't a violation; a surviving attempt is still compared.
+The resolver query reads E06's `durabo.waits (task_id, seq, epoch, …)`, which holds a wait exactly while it is open, and the response record E06 leaves on the registering attempt (`operation`, OI-15, and the registration's `wait_seq` and `wait_name`, written by the update that ends the attempt `waiting`). It checks "exactly one registration" whole: the kind against the operation that registered it, the `seq` and name against the registration's, which the attempt keeps after the wait row is deleted (until S2 they were kept nowhere, and a resolver row moved to another `seq` of the same kind passed), the epoch, that the row was written at or after that attempt ended, and at most one resolver row per registering epoch. It makes no assumption about the holder rows of that epoch: concurrent durable calls get their `seq` in program order but commit in any order (coordinator, concurrent durable calls), so a step at `seq` 1 can commit before the receive at `seq` 0 registers. On an engine without the `written_by` column (the core, before E06), every row is a holder row; the catalog reads the column as `coalesce(to_jsonb(c)->>'written_by', 'holder')` so that the same query runs on both. A row of a task whose deletion has begun may outlive its attempt (a purge passes over the row another session holds and deletes the attempt), so for such a task the attempt's absence alone isn't a violation; a surviving attempt is still compared.
 
 Immutability: snapshot `pg_temp.checkpoints` into `saved` before a fault-injection run and check afterwards that no saved row changed or disappeared while its task still exists:
 
@@ -180,14 +180,14 @@ Only a `waiting` task has an open wait, and it has exactly one: the one its late
 
 **Kind.** History (1, 4); state (2's consistency, 3); liveness (5).
 
-**SQL check**, against E06's tables on `main`: `ripresa.waits (task_id, seq, kind, name, epoch, topic, children, mode, deadline_at, …)`, one row per task, which exists exactly while the wait is open; `ripresa.messages (task_id, topic, position, payload, …)`, the messages not yet received; and `ripresa.wait_results (task_id, seq, idx, child_id, state, result, error, finished_at, recorded)`, what a child wait recorded when it resolved, one row per child in the caller's order (mode `all`) or the winner (mode `first`), immutable. A resolved wait leaves no `waits` row behind; its outcome is the checkpoint at its `seq`, a resolver row (I2) unless it resolved at once, and a child wait's outcome `{"outcome": "value", "value": {"mode": "all", "count"}}` or `{"mode": "first", "count": 1, "index"}` points at its rows.
+**SQL check**, against E06's tables on `main`: `durabo.waits (task_id, seq, kind, name, epoch, topic, children, mode, deadline_at, …)`, one row per task, which exists exactly while the wait is open; `durabo.messages (task_id, topic, position, payload, …)`, the messages not yet received; and `durabo.wait_results (task_id, seq, idx, child_id, state, result, error, finished_at, recorded)`, what a child wait recorded when it resolved, one row per child in the caller's order (mode `all`) or the winner (mode `first`), immutable. A resolved wait leaves no `waits` row behind; its outcome is the checkpoint at its `seq`, a resolver row (I2) unless it resolved at once, and a child wait's outcome `{"outcome": "value", "value": {"mode": "all", "count"}}` or `{"mode": "first", "count": 1, "index"}` points at its rows.
 
 ```sql {data-test="i3"}
 -- A waiting task without its wait, a wait on a task that isn't waiting, or a wait
 -- not registered by the task's latest attempt, which must have ended `waiting`.
 SELECT coalesce(t.id, w.task_id) AS task_id, t.state, w.seq
 FROM pg_temp.tasks t
-FULL JOIN ripresa.waits w ON w.task_id = t.id
+FULL JOIN durabo.waits w ON w.task_id = t.id
 LEFT JOIN pg_temp.attempts a ON a.task_id = w.task_id AND a.epoch = w.epoch
 WHERE (t.state = 'waiting') IS DISTINCT FROM (w.task_id IS NOT NULL)
    OR (w.task_id IS NOT NULL
@@ -197,7 +197,7 @@ WHERE (t.state = 'waiting') IS DISTINCT FROM (w.task_id IS NOT NULL)
 -- wake-up: a queued message on the very topic an open receive waits for, or an open child
 -- wait whose condition holds (all: every child is a final task; first: one is). A child
 -- retention deleted counts as unfinished, so it never makes a false alarm.
-SELECT w.task_id, w.seq FROM ripresa.waits w
+SELECT w.task_id, w.seq FROM durabo.waits w
 WHERE EXISTS (SELECT 1 FROM pg_temp.checkpoints c
               WHERE c.task_id = w.task_id AND c.seq = w.seq)
    OR (w.kind = 'receive'
@@ -230,7 +230,7 @@ SELECT u.task_id, u.state, u.unresolved, u.unpaired
 FROM (SELECT a.task_id, t.state, count(*) AS unresolved,
              count(*) FILTER (WHERE NOT (
                (t.state IN ('quarantined', 'failed', 'cancelled') AND t.epoch = a.epoch)
-               OR EXISTS (SELECT 1 FROM ripresa.audit x
+               OR EXISTS (SELECT 1 FROM durabo.audit x
                           WHERE x.task_id = a.task_id AND x.action = 'resume'
                             AND x.details -> 'epoch' = to_jsonb(a.epoch)))) AS unpaired
       FROM pg_temp.attempts a
@@ -239,7 +239,7 @@ FROM (SELECT a.task_id, t.state, count(*) AS unresolved,
         AND NOT coalesce((to_jsonb(t) ->> 'deleting')::boolean
                          AND t.state IN ('succeeded', 'failed', 'cancelled')
                          AND to_jsonb(t) ->> 'place' IN ('bucket', 'overflow'), false)
-        AND NOT EXISTS (SELECT 1 FROM ripresa.waits w
+        AND NOT EXISTS (SELECT 1 FROM durabo.waits w
                         WHERE w.task_id = a.task_id AND w.epoch = a.epoch)
         AND NOT EXISTS (SELECT 1 FROM pg_temp.checkpoints c
                         WHERE c.task_id = a.task_id AND c.epoch = a.epoch
@@ -301,11 +301,11 @@ WHERE (ch.id IS NOT NULL AND ch.parent_id IS DISTINCT FROM r.task_id)
    OR (r.result IS NOT NULL AND r.state <> 'succeeded');
 ```
 
-The fourth query places resets and drops by epochs and counts, never by time. Equal clock samples are legal (a fixed `ripresa.fake_now`, or a microsecond clock that doesn't advance), and audit rows carry `ripresa.now()`, the statement's start, so a resume issued in a statement that began before the drop it follows would carry an earlier time than the drop. The engine's resume audit row records the state it left, the counts it cleared and the task's epoch (revised OI-14's round), so each drop pairs with its resume exactly; the count form that served before, which a corruption could hide behind an unrelated resume of the same task, is gone.
+The fourth query places resets and drops by epochs and counts, never by time. Equal clock samples are legal (a fixed `durabo.fake_now`, or a microsecond clock that doesn't advance), and audit rows carry `durabo.now()`, the statement's start, so a resume issued in a statement that began before the drop it follows would carry an earlier time than the drop. The engine's resume audit row records the state it left, the counts it cleared and the task's epoch (revised OI-14's round), so each drop pairs with its resume exactly; the count form that served before, which a corruption could hide behind an unrelated resume of the same task, is gone.
 
 Message cardinality, I3(4), is a history check: `receive` deletes the message it takes and keeps its payload only as its checkpoint, so no snapshot shows a message twice. The workbench records each send (target, topic, `position`) and each receive's checkpoint, and checks both directions: each sent message is received by at most one wait, and each received value came from exactly one sent message (the inverse provenance). Making that a plain query needs the receive's checkpoint to record the message's `position`, which E06 should consider when its tables settle.
 
-pgtask's protection against lost wake-ups is an undocumented foreign-key lock, and its result waits had none ([pgtask report §3](../../research/pgtask-report.md#3-waits-and-timeouts)). Ripresa's rule: the waiter and every waker serialise on the waiting task's row lock (state-machine T10, T11a–T11d). The broken variants `WaitMailboxWaiterNoLock` and `WaitMailboxSenderNoLock` drop it on either side, and `ChildCancelChildNoLock` for a child's completion; TLC finds the lost wake-up in each.
+pgtask's protection against lost wake-ups is an undocumented foreign-key lock, and its result waits had none ([pgtask report §3](../../research/pgtask-report.md#3-waits-and-timeouts)). Durabo's rule: the waiter and every waker serialise on the waiting task's row lock (state-machine T10, T11a–T11d). The broken variants `WaitMailboxWaiterNoLock` and `WaitMailboxSenderNoLock` drop it on either side, and `ChildCancelChildNoLock` for a child's completion; TLC finds the lost wake-up in each.
 
 **Isolation.** The lock alone is enough only under READ COMMITTED, where the statement that reads the mailbox or the children starts after the lock was granted. Under REPEATABLE READ or SERIALIZABLE a transaction reads through a snapshot taken at its first statement, possibly before it got the lock, and a lock without a write lets that stale snapshot act: the E06 review reproduced a permanent lost wake-up this way. The engine's rule, for every isolation level: **every operation that can affect a wait writes the waiting task's row before it reads what the wait depends on** (the mailbox, the children, the wait itself). Then, under REPEATABLE READ or SERIALIZABLE, a transaction whose snapshot predates another's write to that row fails with `40001` instead of acting on it, and the caller retries. `WaitMailbox` and `ChildCancel` model row locks and READ COMMITTED statement snapshots only; they say nothing about the other levels (traceability).
 
@@ -313,9 +313,9 @@ E06's decisions refine this (coordinator, `epics/STATUS.md`): a wait on all chil
 
 ## I4 · Nothing runs before its time
 
-**Statement.** A task is claimed only from `ready`; it becomes `ready` only when `run_at <= ripresa.fence_now()`, sampled under its row lock (T01, T02, T06, T08, T09, T11a, T11b, T21); and a claim samples its attempt's `started_at` the same way, after locking the row. So, on a database clock that doesn't run backwards, no attempt starts before the `run_at` in force. After a durable sleep, no later attempt writes a checkpoint, and the task doesn't complete, before the stored `wake_at`, unless an administrator's resume made it ready earlier (a replayed sleep then suspends again until the same time, T8). Worker clocks play no part (design rule 5).
+**Statement.** A task is claimed only from `ready`; it becomes `ready` only when `run_at <= durabo.fence_now()`, sampled under its row lock (T01, T02, T06, T08, T09, T11a, T11b, T21); and a claim samples its attempt's `started_at` the same way, after locking the row. So, on a database clock that doesn't run backwards, no attempt starts before the `run_at` in force. After a durable sleep, no later attempt writes a checkpoint, and the task doesn't complete, before the stored `wake_at`, unless an administrator's resume made it ready earlier (a replayed sleep then suspends again until the same time, T8). Worker clocks play no part (design rule 5).
 
-**Built.** The lease-owned calls sample after their lock, and so does the claim since the hot path merged into `main` (2694f19): it samples `fence_now()` after each row lock (contract §7, the claimed row's `now` column). Before that, the engine core's claim computed `started_at`, the lease and the attempt deadline from `ripresa.now()`, the statement's start, so a claim whose statement began before a promotion and took the task after it recorded `started_at` before `run_at`, and check 1 reported a legal claim. `catalog-evidence.sh` runs that race on both: one row on a870110, the core before the merge, and none on `main`. `enqueue` has no task row to lock: it judges an idempotency reservation's liveness with `fence_now()` after the reservation's lock and computes `run_at` from the statement's time, which only makes a task due earlier than a post-lock time would, never runnable before its `run_at`.
+**Built.** The lease-owned calls sample after their lock, and so does the claim since the hot path merged into `main` (2694f19): it samples `fence_now()` after each row lock (contract §7, the claimed row's `now` column). Before that, the engine core's claim computed `started_at`, the lease and the attempt deadline from `durabo.now()`, the statement's start, so a claim whose statement began before a promotion and took the task after it recorded `started_at` before `run_at`, and check 1 reported a legal claim. `catalog-evidence.sh` runs that race on both: one row on a870110, the core before the merge, and none on `main`. `enqueue` has no task row to lock: it judges an idempotency reservation's liveness with `fence_now()` after the reservation's lock and computes `run_at` from the statement's time, which only makes a task due earlier than a post-lock time would, never runnable before its `run_at`.
 
 A backward jump of the database clock breaks this as the clock reads, though not in elapsed time: a task that became `ready` before a jump of *d* can be claimed at a reading up to *d* before its `run_at`, because a claim doesn't test `run_at` again, and the checks below then report it (failure-model, clock jumps).
 
@@ -326,7 +326,7 @@ A backward jump of the database clock breaks this as the clock reads, though not
 ```sql {data-test="i4"}
 -- A ready task that isn't due. Uses the checking session's clock, so it is
 -- only meaningful when that session runs on the scenario's clock (not in the catalog).
-SELECT id FROM pg_temp.tasks WHERE state = 'ready' AND run_at > ripresa.now();
+SELECT id FROM pg_temp.tasks WHERE state = 'ready' AND run_at > durabo.now();
 
 -- A current attempt that started early (catalog I4, check 1).
 SELECT t.id AS task_id, t.run_at, a.started_at FROM pg_temp.tasks t
@@ -357,14 +357,14 @@ FROM pg_temp.checkpoints WHERE kind = 'sleep';
 SELECT s.task_id, s.seq AS sleep_seq, c.seq FROM sleeps s
 JOIN pg_temp.checkpoints c ON c.task_id = s.task_id AND c.seq > s.seq AND c.epoch > s.epoch
 WHERE c.created_at < s.wake_at
-  AND NOT EXISTS (SELECT 1 FROM ripresa.audit r WHERE r.task_id = s.task_id AND r.action = 'resume');
+  AND NOT EXISTS (SELECT 1 FROM durabo.audit r WHERE r.task_id = s.task_id AND r.action = 'resume');
 
 -- Success before the wake time (check 3).
 SELECT s.task_id, s.seq AS sleep_seq FROM sleeps s
 JOIN pg_temp.tasks t ON t.id = s.task_id
 WHERE t.state = 'succeeded' AND t.finished_at < s.wake_at
   -- A resumed task's next attempt may finish without replaying the sleep (T8), as in check 2.
-  AND NOT EXISTS (SELECT 1 FROM ripresa.audit r WHERE r.task_id = s.task_id AND r.action = 'resume');
+  AND NOT EXISTS (SELECT 1 FROM durabo.audit r WHERE r.task_id = s.task_id AND r.action = 'resume');
 
 -- A sleep value that isn't exactly {"wake_at": <time with a zone>} within the profile (check 4).
 SELECT task_id, seq, value FROM sleeps
@@ -428,7 +428,7 @@ Monotonicity: the workbench samples `(task_id, epoch)` repeatedly and checks no 
 
 **Statement.**
 
-1. Every task whose enqueue committed stays in `ripresa.tasks` until it is terminal, and then in the finished tables (E17), until its retention has passed.
+1. Every task whose enqueue committed stays in `durabo.tasks` until it is terminal, and then in the finished tables (E17), until its retention has passed.
 2. Under the progress conditions of the failure model (A5, A6: workers that can run it keep calling `claim` and `tick`; a transaction that holds its row ends; its handler returns after finitely many suspensions and renewals unless cancelled; its budget bounds retries), every task eventually reaches a terminal state, unless it parks where an operator can see it: `quarantined`, or `waiting` on a wait that no deadline, message, child or cancellation resolves. A `running` task whose worker died is reaped by the first `tick` pass after its lease expired that can lock its row: about one lease plus one tick interval when no transaction holds the row and the pass's time budget reaches it, and later otherwise. Neither finiteness nor a bounded model proves more: a handler that suspends or renews for ever keeps its task alive for ever.
 3. A task inserted by a transaction that rolls back is never visible to any other session, claims nothing, and leaves its idempotency key free.
 
@@ -447,12 +447,12 @@ Liveness is model-checked under exactly these conditions, written as fairness an
 
 ## I7 · Flow-control slots
 
-**Statement.** For each flow-control limit (a queue's own or a key's, a row of `ripresa.flow_keys`) with `max_running` *n*, whose slots are rows, each either a free token (`ripresa.flow_free`) or a holder (`ripresa.flow_slots`):
+**Statement.** For each flow-control limit (a queue's own or a key's, a row of `durabo.flow_keys`) with `max_running` *n*, whose slots are rows, each either a free token (`durabo.flow_free`) or a holder (`durabo.flow_slots`):
 
-1. at every commit, tokens + holders − owed = *n*, and no slot is both a token and a holder (`ripresa.flow_owed`: the slots a lowered limit still owes, which freed slots pay instead of becoming tokens). So at most *n* slots are held, plus what a lowered limit owes, and at most that many tasks run under it; a claim takes a slot only by locking a token (`SKIP LOCKED`) and deleting it. And no slot is granted while the slots in use reach the limit in force, the committed one: a claim that locks a token beside an owed row it can lock pays that debt with both, and `put_queue` never takes an owed row, so a free always sees the debts committed before it (under REPEATABLE READ and SERIALIZABLE because a free and a take first lock the limit's row `FOR SHARE`, without waiting, so a change committed since the transaction's snapshot raises `40001`: contract "Flow control (E09)", Snapshots, and `FlowSlots!NoGrantAtLimit` with snapshot reads; a lowering's own owed rows are invisible until it commits, so a free that overlaps it returns a token beside them, which the next claim pays with; a raise's new tokens pay what the limit still owes the same way);
+1. at every commit, tokens + holders − owed = *n*, and no slot is both a token and a holder (`durabo.flow_owed`: the slots a lowered limit still owes, which freed slots pay instead of becoming tokens). So at most *n* slots are held, plus what a lowered limit owes, and at most that many tasks run under it; a claim takes a slot only by locking a token (`SKIP LOCKED`) and deleting it. And no slot is granted while the slots in use reach the limit in force, the committed one: a claim that locks a token beside an owed row it can lock pays that debt with both, and `put_queue` never takes an owed row, so a free always sees the debts committed before it (under REPEATABLE READ and SERIALIZABLE because a free and a take first lock the limit's row `FOR SHARE`, without waiting, so a change committed since the transaction's snapshot raises `40001`: contract "Flow control (E09)", Snapshots, and `FlowSlots!NoGrantAtLimit` with snapshot reads; a lowering's own owed rows are invisible until it commits, so a free that overlaps it returns a token beside them, which the next claim pays with; a raise's new tokens pay what the limit still owes the same way);
 2. a slot is owned by an attempt, `(task_id, epoch)`: the claim that starts the attempt takes it, and every transition that ends the attempt releases it in the same transaction, with two exceptions. A sleep or wait under a limit configured to keep slots (a per-limit setting, E09; by default the slot is released) keeps it, still owned by the suspended attempt, until the task's next claim takes it over for the new epoch without a token, or the task ends; a slot kept stays kept when the setting is turned off afterwards. And a lost lease leaves it held until the attempt is reaped. A running task holds a slot of every limit it is under (limits set after its claim excepted);
 3. a slot whose holder's lease expired is released by the first reaper pass after the expiry that can lock the holder's row: an *eligible* pass. A pass that finds the row held by another transaction skips it (`SKIP LOCKED`) and leaves it to a later pass, so the promise is not "the first pass" but the first eligible one; and since a transaction that holds the row eventually ends and `tick` keeps running (A5, A6), every such slot is eventually released. Holder rows are locked only by their own task's transactions, which hold its row first, and by the flow job's sweep of a removed limit, which takes the task's row first (`SKIP LOCKED`). `put_queue` never locks a holder row, an owed row or a task (a removed limit's holders are left to their tasks and the sweep), so no worker's transaction waits for it and nothing else delays the release.
-4. a rate limit's starts are bounded (contract "Flow control (E09)", "Rate limits"; `specs/FlowRates.tla`, `specs/FlowRatesJoint.tla`): for each bucket (a queue's own or a key's, rows of `ripresa.flow_rates`) with `rate_limit` *L* per `rate_interval_ms` *I* and burst *B*, in any window `[a, b]` of the database clock with the settings unchanged, the attempts under it whose `started_at` falls in the window number at most `(b − a)·L/I + B`, compared multiplied out, `starts · I ≤ L·(b − a) + B·I`, whatever order the takes' fence times come in (a backward clock step delays starts and never mints more). A start takes a token only by locking a shard (`FOR NO KEY UPDATE SKIP LOCKED`) and writing its `tat` in the transaction that makes the attempt; every attempt spends one; nothing refunds. A window that spans changes of settings is bounded by the sum of each regime's bound over its part. And `rate_admitted` is true only in `ready` and `held` (`tasks_rate_admitted_live`), so only a live task holds a bucket's room.
+4. a rate limit's starts are bounded (contract "Flow control (E09)", "Rate limits"; `specs/FlowRates.tla`, `specs/FlowRatesJoint.tla`): for each bucket (a queue's own or a key's, rows of `durabo.flow_rates`) with `rate_limit` *L* per `rate_interval_ms` *I* and burst *B*, in any window `[a, b]` of the database clock with the settings unchanged, the attempts under it whose `started_at` falls in the window number at most `(b − a)·L/I + B`, compared multiplied out, `starts · I ≤ L·(b − a) + B·I`, whatever order the takes' fence times come in (a backward clock step delays starts and never mints more). A start takes a token only by locking a shard (`FOR NO KEY UPDATE SKIP LOCKED`) and writing its `tat` in the transaction that makes the attempt; every attempt spends one; nothing refunds. A window that spans changes of settings is bounded by the sum of each regime's bound over its part. And `rate_admitted` is true only in `ready` and `held` (`tasks_rate_admitted_live`), so only a live task holds a bucket's room.
 
 **Kind.** State (1, 2, and 4's marker); history (3, per pass; 4, per window); liveness (3, eventually). Item 4 is checked by `e2e/tests/flow/rates-bucket.e2e.ts` and `rates.e2e.ts` (each window of starts, multiplied out), not yet by the catalog.
 
@@ -461,20 +461,20 @@ Liveness is model-checked under exactly these conditions, written as fairness an
 ```sql {data-test="i7"}
 -- 1. Conservation: tokens + holders - owed = max_running, and no slot is both a token and a holder.
 SELECT k.id AS key_id, k.queue, k.key, k.max_running, f.n AS tokens, s.n AS holders, o.n AS owed
-  FROM ripresa.flow_keys k
- CROSS JOIN LATERAL (SELECT count(*) AS n FROM ripresa.flow_free x WHERE x.key_id = k.id) f
- CROSS JOIN LATERAL (SELECT count(*) AS n FROM ripresa.flow_slots x WHERE x.key_id = k.id) s
- CROSS JOIN LATERAL (SELECT count(*) AS n FROM ripresa.flow_owed x WHERE x.key_id = k.id) o
+  FROM durabo.flow_keys k
+ CROSS JOIN LATERAL (SELECT count(*) AS n FROM durabo.flow_free x WHERE x.key_id = k.id) f
+ CROSS JOIN LATERAL (SELECT count(*) AS n FROM durabo.flow_slots x WHERE x.key_id = k.id) s
+ CROSS JOIN LATERAL (SELECT count(*) AS n FROM durabo.flow_owed x WHERE x.key_id = k.id) o
  WHERE f.n + s.n - o.n <> k.max_running
-    OR EXISTS (SELECT 1 FROM ripresa.flow_free x JOIN ripresa.flow_slots y USING (key_id, slot)
+    OR EXISTS (SELECT 1 FROM durabo.flow_free x JOIN durabo.flow_slots y USING (key_id, slot)
                 WHERE x.key_id = k.id);
 
 -- 2. Ownership: a holder whose task is gone, at another epoch, or whose attempt at that epoch is
 -- neither running nor waiting, nor ended suspended or waiting with the task scheduled, woken or
 -- held (a slot kept through a sleep or wait, whatever keep_slots says now).
 SELECT s.key_id, s.slot, s.task_id, s.epoch, t.state, t.epoch AS task_epoch
-  FROM ripresa.flow_slots s
-  JOIN ripresa.flow_keys k ON k.id = s.key_id
+  FROM durabo.flow_slots s
+  JOIN durabo.flow_keys k ON k.id = s.key_id
   LEFT JOIN pg_temp.tasks t ON t.id = s.task_id
  WHERE t.id IS NULL
     OR t.epoch <> s.epoch
@@ -486,9 +486,9 @@ SELECT s.key_id, s.slot, s.task_id, s.epoch, t.state, t.epoch AS task_epoch
 
 -- 3. No limit over-allocated: more holders than max_running plus what the limit owes.
 SELECT k.id AS key_id, k.queue, k.key, k.max_running, s.n AS holders, o.n AS owed
-  FROM ripresa.flow_keys k
- CROSS JOIN LATERAL (SELECT count(*) AS n FROM ripresa.flow_slots x WHERE x.key_id = k.id) s
- CROSS JOIN LATERAL (SELECT count(*) AS n FROM ripresa.flow_owed x WHERE x.key_id = k.id) o
+  FROM durabo.flow_keys k
+ CROSS JOIN LATERAL (SELECT count(*) AS n FROM durabo.flow_slots x WHERE x.key_id = k.id) s
+ CROSS JOIN LATERAL (SELECT count(*) AS n FROM durabo.flow_owed x WHERE x.key_id = k.id) o
  WHERE s.n > k.max_running + o.n;
 ```
 
@@ -500,35 +500,35 @@ These three return nothing at every commit, a dead holder's slot included: until
 -- A running task without a slot of a limit it is under (valid while no limit was set after
 -- the claims of the tasks running).
 SELECT t.id, k.id FROM pg_temp.tasks t
-JOIN ripresa.flow_keys k ON k.queue = t.queue AND (k.key IS NULL OR k.key = t.flow_key)
+JOIN durabo.flow_keys k ON k.queue = t.queue AND (k.key IS NULL OR k.key = t.flow_key)
 WHERE t.state = 'running'
-  AND NOT EXISTS (SELECT 1 FROM ripresa.flow_slots s
+  AND NOT EXISTS (SELECT 1 FROM durabo.flow_slots s
                   WHERE s.key_id = k.id AND s.task_id = t.id AND s.epoch = t.epoch);
 
 -- A token beside an owed row: a debt a free couldn't see (it overlapped the lowering), or a
 -- raise's new tokens beside what the limit still owes, which the limit's next claims pay with the
 -- tokens. Empty except between such a free or raise and those claims.
-SELECT k.id FROM ripresa.flow_keys k
-WHERE EXISTS (SELECT 1 FROM ripresa.flow_free f WHERE f.key_id = k.id)
-  AND EXISTS (SELECT 1 FROM ripresa.flow_owed o WHERE o.key_id = k.id);
+SELECT k.id FROM durabo.flow_keys k
+WHERE EXISTS (SELECT 1 FROM durabo.flow_free f WHERE f.key_id = k.id)
+  AND EXISTS (SELECT 1 FROM durabo.flow_owed o WHERE o.key_id = k.id);
 
 -- More tasks running under a limit than its max_running plus what it owes (valid while no limit
 -- was set after the claims of the tasks running).
-SELECT k.id FROM ripresa.flow_keys k
+SELECT k.id FROM durabo.flow_keys k
 CROSS JOIN LATERAL (SELECT count(*) AS n FROM pg_temp.tasks t WHERE t.queue = k.queue
                     AND t.state = 'running' AND (k.key IS NULL OR t.flow_key = k.key)) r
-CROSS JOIN LATERAL (SELECT count(*) AS n FROM ripresa.flow_owed x WHERE x.key_id = k.id) o
+CROSS JOIN LATERAL (SELECT count(*) AS n FROM durabo.flow_owed x WHERE x.key_id = k.id) o
 WHERE r.n > k.max_running + o.n;
 
 -- Orphans: a token or an owed row of a limit that no longer exists. A free that overlapped the
 -- limit's removal returns its slot as a token after the removal deleted the tokens, and a removal
 -- leaves the owed rows to frees; the flow job's sweep deletes what remains. Empty after a sweep
 -- that nothing held those rows during.
-SELECT f.key_id, f.slot FROM ripresa.flow_free f
-WHERE NOT EXISTS (SELECT 1 FROM ripresa.flow_keys k WHERE k.id = f.key_id)
+SELECT f.key_id, f.slot FROM durabo.flow_free f
+WHERE NOT EXISTS (SELECT 1 FROM durabo.flow_keys k WHERE k.id = f.key_id)
 UNION ALL
-SELECT o.key_id, o.slot FROM ripresa.flow_owed o
-WHERE NOT EXISTS (SELECT 1 FROM ripresa.flow_keys k WHERE k.id = o.key_id);
+SELECT o.key_id, o.slot FROM durabo.flow_owed o
+WHERE NOT EXISTS (SELECT 1 FROM durabo.flow_keys k WHERE k.id = o.key_id);
 ```
 
 The promise of (3) is checked per pass: `e2e/tests/flow/crashes.e2e.ts` snapshots the expired holders before a `tick`, when no other transaction holds their rows, and finds none of their slots afterwards, after every step of a random run with workers killed mid-claim.
@@ -575,7 +575,7 @@ WHERE error IS NOT NULL AND (jsonb_typeof(error->'type') IS DISTINCT FROM 'strin
 -- Retry policies, stored normalized: exactly the keys of their kind, each number in range.
 WITH pol (field, row_id, p) AS (
   SELECT 'tasks.retry', id::text, retry FROM pg_temp.tasks
-  UNION ALL SELECT 'queues.default_retry', name, default_retry FROM ripresa.queues
+  UNION ALL SELECT 'queues.default_retry', name, default_retry FROM durabo.queues
 )
 SELECT field, row_id FROM pol
 WHERE CASE
@@ -595,7 +595,7 @@ WHERE CASE
   ELSE false END IS NOT TRUE;
 
 -- Queue settings.
-SELECT name FROM ripresa.queues
+SELECT name FROM durabo.queues
 WHERE name !~ '^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$'
    OR NOT retention_ms BETWEEN 0 AND 3153600000000
    OR NOT default_max_attempts BETWEEN 1 AND 1000
@@ -617,7 +617,7 @@ WHERE queue !~ '^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$'
 
 The catalog adds checkpoint names (1–255 bytes). `priority` needs no check: its `smallint` column holds exactly the profile's range. Depth counts containers: `{"a": [1]}` has depth 2, so a container at `.**` level 64 is the 65th and is rejected.
 
-E06's stored values outside checkpoints (catalog `I8w`, needs `ripresa.messages` and `ripresa.wait_results`): a queued message must fit the profile in the form a `receive` stores it, `{"outcome": "value", "value": <payload>}`, 31 bytes and one level more (`send` checks exactly that), and a recorded child's result and error follow the task's rules:
+E06's stored values outside checkpoints (catalog `I8w`, needs `durabo.messages` and `durabo.wait_results`): a queued message must fit the profile in the form a `receive` stores it, `{"outcome": "value", "value": <payload>}`, 31 bytes and one level more (`send` checks exactly that), and a recorded child's result and error follow the task's rules:
 
 ```sql {data-test="i8w"}
 WITH vals (field, row_id, val, max_bytes, max_depth) AS (
@@ -665,7 +665,7 @@ The retention r itself isn't stored: the check can't tell a wrong one from a que
 
 ## M1 · The live gauges equal the table (E18)
 
-**Statement.** For every queue, routing key (task name and handler version) and live state (`scheduled`, `ready`, `held`, `running`, `waiting`, `quarantined`), the gauge summed from `ripresa.metric_deltas` (what entered the state less what left it, over kinds `move`, `out`, `in` and `repair`) equals the number of tasks of that key in that state, in every snapshot. It holds because every transition writes its delta from a row trigger on `ripresa.tasks`, in the transition's own transaction and subtransaction, from `OLD` and `NEW` alone (contract, "Observability (E18)"); only a write that bypasses the trigger (`session_replication_role = replica`, a disabled trigger, writes by hand to the metric tables) breaks it, which `recount_metrics` repairs (round 1b). Round 1b changes the check to read the published cut plus the unfolded deltas.
+**Statement.** For every queue, routing key (task name and handler version) and live state (`scheduled`, `ready`, `held`, `running`, `waiting`, `quarantined`), the gauge summed from `durabo.metric_deltas` (what entered the state less what left it, over kinds `move`, `out`, `in` and `repair`) equals the number of tasks of that key in that state, in every snapshot. It holds because every transition writes its delta from a row trigger on `durabo.tasks`, in the transition's own transaction and subtransaction, from `OLD` and `NEW` alone (contract, "Observability (E18)"); only a write that bypasses the trigger (`session_replication_role = replica`, a disabled trigger, writes by hand to the metric tables) breaks it, which `recount_metrics` repairs (round 1b). Round 1b changes the check to read the published cut plus the unfolded deltas.
 
 **Kind.** State.
 
@@ -673,7 +673,7 @@ The retention r itself isn't stored: the check can't tell a wrong one from a que
 
 ## I10 · A run's patches (E11)
 
-**Statement.** A patch (contract section "Changing workflow code (E11)", "Patches"; [patch guard](../../.ael/versioning.k)) is a row of `ripresa.checkpoints` with kind `patch`, the change id as `name` and the value `{"seq": k}`, and the run's only rows at negative seqs: its first patch at −1, the next at −2, and so on, so a run's n patches are at −1 to −n in the order taken, with no gap, and n is at most 1,000 (`patched` raises `RP003` for the 1,001st). Each change id is recorded once per run: `patched` answers `exists` for an id the run recorded. A run's history only grows, and only `continue_as_new` (a new run) and retention or `purge` (a finished task) delete it, whole, so nothing makes a gap in a run that can still run; a finished task whose deletion has begun may keep any of its patches, and the second query leaves it out. The checkpoints CHECK holds the first part (`(kind = 'patch') = (seq < 0) and seq >= -1000`, 850_patches.sql); the check reads it anyway, so a dropped constraint shows.
+**Statement.** A patch (contract section "Changing workflow code (E11)", "Patches"; [patch guard](../../.ael/versioning.k)) is a row of `durabo.checkpoints` with kind `patch`, the change id as `name` and the value `{"seq": k}`, and the run's only rows at negative seqs: its first patch at −1, the next at −2, and so on, so a run's n patches are at −1 to −n in the order taken, with no gap, and n is at most 1,000 (`patched` raises `RP003` for the 1,001st). Each change id is recorded once per run: `patched` answers `exists` for an id the run recorded. A run's history only grows, and only `continue_as_new` (a new run) and retention or `purge` (a finished task) delete it, whole, so nothing makes a gap in a run that can still run; a finished task whose deletion has begun may keep any of its patches, and the second query leaves it out. The checkpoints CHECK holds the first part (`(kind = 'patch') = (seq < 0) and seq >= -1000`, 850_patches.sql); the check reads it anyway, so a dropped constraint shows.
 
 **Kind.** State.
 
@@ -704,7 +704,7 @@ From [state-machine §3](state-machine.md#3-states). One query (catalog id `S`),
 
 ```sql {data-test="s"}
 SELECT t.id AS task_id, t.state FROM pg_temp.tasks t
-LEFT JOIN ripresa.leases l ON l.task_id = t.id
+LEFT JOIN durabo.leases l ON l.task_id = t.id
 WHERE (t.state IN ('succeeded', 'failed', 'cancelled')) <> (t.finished_at IS NOT NULL) -- S1
    OR (t.cancel_requested AND t.state IN ('scheduled', 'ready', 'held', 'waiting'))     -- S2
    OR (t.state = 'running') <> (t.lease_token IS NOT NULL)                              -- S3

@@ -2,7 +2,7 @@
 // in main): each claimed row carries now, the database's time the lease was computed from, which
 // the SDK takes as the claim's time, and more, true when the claim stopped early after its bound
 // on locked heads, on which the SDK claims again at once. A wrapper around the engine's
-// ripresa_v1.claim logs every call, and for the first test moves now back an hour, so that which
+// durabo_v1.claim logs every call, and for the first test moves now back an hour, so that which
 // time the SDK reads shows; others give up (one row without a task) the way a claim held up by
 // locked heads does, on one queue of two in the last test.
 
@@ -24,10 +24,10 @@ interface ClaimCall {
 /** Logs every call: `rows` counts the tasks it returned, so a give-up's row without a task counts 0. */
 async function wrapClaim(db: TestDb, nowShift = '0'): Promise<void> {
   await db.query('create table public.claim_calls (n bigserial primary key, at timestamptz not null default clock_timestamp(), rows int not null, more boolean)');
-  await db.query('alter function ripresa_v1.claim(uuid, text, jsonb, int, int) rename to claim_engine');
-  await db.query(`create function ripresa_v1.claim(p_worker_id uuid, p_queue text, p_capabilities jsonb, p_limit int, p_lease_ms int)
+  await db.query('alter function durabo_v1.claim(uuid, text, jsonb, int, int) rename to claim_engine');
+  await db.query(`create function durabo_v1.claim(p_worker_id uuid, p_queue text, p_capabilities jsonb, p_limit int, p_lease_ms int)
     returns table (${COLUMNS}) language sql as $$
-      with c as (select * from ripresa_v1.claim_engine(p_worker_id, p_queue, p_capabilities, p_limit, p_lease_ms)),
+      with c as (select * from durabo_v1.claim_engine(p_worker_id, p_queue, p_capabilities, p_limit, p_lease_ms)),
       logged as (insert into public.claim_calls (rows, more) select count(c.task_id), bool_or(c.more) from c)
       select c.task_id, c.epoch, c.lease_token, c.lease_expires_at, c.queue, c.task, c.handler_version, c.payload,
         c.headers, c.failures, c.max_attempts, c.enqueued_at, c.parent_id, c.root_id, c.deadline_at,
@@ -43,8 +43,8 @@ async function wrapClaim(db: TestDb, nowShift = '0'): Promise<void> {
  */
 async function wrapClaimGivingUp(db: TestDb, times: number): Promise<void> {
   await db.query('create table public.claim_calls (n bigserial primary key, at timestamptz not null default clock_timestamp(), rows int not null, more boolean)');
-  await db.query('alter function ripresa_v1.claim(uuid, text, jsonb, int, int) rename to claim_engine');
-  await db.query(`create function ripresa_v1.claim(p_worker_id uuid, p_queue text, p_capabilities jsonb, p_limit int, p_lease_ms int)
+  await db.query('alter function durabo_v1.claim(uuid, text, jsonb, int, int) rename to claim_engine');
+  await db.query(`create function durabo_v1.claim(p_worker_id uuid, p_queue text, p_capabilities jsonb, p_limit int, p_lease_ms int)
     returns table (${COLUMNS}) language plpgsql as $$
     begin
       if (select count(*) from public.claim_calls) < ${times} then
@@ -54,7 +54,7 @@ async function wrapClaimGivingUp(db: TestDb, times: number): Promise<void> {
           clock_timestamp(), true, null::int;
       else
         insert into public.claim_calls (rows, more) values (-1, null);
-        return query select * from ripresa_v1.claim_engine(p_worker_id, p_queue, p_capabilities, p_limit, p_lease_ms);
+        return query select * from durabo_v1.claim_engine(p_worker_id, p_queue, p_capabilities, p_limit, p_lease_ms);
       end if;
     end $$`);
 }
@@ -72,8 +72,8 @@ function calls(db: TestDb): Promise<ClaimCall[]> {
 async function wrapClaimTwoQueues(db: TestDb): Promise<void> {
   await db.query('create table public.claim_calls (n bigserial primary key, at timestamptz not null default clock_timestamp(), queue text not null, rows int not null, more boolean)');
   await db.query('create table public.claim_more (flag boolean primary key)');
-  await db.query('alter function ripresa_v1.claim(uuid, text, jsonb, int, int) rename to claim_engine');
-  await db.query(`create function ripresa_v1.claim(p_worker_id uuid, p_queue text, p_capabilities jsonb, p_limit int, p_lease_ms int)
+  await db.query('alter function durabo_v1.claim(uuid, text, jsonb, int, int) rename to claim_engine');
+  await db.query(`create function durabo_v1.claim(p_worker_id uuid, p_queue text, p_capabilities jsonb, p_limit int, p_lease_ms int)
     returns table (${COLUMNS}) language plpgsql as $$
     begin
       if p_queue = 'giveup' then
@@ -84,7 +84,7 @@ async function wrapClaimTwoQueues(db: TestDb): Promise<void> {
         return;
       end if;
       return query
-        with c as (select * from ripresa_v1.claim_engine(p_worker_id, p_queue, p_capabilities, p_limit, p_lease_ms)),
+        with c as (select * from durabo_v1.claim_engine(p_worker_id, p_queue, p_capabilities, p_limit, p_lease_ms)),
         taken as (delete from public.claim_more where exists (select 1 from c) returning 1),
         logged as (insert into public.claim_calls (queue, rows, more)
           select p_queue, count(*), bool_or(c.more) or exists (select 1 from taken) from c)
@@ -133,8 +133,8 @@ test.describe('python sdk: the claim', () => {
   // forever without a handler. The first round claims the queues in the order given.
   for (const mode of ['wake-ups', 'poll-only'] as const) {
     test(`a later queue's claim that fails doesn't strand the tasks the round already took: they run, and the failure backs off (${mode})`, { timeout: 60_000 }, async ({ db, python }) => {
-      await db.query("select * from ripresa_v1.put_queue('strand-a', '{}')");
-      await db.query("select * from ripresa_v1.put_queue('strand-b', '{}')");
+      await db.query("select * from durabo_v1.put_queue('strand-a', '{}')");
+      await db.query("select * from durabo_v1.put_queue('strand-b', '{}')");
       await failClaimsOn(db, 'strand-b');
       const id = await enqueue(db, 'strand-a', 'wake_job', {});
       const worker = await python.worker(['--queues', 'strand-a,strand-b', '--poll', '0.5', '--concurrency', '2', ...(mode === 'poll-only' ? ['--no-wake-ups'] : [])]);
@@ -159,13 +159,13 @@ test.describe('python sdk: the claim', () => {
   test('a claim that stopped early after locked heads (more) is made again at once; one that then gives up with nothing taken (one row without a task) is made again after the give-up backoff', { timeout: 60_000 }, async ({ db, python }) => {
     await wrapClaim(db);
     await db.query(
-      `select ripresa_v1.enqueue('work', 'pause', '{"secs": 60}', '{"max_attempts": 1}') from generate_series(1, 160)`,
+      `select durabo_v1.enqueue('work', 'pause', '{"secs": 60}', '{"max_attempts": 1}') from generate_series(1, 160)`,
     );
     const holder = await db.session();
     await holder.query('begin');
     // Heads 4 to 153 in claim order are held; 1 to 3 and 154 on are free (as in claims/locked.e2e.ts).
-    await holder.query(`select 1 from ripresa.tasks where id = any (array(
-      select id from ripresa.tasks where state = 'ready' order by claim_rank, run_at, id offset 3 limit 150)) for update`);
+    await holder.query(`select 1 from durabo.tasks where id = any (array(
+      select id from durabo.tasks where state = 'ready' order by claim_rank, run_at, id offset 3 limit 150)) for update`);
     await python.worker(['--queues', 'work', '--lease', '30', '--concurrency', '10', '--poll', '10']);
     await waitUntil(async () => ((await calls(db)).length >= 3 ? true : undefined), 'three claims', { timeoutMs: 15_000, intervalMs: 50 });
     const [first, second, third] = await calls(db);
@@ -212,8 +212,8 @@ test.describe('python sdk: the claim', () => {
   // 1 s in step 3. Times are the database's clock at each call.
   test('with two queues, the backoff doubles while one gives up, even when the other returned rows, and starts over when a round that claims its shard fills the slots or says more', { timeout: 90_000 }, async ({ db, python }) => {
     await wrapClaimTwoQueues(db);
-    await db.query("select * from ripresa_v1.queue_channels(array['giveup', 'work'])");
-    await db.query("insert into ripresa.wake_queue_shards (queue, shard) select 'work2', shard from ripresa.wake_queue_shards where queue = 'giveup'");
+    await db.query("select * from durabo_v1.queue_channels(array['giveup', 'work'])");
+    await db.query("insert into durabo.wake_queue_shards (queue, shard) select 'work2', shard from durabo.wake_queue_shards where queue = 'giveup'");
     const worker = await python.worker(['--queues', 'giveup,work,work2', '--lease', '30', '--concurrency', '4', '--poll', '10']);
 
     // 1. Nine rounds bring the wait to 1 s. Then queue work, in another shard, returns a row, fewer
@@ -242,7 +242,7 @@ test.describe('python sdk: the claim', () => {
     // frees gives up again, and the waits after it start over at 10 ms (10 + 20 + 40 + 80 + 160 ms,
     // or from 20 ms when giveup's give-up came first in the filling round), not 1 s each.
     await giveUps(db, 10, more);
-    await db.query(`select ripresa_v1.enqueue('work2', 'pause', p, '{}') from (values ('{"secs": 1}'::jsonb), ('{"secs": 60}'::jsonb)) as v(p)`);
+    await db.query(`select durabo_v1.enqueue('work2', 'pause', p, '{}') from (values ('{"secs": 1}'::jsonb), ('{"secs": 60}'::jsonb)) as v(p)`);
     const filled = await callMade(db, 'the claim that fills the slots', (c) => c.queue === 'work2' && c.rows === 2);
     const after = await giveUps(db, 6, filled);
     expect(msBetween(after[0], after[5])).toBeLessThan(2_500);
@@ -259,22 +259,22 @@ test.describe('python sdk: the claim', () => {
   test('the give-up back-off is per shard: a give-up on one shard neither waits for, nor resets, another\'s', { timeout: 90_000 }, async ({ db, python }) => {
     await wrapClaimTwoQueues(db);
     const candidates = ['other', 'other2', 'other3', 'other4', 'other5', 'other6'];
-    const assigned = await db.query<{ queue: string; channel: string }>('select queue, channel from ripresa_v1.queue_channels($1)', [['giveup', ...candidates]]);
+    const assigned = await db.query<{ queue: string; channel: string }>('select queue, channel from durabo_v1.queue_channels($1)', [['giveup', ...candidates]]);
     const giveupChannel = assigned.find((a) => a.queue === 'giveup')?.channel;
     const other = assigned.find((a) => a.queue !== 'giveup' && a.channel !== giveupChannel)?.queue;
     if (other === undefined) throw new Error(`no candidate queue outside giveup's shard: ${JSON.stringify(assigned)}`);
     await db.query('create table public.giveup_once (queue text primary key)');
-    await db.query(`alter function ripresa_v1.claim(uuid, text, jsonb, int, int) rename to claim_two_queues`);
-    await db.query(`create function ripresa_v1.claim(p_worker_id uuid, p_queue text, p_capabilities jsonb, p_limit int, p_lease_ms int)
+    await db.query(`alter function durabo_v1.claim(uuid, text, jsonb, int, int) rename to claim_two_queues`);
+    await db.query(`create function durabo_v1.claim(p_worker_id uuid, p_queue text, p_capabilities jsonb, p_limit int, p_lease_ms int)
       returns table (${COLUMNS}) language plpgsql as $$
       begin
         delete from public.giveup_once as g where g.queue = p_queue;
         if found then
-          return query select * from ripresa_v1.claim_two_queues(p_worker_id, 'giveup', p_capabilities, p_limit, p_lease_ms);
+          return query select * from durabo_v1.claim_two_queues(p_worker_id, 'giveup', p_capabilities, p_limit, p_lease_ms);
           update public.claim_calls set queue = p_queue where n = (select max(n) from public.claim_calls);
           return;
         end if;
-        return query select * from ripresa_v1.claim_two_queues(p_worker_id, p_queue, p_capabilities, p_limit, p_lease_ms);
+        return query select * from durabo_v1.claim_two_queues(p_worker_id, p_queue, p_capabilities, p_limit, p_lease_ms);
       end $$`);
     const worker = await python.worker(['--queues', `giveup,${other}`, '--lease', '30', '--concurrency', '4', '--poll', '30']);
     await giveUps(db, 10); // giveup's delay is at 1 s by now

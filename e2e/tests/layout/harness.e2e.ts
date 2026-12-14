@@ -1,5 +1,5 @@
-// The harness over both places (E17, L2, round B2c item 1): the teardown check reads ripresa.tasks
-// and every history member through its ripresa_test view (e2e/support/invariants.ts, overBothPlaces),
+// The harness over both places (E17, L2, round B2c item 1): the teardown check reads durabo.tasks
+// and every history member through its durabo_test view (e2e/support/invariants.ts, overBothPlaces),
 // so a moved task corrupted in its partition, its overflow row or a twin fails the check that every
 // test's teardown runs; and the template's name covers the views' SQL, so changing the views alone
 // builds new templates (e2e/fixtures/db.ts, templateName).
@@ -14,9 +14,9 @@ import { receive, send } from "../waits/helpers.ts";
 
 test.describe('the teardown check over both places', () => {
   test('reads tasks and the history members through the test views, and nothing else', () => {
-    const sql = "select * from ripresa.tasks t join ripresa.attempts a on a.task_id = t.id, ripresa.waits w where 'ripresa.tasks'::regclass is not null and ripresa.fence_now() is not null";
+    const sql = "select * from durabo.tasks t join durabo.attempts a on a.task_id = t.id, durabo.waits w where 'durabo.tasks'::regclass is not null and durabo.fence_now() is not null";
     expect(overBothPlaces(sql, ['tasks', 'attempts', 'checkpoints'])).toBe(
-      "select * from ripresa_test.tasks t join ripresa_test.attempts a on a.task_id = t.id, ripresa.waits w where 'ripresa_test.tasks'::regclass is not null and ripresa.fence_now() is not null",
+      "select * from durabo_test.tasks t join durabo_test.attempts a on a.task_id = t.id, durabo.waits w where 'durabo_test.tasks'::regclass is not null and durabo.fence_now() is not null",
     );
     expect(overBothPlaces(sql, [])).toBe(sql);
   });
@@ -28,7 +28,7 @@ test.describe('the teardown check over both places', () => {
     const a = await running(e, 1);
     expect(await e.complete(a.lease, { ok: 1 })).toBe('ok');
     expect((await place(e, a.id)).place).toBe('bucket');
-    await e.query("update ripresa.history_buckets set state = 'closing' where state = 'open'");
+    await e.query("update durabo.history_buckets set state = 'closing' where state = 'open'");
     const b = await running(e, 0);
     expect(await e.complete(b.lease, { ok: 2 })).toBe('ok');
     expect((await place(e, b.id)).place).toBe('overflow');
@@ -36,7 +36,7 @@ test.describe('the teardown check over both places', () => {
     try {
       const check = async () => (await checkInvariants(client, INVARIANTS, { ...teardownCheckOptions(), only: ['I9'] })).results[0];
       expect((await check())?.status).toBe('holds');
-      for (const [table, id] of [['ripresa.finished', a.id], ['ripresa.finished_overflow', b.id]] as const) {
+      for (const [table, id] of [['durabo.finished', a.id], ['durabo.finished_overflow', b.id]] as const) {
         await e.query(`update ${table} set expire_at = finished_at - interval '1 millisecond' where id = $1`, [id]);
         const r = await check();
         expect(r?.status).toBe('violated');
@@ -65,17 +65,17 @@ test.describe('the teardown check over both places', () => {
       expect((await check('I2'))?.status).toBe('holds');
       expect((await check('I5'))?.status).toBe('holds');
       // A checkpoint of no attempt: its epoch names none.
-      await e.query('update ripresa.finished_checkpoints set epoch = epoch + 100 where task_id = $1 and seq = 0', [id]);
+      await e.query('update durabo.finished_checkpoints set epoch = epoch + 100 where task_id = $1 and seq = 0', [id]);
       const orphan = await check('I2');
       expect(orphan?.status).toBe('violated');
       expect(orphan?.rows.map((row) => [row.task_id, row.seq])).toEqual([[id, 0]]);
-      await e.query('update ripresa.finished_checkpoints set epoch = epoch - 100 where task_id = $1 and seq = 0', [id]);
+      await e.query('update durabo.finished_checkpoints set epoch = epoch - 100 where task_id = $1 and seq = 0', [id]);
       // The task's epoch with no attempt of it in the twin.
-      await e.query('update ripresa.finished_attempts set epoch = epoch + 1 where task_id = $1', [id]);
+      await e.query('update durabo.finished_attempts set epoch = epoch + 1 where task_id = $1', [id]);
       const lost = await check('I5');
       expect(lost?.status).toBe('violated');
       expect(lost?.rows.map((row) => row.task_id)).toContain(id);
-      await e.query('update ripresa.finished_attempts set epoch = epoch - 1 where task_id = $1', [id]);
+      await e.query('update durabo.finished_attempts set epoch = epoch - 1 where task_id = $1', [id]);
       expect((await check('I2'))?.status).toBe('holds');
       expect((await check('I5'))?.status).toBe('holds');
     } finally {
@@ -106,11 +106,11 @@ test.describe('the teardown check over both places', () => {
     await e.advance(2_000);
     await e.tick(60_000);
     expect(await place(e, id)).toMatchObject({ place: 'bucket', state: 'cancelled' });
-    expect((await e.one<{ s: string }>('select ripresa_v1.resume($1) as s', [id])).s).toBe('resumed');
+    expect((await e.one<{ s: string }>('select durabo_v1.resume($1) as s', [id])).s).toBe('resumed');
     for (let i = 0; i < 3; i++) await reap();
     expect(await e.cancel(id)).toBe('cancelled');
     expect(await place(e, id)).toMatchObject({ place: 'bucket', state: 'cancelled' });
-    expect(await e.one('select failures, losses, reset_epoch, epoch from ripresa.finished where id = $1', [id]))
+    expect(await e.one('select failures, losses, reset_epoch, epoch from durabo.finished where id = $1', [id]))
       .toEqual({ failures: 0, losses: 3, reset_epoch: '1', epoch: '4' });
     const client = await db.pool.connect();
     try {
@@ -118,12 +118,12 @@ test.describe('the teardown check over both places', () => {
       expect((await check())?.status).toBe('holds');
       // Negative controls: one charge too few, or too many, is still a violation.
       for (const losses of [2, 4]) {
-        await e.query('update ripresa.finished set losses = $2 where id = $1', [id, losses]);
+        await e.query('update durabo.finished set losses = $2 where id = $1', [id, losses]);
         const r = await check();
         expect(r?.status).toBe('violated');
         expect(r?.rows.map((row) => row.task_id)).toContain(id);
       }
-      await e.query('update ripresa.finished set losses = 3 where id = $1', [id]);
+      await e.query('update durabo.finished set losses = 3 where id = $1', [id]);
       expect((await check())?.status).toBe('holds');
     } finally {
       client.release();
@@ -149,8 +149,8 @@ test.describe('the teardown check over both places', () => {
       expect(lease).toMatchObject({ task_id: id, epoch: String(epoch) });
       if (epoch === ATTEMPTS) {
         await e.query(
-          `insert into ripresa.checkpoints (task_id, seq, kind, name, value, epoch, created_at)
-           select $1, g, 'step', 's', '{"outcome": "value", "value": 1}', $2, ripresa.now() from generate_series(0, 489) as g`,
+          `insert into durabo.checkpoints (task_id, seq, kind, name, value, epoch, created_at)
+           select $1, g, 'step', 's', '{"outcome": "value", "value": 1}', $2, durabo.now() from generate_series(0, 489) as g`,
           [id, epoch],
         );
       }
@@ -161,9 +161,9 @@ test.describe('the teardown check over both places', () => {
     expect((await e.tick(60_000)).report.retention).toMatchObject({ fence_published: true, deleted: 0 });
     await settlePublished(db, e);
     expect((await e.tick(60_000)).report.retention).toMatchObject({ deleted: 0, history: 495, errors: 0 });
-    expect(await e.one('select count(*)::int as checkpoints, (select count(*)::int from ripresa_test.attempts where task_id = $1) as attempts from ripresa_test.checkpoints where task_id = $1', [id]))
+    expect(await e.one('select count(*)::int as checkpoints, (select count(*)::int from durabo_test.attempts where task_id = $1) as attempts from durabo_test.checkpoints where task_id = $1', [id]))
       .toEqual({ checkpoints: 0, attempts: ATTEMPTS - 5 });
-    expect((await e.one<{ t: { state: string; deleting: boolean } }>('select ripresa_v1.task_detail($1) as t', [id])).t)
+    expect((await e.one<{ t: { state: string; deleting: boolean } }>('select durabo_v1.task_detail($1) as t', [id])).t)
       .toMatchObject({ state: 'failed', deleting: true });
     const client = await db.pool.connect();
     try {
@@ -171,11 +171,11 @@ test.describe('the teardown check over both places', () => {
       const report = await checkInvariants(client, INVARIANTS, teardownCheckOptions());
       expect(report.results.filter((r) => r.status !== 'holds' && r.status !== 'skipped').map((r) => [r.id, r.status, r.rows])).toEqual([]);
       // Negative control: the same attempts on a task not marked are a violation.
-      await e.query('update ripresa.finished_overflow set deleting = false where id = $1', [id]);
+      await e.query('update durabo.finished_overflow set deleting = false where id = $1', [id]);
       const r = (await checkInvariants(client, INVARIANTS, { ...teardownCheckOptions(), only: ['I5'] })).results[0];
       expect(r?.status).toBe('violated');
       expect(r?.rows.map((row) => row.task_id)).toContain(id);
-      await e.query('update ripresa.finished_overflow set deleting = true where id = $1', [id]);
+      await e.query('update durabo.finished_overflow set deleting = true where id = $1', [id]);
     } finally {
       client.release();
     }
@@ -194,8 +194,8 @@ test.describe('the teardown check over both places', () => {
     const c2 = await e.claimOne('q');
     expect(await receive(e, c2, 0, 'approval', 'decision')).toMatchObject({ status: 'exists' });
     await e.query(
-      `insert into ripresa.checkpoints (task_id, seq, kind, name, value, epoch, created_at)
-       select $1, g, 'step', 's', '{"outcome": "value", "value": 1}', 2, ripresa.now() from generate_series(1, 494) as g`,
+      `insert into durabo.checkpoints (task_id, seq, kind, name, value, epoch, created_at)
+       select $1, g, 'step', 's', '{"outcome": "value", "value": 1}', 2, durabo.now() from generate_series(1, 494) as g`,
       [id],
     );
     expect(await e.complete(c2, 'done')).toBe('ok');
@@ -203,19 +203,19 @@ test.describe('the teardown check over both places', () => {
     expect((await e.tick(60_000)).report.retention).toMatchObject({ fence_published: true, deleted: 0 });
     await settlePublished(db, e);
     expect((await e.tick(60_000)).report.retention).toMatchObject({ deleted: 0, history: 495, errors: 0 });
-    expect(await e.query('select epoch, outcome from ripresa_test.attempts where task_id = $1 order by epoch', [id]))
+    expect(await e.query('select epoch, outcome from durabo_test.attempts where task_id = $1 order by epoch', [id]))
       .toEqual([{ epoch: '1', outcome: 'waiting' }, { epoch: '2', outcome: 'succeeded' }]);
-    expect(await e.query('select seq from ripresa_test.checkpoints where task_id = $1', [id])).toEqual([]);
-    expect((await e.one<{ t: { deleting: boolean } }>('select ripresa_v1.task_detail($1) as t', [id])).t.deleting).toBe(true);
+    expect(await e.query('select seq from durabo_test.checkpoints where task_id = $1', [id])).toEqual([]);
+    expect((await e.one<{ t: { deleting: boolean } }>('select durabo_v1.task_detail($1) as t', [id])).t.deleting).toBe(true);
     const client = await db.pool.connect();
     try {
       const report = await checkInvariants(client, INVARIANTS, teardownCheckOptions());
       expect(report.results.filter((r) => r.status !== 'holds' && r.status !== 'skipped').map((r) => [r.id, r.status, r.rows])).toEqual([]);
-      await e.query('update ripresa.finished_overflow set deleting = false where id = $1', [id]);
+      await e.query('update durabo.finished_overflow set deleting = false where id = $1', [id]);
       const r = (await checkInvariants(client, INVARIANTS, { ...teardownCheckOptions(), only: ['I3'] })).results[0];
       expect(r?.status).toBe('violated');
       expect(r?.rows.map((row) => row.task_id)).toContain(id);
-      await e.query('update ripresa.finished_overflow set deleting = true where id = $1', [id]);
+      await e.query('update durabo.finished_overflow set deleting = true where id = $1', [id]);
     } finally {
       client.release();
     }
@@ -225,6 +225,6 @@ test.describe('the teardown check over both places', () => {
     const sql = engineSql();
     expect(templateName(sql)).toBe(templateName(sql, TEST_VIEWS));
     expect(templateName(sql, `${TEST_VIEWS}\n-- changed`)).not.toBe(templateName(sql));
-    expect(templateName(sql)).not.toBe(`ripresa_tpl_${sql.hash}`);
+    expect(templateName(sql)).not.toBe(`durabo_tpl_${sql.hash}`);
   });
 });

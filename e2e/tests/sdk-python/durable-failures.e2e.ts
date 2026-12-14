@@ -17,15 +17,15 @@ const WORKER = ['--queues', 'faults', '--lease', '10', '--concurrency', '2', '--
 const SPENT = "so this attempt can make no durable call after it: the handler can return or raise, and a retry of the task replays that call";
 
 function checkpoints(db: TestDb, id: string): Promise<{ seq: number; kind: string; name: string; value: unknown }[]> {
-  return db.query('select seq, kind, name, value from ripresa_v1.checkpoints($1) order by seq', [id]);
+  return db.query('select seq, kind, name, value from durabo_v1.checkpoints($1) order by seq', [id]);
 }
 
 /** Runs the task's lease out in the database, so the next attempt needn't wait for it. */
 async function expireLease(db: TestDb, id: string): Promise<void> {
   const expire = await db.session();
   await expire.query('begin');
-  await expire.query('select 1 from ripresa.tasks where id = $1 for no key update', [id]);
-  await expire.query("update ripresa.leases set expires_at = clock_timestamp() - interval '1 second' where task_id = $1", [id]);
+  await expire.query('select 1 from durabo.tasks where id = $1 for no key update', [id]);
+  await expire.query("update durabo.leases set expires_at = clock_timestamp() - interval '1 second' where task_id = $1", [id]);
   await expire.query('commit');
 }
 
@@ -75,18 +75,18 @@ test.describe('python sdk: durable calls whose engine call fails', () => {
       expect(severity).toBe(lang === 'C' ? 'ERROR' : 'FEHLER');
       await db.query('create sequence public.charge_records'); // a raise rolls back writes, never nextval
       const sig = await db.one<{ args: string; result: string }>(
-        "select pg_get_function_identity_arguments(p.oid) as args, pg_get_function_result(p.oid) as result from pg_proc p where p.oid = 'ripresa_v1.put_checkpoint'::regproc",
+        "select pg_get_function_identity_arguments(p.oid) as args, pg_get_function_result(p.oid) as result from pg_proc p where p.oid = 'durabo_v1.put_checkpoint'::regproc",
       );
       const names = sig.args.split(',').map((a) => a.trim().split(' ')[0]);
-      await db.query(`alter function ripresa_v1.put_checkpoint(${sig.args}) rename to put_checkpoint_unfailed`);
+      await db.query(`alter function durabo_v1.put_checkpoint(${sig.args}) rename to put_checkpoint_unfailed`);
       await db.query(
-        `create function ripresa_v1.put_checkpoint(${sig.args}) returns ${sig.result}
-         language plpgsql security definer set search_path = pg_catalog, ripresa, pg_temp as $$
+        `create function durabo_v1.put_checkpoint(${sig.args}) returns ${sig.result}
+         language plpgsql security definer set search_path = pg_catalog, durabo, pg_temp as $$
          begin
            if ${names[5]} = 'charge' and nextval('public.charge_records') = 1 then
              raise exception 'the test fails this record' using errcode = 'XX000';
            end if;
-           return query select * from ripresa_v1.put_checkpoint_unfailed(${names.join(', ')});
+           return query select * from durabo_v1.put_checkpoint_unfailed(${names.join(', ')});
          end $$`,
       );
       const worker = await python.worker(WORKER);
@@ -161,7 +161,7 @@ test.describe('python sdk: durable calls whose engine call fails', () => {
       expect(first?.epoch).toBe(1);
       expect(first?.seen.charge).toBe('QueryCanceled');
       expect(first?.seen.after).toMatch(
-        new RegExp(`^RipresaError: task ${id}: step 'charge' at seq 0: put_checkpoint failed \\(QueryCanceled: .*SQLSTATE 57014.*\\), leaving no record, ${escaped(SPENT)}$`),
+        new RegExp(`^DuraboError: task ${id}: step 'charge' at seq 0: put_checkpoint failed \\(QueryCanceled: .*SQLSTATE 57014.*\\), leaving no record, ${escaped(SPENT)}$`),
       );
       // The second step's function never ran in the first attempt: its call failed at once.
       expect(await fxSummary(fx, id)).toEqual({ 'charge/ran@1': 1, 'charge/ran@2': 1, 'after/ran@2': 1 });
@@ -181,7 +181,7 @@ test.describe('python sdk: durable calls whose engine call fails', () => {
     const [first, second] = reports(worker.output('out'), id);
     expect(first).toMatchObject({ epoch: 1, seen: { charge: 'QueryCanceled', slow: 'slow' } });
     expect(first?.seen.pending).toMatch(
-      new RegExp(`^RipresaError: task ${id}: step 'charge' at seq 2: put_checkpoint failed \\(QueryCanceled: .*SQLSTATE 57014.*\\), leaving no record, ${escaped(SPENT)}$`),
+      new RegExp(`^DuraboError: task ${id}: step 'charge' at seq 2: put_checkpoint failed \\(QueryCanceled: .*SQLSTATE 57014.*\\), leaving no record, ${escaped(SPENT)}$`),
     );
     expect(second).toEqual({ report: id, epoch: 2, seen: { slow: 'slow', pending: 1 } });
     expect(await taskRow(db, id)).toMatchObject({ result: { slow: 'slow', pending: 1 }, epoch: '2' });
@@ -202,7 +202,7 @@ test.describe('python sdk: durable calls whose engine call fails', () => {
     const [first] = reports(worker.output('out'), id);
     expect(first).toMatchObject({ epoch: 1, seen: { charge: 'TimeoutError', replied: true } });
     expect(first?.seen.after).toMatch(
-      new RegExp(`^RipresaError: task ${id}: step 'charge' at seq 0: the handler's own code cancelled it while its record was written, ${escaped(SPENT)}$`),
+      new RegExp(`^DuraboError: task ${id}: step 'charge' at seq 0: the handler's own code cancelled it while its record was written, ${escaped(SPENT)}$`),
     );
     expect(await fxSummary(fx, id)).toEqual({ 'charge/ran@1': 1, 'after/ran@2': 1 });
     expect((await checkpoints(db, id)).map((c) => [c.name, c.value])).toEqual([['charge', { ok: 42 }], ['after', { ok: 'ran' }]]);
@@ -220,7 +220,7 @@ test.describe('python sdk: durable calls whose engine call fails', () => {
     const [first] = reports(worker.output('out'), id);
     expect(first).toMatchObject({ epoch: 1, seen: { slow: 'TimeoutError' } });
     expect(first?.seen.after).toMatch(
-      new RegExp(`^RipresaError: task ${id}: step 'slow' at seq 0: the handler's own code cancelled it while its function ran, ${escaped(SPENT)}$`),
+      new RegExp(`^DuraboError: task ${id}: step 'slow' at seq 0: the handler's own code cancelled it while its function ran, ${escaped(SPENT)}$`),
     );
     expect(await fxSummary(fx, id)).toEqual({ 'slow/ran@1': 1, 'slow/ran@2': 1, 'after/ran@2': 1 });
     expect((await checkpoints(db, id)).map((c) => [c.name, c.value])).toEqual([['slow', { ok: 'slow' }], ['after', { ok: 'ran' }]]);
@@ -234,7 +234,7 @@ test.describe('python sdk: durable calls whose engine call fails', () => {
     const [second] = reports(worker.output('out'), id);
     expect(second).toMatchObject({ epoch: 2, seen: { b: 'TimeoutError' } });
     expect(second?.seen.after).toMatch(
-      new RegExp(`^RipresaError: task ${id}: step 'b' at seq 1: the handler's own code cancelled it while it read the history, ${escaped(SPENT)}$`),
+      new RegExp(`^DuraboError: task ${id}: step 'b' at seq 1: the handler's own code cancelled it while it read the history, ${escaped(SPENT)}$`),
     );
     expect(await fxSummary(fx, id)).toEqual({ 'b/ran@1': 1, 'after/ran@3': 1 });
     expect((await checkpoints(db, id)).map((c) => [c.name, c.value])).toEqual([['a', { ok: 1 }], ['b', { ok: 'charged' }], ['after', { ok: 'ran' }]]);
@@ -271,7 +271,7 @@ test.describe('python sdk: durable calls whose engine call fails', () => {
     const [first] = reports(worker.output('out'), id);
     expect(first).toMatchObject({ epoch: 1, seen: { debit: 'TimeoutError' } });
     expect(first?.seen.after).toMatch(
-      new RegExp(`^RipresaError: task ${id}: transaction 'debit' at seq 0: the handler's own code cancelled it while its record was written, ${escaped(SPENT)}$`),
+      new RegExp(`^DuraboError: task ${id}: transaction 'debit' at seq 0: the handler's own code cancelled it while its record was written, ${escaped(SPENT)}$`),
     );
     expect((await checkpoints(db, id)).map((c) => [c.kind, c.name, c.value])).toEqual([
       ['transaction', 'debit', { ok: { debited: 1 } }],

@@ -4,14 +4,14 @@ from __future__ import annotations
 
 from typing import Any
 
-import ripresa
+import durabo
 
-app = ripresa.App()
+app = durabo.App()
 charged: list[str] = []
 
 
 @app.task("sample_order", queue="sample")
-async def sample_order(ctx: ripresa.Context, order: dict[str, Any]) -> dict[str, Any]:
+async def sample_order(ctx: durabo.Context, order: dict[str, Any]) -> dict[str, Any]:
     def charge() -> str:
         charged.append(order["id"])
         return f"receipt-{order['id']}"

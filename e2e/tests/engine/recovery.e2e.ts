@@ -2,7 +2,7 @@
 // Counters): a lost lease is charged to `losses`, against `max_losses` (snapshotted at enqueue from
 // the queue's `default_max_losses`), never to `failures`; it retries after the recovery backoff,
 // whatever the handler's retry policy; exhausting the budget quarantines the task. Virtual time
-// (ripresa.fake_now) throughout.
+// (durabo.fake_now) throughout.
 
 import { expect, test } from '../../fixtures/index.ts';
 import { type Claimed, Engine, sqlError, WORKER_A, WORKER_B } from './helpers.ts';
@@ -23,13 +23,13 @@ async function counters(e: Engine, id: string): Promise<Counters> {
   return e.one<Counters>(
     `select state, failures, losses, max_losses, reset_epoch, entered_by, finished_at, expire_at,
             error ->> 'type' as error_type
-       from ripresa_test.tasks where id = $1`,
+       from durabo_test.tasks where id = $1`,
     [id],
   );
 }
 
 async function continueAsNew(e: Engine, c: Claimed): Promise<string> {
-  const sql = 'select status from ripresa_v1.continue_as_new($1, $2, $3, $4, $5)';
+  const sql = 'select status from durabo_v1.continue_as_new($1, $2, $3, $4, $5)';
   return (await e.one<{ status: string }>(sql, [c.task_id, c.epoch, c.lease_token, JSON.stringify({ next: true }), '{}'])).status;
 }
 
@@ -140,11 +140,11 @@ test.describe('the recovery budget', () => {
     expect(await counters(e, id)).toMatchObject({ state: 'quarantined', failures: 1, losses: 1, reset_epoch: '0' });
     expect((await e.attempts(id)).map((a) => a.outcome)).toEqual(['failed', 'lost']);
 
-    expect((await e.one<{ s: string }>('select ripresa_v1.resume($1) as s', [id])).s).toBe('resumed');
+    expect((await e.one<{ s: string }>('select durabo_v1.resume($1) as s', [id])).s).toBe('resumed');
     expect(await counters(e, id)).toMatchObject({ state: 'ready', failures: 0, losses: 0, reset_epoch: '2' });
     expect(await e.task(id)).toMatchObject({ epoch: '2' });
     const audit = await e.one<{ details: Record<string, unknown> }>(
-      `select details from ripresa.audit where task_id = $1 and action = 'resume'`,
+      `select details from durabo.audit where task_id = $1 and action = 'resume'`,
       [id],
     );
     expect(audit.details).toMatchObject({ from: 'quarantined', failures: 1, losses: 1, epoch: 2 });
@@ -173,7 +173,7 @@ test.describe('the recovery budget', () => {
     const last = await e.claimOne();
     expect(await e.fail(last, undefined, false)).toMatchObject({ status: 'failed' });
     await e.putQueue('q', { default_max_losses: 7 });
-    const rerun = await e.one<{ status: string; task_id: string }>('select * from ripresa_v1.rerun($1)', [id]);
+    const rerun = await e.one<{ status: string; task_id: string }>('select * from durabo_v1.rerun($1)', [id]);
     expect(rerun.status).toBe('rerun');
     expect(await counters(e, rerun.task_id)).toMatchObject({
       state: 'ready',
@@ -196,9 +196,9 @@ test.describe('the recovery budget', () => {
     const id = await e.enqueue('q', 'job', {});
     await e.putQueue('q', { default_max_losses: 2 });
     expect(await e.task(id)).toMatchObject({ losses: 0, max_losses: 1000 });
-    expect(await e.one('select default_max_losses from ripresa_v1.queue($1)', ['q'])).toEqual({ default_max_losses: 2 });
+    expect(await e.one('select default_max_losses from durabo_v1.queue($1)', ['q'])).toEqual({ default_max_losses: 2 });
     const audited = await e.one<{ n: number }>(
-      `select count(*)::int as n from ripresa.audit
+      `select count(*)::int as n from durabo.audit
         where action = 'put_queue' and details -> 'changes' -> 'default_max_losses' = '{"from": 1000, "to": 2}'::jsonb`,
     );
     expect(audited).toEqual({ n: 1 });
@@ -215,7 +215,7 @@ test.describe('the recovery budget', () => {
     await e.advance(300_000);
     expect((await e.tick()).report.running).toMatchObject({ reaped: 40, errors: 0, quarantined: 0 });
     const after = await e.query<{ state: string; failures: number; losses: number; n: string }>(
-      'select state, failures, losses, count(*) as n from ripresa.tasks group by state, failures, losses',
+      'select state, failures, losses, count(*) as n from durabo.tasks group by state, failures, losses',
     );
     expect(after).toEqual([{ state: 'ready', failures: 0, losses: 1, n: '40' }]);
 
@@ -224,7 +224,7 @@ test.describe('the recovery budget', () => {
     expect(claimed).toHaveLength(40);
     for (const c of claimed) expect(await e.complete(c, 'done')).toBe('ok');
     // Finished tasks have moved (E17's history layout): read over both places.
-    const done = await e.query<{ state: string; n: string }>('select state, count(*) as n from ripresa_test.tasks group by state');
+    const done = await e.query<{ state: string; n: string }>('select state, count(*) as n from durabo_test.tasks group by state');
     expect(done).toEqual([{ state: 'succeeded', n: '40' }]);
     expect((await e.attempts(ids[0] as string)).map((a) => a.outcome)).toEqual(['lost', 'succeeded']);
   });

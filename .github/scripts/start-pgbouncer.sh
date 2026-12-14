@@ -4,7 +4,7 @@
 # when it's missing, and runs it as the current user. Every database name is passed through, so the
 # e2e suite can create a database per test. Config and log: $RUNNER_TEMP/pgbouncer; stop it with
 # `kill "$(cat <dir>/pgbouncer.pid)"`.
-# To run it on a machine of your own (then point RIPRESA_TEST_POOLER_URL at it; e2e/README.md):
+# To run it on a machine of your own (then point DURABO_TEST_POOLER_URL at it; e2e/README.md):
 #   PGBOUNCER_BIN       the pgbouncer executable, used instead of looking for one or installing it
 #   PGBOUNCER_PORT      the listen port (6432)
 #   PGBOUNCER_DIR       the config, log and pid directory ($RUNNER_TEMP/pgbouncer, else /tmp/pgbouncer)
@@ -15,8 +15,8 @@
 set -euo pipefail
 
 pg_port=${1:-5432}
-user=${2:-ripresa}
-password=${3:-ripresa}
+user=${2:-durabo}
+password=${3:-durabo}
 port=${PGBOUNCER_PORT:-6432}
 dir=${PGBOUNCER_DIR:-${RUNNER_TEMP:-/tmp}/pgbouncer}
 mkdir -p "$dir"

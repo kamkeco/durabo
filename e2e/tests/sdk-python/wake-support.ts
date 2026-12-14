@@ -27,7 +27,7 @@ export async function onShards(db: TestDb, count: number): Promise<{ queue: stri
   return picked;
 }
 
-const LISTENING = /ripresa\.listener: listening for wake-ups on \S+, backend pid (\d+)/;
+const LISTENING = /durabo\.listener: listening for wake-ups on \S+, backend pid (\d+)/;
 
 /** The listener backend's PID, from the worker's latest "listening" line (after `after`). */
 export async function listenerPid(worker: ManagedProcess, after = 0): Promise<number> {
@@ -49,7 +49,7 @@ export function sessions(worker: ManagedProcess): number {
 /** The wake keys a backend holds, as "arm <s>" or "cover <s>". */
 export async function keys(db: TestDb, pid: number): Promise<string[]> {
   const rows = await db.query<{ objid: number; mode: string }>(
-    "select objid::int as objid, mode from pg_locks where locktype = 'advisory' and pid = $1 and classid = ripresa.lock_space()::oid and granted order by objid",
+    "select objid::int as objid, mode from pg_locks where locktype = 'advisory' and pid = $1 and classid = durabo.lock_space()::oid and granted order by objid",
     [pid],
   );
   return rows.map((r) => (r.objid >= 1100 ? `cover ${r.objid - 1100}` : `arm ${r.objid - 1000}`));
@@ -73,20 +73,20 @@ export async function wokenIn(db: TestDb, fx: Parameters<typeof waitForEffect>[0
  */
 export async function failHandovers(db: TestDb, errcode = '53200'): Promise<() => Promise<void>> {
   if (!/^[0-9A-Z]{5}$/.test(errcode)) throw new Error(`not an SQLSTATE: ${errcode}`);
-  await db.query('alter function ripresa.notify_enabled(text, text) rename to notify_enabled_real');
+  await db.query('alter function durabo.notify_enabled(text, text) rename to notify_enabled_real');
   await db.query(
-    `create function ripresa.notify_enabled(p_queue text, p_kind text) returns boolean language plpgsql as $$
+    `create function durabo.notify_enabled(p_queue text, p_kind text) returns boolean language plpgsql as $$
      begin
        if p_queue is null then raise exception 'out of shared memory' using errcode = '${errcode}'; end if;
-       return ripresa.notify_enabled_real(p_queue, p_kind);
+       return durabo.notify_enabled_real(p_queue, p_kind);
      end $$`,
   );
   let restored = false;
   return async () => {
     if (restored) return;
     restored = true;
-    await db.query('drop function ripresa.notify_enabled(text, text)');
-    await db.query('alter function ripresa.notify_enabled_real(text, text) rename to notify_enabled');
+    await db.query('drop function durabo.notify_enabled(text, text)');
+    await db.query('alter function durabo.notify_enabled_real(text, text) rename to notify_enabled');
   };
 }
 
@@ -110,16 +110,16 @@ const RELEASE_OUT = [20261101, 13] as const;
  * none, run as the engine's do and record nothing.
  */
 export async function holdReleaseBesideClaim(db: TestDb, queue: string): Promise<void> {
-  const ready = `exists (select 1 from ripresa.tasks t where t.queue = ${quoteLiteral(queue)} and t.state = 'ready')`;
+  const ready = `exists (select 1 from durabo.tasks t where t.queue = ${quoteLiteral(queue)} and t.state = 'ready')`;
   const out = `exists (select 1 from pg_catalog.pg_locks l where l.locktype = 'advisory' and l.granted
     and l.database = (select d.oid from pg_catalog.pg_database d where d.datname = current_database())
     and l.classid = ${RELEASE_OUT[0]} and l.objid = ${RELEASE_OUT[1]} and l.objsubid = 2)`;
   await db.query('create table public.release_seen (claimed boolean not null, answered timestamptz not null)');
   await db.query('create table public.claim_seen (saw_release boolean not null, at timestamptz not null)');
-  await db.query('alter function ripresa_v1.wake_release(text[], text[]) rename to wake_release_real');
+  await db.query('alter function durabo_v1.wake_release(text[], text[]) rename to wake_release_real');
   await db.query(
-    `create function ripresa_v1.wake_release(p_armed text[], p_covered text[]) returns setof text
-     language plpgsql volatile security definer set search_path = pg_catalog, ripresa, pg_temp as $$
+    `create function durabo_v1.wake_release(p_armed text[], p_covered text[]) returns setof text
+     language plpgsql volatile security definer set search_path = pg_catalog, durabo, pg_temp as $$
      declare
        ready boolean;
        waited boolean;
@@ -132,21 +132,21 @@ export async function holdReleaseBesideClaim(db: TestDb, queue: string): Promise
          perform pg_sleep(0.02);
          ready := ${ready};
        end loop;
-       return query select * from ripresa_v1.wake_release_real(p_armed, p_covered);
+       return query select * from durabo_v1.wake_release_real(p_armed, p_covered);
        if waited then
          insert into public.release_seen values (not ready, clock_timestamp());
        end if;
      end $$`,
   );
-  await db.query('alter function ripresa_v1.claim(uuid, text, jsonb, int, int) rename to claim_real');
+  await db.query('alter function durabo_v1.claim(uuid, text, jsonb, int, int) rename to claim_real');
   await db.query(
-    `create function ripresa_v1.claim(p_worker_id uuid, p_queue text, p_capabilities jsonb, p_limit int, p_lease_ms int)
+    `create function durabo_v1.claim(p_worker_id uuid, p_queue text, p_capabilities jsonb, p_limit int, p_lease_ms int)
      returns table (
        task_id uuid, epoch bigint, lease_token uuid, lease_expires_at timestamptz, queue text,
        task text, handler_version int, payload jsonb, headers jsonb, failures int, max_attempts int,
        enqueued_at timestamptz, parent_id uuid, root_id uuid, deadline_at timestamptz, now timestamptz,
        more boolean, run int)
-     language plpgsql volatile security definer set search_path = pg_catalog, ripresa, pg_temp as $$
+     language plpgsql volatile security definer set search_path = pg_catalog, durabo, pg_temp as $$
      #variable_conflict use_column
      declare
        saw boolean := false;
@@ -159,7 +159,7 @@ export async function holdReleaseBesideClaim(db: TestDb, queue: string): Promise
          end loop;
          insert into public.claim_seen values (saw, clock_timestamp());
        end if;
-       return query select * from ripresa_v1.claim_real(p_worker_id, p_queue, p_capabilities, p_limit, p_lease_ms);
+       return query select * from durabo_v1.claim_real(p_worker_id, p_queue, p_capabilities, p_limit, p_lease_ms);
      end $$`,
   );
 }
@@ -184,7 +184,7 @@ export async function withWorkerRoles<T>(db: TestDb, suffixes: readonly string[]
       url.password = 'secret';
       urls[suffix] = url.toString();
     }
-    await db.query('select * from ripresa_v1.configure_grants($1)', [JSON.stringify({ worker: Object.values(roles) })]);
+    await db.query('select * from durabo_v1.configure_grants($1)', [JSON.stringify({ worker: Object.values(roles) })]);
     return fn(urls);
   });
 }
@@ -197,12 +197,12 @@ export async function cpuSeconds(worker: ManagedProcess): Promise<number> {
   return Number(line.match[1]);
 }
 
-/** Renames every overload of `ripresa_v1.<from>` to `<to>`, so calls to `<from>` fail with 42883. */
+/** Renames every overload of `durabo_v1.<from>` to `<to>`, so calls to `<from>` fail with 42883. */
 export async function renameFunction(db: TestDb, from: string, to: string): Promise<void> {
   await db.query(
     `do $$ declare r regprocedure; begin
        for r in select p.oid::regprocedure from pg_proc p join pg_namespace n on n.oid = p.pronamespace
-                where n.nspname = 'ripresa_v1' and p.proname = '${from}' loop
+                where n.nspname = 'durabo_v1' and p.proname = '${from}' loop
          execute format('alter function %s rename to ${to}', r);
        end loop;
      end $$`,

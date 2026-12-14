@@ -70,11 +70,11 @@ test.describe('repeated calls', () => {
     const e = await Engine.open(db);
     // The JSON goes as text, as an SDK's codec writes it: 1.0, 1.00e1 and -0.0 keep a scale in
     // jsonb's rendering, yet equal 1, 10 and 0 as jsonb.
-    const complete = 'select ripresa_v1.complete($1, $2, $3, $4::jsonb) as s';
-    const fail = 'select status as s, retry_at from ripresa_v1.fail($1, $2, $3, $4::jsonb, $5)';
-    const quarantine = 'select ripresa_v1.quarantine($1, $2, $3, $4::jsonb) as s';
-    const release = 'select ripresa_v1.release($1, $2, $3) as s';
-    const sleep = 'select status as s, wake_at from ripresa_v1.sleep($1, $2, $3, 0, $4, $5::timestamptz, null)';
+    const complete = 'select durabo_v1.complete($1, $2, $3, $4::jsonb) as s';
+    const fail = 'select status as s, retry_at from durabo_v1.fail($1, $2, $3, $4::jsonb, $5)';
+    const quarantine = 'select durabo_v1.quarantine($1, $2, $3, $4::jsonb) as s';
+    const release = 'select durabo_v1.release($1, $2, $3) as s';
+    const sleep = 'select status as s, wake_at from durabo_v1.sleep($1, $2, $3, 0, $4, $5::timestamptz, null)';
     const big = (fill: string) => JSON.stringify({ list: Array(80_000).fill(fill), n: 1.5 });
     // [operation, its SQL, the first call's arguments after the lease, equal repeats, unequal calls]
     const cases: [string, string, unknown[], unknown[][], unknown[][]][] = [
@@ -166,7 +166,7 @@ test.describe('repeated calls', () => {
     expect((await e.tick()).report.running).toMatchObject({ reaped: 1 });
     expect(await e.fail(a)).toEqual({ status: 'lease_lost', retry_at: null });
     expect(await e.complete(a, null)).toBe('lease_lost');
-    const attempts = await e.query('select lease_token, operation, request_hash, response_status from ripresa.attempts');
+    const attempts = await e.query('select lease_token, operation, request_hash, response_status from durabo.attempts');
     expect(attempts).toEqual([{ lease_token: null, operation: null, request_hash: null, response_status: null }]);
   });
 });

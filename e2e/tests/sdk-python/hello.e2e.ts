@@ -1,5 +1,5 @@
 // hello first on every connection (core contract, section 6, item 1; Astra's audit, PYA-B1). The
-// test's database wraps ripresa_v1.hello: each call is logged with its backend's pid and the client it
+// test's database wraps durabo_v1.hello: each call is logged with its backend's pid and the client it
 // names, and raises RP002 while public.hello_refuse holds a row. Before the fix the Python SDK called
 // hello nowhere: producers enqueued, a worker ran tasks and committed transactional steps against an
 // engine that refused its protocol.
@@ -15,15 +15,15 @@ async function wrapHello(db: TestDb): Promise<void> {
   await db.query('create table public.hello_log (pid int not null, client jsonb, at timestamptz not null default clock_timestamp())');
   await db.query('create table public.hello_refuse (why text, application text)');
   await db.query('create table public.tx_ledger (task_id uuid not null, epoch bigint not null, n int not null)');
-  await db.query('alter function ripresa_v1.hello(int, jsonb) rename to hello_real');
-  await db.query(`create function ripresa_v1.hello(p_protocol int, p_client jsonb default '{}')
+  await db.query('alter function durabo_v1.hello(int, jsonb) rename to hello_real');
+  await db.query(`create function durabo_v1.hello(p_protocol int, p_client jsonb default '{}')
     returns table (min int, max int, source_hash text, test_install boolean) language plpgsql volatile as $$
     begin
       insert into public.hello_log (pid, client) values (pg_backend_pid(), p_client);
       if exists (select 1 from public.hello_refuse as r where r.application is null or r.application = current_setting('application_name')) then
         raise exception using errcode = 'RP002', message = 'this database speaks protocols 2 to 2';
       end if;
-      return query select * from ripresa_v1.hello_real(p_protocol, p_client);
+      return query select * from durabo_v1.hello_real(p_protocol, p_client);
     end $$`);
 }
 
@@ -43,7 +43,7 @@ test.describe('python sdk: hello', () => {
     const application = uniqueApplicationName('py-hello');
     const url = new URL(db.url);
     url.searchParams.set('application_name', application);
-    const worker = await python.worker(['--queues', 'tx', '--lease', '10', '--concurrency', '2', '--poll', '0.1'], { env: { RIPRESA_DSN: url.toString() } });
+    const worker = await python.worker(['--queues', 'tx', '--lease', '10', '--concurrency', '2', '--poll', '0.1'], { env: { DURABO_DSN: url.toString() } });
     for (const round of [1, 2]) {
       const ids = [await enqueue(db, 'tx', 'tx_basic', {}), await enqueue(db, 'tx', 'tx_basic_sync', {})];
       for (const id of ids) await expect.poll(() => taskState(db, id), { timeout: 30_000 }).toBe('succeeded');
@@ -54,7 +54,7 @@ test.describe('python sdk: hello', () => {
       await db.query('select pg_terminate_backend(pid) from pg_stat_activity where datname = current_database() and application_name = $1', [application]);
     }
     const clients = await db.query<{ client: unknown }>('select distinct client from public.hello_log');
-    expect(clients).toEqual([{ client: { sdk: 'ripresa-python', version: expect.any(String) } }]);
+    expect(clients).toEqual([{ client: { sdk: 'durabo-python', version: expect.any(String) } }]);
 
     // The engine now refuses the protocol: the replacements' hello raises RP002, and the worker stops
     // instead of claiming on.
@@ -76,7 +76,7 @@ test.describe('python sdk: hello', () => {
     expect(status.code).not.toBe(0);
     expect(worker.output()).toMatch(/ProtocolMismatch: the database refuses this SDK's protocol 1/);
     expect(await taskState(db, id)).toBe('ready');
-    expect((await db.query('select 1 from ripresa.workers')).length).toBe(0);
+    expect((await db.query('select 1 from durabo.workers')).length).toBe(0);
   });
 
   test('producers raise ProtocolMismatch before their statement, on their pools and on the caller\'s connection, in its transaction', { timeout: 60_000 }, async ({ db, python }) => {
@@ -91,7 +91,7 @@ test.describe('python sdk: hello', () => {
       caller_status: 'INERROR',
       info: 'ProtocolMismatch',
     });
-    expect((await db.query('select 1 from ripresa_test.tasks')).length).toBe(0);
+    expect((await db.query('select 1 from durabo_test.tasks')).length).toBe(0);
   });
 });
 

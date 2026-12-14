@@ -14,15 +14,15 @@ const outstanding = async (e: Engine, queue = 'q') =>
 
 async function enqueueMany(e: Engine, n: number, queue = 'q', options: Record<string, unknown> = {}): Promise<void> {
   const items = Array.from({ length: n }, (_, i) => ({ queue, task: 'job', payload: i, options }));
-  await e.query('select * from ripresa_v1.enqueue_many($1)', [JSON.stringify(items)]);
+  await e.query('select * from durabo_v1.enqueue_many($1)', [JSON.stringify(items)]);
 }
 
 /** Ticks until the flow job reports no pass left (once, on an engine without the pass). */
 async function establish(e: Engine): Promise<void> {
   for (let i = 0; i < 100; i++) {
     await e.tick();
-    const [t] = await e.query<{ ok: boolean }>("select to_regclass('ripresa.flow_establish') is not null as ok");
-    if (!t?.ok || (await e.query('select 1 from ripresa.flow_establish')).length === 0) return;
+    const [t] = await e.query<{ ok: boolean }>("select to_regclass('durabo.flow_establish') is not null as ok");
+    if (!t?.ok || (await e.query('select 1 from durabo.flow_establish')).length === 0) return;
   }
   throw new Error('the pass did not finish in 100 ticks');
 }
@@ -84,15 +84,15 @@ test.describe('the admission count', () => {
     await enqueueMany(e, 2, 'q', { delay_ms: 60_000 });
     await enqueueMany(e, 3, 'other', { delay_ms: 60_000 });
     await enqueueMany(e, 2);
-    await e.query("update ripresa.tasks set state = 'quarantined' where id = (select id from ripresa.tasks where queue = 'q' and state = 'ready' limit 1)");
+    await e.query("update durabo.tasks set state = 'quarantined' where id = (select id from durabo.tasks where queue = 'q' and state = 'ready' limit 1)");
     await e.putQueue('q', { max_outstanding: 100 });
     await establish(e);
     // waiter, 2 held, 2 scheduled, 1 ready and 1 quarantined; not the running one.
     expect(await outstanding(e)).toBe(7);
-    expect(await e.query("select state, count(*)::int as n from ripresa.tasks where queue = 'q' and not counted group by state")).toEqual([
+    expect(await e.query("select state, count(*)::int as n from durabo.tasks where queue = 'q' and not counted group by state")).toEqual([
       { state: 'running', n: 1 },
     ]);
-    expect(await e.query("select count(*)::int as n from ripresa.tasks where queue = 'other' and counted")).toEqual([{ n: 0 }]);
+    expect(await e.query("select count(*)::int as n from durabo.tasks where queue = 'other' and counted")).toEqual([{ n: 0 }]);
   });
 
   test('with more than 10 passes to step, the flow job takes the 10 queues that got their limit first (review round 2, follow-up 4)', async ({ db }) => {
@@ -106,7 +106,7 @@ test.describe('the admission count', () => {
       await e.advance(1_000);
     }
     expect((await e.tick()).report.flow).toMatchObject({ established: 10 });
-    expect(await e.query('select queue from ripresa.flow_establish')).toEqual([{ queue: 'q01' }]);
+    expect(await e.query('select queue from durabo.flow_establish')).toEqual([{ queue: 'q01' }]);
     expect((await e.tick()).report.flow).toMatchObject({ established: 1 });
     expect(await outstanding(e, 'q11')).toBe(1);
     expect(await outstanding(e, 'q01')).toBe(1);

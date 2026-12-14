@@ -1,4 +1,4 @@
-// The reset of the counts (E18, contract "Observability (E18)"): TRUNCATE ripresa.tasks, which only
+// The reset of the counts (E18, contract "Observability (E18)"): TRUNCATE durabo.tasks, which only
 // test installs do, takes the counts with it in the same transaction (900_metrics_counts.sql). A
 // TRUNCATE isn't MVCC-safe, so a REPEATABLE READ or SERIALIZABLE snapshot older than the reset sees
 // the truncated tasks table empty: it must see the counts empty too, or wait, or fail with a
@@ -14,14 +14,14 @@ const SIX = 'scheduled + ready + held + running + waiting + quarantined';
  * pending row of the open round, the deltas from the low-water mark), in one statement.
  */
 const SEEN = `
-  with pub as (select gen, low from ripresa.metric_published order by gen desc limit 1)
-  select (select count(*) from ripresa.tasks where state ${LIVE})::int as tasks,
+  with pub as (select gen, low from durabo.metric_published order by gen desc limit 1)
+  select (select count(*) from durabo.tasks where state ${LIVE})::int as tasks,
          ((select coalesce(sum(case when kind in ('m', 'i', 'r') and to_state ${LIVE} then n else 0 end)
                          - sum(case when kind in ('m', 'o') and from_state ${LIVE} then n else 0 end), 0)
-             from ripresa.metric_deltas where id >= (select low from pub))
-          + (select coalesce(sum(${SIX}), 0) from (select distinct on (queue, task, version) * from ripresa.metric_key_cut
+             from durabo.metric_deltas where id >= (select low from pub))
+          + (select coalesce(sum(${SIX}), 0) from (select distinct on (queue, task, version) * from durabo.metric_key_cut
                                                  order by queue, task, version, gen desc) as c)
-          + (select coalesce(sum(${SIX}), 0) from (select distinct on (queue, task, version) * from ripresa.metric_pending
+          + (select coalesce(sum(${SIX}), 0) from (select distinct on (queue, task, version) * from durabo.metric_pending
                                                  where round = (select gen + 1 from pub) and version > 0
                                                  order by queue, task, version, batch desc) as p))::int as gauges`;
 
@@ -37,8 +37,8 @@ for (const level of ['repeatable read', 'serializable']) {
       await e.enqueue('q', 'job', {});
       expect(await e.one(SEEN)).toEqual({ tasks: 3, gauges: 3 });
       await a.query(`begin isolation level ${level}`);
-      await a.query('select 1 from ripresa.queues limit 1');
-      await e.query('truncate ripresa.tasks cascade');
+      await a.query('select 1 from durabo.queues limit 1');
+      await e.query('truncate durabo.tasks cascade');
       const seen = await a.one<{ tasks: number; gauges: number }>(SEEN);
       expect(seen).toEqual({ tasks: 0, gauges: 0 });
       await a.query('commit');
@@ -54,13 +54,13 @@ for (const level of ['repeatable read', 'serializable']) {
       await settle(e.client);
       await e.enqueue('q', 'job', {});
       // A run that seals, then one that folds a batch and flushes, out of time before any apply.
-      for (let i = 0; i < 2; i++) await e.query('select ripresa.tick_metrics(ripresa.fence_now(), clock_timestamp(), 0)');
+      for (let i = 0; i < 2; i++) await e.query('select durabo.tick_metrics(durabo.fence_now(), clock_timestamp(), 0)');
       await e.enqueue('q', 'job', {});
       await a.query(`begin isolation level ${level}`);
-      expect((await a.one<{ n: number }>(`select count(*)::int as n from ripresa.${first}`)).n).toBeGreaterThan(0);
+      expect((await a.one<{ n: number }>(`select count(*)::int as n from durabo.${first}`)).n).toBeGreaterThan(0);
       const pid = await b.pid();
       let done = false;
-      const reset = b.query('truncate ripresa.tasks cascade').then(
+      const reset = b.query('truncate durabo.tasks cascade').then(
         () => 'reset',
         (err: { code?: string }) => err.code ?? 'error',
       ).finally(() => { done = true; });

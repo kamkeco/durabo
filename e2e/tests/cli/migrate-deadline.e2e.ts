@@ -20,8 +20,8 @@ import { withScratch } from '../security/helpers.ts';
 import { cli, startCli } from './helpers.ts';
 
 const ALLOWANCE_MS = 150;
-const CLI_SESSIONS = "select count(*)::int as n from pg_stat_activity where datname = current_database() and application_name in ('ripresa-cli', 'ripresa-migrate', 'ripresa-stop')";
-const KEYS = "select l.objid::int as key, l.pid from pg_locks as l where l.locktype = 'advisory' and l.granted and l.classid = ripresa.lock_space()::oid and l.database = (select oid from pg_database where datname = current_database()) order by 1";
+const CLI_SESSIONS = "select count(*)::int as n from pg_stat_activity where datname = current_database() and application_name in ('durabo-cli', 'durabo-migrate', 'durabo-stop')";
+const KEYS = "select l.objid::int as key, l.pid from pg_locks as l where l.locktype = 'advisory' and l.granted and l.classid = durabo.lock_space()::oid and l.database = (select oid from pg_database where datname = current_database()) order by 1";
 
 type Rows = Array<Record<string, unknown>>;
 type Query = (text: string, values?: unknown[]) => Promise<Rows>;
@@ -32,7 +32,7 @@ const blocking = (release: string): string =>
 
 /** Waits until session `pid` runs `like`. */
 async function running(query: Query, pid: number | null, like: string, intervalMs = 50): Promise<void> {
-  await waitUntil(async () => ((await query(`select 1 from pg_stat_activity where datname = current_database() and state = 'active' and query like $1 and ${pid === null ? "application_name = 'ripresa-migrate'" : `pid = ${pid}`}`, [like])).length > 0 ? true : undefined),
+  await waitUntil(async () => ((await query(`select 1 from pg_stat_activity where datname = current_database() and state = 'active' and query like $1 and ${pid === null ? "application_name = 'durabo-migrate'" : `pid = ${pid}`}`, [like])).length > 0 ? true : undefined),
     `never saw ${like}`, { timeoutMs: 60_000, intervalMs });
 }
 
@@ -56,10 +56,10 @@ async function connected(url: string, name: string): Promise<{ client: pg.Client
 
 test('CLI Astra review 2, S7: the owner\'s takeover of a holder that doesn\'t end stops at --lock-wait-ms: the call the engine holds is canceled at the deadline, and the CLI exits 6 with its session gone', { timeout: 120_000 }, async ({ db, procs }) => {
   const query: Query = async (text, values = []) => (await db.query(text, values)) as Rows;
-  const release = `/tmp/ripresa-e2e-${randomUUID()}`;
+  const release = `/tmp/durabo-e2e-${randomUUID()}`;
   const holder = await connected(db.directUrl, 'e2e-holder');
   try {
-    expect((await holder.client.query('select status from ripresa.migrate_lock()')).rows).toEqual([{ status: 'acquired' }]);
+    expect((await holder.client.query('select status from durabo.migrate_lock()')).rows).toEqual([{ status: 'acquired' }]);
     const blocked = holder.client.query(blocking(release)).catch((e: unknown) => e);
     await running(query, holder.pid, 'copy %');
     const proc = await startCli(procs, db, ['migrate', '--takeover', '--lock-wait-ms', '1000', '--json']);
@@ -90,7 +90,7 @@ test('CLI Astra review 2, S7: a held wait stops at --lock-wait-ms, making no cal
   const query: Query = async (text, values = []) => (await db.query(text, values)) as Rows;
   const other = await connected(db.directUrl, 'e2e-other');
   try {
-    expect((await other.client.query('select status from ripresa.migrate_lock()')).rows).toEqual([{ status: 'acquired' }]);
+    expect((await other.client.query('select status from durabo.migrate_lock()')).rows).toEqual([{ status: 'acquired' }]);
     const proc = await startCli(procs, db, ['migrate', '--lock-wait-ms', '1200']);
     await proc.waitForLine(/waiting for the migration lock: session \d+ of the owner/, { timeoutMs: 60_000 });
     const seen = performance.now();
@@ -99,11 +99,11 @@ test('CLI Astra review 2, S7: a held wait stops at --lock-wait-ms, making no cal
     const sessions = (await query(CLI_SESSIONS))[0]?.n;
     await proc.settle(5_000);
     expect({ code: exit.code, late: late(ms, 1_200 + ALLOWANCE_MS), sessions }).toEqual({ code: 6, late: 0, sessions: 0 });
-    expect(proc.output('err')).toMatch(new RegExp(`^ripresa: the migration lock at [^\\n]+ is held: session ${other.pid} of the owner holds Ripresa's migration lock`));
+    expect(proc.output('err')).toMatch(new RegExp(`^durabo: the migration lock at [^\\n]+ is held: session ${other.pid} of the owner holds Durabo's migration lock`));
     const refused = await cli(procs, db, ['migrate', '--takeover', '--lock-wait-ms', '0']);
     expect({ code: refused.code, said: refused.stderr.includes('--takeover needs time to end the session that holds the migration lock') }).toEqual({ code: 2, said: true });
   } finally {
-    await other.client.query('select ripresa.migrate_unlock()').catch(() => undefined);
+    await other.client.query('select durabo.migrate_unlock()').catch(() => undefined);
     await other.client.end().catch(() => undefined);
   }
 });
@@ -113,7 +113,7 @@ test('CLI Astra review 2, S7: the call after an own-login takeover stops at --lo
     await scratch.install();
     const admin = await scratch.session();
     const query: Query = async (text, values = []) => (await admin.query(text, values)).rows as Rows;
-    const release = `/tmp/ripresa-e2e-${randomUUID()}`;
+    const release = `/tmp/durabo-e2e-${randomUUID()}`;
     await migratorLogins(scratch, ['member'], async ({ member }) => {
       await admin.query(`grant "${scratch.owner}" to "${member?.name}"`);
       // The owner logs in too, and may write to a program (the scratch owner is the test's own role).
@@ -128,9 +128,9 @@ test('CLI Astra review 2, S7: the call after an own-login takeover stops at --lo
       const holder = await connected(ownerUrl.toString(), 'e2e-holder');
       try {
         await stuck.client.query("select set_config('role', $1, false)", [scratch.owner]);
-        await stuck.client.query('select pg_advisory_lock(ripresa.lock_space(), ripresa.migration_lock_key())');
+        await stuck.client.query('select pg_advisory_lock(durabo.lock_space(), durabo.migration_lock_key())');
         await stuck.client.query('reset role');
-        await holder.client.query('select pg_advisory_lock(ripresa.lock_space(), ripresa.maintenance_lock_key())');
+        await holder.client.query('select pg_advisory_lock(durabo.lock_space(), durabo.maintenance_lock_key())');
         const blocked = holder.client.query(blocking(release)).catch((e: unknown) => e);
         await running(query, holder.pid, 'copy %');
         const proc = await startCli(procs, null, ['migrate', '--role', scratch.owner, '--takeover', '--lock-wait-ms', '1500'], { url: member?.url as string });
@@ -146,7 +146,7 @@ test('CLI Astra review 2, S7: the call after an own-login takeover stops at --lo
         // that session to end: the CLI asks again until --lock-wait-ms, then exits 6 with that answer.
         expect({ code: exit.code, late: late(ms, 1_500 + ALLOWANCE_MS), sessions, keys, stuck: (await query('select 1 from pg_stat_activity where pid = $1', [stuck.pid])).length })
           .toEqual({ code: 6, late: 0, sessions: 0, keys: [{ key: 71, pid: holder.pid }], stuck: 0 });
-        expect(proc.output('err')).toContain(`is held: session ${holder.pid} of the owner holds Ripresa's maintenance lock (advisory key (`);
+        expect(proc.output('err')).toContain(`is held: session ${holder.pid} of the owner holds Durabo's maintenance lock (advisory key (`);
         expect(proc.output('err')).toContain(`and was asked to end (pg_terminate_backend), but was still there 1 s later, likely blocked in a write or a program that ignores the signal: it ends once that returns. Ask again, within your deadline, to take over once it is gone; session ${stuck.pid}, which held it before, was ended\n`);
         await unblock(query, release);
         expect(String(await blocked)).toMatch(/terminating connection due to administrator command|COPY program|Connection terminated/);

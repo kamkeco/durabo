@@ -6,7 +6,7 @@
 set -euo pipefail
 
 container=${1:?usage: tune-postgres.sh <container> [user]}
-user=${2:-ripresa}
+user=${2:-durabo}
 
 docker exec "$container" psql -U "$user" -d postgres -v ON_ERROR_STOP=1 -q \
   -c 'ALTER SYSTEM SET max_connections = 400' \

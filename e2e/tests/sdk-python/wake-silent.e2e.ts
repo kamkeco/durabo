@@ -22,7 +22,7 @@ import { waitUntil } from '../../support/wait.ts';
 import { enqueue, taskRow, waitForEffect } from './support.ts';
 import { holds, listenerPid, onShards, wokenIn } from './wake-support.ts';
 
-/** The listener's health-check interval and ping timeout (sdk/python/src/ripresa/_listener.py:59-60). */
+/** The listener's health-check interval and ping timeout (sdk/python/src/durabo/_listener.py:59-60). */
 const PING_INTERVAL_MS = 10_000;
 /** What a recovery may add to two intervals: the health loop's wake-up, a fresh session, ending the old backend. */
 const SLACK_MS = 5_000;
@@ -36,8 +36,8 @@ const BOUND_MS = 2 * PING_INTERVAL_MS + SLACK_MS;
 const NO_POLL_S = 600;
 /** The phase test's safety poll, in seconds: a wake_check at most 3.6 s apart while the listener is armed. */
 const PHASE_POLL_S = 3;
-/** The listener's own health-ping channel, ripresa_ping_<worker>: the phase test counts its pings. */
-const PING = /^ripresa_ping_/;
+/** The listener's own health-ping channel, durabo_ping_<worker>: the phase test counts its pings. */
+const PING = /^durabo_ping_/;
 /** The checks that can lose a silent listener (_listener.py's `lose` callers): the health ping, or a call of its own. */
 const DETECTORS = /^(health ping|wake_arm|wake_check|wake_release|wake_handover|the safety poll's round trip)$/;
 
@@ -113,16 +113,16 @@ async function silence(db: TestDb, fx: Fx, w: ManagedProcess, proxy: FaultProxy,
 async function gateWakeCheck(db: TestDb): Promise<{ close: () => Promise<void>; open: () => Promise<void> }> {
   await db.query('create table public.wake_check_gate (open boolean not null)');
   await db.query('insert into public.wake_check_gate values (true)');
-  await db.query('alter function ripresa_v1.wake_check(text[], jsonb) rename to wake_check_real');
+  await db.query('alter function durabo_v1.wake_check(text[], jsonb) rename to wake_check_real');
   await db.query(
-    `create function ripresa_v1.wake_check(p_channels text[], p_work jsonb) returns table (channel text, state text)
-     language plpgsql volatile security definer set search_path = pg_catalog, ripresa, pg_temp as $$
+    `create function durabo_v1.wake_check(p_channels text[], p_work jsonb) returns table (channel text, state text)
+     language plpgsql volatile security definer set search_path = pg_catalog, durabo, pg_temp as $$
      begin
        for i in 1..200 loop
          exit when (select g.open from public.wake_check_gate g);
          perform pg_sleep(0.02);
        end loop;
-       return query select * from ripresa_v1.wake_check_real(p_channels, p_work);
+       return query select * from durabo_v1.wake_check_real(p_channels, p_work);
      end $$`,
   );
   return {

@@ -4,7 +4,7 @@
 
 ## How it's tested
 
-<!-- The e2e scenarios that cover the change. Ripresa has no unit tests: see CONTRIBUTING.md. -->
+<!-- The e2e scenarios that cover the change. Durabo has no unit tests: see CONTRIBUTING.md. -->
 
 ## AI assistance
 

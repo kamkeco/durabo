@@ -1,6 +1,6 @@
 {
   "postgres_major": 17,
-  "engine_sql_hash": "1dfbcb96306e897d",
+  "engine_sql_hash": "cf5f6a5e66c29c86",
   "measured_on": "Linux aarch64 dev machine (owned cluster, fsync off), PostgreSQL 17.11",
   "numbers": {
     "metrics_buffers": 33,

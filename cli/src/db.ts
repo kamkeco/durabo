@@ -1,4 +1,4 @@
-// Connections: settings from --url, RIPRESA_URL or the PG* variables, the TypeScript SDK's limits
+// Connections: settings from --url, DURABO_URL or the PG* variables, the TypeScript SDK's limits
 // (connect, statement and query timeouts, keepalives), `hello` with the protocol this CLI speaks,
 // and every statement run as an SDK-owned transaction: rerun after 40001 or 40P01, mapped to a
 // CliError otherwise.
@@ -7,17 +7,17 @@ import { userInfo } from 'node:os';
 import type { ConnectionOptions } from 'node:tls';
 
 import pg from 'pg';
-import { clientConfig, type Limits, owned, producerLimits, PROTOCOL } from 'ripresa/admin';
+import { clientConfig, type Limits, owned, producerLimits, PROTOCOL } from 'durabo/admin';
 
 import { CliError, type Target, toCliError, usage } from './errors.ts';
 import { type ConnParams, connParams, showsValue } from './params.ts';
 import { type PassFileQuery, passwordFromFile } from './pgpass.ts';
 import { BINDING_REFUSED, BINDING_UNENFORCEABLE, fallsBack, type Tls, tlsError, tlsSettings } from './tls.ts';
 
-declare const __RIPRESA_CLI_VERSION__: string | undefined;
+declare const __DURABO_CLI_VERSION__: string | undefined;
 
 /** The CLI's version: package.json's, written into the bundle by build.mjs. */
-export const CLI_VERSION = typeof __RIPRESA_CLI_VERSION__ === 'string' ? __RIPRESA_CLI_VERSION__ : '0.0.0-dev';
+export const CLI_VERSION = typeof __DURABO_CLI_VERSION__ === 'string' ? __DURABO_CLI_VERSION__ : '0.0.0-dev';
 
 const PG_VARIABLES = ['PGHOST', 'PGHOSTADDR', 'PGPORT', 'PGDATABASE', 'PGUSER', 'PGPASSWORD', 'PGSSLMODE', 'PGSSLROOTCERT', 'PGSSLCERT', 'PGSSLKEY', 'PGOPTIONS'];
 
@@ -29,9 +29,9 @@ export interface Settings {
 
 export function settingsFrom(flagUrl: string | undefined, env: NodeJS.ProcessEnv = process.env): Settings {
   if (flagUrl !== undefined) return { url: flagUrl, source: '--url' };
-  if (env.RIPRESA_URL) return { url: env.RIPRESA_URL, source: 'RIPRESA_URL' };
+  if (env.DURABO_URL) return { url: env.DURABO_URL, source: 'DURABO_URL' };
   const set = PG_VARIABLES.filter((name) => env[name]);
-  return { url: undefined, source: set.length > 0 ? `the PG* variables (${set.join(', ')})` : 'the defaults (no --url, RIPRESA_URL or PG* variable)' };
+  return { url: undefined, source: set.length > 0 ? `the PG* variables (${set.join(', ')})` : 'the defaults (no --url, DURABO_URL or PG* variable)' };
 }
 
 /** A query parameter of a URL in a message, its value hidden unless `showsValue` allows it. */
@@ -136,9 +136,9 @@ export class Db {
 
   /** `hello`: the engine's protocol range, which must include this CLI's (RP002 otherwise). */
   async hello(): Promise<Hello> {
-    const row = await this.one<Hello>('select min, max, source_hash, test_install from ripresa_v1.hello($1, $2::jsonb)', [
+    const row = await this.one<Hello>('select min, max, source_hash, test_install from durabo_v1.hello($1, $2::jsonb)', [
       PROTOCOL,
-      JSON.stringify({ sdk: 'ripresa-cli', version: CLI_VERSION }),
+      JSON.stringify({ sdk: 'durabo-cli', version: CLI_VERSION }),
     ]);
     return row;
   }
@@ -243,7 +243,7 @@ export function newClient(settings: Settings, options: ConnectOptions, ssl: fals
   let client: pg.Client;
   try {
     // Channel binding over TLS unless disabled, as libpq's prefer (B2); over plaintext there is nothing to bind to.
-    client = new pg.Client({ ...clientConfig(conn.url ?? '', { ...limits, connectMs }, options.applicationName ?? 'ripresa-cli'), ssl, enableChannelBinding: ssl !== false && binding !== 'disable' });
+    client = new pg.Client({ ...clientConfig(conn.url ?? '', { ...limits, connectMs }, options.applicationName ?? 'durabo-cli'), ssl, enableChannelBinding: ssl !== false && binding !== 'disable' });
   } catch (err) {
     throw usage(`${settings.source}: not a PostgreSQL URL (${err instanceof Error ? err.message : String(err)})`,
       'write it as postgresql://user:password@host:5432/database');
@@ -255,7 +255,7 @@ export function newClient(settings: Settings, options: ConnectOptions, ssl: fals
   // fallback included, as in libpq: CLI Astra review 3, B4).
   const params = (client as unknown as { connectionParameters: { options?: string; database?: string; user?: string; application_name?: string; fallback_application_name?: string | undefined } }).connectionParameters;
   const app = conn.get('application_name');
-  params.application_name = app === undefined ? options.applicationName ?? 'ripresa-cli' : app.value;
+  params.application_name = app === undefined ? options.applicationName ?? 'durabo-cli' : app.value;
   params.fallback_application_name = undefined;
   const own = conn.get('options')?.value;
   params.options = `${own ? `${own} ` : ''}${READ_COMMITTED} ${CLIENT_ENCODING}`;
@@ -302,7 +302,7 @@ const HOOKS = {
 type Hook = keyof typeof HOOKS;
 
 /** A replacement's name, which the listener bound to it carries as "bound <name>". */
-const hookName = (name: Hook): string => `ripresa channel_binding=require ${name}`;
+const hookName = (name: Hook): string => `durabo channel_binding=require ${name}`;
 
 interface BindingGuard {
   /** Fails the connection unless each event's listener is its replacement: right after connect() is called. */
@@ -426,14 +426,14 @@ export async function connect(settings: Settings, options: ConnectOptions = {}):
   }
   if ((err as { code?: unknown }).code === BINDING_UNENFORCEABLE) {
     throw new CliError('connection', `channel_binding=require (${tls.bindingSource}) can't be enforced by this CLI: ${(err as Error).message}; nothing was sent to ${target.description}`,
-      'this CLI was built with a node-postgres whose authentication handlers it doesn\'t know: use a released ripresa CLI (`ripresa version` names this one), or connect with channel_binding=prefer, which needs none of them');
+      'this CLI was built with a node-postgres whose authentication handlers it doesn\'t know: use a released durabo CLI (`durabo version` names this one), or connect with channel_binding=prefer, which needs none of them');
   }
   throw tlsError(err, tls, ` at ${target.description}`, host) ?? toCliError(err, target, 'connect');
 }
 
-/** Who an administrative action is for, unless --on-behalf-of says: RIPRESA_ON_BEHALF_OF, else the OS user. */
+/** Who an administrative action is for, unless --on-behalf-of says: DURABO_ON_BEHALF_OF, else the OS user. */
 export function defaultOnBehalfOf(env: NodeJS.ProcessEnv = process.env): string | undefined {
-  if (env.RIPRESA_ON_BEHALF_OF) return env.RIPRESA_ON_BEHALF_OF;
+  if (env.DURABO_ON_BEHALF_OF) return env.DURABO_ON_BEHALF_OF;
   try {
     const name = userInfo().username;
     return name ? name : undefined;

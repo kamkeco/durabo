@@ -8,7 +8,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 
 import { messageJson, type SendResult, type SendTarget, type SpawnByNameOptions, type SpawnOptions, spawnRequest, type TaskHandle, targetJson } from './app.ts';
-import { isControlFlow, NonRetryableError, RipresaError, StepTimeoutError, ValueProfileError, WaitCancelledError } from './errors.ts';
+import { isControlFlow, NonRetryableError, DuraboError, StepTimeoutError, ValueProfileError, WaitCancelledError } from './errors.ts';
 import { checkDuration, checkFactor, checkInt, checkText, checkTimestamp, encodeJson, type JsonValue, MAX_BATCH } from './profile.ts';
 import type { Run, WaitRow } from './run.ts';
 import { RECEIVE, SEND, SPAWN, WAIT_TASKS } from './sql.ts';
@@ -133,9 +133,9 @@ export interface ContinueAsNewOptions {
 const currentStep = new AsyncLocalStorage<{ readonly run: Run; readonly seq: number; readonly name: string }>();
 
 /** Step names with this prefix are the SDK's own checkpoints; handlers can't use them. */
-const RESERVED = 'ripresa:';
+const RESERVED = 'durabo:';
 /** The step checkpoint ctx.race writes: `{"ok": index of the winner}`. */
-const RACE = 'ripresa:race';
+const RACE = 'durabo:race';
 
 export class Context<P = unknown> {
   readonly #run: Run;
@@ -337,7 +337,7 @@ export class Context<P = unknown> {
 
   /**
    * Settles like the first of `calls` to settle, chosen once: the winner's index is checkpointed (a
-   * step named `ripresa:race`), and a replay waits for that same call, whichever settles first
+   * step named `durabo:race`), and a replay waits for that same call, whichever settles first
    * then. Promise.race and Promise.any over durable calls may pick another winner on a replay, so
    * use this instead (Promise.all and Promise.allSettled don't depend on order and are fine).
    * `calls` are promises from this context's durable calls that settle within the attempt (step,
@@ -665,7 +665,7 @@ function childOutcome(row: WaitRow): ChildOutcome<unknown> | null {
 /**
  * The wake time of a stored sleep, in ms, if its value has the engine's form: `{"wake_at": text}` and
  * nothing else, the text an ISO 8601 timestamp with a UTC offset or Z, a real date and time within
- * the value profile (what ripresa.sleep_wake_at accepts). Anything else, `"0"` included (which
+ * the value profile (what durabo.sleep_wake_at accepts). Anything else, `"0"` included (which
  * Date.parse reads as the year 2000), is null.
  */
 function storedWakeMs(value: unknown): number | null {
@@ -683,7 +683,7 @@ function storedWakeMs(value: unknown): number | null {
 /** Durable calls belong to the handler: inside a step's function they would break the replay. */
 function notInStep(run: Run, what: string): void {
   if (currentStep.getStore()?.run === run) {
-    throw new RipresaError(`${what} can't be called inside a step's function: a replay returns the step's checkpoint without running it`);
+    throw new DuraboError(`${what} can't be called inside a step's function: a replay returns the step's checkpoint without running it`);
   }
 }
 

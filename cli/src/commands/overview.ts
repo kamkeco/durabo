@@ -1,6 +1,6 @@
 // status, queues, workers and version.
 
-import { PROTOCOL, SDK_VERSION } from 'ripresa/admin';
+import { PROTOCOL, SDK_VERSION } from 'durabo/admin';
 
 import type { CommandSpec } from '../args.ts';
 import type { Ctx } from '../context.ts';
@@ -29,12 +29,12 @@ export interface Lag {
   readonly capped: boolean;
 }
 
-/** What tick's jobs have overdue (ripresa_v1.maintenance_lag), most overdue first. */
+/** What tick's jobs have overdue (durabo_v1.maintenance_lag), most overdue first. */
 export async function maintenanceLag(db: Db): Promise<Lag[]> {
       // due_at as the engine's JSON reads write times (UTC, microseconds), like every time in --json.
       const rows = await db.query<{ job: string; due_at: string | null; lag_ms: number | null; item: string; capped: boolean }>(
         `select job, to_char(due_at at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') as due_at, lag_ms::float8 as lag_ms, item, capped
-       from ripresa_v1.maintenance_lag()`);
+       from durabo_v1.maintenance_lag()`);
       return rows
         .map((r) => ({ job: r.job, due_at: r.due_at, lag_ms: r.lag_ms, item: r.item, capped: r.capped }))
         .sort((a, b) => (b.lag_ms ?? -1) - (a.lag_ms ?? -1));
@@ -54,10 +54,10 @@ export const status: CommandSpec<Ctx> = {
     const hello = await db.hello();
     const server = await db.one<{ version: string }>("select current_setting('server_version') as version");
     const counts = await db.query<{ state: string; count: number; capped: boolean }>(
-      'select state, count, capped from ripresa_v1.task_counts(null, $1)', [STATUS_CAP]);
-    const queues = await db.one<{ page: { queues: unknown[]; next: string | null } }>('select ripresa_v1.list_queues(null, 100, 1) as page');
-    const workers = await db.one<{ page: { workers: unknown[]; next: unknown } }>('select ripresa_v1.list_workers(false, $1, null, 1000) as page', [LIVE_MS]);
-    const schedules = await db.one<{ page: { schedules: Array<{ state: string }>; next: string | null } }>('select ripresa_v1.list_schedules(null, 1000) as page');
+      'select state, count, capped from durabo_v1.task_counts(null, $1)', [STATUS_CAP]);
+    const queues = await db.one<{ page: { queues: unknown[]; next: string | null } }>('select durabo_v1.list_queues(null, 100, 1) as page');
+    const workers = await db.one<{ page: { workers: unknown[]; next: unknown } }>('select durabo_v1.list_workers(false, $1, null, 1000) as page', [LIVE_MS]);
+    const schedules = await db.one<{ page: { schedules: Array<{ state: string }>; next: string | null } }>('select durabo_v1.list_schedules(null, 1000) as page');
     const lag = await maintenanceLag(db);
     const byState = Object.fromEntries(counts.map((c) => [c.state, { count: c.count, capped: c.capped }]));
     const scheduleStates: Record<string, number> = {};
@@ -79,12 +79,12 @@ export const status: CommandSpec<Ctx> = {
     const worst = overdue(lag)[0];
     // A probe the call's budget stopped before it found anything due: unknown, never "nothing overdue".
     const blind = lag.filter((l) => l.capped && (l.due_at === null || l.lag_ms === null));
-    const unknown = blind.map((l) => `            unknown: ${l.job}: ${l.item} (run \`ripresa doctor\`)`);
+    const unknown = blind.map((l) => `            unknown: ${l.job}: ${l.item} (run \`durabo doctor\`)`);
     const tick = worst !== undefined
-      ? `${worst.job} has had ${worst.item} due for ${duration(worst.lag_ms)}${worst.lag_ms > 30_000 ? ' (run `ripresa doctor`)' : ''}`
+      ? `${worst.job} has had ${worst.item} due for ${duration(worst.lag_ms)}${worst.lag_ms > 30_000 ? ' (run `durabo doctor`)' : ''}`
       : blind.length > 0 ? 'nothing overdue found, but not everything was looked at:' : 'nothing overdue';
     ctx.out([
-      `Ripresa at ${db.target.description}`,
+      `Durabo at ${db.target.description}`,
       `PostgreSQL ${server.version}, protocol ${PROTOCOL} (the engine speaks ${hello.min} to ${hello.max}), engine sources ${hello.source_hash ?? 'unrecorded'}${hello.test_install ? ', test install' : ''}`,
       '',
       table([byState], STATES.map((s) => ({ header: s, value: (r: Record<string, Count>) => bounded(r[s]), right: true }))),
@@ -155,9 +155,9 @@ export const queues: CommandSpec<Ctx> = {
   async run(ctx) {
     const db = await ctx.db();
     const after = ctx.cursor('queues');
-    if (after !== null && typeof after !== 'string') throw usage('--after is not a cursor from `ripresa queues`', 'pass the cursor the previous page printed, unchanged');
+    if (after !== null && typeof after !== 'string') throw usage('--after is not a cursor from `durabo queues`', 'pass the cursor the previous page printed, unchanged');
     const page = (await db.one<{ page: { queues: QueueItem[]; next: string | null; capped: boolean } }>(
-      'select ripresa_v1.list_queues($1, $2, $3) as page', [after, ctx.int('limit', 1, 100, 50), QUEUE_CAP])).page;
+      'select durabo_v1.list_queues($1, $2, $3) as page', [after, ctx.int('limit', 1, 100, 50), QUEUE_CAP])).page;
     const next = page.next === null ? null : encodeCursor(page.next);
     if (ctx.json) return ctx.emit({ queues: page.queues, next, capped: page.capped, count_cap: QUEUE_CAP });
     if (page.queues.length === 0) return ctx.out(after === null ? 'no queues yet: a queue is created by its first enqueue or put_queue' : 'no more queues');
@@ -172,7 +172,7 @@ export const queues: CommandSpec<Ctx> = {
     ]));
     ctx.out(`\ncounts stop at ${int(QUEUE_CAP)} ("${int(QUEUE_CAP)}+") per state until E18's metrics`);
     if (page.capped) ctx.out('(this page read 10,000 index entries, its budget, and stopped early: the next page counts the rest)');
-    if (next !== null) ctx.out(`more: ripresa queues --after ${next}`);
+    if (next !== null) ctx.out(`more: durabo queues --after ${next}`);
   },
 };
 
@@ -206,7 +206,7 @@ export const workers: CommandSpec<Ctx> = {
     const liveMs = ctx.int('live-ms', 1000, 3_600_000, LIVE_MS);
     const limit = ctx.int('limit', 1, 1000, 1000);
     const page = (await db.one<{ page: { workers: WorkerItem[]; next: unknown; running_capped: boolean } }>(
-      'select ripresa_v1.list_workers($1, $2, $3::jsonb, $4) as page',
+      'select durabo_v1.list_workers($1, $2, $3::jsonb, $4) as page',
       [all, liveMs, ctx.cursorJson('workers'), limit])).page;
     const next = page.next === null ? null : encodeCursor(page.next);
     // The live list has more workers than the page shows (CLI review 2, N2).
@@ -229,9 +229,9 @@ export const workers: CommandSpec<Ctx> = {
     if (page.running_capped) ctx.out('(running counts read the first 10,000 or so tasks of the running set, the call\'s budget: "+" marks them)');
     if (capped) {
       // No `more:` line: each heartbeat moves a worker up the list, so a second page can miss some.
-      ctx.out(`(capped: more than ${int(limit)} workers are live, and these are the ${int(limit)} seen most recently. Each heartbeat moves a worker up the list, so pages after this one could miss some: \`ripresa workers --all\` lists every registration by worker id, in pages that miss no one${limit < 1000 ? '; --limit 1000 shows up to 1,000 live workers in one page' : ''})`);
+      ctx.out(`(capped: more than ${int(limit)} workers are live, and these are the ${int(limit)} seen most recently. Each heartbeat moves a worker up the list, so pages after this one could miss some: \`durabo workers --all\` lists every registration by worker id, in pages that miss no one${limit < 1000 ? '; --limit 1000 shows up to 1,000 live workers in one page' : ''})`);
     } else if (next !== null) {
-      ctx.out(`more: ripresa workers --all --after ${next}`);
+      ctx.out(`more: durabo workers --all --after ${next}`);
     }
   },
 };
@@ -250,7 +250,7 @@ export const version: CommandSpec<Ctx> = {
       engine_files: engine.files.length,
     };
     // Only when asked for a database: `version` must work with none.
-    if (ctx.invocation.url !== undefined || process.env.RIPRESA_URL) {
+    if (ctx.invocation.url !== undefined || process.env.DURABO_URL) {
       const db = await ctx.db({ hello: false });
       const server = await db.one<{ version: string }>("select current_setting('server_version') as version");
       doc.server = { target: db.target.description, version: server.version };
@@ -258,8 +258,8 @@ export const version: CommandSpec<Ctx> = {
       doc.server = { ...(doc.server as object), engine_protocols: [hello.min, hello.max], engine_sources: hello.source_hash };
     }
     if (ctx.json) return ctx.emit(doc);
-    ctx.out(`ripresa ${CLI_VERSION} (protocol ${PROTOCOL}, TypeScript SDK ${SDK_VERSION}, Node ${process.versions.node})`);
-    ctx.out(`engine sources ${engine.hash} (${engine.files.length} files), installed by \`ripresa migrate\``);
+    ctx.out(`durabo ${CLI_VERSION} (protocol ${PROTOCOL}, TypeScript SDK ${SDK_VERSION}, Node ${process.versions.node})`);
+    ctx.out(`engine sources ${engine.hash} (${engine.files.length} files), installed by \`durabo migrate\``);
     const server = doc.server as { target: string; version: string; engine_protocols: number[]; engine_sources: string | null } | undefined;
     if (server) ctx.out(`server ${server.target}: PostgreSQL ${server.version}, engine protocols ${server.engine_protocols.join(' to ')}, sources ${server.engine_sources ?? 'unrecorded'}`);
   },

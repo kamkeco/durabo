@@ -6,13 +6,13 @@
 // command that replays the seed. A violation stops the soak at once: workers are killed where they
 // stand and the database is kept, renamed soak_<seed>_<time>, for inspection.
 //
-//   RIPRESA_SOAK_SECONDS        how long faults and work run (default 300); S11 runs 86,400
-//   RIPRESA_SOAK_QUIET_SECONDS  the quiet period's bound (default 240: the slowest task's settling,
+//   DURABO_SOAK_SECONDS        how long faults and work run (default 300); S11 runs 86,400
+//   DURABO_SOAK_QUIET_SECONDS  the quiet period's bound (default 240: the slowest task's settling,
 //                               then retention and its recheck of kept tasks)
-//   RIPRESA_E2E_SEED            the seed (default: a fresh one, printed and in the report)
-//   RIPRESA_SOAK_FAULT_SCALE    every fault rate times this (default 1; 0: no faults)
-//   RIPRESA_SOAK_CLOCK_JUMPS=1  inject clock jumps too (I2 and I4 are then left out of the checks)
-//   RIPRESA_SOAK_OUT            where the report goes (default e2e/.e2e/soak/<time>-<seed>/)
+//   DURABO_E2E_SEED            the seed (default: a fresh one, printed and in the report)
+//   DURABO_SOAK_FAULT_SCALE    every fault rate times this (default 1; 0: no faults)
+//   DURABO_SOAK_CLOCK_JUMPS=1  inject clock jumps too (I2 and I4 are then left out of the checks)
+//   DURABO_SOAK_OUT            where the report goes (default e2e/.e2e/soak/<time>-<seed>/)
 
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -67,7 +67,7 @@ export interface SoakReport {
   readonly unfinished: number;
   /** The most tasks the engine held at once, live and finished (both places of E17's layout). */
   readonly maxPopulation: number;
-  /** The most live tasks (ripresa.tasks) at once. */
+  /** The most live tasks (durabo.tasks) at once. */
   readonly maxLive: number;
   readonly counts: {
     readonly features: Record<string, number>;
@@ -96,22 +96,22 @@ function num(text: string | undefined, fallback: number): number {
 /** The soak's options from the environment (see the header), over the defaults. */
 export function soakOptionsFromEnv(env: NodeJS.ProcessEnv = process.env, root = join(import.meta.dirname, '..', '..', '.e2e', 'soak')): SoakOptions {
   const { seed } = resolveSeed(env);
-  const seconds = num(env.RIPRESA_SOAK_SECONDS, 300);
-  const scale = num(env.RIPRESA_SOAK_FAULT_SCALE, 1);
+  const seconds = num(env.DURABO_SOAK_SECONDS, 300);
+  const scale = num(env.DURABO_SOAK_FAULT_SCALE, 1);
   const leaseMs = 10_000;
   const rates = Object.fromEntries(
-    Object.entries(DEFAULT_RATES).map(([kind, rate]) => [kind, kind === 'clock-jump' ? (env.RIPRESA_SOAK_CLOCK_JUMPS === '1' ? 0.5 * scale : 0) : rate * scale]),
+    Object.entries(DEFAULT_RATES).map(([kind, rate]) => [kind, kind === 'clock-jump' ? (env.DURABO_SOAK_CLOCK_JUMPS === '1' ? 0.5 * scale : 0) : rate * scale]),
   ) as unknown as FaultRates;
   const stamp = new Date().toISOString().replace(/[:.]/g, '-');
   return {
     seed,
     seconds,
-    quietSeconds: num(env.RIPRESA_SOAK_QUIET_SECONDS, 240),
+    quietSeconds: num(env.DURABO_SOAK_QUIET_SECONDS, 240),
     fleet: { python: 2, typescript: 2, leaseMs, concurrency: 8, restartMaxMs: 3_000, notifications: { drop: 0.1, duplicate: 0.1, reorder: 0.1, seed } },
     faults: { rates, killPointShare: 0.5, killPointMaxAt: 40, leaseMs },
     workload: DEFAULT_WORKLOAD,
     checks: rates['clock-jump'] > 0 ? { ...DEFAULT_CHECKS, leaseMs, skipInvariants: { ids: ['I2', 'I4'], why: 'clock jumps: I2 and I4 compare fence_now() samples, which hold only on a clock that never runs backwards' } } : { ...DEFAULT_CHECKS, leaseMs },
-    outDir: env.RIPRESA_SOAK_OUT ?? join(root, `${stamp}-${seed}`),
+    outDir: env.DURABO_SOAK_OUT ?? join(root, `${stamp}-${seed}`),
     progressEveryMs: 60_000,
   };
 }
@@ -122,7 +122,7 @@ export async function runSoak(deps: SoakDeps, options: SoakOptions): Promise<Soa
   const seed = options.seed;
   const journal = new Journal((line) => console.log(line));
   mkdirSync(options.outDir, { recursive: true });
-  console.log(`soak: seed ${seed}, ${options.seconds} s, report in ${options.outDir}; replay with RIPRESA_E2E_SEED=${seed}`);
+  console.log(`soak: seed ${seed}, ${options.seconds} s, report in ${options.outDir}; replay with DURABO_E2E_SEED=${seed}`);
   await setUp(db, options.workload.retentionMs);
   const [server] = await db.query<{ v: string }>('select version() as v');
   const fleet = new Fleet({ ...deps, journal, seed }, options.fleet);
@@ -148,7 +148,7 @@ export async function runSoak(deps: SoakDeps, options: SoakOptions): Promise<Soa
     const { outDir: _, ...shown } = options;
     return {
       seed,
-      replay: `RIPRESA_E2E_HEAVY=1 RIPRESA_E2E_SEED=${seed} RIPRESA_SOAK_SECONDS=${options.seconds} scripts/e2e.sh --workers 1 tests/soak/soak.e2e.ts`,
+      replay: `DURABO_E2E_HEAVY=1 DURABO_E2E_SEED=${seed} DURABO_SOAK_SECONDS=${options.seconds} scripts/e2e.sh --workers 1 tests/soak/soak.e2e.ts`,
       ok: journal.violations.length === 0 && phase === 'done',
       startedAt: new Date(started).toISOString(),
       endedAt: new Date().toISOString(),
@@ -255,7 +255,7 @@ export function markdown(r: SoakReport): string {
     `- ${r.startedAt} to ${r.endedAt} (${Math.round(r.durationMs / 1000)} s; ${r.options.seconds} s of faults and work, then a quiet period of at most ${r.options.quietSeconds} s); phase ${r.phase}`,
     `- ${r.engine.server.split(' on ')[0]}, database ${r.engine.database}`,
     `- replay: \`${r.replay}\``,
-    `- ${r.enqueued} tasks enqueued by the soak (kids and schedule occurrences besides), ${r.unfinished} unfinished; at most ${r.maxPopulation} tasks in the engine at once, live and finished (${r.maxLive} live in ripresa.tasks)`,
+    `- ${r.enqueued} tasks enqueued by the soak (kids and schedule occurrences besides), ${r.unfinished} unfinished; at most ${r.maxPopulation} tasks in the engine at once, live and finished (${r.maxLive} live in durabo.tasks)`,
     ...(r.kept === undefined ? [] : [`- **database kept for inspection: ${r.kept.database}** (${r.kept.url}); drop it when done`]),
     '',
     '## Violations',
@@ -325,7 +325,7 @@ function history(sizes: readonly SizeSample[]): string[] {
   if (last === undefined) return [];
   const most = (f: (x: NonNullable<SizeSample['history']>) => number): number => Math.max(...h.map(f));
   return [
-    `History layout: buckets attached at most ${most((x) => x.attached)} (cap ${last.cap}), due for a detach at most ${most((x) => x.due)}, overflow rows at most ${most((x) => x.overflowRows)}, tasks the retention cursor set aside at most ${most((x) => x.retentionDeferred)} (${last.retentionDeferred} at the end), finished tasks with history to move at most ${most((x) => x.pendingMoves)}. Partitions count toward their table (ripresa.finished, the twins).`,
+    `History layout: buckets attached at most ${most((x) => x.attached)} (cap ${last.cap}), due for a detach at most ${most((x) => x.due)}, overflow rows at most ${most((x) => x.overflowRows)}, tasks the retention cursor set aside at most ${most((x) => x.retentionDeferred)} (${last.retentionDeferred} at the end), finished tasks with history to move at most ${most((x) => x.pendingMoves)}. Partitions count toward their table (durabo.finished, the twins).`,
     '',
   ];
 }

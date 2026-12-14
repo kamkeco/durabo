@@ -56,7 +56,7 @@ test.describe('concurrency limits', () => {
       // The slot is free again, and it went to a held task (a released task is ready again too).
       expect(await keyUse(e, 'k'), how).toMatchObject({ inUse: 0 });
       expect(await i7Violations(e.client), how).toEqual({});
-      expect((await e.query<{ n: number }>("select count(*)::int as n from ripresa.tasks where state = 'ready'"))[0]?.n, how).toBeGreaterThan(0);
+      expect((await e.query<{ n: number }>("select count(*)::int as n from durabo.tasks where state = 'ready'"))[0]?.n, how).toBeGreaterThan(0);
     }
     expect(ids.length).toBe(7);
   });
@@ -100,7 +100,7 @@ test.describe('concurrency limits', () => {
       await e.tick();
       const [again] = await e.claim(queue, { limit: 10 });
       expect(again?.task_id).toBe(sleeper);
-      expect(await e.query('select epoch::int from ripresa.flow_slots where task_id = $1', [sleeper])).toEqual([{ epoch: 2 }]);
+      expect(await e.query('select epoch::int from durabo.flow_slots where task_id = $1', [sleeper])).toEqual([{ epoch: 2 }]);
       expect(await keyUse(e, 'k', queue)).toMatchObject({ inUse: 1, held: 1 });
       await e.complete(lease(again as never));
       expect(await states(e, [other as string])).toEqual(['ready']);
@@ -141,9 +141,9 @@ test.describe('concurrency limits', () => {
     expect(await e.claim('q', { limit: 10 })).toHaveLength(1);
     await e.putQueue('q', { max_running_per_key: null });
     expect((await e.tick()).report.flow).toMatchObject({ admitted: 2 });
-    expect(await e.query("select count(*)::int as n from ripresa.tasks where state = 'held'")).toEqual([{ n: 0 }]);
+    expect(await e.query("select count(*)::int as n from durabo.tasks where state = 'held'")).toEqual([{ n: 0 }]);
     expect(await e.claim('q', { limit: 10 })).toHaveLength(2);
-    expect(await e.query('select count(*)::int as n from ripresa.flow_keys')).toEqual([{ n: 0 }]);
+    expect(await e.query('select count(*)::int as n from durabo.flow_keys')).toEqual([{ n: 0 }]);
   });
 
   test("a park that races a free leaves a held task beside a free slot, and tick's flow job admits it", async ({ db }) => {
@@ -202,7 +202,7 @@ test.describe('concurrency limits', () => {
           continue;
         }
         idle = 0;
-        const [r] = await e.query<{ n: number }>("select count(*)::int as n from ripresa.tasks where state = 'running'");
+        const [r] = await e.query<{ n: number }>("select count(*)::int as n from durabo.tasks where state = 'running'");
         maxRunning = Math.max(maxRunning, r?.n ?? 0);
         expect(await rerun(() => w.complete(lease(c)))).toBe('ok');
         done++;

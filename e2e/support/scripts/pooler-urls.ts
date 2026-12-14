@@ -1,6 +1,6 @@
 // Creates a test database the way the db fixture does, uses its pool and a session, then connects
 // once through db.url, and prints what it saw as JSON: the harness test runs it with
-// RIPRESA_TEST_POOLER_URL pointing at a proxy that stands in for a pooler, and counts what went
+// DURABO_TEST_POOLER_URL pointing at a proxy that stands in for a pooler, and counts what went
 // through the proxy.
 
 import pg from 'pg';

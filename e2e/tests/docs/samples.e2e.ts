@@ -64,7 +64,7 @@ test.describe('docs: samples', () => {
       'docker run -d postgres:17',
       fence,
       `${fence}{.sh data-illustrative="placeholder: the reader's URL"}`,
-      'git clone <repository> ripresa',
+      'git clone <repository> durabo',
       fence,
       `${fence}{.python data-illustrative="excerpt: a line of the tested sample"}`,
       'print("tested")',
@@ -72,13 +72,13 @@ test.describe('docs: samples', () => {
       `    ${fence}{.python data-illustrative="fragment: a signature"}`,
       '    def step(name, fn) -> T',
       `    ${fence}`,
-      // Another library's code (a migration guide's "before"): only code that uses one, and never Ripresa.
+      // Another library's code (a migration guide's "before"): only code that uses one, and never Durabo.
       `${fence}{.python data-illustrative="other-library: but it's plain Python"}`,
       'print("mine")',
       fence,
-      `${fence}{.python data-illustrative="other-library: but it's Ripresa too"}`,
+      `${fence}{.python data-illustrative="other-library: but it's Durabo too"}`,
       'from dbos import DBOS',
-      'import ripresa',
+      'import durabo',
       fence,
       `${fence}{.python data-illustrative="other-library: Absurd's worker"}`,
       'from absurd_sdk import Absurd',
@@ -103,7 +103,7 @@ test.describe('docs: samples', () => {
     expect(problems.join('\n')).toMatch(/probe\.md:25: unknown reason "because"/);
     expect(problems.join('\n')).toMatch(/probe\.md:28: data-output="nothing" names no tested sample/);
     expect(problems.join('\n')).toMatch(/probe\.md:43: "other-library", but the sample uses none of Absurd, DBOS/);
-    expect(problems.join('\n')).toMatch(/probe\.md:46: "other-library", but the sample names Ripresa beside DBOS/);
+    expect(problems.join('\n')).toMatch(/probe\.md:46: "other-library", but the sample names Durabo beside DBOS/);
     expect([...new Set(lines)].sort((a, b) => a - b)).toEqual([1, 7, 10, 13, 16, 19, 22, 25, 28, 43, 46]);
   });
 
@@ -180,12 +180,12 @@ test.describe('docs: samples', () => {
       'uv sync                      # Python 3.13',
       'uv run mypy && uv run pyright   # strict',
       'uv run ruff check && uv run ruff format --check',
-      'RIPRESA_PYTHON=3.14 scripts/e2e.sh tests/sdk-python  # another CPython',
+      'DURABO_PYTHON=3.14 scripts/e2e.sh tests/sdk-python  # another CPython',
       fence,
       // Each of these is a command a test can run.
       `${fence}sh {data-illustrative="own-checks: but it runs a program"}`,
       'uv sync',
-      'uv run python -m ripresa migrate',
+      'uv run python -m durabo migrate',
       fence,
       `${fence}sh {data-illustrative="own-checks: but it pipes"}`,
       'scripts/e2e.sh tests/docs | tee log',
@@ -196,7 +196,7 @@ test.describe('docs: samples', () => {
     ].join('\n');
     const problems = sampleProblems(parseSamples(page, 'checks.md'), new Set());
     expect(problems).toEqual([
-      `checks.md:7: "own-checks", but "uv run python -m ripresa migrate" isn't one of the repository's own checks (${OWN_CHECKS.join(', ')}): a test can run it`,
+      `checks.md:7: "own-checks", but "uv run python -m durabo migrate" isn't one of the repository's own checks (${OWN_CHECKS.join(', ')}): a test can run it`,
       `checks.md:11: "own-checks", but "scripts/e2e.sh tests/docs | tee log" isn't one of the repository's own checks (${OWN_CHECKS.join(', ')}): a test can run it`,
       `checks.md:14: "own-checks", but "a python sample" isn't one of the repository's own checks (${OWN_CHECKS.join(', ')}): a test can run it`,
     ]);
@@ -230,12 +230,12 @@ test.describe('docs: samples', () => {
       ["scripts/e2e.sh --grep 'a\nb' & printf X", ["scripts/e2e.sh --grep 'a", "b' & printf X"]],
       // Only the suite's own settings go before a command.
       ['PATH=/tmp/elsewhere scripts/e2e.sh', ['PATH=/tmp/elsewhere scripts/e2e.sh']],
-      ['RIPRESA_PYTHON=3.14', ['RIPRESA_PYTHON=3.14']],
+      ['DURABO_PYTHON=3.14', ['DURABO_PYTHON=3.14']],
       ['uv sync && && uv sync', ['uv sync && && uv sync']],
     ];
     for (const [code, problems] of refused) expect(notOwnChecks(code), code).toEqual(problems);
     // Quotes hold their operators as text, and a comment holds anything.
-    for (const code of ["scripts/e2e.sh --grep 'a; b && c | d & e'", 'scripts/e2e.sh --grep "x || y"', 'uv sync  # & printf X; `x` $(y) | z', 'uv sync &&', 'RIPRESA_PYTHON=3.14 scripts/e2e.sh tests/sdk-python']) {
+    for (const code of ["scripts/e2e.sh --grep 'a; b && c | d & e'", 'scripts/e2e.sh --grep "x || y"', 'uv sync  # & printf X; `x` $(y) | z', 'uv sync &&', 'DURABO_PYTHON=3.14 scripts/e2e.sh tests/sdk-python']) {
       expect(notOwnChecks(code), code).toEqual([]);
     }
   });

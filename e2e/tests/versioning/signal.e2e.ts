@@ -1,5 +1,5 @@
 // The drain signal (E11): a drain check at REPEATABLE READ or SERIALIZABLE assigns its xid, then
-// compares ripresa.drain_signal's last value with ripresa.drain_ack as its snapshot reads it, and
+// compares durabo.drain_signal's last value with durabo.drain_ack as its snapshot reads it, and
 // raises 40001 when they differ (contract section "Changing workflow code (E11)"; design
 // docs/design/versioning.md, section 2.6, round 3's B5, and round 4's decision that it fails
 // closed). The snapshot step of the barrier can't see a snapshot imported into a backend it had
@@ -14,14 +14,14 @@ import { quoteIdent, withRoles } from '../security/helpers.ts';
 import { continueAsNew, type Level, sessionAt, spawn } from '../waits/helpers.ts';
 import { drain, undrain } from './helpers.ts';
 
-const ENQUEUE_SQL = "select * from ripresa_v1.enqueue('q', 'job', '{}')";
-const TICK_SQL = 'select * from ripresa_v1.tick(null, 10000)';
+const ENQUEUE_SQL = "select * from durabo_v1.enqueue('q', 'job', '{}')";
+const TICK_SQL = 'select * from durabo_v1.tick(null, 10000)';
 const STALE = "a version drain committed after this transaction's snapshot";
 
 /** The sequence's last value and drain_ack's, as text, read as the owner. */
 function signal(db: TestDb) {
   return db.one<{ seq: string | null; ack: string }>(
-    "select pg_sequence_last_value('ripresa.drain_signal')::text as seq, (select v from ripresa.drain_ack)::text as ack",
+    "select pg_sequence_last_value('durabo.drain_signal')::text as seq, (select v from durabo.drain_ack)::text as ack",
   );
 }
 
@@ -29,7 +29,7 @@ function signal(db: TestDb) {
 function withApp<T>(db: TestDb, fn: (role: string) => Promise<T>): Promise<T> {
   return withRoles(db, ['app'], async (roles) => {
     const role = roles.app as string;
-    await db.query('select * from ripresa_v1.configure_grants($1)', [JSON.stringify({ producer: [role], worker: [role] })]);
+    await db.query('select * from durabo_v1.configure_grants($1)', [JSON.stringify({ producer: [role], worker: [role] })]);
     return fn(role);
   });
 }
@@ -76,7 +76,7 @@ test.describe('REPEATABLE READ and SERIALIZABLE drain checks read the drain sign
         expect(await signal(db)).toEqual({ seq: '2', ack: '2' });
         const calls: [string, (s: Session) => Promise<unknown>][] = [
           ['enqueue', (s) => s.query(ENQUEUE_SQL)],
-          ['enqueue_many', (s) => s.query('select * from ripresa_v1.enqueue_many($1)', [JSON.stringify([{ queue: 'q', task: 'other', payload: {} }])])],
+          ['enqueue_many', (s) => s.query('select * from durabo_v1.enqueue_many($1)', [JSON.stringify([{ queue: 'q', task: 'other', payload: {} }])])],
           ['spawn', (s) => spawn(s, lp, 0, 'child', 'other', {})],
           ['continue_as_new', (s) => continueAsNew(s, lc, {}, { handler_version: 2 })],
         ];
@@ -99,7 +99,7 @@ test.describe('REPEATABLE READ and SERIALIZABLE drain checks read the drain sign
           expect([name, err?.code, err?.message]).toEqual([name, '40001', stale]);
           await s.rollback();
         }
-        expect(await e.query('select task, state from ripresa.tasks order by task')).toEqual([
+        expect(await e.query('select task, state from durabo.tasks order by task')).toEqual([
           { task: 'job', state: 'running' },
           { task: 'parent', state: 'running' },
         ]);
@@ -107,7 +107,7 @@ test.describe('REPEATABLE READ and SERIALIZABLE drain checks read the drain sign
         // A snapshot that sees the drain reads it: RP004, and version 2 is accepted.
         const fresh = await as(sessions, 'fresh', level, role);
         expect((await sqlError(fresh.query(ENQUEUE_SQL)))?.code).toBe('RP004');
-        expect(await fresh.one("select created from ripresa_v1.enqueue('q', 'job', '{}', '{\"handler_version\": 2}')")).toEqual({ created: true });
+        expect(await fresh.one("select created from durabo_v1.enqueue('q', 'job', '{}', '{\"handler_version\": 2}')")).toEqual({ created: true });
         expect(await continueAsNew(fresh, lc, {}, { handler_version: 2 })).toMatchObject({ status: 'continued' });
       });
     });
@@ -139,7 +139,7 @@ test.describe('REPEATABLE READ and SERIALIZABLE drain checks read the drain sign
       expect(await signal(db)).toEqual({ seq: '2', ack: '2' });
       expect(await rr.query(ENQUEUE_SQL)).toHaveLength(1);
       expect(await rc.query(ENQUEUE_SQL)).toHaveLength(1);
-      expect(await e.one("select count(*)::int as n from ripresa.tasks where queue = 'q'")).toEqual({ n: 3 });
+      expect(await e.one("select count(*)::int as n from durabo.tasks where queue = 'q'")).toEqual({ n: 3 });
     });
   });
 });
@@ -154,7 +154,7 @@ test.describe('the signal itself', () => {
     await e.query('begin isolation level read committed');
     expect(await drain(e, 'q', 'job', 1)).toBe('draining');
     expect(await signal(db)).toEqual({ seq: '2', ack: '1' });
-    const second = other.start<{ s: string }>("select ripresa_v1.drain_version('q2', 'job', 1) as s");
+    const second = other.start<{ s: string }>("select durabo_v1.drain_version('q2', 'job', 1) as s");
     await other.expectBlocked({ by: await e.pid() });
     await e.query('commit');
     expect(await second).toEqual([{ s: 'draining' }]);
@@ -170,12 +170,12 @@ test.describe('the signal itself', () => {
     const rr = await sessionAt(sessions, 'rr', 'repeatable read');
     expect(await rr.query(ENQUEUE_SQL)).toHaveLength(1);
     // A restarted sequence has no last value (pg_sequence_last_value is null until its next nextval).
-    await e.query('alter sequence ripresa.drain_signal restart with 1');
+    await e.query('alter sequence durabo.drain_signal restart with 1');
     expect(await signal(db)).toEqual({ seq: null, ack: '1' });
     expect((await sqlError(rr.query(ENQUEUE_SQL)))?.code).toBe('40001');
     await e.tick();
     expect(await signal(db)).toEqual({ seq: null, ack: '1' });
-    await e.query("select setval('ripresa.drain_signal', 1)");
+    await e.query("select setval('durabo.drain_signal', 1)");
     expect(await rr.query(ENQUEUE_SQL)).toHaveLength(1);
   });
 });

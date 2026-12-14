@@ -81,7 +81,7 @@ test.describe('log positions under concurrency', () => {
     await b.rollback();
     expect(await sqlError(append(b, c, 16, 'sixteenth b', ['b']))).toMatchObject({ code: 'RP003', constraint: 'max_task_logs' });
     expect(await logRows(e, id)).toEqual({ entries: 16, logs: 16, counts: 16 });
-    expect(await e.query('select log from ripresa.logs where task_id = $1 and log like $2', [id, 'sixteenth%'])).toEqual([{ log: 'sixteenth a' }]);
+    expect(await e.query('select log from durabo.logs where task_id = $1 and log like $2', [id, 'sixteenth%'])).toEqual([{ log: 'sixteenth a' }]);
   });
 
   test('four READ COMMITTED appenders and two keyset readers: positions dense, each append contiguous, every entry read once in order', async ({ db, sessions }) => {
@@ -132,7 +132,7 @@ test.describe('log positions under concurrency', () => {
     // Each append's two entries are contiguous and its checkpoint names them.
     const rows = await e.query<{ position: string; seq: number; value: string; from: string }>(
       `select e.position, e.seq, e.value #>> '{}' as value, c.value ->> 'from' as from
-       from ripresa.log_entries e join ripresa.checkpoints c on c.task_id = e.task_id and c.seq = e.seq
+       from durabo.log_entries e join durabo.checkpoints c on c.task_id = e.task_id and c.seq = e.seq
        where e.task_id = $1 order by e.position`,
       [id],
     );

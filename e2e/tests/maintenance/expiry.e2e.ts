@@ -20,13 +20,13 @@ const at = (ms: number): number => Date.parse(T0) + ms;
 async function expiry(e: Engine, id: string): Promise<{ state: string; retained: number | null; expires: number | null }> {
   const r = await e.one<{ state: string; retained: string | null; expires: Date | null }>(
     `select state, (extract(epoch from expire_at - finished_at) * 1000)::bigint as retained, expire_at as expires
-       from ripresa_test.tasks where id = $1`,
+       from durabo_test.tasks where id = $1`,
     [id],
   );
   return { state: r.state, retained: r.retained === null ? null : Number(r.retained), expires: r.expires?.getTime() ?? null };
 }
 
-const left = async (e: Engine, id: string): Promise<boolean> => (await e.query('select 1 from ripresa_test.tasks where id = $1', [id])).length > 0;
+const left = async (e: Engine, id: string): Promise<boolean> => (await e.query('select 1 from durabo_test.tasks where id = $1', [id])).length > 0;
 
 /**
  * A tick's retention report, after the tick that publishes the retention fence when that one does
@@ -175,7 +175,7 @@ test.describe('retention fixed when a task finishes (E17)', () => {
     await e.fail(await e.claimOne(), BOOM, false);
     expect(await expiry(e, id)).toEqual({ state: 'failed', retained: HOUR, expires: at(HOUR) });
     await e.advance(1000);
-    expect((await e.one<{ s: string }>('select ripresa_v1.resume($1) as s', [id])).s).toBe('resumed');
+    expect((await e.one<{ s: string }>('select durabo_v1.resume($1) as s', [id])).s).toBe('resumed');
     expect(await expiry(e, id)).toEqual({ state: 'ready', retained: null, expires: null });
     // Past its old expire_at, a task that isn't final stays.
     await e.setNow(new Date(at(2 * HOUR)));
@@ -201,7 +201,7 @@ test.describe('retention fixed when a task finishes (E17)', () => {
     // Past the parent's expire_at: kept, since it has a child; and no delete gets past the guard.
     await e.setNow(new Date(at(120_000)));
     expect(await retentionTick(e)).toMatchObject({ deleted: 0, kept: 1 });
-    await e.query('delete from ripresa.finished_overflow where id = $1', [parent]);
+    await e.query('delete from durabo.finished_overflow where id = $1', [parent]);
     expect(await left(e, parent)).toBe(true);
     // The child goes at its hour, and the parent after it.
     await e.setNow(new Date(at(HOUR)));
@@ -217,7 +217,7 @@ test.describe('retention fixed when a task finishes (E17)', () => {
     const e = await Engine.open(db);
     await e.putQueue('q', { retention_ms: HOUR });
     const reservation = async (key: string) =>
-      (await e.query<{ task_id: string; expires_at: Date | null }>("select task_id, expires_at from ripresa.idempotency_keys where queue = 'q' and key = $1", [key]))[0];
+      (await e.query<{ task_id: string; expires_at: Date | null }>("select task_id, expires_at from durabo.idempotency_keys where queue = 'q' and key = $1", [key]))[0];
     // a finishes at once, b half an hour later: their expire_at are at an hour and an hour and a half.
     const a = await e.enqueue('q', 'job', 'a', { idempotency_key: 'a' });
     await e.complete(await e.claimOne());
@@ -243,7 +243,7 @@ test.describe('retention fixed when a task finishes (E17)', () => {
     await e.putQueue('q', { retention_ms: 1000 });
     await e.setNow(new Date(at(3 * HOUR) - 1));
     expect((await e.tick()).report.retention).toMatchObject({ keys_expired: 0 });
-    const again = await e.one<{ task_id: string; created: boolean }>(`select * from ripresa_v1.enqueue('q', 'job', '{}', '{"idempotency_key": "b"}')`);
+    const again = await e.one<{ task_id: string; created: boolean }>(`select * from durabo_v1.enqueue('q', 'job', '{}', '{"idempotency_key": "b"}')`);
     expect(again).toEqual({ task_id: b, created: false });
     await e.setNow(new Date(at(3 * HOUR)));
     expect((await e.tick()).report.retention).toMatchObject({ keys_expired: 1 });
@@ -267,7 +267,7 @@ test.describe('retention fixed when a task finishes (E17)', () => {
     expect([await left(e, kept), await left(e, gone)]).toEqual([true, false]);
     const again = await e.tick();
     expect(again.report.retention).toMatchObject({ deleted: 0, errors: 0, next_due_at: null });
-    expect(await e.query("select job from ripresa_v1.maintenance_lag() where job = 'retention'")).toEqual([]);
+    expect(await e.query("select job from durabo_v1.maintenance_lag() where job = 'retention'")).toEqual([]);
   });
 
   test('the retention job\'s plans and costs: through tasks_expire, every queue at once, an idle pass costs the same over 10,000 finished tasks as over 100, and a pass deletes what expired in expiry order', { timeout: 120_000 }, async ({
@@ -276,16 +276,16 @@ test.describe('retention fixed when a task finishes (E17)', () => {
   }) => {
     invariants.optOut('grows its finished tasks with generate_series inserts, without the attempts the engine would write', ['I5']);
     const s = await db.session();
-    await s.query(`set ripresa.fake_now = ${lit(CLAIMS_T0)}`);
+    await s.query(`set durabo.fake_now = ${lit(CLAIMS_T0)}`);
     // Ten queues of 1 to 10 days' retention; finished tasks spread over them.
-    for (let q = 1; q <= 10; q++) await s.query("select ripresa_v1.put_queue($1, jsonb_build_object('retention_ms', $2::bigint))", [`r${q}`, q * 86_400_000]);
+    for (let q = 1; q <= 10; q++) await s.query("select durabo_v1.put_queue($1, jsonb_build_object('retention_ms', $2::bigint))", [`r${q}`, q * 86_400_000]);
     const grow = async (series: number, n: number) => {
       for (let q = 1; q <= 10; q++) {
         await growBacklog(s, { queue: `r${q}`, series: series * 16 + q, state: 'succeeded', version: 1, runAt: `${lit(CLAIMS_T0)}::timestamptz - interval '2 hours'` }, 0, n / 10);
       }
-      await s.query('vacuum analyze ripresa.tasks, ripresa.finished_overflow, ripresa.retention_due');
+      await s.query('vacuum analyze durabo.tasks, durabo.finished_overflow, durabo.retention_due');
     };
-    const retentionPass = 'select ripresa.tick_retention(ripresa.now(), clock_timestamp() + interval \'100 milliseconds\', 4)';
+    const retentionPass = 'select durabo.tick_retention(durabo.now(), clock_timestamp() + interval \'100 milliseconds\', 4)';
     for (const setting of ['jit = off', 'enable_seqscan = off', 'enable_bitmapscan = off', 'enable_sort = off']) await s.query(`set ${setting}`);
     const idle = async () => {
       for (let i = 0; i < 4; i++) await s.query(retentionPass);
@@ -300,13 +300,13 @@ test.describe('retention fixed when a task finishes (E17)', () => {
     // retention). E17: they are in the overflow table with their due entries (growBacklog), so the
     // row-delete cursor deletes them: the first tick publishes the retention fence, and the next,
     // whose seal settles it, deletes them in expiry order through index probes.
-    await s.query(`set ripresa.fake_now = ${lit(new Date(Date.parse(CLAIMS_T0) + 86_400_000).toISOString())}`);
-    const report = async () => (await s.query<{ report: Record<string, Record<string, unknown>> }>('select report from ripresa_v1.tick(null, 60000)')).rows[0]!.report;
+    await s.query(`set durabo.fake_now = ${lit(new Date(Date.parse(CLAIMS_T0) + 86_400_000).toISOString())}`);
+    const report = async () => (await s.query<{ report: Record<string, Record<string, unknown>> }>('select report from durabo_v1.tick(null, 60000)')).rows[0]!.report;
     expect((await report()).retention).toMatchObject({ fence_published: true, deleted: 0 });
-    const plans = await statementPlans(s, 'select * from ripresa_v1.tick(null, 60000)');
+    const plans = await statementPlans(s, 'select * from durabo_v1.tick(null, 60000)');
     expect(planProblems(plans)).toEqual([]);
     expect(plans.some((p) => p.query.replace(/\s+/g, ' ').includes('and d.expire_at <= v_limit'))).toBe(true);
     expect((await report()).retention).toMatchObject({ deleted: 1010, errors: 0 });
-    expect(await s.query("select queue, count(*)::int as n from ripresa_test.tasks where queue in ('r1', 'r2') group by queue order by queue").then((r) => r.rows)).toEqual([{ queue: 'r2', n: 1010 }]);
+    expect(await s.query("select queue, count(*)::int as n from durabo_test.tasks where queue in ('r1', 'r2') group by queue order by queue").then((r) => r.rows)).toEqual([{ queue: 'r2', n: 1010 }]);
   });
 });

@@ -16,7 +16,7 @@ import './tasks-more.ts';
 import './tasks-waits.ts';
 
 function spinningLogger(spec: { match: string; ms: number; marker: string }): Logger {
-  const base = new ConsoleLogger({ name: 'ripresa.worker' });
+  const base = new ConsoleLogger({ name: 'durabo.worker' });
   let spun = false;
   const at = (level: LogLevel) => (message: string, fields?: LogFields): void => {
     base[level](message, fields);

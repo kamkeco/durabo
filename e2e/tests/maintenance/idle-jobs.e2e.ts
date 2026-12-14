@@ -17,21 +17,21 @@ import { Engine } from '../engine/helpers.ts';
 
 const WEEK = 7 * 24 * 3600 * 1000;
 const DAY = 24 * 3600 * 1000;
-const job = (name: string) => `select ripresa.tick_${name}(ripresa.now(), clock_timestamp() + interval '100 milliseconds', 4)`;
+const job = (name: string) => `select durabo.tick_${name}(durabo.now(), clock_timestamp() + interval '100 milliseconds', 4)`;
 
 /** One retention call, its budget already spent (one batch still runs); returns its report. */
 async function retention(e: Engine): Promise<Record<string, unknown>> {
   return (await e.one<{ r: Record<string, unknown> }>(
-    "select ripresa.tick_retention(ripresa.now(), clock_timestamp() - interval '1 second', 4) as r")).r;
+    "select durabo.tick_retention(durabo.now(), clock_timestamp() - interval '1 second', 4) as r")).r;
 }
 
 test.describe('the idle tick', () => {
   test("retention and the cascade cost an idle tick no more than promote's probe and a few buffers", async ({ db }) => {
     const e = await Engine.open(db);
     await e.putQueue('q', {});
-    await e.query(`select ripresa_v1.enqueue('q', 'job', '{}') from generate_series(1, 1000)`);
-    await e.query(`select ripresa_v1.register_worker(ripresa.uuidv7(), '{"queues": ["q"]}') from generate_series(1, 500)`);
-    await e.query('vacuum analyze ripresa.workers');
+    await e.query(`select durabo_v1.enqueue('q', 'job', '{}') from generate_series(1, 1000)`);
+    await e.query(`select durabo_v1.register_worker(durabo.uuidv7(), '{"queues": ["q"]}') from generate_series(1, 500)`);
+    await e.query('vacuum analyze durabo.workers');
     for (const s of ['jit = off', 'enable_seqscan = off', 'enable_bitmapscan = off', 'enable_sort = off']) await e.query(`set ${s}`);
     for (let i = 0; i < 8; i++) await e.tick();
     const cost: Record<string, number> = {};
@@ -58,7 +58,7 @@ test.describe('the idle tick', () => {
     const e = await Engine.open(db);
     const first = '01a1b21d-0000-7000-8000-00000000000a';
     const early = '01a1b21d-0000-7000-8000-00000000000b';
-    await e.query("select ripresa_v1.register_worker($1, '{}')", [first]);
+    await e.query("select durabo_v1.register_worker($1, '{}')", [first]);
     const due = e.now.getTime() + WEEK;
     expect(Date.parse((await e.tick()).report.retention!.next_due_at as string)).toBe(due);
     await e.advance(1000);
@@ -66,10 +66,10 @@ test.describe('the idle tick', () => {
 
     // The clock set back two weeks: a registration made then is due first, and is deleted.
     await e.advance(-2 * WEEK);
-    await e.query("select ripresa_v1.register_worker($1, '{}')", [early]);
+    await e.query("select durabo_v1.register_worker($1, '{}')", [early]);
     await e.advance(WEEK + 1);
     expect((await e.tick()).report.retention).toMatchObject({ workers_deleted: 1, errors: 0 });
-    expect(await e.query('select id from ripresa.workers')).toEqual([{ id: first }]);
+    expect(await e.query('select id from durabo.workers')).toEqual([{ id: first }]);
   });
 
   test('a registration that commits after a call is reported by the next and deleted at the first call after its week', async ({ db }) => {
@@ -79,7 +79,7 @@ test.describe('the idle tick', () => {
     const t0 = writer.now.getTime();
     // Registered at T0 in a transaction still open when retention looks, 30 s before its week.
     await writer.query('begin');
-    await writer.query("select ripresa_v1.register_worker($1, '{}')", [late]);
+    await writer.query("select durabo_v1.register_worker($1, '{}')", [late]);
     await e.advance(WEEK - 30_000);
     expect((await e.tick()).report.retention).toMatchObject({ workers_deleted: 0, next_due_at: null, errors: 0 });
     await writer.query('commit');
@@ -89,7 +89,7 @@ test.describe('the idle tick', () => {
     // A week and a millisecond after T0, within a minute of the look: deleted (254044cd: kept).
     await e.advance(20_001);
     expect((await e.tick()).report.retention).toMatchObject({ workers_deleted: 1, errors: 0 });
-    expect(await e.query('select id from ripresa.workers')).toEqual([]);
+    expect(await e.query('select id from durabo.workers')).toEqual([]);
   });
 
   // E17 B3: L1's sweep, whose restart a clock set back left days ahead, is gone; the row-delete
@@ -103,27 +103,27 @@ test.describe('the idle tick', () => {
     const t0 = e.now.getTime();
     await e.putQueue('q', { retention_ms: 0 });
     await e.advance(20 * DAY);
-    const { task_id } = await e.one<{ task_id: string }>("select task_id from ripresa_v1.enqueue('q', 'job', '{}')");
+    const { task_id } = await e.one<{ task_id: string }>("select task_id from durabo_v1.enqueue('q', 'job', '{}')");
     const lease = await e.claimOne('q');
-    await e.query(`insert into ripresa.checkpoints (task_id, seq, kind, name, value, epoch, created_at)
-                   select $1, g, 'step', 's', '{}', 1, ripresa.now() from generate_series(0, 999) as g`, [task_id]);
+    await e.query(`insert into durabo.checkpoints (task_id, seq, kind, name, value, epoch, created_at)
+                   select $1, g, 'step', 's', '{}', 1, durabo.now() from generate_series(0, 999) as g`, [task_id]);
     await e.complete(lease);
     expect((await e.tick()).report.retention).toMatchObject({ fence_published: true, deleted: 0 });
     expect((await e.tick()).report.retention).toMatchObject({ deleted: 0, errors: 0 });
-    expect(await e.one('select cursor_id::text as id from ripresa.retention_cursor')).toEqual({ id: task_id });
+    expect(await e.one('select cursor_id::text as id from durabo.retention_cursor')).toEqual({ id: task_id });
 
     // A registration at T0 left uncommitted; the clock set back to a week and a millisecond after
     // it, the cursor's restart still days ahead; a call that can't see it; then the commit.
     await writer.query('begin');
-    await writer.query("select ripresa_v1.register_worker($1, '{}')", [late]);
+    await writer.query("select durabo_v1.register_worker($1, '{}')", [late]);
     await e.setNow(new Date(t0 + WEEK + 1));
-    await e.query("select ripresa_v1.register_worker($1, '{}')", [live]);
+    await e.query("select durabo_v1.register_worker($1, '{}')", [live]);
     expect(await retention(e)).toMatchObject({ workers_deleted: 0, errors: 0 });
     await writer.query('commit');
     // The next call deletes it and keeps the live one (254044cd: kept both past the restart).
     await e.advance(1);
     expect(await retention(e)).toMatchObject({ workers_deleted: 1, errors: 0 });
-    expect(await e.query('select id from ripresa.workers')).toEqual([{ id: live }]);
+    expect(await e.query('select id from durabo.workers')).toEqual([{ id: live }]);
   });
 
   test("a registration made after an empty call is in the next call's next_due_at", async ({ db }) => {
@@ -132,7 +132,7 @@ test.describe('the idle tick', () => {
     const t0 = e.now.getTime();
     expect((await e.tick()).report.retention).toMatchObject({ next_due_at: null, errors: 0 });
     await e.advance(1000);
-    await e.query("select ripresa_v1.register_worker($1, '{}')", [added]);
+    await e.query("select durabo_v1.register_worker($1, '{}')", [added]);
     // At 254044cd the empty call's bound held until the restart, and this reported null.
     await e.advance(1000);
     expect(Date.parse((await e.tick()).report.retention!.next_due_at as string)).toBe(t0 + 1000 + WEEK);

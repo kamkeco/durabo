@@ -48,7 +48,7 @@ test.describe('python sdk: handlers that outlive their lease', () => {
   for (const task of ['stuck_sync', 'stuck_blocking', 'stuck_swallow'] as const) {
     test(`a partitioned worker whose handler doesn't stop (${task}) ends itself before its lease expires`, { timeout: 90_000 }, async ({ db, fx, network, python }) => {
       const proxy = await network.proxy({ name: 'worker-a' });
-      const a = await python.worker(ARGS, { name: 'worker-a', env: { RIPRESA_DSN: proxy.url } });
+      const a = await python.worker(ARGS, { name: 'worker-a', env: { DURABO_DSN: proxy.url } });
       const id = await enqueue(db, 'stuck', task, { secs: 15 });
       await waitForEffect(fx, id, 'work', { phase: 'start', attempt: 1 });
 
@@ -56,7 +56,7 @@ test.describe('python sdk: handlers that outlive their lease', () => {
       // The lease epoch 1 holds: no renew gets through any more (one already sent could only make
       // it later, which makes the check below stricter, not weaker).
       const lease = await db.one<{ expires_at: Date; epoch: string }>(
-        'select l.expires_at, t.epoch from ripresa.tasks t join ripresa.leases l on l.task_id = t.id where t.id = $1',
+        'select l.expires_at, t.epoch from durabo.tasks t join durabo.leases l on l.task_id = t.id where t.id = $1',
         [id],
       );
       expect(Number(lease.epoch)).toBe(1);
@@ -68,7 +68,7 @@ test.describe('python sdk: handlers that outlive their lease', () => {
       expect(exit.code).toBe(EXIT_STUCK_HANDLER);
       // On the database's clock, A had ended before its lease could expire.
       expect(exitedBy + ahead).toBeLessThan(lease.expires_at.getTime());
-      expect(a.output()).toContain(`CRITICAL ripresa.worker: task ${id} (epoch 1): user code of this attempt is still running at its local lease deadline`);
+      expect(a.output()).toContain(`CRITICAL durabo.worker: task ${id} (epoch 1): user code of this attempt is still running at its local lease deadline`);
 
       await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('succeeded');
       expect(await taskRow(db, id)).toMatchObject({ result: 2, failures: 0, losses: 1 });
@@ -80,12 +80,12 @@ test.describe('python sdk: handlers that outlive their lease', () => {
   for (const via of ['task', 'thread'] as const) {
     test(`work a handler started and never awaited (a ${via}) ends its process at the lease's local deadline`, { timeout: 90_000 }, async ({ db, fx, network, python }) => {
       const proxy = await network.proxy({ name: 'worker-a' });
-      const a = await python.worker(ARGS, { name: 'worker-a', env: { RIPRESA_DSN: proxy.url } });
+      const a = await python.worker(ARGS, { name: 'worker-a', env: { DURABO_DSN: proxy.url } });
       const id = await enqueue(db, 'stuck', 'escaped', { secs: 15, via });
       await waitForEffect(fx, id, 'work', { phase: 'beat', attempt: 1 });
 
       proxy.blackhole();
-      const lease = await db.one<{ expires_at: Date }>('select expires_at from ripresa.leases where task_id = $1', [id]);
+      const lease = await db.one<{ expires_at: Date }>('select expires_at from durabo.leases where task_id = $1', [id]);
       const ahead = await dbClockAheadAtMost(db);
       const b = await python.worker(ARGS, { name: 'worker-b' });
 
@@ -95,7 +95,7 @@ test.describe('python sdk: handlers that outlive their lease', () => {
       expect(exit.code).toBe(EXIT_STUCK_HANDLER);
       expect(exitedBy + ahead).toBeLessThan(lease.expires_at.getTime());
       expect(a.output()).toContain(`task ${id}: attempt 1 abandoned after losing its lease`);
-      expect(a.output()).toContain(`CRITICAL ripresa.worker: task ${id} (epoch 1): user code of this attempt is still running at its local lease deadline`);
+      expect(a.output()).toContain(`CRITICAL durabo.worker: task ${id} (epoch 1): user code of this attempt is still running at its local lease deadline`);
 
       await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('succeeded');
       const old = await expectFenced(fx, id, b.pid);
@@ -136,7 +136,7 @@ test.describe('python sdk: handlers that outlive their lease', () => {
     expect(a.output()).toMatch(new RegExp(`task ${id} \\(epoch 1\\): user code of this attempt is still running at its local lease deadline`));
     expect(a.output()).not.toMatch(/released for another worker/);
     const lease = await db.one<{ expires_at: Date; epoch: string }>(
-      'select l.expires_at, t.epoch from ripresa.tasks t join ripresa.leases l on l.task_id = t.id where t.id = $1',
+      'select l.expires_at, t.epoch from durabo.tasks t join durabo.leases l on l.task_id = t.id where t.id = $1',
       [id],
     );
     expect(Number(lease.epoch)).toBe(1);
@@ -154,19 +154,19 @@ test.describe('python sdk: handlers that outlive their lease', () => {
     const proxy = await network.proxy({ name: 'worker-a' });
     const url = new URL(proxy.url);
     url.searchParams.set('application_name', 'worker-a');
-    const a = await python.worker(ARGS, { name: 'worker-a', env: { RIPRESA_DSN: url.toString() } });
+    const a = await python.worker(ARGS, { name: 'worker-a', env: { DURABO_DSN: url.toString() } });
     const id = await enqueue(db, 'stuck', 'swallow_once', { secs: 15 });
     await waitForEffect(fx, id, 'work', { phase: 'start', attempt: 1 });
     // Once A's renewal connection is up and has renewed, the next renew hangs mid-call.
     await waitUntil(
       async () =>
-        (await db.query("select 1 from pg_stat_activity where application_name = 'worker-a' and query like '%ripresa_v1.renew(%' and state = 'idle'"))[0],
+        (await db.query("select 1 from pg_stat_activity where application_name = 'worker-a' and query like '%durabo_v1.renew(%' and state = 'idle'"))[0],
       "worker A's first renew",
       { timeoutMs: 10_000, intervalMs: 20 },
     );
 
     proxy.blackhole();
-    const lease = await db.one<{ expires_at: Date }>('select expires_at from ripresa.leases where task_id = $1', [id]);
+    const lease = await db.one<{ expires_at: Date }>('select expires_at from durabo.leases where task_id = $1', [id]);
     // A renew that hangs on a silent network, not on a lock: the watchdog cuts it, and aborts the
     // handler at 2/3 of the lease, before the lease expires.
     const cancelled = await waitForEffect(fx, id, 'work', { phase: 'cancelled', attempt: 1, timeoutMs: 10_000 });

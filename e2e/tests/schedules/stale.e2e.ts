@@ -9,7 +9,7 @@ import { BOOM, T0 } from '../engine/helpers.ts';
 import { type Level, sessionAt, settle } from '../waits/helpers.ts';
 import { Scheduler } from './helpers.ts';
 
-const TICK_SQL = 'select * from ripresa_v1.tick(null, 60000)';
+const TICK_SQL = 'select * from durabo_v1.tick(null, 60000)';
 const at = (ms: number) => new Date(Date.parse(T0) + ms).toISOString();
 const PAIRS: Array<[Level, Level]> = [
   ['read committed', 'read committed'],
@@ -33,15 +33,15 @@ for (const event of ['resume', 'finish'] as const) {
 
         // The tick's transaction takes its snapshot; the other session's change commits after it.
         const ticker = await sessionAt(sessions, 'ticker', tickLevel);
-        await ticker.query("select set_config('ripresa.fake_now', $1, false)", [at(2_000)]);
+        await ticker.query("select set_config('durabo.fake_now', $1, false)", [at(2_000)]);
         await ticker.begin();
         await ticker.query('select 1');
         const other = await sessionAt(sessions, 'other', otherLevel);
-        await other.query("select set_config('ripresa.fake_now', $1, false)", [at(1_500)]);
+        await other.query("select set_config('durabo.fake_now', $1, false)", [at(1_500)]);
         if (event === 'resume') {
-          expect(await other.query('select ripresa_v1.resume($1) as s', [first!.task_id])).toEqual([{ s: 'resumed' }]);
+          expect(await other.query('select durabo_v1.resume($1) as s', [first!.task_id])).toEqual([{ s: 'resumed' }]);
         } else {
-          expect(await other.query('select ripresa_v1.complete($1, $2, $3, $4) as s', [lease.task_id, lease.epoch, lease.lease_token, '"done"'])).toEqual([
+          expect(await other.query('select durabo_v1.complete($1, $2, $3, $4) as s', [lease.task_id, lease.epoch, lease.lease_token, '"done"'])).toEqual([
             { s: 'ok' },
           ]);
         }

@@ -11,8 +11,8 @@ import importlib
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-import ripresa
-from ripresa import Context, SyncContext
+import durabo
+from durabo import Context, SyncContext
 
 from tasks import app, fx
 
@@ -45,9 +45,9 @@ def _refused(call: Any) -> str:
     """What a durable call refused at the call raises, or "took a number" if it wasn't refused."""
     try:
         made = call()
-    except ripresa.ValueProfileError as exc:
+    except durabo.ValueProfileError as exc:
         return f"ValueProfileError({exc.field})"
-    except ripresa.RipresaError as exc:
+    except durabo.DuraboError as exc:
         return f"{type(exc).__name__}: {exc}"
     if asyncio.iscoroutine(made):
         made.close()
@@ -56,7 +56,7 @@ def _refused(call: Any) -> str:
 
 @app.task("nested_durable", queue="flow")
 async def nested_durable(ctx: Context, p: dict[str, Any]) -> dict[str, str]:
-    """Durable calls inside a step's function, sync or async, and a step named ``ripresa:...``:
+    """Durable calls inside a step's function, sync or async, and a step named ``durabo:...``:
     refused at the call, before they take a number, so the next step takes the number after."""
 
     async def nested_async() -> str:
@@ -68,7 +68,7 @@ async def nested_durable(ctx: Context, p: dict[str, Any]) -> dict[str, str]:
 
     out = {"async": await ctx.step("outer_async", nested_async)}
     out["sync"] = await ctx.step("outer_sync", nested_sync, timeout=5)
-    out["reserved"] = _refused(lambda: ctx.step("ripresa:race", lambda: 1))
+    out["reserved"] = _refused(lambda: ctx.step("durabo:race", lambda: 1))
     out["next"] = await ctx.step("next", lambda: "ran")
     return out
 
@@ -97,7 +97,7 @@ def bad_timeouts_sync(ctx: SyncContext, p: dict[str, Any]) -> list[str]:
                 else:
                     ctx.transaction("t", lambda c: 1, timeout=t)
                 out.append("took a number")
-            except ripresa.ValueProfileError as exc:
+            except durabo.ValueProfileError as exc:
                 out.append(f"ValueProfileError({exc.field})")
     ctx.step("after", lambda: "after")
     return out
@@ -106,7 +106,7 @@ def bad_timeouts_sync(ctx: SyncContext, p: dict[str, Any]) -> list[str]:
 @app.task("nested_durable_sync", queue="flow")
 def nested_durable_sync(ctx: SyncContext, p: dict[str, Any]) -> dict[str, str]:
     out = {"sync": ctx.step("outer_sync", lambda: _refused(lambda: ctx.step("inner", lambda: 1)))}
-    out["reserved"] = _refused(lambda: ctx.step("ripresa:mine", lambda: 1))
+    out["reserved"] = _refused(lambda: ctx.step("durabo:mine", lambda: 1))
     out["next"] = ctx.step("next", lambda: "ran")
     return out
 
@@ -163,7 +163,7 @@ async def race_shrinks(ctx: Context, p: dict[str, Any]) -> str:
 def _race_refusal(ctx: Context, *calls: Any) -> str:
     try:
         made = ctx.race(*calls)
-    except ripresa.ValueProfileError as exc:
+    except durabo.ValueProfileError as exc:
         return str(exc)
     made.close()
     return "took a number"
@@ -242,7 +242,7 @@ def _implicit() -> None:
 
 
 def _open_missing() -> None:
-    with open("/nonexistent/ripresa-e2e", encoding="utf-8"):
+    with open("/nonexistent/durabo-e2e", encoding="utf-8"):
         pass
 
 
@@ -291,7 +291,7 @@ def _observed(exc: Exception) -> dict[str, Any]:
         "context": None if context is None else f"{type(context).__qualname__}: {context}",
         "context_is_cause": context is not None and context is cause,
         "suppress_context": exc.__suppress_context__,
-        "step_error": isinstance(exc, ripresa.StepError),
+        "step_error": isinstance(exc, durabo.StepError),
     }
 
 
@@ -396,7 +396,7 @@ async def local_nonretryable(ctx: Context, p: dict[str, Any]) -> str:
     """A step raises a NonRetryable whose class is defined in the handler, so it becomes a
     StepError: uncaught, it still fails the task without a retry."""
 
-    class Stop(ripresa.NonRetryable):
+    class Stop(durabo.NonRetryable):
         pass
 
     def stop() -> str:
@@ -426,7 +426,7 @@ async def sdk_errors(ctx: Context, p: dict[str, Any]) -> dict[str, str]:
     ):
         try:
             await call()
-        except (ripresa.StepTimeout, ripresa.ValueProfileError) as exc:
+        except (durabo.StepTimeout, durabo.ValueProfileError) as exc:
             seen[name] = type(exc).__name__
     await ctx.sleep(float(p.get("secs", 0.2)))
     if p.get("fail"):

@@ -25,8 +25,8 @@ import time
 import uuid
 from typing import Any
 
-import ripresa
-from ripresa._lease import Keeper, Lease, _backstop
+import durabo
+from durabo._lease import Keeper, Lease, _backstop
 
 import tasks  # first: it puts e2e/support, with the ledger, on the path
 import tasks_work
@@ -48,7 +48,7 @@ class Gate:
 
     def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
         me = threading.current_thread()
-        gated = me.name == "ripresa-watchdog" and self.armed.is_set() and not self.held.is_set()
+        gated = me.name == "durabo-watchdog" and self.armed.is_set() and not self.held.is_set()
         if gated:
             self.held.set()
             if not self.go.wait(10):
@@ -171,7 +171,7 @@ def late() -> int:
     1.5 s later a callback of it starts a piece, then holds the GIL in a C call, so that only what
     the start itself did can end the process with the watchdog's status: before the fix it armed
     faulthandler for a moment already past (1 ms), which ended it with status 1."""
-    ripresa.enable_logging(logging.INFO)
+    durabo.enable_logging(logging.INFO)
     keeper = Keeper("", {}, uuid.uuid4(), 30_000, lambda lease: None)
     lease = Lease(uuid.uuid4(), 1, uuid.uuid4(), 30.0, time.monotonic())
     keeper.add(lease)
@@ -193,7 +193,7 @@ def late() -> int:
 async def serve(lease: float) -> None:
     """A worker whose handler task, when it is created, waits until the watchdog's next arming is
     held; gil_takeover then lets it go."""
-    ripresa.enable_logging(logging.INFO)
+    durabo.enable_logging(logging.INFO)
     worker = tasks.app.worker(queues=["work"], concurrency=1, lease=lease, poll_interval=0.1, shutdown_grace=0.1)
 
     def factory(loop: asyncio.AbstractEventLoop, coro: Any, **kwargs: Any) -> asyncio.Task[Any]:

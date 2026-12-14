@@ -13,9 +13,9 @@ from datetime import UTC, datetime, timedelta
 import psycopg
 from pydantic import BaseModel
 
-import ripresa
+import durabo
 
-app = ripresa.App("postgresql://ripresa:ripresa@127.0.0.1:55440/example")
+app = durabo.App("postgresql://durabo:durabo@127.0.0.1:55440/example")
 
 
 @dataclass
@@ -34,8 +34,8 @@ def charge(order: Order, key: str) -> int:
     return order.amount_cents
 
 
-@app.task("charge-order", queue="orders", max_attempts=5, retry=ripresa.RetryPolicy.exponential(2.0))
-async def charge_order(ctx: ripresa.Context, order: Order) -> Receipt:
+@app.task("charge-order", queue="orders", max_attempts=5, retry=durabo.RetryPolicy.exponential(2.0))
+async def charge_order(ctx: durabo.Context, order: Order) -> Receipt:
     async def reserve() -> int:
         await asyncio.sleep(0)
         return order.amount_cents
@@ -50,11 +50,11 @@ async def charge_order(ctx: ripresa.Context, order: Order) -> Receipt:
 
 
 @app.task("nightly-report", queue="reports")
-def nightly_report(ctx: ripresa.SyncContext, day: str) -> dict[str, int]:
+def nightly_report(ctx: durabo.SyncContext, day: str) -> dict[str, int]:
     rows = ctx.step("count", lambda: 42)
     ctx.sleep(1.5)
     if rows < 0:
-        raise ripresa.NonRetryable("negative count")
+        raise durabo.NonRetryable("negative count")
     return {"day": len(day), "rows": rows}
 
 

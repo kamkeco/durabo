@@ -1,7 +1,7 @@
 ----------------------------- MODULE AgentBudget -----------------------------
 (***************************************************************************)
 (* Budgets for model and tool calls (E22, .ael/agents.k; built             *)
-(* in sql/ripresa/340_budgets.sql: Begin, Admit are budget_reserve, Settle *)
+(* in sql/durabo/340_budgets.sql: Begin, Admit are budget_reserve, Settle *)
 (* budget_settle, EndAttempt tasks_budget_end, ChangeLimit put_budget).    *)
 (* A budget is one row: limit, spent, reserved.                            *)
 (* Before a call, budget_reserve locks the row (FOR NO KEY UPDATE, under    *)

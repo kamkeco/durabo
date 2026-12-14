@@ -23,18 +23,18 @@ import os
 import sys
 from typing import Any
 
-import ripresa
-from ripresa import Context, NonRetryable, VersionDrained
-from ripresa._errors import stored_type
+import durabo
+from durabo import Context, NonRetryable, VersionDrained
+from durabo._errors import stored_type
 
 from tasks import fx
 
 Q = "versioning"
-# The deploy: the worker's argument, or RIPRESA_E2E_DEPLOY where python -m ripresa replay imports this
+# The deploy: the worker's argument, or DURABO_E2E_DEPLOY where python -m durabo replay imports this
 # module as the application (--app versioning:app).
-DEPLOY = sys.argv[2] if len(sys.argv) > 2 and sys.argv[1] == "worker" else os.environ.get("RIPRESA_E2E_DEPLOY", "new")
+DEPLOY = sys.argv[2] if len(sys.argv) > 2 and sys.argv[1] == "worker" else os.environ.get("DURABO_E2E_DEPLOY", "new")
 NEW = DEPLOY in ("new", "late")
-app = ripresa.App()
+app = durabo.App()
 
 
 async def step(ctx: Context, name: str) -> str:
@@ -150,17 +150,17 @@ async def boom(ctx: Context, p: dict[str, Any]) -> list[str]:
 async def bad_patch(ctx: Context, p: dict[str, Any]) -> dict[str, Any]:
     """A patch id the name rule refuses, and the SDK's prefix: the value profile's error, before anything."""
     out: dict[str, Any] = {}
-    for given in ["", "has space", "ripresa:mine", "x" * 129]:
+    for given in ["", "has space", "durabo:mine", "x" * 129]:
         try:
             ctx.patched(given)
-        except ripresa.ValueProfileError as exc:
+        except durabo.ValueProfileError as exc:
             out[given[:10]] = str(exc)
     inside: list[str] = []
 
     def body() -> int:
         try:
             ctx.patched("inside")
-        except ripresa.RipresaError as exc:
+        except durabo.DuraboError as exc:
             inside.append(type(exc).__name__)
         return 1
 
@@ -239,7 +239,7 @@ async def parent(ctx: Context, p: dict[str, Any]) -> dict[str, Any]:
         out["spawn"] = type(exc).__name__
     try:
         await step(ctx, "after")
-    except ripresa.RipresaError as exc:
+    except durabo.DuraboError as exc:
         out["after"] = "refused" if "no durable call" in str(exc) else str(exc)
     return out
 
@@ -283,7 +283,7 @@ def main() -> None:
     if sys.argv[1] == "roundtrip":
         print(json.dumps(asyncio.run(roundtrip())), flush=True)
         return
-    ripresa.enable_logging()
+    durabo.enable_logging()
     if DEPLOY == "late":
         _record_late()
     worker = app.worker(queues=[Q], concurrency=8, lease=10, poll_interval=0.1)
@@ -294,7 +294,7 @@ def _record_late() -> None:
     """A broken SDK: a taken patch is held back from the first flush after it, so the next durable
     call's checkpoint is recorded first and the patch only at a later flush: the engine answers
     ``conflict``, which is nondeterminism."""
-    from ripresa import _run
+    from durabo import _run
 
     flush = _run.Run.flush
 

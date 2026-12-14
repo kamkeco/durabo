@@ -18,8 +18,8 @@ const BIN = pgBin();
 test('CLI slice 5, item 6: sslcrl, PGSSLCRL and the default ~/.postgresql/root.crl: a revoked server certificate is refused, one that isn\'t revoked connects, only with a root certificate file as in libpq; sslcrldir stays refused', { timeout: 180_000, skip: skipWithoutPg(BIN) }, async ({ procs }) => {
   const server = await startTlsServer(BIN, { signedByCa: true });
   const ca = server.ca as NonNullable<typeof server.ca>;
-  const home = mkdtempSync('/tmp/ripresa-crl-home-');
-  const bare = mkdtempSync('/tmp/ripresa-crl-bare-');
+  const home = mkdtempSync('/tmp/durabo-crl-home-');
+  const bare = mkdtempSync('/tmp/durabo-crl-bare-');
   const at = async (url: string, env: Record<string, string> = {}, h = home) => {
     await server.sql('delete from public.seen');
     const r = await cli(procs, null, ['version', '--json'], { url, env: { HOME: h, ...env } });
@@ -27,9 +27,9 @@ test('CLI slice 5, item 6: sslcrl, PGSSLCRL and the default ~/.postgresql/root.c
     const err = r.stderr === '' ? {} : (JSON.parse(r.stderr) as { error?: { message: string }; warnings?: string[] });
     return { code: r.code, ssl: seen[0]?.ssl ?? null, message: err.error?.message ?? null, warnings: err.warnings ?? [] };
   };
-  const u = (params: Record<string, string>) => server.url('ripresa', 'localhost', params);
+  const u = (params: Record<string, string>) => server.url('durabo', 'localhost', params);
   const verified = { code: 0, ssl: true, message: null, warnings: [] };
-  const revoked = (list: string) => ({ code: 3, ssl: null, message: expect.stringContaining(`the server's certificate at localhost:${server.port}, database postgres, user ripresa is revoked by revocation list ${list}`) });
+  const revoked = (list: string) => ({ code: 3, ssl: null, message: expect.stringContaining(`the server's certificate at localhost:${server.port}, database postgres, user durabo is revoked by revocation list ${list}`) });
   try {
     // The CA alone verifies the certificate; a list revoking it refuses it, from the URL or PGSSLCRL.
     expect(await at(u({ sslmode: 'verify-full', sslrootcert: ca.cert }))).toEqual(verified);

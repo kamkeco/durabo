@@ -107,7 +107,7 @@ test('a short soak workload without faults: both SDKs run every feature, each ta
   expect(await db.query('select key, count(*)::int as n from soak.tx group by key having count(*) > 1')).toEqual([]);
   expect(Number((await db.one<{ n: string }>("select count(*) as n from e2e.fx where phase = 'ack'")).n)).toBeGreaterThan(50);
   // Both SDKs' schedules fired, and their occurrences ran.
-  const fired = await db.query<{ name: string; fired: number }>("select name, (to_jsonb(s) ->> 'fired')::int as fired from ripresa_v1.schedules() s order by name");
+  const fired = await db.query<{ name: string; fired: number }>("select name, (to_jsonb(s) ->> 'fired')::int as fired from durabo_v1.schedules() s order by name");
   expect(fired.map((s) => s.name)).toEqual(['soak-py-every', 'soak-ts-every']);
   for (const s of fired) expect(s.fired, s.name).toBeGreaterThan(0);
   void fx;

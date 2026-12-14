@@ -2,7 +2,7 @@
 // records; a checksum is mandatory and covers the whole migration; a bundle that doesn't match
 // the database, skips a migration or carries an unqualified name is refused; an older client
 // leaves a newer bundle's unfinished migration alone; the machinery itself is upgraded by a
-// migration's steps; and a release creates and changes objects only in Ripresa's two schemas,
+// migration's steps; and a release creates and changes objects only in Durabo's two schemas,
 // every object outside them compared by what it is as well as by its owner and ACL (outside.ts).
 // Contract: "Upgrades and history (E17)", "The bundle" and "What the engine guarantees".
 
@@ -19,8 +19,8 @@ import { readFileSync } from 'node:fs';
 
 const COLUMN: Step = {
   kind: 'tx',
-  statement: 'alter table ripresa.tasks add column e17_bucket int',
-  verify: { column: ['ripresa.tasks', 'e17_bucket'] },
+  statement: 'alter table durabo.tasks add column e17_bucket int',
+  verify: { column: ['durabo.tasks', 'e17_bucket'] },
   locks: 'AccessExclusiveLock',
   lock_budget_ms: 300,
   timeout_ms: 5_000,
@@ -34,9 +34,9 @@ async function failure(db: TestDb, bundle: Bundle | string, dryRun = false): Pro
 test('the release bundle is the base every install records: the same migration, with the engine\'s checksum', async ({ db }) => {
   const release = releaseBundle();
   expect(release.format).toBe(1);
-  const base = (await db.one<{ base: unknown }>('select ripresa.migration_base() as base')).base;
+  const base = (await db.one<{ base: unknown }>('select durabo.migration_base() as base')).base;
   expect(release.migrations).toEqual([base]);
-  expect(await db.query('select version, name, checksum, steps, recorded_by, applied_at is not null as applied from ripresa.migrations')).toEqual([
+  expect(await db.query('select version, name, checksum, steps, recorded_by, applied_at is not null as applied from durabo.migrations')).toEqual([
     { version: 1, name: release.migrations[0]?.name, checksum: release.migrations[0]?.checksum, steps: 0, recorded_by: 'install', applied: true },
   ]);
   const run = await migrate({ url: db.directUrl, bundle: readFileSync(BUNDLE_FILE, 'utf8') });
@@ -47,18 +47,18 @@ test('an install by an owner that isn\'t a superuser records the base, and that 
   await withScratch(async (scratch) => {
     await scratch.install();
     const s = await scratch.session(true);
-    expect((await s.query('select version, checksum, recorded_by from ripresa.migrations')).rows).toEqual([
+    expect((await s.query('select version, checksum, recorded_by from durabo.migrations')).rows).toEqual([
       { version: 1, checksum: releaseBundle().migrations[0]?.checksum, recorded_by: 'install' },
     ]);
-    const steps: Step[] = [{ ...COLUMN, statement: 'alter table ripresa.queues add column e17_note text', verify: { column: ['ripresa.queues', 'e17_note'] } }, FINISH];
+    const steps: Step[] = [{ ...COLUMN, statement: 'alter table durabo.queues add column e17_note text', verify: { column: ['durabo.queues', 'e17_note'] } }, FINISH];
     const migration = { version: 2, name: 'queue note', steps };
-    const sum = (await s.query<{ sum: string }>('select ripresa.migration_checksum($1::jsonb) as sum', [JSON.stringify(migration)])).rows[0]!.sum;
+    const sum = (await s.query<{ sum: string }>('select durabo.migration_checksum($1::jsonb) as sum', [JSON.stringify(migration)])).rows[0]!.sum;
     const bundle = releaseBundle();
     bundle.migrations.push({ ...migration, checksum: sum });
     const run = await migrate({ url: scratch.directUrl, role: scratch.owner, bundle: JSON.stringify(bundle) });
     expect([run.adopt, run.loaded.map((m) => m.status), run.schemaVersion]).toEqual(['not needed', ['installed', 'registered'], 2]);
     // What the migration created belongs to the owner, so the lock-down at its end could be exact.
-    expect((await s.query("select pg_get_userbyid(c.relowner) as owner from pg_class c where c.oid = 'ripresa.queues'::regclass")).rows).toEqual([{ owner: scratch.owner }]);
+    expect((await s.query("select pg_get_userbyid(c.relowner) as owner from pg_class c where c.oid = 'durabo.queues'::regclass")).rows).toEqual([{ owner: scratch.owner }]);
   });
 });
 
@@ -67,7 +67,7 @@ test('a checksum is mandatory and covers the whole migration: a bundle edited wi
   // The review's case: an edited step and no checksum, which the prototype's dry run accepted.
   const unsummed = structuredClone(good);
   delete unsummed.migrations[1]?.checksum;
-  (unsummed.migrations[1]?.steps as Record<string, unknown>[])[0]!.statement = 'alter table ripresa.tasks add column pwned int';
+  (unsummed.migrations[1]?.steps as Record<string, unknown>[])[0]!.statement = 'alter table durabo.tasks add column pwned int';
   for (const dryRun of [true, false]) {
     const error = await failure(db, unsummed, dryRun);
     expect([error?.code, error?.message]).toEqual(['22023', 'migrate_load failed: 22023: migration 2: checksum: the SHA-256 its release computed, 64 hex digits; every migration of format 1 has one']);
@@ -83,7 +83,7 @@ test('a checksum is mandatory and covers the whole migration: a bundle edited wi
     expect(error?.code).toBe('22023');
     expect(error?.message).toMatch(/^migrate_load failed: 22023: migration 2: the bundle says checksum [0-9a-f]{64}, its content hashes to [0-9a-f]{64}: the bundle is damaged$/);
   }
-  expect(await db.query('select version from ripresa.migrations order by version')).toEqual([{ version: 1 }]);
+  expect(await db.query('select version from durabo.migrations order by version')).toEqual([{ version: 1 }]);
 
   // Applied, then offered again with other steps under a checksum that matches them: this database
   // was migrated by a different bundle.
@@ -105,7 +105,7 @@ test('a bundle that isn\'t format 1, a step with members format 1 doesn\'t have,
     [
       'no finish',
       (b) => (b.migrations[1]!.steps as unknown[]).pop(),
-      'migrate_load failed: 22023: migration 2: step 1: the last step of every migration is a tx step running exactly select ripresa.migration_finish()',
+      'migrate_load failed: 22023: migration 2: step 1: the last step of every migration is a tx step running exactly select durabo.migration_finish()',
     ],
     [
       'a blocking lock without a budget',
@@ -131,21 +131,21 @@ test('a bundle that isn\'t format 1, a step with members format 1 doesn\'t have,
   }
 });
 
-test('conditions and estimates name Ripresa\'s objects schema-qualified, never through search_path (review F12)', async ({ db }) => {
+test('conditions and estimates name Durabo\'s objects schema-qualified, never through search_path (review F12)', async ({ db }) => {
   for (const verify of [
     { index_valid: 'e17_tasks_bucket' },
     { relation: 'public.e17_table' },
     { column: ['tasks', 'e17_bucket'] },
     { function: 'machinery_version()' },
-    { detached: ['ripresa.e17_fin', 'e17_fin_b1'] },
+    { detached: ['durabo.e17_fin', 'e17_fin_b1'] },
   ]) {
     const bundle = await bundleWith(db, [{ name: 'unqualified', steps: [{ ...COLUMN, verify }, FINISH] }]);
     const error = await failure(db, bundle, true);
     expect({ verify, code: error?.code }).toEqual({ verify, code: '22023' });
-    expect(error?.message ?? '').toMatch(/^migrate_load failed: 22023: migration 2: step 1: verify: [a-z_]+: .*in ripresa or ripresa_v1$/);
+    expect(error?.message ?? '').toMatch(/^migrate_load failed: 22023: migration 2: step 1: verify: [a-z_]+: .*in durabo or durabo_v1$/);
   }
   const estimate = await bundleWith(db, [{ name: 'unqualified', steps: [{ ...COLUMN, estimate: { rows_of: 'tasks', us_per_row: 1 } }, FINISH] }]);
-  expect((await failure(db, estimate, true))?.message).toBe('migrate_load failed: 22023: migration 2: step 1: estimate: rows_of names a table as schema.name, in ripresa or ripresa_v1');
+  expect((await failure(db, estimate, true))?.message).toBe('migrate_load failed: 22023: migration 2: step 1: estimate: rows_of names a table as schema.name, in durabo or durabo_v1');
 });
 
 test('a bundle must reach the database\'s next migration, and an older client leaves a newer bundle\'s unfinished migration alone', async ({ db }) => {
@@ -173,7 +173,7 @@ test('a bundle must reach the database\'s next migration, and an older client le
   ]);
 
   // Finished, the newer migration is just newer: the older client has nothing to run.
-  await db.query("update ripresa.migration_steps set statement = 'select 1' where version = 2 and step = 2");
+  await db.query("update durabo.migration_steps set statement = 'select 1' where version = 2 and step = 2");
   expect((await migrate({ url: db.directUrl, bundle: JSON.stringify(newer) })).schemaVersion).toBe(2);
   const run = await migrate({ url: db.directUrl, bundle: JSON.stringify(releaseBundle()) });
   expect(run.loaded.map((m) => `${m.version} ${m.status}`)).toEqual(['1 installed', '2 newer']);
@@ -183,8 +183,8 @@ test('a bundle must reach the database\'s next migration, and an older client le
 test('the machinery is upgraded by a migration\'s steps, under their checksum and lock budget, never by the client (review F11)', async ({ db }) => {
   const upgrade: Step = {
     kind: 'tx',
-    statement: 'create or replace function ripresa.machinery_version() returns int language sql immutable parallel safe as $$ select 2 $$',
-    verify: { function: 'ripresa.machinery_version()' },
+    statement: 'create or replace function durabo.machinery_version() returns int language sql immutable parallel safe as $$ select 2 $$',
+    verify: { function: 'durabo.machinery_version()' },
     locks: 'RowExclusiveLock',
     lock_budget_ms: 0,
     timeout_ms: 5_000,
@@ -195,10 +195,10 @@ test('the machinery is upgraded by a migration\'s steps, under their checksum an
     [2, 1, 'tx', 'RowExclusiveLock', null],
     [2, 2, 'tx', 'RowExclusiveLock', null],
   ]);
-  expect((await db.one<{ v: number }>('select ripresa.machinery_version() as v')).v).toBe(1);
+  expect((await db.one<{ v: number }>('select durabo.machinery_version() as v')).v).toBe(1);
   const run = await migrate({ url: db.directUrl, bundle });
   expect(run.events.map((e) => `${e.step} ${e.status}`)).toEqual(['1 done', '2 applied']);
-  expect((await db.one<{ v: number }>('select ripresa.machinery_version() as v')).v).toBe(2);
+  expect((await db.one<{ v: number }>('select durabo.machinery_version() as v')).v).toBe(2);
 });
 
 test('a bundle whose first migration isn\'t version 1 is refused before adoption, load or a dry run writes anything: a base numbered 9, and a bundle without its base, on a current install and on one awaiting adoption (Astra\'s E17 B3)', async ({ db }) => {
@@ -221,7 +221,7 @@ test('a bundle whose first migration isn\'t version 1 is refused before adoption
       expect({ what, dryRun, code: error?.code, message: error?.message }).toEqual({ what, dryRun, code: '22023', message: refused(v) });
     }
   }
-  expect(await db.query('select version, recorded_by from ripresa.migrations order by version')).toEqual([{ version: 1, recorded_by: 'install' }]);
+  expect(await db.query('select version, recorded_by from durabo.migrations order by version')).toEqual([{ version: 1, recorded_by: 'install' }]);
 
   // An install from before E17, 970 to 974 run on it: it records no migration until it is adopted.
   await withScratch(async (scratch) => {
@@ -239,14 +239,14 @@ test('a bundle whose first migration isn\'t version 1 is refused before adoption
         expect({ what, dryRun, code: error?.code, message: error?.message }).toEqual({ what, dryRun, code: '22023', message: refused(v) });
       }
     }
-    expect((await owner.query('select count(*)::int as n from ripresa.migrations')).rows).toEqual([{ n: 0 }]);
+    expect((await owner.query('select count(*)::int as n from durabo.migrations')).rows).toEqual([{ n: 0 }]);
     // The release bundle, which starts at its base, is adopted.
     const run = await migrate({ url: scratch.directUrl, role: scratch.owner, bundle: JSON.stringify(releaseBundle()) });
     expect([run.adopt, run.schemaVersion]).toEqual(['adopted', 1]);
   });
 });
 
-test('a release creates and changes objects only in Ripresa\'s two schemas: every migration of the shipped bundle, applied to a scratch install, leaves every object outside them as it was, with its definition, owner and ACL, and so does the install (round 6; definitions in round 7)', async () => {
+test('a release creates and changes objects only in Durabo\'s two schemas: every migration of the shipped bundle, applied to a scratch install, leaves every object outside them as it was, with its definition, owner and ACL, and so does the install (round 6; definitions in round 7)', async () => {
   await withScratch(async (scratch) => {
     const admin = await scratch.session();
     const outside = (): Promise<OutsideObject[]> => outsideObjects(admin);
@@ -261,7 +261,7 @@ test('a release creates and changes objects only in Ripresa\'s two schemas: ever
     expect(before).toEqual(empty);
     const run = await migrate({ url: scratch.directUrl, role: scratch.owner, bundle: readFileSync(BUNDLE_FILE, 'utf8') });
     expect(run.schemaVersion).toBe(Number(releaseBundle().migrations.at(-1)?.version));
-    expect((await admin.query('select count(*)::int as n from ripresa.migrations where applied_at is null')).rows).toEqual([{ n: 0 }]);
+    expect((await admin.query('select count(*)::int as n from durabo.migrations where applied_at is null')).rows).toEqual([{ n: 0 }]);
     expect(await outside()).toEqual(before);
   });
 });
@@ -338,8 +338,8 @@ test('the comparison sees the dependencies that change what a drop does: a seque
             ['a function made a member of an extension', 'alter extension fuzzystrmatch add function public.rv_member()', ['dependency function public.rv_member() on extension fuzzystrmatch']],
             ['the member dropped from it again', 'alter extension fuzzystrmatch drop function public.rv_member()', ['dependency function public.rv_member() on extension fuzzystrmatch']],
             ['a function that depends on an extension', 'alter function public.rv_existing() depends on extension fuzzystrmatch', ['dependency function public.rv_existing() on extension fuzzystrmatch']],
-            // Ripresa's side of a dependency on an outside object: dropping the extension would drop it.
-            ['a Ripresa function that depends on an outside extension', 'alter function ripresa.migration_owner() depends on extension fuzzystrmatch', ['dependency function ripresa.migration_owner() on extension fuzzystrmatch']],
+            // Durabo's side of a dependency on an outside object: dropping the extension would drop it.
+            ['a Durabo function that depends on an outside extension', 'alter function durabo.migration_owner() depends on extension fuzzystrmatch', ['dependency function durabo.migration_owner() on extension fuzzystrmatch']],
           ] as const)
         : []),
     ];
@@ -357,7 +357,7 @@ test('the comparison sees the dependencies that change what a drop does: a seque
   });
 });
 
-test('the comparison sees an outside extension\'s dependencies wherever the extension lives: a Ripresa function that DEPENDS ON EXTENSION plpgsql, in pg_catalog, and NO DEPENDS again, and one made a member of, then dropped from, an extension the owner installed in pg_catalog, each as a step of a checksummed migration, change the listing; plpgsql\'s own members stay out (round 9, Astra\'s B1-R8)', async ({ db }) => {
+test('the comparison sees an outside extension\'s dependencies wherever the extension lives: a Durabo function that DEPENDS ON EXTENSION plpgsql, in pg_catalog, and NO DEPENDS again, and one made a member of, then dropped from, an extension the owner installed in pg_catalog, each as a step of a checksummed migration, change the listing; plpgsql\'s own members stay out (round 9, Astra\'s B1-R8)', async ({ db }) => {
   await withScratch(async (scratch) => {
     await scratch.install();
     const admin = await scratch.session();
@@ -373,15 +373,15 @@ test('the comparison sees an outside extension\'s dependencies wherever the exte
     expect(before.filter((o) => o.kind === 'dependency' && o.name.endsWith(' on extension plpgsql')).map((o) => o.name)).toEqual([
       'language plpgsql on extension plpgsql',
     ]);
-    const plpgsql = ['dependency function ripresa.migration_owner() on extension plpgsql'];
-    const member = ['dependency function ripresa.migration_owner() on extension fuzzystrmatch'];
+    const plpgsql = ['dependency function durabo.migration_owner() on extension plpgsql'];
+    const member = ['dependency function durabo.migration_owner() on extension fuzzystrmatch'];
     const controls: readonly (readonly [string, string, readonly string[]])[] = [
-      ["a Ripresa function that depends on plpgsql (Astra's step probe)", 'alter function ripresa.migration_owner() depends on extension plpgsql', plpgsql],
-      ['the same dependency removed', 'alter function ripresa.migration_owner() no depends on extension plpgsql', plpgsql],
+      ["a Durabo function that depends on plpgsql (Astra's step probe)", 'alter function durabo.migration_owner() depends on extension plpgsql', plpgsql],
+      ['the same dependency removed', 'alter function durabo.migration_owner() no depends on extension plpgsql', plpgsql],
       ...(extension
         ? ([
-            ['a Ripresa function made a member of an extension in pg_catalog', 'alter extension fuzzystrmatch add function ripresa.migration_owner()', member],
-            ['the member dropped from it again', 'alter extension fuzzystrmatch drop function ripresa.migration_owner()', member],
+            ['a Durabo function made a member of an extension in pg_catalog', 'alter extension fuzzystrmatch add function durabo.migration_owner()', member],
+            ['the member dropped from it again', 'alter extension fuzzystrmatch drop function durabo.migration_owner()', member],
           ] as const)
         : []),
     ];

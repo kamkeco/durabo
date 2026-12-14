@@ -18,17 +18,17 @@ import contextlib
 import json
 import sys
 
+import durabo
 import psycopg
-import ripresa
+from durabo import testing
 from psycopg.rows import dict_row
-from ripresa import testing
 
-app = ripresa.App()
+app = durabo.App()
 mode, page = sys.argv[1], int(sys.argv[2])
 
 
 @app.task("replay_unread", queue="replay_unread")
-async def handler(ctx: ripresa.Context, payload: dict) -> str:
+async def handler(ctx: durabo.Context, payload: dict) -> str:
     if ctx.epoch == 1 or mode == "replay":
         await ctx.step("charge", lambda: "paid")
         await ctx.step("fee", lambda: 1)
@@ -55,16 +55,16 @@ async def handler(ctx: ripresa.Context, payload: dict) -> str:
 
 
 async def main() -> None:
-    ref = await handler.enqueue({}, max_attempts=2, retry=ripresa.RetryPolicy.fixed(0))
+    ref = await handler.enqueue({}, max_attempts=2, retry=durabo.RetryPolicy.fixed(0))
     async with (
         testing.worker(app, queues=["replay_unread"], lease=10, concurrency=1, checkpoint_page=page),
         await psycopg.AsyncConnection.connect(app.dsn, autocommit=True, row_factory=dict_row) as db,
     ):
         for _ in range(3000):
-            cur = await db.execute("select state, epoch, result, error from ripresa_v1.task(%s)", (ref.task_id,))
+            cur = await db.execute("select state, epoch, result, error from durabo_v1.task(%s)", (ref.task_id,))
             row = await cur.fetchone()
             if row and row["state"] in ("succeeded", "quarantined", "failed"):
-                cur = await db.execute("select seq, kind, name from ripresa_v1.checkpoints(%s)", (ref.task_id,))
+                cur = await db.execute("select seq, kind, name from durabo_v1.checkpoints(%s)", (ref.task_id,))
                 print(json.dumps({"task": row, "history": await cur.fetchall()}, default=str), flush=True)
                 break
             await asyncio.sleep(0.01)

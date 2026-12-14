@@ -1,7 +1,7 @@
 // The day-of-month and day-of-week rule. A field is unrestricted only when it is exactly '*'; when
 // both are restricted, a day matching either fires. A day field using '*' in more than a lone '*'
 // while the other is restricted reads differently across cron implementations (Vixie cron and
-// cronie: days matching both; Ripresa: either), so it is refused, with both readings and how to
+// cronie: days matching both; Durabo: either), so it is refused, with both readings and how to
 // write each. Literal vectors, which croner (the comparisons' oracle) agrees with, and a seeded
 // property: every drawn expression is accepted exactly when, classified independently, it fires and
 // is unambiguous.
@@ -25,7 +25,7 @@ const VECTORS: [string, string[]][] = [
   ['0 0 29 feb *', ['2032-02-29T00:00:00.000Z', '2036-02-29T00:00:00.000Z']],
 ];
 
-const either = 'reads differently across cron implementations: days matching either field (Ripresa), or days matching both (Vixie cron, cronie)';
+const either = 'reads differently across cron implementations: days matching either field (Durabo), or days matching both (Vixie cron, cronie)';
 // [expression, the end of the message after "spec.cron: "]
 const AMBIGUOUS: [string, string][] = [
   ['0 0 */2 * mon', `day-of-month '*/2' with day-of-week 'mon' ${either}. For either, write the day-of-month as '1-31/2'; for both, no single expression does it: write the day-of-month as '*', and skip the other days in the task`],

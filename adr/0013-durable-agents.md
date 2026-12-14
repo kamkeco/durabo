@@ -6,10 +6,10 @@
 
 ## Context
 
-E22 makes Ripresa a backend for durable AI agents: cached model and tool calls, long conversations
+E22 makes Durabo a backend for durable AI agents: cached model and tool calls, long conversations
 that resume cheaply, streamed output, budgets and approvals, and a Pydantic AI integration. Absurd's
 agent pattern keeps one step per message and reloads all of them on every resume (59 ms for 500
-messages of 20 KB); pgtask's step-name rules broke its Pydantic AI integration mid-task. Ripresa
+messages of 20 KB); pgtask's step-name rules broke its Pydantic AI integration mid-task. Durabo
 today resumes the same history in 248 ms: 88 ms to load 9.8 MB of checkpoints and 162 ms for the
 Python SDK to replay 500 steps. No design reads 10 MB in under 10 ms, and no model takes 10 MB of
 context, so the question is what a resume should read, not how fast it reads everything.
@@ -21,7 +21,7 @@ context, so the question is what a resume should read, not how fast it reads eve
   replay whose request hashes differently is nondeterminism, never a cache miss or a new step. An
   integration hashes a typed, versioned projection of what the provider receives, never its
   framework's cache key (which holds runtime objects and fresh timestamps).
-- **A task's conversation is an append-only log** (`ripresa.log_entries`, keyed by task, log name
+- **A task's conversation is an append-only log** (`durabo.log_entries`, keyed by task, log name
   and a dense position), which `continue_as_new` keeps. Appends are lease-owned durable operations
   of kind `log` whose checkpoint holds positions, not values. A turn is a run; it reads the window
   it needs through a step that records the range, which a replay reads again from a worker-local
@@ -46,12 +46,12 @@ context, so the question is what a resume should read, not how fast it reads eve
   a budget unless the application vouches for one. Overruns past a
   reservation are recorded and reported. Every tool call an integration dispatches is a budgeted,
   hashed tool call.
-- **Approvals are E06 receives** on reserved `ripresa:` topics, fed only by an audited `decide`,
+- **Approvals are E06 receives** on reserved `durabo:` topics, fed only by an audited `decide`,
   which delivers only to an open wait; `send` refuses those topics.
 - **Names stay as they are**: step names already accept any UTF-8 text without NUL up to 255 bytes;
   a deterministic `fit_name` shortens longer framework names.
 - **Pydantic AI** gets a package of its own on the public durable-execution base, a callable
-  backend on Ripresa steps.
+  backend on Durabo steps.
 
 ## Consequences
 
@@ -68,7 +68,7 @@ context, so the question is what a resume should read, not how fast it reads eve
   call-count budgets work everywhere.
 - A shared budget serializes its reservations on one row: about 1,600 calls a second on the shared
   development machine, enough for thousands of agents; sharding is a later option.
-- `send` refusing `ripresa:` topics is the one change that must ship in 1.0 even if E22 moves to
+- `send` refusing `durabo:` topics is the one change that must ship in 1.0 even if E22 moves to
   1.1; everything else is additive.
 
 ## Alternatives rejected

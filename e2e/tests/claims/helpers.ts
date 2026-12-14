@@ -11,11 +11,11 @@ import type pg from 'pg';
 
 export const T0 = '2030-01-01T00:00:00.000Z';
 /**
- * RIPRESA_E2E_HEAVY=1 runs the heavy variants: backlogs of 1M rows and more. By default each
+ * DURABO_E2E_HEAVY=1 runs the heavy variants: backlogs of 1M rows and more. By default each
  * property is checked at a small scale (10k rows), where a plan or a cost that grew with the
  * backlog shows just the same.
  */
-export const HEAVY = process.env.RIPRESA_E2E_HEAVY === '1';
+export const HEAVY = process.env.DURABO_E2E_HEAVY === '1';
 
 export const WORKER = '00000000-0000-4000-8000-0000000000c1';
 
@@ -27,7 +27,7 @@ export function lit(value: string | number | null): string {
 }
 
 export function claimSql(queue: string, caps: unknown, limit: number, leaseMs = 30_000): string {
-  return `select * from ripresa_v1.claim(${lit(WORKER)}, ${lit(queue)}, ${lit(JSON.stringify(caps))}, ${limit}, ${leaseMs})`;
+  return `select * from durabo_v1.claim(${lit(WORKER)}, ${lit(queue)}, ${lit(JSON.stringify(caps))}, ${limit}, ${leaseMs})`;
 }
 
 export interface PlanNode {
@@ -222,7 +222,7 @@ export function backlogId(series: number, g: number): string {
 }
 
 /**
- * Inserts rows from + 1 to to of a backlog, straight into ripresa.tasks, 25,000 rows a statement:
+ * Inserts rows from + 1 to to of a backlog, straight into durabo.tasks, 25,000 rows a statement:
  * a long transaction would hold back pruning in the whole cluster, and with it the HOT renewals
  * of tests running beside this one.
  */
@@ -236,7 +236,7 @@ async function insertBacklog(client: pg.Client, b: Backlog, from: number, to: nu
   const finished = b.state === 'succeeded';
   const finishedAt = `${lit(T0)}::timestamptz - interval '1 hour'`;
   // A finished task's expire_at is its finish plus its queue's retention, as a final transition sets it (E17).
-  const expireAt = `ripresa.add_ms(${finishedAt}, (select q.retention_ms from ripresa.queues as q where q.name = ${lit(b.queue)}))`;
+  const expireAt = `durabo.add_ms(${finishedAt}, (select q.retention_ms from durabo.queues as q where q.name = ${lit(b.queue)}))`;
   const rows = `
     select x.id, ${lit(b.queue)}, ${lit(b.task ?? 'job')}, ${lit(b.state)}, ${b.priority ?? 0}, x.run_at,
       ${b.version}, '{}'::jsonb, 1, '{"kind": "none"}'::jsonb, least(x.run_at, ${lit(T0)}::timestamptz), x.id,
@@ -249,7 +249,7 @@ async function insertBacklog(client: pg.Client, b: Backlog, from: number, to: nu
   const columns = `id, queue, task, state, priority, run_at, handler_version, payload,
       max_attempts, retry, enqueued_at, root_id, epoch, finished_at, expire_at, result`;
   if (!finished) {
-    await client.query(`insert into ripresa.tasks (${columns}) ${rows}`);
+    await client.query(`insert into durabo.tasks (${columns}) ${rows}`);
     return;
   }
   // A finished task is in the finished tables (E17, L2): here the overflow table, where a final
@@ -257,22 +257,22 @@ async function insertBacklog(client: pg.Client, b: Backlog, from: number, to: nu
   // entry in the row-delete cursor's due list.
   await client.query(`
     with f as (
-      insert into ripresa.finished_overflow (${columns}, bucket_at, row_delete)
+      insert into durabo.finished_overflow (${columns}, bucket_at, row_delete)
       select r.*, r.expire_at, true from (${rows}) as r(${columns})
       returning id, expire_at)
-    insert into ripresa.retention_due (expire_at, task_id) select f.expire_at, f.id from f`);
+    insert into durabo.retention_due (expire_at, task_id) select f.expire_at, f.id from f`);
 }
 
 /**
  * A ready task in a queue of its own ('warm'), and a function that claims it in a rolled-back
- * transaction. A vacuum or analyze that changes ripresa.tasks's pg_class row (autovacuum's
+ * transaction. A vacuum or analyze that changes durabo.tasks's pg_class row (autovacuum's
  * included) makes each session's next claim rebuild the relcache entries and replan its statements
  * once, about 70 buffers whatever the backlog (contract section 7). Called right before a measured
  * claim, this claim pays that instead, and its probe stays in its own queue, so it never touches
  * the measured queue's entries: the measurement is of a claim that has planned, like any other.
  */
 export async function warmClaim(client: pg.Client, series: number): Promise<() => Promise<void>> {
-  await client.query("select ripresa_v1.put_queue('warm', '{}')");
+  await client.query("select durabo_v1.put_queue('warm', '{}')");
   const runAt = `${lit(T0)}::timestamptz - interval '1 hour'`;
   await growBacklog(client, { queue: 'warm', series, state: 'ready', version: 1, runAt }, 0, 1);
   const sql = claimSql('warm', [{ task: 'job', version: 1 }], 1);
@@ -282,13 +282,13 @@ export async function warmClaim(client: pg.Client, series: number): Promise<() =
 }
 
 /**
- * VACUUM ripresa.tasks, then what a vacuum that changes the table's pg_class row does to every
+ * VACUUM durabo.tasks, then what a vacuum that changes the table's pg_class row does to every
  * session, every time: it invalidates the table's relcache entry, so the session's next claim
  * replans. Rewriting a reloption the cost tests set anyway does that; warmClaim pays for it.
  */
 export async function vacuumTasks(client: pg.Client): Promise<void> {
-  await client.query('vacuum ripresa.tasks');
-  await client.query('alter table ripresa.tasks set (autovacuum_enabled = off)');
+  await client.query('vacuum durabo.tasks');
+  await client.query('alter table durabo.tasks set (autovacuum_enabled = off)');
 }
 
 /** Appends a measurement to e2e/.e2e/hot-path.jsonl and prints it. */

@@ -7,7 +7,7 @@
 //     in DETAIL and its input in CONTEXT, and a uuid's or timestamptz's whole value in the message
 //     itself (review R4), which SDKs log and terse logging keeps;
 //   - a simple-protocol statement carries its values as literals, and log_min_error_statement =
-//     error (the default) logs the whole statement when it fails, even with Ripresa's own
+//     error (the default) logs the whole statement when it fails, even with Durabo's own
 //     sanitized 22023;
 //   - a CHECK violation puts the whole failing row, payload included, in DETAIL. Engine writes
 //     validate first, so this means a bug or corrupt data: here an injected fault.
@@ -62,16 +62,16 @@ async function logSince(admin: pg.Client, from: { file: string; size: number }, 
 /** Runs the five errors with canaries tagged `tag`; returns the client errors. */
 async function provoke(s: pg.Client, canary: string, tag: string): Promise<PgError[]> {
   // 1. Malformed jsonb, bound as a parameter (extended protocol).
-  const malformed = await sqlError(s.query("select * from ripresa_v1.enqueue('q', 'job', $1)", [`{"secret": ${canary}_${tag}_JSON}`]));
+  const malformed = await sqlError(s.query("select * from durabo_v1.enqueue('q', 'job', $1)", [`{"secret": ${canary}_${tag}_JSON}`]));
   // 2. A simple-protocol statement (no parameters: values are literals), failing validation.
   const simple = await sqlError(
-    s.query(`select * from ripresa_v1.enqueue('q', 'job', '{"secret": "${canary}_${tag}_SIMPLE"}', '{"priority": 1000000}')`),
+    s.query(`select * from durabo_v1.enqueue('q', 'job', '{"secret": "${canary}_${tag}_SIMPLE"}', '{"priority": 1000000}')`),
   );
   // 3. A CHECK violation, from the injected fault below.
-  const row = await sqlError(s.query("select * from ripresa_v1.enqueue('q', 'job', $1)", [JSON.stringify({ secret: `${canary}_${tag}_ROW` })]));
+  const row = await sqlError(s.query("select * from durabo_v1.enqueue('q', 'job', $1)", [JSON.stringify({ secret: `${canary}_${tag}_ROW` })]));
   // 4 and 5. A uuid and a timestamptz argument given a value they can't decode (review R4).
-  const uuid = await sqlError(s.query('select * from ripresa_v1.cancel($1)', [`${canary}_${tag}_UUID`]));
-  const time = await sqlError(s.query("select * from ripresa_v1.sleep($1, 1, $2, 0, 'nap', $3)", [ID, ID, `${canary}_${tag}_TIME`]));
+  const uuid = await sqlError(s.query('select * from durabo_v1.cancel($1)', [`${canary}_${tag}_UUID`]));
+  const time = await sqlError(s.query("select * from durabo_v1.sleep($1, 1, $2, 0, 'nap', $3)", [ID, ID, `${canary}_${tag}_TIME`]));
   return [malformed, simple, row, uuid, time].map((e) => e ?? {});
 }
 
@@ -79,10 +79,10 @@ test('positive control: PostgreSQL quotes payloads in its own errors and logs, a
   const canary = `CANARY${randomBytes(6).toString('hex').toUpperCase()}`;
   const admin = await db.session();
   // The fault: an owner-installed trigger that breaks a CHECK on tasks, as a bug would.
-  await admin.query(`create function ripresa.inject_fault() returns trigger language plpgsql as $$
+  await admin.query(`create function durabo.inject_fault() returns trigger language plpgsql as $$
                      begin if new.payload ? 'secret' and new.payload ->> 'secret' like '%_ROW' then new.run_at := 'infinity'; end if;
                      return new; end $$`);
-  await admin.query('create trigger zz_inject_fault before insert on ripresa.tasks for each row execute function ripresa.inject_fault()');
+  await admin.query('create trigger zz_inject_fault before insert on durabo.tasks for each row execute function durabo.inject_fault()');
 
   // Default logging: what reaches the client and the server log.
   const start = await logEnd(admin);
@@ -151,22 +151,22 @@ test('positive control: PostgreSQL quotes payloads in its own errors and logs, a
  * calls that bind a value its argument can't decode, and the part of the value to look for.
  */
 const UNDECODABLE: Record<string, { sql: string; params: (value: string) => unknown[]; value: string; needle: string }[]> = {
-  '`jsonb`': [{ sql: "select * from ripresa_v1.enqueue('q', 'job', $1)", params: (v) => [v], value: '{"secret": CANARY_J}', needle: 'CANARY_J' }],
+  '`jsonb`': [{ sql: "select * from durabo_v1.enqueue('q', 'job', $1)", params: (v) => [v], value: '{"secret": CANARY_J}', needle: 'CANARY_J' }],
   '`jsonb` holding `\\u0000`': [
-    { sql: "select * from ripresa_v1.enqueue('q', 'job', $1)", params: (v) => [v], value: '{"secret": "CANARY_Z\\u0000"}', needle: 'CANARY_Z' },
+    { sql: "select * from durabo_v1.enqueue('q', 'job', $1)", params: (v) => [v], value: '{"secret": "CANARY_Z\\u0000"}', needle: 'CANARY_Z' },
   ],
-  '`uuid`': [{ sql: 'select * from ripresa_v1.cancel($1)', params: (v) => [v], value: 'CANARY_U', needle: 'CANARY_U' }],
+  '`uuid`': [{ sql: 'select * from durabo_v1.cancel($1)', params: (v) => [v], value: 'CANARY_U', needle: 'CANARY_U' }],
   '`timestamptz`': [
-    { sql: "select * from ripresa_v1.sleep($1, 1, $2, 0, 'nap', $3)", params: (v) => [ID, ID, v], value: 'CANARY_T', needle: 'CANARY_T' },
-    { sql: "select * from ripresa_v1.sleep($1, 1, $2, 0, 'nap', $3)", params: (v) => [ID, ID, v], value: '294277-01-01 00:00Z', needle: '294277-01-01' },
+    { sql: "select * from durabo_v1.sleep($1, 1, $2, 0, 'nap', $3)", params: (v) => [ID, ID, v], value: 'CANARY_T', needle: 'CANARY_T' },
+    { sql: "select * from durabo_v1.sleep($1, 1, $2, 0, 'nap', $3)", params: (v) => [ID, ID, v], value: '294277-01-01 00:00Z', needle: '294277-01-01' },
   ],
   '`bigint`, `int`': [
-    { sql: "select * from ripresa_v1.complete($1, $2, $3, '{}')", params: (v) => [ID, v, ID], value: 'CANARY_B', needle: 'CANARY_B' },
-    { sql: "select * from ripresa_v1.complete($1, $2, $3, '{}')", params: (v) => [ID, v, ID], value: '99999999999999999999', needle: '99999999999999999999' },
-    { sql: 'select * from ripresa_v1.hello($1)', params: (v) => [v], value: 'CANARY_I', needle: 'CANARY_I' },
-    { sql: 'select * from ripresa_v1.hello($1)', params: (v) => [v], value: '99999999999', needle: '99999999999' },
+    { sql: "select * from durabo_v1.complete($1, $2, $3, '{}')", params: (v) => [ID, v, ID], value: 'CANARY_B', needle: 'CANARY_B' },
+    { sql: "select * from durabo_v1.complete($1, $2, $3, '{}')", params: (v) => [ID, v, ID], value: '99999999999999999999', needle: '99999999999999999999' },
+    { sql: 'select * from durabo_v1.hello($1)', params: (v) => [v], value: 'CANARY_I', needle: 'CANARY_I' },
+    { sql: 'select * from durabo_v1.hello($1)', params: (v) => [v], value: '99999999999', needle: '99999999999' },
   ],
-  '`boolean`': [{ sql: 'select * from ripresa_v1.heartbeat_worker($1, $2)', params: (v) => [ID, v], value: 'CANARY_L', needle: 'CANARY_L' }],
+  '`boolean`': [{ sql: 'select * from durabo_v1.heartbeat_worker($1, $2)', params: (v) => [ID, v], value: 'CANARY_L', needle: 'CANARY_L' }],
 };
 
 // Review R4: the contract said PostgreSQL quotes undecodable input in DETAIL and CONTEXT, but for a

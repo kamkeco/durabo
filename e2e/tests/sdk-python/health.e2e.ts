@@ -44,7 +44,7 @@ test.describe('python sdk: worker health', () => {
   test('not ready before registration, ready once registered, and live throughout', { timeout: 90_000 }, async ({ network, python }) => {
     // The database is out of reach at first: the worker starts its endpoint, then waits for its pool.
     const proxy = await network.proxy({ name: 'worker', mode: 'blackhole' });
-    const worker = await python.spawn('worker.py', ['--queues', 'slots', '--lease', '3', '--health-port', '0'], { name: 'worker', env: { RIPRESA_DSN: proxy.url } });
+    const worker = await python.spawn('worker.py', ['--queues', 'slots', '--lease', '3', '--health-port', '0'], { name: 'worker', env: { DURABO_DSN: proxy.url } });
     const port = await healthPort(worker);
     const before = await probe(port, '/readyz');
     expect(before.status).toBe(503);
@@ -53,7 +53,7 @@ test.describe('python sdk: worker health', () => {
     expect((await probe(port, '/livez')).status).toBe(200);
 
     proxy.pass();
-    await worker.waitForLine(/ripresa\.worker: worker \S+ started/, { timeoutMs: 45_000 });
+    await worker.waitForLine(/durabo\.worker: worker \S+ started/, { timeoutMs: 45_000 });
     const after = await until(port, '/readyz', 200);
     expect(after.body).toEqual({ live: true, ready: true, live_reasons: [], ready_reasons: [], worker_id: expect.stringMatching(/^[0-9a-f-]{36}$/) });
     expect(worker.output()).toContain(`worker ${after.body.worker_id} started`);
@@ -62,7 +62,7 @@ test.describe('python sdk: worker health', () => {
 
   test('not ready but still live with the database unreachable, and ready again once it answers', { timeout: 90_000 }, async ({ network, python }) => {
     const proxy = await network.proxy({ name: 'worker' });
-    const worker = await python.worker(['--queues', 'slots', '--lease', '3', '--health-port', '0'], { env: { RIPRESA_DSN: proxy.url } });
+    const worker = await python.worker(['--queues', 'slots', '--lease', '3', '--health-port', '0'], { env: { DURABO_DSN: proxy.url } });
     const port = await healthPort(worker);
     await until(port, '/readyz', 200);
 

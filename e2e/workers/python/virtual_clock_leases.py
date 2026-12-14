@@ -40,30 +40,30 @@ import uuid
 from datetime import datetime, timedelta
 from typing import Any
 
+import durabo
 import psycopg
-import ripresa
-from ripresa import testing
+from durabo import testing
 
 clock = testing.VirtualClock()
-app = ripresa.App()
+app = durabo.App()
 testing.install_clock(app, clock)
 entered = asyncio.Event()
 release = asyncio.Event()
 effects: list[list[Any]] = []  # [task id, epoch, the engine's state of the task when the effect ran]
 aborted: list[int] = []
 
-_STATE = "select t.state, t.epoch, i.test_install from ripresa.tasks t, ripresa.installation i where t.id = %s"
-_TICK = "select * from ripresa_v1.tick(null, 100)"
+_STATE = "select t.state, t.epoch, i.test_install from durabo.tasks t, durabo.installation i where t.id = %s"
+_TICK = "select * from durabo_v1.tick(null, 100)"
 
 
 @app.task("lease_job", queue="leases")
-async def lease_job(ctx: ripresa.Context, p: dict[str, Any]) -> Any:
+async def lease_job(ctx: durabo.Context, p: dict[str, Any]) -> Any:
     if p.get("warm"):
         await asyncio.sleep(1.0)  # real time: a renewal (every 2 s, the first at once) opens its connection
         return ctx.epoch
     if p.get("probe"):  # the engine's time at the claim: the lease's expiry less the lease
         with psycopg.connect(app.dsn, autocommit=True) as db:
-            row = db.execute("select expires_at from ripresa.leases where task_id = %s", (ctx.task_id,)).fetchone()
+            row = db.execute("select expires_at from durabo.leases where task_id = %s", (ctx.task_id,)).fetchone()
         claimed_at: datetime | None = row[0] - timedelta(seconds=6) if row else None
         return {"claimed_at": claimed_at, "wall": clock.wall}
     entered.set()
@@ -79,14 +79,14 @@ async def lease_job(ctx: ripresa.Context, p: dict[str, Any]) -> Any:
 
 
 @app.task("flow_job", queue="leases")
-async def flow_job(ctx: ripresa.Context, p: dict[str, Any]) -> str:
+async def flow_job(ctx: durabo.Context, p: dict[str, Any]) -> str:
     got = await ctx.receive("never", timeout=3_600)  # an hour's receive timeout
     await ctx.sleep(86_400)  # a day's sleep
     return f"woke after {type(got).__name__}"
 
 
 @app.task("nap_job", queue="leases")
-async def nap_job(ctx: ripresa.Context, p: dict[str, Any]) -> str:
+async def nap_job(ctx: durabo.Context, p: dict[str, Any]) -> str:
     await ctx.sleep(86_400)  # past its total deadline of an hour: the engine fails it while it sleeps
     return "never"
 
@@ -100,7 +100,7 @@ async def move(seconds: float) -> Any:
 def engine(task_id: Any, tick: bool = False, synced: bool = False) -> list[Any] | None:
     with psycopg.connect(app.dsn, autocommit=True) as db:
         if synced:  # the engine on the clock: the tick and the read see its time
-            db.execute("select set_config('ripresa.fake_now', %s, false)", (clock.fake_now(),))
+            db.execute("select set_config('durabo.fake_now', %s, false)", (clock.fake_now(),))
         if tick:
             db.execute(_TICK)
         row = db.execute(_STATE, (task_id,)).fetchone()
@@ -122,9 +122,9 @@ async def running(warm: bool = False) -> dict[str, Any]:
             out["warm"] = await asyncio.wait_for(app.result(first.task_id), 30.0)
         await asyncio.sleep(1.0)
         with psycopg.connect(app.dsn, autocommit=True) as db:
-            db.execute("drop schema ripresa_v1 cascade")
-            db.execute("drop schema ripresa cascade")
-        normal = ripresa.App(app.dsn)  # an ordinary reinstall: a production install
+            db.execute("drop schema durabo_v1 cascade")
+            db.execute("drop schema durabo cascade")
+        normal = durabo.App(app.dsn)  # an ordinary reinstall: a production install
         await normal.migrate()
         await normal.close()
         refs = []
@@ -133,7 +133,7 @@ async def running(warm: bool = False) -> dict[str, Any]:
                 result = call()
                 refs.append(await result if asyncio.iscoroutine(result) else result)
                 out[f"{name}_enqueue"] = "accepted"
-            except ripresa.RipresaError as exc:
+            except durabo.DuraboError as exc:
                 out[f"{name}_enqueue"] = str(exc)
         # A worker that stopped first (its listener reconnected while no installation was there, say)
         # claims nothing: that is the guard too.
@@ -155,7 +155,7 @@ async def running(warm: bool = False) -> dict[str, Any]:
         try:
             await asyncio.wait_for(runner, 30.0)
             out["worker_end"] = None
-        except ripresa.RipresaError as exc:
+        except durabo.DuraboError as exc:
             out["worker_end"] = type(exc).__name__
     out["effects"] = effects
     out["aborted"] = aborted
@@ -166,12 +166,12 @@ async def warm() -> dict[str, Any]:
     return await running(warm=True)
 
 
-def _worker(**settings: Any) -> ripresa.Worker:
+def _worker(**settings: Any) -> durabo.Worker:
     settings.setdefault("poll_interval", 0.05)
     return app.worker(queues=["leases"], lease=6.0, concurrency=1, handle_signals=False, **settings)
 
 
-async def _stopped(worker: ripresa.Worker, runner: asyncio.Future[None]) -> None:
+async def _stopped(worker: durabo.Worker, runner: asyncio.Future[None]) -> None:
     release.set()
     testing.disarm()
     worker.stop()
@@ -274,7 +274,7 @@ async def idle() -> dict[str, Any]:
 async def drain() -> dict[str, Any]:
     async with testing.worker(app, queues=["leases"], clock=clock, lease=6.0) as w:
         flow = await flow_job.enqueue({})
-        missed = await nap_job.enqueue({}, deadlines=ripresa.Deadlines(total=3_600))
+        missed = await nap_job.enqueue({}, deadlines=durabo.Deadlines(total=3_600))
         wall, start = clock.wall, time.perf_counter()
         await w.drain(auto_advance=True)
         took = time.perf_counter() - start

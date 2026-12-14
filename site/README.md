@@ -99,11 +99,11 @@ mounted files use that form.
   own, or JSON that doesn't parse), `diagram` (a Mermaid diagram), `own-checks` (shell commands that
   are only the repository's own checks and suites, `OWN_CHECKS` in `support.ts`: `uv sync`,
   `uv run mypy`, `scripts/e2e.sh` and the like, which `scripts/lint.sh` and CI run; each line holds
-  only plain words, quotes, `&&`, `||`, `;` and a comment, and the suite's own `RIPRESA_...=`
+  only plain words, quotes, `&&`, `||`, `;` and a comment, and the suite's own `DURABO_...=`
   settings before a command: any other shell syntax, a single `&` among it, fails the check),
-  `other-library` (the code of a library a migration guide moves from, shown beside its Ripresa
+  `other-library` (the code of a library a migration guide moves from, shown beside its Durabo
   version: it imports Absurd's or DBOS's Python package, runs `absurdctl` or `dbos`, or calls
-  Absurd's SQL functions, `OTHER_LIBRARIES` in `support.ts`, and never names Ripresa).
+  Absurd's SQL functions, `OTHER_LIBRARIES` in `support.ts`, and never names Durabo).
 
 `tests/docs/samples.e2e.ts` fails on a sample that's neither, on an id no test runs, and on an
 illustrative reason that doesn't hold, on the site's own pages and on every file it mounts.

@@ -31,7 +31,7 @@ test.describe('stored values of waits and child workflows', () => {
     for (const seq of [0, 1]) {
       expect((await receive(e, c, seq, `r${seq}`, 't')).status).toBe('resolved');
       const cp = await e.one<{ ok: boolean }>(
-        "select ripresa.check_json('stored', value) is not null as ok from ripresa.checkpoints where task_id = $1 and seq = $2",
+        "select durabo.check_json('stored', value) is not null as ok from durabo.checkpoints where task_id = $1 and seq = $2",
         [id, seq],
       );
       expect(cp.ok).toBe(true);
@@ -56,17 +56,17 @@ test.describe('stored values of waits and child workflows', () => {
     ]);
     // A child resumed and finished again later doesn't change what the parent recorded.
     // The child has moved to its bucket (E17's history layout): its finished row is the one changed.
-    for (const place of ['ripresa.finished', 'ripresa.finished_overflow']) {
+    for (const place of ['durabo.finished', 'durabo.finished_overflow']) {
       await e.query(`update ${place} set state = 'failed', error = '{"type": "x", "message": "later"}' where id = $1`, [a]);
     }
-    expect((await e.one<{ s: string }>('select ripresa_v1.resume($1) as s', [a])).s).toBe('resumed');
+    expect((await e.one<{ s: string }>('select durabo_v1.resume($1) as s', [a])).s).toBe('resumed');
     const ready = await e.claim('q', { caps: CAPS, limit: 5 });
     expect(await e.complete(ready.find((c) => c.task_id === a)!, 'second run')).toBe('ok');
     expect((await waitResults(e, root, 2))[0]).toMatchObject({ task_id: a, state: 'succeeded', result: big });
     // A later wait on a child deleted after the parent recorded it uses the record.
     const p2 = ready.find((c) => c.task_id === root)!;
     await deleteTask(e, b);
-    expect(await e.query('select 1 from ripresa_test.tasks where id = $1', [b])).toEqual([]);
+    expect(await e.query('select 1 from durabo_test.tasks where id = $1', [b])).toEqual([]);
     expect(await waitTasks(e, p2, 3, 'first', [b], 'first')).toMatchObject({ status: 'resolved' });
     expect(await childWaitAt(e, root, 3)).toEqual({ outcome: 'value', value: { index: 0, task_id: b, state: 'succeeded', result: big, error: null } });
   });
@@ -86,7 +86,7 @@ test.describe('stored values of waits and child workflows', () => {
     const c3 = await e.claimOne('q', { caps: CAPS });
     expect((await receive(e, c3, 3, 'cancelled', 't')).status).toBe('waiting');
     expect(await e.cancel(id)).toBe('cancelled');
-    expect(await e.query('select seq, epoch::int as epoch, written_by from ripresa.checkpoints where task_id = $1 order by seq', [id])).toEqual([
+    expect(await e.query('select seq, epoch::int as epoch, written_by from durabo.checkpoints where task_id = $1 order by seq', [id])).toEqual([
       { seq: 0, epoch: 1, written_by: 'resolver' },
       { seq: 1, epoch: 2, written_by: 'holder' },
       { seq: 2, epoch: 2, written_by: 'resolver' },
@@ -97,7 +97,7 @@ test.describe('stored values of waits and child workflows', () => {
   test('per-task bounds on unconsumed messages and unfinished children raise RP003', async ({ db }) => {
     const e = await Engine.open(db);
     await e.putQueue('q', {});
-    await e.query("update ripresa.queues set max_task_messages = 2, max_task_children = 2 where name = 'q'");
+    await e.query("update durabo.queues set max_task_messages = 2, max_task_children = 2 where name = 'q'");
     const id = await e.enqueue('q', 'parent', {});
     for (const n of [1, 2]) expect((await send(e, id, 't', n)).status).toBe('queued');
     expect(await sqlError(send(e, id, 'other', 3))).toMatchObject({ code: 'RP003' });
@@ -119,7 +119,7 @@ test.describe('stored values of waits and child workflows', () => {
     const e = await Engine.open(db);
     const put = async (options: Record<string, unknown>) =>
       e.one<{ max_task_messages: number; max_task_children: number }>(
-        'select max_task_messages, max_task_children from ripresa_v1.put_queue($1, $2::jsonb)', ['q', JSON.stringify(options)]);
+        'select max_task_messages, max_task_children from durabo_v1.put_queue($1, $2::jsonb)', ['q', JSON.stringify(options)]);
     // The defaults, then each set, then one changed alone: the other keeps its value.
     expect(await put({})).toEqual({ max_task_messages: 10_000, max_task_children: 10_000 });
     expect(await put({ max_task_messages: 1, max_task_children: 1 })).toEqual({ max_task_messages: 1, max_task_children: 1 });
@@ -131,7 +131,7 @@ test.describe('stored values of waits and child workflows', () => {
     }
     expect(await put({})).toEqual({ max_task_messages: 1, max_task_children: 2 });
     // Audited like put_queue's other settings.
-    const audited = await e.query<{ changes: unknown }>("select details -> 'changes' as changes from ripresa.audit where action = 'put_queue' order by seq");
+    const audited = await e.query<{ changes: unknown }>("select details -> 'changes' as changes from durabo.audit where action = 'put_queue' order by seq");
     expect(audited).toEqual([
       { changes: { max_task_messages: { from: 10_000, to: 1 }, max_task_children: { from: 10_000, to: 1 } } },
       { changes: { max_task_children: { from: 1, to: 2 } } },
@@ -152,15 +152,15 @@ test.describe('stored values of waits and child workflows', () => {
     invariants.optOut('stores corrupt engine checkpoints directly, to see replays quarantine them', ['I2', 'I3']);
     const e = await Engine.open(db);
     const forged: Array<[string, string, unknown, string]> = [
-      ['spawn', 's', { task_id: 'not-a-uuid', created: true }, 'select * from ripresa_v1.spawn($1, $2, $3, 0, $4, \'child\', \'{}\')'],
-      ['receive', 'r', { outcome: 'not-an-outcome' }, "select * from ripresa_v1.receive($1, $2, $3, 0, $4, 't')"],
-      ['send', 'n', { task_id: null, delivery: 'made-up' }, `select * from ripresa_v1.send($1, $2, $3, 0, $4, '{"task_id": "00000000-0000-4000-8000-000000000000"}', 't', '1')`],
-      ['wait', 'w', { outcome: 'value', value: 17 }, "select * from ripresa_v1.wait_tasks($1, $2, $3, 0, $4, array['00000000-0000-4000-8000-000000000000']::uuid[])"],
+      ['spawn', 's', { task_id: 'not-a-uuid', created: true }, 'select * from durabo_v1.spawn($1, $2, $3, 0, $4, \'child\', \'{}\')'],
+      ['receive', 'r', { outcome: 'not-an-outcome' }, "select * from durabo_v1.receive($1, $2, $3, 0, $4, 't')"],
+      ['send', 'n', { task_id: null, delivery: 'made-up' }, `select * from durabo_v1.send($1, $2, $3, 0, $4, '{"task_id": "00000000-0000-4000-8000-000000000000"}', 't', '1')`],
+      ['wait', 'w', { outcome: 'value', value: 17 }, "select * from durabo_v1.wait_tasks($1, $2, $3, 0, $4, array['00000000-0000-4000-8000-000000000000']::uuid[])"],
     ];
     for (const [kind, name, value, sql] of forged) {
       const id = await e.enqueue('q', 'job', { kind });
       const c = await e.claimOne('q', { caps: CAPS });
-      await e.query('insert into ripresa.checkpoints (task_id, seq, kind, name, value, epoch, created_at) values ($1, 0, $2, $3, $4, 1, now())', [
+      await e.query('insert into durabo.checkpoints (task_id, seq, kind, name, value, epoch, created_at) values ($1, 0, $2, $3, $4, 1, now())', [
         id,
         kind,
         name,
@@ -168,7 +168,7 @@ test.describe('stored values of waits and child workflows', () => {
       ]);
       const [row] = await e.query<{ status: string }>(sql, [id, c.epoch, c.lease_token, name]);
       expect({ kind, status: row?.status }).toEqual({ kind, status: 'quarantined' });
-      expect(await e.one('select state, error ->> $2 as type from ripresa_test.tasks where id = $1', [id, 'type'])).toEqual({
+      expect(await e.one('select state, error ->> $2 as type from durabo_test.tasks where id = $1', [id, 'type'])).toEqual({
         state: 'quarantined',
         type: 'corrupt_checkpoint',
       });
@@ -179,8 +179,8 @@ test.describe('stored values of waits and child workflows', () => {
     invariants.optOut('stores corrupt engine checkpoints and records directly, to see replays quarantine them', ['I2', 'I3', 'I8']);
     const e = await Engine.open(db);
     const kid = '00000000-0000-4000-8000-000000000000';
-    const receiveSql = "select * from ripresa_v1.receive($1, $2, $3, 0, $4, 't')";
-    const waitSql = `select * from ripresa_v1.wait_tasks($1, $2, $3, 0, $4, array['${kid}']::uuid[])`;
+    const receiveSql = "select * from durabo_v1.receive($1, $2, $3, 0, $4, 't')";
+    const waitSql = `select * from durabo_v1.wait_tasks($1, $2, $3, 0, $4, array['${kid}']::uuid[])`;
     // [what is wrong, kind, the stored value, the positions of its rows in wait_results, the replay]
     const corrupt: Array<[string, string, unknown, number[], string]> = [
       ['a number beyond 2^53 - 1', 'receive', { outcome: 'value', value: 9007199254740992 }, [], receiveSql],
@@ -197,17 +197,17 @@ test.describe('stored values of waits and child workflows', () => {
     for (const [what, kind, value, rows, sql] of corrupt) {
       const id = await e.enqueue('q', 'job', { what });
       const c = await e.claimOne('q', { caps: CAPS });
-      await e.query("insert into ripresa.checkpoints (task_id, seq, kind, name, value, epoch, created_at) values ($1, 0, $2, 'n', $3, 1, now())", [
+      await e.query("insert into durabo.checkpoints (task_id, seq, kind, name, value, epoch, created_at) values ($1, 0, $2, 'n', $3, 1, now())", [
         id,
         kind,
         JSON.stringify(value),
       ]);
       for (const idx of rows) {
-        await e.query("insert into ripresa.wait_results (task_id, seq, idx, child_id, state) values ($1, 0, $2, $3, 'succeeded')", [id, idx, kid]);
+        await e.query("insert into durabo.wait_results (task_id, seq, idx, child_id, state) values ($1, 0, $2, $3, 'succeeded')", [id, idx, kid]);
       }
       const [row] = await e.query<{ status: string }>(sql, [id, c.epoch, c.lease_token, 'n']);
       expect({ what, status: row?.status }).toEqual({ what, status: 'quarantined' });
-      expect({ what, ...(await e.one('select state, error ->> $2 as type from ripresa_test.tasks where id = $1', [id, 'type'])) }).toEqual({
+      expect({ what, ...(await e.one('select state, error ->> $2 as type from durabo_test.tasks where id = $1', [id, 'type'])) }).toEqual({
         what,
         state: 'quarantined',
         type: 'corrupt_checkpoint',
@@ -221,13 +221,13 @@ test.describe('stored values of waits and child workflows', () => {
     for (const [kind, value, rows, sql] of valid) {
       const id = await e.enqueue('q', 'job', { kind });
       const c = await e.claimOne('q', { caps: CAPS });
-      await e.query("insert into ripresa.checkpoints (task_id, seq, kind, name, value, epoch, created_at) values ($1, 0, $2, 'n', $3, 1, now())", [
+      await e.query("insert into durabo.checkpoints (task_id, seq, kind, name, value, epoch, created_at) values ($1, 0, $2, 'n', $3, 1, now())", [
         id,
         kind,
         JSON.stringify(value),
       ]);
       for (const idx of rows) {
-        await e.query("insert into ripresa.wait_results (task_id, seq, idx, child_id, state) values ($1, 0, $2, $3, 'succeeded')", [id, idx, kid]);
+        await e.query("insert into durabo.wait_results (task_id, seq, idx, child_id, state) values ($1, 0, $2, $3, 'succeeded')", [id, idx, kid]);
       }
       const [row] = await e.query<{ status: string }>(sql, [id, c.epoch, c.lease_token, 'n']);
       expect({ kind, status: row?.status }).toEqual({ kind, status: 'exists' });
@@ -240,19 +240,19 @@ test.describe('stored values of waits and child workflows', () => {
     // [the stored kind and value, the call at its seq, what the call answers]
     const cases: Array<[string, unknown, string, string]> = [
       // The engine's put_checkpoint over a corrupt spawn: the spawn's schema, not just the profile.
-      ['spawn', { task_id: 'not-a-uuid', created: true }, "select status from ripresa_v1.put_checkpoint($1, $2, $3, 0, 'step', 'x', '{\"ok\": 1}')", 'quarantined'],
-      ['receive', { outcome: 'value', value: 9007199254740992 }, "select status from ripresa_v1.put_checkpoint($1, $2, $3, 0, 'step', 'x', '{\"ok\": 1}')", 'quarantined'],
+      ['spawn', { task_id: 'not-a-uuid', created: true }, "select status from durabo_v1.put_checkpoint($1, $2, $3, 0, 'step', 'x', '{\"ok\": 1}')", 'quarantined'],
+      ['receive', { outcome: 'value', value: 9007199254740992 }, "select status from durabo_v1.put_checkpoint($1, $2, $3, 0, 'step', 'x', '{\"ok\": 1}')", 'quarantined'],
       // E06's calls over another kind's checkpoint, before answering conflict with it.
-      ['step', { neither: 1 }, "select status from ripresa_v1.receive($1, $2, $3, 0, 'x', 't')", 'quarantined'],
-      ['sleep', { wake_at: 'soon' }, "select status from ripresa_v1.spawn($1, $2, $3, 0, 'x', 'job', '{}')", 'quarantined'],
+      ['step', { neither: 1 }, "select status from durabo_v1.receive($1, $2, $3, 0, 'x', 't')", 'quarantined'],
+      ['sleep', { wake_at: 'soon' }, "select status from durabo_v1.spawn($1, $2, $3, 0, 'x', 'job', '{}')", 'quarantined'],
       // Valid checkpoints of another kind are conflicts, as before.
-      ['spawn', { task_id: '00000000-0000-4000-8000-000000000000', created: true }, "select status from ripresa_v1.put_checkpoint($1, $2, $3, 0, 'step', 'x', '{\"ok\": 1}')", 'conflict'],
-      ['step', { ok: 1 }, "select status from ripresa_v1.receive($1, $2, $3, 0, 'x', 't')", 'conflict'],
+      ['spawn', { task_id: '00000000-0000-4000-8000-000000000000', created: true }, "select status from durabo_v1.put_checkpoint($1, $2, $3, 0, 'step', 'x', '{\"ok\": 1}')", 'conflict'],
+      ['step', { ok: 1 }, "select status from durabo_v1.receive($1, $2, $3, 0, 'x', 't')", 'conflict'],
     ];
     for (const [kind, value, sql, answer] of cases) {
       const id = await e.enqueue('q', 'job', { kind, answer });
       const c = await e.claimOne('q', { caps: CAPS });
-      await e.query("insert into ripresa.checkpoints (task_id, seq, kind, name, value, epoch, created_at) values ($1, 0, $2, 'n', $3, 1, now())", [
+      await e.query("insert into durabo.checkpoints (task_id, seq, kind, name, value, epoch, created_at) values ($1, 0, $2, 'n', $3, 1, now())", [
         id,
         kind,
         JSON.stringify(value),
@@ -260,7 +260,7 @@ test.describe('stored values of waits and child workflows', () => {
       expect({ kind, sql, ...(await e.one(sql, [id, c.epoch, c.lease_token])) }).toEqual({ kind, sql, status: answer });
       if (answer === 'quarantined') {
         // The error names the checkpoint, never its value.
-        const { error } = await e.one<{ error: Record<string, unknown> }>('select error from ripresa_test.tasks where id = $1', [id]);
+        const { error } = await e.one<{ error: Record<string, unknown> }>('select error from durabo_test.tasks where id = $1', [id]);
         expect(error).toEqual({ type: 'corrupt_checkpoint', message: expect.any(String), seq: 0, kind, name: 'n' });
       }
     }

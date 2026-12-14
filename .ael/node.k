@@ -3,7 +3,7 @@ import ael.ref
 import ael.impl
 
 ael.Interface("node_admin") {
-    title = "ripresa/admin"
+    title = "durabo/admin"
     statement = "Re-export the driver-neutral connection options, limits, profile checks, protocol negotiation, engine file helpers, SQLSTATE mapping and migration checks. Importing this entry point must not create a pool, start a worker or load pg at runtime."
     mechanism = "api"
     compatibility = "The CLI bundles its own driver in 1.0. The application SDK is targeted for 1.1."
@@ -234,7 +234,7 @@ impl.Bind(ref.component("typescript").operation("replay")) {
 
 ael.Decision("admin_entry") {
     title = "Keep the tool entry point driver-neutral"
-    statement = "Use ripresa/admin for shared protocol validation and leave connection ownership with the CLI."
+    statement = "Use durabo/admin for shared protocol validation and leave connection ownership with the CLI."
     rationale = "Bundling the application SDK would pull in a pool and Node worker machinery unrelated to operator commands."
     governs = [ref.component("admin"), ref.component("cli")]
     rejected_alternatives = {

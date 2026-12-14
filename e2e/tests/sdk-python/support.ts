@@ -1,5 +1,5 @@
 // Helpers for the Python SDK tests: reading the e2e ledger the way e2e/workers/python/tasks.py
-// records into it (effect `<task_id>/<step>`, attempt = epoch), and enqueueing through ripresa_v1
+// records into it (effect `<task_id>/<step>`, attempt = epoch), and enqueueing through durabo_v1
 // the way any producer would.
 
 import type { FxEntry, Ledger, TestDb } from '../../fixtures/index.ts';
@@ -62,14 +62,14 @@ export async function enqueue(
   options: Record<string, unknown> = RETRY_AT_ONCE,
 ): Promise<string> {
   const row = await db.one<{ task_id: string }>(
-    'select task_id from ripresa_v1.enqueue($1, $2, $3::jsonb, $4::jsonb)',
+    'select task_id from durabo_v1.enqueue($1, $2, $3::jsonb, $4::jsonb)',
     [queue, task, JSON.stringify(payload), JSON.stringify(options)],
   );
   return row.task_id;
 }
 
 export function taskRow(db: TestDb, taskId: string): Promise<TaskRow> {
-  return db.one<TaskRow>('select * from ripresa_v1.task($1)', [taskId]);
+  return db.one<TaskRow>('select * from durabo_v1.task($1)', [taskId]);
 }
 
 export async function taskState(db: TestDb, taskId: string): Promise<string> {
@@ -79,18 +79,18 @@ export async function taskState(db: TestDb, taskId: string): Promise<string> {
 /** A task's attempts, in epoch order, with how each ended. */
 export function attempts(db: TestDb, taskId: string): Promise<Array<{ epoch: number; outcome: string }>> {
   return db.query<{ epoch: number; outcome: string }>(
-    'select epoch::int as epoch, outcome from ripresa_test.attempts where task_id = $1 order by epoch',
+    'select epoch::int as epoch, outcome from durabo_test.attempts where task_id = $1 order by epoch',
     [taskId],
   );
 }
 
 /**
- * Wraps ripresa_v1.claim in a function that leaves the columns `drop` names out of its result, as
+ * Wraps durabo_v1.claim in a function that leaves the columns `drop` names out of its result, as
  * an older engine's claim would. The signature and the result's columns come from the catalog.
  */
 export async function wrapClaimDropping(db: TestDb, drop: readonly string[]): Promise<void> {
   const sig = await db.one<{ args: string; result: string }>(
-    "select pg_get_function_identity_arguments(p.oid) as args, pg_get_function_result(p.oid) as result from pg_proc p where p.oid = 'ripresa_v1.claim'::regproc",
+    "select pg_get_function_identity_arguments(p.oid) as args, pg_get_function_result(p.oid) as result from pg_proc p where p.oid = 'durabo_v1.claim'::regproc",
   );
   const names = sig.args.split(',').map((a) => a.trim().split(' ')[0]).join(', ');
   const all = (/^TABLE\((.*)\)$/s.exec(sig.result)?.[1] ?? '').split(',').map((c) => {
@@ -99,58 +99,58 @@ export async function wrapClaimDropping(db: TestDb, drop: readonly string[]): Pr
   });
   for (const name of drop) if (!all.some((c) => c.name === name)) throw new Error(`claim has no column ${name} to drop: ${sig.result}`);
   const kept = all.filter((c) => !drop.includes(c.name));
-  await db.query(`alter function ripresa_v1.claim(${sig.args}) rename to claim_unwrapped`);
+  await db.query(`alter function durabo_v1.claim(${sig.args}) rename to claim_unwrapped`);
   await db.query(
-    `create function ripresa_v1.claim(${sig.args}) returns table (${kept.map((c) => `${c.name} ${c.type}`).join(', ')})
-     language sql security definer set search_path = pg_catalog, ripresa, pg_temp
-     as $$ select ${kept.map((c) => `c.${c.name}`).join(', ')} from ripresa_v1.claim_unwrapped(${names}) c $$`,
+    `create function durabo_v1.claim(${sig.args}) returns table (${kept.map((c) => `${c.name} ${c.type}`).join(', ')})
+     language sql security definer set search_path = pg_catalog, durabo, pg_temp
+     as $$ select ${kept.map((c) => `c.${c.name}`).join(', ')} from durabo_v1.claim_unwrapped(${names}) c $$`,
   );
 }
 
 /** Undoes wrapClaimDropping: drops the wrapper and gives the engine's claim its name back. */
 export async function unwrapClaim(db: TestDb): Promise<void> {
-  const { args } = await db.one<{ args: string }>("select pg_get_function_identity_arguments('ripresa_v1.claim_unwrapped'::regproc) as args");
-  await db.query(`drop function ripresa_v1.claim(${args})`);
-  await db.query(`alter function ripresa_v1.claim_unwrapped(${args}) rename to claim`);
+  const { args } = await db.one<{ args: string }>("select pg_get_function_identity_arguments('durabo_v1.claim_unwrapped'::regproc) as args");
+  await db.query(`drop function durabo_v1.claim(${args})`);
+  await db.query(`alter function durabo_v1.claim_unwrapped(${args}) rename to claim`);
 }
 
 /**
- * Wraps ripresa_v1.claim in a function that logs each call's worker (its first argument) and time,
+ * Wraps durabo_v1.claim in a function that logs each call's worker (its first argument) and time,
  * by the database's clock, in `public.claim_log`, then claims as the engine's does.
  */
 export async function logClaims(db: TestDb): Promise<void> {
   const sig = await db.one<{ args: string; result: string }>(
-    "select pg_get_function_identity_arguments(p.oid) as args, pg_get_function_result(p.oid) as result from pg_proc p where p.oid = 'ripresa_v1.claim'::regproc",
+    "select pg_get_function_identity_arguments(p.oid) as args, pg_get_function_result(p.oid) as result from pg_proc p where p.oid = 'durabo_v1.claim'::regproc",
   );
   const names = sig.args.split(',').map((a) => a.trim().split(' ')[0]);
   await db.query('create table public.claim_log (worker uuid not null, at timestamptz not null)');
-  await db.query(`alter function ripresa_v1.claim(${sig.args}) rename to claim_unlogged`);
+  await db.query(`alter function durabo_v1.claim(${sig.args}) rename to claim_unlogged`);
   await db.query(
-    `create function ripresa_v1.claim(${sig.args}) returns ${sig.result}
-     language sql security definer set search_path = pg_catalog, ripresa, pg_temp
+    `create function durabo_v1.claim(${sig.args}) returns ${sig.result}
+     language sql security definer set search_path = pg_catalog, durabo, pg_temp
      as $$ with logged as (insert into public.claim_log values (${names[0]}, clock_timestamp()))
-           select * from ripresa_v1.claim_unlogged(${names.join(', ')}) $$`,
+           select * from durabo_v1.claim_unlogged(${names.join(', ')}) $$`,
   );
 }
 
 /**
- * Wraps ripresa_v1.claim in a function that raises (SQLSTATE 55000) for a claim on `queue` (its
+ * Wraps durabo_v1.claim in a function that raises (SQLSTATE 55000) for a claim on `queue` (its
  * second argument), and claims as the engine's does on any other.
  */
 export async function failClaimsOn(db: TestDb, queue: string): Promise<void> {
   const sig = await db.one<{ args: string; result: string }>(
-    "select pg_get_function_identity_arguments(p.oid) as args, pg_get_function_result(p.oid) as result from pg_proc p where p.oid = 'ripresa_v1.claim'::regproc",
+    "select pg_get_function_identity_arguments(p.oid) as args, pg_get_function_result(p.oid) as result from pg_proc p where p.oid = 'durabo_v1.claim'::regproc",
   );
   const names = sig.args.split(',').map((a) => a.trim().split(' ')[0]);
-  await db.query(`alter function ripresa_v1.claim(${sig.args}) rename to claim_unfailed`);
+  await db.query(`alter function durabo_v1.claim(${sig.args}) rename to claim_unfailed`);
   await db.query(
-    `create function ripresa_v1.claim(${sig.args}) returns ${sig.result}
-     language plpgsql security definer set search_path = pg_catalog, ripresa, pg_temp as $$
+    `create function durabo_v1.claim(${sig.args}) returns ${sig.result}
+     language plpgsql security definer set search_path = pg_catalog, durabo, pg_temp as $$
      begin
        if ${names[1]} = '${queue.replaceAll("'", "''")}' then
          raise exception 'the test fails every claim on this queue' using errcode = '55000';
        end if;
-       return query select * from ripresa_v1.claim_unfailed(${names.join(', ')});
+       return query select * from durabo_v1.claim_unfailed(${names.join(', ')});
      end $$`,
   );
 }
@@ -158,11 +158,11 @@ export async function failClaimsOn(db: TestDb, queue: string): Promise<void> {
 const COMMIT_GATE = 20261103;
 
 /**
- * The in-doubt probe (sdk/python/src/ripresa/_transaction.py, `_probe`), waiting on the COMMIT `$1`
+ * The in-doubt probe (sdk/python/src/durabo/_transaction.py, `_probe`), waiting on the COMMIT `$1`
  * for task `$2`: the transaction pool's backend (the worker's application_name) in this database, in
  * the probe's own statement (`TRANSACTION_CHECKPOINT`, as psycopg binds it), blocked on a lock, with a
  * tuple lock (held, or awaited behind another waiter) on the task's row, and the COMMIT among its
- * blockers or its blockers' blockers. A renewal (`ripresa_v1.renew`) or any other backend on that row
+ * blockers or its blockers' blockers. A renewal (`durabo_v1.renew`) or any other backend on that row
  * never matches. The probe's statement waiting means its READ COMMITTED snapshot is taken.
  */
 const PROBE_WAITING = `
@@ -170,11 +170,11 @@ const PROBE_WAITING = `
     from pg_stat_activity a
     join pg_locks l on l.pid = a.pid and l.locktype = 'tuple'
     join (select tableoid, (ctid::text::point)[0]::int as page, (ctid::text::point)[1]::int as tuple
-            from ripresa.tasks where id = $2::uuid) t
+            from durabo.tasks where id = $2::uuid) t
       on l.relation = t.tableoid and l.page = t.page and l.tuple = t.tuple
-   where a.datname = current_database() and a.application_name = 'ripresa-worker'
+   where a.datname = current_database() and a.application_name = 'durabo-worker'
      and a.state = 'active' and a.wait_event_type = 'Lock'
-     and a.query = 'select * from ripresa_v1.transaction_checkpoint($1, $2, $3, $4, $5, $6, $7::xid8)'
+     and a.query = 'select * from durabo_v1.transaction_checkpoint($1, $2, $3, $4, $5, $6, $7::xid8)'
      and ($1::int = any(pg_blocking_pids(a.pid))
           or exists (select 1 from unnest(pg_blocking_pids(a.pid)) b where $1::int = any(pg_blocking_pids(b))))`;
 

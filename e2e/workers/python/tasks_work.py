@@ -16,11 +16,11 @@ import sys
 import time
 from typing import Any
 
+import durabo
 import fx as ledger
 import psycopg
-import ripresa
+from durabo import Context
 from pydantic import BaseModel, SerializerFunctionWrapHandler, model_serializer, model_validator
-from ripresa import Context
 
 from tasks import FX_URL, app, fx
 
@@ -33,8 +33,8 @@ def _keep(task: Any) -> None:
 
 
 def _task_state(ctx: Context) -> str:
-    with psycopg.connect(os.environ["RIPRESA_DSN"], autocommit=True) as conn:
-        row = conn.execute("select state from ripresa.tasks where id = %s", (ctx.task_id,)).fetchone()
+    with psycopg.connect(os.environ["DURABO_DSN"], autocommit=True) as conn:
+        row = conn.execute("select state from durabo.tasks where id = %s", (ctx.task_id,)).fetchone()
     return str(row[0]) if row else "missing"
 
 
@@ -120,7 +120,7 @@ async def hanging_timeout(ctx: Context, p: dict[str, Any]) -> str:
     and returns. The completion waits for the body, unrenewed: the process ends at the deadline."""
     try:
         got = await ctx.step("hangs", lambda: _hangs(ctx), timeout=0.5)
-    except ripresa.StepTimeout:
+    except durabo.StepTimeout:
         got = "timed out"
     return f"{got} at epoch {ctx.epoch}"
 
@@ -157,10 +157,10 @@ async def step_returns_as_attempt_ends(ctx: Context, p: dict[str, Any]) -> int:
         if ctx.epoch == 1:
             try:
                 await ctx.step("next", lambda: fx(ctx, "next", "done", fenced=False))
-            except ripresa.Abandoned:
+            except durabo.Abandoned:
                 fx(ctx, "next", "abandoned", fenced=False)
                 raise
-            except ripresa.Suspended:
+            except durabo.Suspended:
                 fx(ctx, "next", "held", fenced=False)
                 raise
         return got
@@ -281,7 +281,7 @@ async def outcome_held(ctx: Context, p: dict[str, Any]) -> int:
     which it does after locking the task's row: the completion then times out on that lock, and the
     worker logs that it retries it."""
     fx(ctx, "outcome", "waiting", fenced=False)
-    async with await psycopg.AsyncConnection.connect(os.environ["RIPRESA_DSN"], autocommit=True) as conn:
+    async with await psycopg.AsyncConnection.connect(os.environ["DURABO_DSN"], autocommit=True) as conn:
         for _ in range(600):
             cur = await conn.execute("select 1 from public.work_signal where task_id = %s", (ctx.task_id,))
             if await cur.fetchone():
@@ -329,5 +329,5 @@ async def slow_result(ctx: Context, p: dict[str, Any]) -> SlowToSerialize:
 
 
 @app.task("slow_result_sync", queue="work")
-def slow_result_sync(ctx: ripresa.SyncContext, p: dict[str, Any]) -> SlowToSerialize:
+def slow_result_sync(ctx: durabo.SyncContext, p: dict[str, Any]) -> SlowToSerialize:
     return SlowToSerialize(effect=str(p["effect"]), secs=float(p["secs"]))

@@ -1,5 +1,5 @@
 // Helpers for the E06 tests: typed calls to the wait, mailbox and child-workflow functions of
-// ripresa_v1, and a small replaying worker that runs workflow code the way an SDK would: it loads
+// durabo_v1, and a small replaying worker that runs workflow code the way an SDK would: it loads
 // the checkpoints, numbers durable operations in program order, and stops at a suspension.
 
 import type pg from 'pg';
@@ -51,7 +51,7 @@ export type Level = (typeof LEVELS)[number];
 /** A session on the engine's virtual clock whose transactions default to `level`. */
 export async function sessionAt(sessions: Sessions, label: string, level: Level): Promise<Session> {
   const s = await sessions.open(label);
-  await s.query("select set_config('ripresa.fake_now', $1, false), set_config('default_transaction_isolation', $2, false)", [T0, level]);
+  await s.query("select set_config('durabo.fake_now', $1, false), set_config('default_transaction_isolation', $2, false)", [T0, level]);
   return s;
 }
 
@@ -100,8 +100,8 @@ function target(t: Target): string {
   return JSON.stringify(typeof t === 'string' ? { task_id: t } : t);
 }
 
-export const RECEIVE_SQL = 'select * from ripresa_v1.receive($1, $2, $3, $4, $5, $6, $7)';
-export const SEND_SQL = 'select * from ripresa_v1.send($1::jsonb, $2, $3::jsonb)';
+export const RECEIVE_SQL = 'select * from durabo_v1.receive($1, $2, $3, $4, $5, $6, $7)';
+export const SEND_SQL = 'select * from durabo_v1.send($1::jsonb, $2, $3::jsonb)';
 
 export function receive(r: Runner, l: Lease, seq: number, name: string, topic: string, timeoutMs: number | null = null) {
   return r.one<WaitCall>(RECEIVE_SQL, [l.task_id, l.epoch, l.lease_token, seq, name, topic, timeoutMs]);
@@ -113,14 +113,14 @@ export function send(r: Runner, to: Target, topic: string, payload: unknown) {
 
 export function sendDurable(r: Runner, l: Lease, seq: number, name: string, to: Target, topic: string, payload: unknown) {
   return r.one<{ status: string; value: { task_id: string | null; delivery: string } | null }>(
-    'select * from ripresa_v1.send($1, $2, $3, $4, $5, $6::jsonb, $7, $8::jsonb)',
+    'select * from durabo_v1.send($1, $2, $3, $4, $5, $6::jsonb, $7, $8::jsonb)',
     [l.task_id, l.epoch, l.lease_token, seq, name, target(to), topic, JSON.stringify(payload)],
   );
 }
 
 export function spawn(r: Runner, l: Lease, seq: number, name: string, task: string, payload: unknown, options: Record<string, unknown> = {}) {
   return r.one<{ status: string; child_id: string | null; created: boolean | null }>(
-    'select * from ripresa_v1.spawn($1, $2, $3, $4, $5, $6, $7, $8)',
+    'select * from durabo_v1.spawn($1, $2, $3, $4, $5, $6, $7, $8)',
     [l.task_id, l.epoch, l.lease_token, seq, name, task, JSON.stringify(payload), JSON.stringify(options)],
   );
 }
@@ -135,7 +135,7 @@ export function waitTasks(
   timeoutMs: number | null = null,
   options: Record<string, unknown> = {},
 ) {
-  return r.one<WaitCall>('select * from ripresa_v1.wait_tasks($1, $2, $3, $4, $5, $6::uuid[], $7, $8, $9)', [
+  return r.one<WaitCall>('select * from durabo_v1.wait_tasks($1, $2, $3, $4, $5, $6::uuid[], $7, $8, $9)', [
     l.task_id,
     l.epoch,
     l.lease_token,
@@ -149,7 +149,7 @@ export function waitTasks(
 }
 
 export function continueAsNew(r: Runner, l: Lease, payload: unknown, options: Record<string, unknown> = {}) {
-  return r.one<{ status: string; run_at: Date | null }>('select * from ripresa_v1.continue_as_new($1, $2, $3, $4, $5)', [
+  return r.one<{ status: string; run_at: Date | null }>('select * from durabo_v1.continue_as_new($1, $2, $3, $4, $5)', [
     l.task_id,
     l.epoch,
     l.lease_token,
@@ -166,20 +166,20 @@ export function continueAsNew(r: Runner, l: Lease, payload: unknown, options: Re
 export async function deleteTask(r: Runner, taskId: string): Promise<void> {
   // A finished task has moved to its bucket (E17's history layout): purge deletes it there with its
   // history, under the same keep rule and guard.
-  if ((await r.query('select 1 from ripresa.tasks where id = $1', [taskId])).length === 0) {
-    await r.query("select * from ripresa_v1.purge(array[$1]::uuid[], 'test')", [taskId]);
+  if ((await r.query('select 1 from durabo.tasks where id = $1', [taskId])).length === 0) {
+    await r.query("select * from durabo_v1.purge(array[$1]::uuid[], 'test')", [taskId]);
     return;
   }
   for (const table of ['checkpoints', 'attempts', 'messages', 'wait_results']) {
-    await r.query(`delete from ripresa.${table} where task_id = $1`, [taskId]);
+    await r.query(`delete from durabo.${table} where task_id = $1`, [taskId]);
   }
-  await r.query('delete from ripresa.tasks where id = $1', [taskId]);
+  await r.query('delete from durabo.tasks where id = $1', [taskId]);
 }
 
 /** The checkpoint stored for seq, or undefined. */
 export async function checkpointAt(r: Runner, taskId: string, seq: number) {
   const rows = await r.query<{ kind: string; name: string; value: unknown }>(
-    'select kind, name, value from ripresa_test.checkpoints where task_id = $1 and seq = $2',
+    'select kind, name, value from durabo_test.checkpoints where task_id = $1 and seq = $2',
     [taskId, seq],
   );
   return rows[0];
@@ -190,7 +190,7 @@ export async function waitResults(r: Runner, taskId: string, seq: number, pageSi
   const rows: Array<ChildResult & { idx: number }> = [];
   for (let after = -1; ; ) {
     const page = await r.query<ChildResult & { idx: number }>(
-      'select idx, task_id, state, result, error from ripresa_v1.wait_results($1, $2, $3, $4)',
+      'select idx, task_id, state, result, error from durabo_v1.wait_results($1, $2, $3, $4)',
       [taskId, seq, after, pageSize],
     );
     rows.push(...page);
@@ -221,7 +221,7 @@ export async function childWaitAt(r: Runner, taskId: string, seq: number): Promi
 /** The task's wait row, or undefined. */
 export async function waitRow(r: Runner, taskId: string) {
   const rows = await r.query<{ seq: number; kind: string; topic: string | null; deadline_at: Date | null }>(
-    'select seq, kind, topic, deadline_at from ripresa.waits where task_id = $1',
+    'select seq, kind, topic, deadline_at from durabo.waits where task_id = $1',
     [taskId],
   );
   return rows[0];
@@ -230,7 +230,7 @@ export async function waitRow(r: Runner, taskId: string) {
 /** Payloads still queued in a task's mailbox, oldest first. */
 export async function mailbox(r: Runner, taskId: string, topic?: string) {
   const rows = await r.query<{ payload: unknown }>(
-    'select payload from ripresa_test.messages where task_id = $1 and ($2::text is null or topic = $2) order by topic, position',
+    'select payload from durabo_test.messages where task_id = $1 and ($2::text is null or topic = $2) order by topic, position',
     [taskId, topic ?? null],
   );
   return rows.map((row) => row.payload);

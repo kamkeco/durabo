@@ -26,10 +26,10 @@ import uuid
 from common import connect, enqueue_backlog, log, parallel, run_benchmark
 
 CAPS = json.dumps([{"task": "job", "version": 1}])
-CLAIM = "select * from ripresa_v1.claim(%s, %s, %s::jsonb, %s, %s)"
-CHECKPOINTS = "select count(*) from ripresa_v1.checkpoints(%s)"
-PUT = "select status from ripresa_v1.put_checkpoint(%s, %s, %s, %s, 'step', %s, '{\"ok\": {\"v\": 1}}')"
-COMPLETE = "select ripresa_v1.complete(%s, %s, %s, '{\"ok\": true}')"
+CLAIM = "select * from durabo_v1.claim(%s, %s, %s::jsonb, %s, %s)"
+CHECKPOINTS = "select count(*) from durabo_v1.checkpoints(%s)"
+PUT = "select status from durabo_v1.put_checkpoint(%s, %s, %s, %s, 'step', %s, '{\"ok\": {\"v\": 1}}')"
+COMPLETE = "select durabo_v1.complete(%s, %s, %s, '{\"ok\": true}')"
 # research/pgtask/p2_throughput.py's shapes, plus batches of 10 and 100.
 DEFAULT_SHAPES = "0:1:1,0:8:1,0:32:1,0:1:10,0:8:10,0:32:10,0:8:100,3:8:1,3:32:1,3:8:10"
 
@@ -87,7 +87,7 @@ def worker(url: str, queue: str, qty: int, ckpts: int, barrier, out) -> None:
 
 TABLES = ("tasks", "leases", "attempts", "checkpoints")
 STATS = """select relname, n_tup_ins, n_tup_upd, n_tup_hot_upd, n_tup_del from pg_stat_user_tables
-           where schemaname = 'ripresa' and relname = any(%s)"""
+           where schemaname = 'durabo' and relname = any(%s)"""
 
 
 def table_stats(conn) -> dict:
@@ -114,10 +114,10 @@ def body(run, url: str, shapes: list[tuple[int, int, int]], tasks: int) -> None:
     conn = connect(url)
     for i, (ckpts, workers, qty) in enumerate(shapes):
         queue = f"drain{i}"
-        conn.execute("select ripresa_v1.put_queue(%s, '{}')", (queue,))
+        conn.execute("select durabo_v1.put_queue(%s, '{}')", (queue,))
         enqueue_backlog(url, queue, tasks)
         for table in TABLES:
-            conn.execute(f"vacuum (analyze) ripresa.{table}")
+            conn.execute(f"vacuum (analyze) durabo.{table}")
         time.sleep(0.5)
         stats0 = table_stats(conn)
         lsn0 = conn.execute("select pg_current_wal_lsn()").fetchone()[0]

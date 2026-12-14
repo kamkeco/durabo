@@ -17,7 +17,7 @@ test('conformance: a script tick does the jobs another session made it skip', { 
   const holder = await db.session();
   try {
     await holder.query('begin');
-    const { rows } = await holder.query<{ ok: boolean }>('select ripresa.tick_lock(2) as ok');
+    const { rows } = await holder.query<{ ok: boolean }>('select durabo.tick_lock(2) as ok');
     expect(rows[0]!.ok).toBe(true);
     const release = (async () => {
       while ((clock.now ?? '') < '2030-01-01T00:00:30') await new Promise((r) => setTimeout(r, 10));

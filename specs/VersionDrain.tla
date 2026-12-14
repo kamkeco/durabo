@@ -4,7 +4,7 @@
 (* invariant.drain_empty). An administrator's drain commits. Enqueues of   *)
 (* the drained version may be in flight under READ COMMITTED or REPEATABLE *)
 (* READ, and may PREPARE TRANSACTION. drain_status runs the barrier        *)
-(* ripresa.xact_barrier (E11 and E17's sealing share it) and then counts:  *)
+(* durabo.xact_barrier (E11 and E17's sealing share it) and then counts:  *)
 (*   - the mark is the drain's own xid, recorded by the drain's transaction;*)
 (*   - snapshots: pg_stat_activity finds no other backend's xmin at or     *)
 (*     before the mark, reading the backends one at a time;                *)
@@ -194,7 +194,7 @@ DrainBegin ==
   /\ drain' = "open" /\ drainXid' = nextXid /\ nextXid' = nextXid + 1 /\ gens' = gens + 1
   /\ UNCHANGED <<sig, ack, mark, rowHorizon, rowSettled, pvars, status>>
 
-\* nextval('ripresa.drain_signal').
+\* nextval('durabo.drain_signal').
 DrainSignal ==
   /\ drain = "open" /\ sig = ack
   /\ sig' = sig + 1

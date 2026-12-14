@@ -1,14 +1,14 @@
 # Faults the research reproduced, as regression tests
 
-Status: E15, Done-when 3. Every fault the research reproduced in pgtask ([`research/pgtask-report.md`](../../research/pgtask-report.md), scripts and logs in `research/pgtask/`, p1 to p8) and in Absurd ([`research/opus-report.md`](../../research/opus-report.md), [`research/astra-report.md`](../../research/astra-report.md)), each with the Ripresa tests that show Ripresa doesn't have it. Only faults the research ran and observed are listed: what it took from reading code alone (Absurd's non-concurrent migrations, its Python client that never reconnects) and what is a missed target rather than a fault (pgtask's 21 ms enqueue p99 against a 20 ms goal, E07's line 1) are not.
+Status: E15, Done-when 3. Every fault the research reproduced in pgtask ([`research/pgtask-report.md`](../../research/pgtask-report.md), scripts and logs in `research/pgtask/`, p1 to p8) and in Absurd ([`research/opus-report.md`](../../research/opus-report.md), [`research/astra-report.md`](../../research/astra-report.md)), each with the Durabo tests that show Durabo doesn't have it. Only faults the research ran and observed are listed: what it took from reading code alone (Absurd's non-concurrent migrations, its Python client that never reconnects) and what is a missed target rather than a fault (pgtask's 21 ms enqueue p99 against a 20 ms goal, E07's line 1) are not.
 
 Each test in the last column is a link whose text is the test's title and whose target is its file: the file must exist and hold a test of exactly that title, or, for a title built from a template, the template as written in the source (`${...}` included). `e2e/tests/docs/research-faults.e2e.ts` checks every link, and that every row has one, so a renamed or deleted test fails there.
 
 ## pgtask (`Kludex/pgtask` @ `4de9289`)
 
-| # | Fault the research reproduced | Where | Ripresa tests |
+| # | Fault the research reproduced | Where | Durabo tests |
 |---|---|---|---|
-| P1 | A claim walks the whole pending backlog: 128 ms at 100k, 755 ms at 1M, a join filter on the starvation cutoff, a hash join over a sequential scan, and JIT on every claim | p1_claims, claim_plan | [a claim costs the same over ${sizes} tasks ${shape.name}](../../e2e/tests/claims/backlog-shapes.ts) (every shape, 1M with `RIPRESA_E2E_HEAVY=1`: no scan, sort or compilation, constant buffers) |
+| P1 | A claim walks the whole pending backlog: 128 ms at 100k, 755 ms at 1M, a join filter on the starvation cutoff, a hash join over a sequential scan, and JIT on every claim | p1_claims, claim_plan | [a claim costs the same over ${sizes} tasks ${shape.name}](../../e2e/tests/claims/backlog-shapes.ts) (every shape, 1M with `DURABO_E2E_HEAVY=1`: no scan, sort or compilation, constant buffers) |
 | P2 | Tasks of a version no worker runs cost every claim 50–190 ms at 100k, even after the fix | p1_claims | [capabilities filter claims: a version no worker runs stays ready](../../e2e/tests/engine/lifecycle.e2e.ts); [a worker with 50 capabilities claims at about the buffer cost of a worker with 1](../../e2e/tests/claims/capabilities.e2e.ts); the `unserved` shapes of [a claim costs the same over ${sizes} tasks ${shape.name}](../../e2e/tests/claims/backlog-shapes.ts) |
 | P3 | The idle path scales with the backlog: `next_task_delay_milliseconds` 312 ms and `sample_queue_demand` 336 ms at 1M | p1_claims | [an idle tick and next_due_at touch a small constant number of buffers with ${LABEL} ready and ${LABEL} finished tasks](../../e2e/tests/maintenance/idle.e2e.ts) |
 | P4 | 0 HOT updates out of 60,000 on `tasks`: state, `run_at` and the lease columns are all indexed | p2_throughput | [lease renewals are HOT updates: no index holds the expiry, pages keep room, at least 85% HOT](../../e2e/tests/engine/hot.e2e.ts) |
@@ -28,7 +28,7 @@ Each test in the last column is a link whose text is the test's title and whose 
 
 ## Absurd (`earendil-works/absurd` @ `3cfc64f`)
 
-| # | Fault the research reproduced | Where | Ripresa tests |
+| # | Fault the research reproduced | Where | Durabo tests |
 |---|---|---|---|
 | A1 | A claim costs O(backlog): 61–82 ms at 100k pending, a hash join of every ready row and an external merge sort spilling to disk | opus e6 (re-run in pgtask p1) | [a claim costs the same over ${sizes} tasks ${shape.name}](../../e2e/tests/claims/backlog-shapes.ts) |
 | A2 | Stale workers' writes aren't fenced: a 5 s step under a 2 s lease ran 5 times, overlapping, then the task failed | opus e3 | [p3_fencing self: a 5 s step under a 2 s lease runs once on one worker with two slots, which never claims its own task again](../../e2e/tests/sdk-python/fencing.e2e.ts); [a wrong token or epoch is a lost lease even while the lease is valid](../../e2e/tests/engine/fencing.e2e.ts) |

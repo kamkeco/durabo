@@ -6,19 +6,19 @@ ael.Interface("encryption") {
     title = "Stored application value envelopes"
     statement = "Use bare JSON or exactly $codec and data. An id matches ^[a-z0-9][a-z0-9._-]{0,62}/[1-9][0-9]{0,8}$. Escape plain top-level $codec collisions under plain/1. Decode exactly one layer in order of envelope shape, id validity, plain/1, supported codec, unknown codec. Next consider bare encryption, then plaintext. Errors and SDK control records stay plain."
     mechanism = "format"
-    compatibility = "Protocol 1. Persist ripresa/1 and plain/1. Old keys must remain readable while histories use them. Changing format requires a new id."
-    description = "Encrypt payloads, messages, schedule payloads, results and successful step or transaction values. The envelope has exactly encrypted = ripresa/1, key = [A-Za-z0-9._:-]{1,64}, data = padded standard base64. Encrypt compact UTF-8 JSON using AES-256-GCM-SIV with a 12-byte nonce and 16-byte tag last. Authenticate ASCII ripresa/1 followed by NUL and the clear key id. Store nonce before ciphertext and tag."
+    compatibility = "Protocol 1. Persist durabo/1 and plain/1. Old keys must remain readable while histories use them. Changing format requires a new id."
+    description = "Encrypt payloads, messages, schedule payloads, results and successful step or transaction values. The envelope has exactly encrypted = durabo/1, key = [A-Za-z0-9._:-]{1,64}, data = padded standard base64. Encrypt compact UTF-8 JSON using AES-256-GCM-SIV with a 12-byte nonce and 16-byte tag last. Authenticate ASCII durabo/1 followed by NUL and the clear key id. Store nonce before ciphertext and tag."
 }
 
 impl.Bind(ref.interface("encryption")) {
     code = [
-        impl.symbol("Codec::open", file="sdk/python/src/ripresa/_encryption.py")
-        impl.symbol("Codec::seal", file="sdk/python/src/ripresa/_encryption.py")
-        impl.symbol("escaped", file="sdk/python/src/ripresa/_encryption.py")
-        impl.symbol("unwrapped", file="sdk/python/src/ripresa/_encryption.py")
-        impl.symbol("AesGcmSiv::encrypt", file="sdk/python/src/ripresa/encryption.py")
-        impl.symbol("AesGcmSiv::decrypt", file="sdk/python/src/ripresa/encryption.py")
-        impl.symbol("_bound", file="sdk/python/src/ripresa/encryption.py")
+        impl.symbol("Codec::open", file="sdk/python/src/durabo/_encryption.py")
+        impl.symbol("Codec::seal", file="sdk/python/src/durabo/_encryption.py")
+        impl.symbol("escaped", file="sdk/python/src/durabo/_encryption.py")
+        impl.symbol("unwrapped", file="sdk/python/src/durabo/_encryption.py")
+        impl.symbol("AesGcmSiv::encrypt", file="sdk/python/src/durabo/encryption.py")
+        impl.symbol("AesGcmSiv::decrypt", file="sdk/python/src/durabo/encryption.py")
+        impl.symbol("_bound", file="sdk/python/src/durabo/encryption.py")
     ]
     verified_by = [
         impl.file("conformance/vectors/codec-envelopes.json")
@@ -35,13 +35,13 @@ ael.Config(ref.component("python"), "encrypted_values") {
 }
 
 impl.Bind(ref.component("python").config("encrypted_values")) {
-    code = [impl.symbol("Codec", file="sdk/python/src/ripresa/_encryption.py")]
+    code = [impl.symbol("Codec", file="sdk/python/src/durabo/_encryption.py")]
     verified_by = [impl.file("e2e/tests/sdk-python/encryption.e2e.ts")]
 }
 
 ael.Invariant("decode_once") {
     title = "Never reinterpret user data as a second envelope"
-    statement = "A plain/1 result is plain even if it resembles ciphertext. Never inspect decrypted plaintext for another codec. Reject malformed or unknown codec ids without including data in diagnostics. Reserve a string encrypted marker beginning ripresa/ on writes."
+    statement = "A plain/1 result is plain even if it resembles ciphertext. Never inspect decrypted plaintext for another codec. Reject malformed or unknown codec ids without including data in diagnostics. Reserve a string encrypted marker beginning durabo/ on writes."
     category = "safety"
     scope = [ref.component("python")]
 }
@@ -77,16 +77,16 @@ ael.Operation(ref.component("values"), "profile") {
 
 impl.Bind(ref.component("values").operation("profile")) {
     code = [
-        impl.symbol("check_json", file="sdk/python/src/ripresa/_profile.py")
-        impl.symbol("json_size", file="sdk/python/src/ripresa/_profile.py")
-        impl.symbol("check_headers", file="sdk/python/src/ripresa/_profile.py")
-        impl.symbol("check_name", file="sdk/python/src/ripresa/_profile.py")
-        impl.symbol("check_timestamp", file="sdk/python/src/ripresa/_profile.py")
-        impl.symbol("duration_ms", file="sdk/python/src/ripresa/_profile.py")
-        impl.symbol("encode", file="sdk/python/src/ripresa/_codec.py")
-        impl.symbol("decode", file="sdk/python/src/ripresa/_codec.py")
-        impl.symbol("parse_datetime", file="sdk/python/src/ripresa/_codec.py")
-        impl.file("sdk/python/src/ripresa/_errors.py")
+        impl.symbol("check_json", file="sdk/python/src/durabo/_profile.py")
+        impl.symbol("json_size", file="sdk/python/src/durabo/_profile.py")
+        impl.symbol("check_headers", file="sdk/python/src/durabo/_profile.py")
+        impl.symbol("check_name", file="sdk/python/src/durabo/_profile.py")
+        impl.symbol("check_timestamp", file="sdk/python/src/durabo/_profile.py")
+        impl.symbol("duration_ms", file="sdk/python/src/durabo/_profile.py")
+        impl.symbol("encode", file="sdk/python/src/durabo/_codec.py")
+        impl.symbol("decode", file="sdk/python/src/durabo/_codec.py")
+        impl.symbol("parse_datetime", file="sdk/python/src/durabo/_codec.py")
+        impl.file("sdk/python/src/durabo/_errors.py")
     ]
     verified_by = [
         impl.file("e2e/tests/sdk-python/arguments.e2e.ts")
@@ -110,12 +110,12 @@ ael.Operation(ref.component("python"), "envelope") {
 
 impl.Bind(ref.component("python").operation("envelope")) {
     code = [
-        impl.symbol("Codec::step", file="sdk/python/src/ripresa/_encryption.py")
-        impl.symbol("Codec::seal", file="sdk/python/src/ripresa/_encryption.py")
-        impl.symbol("Codec::open", file="sdk/python/src/ripresa/_encryption.py")
-        impl.symbol("_marked", file="sdk/python/src/ripresa/_encryption.py")
-        impl.symbol("_envelope", file="sdk/python/src/ripresa/_encryption.py")
-        impl.symbol("AesGcmSiv", file="sdk/python/src/ripresa/encryption.py")
+        impl.symbol("Codec::step", file="sdk/python/src/durabo/_encryption.py")
+        impl.symbol("Codec::seal", file="sdk/python/src/durabo/_encryption.py")
+        impl.symbol("Codec::open", file="sdk/python/src/durabo/_encryption.py")
+        impl.symbol("_marked", file="sdk/python/src/durabo/_encryption.py")
+        impl.symbol("_envelope", file="sdk/python/src/durabo/_encryption.py")
+        impl.symbol("AesGcmSiv", file="sdk/python/src/durabo/encryption.py")
     ]
     verified_by = [
         impl.file("e2e/tests/sdk-python/encryption.e2e.ts")

@@ -5,8 +5,8 @@
 ## Context
 
 E18 makes every workflow visible without scanning the backlog: metrics maintained incrementally, a
-scrape under 5 ms with 1M pending and 10M finished tasks, `ripresa_v1.explain(task)`, OpenTelemetry
-traces that join a producer's trace, structured logs and a demand metric for autoscalers. Ripresa
+scrape under 5 ms with 1M pending and 10M finished tasks, `durabo_v1.explain(task)`, OpenTelemetry
+traces that join a producer's trace, structured logs and a demand metric for autoscalers. Durabo
 1.0 ships the engine, the Python SDK and the CLI; the TypeScript SDK follows in 1.1 with the same
 names. Absurd aggregates every queue on each scrape and has no tracing; pgtask counted its backlog
 on every heartbeat (199 ms at 100k pending). Today the operator reads count to a cap (10,000 index
@@ -21,7 +21,7 @@ first.
 ## Decision
 
 - **Count transitions, not states, in an insert-only table.** An `AFTER ... FOR EACH ROW` trigger on
-  `ripresa.tasks` writes one row to `ripresa.metric_deltas` per transition (an insert, an update of
+  `durabo.tasks` writes one row to `durabo.metric_deltas` per transition (an insert, an update of
   `state` or the routing key, the delete of a live task): routing key, from and to state, the
   operation, a cause from a fixed vocabulary, and a latency (schedule-to-start on a claim, the
   attempt's duration on its end). A `tick` job, `metrics` (lock 80, last), folds them into
@@ -42,20 +42,20 @@ first.
   rows however hot a key. A late commit goes to the next round. The folding transaction counts
   among those in flight, since a tick's earlier jobs write tasks: its own deltas wait for a round
   that sees it committed, and the low-water mark never passes them before.
-- **One scrape, `ripresa_v1.metrics(p_queue, p_histograms, p_fresh)`**, one row per sample,
+- **One scrape, `durabo_v1.metrics(p_queue, p_histograms, p_fresh)`**, one row per sample,
   VOLATILE PL/pgSQL with a cached generic plan and the operator reads' planner settings, at READ
   COMMITTED only, as every E18 read: REPEATABLE READ and SERIALIZABLE, and so an imported snapshot,
   get `25000` before anything is read. By default it reads the published cut alone, one index entry
   per queue and routing key whatever other sessions pin, and no delta; `p_fresh` adds the open round and the deltas from a low-water mark within a
   physical bound of 20,000 index entries, and says it can't answer past it. E11 gets the same
-  exact-now read per routing key. **`ripresa_v1.demand(p_queue)`** gives an autoscaler ready plus
+  exact-now read per routing key. **`durabo_v1.demand(p_queue)`** gives an autoscaler ready plus
   running plus due work, falling back to capped index counts when the cut is stale, each field
   with its own time; due work its global due-order walks can't rule out past their cap is reported
   unknown, never an exact 0, and the KEDA example wakes one worker on it.
-  **`ripresa_v1.recount_metrics(p_queue)`** repairs drift at READ COMMITTED: its first statement
+  **`durabo_v1.recount_metrics(p_queue)`** repairs drift at READ COMMITTED: its first statement
   writes a per-queue witness row, which a concurrent repair waits on, and its second inserts
   corrections computed from one later snapshot against everything the counts hold in it.
-- **`ripresa_v1.explain(p_task_id)`** classifies a task by a reason code per state and cause, with
+- **`durabo_v1.explain(p_task_id)`** classifies a task by a reason code per state and cause, with
   its facts and what happens next, from `task_detail`'s reads plus four bounded probes; it holds no
   values.
 - **The engine computes schedule-to-start and attempt duration; the SDK computes claim latency and
@@ -63,7 +63,7 @@ first.
   optional extra; it propagates W3C `traceparent` and `tracestate` in task headers, follows the
   messaging conventions of a pinned semantic-conventions release (at least 1.27.0) for enqueue and
   processing, marks replayed steps, and puts no value in any span: a failure records the
-  exception's type and a Ripresa error's code, never its message or traceback, and `debug_values`
+  exception's type and a Durabo error's code, never its message or traceback, and `debug_values`
   never applies to spans. Its log records carry the task, the epoch, the worker and, under a span,
   the trace and span ids; their redaction is unchanged.
 - **Every metric, label, span, attribute, log attribute and explain reason is a 1.0 name** under the
@@ -92,7 +92,7 @@ first.
 - E11's version inventory can read exact per-version gauges for every live state but "sleeping".
 - Counts drift only if a transition bypasses the trigger (owner or superuser actions); the repair is
   explicit and costs the queue's live tasks.
-- E17's layout (ADR 0010), once finished tasks move out of `ripresa.tasks`, must keep a final
+- E17's layout (ADR 0010), once finished tasks move out of `durabo.tasks`, must keep a final
   transition counted as one: the move sets the final state before it deletes the row (the delete of
   a final task isn't counted), or the history tables carry the trigger.
 - Links between a task's attempts need an engine change (protocol 2), proposed for 1.1; in 1.0 the

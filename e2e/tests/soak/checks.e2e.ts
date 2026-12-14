@@ -85,11 +85,11 @@ test('the ledger check: once per committed step, incrementally; a rerun after th
 test('the metrics check: recount_metrics finding a gauge off is a violation', async ({ db, invariants, network, python, typescript }) => {
   const deps = { invariants, network, python, typescript };
   await setUp(db, 60_000);
-  await db.query(`select ripresa_v1.enqueue('soak_py', 'flow', '{"ops": []}'::jsonb)`);
+  await db.query(`select durabo_v1.enqueue('soak_py', 'flow', '{"ops": []}'::jsonb)`);
   const { checks: c, journal } = checks({ db, ...deps });
   expect(await c.metrics()).toBe(true);
   // A transition that bypassed the counts: three ready tasks too many.
-  await db.query("insert into ripresa.metric_deltas (queue, task, version, kind, from_state, to_state, op, n) values ('soak_ts', 'flow', 1, 'r', '-', 'ready', 'R', 3)");
+  await db.query("insert into durabo.metric_deltas (queue, task, version, kind, from_state, to_state, op, n) values ('soak_ts', 'flow', 1, 'r', '-', 'ready', 'R', 3)");
   expect(await c.metrics()).toBe(false);
   expect(journal.violations[0]?.message).toBe("recount_metrics corrected queue soak_ts's gauges");
   expect(journal.violations[0]?.evidence).toEqual([{ task: 'flow', version: 1, state: 'ready', was: '3', now: '0' }]);
@@ -101,28 +101,28 @@ test('the bounds check: a lease over long ago, a scheduled task long past its ti
   const fresh = (): ReturnType<typeof checks> => checks({ db, ...deps });
   expect(await fresh().checks.bounds()).toBe(true);
 
-  const [running] = await db.query<{ task_id: string }>(`select task_id from ripresa_v1.enqueue('soak_py', 'job', '{}'::jsonb)`);
-  await db.query(`select * from ripresa_v1.claim('00000000-0000-4000-8000-0000000000c1', 'soak_py', '[{"task": "job", "version": 1}]'::jsonb, 1, 10000)`);
-  await db.query("update ripresa.leases set expires_at = clock_timestamp() - interval '2 minutes' where task_id = $1", [running?.task_id]);
+  const [running] = await db.query<{ task_id: string }>(`select task_id from durabo_v1.enqueue('soak_py', 'job', '{}'::jsonb)`);
+  await db.query(`select * from durabo_v1.claim('00000000-0000-4000-8000-0000000000c1', 'soak_py', '[{"task": "job", "version": 1}]'::jsonb, 1, 10000)`);
+  await db.query("update durabo.leases set expires_at = clock_timestamp() - interval '2 minutes' where task_id = $1", [running?.task_id]);
   const lease = fresh();
   expect(await lease.checks.bounds()).toBe(false);
   expect(lease.journal.violations[0]?.message).toBe('1 task(s) more than 60000 ms past their lease or run_at');
   expect(lease.journal.violations[0]?.evidence).toMatchObject([{ id: running?.task_id, state: 'running' }]);
-  await db.query('update ripresa.leases set expires_at = clock_timestamp() + interval \'1 hour\' where task_id = $1', [running?.task_id]);
+  await db.query('update durabo.leases set expires_at = clock_timestamp() + interval \'1 hour\' where task_id = $1', [running?.task_id]);
 
-  const [later] = await db.query<{ task_id: string }>(`select task_id from ripresa_v1.enqueue('soak_py', 'job', '{}'::jsonb, '{"delay_ms": 3600000}')`);
-  await db.query("update ripresa.tasks set run_at = clock_timestamp() - interval '2 minutes' where id = $1", [later?.task_id]);
+  const [later] = await db.query<{ task_id: string }>(`select task_id from durabo_v1.enqueue('soak_py', 'job', '{}'::jsonb, '{"delay_ms": 3600000}')`);
+  await db.query("update durabo.tasks set run_at = clock_timestamp() - interval '2 minutes' where id = $1", [later?.task_id]);
   const promoted = fresh();
   expect(await promoted.checks.bounds()).toBe(false);
   expect(promoted.journal.violations[0]?.evidence).toMatchObject([{ id: later?.task_id, state: 'scheduled' }]);
-  await db.query("update ripresa.tasks set run_at = clock_timestamp() + interval '1 hour' where id = $1", [later?.task_id]);
+  await db.query("update durabo.tasks set run_at = clock_timestamp() + interval '1 hour' where id = $1", [later?.task_id]);
   expect(await fresh().checks.bounds()).toBe(true);
 
-  await db.query("insert into ripresa.maintenance_errors (id, at, job, message) values (gen_random_uuid(), now(), 'soak-test', 'planted')");
+  await db.query("insert into durabo.maintenance_errors (id, at, job, message) values (gen_random_uuid(), now(), 'soak-test', 'planted')");
   const errors = fresh();
   expect(await errors.checks.bounds()).toBe(false);
   expect(errors.journal.violations[0]?.message).toBe('1 maintenance error(s)');
-  await db.query("delete from ripresa.maintenance_errors where job = 'soak-test'");
+  await db.query("delete from durabo.maintenance_errors where job = 'soak-test'");
 
   const journal = new Journal();
   const fleet = new Fleet({ db, ...deps, journal, seed: 1 }, { python: 0, typescript: 0, leaseMs: 10_000, concurrency: 1, restartMaxMs: 1_000 });
@@ -135,10 +135,10 @@ test('the catalog check: an invariant violated on the snapshot is a violation na
   const deps = { network, python, typescript };
   await setUp(db, 60_000);
   const { checks: c, journal } = checks({ db, invariants, ...deps });
-  const [task] = await db.query<{ task_id: string }>(`select task_id from ripresa_v1.enqueue('soak_py', 'flow', '{"ops": []}'::jsonb)`);
+  const [task] = await db.query<{ task_id: string }>(`select task_id from durabo_v1.enqueue('soak_py', 'flow', '{"ops": []}'::jsonb)`);
   expect(await c.catalog()).toBe(true);
   invariants.optOut('the test plants an I9 violation: an unfinished task with an expiry', ['I9']);
-  await db.query("update ripresa.tasks set expire_at = clock_timestamp() where id = $1", [task?.task_id]);
+  await db.query("update durabo.tasks set expire_at = clock_timestamp() where id = $1", [task?.task_id]);
   expect(await c.catalog()).toBe(false);
   expect(journal.violations[0]?.message).toBe('I9 violated');
   expect(String(journal.violations[0]?.evidence)).toContain(task?.task_id);
@@ -156,11 +156,11 @@ test('the logs check: an error the plan or a fault on that process explains is c
   expect(journal.violations).toEqual([]);
   expect(journal.get('log:expected-error')).toBe(1);
   expect([...c.expected.keys()]).toHaveLength(1);
-  fleet.onError({ process: 'ts-worker#2', at, sdk: 'ts', text: '2026-11-11T12:00:00.000Z ERROR ripresa.worker: something else' });
+  fleet.onError({ process: 'ts-worker#2', at, sdk: 'ts', text: '2026-11-11T12:00:00.000Z ERROR durabo.worker: something else' });
   expect(journal.violations).toMatchObject([{ check: 'logs', message: 'ts-worker#2 logged an error no fault explains' }]);
 
   // A lease the watchdog gave up is expected only after a fault that holds renewals up struck that worker.
-  const lost = '2026-11-11T12:00:00.000Z ERROR ripresa.worker: task t: lease not renewed for 6.67 s (2/3 of the lease); aborting its handler {}';
+  const lost = '2026-11-11T12:00:00.000Z ERROR durabo.worker: task t: lease not renewed for 6.67 s (2/3 of the lease); aborting its handler {}';
   const asked: unknown[] = [];
   const journal2 = new Journal();
   const fleet2 = new Fleet({ db, ...deps, journal: journal2, seed: 1 }, { python: 0, typescript: 0, leaseMs: 10_000, concurrency: 1, restartMaxMs: 1_000 });
@@ -177,11 +177,11 @@ test('the logs check: an error the plan or a fault on that process explains is c
 
   // Every record a fault that holds a worker up explains, as the SDKs write them.
   const explained = [
-    "2026-11-11T14:23:22.873Z ERROR ripresa.worker: task t (epoch 1): lease not renewed for 9.50 s and its handler still runs after the abort; exiting the process with status 70 (stuckHandler: 'exit') before another worker can take over",
-    "2026-11-11T14:54:57.638Z ERROR ripresa.worker: the process didn't exit with status 70 within 0 ms; killing it with SIGKILL, -7336 ms before its deadline",
-    '2026-11-11T14:54:57.638Z ERROR ripresa.worker: task t: could not report its outcome: Connection terminated unexpectedly; the lease will expire',
-    '2026-11-11T14:54:57.638Z ERROR ripresa.worker: task t failed (Error: x) and reporting it failed too: timeout; its lease will expire',
-    '2026-11-11T14:54:57.638Z ERROR ripresa.worker: task t: Connection terminated unexpectedly; its lease will expire',
+    "2026-11-11T14:23:22.873Z ERROR durabo.worker: task t (epoch 1): lease not renewed for 9.50 s and its handler still runs after the abort; exiting the process with status 70 (stuckHandler: 'exit') before another worker can take over",
+    "2026-11-11T14:54:57.638Z ERROR durabo.worker: the process didn't exit with status 70 within 0 ms; killing it with SIGKILL, -7336 ms before its deadline",
+    '2026-11-11T14:54:57.638Z ERROR durabo.worker: task t: could not report its outcome: Connection terminated unexpectedly; the lease will expire',
+    '2026-11-11T14:54:57.638Z ERROR durabo.worker: task t failed (Error: x) and reporting it failed too: timeout; its lease will expire',
+    '2026-11-11T14:54:57.638Z ERROR durabo.worker: task t: Connection terminated unexpectedly; its lease will expire',
     '{"level": "CRITICAL", "message": "user code of task t still runs at its local lease deadline; ending the process (exit status 70) so that it can\'t act"}',
   ];
   for (const text of explained) fleet2.onError({ process: 'ts-worker#3', at, sdk: 'ts', text });
@@ -207,14 +207,14 @@ test('the sizes check samples the engine\'s tables; growth in the steady phase i
   const deps = { invariants, network, python, typescript };
   await setUp(db, 60_000);
   const { checks: c } = checks({ db, ...deps });
-  // A finished task (E17's history layout) is in a bucket partition of ripresa.finished: the sample
-  // counts the partition toward ripresa.finished and names no partition, and reads the layout's status.
-  await db.query(`select task_id from ripresa_v1.enqueue('soak_py', 'job', '{}'::jsonb)`);
+  // A finished task (E17's history layout) is in a bucket partition of durabo.finished: the sample
+  // counts the partition toward durabo.finished and names no partition, and reads the layout's status.
+  await db.query(`select task_id from durabo_v1.enqueue('soak_py', 'job', '{}'::jsonb)`);
   const [lease] = await db.query<{ task_id: string; epoch: string; lease_token: string }>(
-    `select task_id, epoch, lease_token from ripresa_v1.claim('00000000-0000-4000-8000-0000000000c2', 'soak_py', '[{"task": "job", "version": 1}]'::jsonb, 1, 10000)`,
+    `select task_id, epoch, lease_token from durabo_v1.claim('00000000-0000-4000-8000-0000000000c2', 'soak_py', '[{"task": "job", "version": 1}]'::jsonb, 1, 10000)`,
   );
-  await db.query('select ripresa_v1.complete($1, $2, $3, $4)', [lease?.task_id, lease?.epoch, lease?.lease_token, 'null']);
-  expect((await db.query<{ n: number }>('select count(*)::int as n from ripresa.finished'))[0]?.n).toBe(1);
+  await db.query('select durabo_v1.complete($1, $2, $3, $4)', [lease?.task_id, lease?.epoch, lease?.lease_token, 'null']);
+  expect((await db.query<{ n: number }>('select count(*)::int as n from durabo.finished'))[0]?.n).toBe(1);
   expect(await c.sizes()).toBe(true);
   const [sample] = c.samples;
   expect(sample?.bytes.tasks).toBeGreaterThan(0);

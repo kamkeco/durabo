@@ -1,6 +1,6 @@
 // Ownership: when a parent finishes or is cancelled, the cascade (a tick job) cancels its open
 // descendants one level per batch, never by recursion, so a 10,000-level chain goes through. With
-// RIPRESA_E2E_HEAVY=1 the chain tests run again at 100,000 levels (E05, Done-when 2): cancelling the
+// DURABO_E2E_HEAVY=1 the chain tests run again at 100,000 levels (E05, Done-when 2): cancelling the
 // root, completing it, and reaping its lease, each pass within tick's one budget, with the time and
 // the passes printed. Each also bounds its work, the rows its passes read, by a constant a pass and a
 // constant a level, measured with tasks_cascade vacuumed before every pass, and one test compares a
@@ -13,17 +13,17 @@ import { receive, spawn } from './helpers.ts';
 
 const DEPTH = 10_000;
 const LONG = 100_000;
-const HEAVY = process.env.RIPRESA_E2E_HEAVY === '1';
+const HEAVY = process.env.DURABO_E2E_HEAVY === '1';
 const NODE_CAPS = [{ task: 'node', version: 1 }];
 
 // The cascade's work (Astra's review, B3): bounding scopes and passes alone let a pass that scans
-// the whole chain through, quadratic in all. The work is the rows read, every ripresa table and index
+// the whole chain through, quadratic in all. The work is the rows read, every durabo table and index
 // counted as the transaction around a tick or a batch sees them: a table's rows read by sequential
 // scans and fetched by index or bitmap scans, an index's entries returned. Catalog reads aren't in
 // it, so the first calls of a session, planning, add nothing.
 const READS_SQL = `select c.relname as name, (pg_stat_get_xact_tuples_returned(c.oid) + pg_stat_get_xact_tuples_fetched(c.oid))::bigint::text as n
   from pg_class as c join pg_namespace as n on n.oid = c.relnamespace
-  where n.nspname = 'ripresa' and c.relkind in ('r', 'i') and c.relname not like 'metric%'`;
+  where n.nspname = 'durabo' and c.relkind in ('r', 'i') and c.relname not like 'metric%'`;
 /** What a tick pass may read beyond its levels: every job's probes, the cascade's own start and end. */
 const PASS_READS = 400;
 /**
@@ -119,11 +119,11 @@ async function horizonHolders(e: Engine): Promise<string[]> {
 }
 
 /**
- * Vacuums ripresa.tasks, its dead index entries included (INDEX_CLEANUP ON: a vacuum that finds few
+ * Vacuums durabo.tasks, its dead index entries included (INDEX_CLEANUP ON: a vacuum that finds few
  * dead rows may otherwise leave the indexes as they are), once nothing holds this database's horizon
  * (HORIZON_SQL): a VACUUM that ran is no proof it could remove anything. This session holds nothing:
  * VACUUM refuses to run inside a transaction block, and its writes before committed.
- * Since the history layout (E17) a final parent's cascade is found in ripresa.final_parents
+ * Since the history layout (E17) a final parent's cascade is found in durabo.final_parents
  * (final_parents_due), whose row the pass deletes once the parent's children are cancelled: the
  * same storage as tasks_cascade's, vacuumed with it. Unvacuumed, its dead entries are what grew the
  * rows a batch read (2026-11-11, PostgreSQL 17, 20 batches: 94 a level at 1,000 levels and 89 at
@@ -131,14 +131,14 @@ async function horizonHolders(e: Engine): Promise<string[]> {
  */
 async function vacuumTasks(e: Engine): Promise<void> {
   expect(await horizonHolders(e), "what holds this database's horizon, so that VACUUM can't remove the dead entries").toEqual([]);
-  await e.query('vacuum (index_cleanup on) ripresa.tasks, ripresa.final_parents');
+  await e.query('vacuum (index_cleanup on) durabo.tasks, durabo.final_parents');
 }
 
 /**
  * One cascade batch, measured: the job, given a budget already spent, runs its first batch and
  * stops, since its loop checks the budget from the second batch on (530_wait_jobs.sql,
  * tick_cascade). The job alone: no other job's probes, and no timing decides how many batches run.
- * Under tick's own planner settings (ripresa_v1.tick's SET clause), the only ones the job runs with:
+ * Under tick's own planner settings (durabo_v1.tick's SET clause), the only ones the job runs with:
  * called bare, the planner seq-scans the small tables the history layout's move reads
  * (history_buckets, two lookups a moved task: 2 rows a bucket, 146 a level at 72 buckets; a new
  * finished partition or the overflow table before its first ANALYZE, a row a task finished so
@@ -147,7 +147,7 @@ async function vacuumTasks(e: Engine): Promise<void> {
 function oneBatch(e: Engine): Promise<{ value: CascadeReport; reads: number; by: string }> {
   return measured(e, async () => {
     await e.query('set local jit = off; set local enable_seqscan = off; set local enable_bitmapscan = off; set local enable_sort = off');
-    return (await e.one<{ r: CascadeReport }>("select ripresa.tick_cascade(ripresa.now(), clock_timestamp() - interval '1 second', 48) as r")).r;
+    return (await e.one<{ r: CascadeReport }>("select durabo.tick_cascade(durabo.now(), clock_timestamp() - interval '1 second', 48) as r")).r;
   });
 }
 
@@ -158,9 +158,9 @@ function oneBatch(e: Engine): Promise<{ value: CascadeReport; reads: number; by:
  */
 async function chain(e: Engine, rootReady: boolean, depth: number): Promise<string[]> {
   await e.putQueue('q', {});
-  await e.query('create table public.chain as select g as level, ripresa.uuidv7() as id from generate_series(0, $1 - 1) as g', [depth]);
+  await e.query('create table public.chain as select g as level, durabo.uuidv7() as id from generate_series(0, $1 - 1) as g', [depth]);
   await e.query(
-    `insert into ripresa.tasks (id, queue, task, state, run_at, payload, max_attempts, retry, epoch,
+    `insert into durabo.tasks (id, queue, task, state, run_at, payload, max_attempts, retry, epoch,
        enqueued_at, parent_id, root_id, cascade_pending)
      select c.id, 'q', 'node',
             case when c.level = 0 and $2 then 'ready' else 'waiting' end,
@@ -172,7 +172,7 @@ async function chain(e: Engine, rootReady: boolean, depth: number): Promise<stri
     [depth, rootReady, T0],
   );
   await e.query(
-    `insert into ripresa.waits (task_id, seq, kind, name, epoch, topic, children, mode, created_at)
+    `insert into durabo.waits (task_id, seq, kind, name, epoch, topic, children, mode, created_at)
      select c.id, 0, 'wait', 'child', 1, null, array[k.id], 'all', $2::timestamptz
      from public.chain as c join public.chain as k on k.level = c.level + 1
      where not (c.level = 0 and $1)
@@ -180,7 +180,7 @@ async function chain(e: Engine, rootReady: boolean, depth: number): Promise<stri
      select c.id, 0, 'receive', 'never', 1, 'never', null, null, $2::timestamptz from public.chain as c where c.level = $3 - 1`,
     [rootReady, T0, depth],
   );
-  await e.query('analyze ripresa.tasks');
+  await e.query('analyze durabo.tasks');
   return (await e.query<{ id: string }>('select id from public.chain order by level')).map((r) => r.id);
 }
 
@@ -275,7 +275,7 @@ function summary(what: string, depth: number, run: Run): string {
 
 async function states(e: Engine): Promise<Record<string, number>> {
   const rows = await e.query<{ state: string; n: number }>(
-    'select t.state, count(*)::int as n from public.chain as c join ripresa_test.tasks as t on t.id = c.id group by 1',
+    'select t.state, count(*)::int as n from public.chain as c join durabo_test.tasks as t on t.id = c.id group by 1',
   );
   return Object.fromEntries(rows.map((r) => [r.state, r.n]));
 }
@@ -290,8 +290,8 @@ async function states(e: Engine): Promise<Record<string, number>> {
 async function batchReads(e: Engine, depth: number): Promise<number> {
   const ids = await chain(e, false, depth);
   // Both depths measured from the same state: no dead index entry left by what ran before.
-  await e.query('vacuum analyze ripresa.tasks');
-  await e.query('vacuum analyze ripresa.waits');
+  await e.query('vacuum analyze durabo.tasks');
+  await e.query('vacuum analyze durabo.waits');
   expect(await e.cancel(ids[0] as string)).toBe('cancelled');
   const vacuumed = async () => {
     await vacuumTasks(e);
@@ -319,7 +319,7 @@ async function batchReads(e: Engine, depth: number): Promise<number> {
 // docs link to them.
 const OPT_OUT = 'builds its chain with direct inserts, without the attempts behind its waits';
 const SHORT_RUN = { timeout: 300_000 };
-const HEAVY_RUN = { timeout: 3_600_000, skip: HEAVY ? false : 'heavy: set RIPRESA_E2E_HEAVY=1' };
+const HEAVY_RUN = { timeout: 3_600_000, skip: HEAVY ? false : 'heavy: set DURABO_E2E_HEAVY=1' };
 
 /** Cancelling the root cancels every level, iteratively. */
 async function cancelRoot(e: Engine, depth: number): Promise<void> {
@@ -331,14 +331,14 @@ async function cancelRoot(e: Engine, depth: number): Promise<void> {
   // Each level's wait resolved as cancelled; no wait is left behind.
   // Over both places (E17): each cancelled level is finished, its row and history moved or moving.
   const cps = await e.one<{ n: number }>(
-    `select count(*)::int as n from ripresa_test.checkpoints as k join public.chain as c on c.id = k.task_id
+    `select count(*)::int as n from durabo_test.checkpoints as k join public.chain as c on c.id = k.task_id
      where k.value = '{"outcome": "cancelled"}'`,
   );
   expect(cps.n).toBe(depth);
-  expect(await e.query('select task_id from ripresa.waits')).toEqual([]);
+  expect(await e.query('select task_id from durabo.waits')).toEqual([]);
   const reasons = await e.query<{ reason: string; n: number }>(
     `select t.error ->> 'reason' as reason, count(*)::int as n
-     from public.chain as c join ripresa_test.tasks as t on t.id = c.id where t.id <> $1 group by 1`,
+     from public.chain as c join durabo_test.tasks as t on t.id = c.id where t.id <> $1 group by 1`,
     [root],
   );
   expect(reasons).toEqual([{ reason: 'parent_finished', n: depth - 1 }]);
@@ -367,14 +367,14 @@ async function cancelRootHeld(e: Engine, db: TestDb, depth: number): Promise<voi
     expect(await horizonHolders(e), 'the snapshot, held to the end').toEqual(held);
     expect(await states(e)).toEqual({ cancelled: depth });
     const cps = await e.one<{ n: number }>(
-      `select count(*)::int as n from ripresa_test.checkpoints as k join public.chain as c on c.id = k.task_id
+      `select count(*)::int as n from durabo_test.checkpoints as k join public.chain as c on c.id = k.task_id
        where k.value = '{"outcome": "cancelled"}'`,
     );
     expect(cps.n).toBe(depth);
-    expect(await e.query('select task_id from ripresa.waits')).toEqual([]);
+    expect(await e.query('select task_id from durabo.waits')).toEqual([]);
     const reasons = await e.query<{ reason: string; n: number }>(
       `select t.error ->> 'reason' as reason, count(*)::int as n
-       from public.chain as c join ripresa_test.tasks as t on t.id = c.id where t.id <> $1 group by 1`,
+       from public.chain as c join durabo_test.tasks as t on t.id = c.id where t.id <> $1 group by 1`,
       [root],
     );
     expect(reasons).toEqual([{ reason: 'parent_finished', n: depth - 1 }]);
@@ -395,11 +395,11 @@ async function completeRoot(e: Engine, depth: number): Promise<void> {
   expect(await states(e)).toEqual({ succeeded: 1, cancelled: depth - 1 });
   const reasons = await e.query<{ reason: string; n: number }>(
     `select t.error ->> 'reason' as reason, count(*)::int as n
-     from public.chain as c join ripresa_test.tasks as t on t.id = c.id where t.id <> $1 group by 1`,
+     from public.chain as c join durabo_test.tasks as t on t.id = c.id where t.id <> $1 group by 1`,
     [root.task_id],
   );
   expect(reasons).toEqual([{ reason: 'parent_finished', n: depth - 1 }]);
-  expect(await e.query('select task_id from ripresa.waits')).toEqual([]);
+  expect(await e.query('select task_id from durabo.waits')).toEqual([]);
   console.log(summary('completing the root', depth, run));
 }
 
@@ -455,7 +455,7 @@ test.describe('the cancellation cascade', () => {
 
   // B3: one batch at a time (the job given a budget already spent), so neither the machine's speed
   // nor another job decides what is measured, each from a vacuumed tasks_cascade (SAME_READS). A batch
-  // that scanned ripresa.tasks would read about 10,000 more rows a level at 10,000 levels than at 1,000.
+  // that scanned durabo.tasks would read about 10,000 more rows a level at 10,000 levels than at 1,000.
   test('a cascade batch reads as many rows a level at 1,000 levels as at 10,000: the work of a pass does not grow with the chain', SHORT_RUN, async ({ db, invariants }) => {
     invariants.optOut(OPT_OUT, ['I2r', 'I5']);
     const e = await Engine.open(db);
@@ -464,9 +464,9 @@ test.describe('the cancellation cascade', () => {
     // cascade has finished so far (reported apart: not what this test compares).
     await e.putQueue('q', {});
     await e.query(
-      `insert into ripresa.tasks (id, queue, task, state, run_at, payload, max_attempts, retry, epoch, enqueued_at, finished_at, expire_at, root_id)
+      `insert into durabo.tasks (id, queue, task, state, run_at, payload, max_attempts, retry, epoch, enqueued_at, finished_at, expire_at, root_id)
        select s.id, 'q', 'job', 'succeeded', $1, '{}', 5, '{"kind": "none"}', 1, $1, $1, $1::timestamptz + interval '1 day', s.id
-       from (select ripresa.uuidv7() as id from generate_series(1, $2)) as s`,
+       from (select durabo.uuidv7() as id from generate_series(1, $2)) as s`,
       [T0, SHORT],
     );
     const short = await batchReads(e, SHORT);
@@ -533,10 +533,10 @@ test.describe('the cancellation cascade', () => {
     expect(t.report.cascade).toMatchObject({ cancelled: 1, parents_done: 1 });
     expect(t.report.retention).toMatchObject({ deleted: 1, kept: 1 });
     expect((await e.task(root)).state).toBe('succeeded');
-    expect(await e.query('select id from ripresa_test.tasks where id = $1', [child])).toEqual([]);
+    expect(await e.query('select id from durabo_test.tasks where id = $1', [child])).toEqual([]);
     // A kept task is asked again a minute later.
     await e.advance(60_000);
     await e.tick(60_000);
-    expect(await e.query('select id from ripresa_test.tasks')).toEqual([]);
+    expect(await e.query('select id from durabo_test.tasks')).toEqual([]);
   });
 });

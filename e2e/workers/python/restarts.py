@@ -16,15 +16,15 @@ import threading
 import time
 from typing import Any
 
+import durabo
 import psycopg
-import ripresa
 
-app = ripresa.App()
-KEEPER_THREADS = ("ripresa-renewer", "ripresa-watchdog", "ripresa-watchdog-log")
+app = durabo.App()
+KEEPER_THREADS = ("durabo-renewer", "durabo-watchdog", "durabo-watchdog-log")
 
 
 @app.task("restarts_noop", queue="restarts")
-async def restarts_noop(ctx: ripresa.Context, p: dict[str, Any]) -> int:
+async def restarts_noop(ctx: durabo.Context, p: dict[str, Any]) -> int:
     return 1
 
 
@@ -38,12 +38,12 @@ async def main(rounds: int) -> None:
         for n in range(rounds):
             worker = app.worker(queues=["restarts"], concurrency=1, lease=10.0, poll_interval=0.1, handle_signals=False)
             runner = asyncio.ensure_future(worker.run())
-            cur = await db.execute("select task_id from ripresa_v1.enqueue('restarts', 'restarts_noop', '{}')")
+            cur = await db.execute("select task_id from durabo_v1.enqueue('restarts', 'restarts_noop', '{}')")
             row = await cur.fetchone()
             assert row is not None
             for _ in range(600):
                 state = await (
-                    await db.execute("select state from ripresa_test.tasks where id = %s", (row[0],))
+                    await db.execute("select state from durabo_test.tasks where id = %s", (row[0],))
                 ).fetchone()
                 if state is not None and state[0] == "succeeded":
                     break
@@ -57,5 +57,5 @@ async def main(rounds: int) -> None:
 
 
 if __name__ == "__main__":
-    ripresa.enable_logging(logging.INFO)
+    durabo.enable_logging(logging.INFO)
     asyncio.run(main(int(sys.argv[1])))

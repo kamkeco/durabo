@@ -2,7 +2,7 @@
 
 A workflow that waits (for a person's approval, for a webhook, for the twenty tasks it started)
 can wait for days. Holding a worker, a connection or a thread for that long would make every crash
-during the wait lose it, and every waiting workflow cost a worker slot. A Ripresa wait holds
+during the wait lose it, and every waiting workflow cost a worker slot. A Durabo wait holds
 nothing: the task is suspended in the database, and the message or the child that ends the wait
 makes it ready again, for any worker.
 
@@ -36,9 +36,9 @@ outcomes), a timeout, or a cancellation. Every replay sees that same outcome
 import asyncio
 import sys
 
-import ripresa
+import durabo
 
-app = ripresa.App("postgresql://ripresa:ripresa@localhost:5432/ripresa")
+app = durabo.App("postgresql://durabo:durabo@localhost:5432/durabo")
 
 
 def resize(size: int) -> str:
@@ -47,18 +47,18 @@ def resize(size: int) -> str:
 
 
 @app.task("thumbnail", queue="images")
-async def thumbnail(ctx: ripresa.Context, size: int) -> str:
+async def thumbnail(ctx: durabo.Context, size: int) -> str:
     return await ctx.step("resize", lambda: resize(size))
 
 
 @app.task("publish", queue="images")
-async def publish(ctx: ripresa.Context, name: str) -> list[str]:
+async def publish(ctx: durabo.Context, name: str) -> list[str]:
     children = [await ctx.spawn(thumbnail, size) for size in (128, 512)]
     done = await ctx.wait_all(children)  # suspends: no worker holds the task meanwhile
-    files = [c.result for c in done.children if isinstance(c, ripresa.ChildSucceeded)]
+    files = [c.result for c in done.children if isinstance(c, durabo.ChildSucceeded)]
     approval = await ctx.receive("approval", timeout=86400)
-    if isinstance(approval, ripresa.TimedOut):
-        raise ripresa.NonRetryable(f"nobody approved {name} within a day")
+    if isinstance(approval, durabo.TimedOut):
+        raise durabo.NonRetryable(f"nobody approved {name} within a day")
     return files
 
 
@@ -88,7 +88,7 @@ level at a time, however deep the tree
 ([cancelling the root of a 10,000-level chain cancels every level, iteratively](../../../e2e/tests/waits/cascade.e2e.ts)).
 Cancelling a waiting task resolves its wait as cancelled. A task holds at most its queue's
 `max_task_messages` unread messages and `max_task_children` children that aren't final (10,000
-each by default); beyond them `send` and `spawn` raise `ripresa.TaskBound`. A workflow that lives
+each by default); beyond them `send` and `spawn` raise `durabo.TaskBound`. A workflow that lives
 for ever bounds its history with `ctx.continue_as_new`, which starts the task afresh and keeps its
 mailbox.
 

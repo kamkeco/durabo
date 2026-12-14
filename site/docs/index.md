@@ -22,6 +22,3 @@ guarantee and every exception, each guarantee with the test that proves it.
   and the SDKs move.
 
 Durabo 1.0 ships with the Python SDK and the CLI. The TypeScript SDK's tutorials come with 1.1.
-
-Durabo was formerly called Ripresa. The pre-alpha examples still use `ripresa` imports,
-commands and SQL names; those runtime identifiers have not been migrated yet.

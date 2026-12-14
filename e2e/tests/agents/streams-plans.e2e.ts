@@ -13,14 +13,14 @@ import { Engine } from '../engine/helpers.ts';
 async function grow(s: pg.Client, taskId: string, from: number, to: number, bytes: number): Promise<void> {
   const parts = Math.ceil(bytes / 32);
   await s.query(
-    `insert into ripresa.stream_chunks (task_id, position, epoch, run, seq, try, value, created_at)
+    `insert into durabo.stream_chunks (task_id, position, epoch, run, seq, try, value, created_at)
      select $1, g, 1, 1, 0, 1,
             jsonb_build_object('type', 'text_delta', 'text', (select string_agg(md5(g::text || ':' || k::text), '') from generate_series(1, $4) as k)),
             now()
      from generate_series($2::bigint, $3::bigint - 1) as g`,
     [taskId, from, to, parts],
   );
-  await s.query('insert into ripresa.stream_heads (task_id, next_position) values ($1, $2)', [taskId, to]);
+  await s.query('insert into durabo.stream_heads (task_id, next_position) values ($1, $2)', [taskId, to]);
 }
 
 const SUM = (call: string) => `select count(*) as n, min(first_position) as f, sum(octet_length(value::text)) as bytes from ${call}`;
@@ -35,20 +35,20 @@ test.describe("the stream's read under rule (g)", () => {
     const others: string[] = [];
     for (let i = 0; i < 20; i++) others.push(await e.enqueue('q', 'job', {}));
     // Statistics taken while the table is empty, then frozen: the stale case.
-    await s.query('alter table ripresa.stream_chunks set (autovacuum_enabled = off)');
-    await s.query('analyze ripresa.stream_chunks');
+    await s.query('alter table durabo.stream_chunks set (autovacuum_enabled = off)');
+    await s.query('analyze durabo.stream_chunks');
     await grow(s, big, 0, 5000, 200);
     await grow(s, small, 0, 100, 200);
     // A ring that has wrapped: its first stored position is far from 0, and many dead rows lie
     // before it until vacuum.
     await grow(s, trimmed, 0, 5000, 200);
-    await s.query('delete from ripresa.stream_chunks where task_id = $1 and position < 4900', [trimmed]);
+    await s.query('delete from durabo.stream_chunks where task_id = $1 and position < 4900', [trimmed]);
     for (const id of others) await grow(s, id, 0, 1000, 64);
 
     const calls = {
-      head: (id: string) => `ripresa_v1.stream_read(${lit(id)}, -1, 40)`,
-      middle: (id: string) => `ripresa_v1.stream_read(${lit(id)}, 49, 40)`,
-      wrapped: (_id: string) => `ripresa_v1.stream_read(${lit(trimmed)}, 4909, 40)`,
+      head: (id: string) => `durabo_v1.stream_read(${lit(id)}, -1, 40)`,
+      middle: (id: string) => `durabo_v1.stream_read(${lit(id)}, 49, 40)`,
+      wrapped: (_id: string) => `durabo_v1.stream_read(${lit(trimmed)}, 4909, 40)`,
     };
     const check = async (label: string): Promise<Record<string, number>> => {
       const p = await db.session();
@@ -75,7 +75,7 @@ test.describe("the stream's read under rule (g)", () => {
       return buffers;
     };
     const stale = await check('stale');
-    await s.query('analyze ripresa.stream_chunks');
+    await s.query('analyze durabo.stream_chunks');
     const fresh = await check('fresh');
 
     for (const b of [stale, fresh]) {

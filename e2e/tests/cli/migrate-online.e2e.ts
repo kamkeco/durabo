@@ -1,6 +1,6 @@
 // The machinery's online test (e2e/tests/migrations/online.e2e.ts) with the CLI as the client: the
 // previous release's producer and workers, mapped by configure_grants, call hello(1), enqueue,
-// claim and complete while `ripresa migrate`, run as a process, takes the demo migration's expand
+// claim and complete while `durabo migrate`, run as a process, takes the demo migration's expand
 // steps; an analytics reader holds the tasks table, so the ALTER gives up after its 300 ms lock
 // budget and retries. No call fails, no task runs twice, an enqueue waits for its lock at most the
 // budget, plus lock_timeout's lateness, plus the ALTER's hold (the one message, statement, report
@@ -65,16 +65,16 @@ function workload(producer: string, worker: string): { calls: Call[]; errors: st
       while (!stopped) {
         try {
           let at = Date.now();
-          await c.query('select min, max from ripresa_v1.hello(1)');
+          await c.query('select min, max from durabo_v1.hello(1)');
           calls.push({ at, kind: 'hello' });
           at = Date.now();
           const { rows } = await c.query<{ task_id: string | null; epoch: string; lease_token: string }>(
-            'select task_id, epoch, lease_token from ripresa_v1.claim($1, $2, $3::jsonb, 5, 30000)', [id, 'e17', CAPS]);
+            'select task_id, epoch, lease_token from durabo_v1.claim($1, $2, $3::jsonb, 5, 30000)', [id, 'e17', CAPS]);
           calls.push({ at, kind: 'claim' });
           // A row without a task is the give-up row (contract section 5, claim).
           const claimed = rows.filter((row) => row.task_id !== null);
           for (const row of claimed) {
-            const { rows: done } = await c.query<{ status: string }>("select ripresa_v1.complete($1, $2, $3, '{}') as status", [row.task_id, row.epoch, row.lease_token]);
+            const { rows: done } = await c.query<{ status: string }>("select durabo_v1.complete($1, $2, $3, '{}') as status", [row.task_id, row.epoch, row.lease_token]);
             if (done[0]?.status !== 'ok') errors.push(`complete: ${done[0]?.status}`);
             completed.push(row.task_id as string);
           }
@@ -93,20 +93,20 @@ function workload(producer: string, worker: string): { calls: Call[]; errors: st
 
 test('the machinery\'s online test with the CLI as the client: the previous release\'s calls run through every expand step, none fails, no task runs twice, an enqueue waits at most the lock budget plus the ALTER\'s one message', async ({ db, procs }) => {
   await withLoginRoles(db, ['producer', 'worker'], async ({ producer, worker }) => {
-    await db.query('select * from ripresa_v1.configure_grants($1::jsonb)', [JSON.stringify({ producer: [producer?.name], worker: [worker?.name] })]);
-    await db.query("select ripresa_v1.put_queue('e17')");
-    await db.query("select count(*) from ripresa_v1.enqueue_many((select jsonb_agg(jsonb_build_object('queue', 'e17', 'task', 'job', 'payload', jsonb_build_object('i', g))) from generate_series(1, 1000) as g))");
+    await db.query('select * from durabo_v1.configure_grants($1::jsonb)', [JSON.stringify({ producer: [producer?.name], worker: [worker?.name] })]);
+    await db.query("select durabo_v1.put_queue('e17')");
+    await db.query("select count(*) from durabo_v1.enqueue_many((select jsonb_agg(jsonb_build_object('queue', 'e17', 'task', 'job', 'payload', jsonb_build_object('i', g))) from generate_series(1, 1000) as g))");
     // The producer's enqueue, timed on the server: first its lock on the tasks table alone (the
     // owner's function, since the producer has no privilege on the table), then the enqueue.
     await db.query(`create schema e17_probe;
       create function e17_probe.lock_tasks() returns void language plpgsql security definer
-        set search_path = pg_catalog, pg_temp as $$ begin lock table ripresa.tasks in row exclusive mode; end $$;
+        set search_path = pg_catalog, pg_temp as $$ begin lock table durabo.tasks in row exclusive mode; end $$;
       create function e17_probe.enqueue(p_queue text, out lock_ms double precision) language plpgsql as $$
       declare t0 timestamptz := clock_timestamp();
       begin
         perform e17_probe.lock_tasks();
         lock_ms := 1000 * extract(epoch from clock_timestamp() - t0);
-        perform ripresa_v1.enqueue(p_queue, 'job', '{}');
+        perform durabo_v1.enqueue(p_queue, 'job', '{}');
       end $$;
       grant usage on schema e17_probe to "${producer?.name}";
       grant execute on function e17_probe.enqueue(text), e17_probe.lock_tasks() to "${producer?.name}"`);
@@ -117,9 +117,9 @@ test('the machinery\'s online test with the CLI as the client: the previous rele
       await waitUntil(() => (work.calls.filter((c) => c.kind === 'claim').length >= 10 ? true : undefined), 'the workload never got going', { timeoutMs: 30_000 });
       const reader = await db.session();
       await reader.query('begin');
-      await reader.query('select count(*) from ripresa.tasks');
+      await reader.query('select count(*) from durabo.tasks');
       const t0 = Date.now();
-      const run = await startCli(procs, db, ['migrate'], { env: { RIPRESA_BUNDLE: file.path } });
+      const run = await startCli(procs, db, ['migrate'], { env: { DURABO_BUNDLE: file.path } });
       const retry = await run.waitForLine(/^2\.1 tx run: 55P03 after/, { timeoutMs: 30_000 });
       await run.waitForLine(/^2\.1 tx run: 55P03 after/, { timeoutMs: 30_000, after: retry.seq + 1 });
       await reader.query('commit');
@@ -145,15 +145,15 @@ test('the machinery\'s online test with the CLI as the client: the previous rele
       await work.stop();
       file.cleanup();
     }
-    expect(await db.query('select count(*)::int as n from (select task_id from ripresa.attempts group by 1 having count(*) > 1) as x')).toEqual([{ n: 0 }]);
+    expect(await db.query('select count(*)::int as n from (select task_id from durabo.attempts group by 1 having count(*) > 1) as x')).toEqual([{ n: 0 }]);
     // Grants survived and reach the new function; protocol_range moved to (1, 2).
     const asWorker = new pg.Client({ connectionString: worker?.url });
     asWorker.on('error', () => {});
     await asWorker.connect();
     try {
-      expect((await asWorker.query('select ripresa_v1.e17_ping() as pong')).rows).toEqual([{ pong: 'pong' }]);
-      expect((await asWorker.query('select min, max from ripresa_v1.hello(2)')).rows).toEqual([{ min: 1, max: 2 }]);
-      expect((await sqlError(asWorker.query('select * from ripresa_v1.hello(3)')))?.code).toBe('RP002');
+      expect((await asWorker.query('select durabo_v1.e17_ping() as pong')).rows).toEqual([{ pong: 'pong' }]);
+      expect((await asWorker.query('select min, max from durabo_v1.hello(2)')).rows).toEqual([{ min: 1, max: 2 }]);
+      expect((await sqlError(asWorker.query('select * from durabo_v1.hello(3)')))?.code).toBe('RP002');
     } finally {
       await asWorker.end().catch(() => {});
     }

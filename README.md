@@ -7,16 +7,13 @@ Durable execution on plain PostgreSQL. Workflows survive crashes, wait for days 
 **Durabo** is the project's name (formerly **Ripresa**). The canonical repository is
 [github.com/kamkeco/durabo](https://github.com/kamkeco/durabo).
 
-The pre-alpha SDK imports, CLI command, SQL schemas and environment variables still use
-`ripresa` / `RIPRESA_*`. Their coordinated rename is separate from this branding change; do
-not replace persisted protocol names or rewrite migration checksums by hand. See
-`BACKUP_RESTORE.md` before restoring development work on another machine.
+See `BACKUP_RESTORE.md` before restoring development work on another machine.
 
 ## What Durabo will be
 
 - **Durable workflows as ordinary code.** Python and TypeScript functions whose steps are checkpointed in PostgreSQL. When a worker dies, any other worker resumes its workflows from the last completed step, and a worker that has lost its lease can't change anything.
 - **Waits that don't hold a worker.** A workflow can sleep for days while its worker gets on with other work.
-- **The database is the coordinator.** The state machine lives in versioned SQL functions (`ripresa_v1`), so an SDK in any language can run complete workers, and there's no extra service to deploy.
+- **The database is the coordinator.** The state machine lives in versioned SQL functions (`durabo_v1`), so an SDK in any language can run complete workers, and there's no extra service to deploy.
 - **Plain PostgreSQL.** Every major version still supported upstream, managed services included, with no extensions.
 - **Correctness is never paid for.** Recovery, leases and fencing, retries, timeouts, cancellation, upgrades and observability stay open source. [GOVERNANCE.md](GOVERNANCE.md) makes that a promise.
 - **Proven guarantees.** Each guarantee names the TLA+ spec and the fault-injection test that prove it, and all of them run before every release.
@@ -36,7 +33,7 @@ not replace persisted protocol names or rewrite migration checksums by hand. See
 
 | Path | What |
 |---|---|
-| `sql/ripresa/` | The engine: SQL files applied in lexical order |
+| `sql/durabo/` | The engine: SQL files applied in lexical order |
 | `sdk/python/` | The Python SDK, on psycopg 3 |
 | `sdk/typescript/` | The TypeScript SDK |
 | `e2e/` | The test suite: end-to-end scenarios on the [e2e framework](https://e2e.tester.army) |
@@ -53,7 +50,7 @@ Some of these directories don't exist yet. They appear as the work lands.
 
 ## Running the tests
 
-Ripresa has no unit tests. Every test is an end-to-end scenario that drives the engine through its SQL API or an SDK against a real PostgreSQL, often with a worker killed or paused on purpose.
+Durabo has no unit tests. Every test is an end-to-end scenario that drives the engine through its SQL API or an SDK against a real PostgreSQL, often with a worker killed or paused on purpose.
 
 You need Docker, Node.js 24 (the scripts switch to it through [nvm](https://github.com/nvm-sh/nvm) when it's installed), [uv](https://docs.astral.sh/uv/) for the Python SDK, and [ShellCheck](https://www.shellcheck.net).
 
@@ -64,7 +61,7 @@ scripts/e2e.sh tests/engine      # one directory
 scripts/e2e.sh --grep "fenced"   # tests whose title matches
 ```
 
-The suite starts a disposable PostgreSQL 17 container, `ripresa-dev-pg` on 127.0.0.1:55440, and gives each test a database of its own. To use another server, set `RIPRESA_TEST_ADMIN_URL` to a connection string for a role that can create databases. CI runs the suite on every PostgreSQL major version still supported upstream, 14 to 18 today.
+The suite starts a disposable PostgreSQL 17 container, `durabo-dev-pg` on 127.0.0.1:55440, and gives each test a database of its own. To use another server, set `DURABO_TEST_ADMIN_URL` to a connection string for a role that can create databases. CI runs the suite on every PostgreSQL major version still supported upstream, 14 to 18 today.
 
 ## Contributing
 

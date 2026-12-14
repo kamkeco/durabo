@@ -25,12 +25,12 @@ Prove the failure model before every release by crashing, pausing, partitioning 
 - **A deterministic interleaving runner** that forces sessions through given orders using advisory-lock barriers, generalising [`p8_interleavings.py`](../research/pgtask/p8_interleavings.py).
 - **A model-based test:** random operation sequences run against the SQL and against a reference model of the [E02](E02-specification.md) state machine, comparing states after every step.
 - **A randomised soak:** mixed workflows under random faults for hours, checking the invariants continuously against the database and an external log of side effects.
-- **Virtual time** shared by SQL and the SDKs: `ripresa_v1.now()` can be overridden in test databases.
+- **Virtual time** shared by SQL and the SDKs: `durabo_v1.now()` can be overridden in test databases.
 - **A testing kit for users:** a pytest plugin and a Vitest helper that run workflows in-process against a test database with virtual time. They step through suspensions, inject crashes at named points, and check that a workflow replays deterministically.
 
 ## Done when
 
 - [ ] Every guarantee in the [E02](E02-specification.md) traceability table has a workbench test, run before every release.
 - [ ] A 24-hour randomised soak finds no invariant violations. This is a 1.0 release gate.
-- [ ] Every fault the research reproduced in Absurd and pgtask is a regression test that Ripresa passes.
+- [ ] Every fault the research reproduced in Absurd and pgtask is a regression test that Durabo passes.
 - [ ] With the testing kit, a workflow that sleeps for a week completes in under a second of real time, and a crash-injection test fails when a user's handler isn't safe to replay.

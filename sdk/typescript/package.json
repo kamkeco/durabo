@@ -1,7 +1,7 @@
 {
-  "name": "ripresa",
+  "name": "durabo",
   "version": "0.0.1",
-  "description": "Durable execution on plain PostgreSQL: producers and workers for the Ripresa engine",
+  "description": "Durable execution on plain PostgreSQL: producers and workers for the Durabo engine",
   "license": "Apache-2.0",
   "private": true,
   "type": "module",

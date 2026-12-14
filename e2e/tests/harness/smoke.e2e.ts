@@ -8,9 +8,9 @@ test('each test gets its own fresh database with the engine installed', async ({
   const files = engineSql().files.length;
   if (files > 0) {
     const schemas = await db.query<{ nspname: string }>(
-      "select nspname from pg_namespace where nspname in ('ripresa', 'ripresa_v1') order by 1",
+      "select nspname from pg_namespace where nspname in ('durabo', 'durabo_v1') order by 1",
     );
-    expect(schemas.map((row) => row.nspname)).toEqual(['ripresa', 'ripresa_v1']);
+    expect(schemas.map((row) => row.nspname)).toEqual(['durabo', 'durabo_v1']);
   }
 });
 

@@ -1,7 +1,7 @@
 [project]
-name = "ripresa-bench"
+name = "durabo-bench"
 version = "0.0.0"
-description = "Ripresa's benchmark suite and CI regression gate, driven through the SQL API."
+description = "Durabo's benchmark suite and CI regression gate, driven through the SQL API."
 requires-python = ">=3.11"
 dependencies = ["psycopg[binary]>=3.2,<4"]
 

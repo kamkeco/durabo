@@ -10,7 +10,7 @@ default_transaction_isolation). The kinds: the worker's pool, the renewal connec
 both transaction pools, both producer pools, and migrate()'s session (a dry run). Prints one JSON
 object, by kind.
 
-RIPRESA_DSN names the database.
+DURABO_DSN names the database.
 """
 
 from __future__ import annotations
@@ -20,11 +20,11 @@ import json
 import os
 from typing import Any
 
+import durabo
 import psycopg
-import ripresa
-from ripresa import Context, SyncContext
+from durabo import Context, SyncContext
 
-DSN = os.environ["RIPRESA_DSN"]
+DSN = os.environ["DURABO_DSN"]
 CLIENT = (
     "connect_timeout",
     "keepalives",
@@ -35,7 +35,7 @@ CLIENT = (
 )
 SERVER = ("statement_timeout", "idle_in_transaction_session_timeout", "default_transaction_isolation")
 QUERY = "select name, setting from pg_settings where name = any(%s)"
-app = ripresa.App(DSN)
+app = durabo.App(DSN)
 
 
 async def _write(conn: psycopg.AsyncConnection[Any]) -> int:
@@ -80,7 +80,7 @@ async def read(conn: psycopg.AsyncConnection[Any]) -> dict[str, Any]:
 
 
 async def main() -> dict[str, Any]:
-    from ripresa import _migrate
+    from durabo import _migrate
 
     out: dict[str, Any] = {}
     loop = asyncio.get_running_loop()

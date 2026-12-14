@@ -163,7 +163,7 @@ export function encodeTagged(value: unknown, path = 'value'): string | undefined
 
 /**
  * A timezone-aware timestamp inside a JSON value, written as every SDK codec writes one (STATUS,
- * timestamps in values): ripresa.iso()'s form, UTC with exactly six fractional digits and Z, such
+ * timestamps in values): durabo.iso()'s form, UTC with exactly six fractional digits and Z, such
  * as 2026-10-28T14:51:19.760000Z. It reads back as that string. Exact to the microsecond, with no
  * detour through a double; the input must carry Z or an offset, and land in years 0001 to 9999.
  */

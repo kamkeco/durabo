@@ -109,7 +109,7 @@ test('a statement abandoned before its outcome comes back rejects as outcome-unk
 test('an aborted statement whose backend cannot be stopped at all poisons its database, teardown included', async ({ procs, network }) => {
   // The owner reaches the server only through this proxy: its admin connections and its database's.
   const proxy = await network.proxy({ name: 'admin', url: ADMIN_URL });
-  const owner = await procs.node('owner', LEASE_OWNER, [], { ready: 'ready', stdin: true, env: { RIPRESA_TEST_ADMIN_URL: proxy.url } });
+  const owner = await procs.node('owner', LEASE_OWNER, [], { ready: 'ready', stdin: true, env: { DURABO_TEST_ADMIN_URL: proxy.url } });
   const name = /^ready (\S+)$/m.exec(owner.output('out'))?.[1] as string;
   const locker = new pg.Client({ connectionString: urlFor(name) });
   locker.on('error', () => {});
@@ -273,7 +273,7 @@ test('a teardown whose lease connection is cut between its check and its drop ne
     await cutLeaseConnection(name);
     // A cleanup that can't see the owner alive (its comment names another host, as from inside a
     // container) collects the idle database, and another is created under its name.
-    await asAdmin(`comment on database "${name}" is 'ripresa e2e test database; owner pid ${dropper.pid} on another-host.invalid'`);
+    await asAdmin(`comment on database "${name}" is 'durabo e2e test database; owner pid ${dropper.pid} on another-host.invalid'`);
     await waitUntil(
       async () => ((await asAdmin('select 1 from pg_stat_activity where datname = $1', [name])).length === 0 ? true : undefined),
       `nobody should be connected to ${name} any more`,

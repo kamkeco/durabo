@@ -1,5 +1,5 @@
 // E05, rule d: when the budget runs out in the middle of halving a batch, the next tick goes on
-// with the halving where it stopped (ripresa.tick_bisections): the rows left of the slice that
+// with the halving where it stopped (durabo.tick_bisections): the rows left of the slice that
 // raised come alone in the job's first batch, which starts in halves. So a bad row costs about one
 // halving's scopes whatever the job's share, split over a few ticks. Before, the next tick ran those
 // rows whole again, with the rows left beside them, and halved them from the top: at a share of
@@ -28,7 +28,7 @@ interface Report {
 }
 
 const promote = (share: number) =>
-  `select ripresa.tick_promote(ripresa.now(), clock_timestamp() + interval '1 minute', ${share}) as r`;
+  `select durabo.tick_promote(durabo.now(), clock_timestamp() + interval '1 minute', ${share}) as r`;
 
 for (const share of [12, 8]) {
   for (const place of PLACES) {
@@ -37,8 +37,8 @@ for (const share of [12, 8]) {
     }) => {
       const s = await db.session();
       const bad = backlogId(1, place);
-      await s.query(`set ripresa.fake_now = ${lit(T0)}`);
-      await s.query("select ripresa_v1.put_queue('q', '{}')");
+      await s.query(`set durabo.fake_now = ${lit(T0)}`);
+      await s.query("select durabo_v1.put_queue('q', '{}')");
       await growBacklog(s, { queue: 'q', series: 1, state: 'scheduled', version: 1, runAt: `${lit(T0)}::timestamptz - interval '1 minute'` }, 0, N);
       await s.query(`
         create function public.inject_fault() returns trigger language plpgsql as $$
@@ -48,7 +48,7 @@ for (const share of [12, 8]) {
           end if;
           return new;
         end $$`);
-      await s.query('create trigger inject_fault before update on ripresa.tasks for each row execute function public.inject_fault()');
+      await s.query('create trigger inject_fault before update on durabo.tasks for each row execute function public.inject_fault()');
 
       // The reference: one call with scopes enough for the whole halving.
       const [uncut] = await rolledBack<{ r: Report }>(s, promote(48));
@@ -68,8 +68,8 @@ for (const share of [12, 8]) {
         // A tick that halved the bad row's batch quarantined it, or left it for the next to go on.
         if (r.split > 0) {
           const { rows: held } = await s.query<{ held: string }>(
-            `select coalesce((select t.state from ripresa.tasks as t where t.id = $1 and t.state = 'quarantined'),
-                             (select d.reason from ripresa.tick_deferrals as d where d.job = 1 and d.task_id = $1), 'due') as held`,
+            `select coalesce((select t.state from durabo.tasks as t where t.id = $1 and t.state = 'quarantined'),
+                             (select d.reason from durabo.tick_deferrals as d where d.job = 1 and d.task_id = $1), 'due') as held`,
             [bad],
           );
           expect({ tick: sums.ticks, held: held[0]?.held }).toEqual({ tick: sums.ticks, held: expect.stringMatching(/^(quarantined|suspect)$/) });

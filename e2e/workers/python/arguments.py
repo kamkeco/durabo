@@ -12,7 +12,7 @@ calls are traced, so a timedelta accepted by a durable call shows as the millise
 Prints one JSON object: ``cases``, each ``{"where", "field", "edge", "got"}``, where ``got`` is
 ``refused:<field>``, ``ok:<what was sent>`` or ``error:<type>: <message>``.
 
-RIPRESA_DSN names the database.
+DURABO_DSN names the database.
 """
 
 # Every lambda in a loop here is called at once, in its own iteration: none outlives its loop variable.
@@ -28,12 +28,12 @@ from collections.abc import Callable
 from datetime import timedelta
 from typing import Any
 
+import durabo
 import psycopg
-import ripresa
+from durabo import Context, SyncContext
 from psycopg.types.json import Jsonb
-from ripresa import Context, SyncContext
 
-DSN = os.environ["RIPRESA_DSN"]
+DSN = os.environ["DURABO_DSN"]
 TD = timedelta(microseconds=1500)
 EDGES: dict[str, Any] = {
     "huge": 10**1000,
@@ -43,7 +43,7 @@ EDGES: dict[str, Any] = {
     "bool": True,
     "timedelta": TD,
 }
-app = ripresa.App(DSN)
+app = durabo.App(DSN)
 TRACED: dict[str, dict[str, Any]] = {}  # by task id: what its durable calls sent
 _execute = psycopg.AsyncCursor.execute
 
@@ -52,11 +52,11 @@ async def _traced(self: Any, query: Any, params: Any = None, **kwargs: Any) -> A
     text = str(query)
     values = list(params) if isinstance(params, (tuple, list)) else []
     seen = TRACED.setdefault(str(values[0]), {}) if values else {}
-    if "ripresa_v1.sleep(" in text:
+    if "durabo_v1.sleep(" in text:
         seen["sleep"] = values[-1]
-    elif "ripresa_v1.receive(" in text:
+    elif "durabo_v1.receive(" in text:
         seen["receive"] = values[-1]
-    elif "ripresa_v1.spawn(" in text:
+    elif "durabo_v1.spawn(" in text:
         seen["spawn"] = next(v.obj for v in reversed(values) if isinstance(v, Jsonb)).get("delay_ms")
     return await _execute(self, query, params, **kwargs)
 
@@ -69,7 +69,7 @@ def outcome(call: Callable[[], Any], seen: Callable[[Any], Any] = lambda value: 
     another error, which the test refuses."""
     try:
         value = call()
-    except ripresa.ValueProfileError as exc:
+    except durabo.ValueProfileError as exc:
         return f"refused:{exc.field}"
     except Exception as exc:  # noqa: BLE001 - what the test must never see
         return f"error:{type(exc).__name__}: {exc}"
@@ -79,7 +79,7 @@ def outcome(call: Callable[[], Any], seen: Callable[[Any], Any] = lambda value: 
 async def outcome_async(call: Callable[[], Any], seen: Callable[[Any], Any] = lambda value: None) -> str:
     try:
         value = await call()
-    except ripresa.ValueProfileError as exc:
+    except durabo.ValueProfileError as exc:
         return f"refused:{exc.field}"
     except Exception as exc:  # noqa: BLE001 - recorded, as above
         return f"error:{type(exc).__name__}: {exc}"
@@ -134,10 +134,10 @@ async def arg_async(ctx: Context, p: dict[str, Any]) -> list[dict[str, str]]:
             case("timeout", edge, outcome(lambda: ctx.wait_first([child], timeout=v)))
             case("delay", edge, outcome(lambda: ctx.spawn(arg_child, {}, delay=v)))
             case("delay", edge, await outcome_async(lambda: ctx.continue_as_new({}, delay=v)))
-            case("deadlines.run", edge, outcome(lambda: ctx.spawn(arg_child, {}, deadlines=ripresa.Deadlines(run=v))))
+            case("deadlines.run", edge, outcome(lambda: ctx.spawn(arg_child, {}, deadlines=durabo.Deadlines(run=v))))
         case("max_attempts", edge, outcome(lambda: ctx.step("s", lambda: 1, max_attempts=v)))
-        case("retry.factor", edge, outcome(lambda: ctx.step("s", lambda: 1, retry=ripresa.RetryPolicy(factor=v))))
-        case("retry.jitter", edge, outcome(lambda: ctx.transaction("t", _slow_tx, retry=ripresa.RetryPolicy(jitter=v))))
+        case("retry.factor", edge, outcome(lambda: ctx.step("s", lambda: 1, retry=durabo.RetryPolicy(factor=v))))
+        case("retry.jitter", edge, outcome(lambda: ctx.transaction("t", _slow_tx, retry=durabo.RetryPolicy(jitter=v))))
         case("priority", edge, outcome(lambda: ctx.spawn(arg_child, {}, priority=v)))
         case("max_attempts", edge, outcome(lambda: ctx.spawn(arg_child, {}, max_attempts=v)))
         case("handler_version", edge, await outcome_async(lambda: ctx.continue_as_new({}, handler_version=v)))
@@ -176,13 +176,13 @@ def arg_sync(ctx: SyncContext, p: dict[str, Any]) -> list[dict[str, str]]:
             case("timeout", edge, outcome(lambda: ctx.wait_first([child], timeout=v)))
             case("delay", edge, outcome(lambda: ctx.spawn(arg_child, {}, delay=v)))
             case("delay", edge, outcome(lambda: ctx.continue_as_new({}, delay=v)))
-            case("deadlines.run", edge, outcome(lambda: ctx.spawn(arg_child, {}, deadlines=ripresa.Deadlines(run=v))))
+            case("deadlines.run", edge, outcome(lambda: ctx.spawn(arg_child, {}, deadlines=durabo.Deadlines(run=v))))
         case("max_attempts", edge, outcome(lambda: ctx.step("s", lambda: 1, max_attempts=v)))
-        case("retry.factor", edge, outcome(lambda: ctx.step("s", lambda: 1, retry=ripresa.RetryPolicy(factor=v))))
+        case("retry.factor", edge, outcome(lambda: ctx.step("s", lambda: 1, retry=durabo.RetryPolicy(factor=v))))
         case(
             "retry.jitter",
             edge,
-            outcome(lambda: ctx.transaction("t", _slow_tx_sync, retry=ripresa.RetryPolicy(jitter=v))),
+            outcome(lambda: ctx.transaction("t", _slow_tx_sync, retry=durabo.RetryPolicy(jitter=v))),
         )
         case("priority", edge, outcome(lambda: ctx.spawn(arg_child, {}, priority=v)))
         case("max_attempts", edge, outcome(lambda: ctx.spawn(arg_child, {}, max_attempts=v)))
@@ -214,26 +214,24 @@ def producer_cases(ref_sync: Any) -> list[dict[str, str]]:
         )
 
     for edge, v in EDGES.items():
-        case("App", "pool_size", edge, outcome(lambda: ripresa.App(DSN, pool_size=v)))
-        case("App.task", "version", edge, outcome(lambda: ripresa.App(DSN).task("t", version=v)(arg_child.fn)))
-        case(
-            "App.task", "max_attempts", edge, outcome(lambda: ripresa.App(DSN).task("t", max_attempts=v)(arg_child.fn))
-        )
-        policy = outcome(lambda: ripresa.App(DSN).task("t", retry=ripresa.RetryPolicy(factor=v))(arg_child.fn))
+        case("App", "pool_size", edge, outcome(lambda: durabo.App(DSN, pool_size=v)))
+        case("App.task", "version", edge, outcome(lambda: durabo.App(DSN).task("t", version=v)(arg_child.fn)))
+        case("App.task", "max_attempts", edge, outcome(lambda: durabo.App(DSN).task("t", max_attempts=v)(arg_child.fn)))
+        policy = outcome(lambda: durabo.App(DSN).task("t", retry=durabo.RetryPolicy(factor=v))(arg_child.fn))
         case("App.task", "retry.factor", edge, policy)
         case("Task.item", "delay", edge, outcome(lambda: arg_child.item({}, delay=v), options("delay_ms")))
         case("Task.item", "priority", edge, outcome(lambda: arg_child.item({}, priority=v), options("priority")))
         case("Task.item", "max_attempts", edge, outcome(lambda: arg_child.item({}, max_attempts=v)))
         for name in ("start", "run", "total", "progress"):
-            deadlines = lambda name=name: ripresa.Deadlines(**{name: v})
+            deadlines = lambda name=name: durabo.Deadlines(**{name: v})
             got = outcome(lambda: arg_child.item({}, deadlines=deadlines()), options(f"deadlines.{name}_ms"))
             case("Task.item", f"deadlines.{name}", edge, got)
         retry: dict[str, Callable[[], Any]] = {
-            "retry.delay": lambda: ripresa.RetryPolicy.fixed(v),
-            "retry.base": lambda: ripresa.RetryPolicy.exponential(v),
-            "retry.max_delay": lambda: ripresa.RetryPolicy.exponential(1, max_delay=v),
-            "retry.factor": lambda: ripresa.RetryPolicy.exponential(1, factor=v),
-            "retry.jitter": lambda: ripresa.RetryPolicy.exponential(1, jitter=v),
+            "retry.delay": lambda: durabo.RetryPolicy.fixed(v),
+            "retry.base": lambda: durabo.RetryPolicy.exponential(v),
+            "retry.max_delay": lambda: durabo.RetryPolicy.exponential(1, max_delay=v),
+            "retry.factor": lambda: durabo.RetryPolicy.exponential(1, factor=v),
+            "retry.jitter": lambda: durabo.RetryPolicy.exponential(1, jitter=v),
         }
         sent = {"retry.delay": "delay_ms", "retry.base": "base_ms", "retry.max_delay": "max_ms"}
         for field, make in retry.items():

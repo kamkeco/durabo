@@ -39,7 +39,7 @@ test.describe('python sdk: a cancelled migrate() (PY11-B1)', () => {
       try {
         const url = new URL(db.directUrl);
         url.searchParams.set('application_name', uniqueApplicationName(`py-e17-${mode}`));
-        const run = await python.run('migrate_cancel.py', [mode, file.path], { env: { RIPRESA_DSN: url.toString() }, timeoutMs: 100_000 });
+        const run = await python.run('migrate_cancel.py', [mode, file.path], { env: { DURABO_DSN: url.toString() }, timeoutMs: 100_000 });
         expect(run.code, run.process.output()).toBe(0);
         const out = JSON.parse(run.stdout.trim().split('\n').at(-1) ?? '{}') as Out;
         expect(out, run.process.output()).toMatchObject({ outcome: 'cancelled', after: [], backends: [], lock: 'acquired', ticks });

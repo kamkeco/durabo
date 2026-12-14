@@ -46,13 +46,13 @@ test.describe('python sdk: leases', () => {
   test('p3_fencing blackhole: a worker cut off 1 s into a 10 s step cancels its handler before its lease expires, and the other worker runs the step again after it', { timeout: 120_000 }, async ({ db, fx, network, python }) => {
     const args = ['--queues', 'fencing', '--lease', '3', '--concurrency', '1', '--poll', '0.2'];
     const proxy = await network.proxy({ name: 'worker-a' });
-    const a = await python.worker(args, { name: 'worker-a', env: { RIPRESA_DSN: proxy.url } });
+    const a = await python.worker(args, { name: 'worker-a', env: { DURABO_DSN: proxy.url } });
     const id = await enqueue(db, 'fencing', 'slow', { step_secs: 10, body: 'async', record_cancel: true });
     await waitForEffect(fx, id, 's2', { phase: 'start', attempt: 1 });
     await sleep(1_000);
     proxy.blackhole();
     // A renewal already in flight could only make the lease later, which makes the check stricter.
-    const lease = await db.one<{ expires_at: Date }>('select expires_at from ripresa.leases where task_id = $1', [id]);
+    const lease = await db.one<{ expires_at: Date }>('select expires_at from durabo.leases where task_id = $1', [id]);
     await python.worker(args, { name: 'worker-b' });
     await expect.poll(() => taskState(db, id), { timeout: 60_000 }).toBe('succeeded');
     expect(await fxSummary(fx, id)).toEqual({ ...RESUMED, 's2/cancelled@1': 1 });
@@ -104,12 +104,12 @@ test.describe('python sdk: leases', () => {
     const connected = await worker.waitForLine(/lease renewal connected \(backend pid (\d+)\)/);
     const renewer = Number(connected.match[1]);
     const killed = await db.query<{ pid: number; ok: boolean }>(
-      "select pid, pg_terminate_backend(pid) as ok from pg_stat_activity where datname = current_database() and application_name = 'ripresa-worker'",
+      "select pid, pg_terminate_backend(pid) as ok from pg_stat_activity where datname = current_database() and application_name = 'durabo-worker'",
     );
     expect(killed.filter((k) => k.ok).map((k) => k.pid)).toContain(renewer);
     expect(killed.length).toBeGreaterThanOrEqual(2);
     const expiry = async (): Promise<number> =>
-      (await db.query<{ expires_at: Date }>('select expires_at from ripresa.leases where task_id = $1', [id]))[0]?.expires_at.getTime() ?? 0;
+      (await db.query<{ expires_at: Date }>('select expires_at from durabo.leases where task_id = $1', [id]))[0]?.expires_at.getTime() ?? 0;
     const atKill = await expiry();
 
     // Until the task is final or the worker is gone: kept, the lease lets the attempt finish its step;
@@ -131,8 +131,8 @@ test.describe('python sdk: leases', () => {
     expect(await fxSummary(fx, id)).toEqual({ 's1/done@1': 1, 's2/start@1': 1, 's2/end@1': 1, 's3/done@1': 1 });
     expect(worker.output()).not.toMatch(/lease not renewed|lost the lease|lease is lost/);
     // Never silent: the failure and the recovery are both logged.
-    expect(worker.output()).toMatch(/WARNING ripresa\.worker: lease renewal failed/);
-    expect(worker.output()).toMatch(/WARNING ripresa\.worker: renewal connection re-established/);
+    expect(worker.output()).toMatch(/WARNING durabo\.worker: lease renewal failed/);
+    expect(worker.output()).toMatch(/WARNING durabo\.worker: renewal connection re-established/);
   });
 
   test('a hanging renew: the local deadline aborts the handler before the lease expires', { timeout: 90_000 }, async ({ db, fx, python }) => {
@@ -145,8 +145,8 @@ test.describe('python sdk: leases', () => {
     // Reads aren't blocked, so the last lease the engine granted is visible.
     const blocker = await db.session();
     await blocker.query('begin');
-    await blocker.query('select 1 from ripresa.leases where task_id = $1 for update', [id]);
-    const { rows } = await blocker.query<{ expires_at: Date }>('select expires_at from ripresa.leases where task_id = $1', [id]);
+    await blocker.query('select 1 from durabo.leases where task_id = $1 for update', [id]);
+    const { rows } = await blocker.query<{ expires_at: Date }>('select expires_at from durabo.leases where task_id = $1', [id]);
     const expiresAt = rows[0]?.expires_at;
     if (!expiresAt) throw new Error('no lease row');
 
@@ -172,7 +172,7 @@ test.describe('python sdk: leases', () => {
     // Hold the task row (as a child's final transition or a send does) until a renewal meets it.
     const blocker = await db.session();
     await blocker.query('begin');
-    await blocker.query('select 1 from ripresa.tasks where id = $1 for no key update', [id]);
+    await blocker.query('select 1 from durabo.tasks where id = $1 for no key update', [id]);
     await worker.waitForLine(new RegExp(`the lease of task ${id} is busy`), { timeoutMs: 10_000 });
     await blocker.query('rollback');
 
@@ -213,6 +213,6 @@ test.describe('python sdk: leases', () => {
       return;
     }
     expect(paused.exitStatus?.code).toBe(70);
-    expect(paused.output()).toMatch(/CRITICAL ripresa\.worker: .* still running at its local lease deadline/);
+    expect(paused.output()).toMatch(/CRITICAL durabo\.worker: .* still running at its local lease deadline/);
   });
 });

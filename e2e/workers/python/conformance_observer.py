@@ -1,11 +1,11 @@
 """Kill points and handler_done for the Python SDK's conformance runner (conformance.py), seen from
 outside the SDK. The protocol wants them from an observer the SDK offers for testing
-(conformance/runner-protocol.md, "The SDK testing observer"): an SDK with ``ripresa.testing``'s
+(conformance/runner-protocol.md, "The SDK testing observer"): an SDK with ``durabo.testing``'s
 ``boundary()`` gets conformance_boundary.py instead. Until ``main``'s SDK has it, this stands in for
 it, in the runner's process only, never in the SDK's files:
 
 - at psycopg's level, where every engine call of the worker's main path passes: ``AsyncCursor.execute``
-  of the SDK's own connections. It sees each ``ripresa_v1`` call with its arguments and its answer
+  of the SDK's own connections. It sees each ``durabo_v1`` call with its arguments and its answer
   (read, then the cursor rewound for the SDK), and can hold a call before it is sent (``before_*``)
   or its answer before the SDK reads it (``after_*``). The lease keeper's renewals run on a
   synchronous connection of their own thread, which no kill point needs, and pass untouched;
@@ -38,11 +38,11 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any
 
+import durabo
 import psycopg
-import ripresa
 from psycopg.pq import TransactionStatus
 
-CALL = re.compile(r"ripresa_v1\s*\.\s*\"?([a-z_]+)\"?\s*\(")
+CALL = re.compile(r"durabo_v1\s*\.\s*\"?([a-z_]+)\"?\s*\(")
 WATCHED = frozenset({
     "register_worker", "claim", "checkpoints", "put_checkpoint", "sleep", "complete", "fail", "quarantine",
     "release", "acknowledge_cancel", "transaction_checkpoint",
@@ -136,7 +136,7 @@ class Observer:
 
         psycopg.AsyncTransaction.__aexit__ = transaction_ended  # type: ignore[method-assign]
 
-        run_attempt = ripresa.Worker._execute  # type: ignore[attr-defined]
+        run_attempt = durabo.Worker._execute  # type: ignore[attr-defined]
 
         async def attempt(worker: Any, slot: Any) -> None:
             state = observer.attempts.get(str(slot.claimed.task_id))
@@ -156,7 +156,7 @@ class Observer:
                 if state is not None:
                     observer.done(state, state.ending or outcome)
 
-        ripresa.Worker._execute = attempt  # type: ignore[attr-defined]
+        durabo.Worker._execute = attempt  # type: ignore[attr-defined]
 
     def _attempt(self, fn: str, args: tuple[Any, ...]) -> AttemptState | None:
         if not args:

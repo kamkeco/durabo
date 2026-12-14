@@ -12,8 +12,8 @@ const CAPS = [
   { task: 'child', version: 1 },
   { task: 'job', version: 1 },
 ];
-const WAIT_ROW = 'select 1 from ripresa.waits where task_id = $1 for update';
-const stateOf = async (e: Engine, id: string) => (await e.one<{ state: string }>('select state from ripresa_test.tasks where id = $1', [id])).state;
+const WAIT_ROW = 'select 1 from durabo.waits where task_id = $1 for update';
+const stateOf = async (e: Engine, id: string) => (await e.one<{ state: string }>('select state from durabo_test.tasks where id = $1', [id])).state;
 
 /** A parent waiting for all of its one child, which `childOptions` configures; both ids. */
 async function waitingParent(e: Engine, childOptions: Record<string, unknown>) {
@@ -115,14 +115,14 @@ test.describe('a row that names a task never makes tick wait', () => {
       await e.advance(10);
     }
     const [head, ...rest] = families;
-    // The row the cascade locks for a final parent: its ripresa.final_parents row (E17's layout).
-    const holder = await sessions.holding('head', 'select 1 from ripresa.final_parents where task_id = $1 for no key update', [head!.parent]);
+    // The row the cascade locks for a final parent: its durabo.final_parents row (E17's layout).
+    const holder = await sessions.holding('head', 'select 1 from durabo.final_parents where task_id = $1 for no key update', [head!.parent]);
     const watched = await tickWatched(db, e);
     expect(watched.blocked).toBeNull();
     // Rule (c): the held family is skipped and counted; rule (d): set aside for a second.
     expect(watched.report!.cascade).toMatchObject({ cancelled: 2, locked: 1, errors: 0 });
     expect(await Promise.all(families.map((f) => stateOf(e, f.child)))).toEqual(['ready', 'cancelled', 'cancelled']);
-    expect(await e.query('select reason from ripresa.tick_deferrals where job = 11 and task_id = $1', [head!.parent])).toEqual([{ reason: 'locked' }]);
+    expect(await e.query('select reason from durabo.tick_deferrals where job = 11 and task_id = $1', [head!.parent])).toEqual([{ reason: 'locked' }]);
     // Still held, within the second: the next tick's selector passes over it, examining nothing.
     expect((await e.tick(60_000)).report.cascade).toMatchObject({ cancelled: 0, locked: 0, errors: 0 });
     expect(await stateOf(e, head!.child)).toBe('ready');
@@ -147,14 +147,14 @@ test.describe('a row that names a task never makes tick wait', () => {
     const ids = [await e.enqueue('q', 'job', {}), await e.enqueue('q', 'job', {})];
     for (const id of ids) expect((await send(e, id, 't', 1)).status).toBe('queued');
     for (const c of await e.claim('q', { caps: CAPS, limit: 2 })) expect(await e.complete(c, null)).toBe('ok');
-    const holder = await sessions.holding('holder', 'select 1 from ripresa.messages where task_id = $1 for update', [ids[0]]);
+    const holder = await sessions.holding('holder', 'select 1 from durabo.messages where task_id = $1 for update', [ids[0]]);
     const watched = await tickWatched(db, e);
     expect(watched.blocked).toBeNull();
     expect(watched.report!.retention).toMatchObject({ deleted: 1, errors: 0 });
-    expect(await e.query("select id from ripresa_test.tasks where queue = 'q'")).toEqual([{ id: ids[0] }]);
+    expect(await e.query("select id from durabo_test.tasks where queue = 'q'")).toEqual([{ id: ids[0] }]);
     await holder.rollback();
     await e.advance(1_000);
     expect((await e.tick(60_000)).report.retention).toMatchObject({ deleted: 1, errors: 0 });
-    expect(await e.query("select id from ripresa_test.tasks where queue = 'q'")).toEqual([]);
+    expect(await e.query("select id from durabo_test.tasks where queue = 'q'")).toEqual([]);
   });
 });

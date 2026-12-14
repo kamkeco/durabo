@@ -1,4 +1,4 @@
-"""Virtual time (Python round 15, item 1; round 18): one app on ``ripresa.testing.VirtualClock`` and a
+"""Virtual time (Python round 15, item 1; round 18): one app on ``durabo.testing.VirtualClock`` and a
 worker in this process, on a test install. Each scenario waits until its task is parked (no attempt
 runs), then moves the clock and measures the wall time until the outcome; prints one JSON line per
 scenario. Lease expiry and renewal aren't here: since round 18 a VirtualClock moves only the
@@ -16,34 +16,34 @@ import logging
 import time
 from typing import Any
 
+import durabo
 import psycopg
-import ripresa
-from ripresa import testing
+from durabo import testing
 
 clock = testing.VirtualClock()
-app = ripresa.App(owner="vt-owner")
+app = durabo.App(owner="vt-owner")
 testing.install_clock(app, clock)
 
 
 @app.task("vt_sleep", queue="vt")
-async def vt_sleep(ctx: ripresa.Context, p: dict[str, Any]) -> str:
+async def vt_sleep(ctx: durabo.Context, p: dict[str, Any]) -> str:
     await ctx.sleep(86_400)  # a day
     return "woke"
 
 
 @app.task("vt_receive", queue="vt")
-async def vt_receive(ctx: ripresa.Context, p: dict[str, Any]) -> str:
+async def vt_receive(ctx: durabo.Context, p: dict[str, Any]) -> str:
     got = await ctx.receive("never", timeout=3_600)
     return f"timed out: {got!r}"
 
 
 @app.task("vt_idle", queue="vt-nobody")
-async def vt_idle(ctx: ripresa.Context, p: dict[str, Any]) -> str:
+async def vt_idle(ctx: durabo.Context, p: dict[str, Any]) -> str:
     return "never runs"
 
 
 @app.task("vt_tick", queue="vt")
-async def vt_tick(ctx: ripresa.Context, p: dict[str, Any]) -> str:
+async def vt_tick(ctx: durabo.Context, p: dict[str, Any]) -> str:
     return "fired"
 
 
@@ -62,7 +62,7 @@ async def until(
         await asyncio.sleep(0.01)
 
 
-STATE = "select state from ripresa_test.tasks where id = %s"
+STATE = "select state from durabo_test.tasks where id = %s"
 
 
 async def parked_then(
@@ -90,10 +90,10 @@ async def main() -> None:
         out["receive_timeout"] = await parked_then(db, ref.task_id, "waiting", 3_601, "succeeded")
         out["receive_timeout"]["result"] = await asyncio.wait_for(app.result(ref.task_id), 10.0)
 
-        ref = await vt_idle.enqueue({}, deadlines=ripresa.Deadlines(start=600))
+        ref = await vt_idle.enqueue({}, deadlines=durabo.Deadlines(start=600))
         out["deadline"] = await parked_then(db, ref.task_id, "ready", 601, "failed")
 
-        count = "select count(*) from ripresa_test.tasks where task = 'vt_tick' and state = 'succeeded'"
+        count = "select count(*) from durabo_test.tasks where task = 'vt_tick' and state = 'succeeded'"
         await asyncio.sleep(0.3)
         fired = await until(db, count, (), lambda n: True)
         start = time.perf_counter()
@@ -108,5 +108,5 @@ async def main() -> None:
 
 
 if __name__ == "__main__":
-    ripresa.enable_logging(logging.INFO)
+    durabo.enable_logging(logging.INFO)
     asyncio.run(main())

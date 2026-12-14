@@ -1,4 +1,4 @@
-// ctx.race in the TypeScript SDK: the winner is decided once and checkpointed as `ripresa:race`, so
+// ctx.race in the TypeScript SDK: the winner is decided once and checkpointed as `durabo:race`, so
 // a replay, where every recorded call resolves at once, waits for the same winner.
 
 import { expect, type TestDb } from '../../fixtures/index.ts';
@@ -8,7 +8,7 @@ const WORKER = ['--queues', 'flow', '--lease', '10000', '--concurrency', '4', '-
 
 async function history(db: TestDb, id: string): Promise<unknown[]> {
   const rows = await db.query<{ seq: number; kind: string; name: string; value: unknown }>(
-    'select seq, kind, name, value from ripresa_v1.checkpoints($1) order by seq', [id],
+    'select seq, kind, name, value from durabo_v1.checkpoints($1) order by seq', [id],
   );
   return rows.map((c) => [c.seq, c.kind, c.name, c.value]);
 }
@@ -27,7 +27,7 @@ test.describe('typescript sdk: ctx.race', () => {
     expect(await history(db, id)).toEqual([
       [0, 'step', 'slow', { ok: 1 }],
       [1, 'step', 'fast', { ok: 2 }],
-      [2, 'step', 'ripresa:race', { ok: 1 }],
+      [2, 'step', 'durabo:race', { ok: 1 }],
       [3, 'sleep', 'sleep', { wake_at: expect.stringMatching(/Z$/) }],
     ]);
     expect(await fxSummary(fx, id)).toEqual({ 'slow/done@1': 1, 'fast/done@1': 1, 'seen/done@1': 1, 'seen/done@2': 1 });
@@ -45,7 +45,7 @@ test.describe('typescript sdk: ctx.race', () => {
     expect(steps.map(([seq, kind, name, value]) => [seq, kind, name, Object.keys(value)])).toEqual([
       [0, 'step', 'slow', ['ok']],
       [1, 'step', 'fast', ['error']],
-      [2, 'step', 'ripresa:race', ['ok']],
+      [2, 'step', 'durabo:race', ['ok']],
       [3, 'sleep', 'sleep', ['wake_at']],
     ]);
     expect(steps[2]?.[3]).toEqual({ ok: 1 });
@@ -62,7 +62,7 @@ test.describe('typescript sdk: ctx.race', () => {
         type: 'nondeterminism',
         message: 'replay diverged at seq 2: the race recorded call 1 as its winner, and the code passes 1 calls',
         seq: 2,
-        replayed: { kind: 'step', name: 'ripresa:race' },
+        replayed: { kind: 'step', name: 'durabo:race' },
       },
     });
   });
@@ -74,11 +74,11 @@ test.describe('typescript sdk: ctx.race', () => {
 
     const refused = (await taskRow(db, id)).result as string[];
     expect(refused).toHaveLength(6);
-    expect(refused[0]).toMatch(/^ValueProfileError: .*step name.*"ripresa:" are reserved for the SDK/);
+    expect(refused[0]).toMatch(/^ValueProfileError: .*step name.*"durabo:" are reserved for the SDK/);
     expect(refused[1]).toMatch(/^ValueProfileError: .*ctx\.race.*non-empty array/);
     expect(refused[2]).toMatch(/^ValueProfileError: .*calls\[0\].*durable call/);
     expect(refused[3]).toMatch(/^ValueProfileError: .*ctx\.race.*non-empty array/);
-    expect(refused[4]).toMatch(/^RipresaError: ctx\.(race|step) can't be called inside a step's function/);
+    expect(refused[4]).toMatch(/^DuraboError: ctx\.(race|step) can't be called inside a step's function/);
     expect(refused[5]).toMatch(/^ValueProfileError: ctx\.race calls\[1\]: is calls\[0\] again/); // as in the Python SDK
     // The inner step and race of the refused nesting took no seq either, nor did any refusal.
     expect(await history(db, id)).toEqual([

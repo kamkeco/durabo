@@ -25,7 +25,7 @@ const UNSET = Object.fromEntries(['PGSSLROOTCERT', 'PGSSLCRL', 'PGSSLCERT', 'PGS
 interface Both { cli: boolean; psql: boolean; code: number | null; message: string | null; app: string | null; psqlApp: string | null; psqlSaid: string }
 
 /** The CLI (`version --json`, whose stub hello records its session) and psql on the same URL and variables. */
-async function both(procs: Processes, server: TlsServer, home: string, params: string, env: Record<string, string> = {}, auth = 'ripresa', host = 'localhost'): Promise<Both> {
+async function both(procs: Processes, server: TlsServer, home: string, params: string, env: Record<string, string> = {}, auth = 'durabo', host = 'localhost'): Promise<Both> {
   const url = `postgresql://${auth}@${host}:${server.port}/postgres?${params}`;
   await server.sql('delete from public.seen');
   const r = await cli(procs, null, ['version', '--json'], { url, env: { ...UNSET, HOME: home, ...env } });
@@ -41,9 +41,9 @@ async function both(procs: Processes, server: TlsServer, home: string, params: s
 test('CLI Astra review 3, B4: an empty sslrootcert, sslcrl, sslcert or sslkey is libpq\'s default file, alone, after a file and over its variable, and so is an empty variable: against a default root certificate that rejects the server and a default list that revokes it, the CLI connects exactly where psql does', { timeout: 300_000, skip: skipWithoutPg(BIN) }, async ({ procs }) => {
   const server = await startTlsServer(BIN, { signedByCa: true });
   const ca = server.ca as NonNullable<typeof server.ca>;
-  const home = mkdtempSync('/tmp/ripresa-empty-home-');
+  const home = mkdtempSync('/tmp/durabo-empty-home-');
   const dot = join(home, '.postgresql');
-  const at = (params: string, env: Record<string, string> = {}, auth = 'ripresa') => both(procs, server, home, params, env, auth);
+  const at = (params: string, env: Record<string, string> = {}, auth = 'durabo') => both(procs, server, home, params, env, auth);
   const e = encodeURIComponent;
   try {
     mkdirSync(dot);
@@ -97,8 +97,8 @@ test('CLI Astra review 3, B4: an empty sslrootcert, sslcrl, sslcert or sslkey is
 
 test('CLI Astra review 3, B4: every other parameter the CLI reads takes libpq\'s empty-value rule, from the URL or an empty variable: the default with its variable unread (application_name, options, user, password, passfile, client_encoding, hostaddr, host), or refused (sslmode, channel_binding, connect_timeout), as psql does', { timeout: 300_000, skip: skipWithoutPg(BIN) }, async ({ procs }) => {
   const server = await startTlsServer(BIN);
-  const home = mkdtempSync('/tmp/ripresa-empty-params-');
-  const at = (params: string, env: Record<string, string> = {}, auth = 'ripresa', host = 'localhost') => both(procs, server, home, params, env, auth, host);
+  const home = mkdtempSync('/tmp/durabo-empty-params-');
+  const at = (params: string, env: Record<string, string> = {}, auth = 'durabo', host = 'localhost') => both(procs, server, home, params, env, auth, host);
   try {
     // The operating system's user may log in; the password file knows pwuser's password, another file a wrong one.
     await server.sql(`do $$ begin create role ${quoteIdent(userInfo().username)} login; exception when duplicate_object then null; end $$`);
@@ -132,7 +132,7 @@ test('CLI Astra review 3, B4: every other parameter the CLI reads takes libpq\'s
     // host: empty is the default host, the URL's own and PGHOST unread. The CLI's default is
     // node-postgres's localhost, not libpq's socket directory (docs/cli.md, Connecting), so psql,
     // which looks in /tmp, isn't compared.
-    expect(await at('sslmode=disable&host=', { PGHOST: 'nowhere.invalid' }, 'ripresa', 'nowhere.invalid')).toMatchObject({ cli: true });
+    expect(await at('sslmode=disable&host=', { PGHOST: 'nowhere.invalid' }, 'durabo', 'nowhere.invalid')).toMatchObject({ cli: true });
   } finally {
     server.stop();
     rmSync(home, { recursive: true, force: true });

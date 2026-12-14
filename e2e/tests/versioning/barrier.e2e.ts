@@ -1,4 +1,4 @@
-// The allocation barrier (E11): ripresa.xact_barrier, which drain_status and E17's sealing call
+// The allocation barrier (E11): durabo.xact_barrier, which drain_status and E17's sealing call
 // (design docs/design/versioning.md, section 2.6, "The barrier function"; contract section
 // "Changing workflow code (E11)"), driven with real sessions. Each case commits a change whose mark
 // is its own transaction's xid, as drain_version records it, while another session holds what the
@@ -13,7 +13,7 @@ import { Engine, type PgError, sqlError } from '../engine/helpers.ts';
 import { type Runner, sessionAt } from '../waits/helpers.ts';
 import { barrier, change, xid32, xidOf } from './helpers.ts';
 
-const ENQUEUE = "select * from ripresa_v1.enqueue('q', 'job', '{}')";
+const ENQUEUE = "select * from durabo_v1.enqueue('q', 'job', '{}')";
 
 test.describe('xact_barrier waits for every transaction that could have missed a committed change', () => {
   test('READ COMMITTED: an enqueue idle in its transaction holds step 4 at its xid until it commits', async ({ db, sessions }) => {
@@ -43,13 +43,13 @@ test.describe('xact_barrier waits for every transaction that could have missed a
     const e = await Engine.open(db);
     const reader = await sessionAt(sessions, 'reader', 'repeatable read');
     await reader.begin();
-    await reader.query('select count(*) from ripresa.tasks');
+    await reader.query('select count(*) from durabo.tasks');
     const mark = await change(e);
     const held = await barrier(e, mark);
     expect(held).toMatchObject({ horizon: null, passed: false, waiting_for: { pid: reader.pid, xid: null } });
     expect(held.waiting_for?.xmin).not.toBeNull();
     // Its next statements keep the snapshot.
-    await reader.query("select * from ripresa_v1.task('00000000-0000-4000-8000-000000000001')");
+    await reader.query("select * from durabo_v1.task('00000000-0000-4000-8000-000000000001')");
     expect(await barrier(e, mark)).toMatchObject({ horizon: null, passed: false, waiting_for: { pid: reader.pid } });
     await reader.commit();
     expect(await barrier(e, mark)).toMatchObject({ passed: true, waiting_for: null });
@@ -63,7 +63,7 @@ test.describe('xact_barrier waits for every transaction that could have missed a
     const producer = await sessionAt(sessions, 'producer', 'read committed');
     await producer.begin();
     // The cursor holds its statement's snapshot, as the enqueue call's statement would (probe P3).
-    await producer.query('declare held cursor for select id from ripresa.tasks');
+    await producer.query('declare held cursor for select id from durabo.tasks');
     const mark = await change(e);
     expect(await barrier(e, mark)).toMatchObject({ horizon: null, passed: false, waiting_for: { pid: producer.pid, xid: null } });
     await producer.query(ENQUEUE);
@@ -77,11 +77,11 @@ test.describe('xact_barrier waits for every transaction that could have missed a
     const r = await barrier(e, mark);
     expect(r).toMatchObject({ passed: false, waiting_for: { pid: producer.pid, xmin: null, xid: xid32(pxid) } });
     expect(BigInt(r.horizon as string) > BigInt(pxid)).toBe(true);
-    const tasks = await e.one<{ n: number }>('select count(*)::int as n from ripresa.tasks');
+    const tasks = await e.one<{ n: number }>('select count(*)::int as n from durabo.tasks');
     expect(tasks.n).toBe(0);
     await producer.commit();
     expect(await barrier(e, mark, r.horizon)).toEqual({ horizon: r.horizon, passed: true, waiting_for: null });
-    expect((await e.one<{ n: number }>('select count(*)::int as n from ripresa.tasks')).n).toBe(1);
+    expect((await e.one<{ n: number }>('select count(*)::int as n from durabo.tasks')).n).toBe(1);
   });
 
   test('with p_xids false it waits for snapshots alone (E17 detach wait), and takes no horizon', async ({ db, sessions }) => {

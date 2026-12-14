@@ -1,6 +1,6 @@
 // queues pause, resume and set: a queue's settings, changed through put_queue as an administrator.
 // Each change is audited (950_admin.sql's trigger), attributed to --on-behalf-of through the
-// transaction's ripresa.on_behalf_of (contract, "Roles, privileges and audit"), and the command
+// transaction's durabo.on_behalf_of (contract, "Roles, privileges and audit"), and the command
 // shows what it changed.
 
 import type { CommandSpec, FlagSpec } from '../args.ts';
@@ -34,7 +34,7 @@ const ALL = ['paused', 'retention_ms', 'default_max_attempts', 'default_retry', 
 const SET_FIX = `give <setting>=<value>, each setting once: ${Object.keys(SETTINGS).join(', ')}; a limit takes a whole number, or none to remove it, keep_slots and keep_slots_per_key true or false, retention_ms milliseconds, max_task_messages, max_task_children and max_log_entries a whole number`;
 
 const FLAGS: readonly FlagSpec[] = [
-  { name: 'on-behalf-of', type: 'string', value: '<who>', help: 'who asked, for the audit log (default: RIPRESA_ON_BEHALF_OF, else the OS user)' },
+  { name: 'on-behalf-of', type: 'string', value: '<who>', help: 'who asked, for the audit log (default: DURABO_ON_BEHALF_OF, else the OS user)' },
 ];
 
 const DETAILS = [
@@ -56,7 +56,7 @@ export function parseSettings(words: readonly string[]): Record<string, unknown>
     if (eq <= 0) throw usage(`${JSON.stringify(word)} isn't <setting>=<value>`, SET_FIX);
     const kind = Object.hasOwn(SETTINGS, key) ? SETTINGS[key] : undefined;
     if (kind === undefined) {
-      const why = key === 'paused' ? '`ripresa queues pause` and `queues resume` pause and resume a queue' : `\`queues set\` changes ${Object.keys(SETTINGS).join(', ')}`;
+      const why = key === 'paused' ? '`durabo queues pause` and `queues resume` pause and resume a queue' : `\`queues set\` changes ${Object.keys(SETTINGS).join(', ')}`;
       throw usage(`unknown setting ${JSON.stringify(key)}: ${why}`, SET_FIX);
     }
     if (Object.hasOwn(options, key)) throw usage(`${key} given twice`, SET_FIX);
@@ -91,13 +91,13 @@ async function change(ctx: Ctx, name: string, options: Record<string, unknown>):
   const who = onBehalfOf(ctx);
   const db = await ctx.db();
   return db.transaction(async (q) => {
-    if (who !== undefined) await q("select set_config('ripresa.on_behalf_of', $1, true)", [who]);
+    if (who !== undefined) await q("select set_config('durabo.on_behalf_of', $1, true)", [who]);
     // Nothing deletes a queue, so one this finds is still there at the put_queue below.
-    if ((await q('select 1 from ripresa_v1.queue($1)', [name])).length === 0) {
-      throw new CliError('not_found', `no queue ${JSON.stringify(name)}`, '`ripresa queues` lists them; a queue is created by its first enqueue (or by put_queue, as an administrator)');
+    if ((await q('select 1 from durabo_v1.queue($1)', [name])).length === 0) {
+      throw new CliError('not_found', `no queue ${JSON.stringify(name)}`, '`durabo queues` lists them; a queue is created by its first enqueue (or by put_queue, as an administrator)');
     }
     const read = async (opts: Record<string, unknown>): Promise<Settings> =>
-      ((await q<{ q: Settings }>('select to_jsonb(q) as q from ripresa_v1.put_queue($1, $2::jsonb) as q', [name, JSON.stringify(opts)]))[0] as { q: Settings }).q;
+      ((await q<{ q: Settings }>('select to_jsonb(q) as q from durabo_v1.put_queue($1, $2::jsonb) as q', [name, JSON.stringify(opts)]))[0] as { q: Settings }).q;
     const before = await read({});
     const after = await read(options);
     const changes: Changes = {};
@@ -134,7 +134,7 @@ function pauseCommand(verb: 'pause' | 'resume'): CommandSpec<Ctx> {
     async run(ctx) {
       const name = ctx.arg(0);
       const result = await change(ctx, name, { paused: verb === 'pause' });
-      if (verb === 'pause') report(ctx, name, result, `paused: nothing in it is claimed until \`ripresa queues resume ${name}\``, 'already paused, nothing changed');
+      if (verb === 'pause') report(ctx, name, result, `paused: nothing in it is claimed until \`durabo queues resume ${name}\``, 'already paused, nothing changed');
       else report(ctx, name, result, 'resumed: its tasks are claimed again', 'not paused, nothing changed');
     },
   };

@@ -18,7 +18,7 @@ test.describe('input checks of waits and child workflows', () => {
     const a = (await spawn(e, p, 0, 's0', 'child', {})).child_id as string;
     const b = (await spawn(e, p, 1, 's1', 'child', {})).child_id as string;
     const call = (children: string) =>
-      sqlError(e.query(`select * from ripresa_v1.wait_tasks($1, $2, $3, 2, 'w', ${children}, 'all')`, [p.task_id, p.epoch, p.lease_token]));
+      sqlError(e.query(`select * from durabo_v1.wait_tasks($1, $2, $3, 2, 'w', ${children}, 'all')`, [p.task_id, p.epoch, p.lease_token]));
     // A wait covers at most 1,000 tasks, which bounds what its resolution records in one transaction.
     const over = `(select array_agg(gen_random_uuid()) from generate_series(1, 1001))`;
     for (const children of [`'{}'::uuid[]`, over, `array[['${a}', '${b}']]::uuid[]`, `array['${a}', null]::uuid[]`, `array['${a}', '${a}']::uuid[]`]) {
@@ -37,10 +37,10 @@ test.describe('input checks of waits and child workflows', () => {
       expect((await sqlError(spawn(e, p, 0, 's', 'child', {}, options)))?.code).toBe('22023');
     }
     // With the parent's row held elsewhere, invalid options fail at once instead of waiting.
-    const holder = await sessions.holding('holder', 'select 1 from ripresa.tasks where id = $1 for update', [parent]);
+    const holder = await sessions.holding('holder', 'select 1 from durabo.tasks where id = $1 for update', [parent]);
     const caller = await sessionAt(sessions, 'caller', 'read committed');
     await caller.query("select set_config('lock_timeout', '30s', false)");
-    const err = await sqlError(caller.query('select * from ripresa_v1.spawn($1, $2, $3, 1, $4, $5, $6, $7)', [
+    const err = await sqlError(caller.query('select * from durabo_v1.spawn($1, $2, $3, 1, $4, $5, $6, $7)', [
       p.task_id, p.epoch, p.lease_token, 's1', 'child', '{}', JSON.stringify({ deadlines: { nope: 1 } }),
     ]));
     expect(err).toMatchObject({ code: '22023', message: expect.stringMatching(/options\.deadlines\.nope: /) });
@@ -56,7 +56,7 @@ test.describe('input checks of waits and child workflows', () => {
     await e.enqueue('q', 'parent', {});
     const p = await e.claimOne('q', { caps: CAPS });
     expect((await spawn(e, p, 0, 's', 'child', {})).status).toBe('stored');
-    const reserved = [{ idempotency_key: 'ripresa:schedule:s@2030-01-01T00:00:00.000000Z' }, { headers: { 'ripresa-schedule': 's' } }];
+    const reserved = [{ idempotency_key: 'durabo:schedule:s@2030-01-01T00:00:00.000000Z' }, { headers: { 'durabo-schedule': 's' } }];
     for (const options of reserved) {
       // A replay of the stored spawn, and a call at another seq.
       for (const seq of [0, 1]) {

@@ -1,5 +1,5 @@
 // CLI slice 5, item 10: `tasks find --key <key> [--queue <queue>]`, through find_tasks_by_key's
-// lookups of each queue's reservation (ripresa.idempotency_keys' primary key): the task an
+// lookups of each queue's reservation (durabo.idempotency_keys' primary key): the task an
 // idempotency key names, in one queue or each queue that has it, the key never shown back. At
 // 7a19862 there was no such command. CLI Astra review 3, B5: the lookup is the producer's alone
 // (the owner keeps it); an observer-only or administrator-only login gets 42501, the same for a
@@ -15,7 +15,7 @@ async function lookUp(url: string, key: string): Promise<string> {
   const client = new pg.Client({ connectionString: url });
   await client.connect();
   try {
-    await client.query('select ripresa_v1.find_tasks_by_key($1, null, null)', [key]);
+    await client.query('select durabo_v1.find_tasks_by_key($1, null, null)', [key]);
     return 'ok';
   } catch (err) {
     return `${(err as { code?: string }).code}: ${(err as Error).message}`;
@@ -83,8 +83,8 @@ test('CLI slice 5, item 10, and CLI Astra review 3, B5: tasks find --key finds t
     }
   });
   // A task retention deleted: its reservation lives on until it expires, shown as such.
-  await db.query('delete from ripresa.tasks where id = $1', [a]);
-  await db.query("update ripresa.idempotency_keys set expires_at = '2030-01-08T00:00:00Z' where task_id = $1", [a]);
+  await db.query('delete from durabo.tasks where id = $1', [a]);
+  await db.query("update durabo.idempotency_keys set expires_at = '2030-01-08T00:00:00Z' where task_id = $1", [a]);
   const gone = await cli(procs, db, ['tasks', 'find', '--key', key]);
   expect(gone.stdout).toMatch(new RegExp(`^${a} +qa +- +deleted by retention +2030-01-08 00:00:00Z$`, 'm'));
   expect(gone.stdout).toMatch(new RegExp(`^${b} +qb +job@1 +ready +while the task exists$`, 'm'));

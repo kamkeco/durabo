@@ -15,7 +15,7 @@ Everything driven by time runs in a bounded `tick` that any worker can run: leas
 
 ## Scope
 
-- **`ripresa_v1.tick()`:** runs each maintenance job in bounded batches.
+- **`durabo_v1.tick()`:** runs each maintenance job in bounded batches.
   - Each job runs under its own advisory lock, taken with `pg_try_advisory_xact_lock`, so concurrent workers share the work without waiting on each other.
   - It returns when the next item falls due, so workers sleep until then instead of polling on a fixed interval.
 - **Jobs:**

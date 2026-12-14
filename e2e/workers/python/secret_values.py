@@ -25,7 +25,7 @@ secret_values.py KEYS CURRENT cross QUEUE MARKER         PY13-B1: hands app anot
 
 KEYS is "-" for an application without encryption, else id=seed pairs ("k1=a,k2=b"), each key the
 SHA-256 of its seed, and CURRENT the current key id. READ_PLAINTEXT=1: App(read_plaintext=True).
-LOG_LEVEL=DEBUG logs every logger from DEBUG up (debug_values stays off). RIPRESA_DSN names the
+LOG_LEVEL=DEBUG logs every logger from DEBUG up (debug_values stays off). DURABO_DSN names the
 database, FX_URL the ledger; no effect recorded there carries a value. SPANS=FILE: the tests'
 OpenTelemetry SDK (otel_export.py) writes every span the process ends to FILE.
 
@@ -54,10 +54,10 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+import durabo
 import psycopg
-import ripresa
-from ripresa import Context, RetryPolicy
-from ripresa.encryption import AesGcmSiv
+from durabo import Context, RetryPolicy
+from durabo.encryption import AesGcmSiv
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "support"))
 import fx as ledger
@@ -70,7 +70,7 @@ if os.environ.get("SPANS"):  # canary.e2e.ts: every span this process ends, one 
 
 KEYS, CURRENT, MODE = sys.argv[1], sys.argv[2], sys.argv[3]
 ARGS = sys.argv[4:]
-DSN = os.environ["RIPRESA_DSN"]
+DSN = os.environ["DURABO_DSN"]
 FX_URL = os.environ.get("FX_URL") or DSN
 
 
@@ -81,11 +81,11 @@ def encryption() -> AesGcmSiv | None:
     return AesGcmSiv({kid: hashlib.sha256(seed.encode()).digest() for kid, seed in pairs.items()}, current=CURRENT)
 
 
-app = ripresa.App(DSN, owner="secrets", encryption=encryption(), read_plaintext=os.environ.get("READ_PLAINTEXT") == "1")
+app = durabo.App(DSN, owner="secrets", encryption=encryption(), read_plaintext=os.environ.get("READ_PLAINTEXT") == "1")
 if os.environ.get("LOG_LEVEL") == "DEBUG":
     logging.basicConfig(level=logging.DEBUG, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 else:
-    ripresa.enable_logging()
+    durabo.enable_logging()
 
 
 def effect(ctx: Context, what: str) -> None:
@@ -121,7 +121,7 @@ async def enc_flow(ctx: Context, p: dict[str, Any]) -> dict[str, Any]:
         "secret": secret,
         "step": step,
         "tx": tx,
-        "child": first.result if isinstance(first, ripresa.ChildSucceeded) else first.state,
+        "child": first.result if isinstance(first, durabo.ChildSucceeded) else first.state,
         "note": note.value,
         "hello": hello.value,
     }
@@ -162,7 +162,7 @@ async def enc_simple(ctx: Context, p: dict[str, Any]) -> dict[str, Any]:
     return {"simple": p["secret"]}
 
 
-def _refused(exc: ripresa.ValueProfileError) -> dict[str, str]:
+def _refused(exc: durabo.ValueProfileError) -> dict[str, str]:
     return {"field": exc.field, "message": str(exc)}
 
 
@@ -176,18 +176,18 @@ async def enc_big(ctx: Context, p: dict[str, Any]) -> dict[str, Any]:
     out: dict[str, Any] = {}
     try:
         out["step"] = {"stored": len(await ctx.step("big", lambda: "x" * p["size"]))}
-    except ripresa.ValueProfileError as exc:
+    except durabo.ValueProfileError as exc:
         out["step"] = _refused(exc)
     try:
         out["transaction"] = {"stored": len(await ctx.transaction("big", lambda conn: _big_tx(conn, p["size"])))}
-    except ripresa.ValueProfileError as exc:
+    except durabo.ValueProfileError as exc:
         out["transaction"] = _refused(exc)
     out["after"] = await ctx.step("after", lambda: "goes on")  # a refusal leaves the attempt able to go on
     return out
 
 
 @app.task("enc_big_sync", queue="enc", max_attempts=1)
-def enc_big_sync(ctx: ripresa.SyncContext, p: dict[str, Any]) -> dict[str, Any]:
+def enc_big_sync(ctx: durabo.SyncContext, p: dict[str, Any]) -> dict[str, Any]:
     def big_tx(conn: Any) -> str:
         conn.execute("select 1")
         return "x" * p["size"]
@@ -195,11 +195,11 @@ def enc_big_sync(ctx: ripresa.SyncContext, p: dict[str, Any]) -> dict[str, Any]:
     out: dict[str, Any] = {}
     try:
         out["step"] = {"stored": len(ctx.step("big", lambda: "x" * p["size"]))}
-    except ripresa.ValueProfileError as exc:
+    except durabo.ValueProfileError as exc:
         out["step"] = _refused(exc)
     try:
         out["transaction"] = {"stored": len(ctx.transaction("big", big_tx))}
-    except ripresa.ValueProfileError as exc:
+    except durabo.ValueProfileError as exc:
         out["transaction"] = _refused(exc)
     out["after"] = ctx.step("after", lambda: "goes on")
     return out
@@ -216,7 +216,7 @@ async def enc_tick(ctx: Context, p: dict[str, Any]) -> dict[str, Any]:
     return {"tick": p["secret"]}
 
 
-OTHER: list[ripresa.App] = []  # cross: the App with the other encryption policy
+OTHER: list[durabo.App] = []  # cross: the App with the other encryption policy
 
 
 @app.task("enc_cross", queue="enc")
@@ -226,7 +226,7 @@ async def enc_cross(ctx: Context, p: dict[str, Any]) -> dict[str, Any]:
     out: dict[str, Any] = {"child": str(child.task_id)}
     try:
         out["other"] = (await OTHER[0].send(child, "note", {"secret": p["secret"]})).delivery
-    except ripresa.ValueProfileError as exc:
+    except durabo.ValueProfileError as exc:
         out["other"] = _refused(exc)
     out["own"] = (await app.send(child, "note", {"secret": p["secret"]})).delivery
     return out
@@ -242,7 +242,7 @@ async def cross(queue: str, marker: str) -> dict[str, Any]:
     database call (app's pools are still unopened, the caller's transaction never began); a hand-built
     item too. Then app's own handle and items (the positive control), and an attempt of enc_cross on
     QUEUE_parent, whose Child (on QUEUE_child) the other App's send refuses. No worker runs QUEUE."""
-    other = ripresa.App(DSN) if KEYS != "-" else ripresa.App(DSN, encryption=AesGcmSiv({"k-other": hashlib.sha256(b"other").digest()}, current="k-other"))  # fmt: skip
+    other = durabo.App(DSN) if KEYS != "-" else durabo.App(DSN, encryption=AesGcmSiv({"k-other": hashlib.sha256(b"other").digest()}, current="k-other"))  # fmt: skip
     OTHER.append(other)
     foreign = other.task("enc_simple", queue=queue)(_other_simple)
     payload = {"secret": marker}
@@ -252,7 +252,7 @@ async def cross(queue: str, marker: str) -> dict[str, Any]:
         try:
             done = make()
             out[case] = "accepted: " + json.dumps(await done if inspect.isawaitable(done) else done, default=str)
-        except ripresa.ValueProfileError as exc:
+        except durabo.ValueProfileError as exc:
             out[case] = _refused(exc)
 
     def mixed() -> list[Any]:
@@ -264,7 +264,7 @@ async def cross(queue: str, marker: str) -> dict[str, Any]:
         await call("sync enqueue_many", lambda: app.sync.enqueue_many([foreign.item(payload)]))
         await call("mixed", lambda: app.enqueue_many(mixed()))
         await call("sync mixed", lambda: app.sync.enqueue_many(mixed()))
-        built = ripresa.EnqueueItem(enc_simple, queue, payload, {"handler_version": 1})
+        built = durabo.EnqueueItem(enc_simple, queue, payload, {"handler_version": 1})
         await call("by hand", lambda: app.enqueue_many([built]))
         async with await psycopg.AsyncConnection.connect(DSN) as conn:
             await call("mixed in a transaction", lambda: app.enqueue_many(mixed(), conn=conn))
@@ -313,7 +313,7 @@ async def cross(queue: str, marker: str) -> dict[str, Any]:
         other.sync.close()
 
 
-async def health(worker: ripresa.Worker, running: asyncio.Future[None]) -> None:
+async def health(worker: durabo.Worker, running: asyncio.Future[None]) -> None:
     """Reads the worker's health endpoints until it stops, and prints every body."""
     while not running.done():
         if worker.health_address is not None:
@@ -348,12 +348,12 @@ async def main() -> dict[str, Any]:
         if MODE == "result":
             try:
                 return {"value": await app.result(ARGS[0], timeout=60)}
-            except ripresa.CodecError as exc:
+            except durabo.CodecError as exc:
                 return {"error": type(exc).__name__, "message": str(exc)}
         if MODE == "big":
             try:
                 ref = await app.enqueue(enc_simple, {"secret": "x" * int(ARGS[0])}, queue="enc_big")
-            except ripresa.ValueProfileError as exc:
+            except durabo.ValueProfileError as exc:
                 return {"error": "ValueProfileError", "field": exc.field, "message": str(exc)}
             return {"task_id": str(ref.task_id)}
         if MODE == "sizes":
@@ -362,7 +362,7 @@ async def main() -> dict[str, Any]:
             for item, ref in refs.items():
                 try:
                     results[item] = await app.result(ref.task_id, timeout=60)
-                except ripresa.TaskFailed as exc:
+                except durabo.TaskFailed as exc:
                     results[item] = {"failed": {"type": exc.error.get("type"), "message": exc.error.get("message")}}
             return {"results": results}
         if MODE == "migrate":

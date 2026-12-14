@@ -4,7 +4,7 @@
 #   scripts/bench-gate.sh                    measure and check
 #   scripts/bench-gate.sh --write-baseline   measure and rewrite the baseline (commit it with the
 #                                            change that moved the numbers)
-# RIPRESA_BENCH_ADMIN_URL names the server: CI's PostgreSQL service, or by default the durable dev
+# DURABO_BENCH_ADMIN_URL names the server: CI's PostgreSQL service, or by default the durable dev
 # server at 127.0.0.1:55442, under the bench lock.
 set -euo pipefail
 

@@ -17,7 +17,7 @@ const BIN = pgBin();
 
 test('CLI Astra review 3, S9: unescaped and escaped UTF-8 in the URL\'s query reach the server as psql sends them, an application_name and a password alike; bytes that aren\'t UTF-8 are refused', { timeout: 180_000, skip: skipWithoutPg(BIN) }, async ({ procs }) => {
   const server = await startTlsServer(BIN);
-  const home = mkdtempSync('/tmp/ripresa-utf8-home-');
+  const home = mkdtempSync('/tmp/durabo-utf8-home-');
   try {
     const secret = 'pässwörd-日本';
     await server.sql(`create role uniuser login password '${secret}'`);
@@ -26,7 +26,7 @@ test('CLI Astra review 3, S9: unescaped and escaped UTF-8 in the URL\'s query re
 
     // The application_name the server got from each, after a first one the last replaces.
     const app = async (value: string) => {
-      const url = `postgresql://ripresa@localhost:${server.port}/postgres?sslmode=disable&application_name=first&application_name=${value}`;
+      const url = `postgresql://durabo@localhost:${server.port}/postgres?sslmode=disable&application_name=first&application_name=${value}`;
       await server.sql('delete from public.seen');
       const r = await cli(procs, null, ['version', '--json'], { url, env: { HOME: home } });
       const seen = await server.sql<{ app: string }>('select app from public.seen');

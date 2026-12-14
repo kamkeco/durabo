@@ -1,7 +1,7 @@
 // The `typescript` fixture: what's specific to the TypeScript SDK on top of `procs`. It checks that the
 // SDK's dependencies are installed (scripts/e2e.sh installs them in sdk/typescript), and builds the command
 // (this Node, which runs the TypeScript sources directly through type stripping) and the environment
-// (RIPRESA_DSN for the SDK, FX_URL for the side-effect ledger) for the scripts in
+// (DURABO_DSN for the SDK, FX_URL for the side-effect ledger) for the scripts in
 // e2e/workers/typescript. Process control, logs and cleanup are the `procs` fixture's.
 import { existsSync, statSync } from 'node:fs';
 import { join } from 'node:path';
@@ -64,7 +64,7 @@ export class TypeScriptScripts {
 
   /** The environment of every SDK process: the database for the SDK, the ledger for effects. */
   env(extra: Readonly<Record<string, string | undefined>> = {}): Record<string, string | undefined> {
-    return { RIPRESA_DSN: this.#db.url, FX_URL: this.#fx.url, ...extra };
+    return { DURABO_DSN: this.#db.url, FX_URL: this.#fx.url, ...extra };
   }
 
   /** Starts `e2e/workers/typescript/<script>` with this Node as a managed process. */
@@ -81,7 +81,7 @@ export class TypeScriptScripts {
 
   /** Starts worker.ts and resolves once it has registered and is claiming. */
   worker(args: readonly string[] = [], options: TypeScriptOptions = {}): Promise<ManagedProcess> {
-    return this.spawn('worker.ts', args, { name: 'ts-worker', ...options, ready: /ripresa\.worker: worker \S+ started/ });
+    return this.spawn('worker.ts', args, { name: 'ts-worker', ...options, ready: /durabo\.worker: worker \S+ started/ });
   }
 
   /** Runs a script to completion; its last stdout line is usually JSON. */

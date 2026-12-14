@@ -23,7 +23,7 @@ captureProcessWarnings();
 
 const help: CommandSpec<Ctx> = {
   path: ['help'],
-  summary: 'this help; `ripresa help <command>` for one command',
+  summary: 'this help; `durabo help <command>` for one command',
   args: [{ name: 'command', help: 'a command', optional: true }],
   async run() {
     return undefined;
@@ -50,10 +50,10 @@ let running: Ctx | undefined;
 /** A signal came: the handler below reports and exits, nothing else does. */
 let stopping = false;
 
-/** The warnings not yet printed: a `ripresa: warning:` line each, or the "warnings" of stderr's JSON object. */
+/** The warnings not yet printed: a `durabo: warning:` line each, or the "warnings" of stderr's JSON object. */
 function pendingWarnings(): { lines: string; list: string[] } {
   const list = takeWarnings().map(redact);
-  return { lines: list.map((w) => `ripresa: warning: ${w}\n`).join(''), list };
+  return { lines: list.map((w) => `durabo: warning: ${w}\n`).join(''), list };
 }
 
 /** Writes the error and the warnings; `done` runs once stderr has taken them (a pipe on macOS writes asynchronously). */
@@ -63,7 +63,7 @@ function report(err: CliError, done?: () => void): void {
   const warnings = pendingWarnings();
   const text = json
     ? `${JSON.stringify({ error: { kind: err.kind, message, fix: fix ?? null, exit: err.exit }, ...(err instanceof MigrationFailure ? { steps: err.steps } : {}), ...(warnings.list.length > 0 ? { warnings: warnings.list } : {}) })}\n`
-    : `${warnings.lines}ripresa: ${message}\n${fix === undefined ? '' : `  fix: ${fix}\n`}`;
+    : `${warnings.lines}durabo: ${message}\n${fix === undefined ? '' : `  fix: ${fix}\n`}`;
   process.stderr.write(text, () => done?.());
 }
 
@@ -98,10 +98,10 @@ async function main(argv: readonly string[]): Promise<number> {
       const members = COMMANDS.filter((c) => c.path[0] === invocation.words[0] && c.path.length > 1);
       if (invocation.help && members.length > 0) return showHelp(members);
       const group = members.map((c) => c.path.join(' '));
-      throw usage(group.length > 0 ? `\`ripresa ${invocation.words[0]}\` needs a subcommand: ${group.join(', ')}` : `unknown command \`${invocation.words[0]}\``);
+      throw usage(group.length > 0 ? `\`durabo ${invocation.words[0]}\` needs a subcommand: ${group.join(', ')}` : `unknown command \`${invocation.words[0]}\``);
     }
     // No command: the list of them, and exit 2; with --json, a usage error like any other.
-    if (command === undefined && !invocation.help && json) throw usage('no command given', 'run `ripresa help` for the commands (`ripresa help --json` lists them as JSON)');
+    if (command === undefined && !invocation.help && json) throw usage('no command given', 'run `durabo help` for the commands (`durabo help --json` lists them as JSON)');
     showHelp(COMMANDS.filter((c) => c !== schedulesListAlias));
     return invocation.help || command === help ? EXIT.ok : EXIT.usage;
   }
@@ -149,7 +149,7 @@ function interrupt(signal: 'SIGINT' | 'SIGTERM'): void {
   setTimeout(() => {
     setTimeout(() => process.exit(exit), 500).unref();
     report(new CliError(kind, `${signal === 'SIGINT' ? 'interrupted' : 'stopped'} by ${signal}: the command's sessions couldn't be stopped and their end confirmed in time`,
-      'check pg_stat_activity for the command\'s sessions (application ripresa-cli or ripresa-migrate) before running it again'), () => process.exit(exit));
+      'check pg_stat_activity for the command\'s sessions (application durabo-cli or durabo-migrate) before running it again'), () => process.exit(exit));
   }, CONFIRM_MS + 2_000).unref();
   const stopped = running === undefined ? Promise.resolve({ sessions: [] }) : running.stop(started);
   void stopped.then((done) => {
@@ -159,7 +159,7 @@ function interrupt(signal: 'SIGINT' | 'SIGTERM'): void {
 }
 process.on('SIGINT', () => interrupt('SIGINT'));
 process.on('SIGTERM', () => interrupt('SIGTERM'));
-// `ripresa tasks list | head` closes stdout early: stop quietly.
+// `durabo tasks list | head` closes stdout early: stop quietly.
 process.stdout.on('error', (err: NodeJS.ErrnoException) => {
   if (err.code === 'EPIPE') process.exit(process.exitCode ?? 0);
   fail(err);

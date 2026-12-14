@@ -15,22 +15,22 @@ test.describe('python sdk: worker', () => {
     await expect.poll(() => taskState(db, a), { timeout: 15_000 }).toBe('succeeded');
     await expect.poll(() => taskState(db, s), { timeout: 15_000 }).toBe('succeeded');
     expect((await taskRow(db, a)).result).toEqual({ sum: 3, thread: 'MainThread' });
-    expect((await taskRow(db, s)).result).toMatchObject({ sum: 7, thread: expect.stringMatching(/^ripresa-handler/) });
+    expect((await taskRow(db, s)).result).toMatchObject({ sum: 7, thread: expect.stringMatching(/^durabo-handler/) });
   });
 
   // Python round 11, item 9: the batch claim is read from a log of the claims, each with the tasks it
   // took, not inferred from start times 300 ms apart, which a loaded machine exceeded (309 ms).
   test('free slots fill with one batch claim, and a freed slot is refilled at once', { timeout: 60_000 }, async ({ db, fx, python }) => {
     const sig = await db.one<{ args: string; result: string }>(
-      "select pg_get_function_identity_arguments(p.oid) as args, pg_get_function_result(p.oid) as result from pg_proc p where p.oid = 'ripresa_v1.claim'::regproc",
+      "select pg_get_function_identity_arguments(p.oid) as args, pg_get_function_result(p.oid) as result from pg_proc p where p.oid = 'durabo_v1.claim'::regproc",
     );
     const names = sig.args.split(',').map((arg) => arg.trim().split(' ')[0]).join(', ');
     await db.query("create table public.claim_log (n bigserial primary key, took text[] not null)");
-    await db.query(`alter function ripresa_v1.claim(${sig.args}) rename to claim_unlogged`);
+    await db.query(`alter function durabo_v1.claim(${sig.args}) rename to claim_unlogged`);
     await db.query(
-      `create function ripresa_v1.claim(${sig.args}) returns ${sig.result}
-       language sql security definer set search_path = pg_catalog, ripresa, pg_temp as $$
-         with c as (select * from ripresa_v1.claim_unlogged(${names})),
+      `create function durabo_v1.claim(${sig.args}) returns ${sig.result}
+       language sql security definer set search_path = pg_catalog, durabo, pg_temp as $$
+         with c as (select * from durabo_v1.claim_unlogged(${names})),
          logged as (insert into public.claim_log (took)
            select coalesce(array_agg(c.payload->>'name') filter (where c.task_id is not null), '{}') from c)
          select * from c $$`,
@@ -79,7 +79,7 @@ test.describe('python sdk: worker', () => {
     expect(await first.terminate({ timeoutMs: 10_000 })).toMatchObject({ code: 0, forced: false });
     expect(first.output()).toMatch(/released for another worker/);
     expect(await taskRow(db, id)).toMatchObject({ state: 'ready', failures: 0 });
-    const attempts = await db.query<{ outcome: string }>('select outcome from ripresa_test.attempts where task_id = $1', [id]);
+    const attempts = await db.query<{ outcome: string }>('select outcome from durabo_test.attempts where task_id = $1', [id]);
     expect(attempts).toEqual([{ outcome: 'released' }]);
 
     // max_attempts is 1: had the release counted as a failure, the task couldn't run again.
@@ -94,7 +94,7 @@ test.describe('python sdk: worker', () => {
     const id = await enqueue(db, 'slots', 'hold', { name: 'K', secs: 30 });
     await waitForEffect(fx, id, 'K', { phase: 'start' });
 
-    expect(await db.one<{ status: string }>('select ripresa_v1.cancel($1) as status', [id])).toEqual({ status: 'cancel_requested' });
+    expect(await db.one<{ status: string }>('select durabo_v1.cancel($1) as status', [id])).toEqual({ status: 'cancel_requested' });
     // The next renewal (every lease / 3 = 1 s) sees the request.
     await expect.poll(() => taskState(db, id), { timeout: 5_000 }).toBe('cancelled');
     expect(await fxSummary(fx, id)).toEqual({ 'K/start@1': 1 });
@@ -113,13 +113,13 @@ test.describe('python sdk: worker', () => {
     expect((await taskRow(db, retried)).error).toMatchObject({ type: 'RuntimeError', message: 'boom' });
     expect((await taskRow(db, fatal)).error).toMatchObject({ type: 'NonRetryable' });
     // The worker logs a failure after recording it, so the log can trail the task's state.
-    await worker.waitForLine(/ERROR ripresa\.worker: task \S+ failed for good on attempt 2/);
-    const retry = /WARNING ripresa\.worker: task \S+ failed on attempt 1; retry at [^\n]+:\nTraceback \(most recent call last\):\n[\s\S]*?\nRuntimeError: boom\n/;
+    await worker.waitForLine(/ERROR durabo\.worker: task \S+ failed for good on attempt 2/);
+    const retry = /WARNING durabo\.worker: task \S+ failed on attempt 1; retry at [^\n]+:\nTraceback \(most recent call last\):\n[\s\S]*?\nRuntimeError: boom\n/;
     await waitUntil(() => (retry.test(worker.output()) ? true : undefined), 'the first failure and its traceback in the log', { timeoutMs: 10_000 });
   });
 
   // Astra's audit, PYA-S1: a stopped keeper's logging thread waited on its queue for good, so each
-  // worker started and stopped in one process left one ripresa-watchdog-log thread behind.
+  // worker started and stopped in one process left one durabo-watchdog-log thread behind.
   test('workers started and stopped one after the other in one process leave no lease keeper thread behind', { timeout: 90_000 }, async ({ python }) => {
     const run = await python.run('restarts.py', ['3'], { timeoutMs: 80_000 });
     expect(run.code).toBe(0);

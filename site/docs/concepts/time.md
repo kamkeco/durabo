@@ -2,12 +2,12 @@
 
 Clocks fail quietly. Two machines disagree by seconds; a laptop wakes from sleep an hour behind; a
 virtual machine pauses and resumes. A workflow scheduler that trusts each worker's clock runs work
-early on one host and late on another, and expires leases it shouldn't. Ripresa uses one clock:
+early on one host and late on another, and expires leases it shouldn't. Durabo uses one clock:
 the database server's.
 
 ## One clock
 
-Every time Ripresa uses is the database's: when a task may run, when a sleep wakes, when a lease
+Every time Durabo uses is the database's: when a task may run, when a sleep wakes, when a lease
 expires, a wait's deadline. Workers' clocks don't matter. A call that changes a task under its row
 lock (a claim, a renewal, a checkpoint, a sleep or a wait, the outcome) checks each expiry and
 computes each due time from the database's time sampled after it took the lock, so a call that
@@ -16,7 +16,7 @@ waited for the lock is judged by when it got it
 An enqueue's `run_at` (now, or now plus its delay) counts from when the enqueue's statement started,
 the database's time too (the core contract's [section 1](../reference/core-contract.md#1-layout-and-conventions)).
 
-What Ripresa assumes is that the database server's clock moves forward at roughly real rate. A
+What Durabo assumes is that the database server's clock moves forward at roughly real rate. A
 forward jump expires leases early, so a live worker can lose its task to another; a backward jump
 delays everything due. Fencing and the records written once hold through any jump. Run NTP in slew
 mode ([the specification's failure model, Clock jumps](../reference/spec/failure-model.md#clock-jumps)).
@@ -35,9 +35,9 @@ import asyncio
 import sys
 from datetime import timedelta
 
-import ripresa
+import durabo
 
-app = ripresa.App("postgresql://ripresa:ripresa@localhost:5432/ripresa")
+app = durabo.App("postgresql://durabo:durabo@localhost:5432/durabo")
 
 
 def notify(who: str) -> None:
@@ -45,7 +45,7 @@ def notify(who: str) -> None:
 
 
 @app.task("remind", queue="reminders")
-async def remind(ctx: ripresa.Context, who: str) -> str:
+async def remind(ctx: durabo.Context, who: str) -> str:
     await ctx.step("ack", lambda: print(f"reminder for {who} set", flush=True))
     await ctx.sleep(timedelta(days=1))  # on the database's clock, on any worker
     await ctx.step("notify", lambda: notify(who))

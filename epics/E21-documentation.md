@@ -4,7 +4,7 @@
 
 ## Goal
 
-Documentation that teaches the failure model before the happy path, and links every guarantee to the test that proves it. It gets a new user from installing Ripresa to watching a crashed workflow recover in ten minutes.
+Documentation that teaches the failure model before the happy path, and links every guarantee to the test that proves it. It gets a new user from installing Durabo to watching a crashed workflow recover in ten minutes.
 
 ## Why
 
@@ -24,12 +24,12 @@ Documentation that teaches the failure model before the happy path, and links ev
   - a matrix of PostgreSQL providers and poolers, tuning, and the performance envelope;
   - upgrades and retention;
   - incident runbooks for stuck tasks, quarantine, lease storms, bloat and listener problems.
-- **Migration guides from Absurd and DBOS,** by routing new work to Ripresa rather than moving live workflows.
+- **Migration guides from Absurd and DBOS,** by routing new work to Durabo rather than moving live workflows.
 - **Executable samples:** every code sample runs in CI.
 
 ## Done when
 
 - [ ] Every code sample in the docs is tested in CI.
 - [ ] Every guarantee on the failure-model page links to a passing test.
-- [ ] Someone outside the project goes from installing Ripresa to watching a killed worker's workflow finish on another worker in under ten minutes, following the quickstart alone.
+- [ ] Someone outside the project goes from installing Durabo to watching a killed worker's workflow finish on another worker in under ten minutes, following the quickstart alone.
 - [ ] The Absurd and DBOS migration guides are each validated by moving one example application.

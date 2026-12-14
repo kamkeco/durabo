@@ -14,7 +14,7 @@ import type { SetupFn, TestAPI, TestCase, TestFn, TestHookFn, TestOptions } from
 import { LOG_DIR } from './paths.ts';
 
 /** Implemented by fixture values that can explain a failure. `Symbol.for`, so any module can implement it. */
-export const EVIDENCE: unique symbol = Symbol.for('ripresa.e2e.evidence');
+export const EVIDENCE: unique symbol = Symbol.for('durabo.e2e.evidence');
 
 export interface EvidenceContext {
   /** A directory for this failure's full logs. Created by whoever writes to it first. */

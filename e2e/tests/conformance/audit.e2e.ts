@@ -26,12 +26,12 @@ test('conformance audit: a diagnostic may repeat its own error text and operatio
   client.on('error', () => {});
   await client.connect();
   try {
-    await db.query("select ripresa_v1.enqueue('audit', 'job', '{}', '{}') from generate_series(1, 2)");
-    const claim = await client.query<Claimed>(`select * from ripresa_v1.claim($1, 'audit', '[{"task": "job", "version": 1}]', 2, 30000)`, [WORKER]);
+    await db.query("select durabo_v1.enqueue('audit', 'job', '{}', '{}') from generate_series(1, 2)");
+    const claim = await client.query<Claimed>(`select * from durabo_v1.claim($1, 'audit', '[{"task": "job", "version": 1}]', 2, 30000)`, [WORKER]);
     const [quiet, leaky] = claim.rows.filter((r) => r.task_id !== null);
     if (quiet === undefined || leaky === undefined) throw new Error(`expected 2 claims, got ${JSON.stringify(claim.rows)}`);
     const put = (c: Claimed, seq: number, name: string, value: unknown): Promise<unknown> =>
-      client.query('select * from ripresa_v1.put_checkpoint($1, $2, $3, $4, $5, $6, $7::jsonb)', [c.task_id, c.epoch, c.lease_token, seq, 'step', name, JSON.stringify(value)]);
+      client.query('select * from durabo_v1.put_checkpoint($1, $2, $3, $4, $5, $6, $7::jsonb)', [c.task_id, c.epoch, c.lease_token, seq, 'step', name, JSON.stringify(value)]);
     for (const c of [quiet, leaky]) {
       await put(c, 0, 'charge', { error: TIMEOUT }); // a caught step timeout: the SDK's own text, checkpointed
       await put(c, 1, 'reserve-a-seat', { ok: { seat: 'reserve-a-seat', card: 's3cr3t-4242', note: 'abc' } });
@@ -39,10 +39,10 @@ test('conformance audit: a diagnostic may repeat its own error text and operatio
     // The step_timeout diagnostic repeats its own checkpointed text, an operation's name, and a
     // short word a step happened to return: none of them is a leak.
     const repeat = { ...TIMEOUT, message: `${TIMEOUT.message} (step reserve-a-seat, abc)` };
-    await client.query('select * from ripresa_v1.fail($1, $2, $3, $4::jsonb, $5)', [quiet.task_id, quiet.epoch, quiet.lease_token, JSON.stringify(repeat), true]);
+    await client.query('select * from durabo_v1.fail($1, $2, $3, $4::jsonb, $5)', [quiet.task_id, quiet.epoch, quiet.lease_token, JSON.stringify(repeat), true]);
     // A nondeterminism diagnostic quoting a value the step returned is.
     const quoting = { type: 'nondeterminism', message: 'operation 1 (step reserve-a-seat): stored s3cr3t-4242' };
-    await client.query('select ripresa_v1.quarantine($1, $2, $3, $4) as status', [leaky.task_id, leaky.epoch, leaky.lease_token, JSON.stringify(quoting)]);
+    await client.query('select durabo_v1.quarantine($1, $2, $3, $4) as status', [leaky.task_id, leaky.epoch, leaky.lease_token, JSON.stringify(quoting)]);
 
     const signatures = await loadSignatures(await db.session());
     const problems = auditCalls(recording.calls, signatures, new Map([[quiet.task_id, 'quiet'], [leaky.task_id, 'leaky']]));
@@ -71,14 +71,14 @@ test('conformance audit: the exact repeat of a call whose reply was lost is allo
   };
   const clients: pg.Client[] = [];
   try {
-    await db.query("select ripresa_v1.enqueue('audit', 'job', '{}', '{}') from generate_series(1, 2)");
+    await db.query("select durabo_v1.enqueue('audit', 'job', '{}', '{}') from generate_series(1, 2)");
     const first = await connect();
     clients.push(first);
-    const claim = await first.query<Claimed>(`select * from ripresa_v1.claim($1, 'audit', '[{"task": "job", "version": 1}]', 2, 30000)`, [WORKER]);
+    const claim = await first.query<Claimed>(`select * from durabo_v1.claim($1, 'audit', '[{"task": "job", "version": 1}]', 2, 30000)`, [WORKER]);
     const [repeated, other] = claim.rows.filter((r) => r.task_id !== null);
     if (repeated === undefined || other === undefined) throw new Error(`expected 2 claims, got ${JSON.stringify(claim.rows)}`);
     const complete = (c: pg.Client, t: Claimed, result: string): Promise<{ rows: Array<{ status: string }> }> =>
-      c.query<{ status: string }>('select ripresa_v1.complete($1, $2, $3, $4::jsonb) as status', [t.task_id, t.epoch, t.lease_token, result]);
+      c.query<{ status: string }>('select durabo_v1.complete($1, $2, $3, $4::jsonb) as status', [t.task_id, t.epoch, t.lease_token, result]);
     // A renewal of both, sent first and held at the proxy, unsent: it reaches the engine after both
     // completes commit, as one delayed in flight does. (A task row another transaction holds no longer
     // keeps a renewal waiting: renew answers busy for it, S2.) Its lost tells the runner, though the
@@ -87,7 +87,7 @@ test('conformance audit: the exact repeat of a call whose reply was lost is allo
     const renewer = await connect();
     clients.push(renewer);
     const leases = [repeated, other].map((t) => ({ task_id: t.task_id, epoch: Number(t.epoch), lease_token: t.lease_token }));
-    const renewing = renewer.query<{ task_id: string; status: string }>('select * from ripresa_v1.renew($1, $2::jsonb, 30000)', [WORKER, JSON.stringify(leases)]);
+    const renewing = renewer.query<{ task_id: string; status: string }>('select * from durabo_v1.renew($1, $2::jsonb, 30000)', [WORKER, JSON.stringify(leases)]);
     renewing.catch(() => undefined); // awaited below; a failure before then isn't unhandled
     for (let i = 0; !recording.holding('conformance-A'); i++) {
       if (i > 500) throw new Error('the renewal never reached the proxy');

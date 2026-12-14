@@ -4,7 +4,7 @@
 //
 // Prints "connected <backend pid>" on each (re)connection, "tick <n> fake_now=<value>" after
 // each query, and "error: <message>" when the connection fails, then reconnects. With --sql it
-// runs that statement instead, such as "select * from ripresa_v1.tick()", and prints
+// runs that statement instead, such as "select * from durabo_v1.tick()", and prints
 // "tick <n> <rows as JSON>".
 
 import pg from 'pg';
@@ -34,7 +34,7 @@ for (;;) {
         continue;
       }
       const result = await client.query<{ n: number; fake_now: string | null }>(
-        "select $1::int as n, nullif(current_setting('ripresa.fake_now', true), '') as fake_now",
+        "select $1::int as n, nullif(current_setting('durabo.fake_now', true), '') as fake_now",
         [n],
       );
       console.log(`tick ${result.rows[0]?.n} fake_now=${result.rows[0]?.fake_now}`);

@@ -6,7 +6,7 @@
 
 ## Goal
 
-Run Ripresa without writing SQL: a CLI for migrations, diagnosis and administration, and a web UI for seeing and acting on workflows. Both are open source and free.
+Run Durabo without writing SQL: a CLI for migrations, diagnosis and administration, and a web UI for seeing and acting on workflows. Both are open source and free.
 
 ## Why
 

@@ -1,7 +1,7 @@
 // Dead worker registrations are deleted (contract section 8, "Retention"). At 742c615
-// ripresa.workers kept a registration forever after its worker stopped heartbeating, so
+// durabo.workers kept a registration forever after its worker stopped heartbeating, so
 // list_workers --all and worker_health's reads grew. tick's retention job now deletes registrations
-// not seen for a week (ripresa.retention_worker_ms()) on the database clock, at most 500 a call,
+// not seen for a week (durabo.retention_worker_ms()) on the database clock, at most 500 a call,
 // never one still heartbeating.
 
 import { expect, test } from '../../fixtures/index.ts';
@@ -11,11 +11,11 @@ const WEEK = 7 * 24 * 3600 * 1000;
 
 /** Registers n workers in one statement; returns nothing. */
 async function register(e: Engine, n: number): Promise<void> {
-  await e.query(`select ripresa_v1.register_worker(ripresa.uuidv7(), '{"sdk": "test"}') from generate_series(1, $1::int)`, [n]);
+  await e.query(`select durabo_v1.register_worker(durabo.uuidv7(), '{"sdk": "test"}') from generate_series(1, $1::int)`, [n]);
 }
 
 async function workers(e: Engine): Promise<number> {
-  return (await e.one<{ n: number }>('select count(*)::int as n from ripresa.workers')).n;
+  return (await e.one<{ n: number }>('select count(*)::int as n from durabo.workers')).n;
 }
 
 test.describe('worker registrations', () => {
@@ -23,11 +23,11 @@ test.describe('worker registrations', () => {
     const e = await Engine.open(db);
     const live = '01a1b21d-0000-7000-8000-000000000001';
     const dead = '01a1b21d-0000-7000-8000-000000000002';
-    await e.query(`select ripresa_v1.register_worker($1, '{}'), ripresa_v1.register_worker($2, '{}')`, [live, dead]);
+    await e.query(`select durabo_v1.register_worker($1, '{}'), durabo_v1.register_worker($2, '{}')`, [live, dead]);
 
     // A week, to the millisecond, since both were seen: neither has been gone longer than a week.
     await e.advance(WEEK - 1000);
-    await e.query('select ripresa_v1.heartbeat_worker($1)', [live]);
+    await e.query('select durabo_v1.heartbeat_worker($1)', [live]);
     await e.advance(1000);
     let { report } = await e.tick(60_000);
     expect(report.retention).toMatchObject({ workers_deleted: 0, errors: 0 });
@@ -37,12 +37,12 @@ test.describe('worker registrations', () => {
     await e.advance(1);
     ({ report } = await e.tick(60_000));
     expect(report.retention).toMatchObject({ workers_deleted: 1, more: false, errors: 0 });
-    expect(await e.query('select id from ripresa.workers')).toEqual([{ id: live }]);
+    expect(await e.query('select id from durabo.workers')).toEqual([{ id: live }]);
     // Nothing else pending: retention is next due when the live one would have been silent a week.
     expect(new Date(report.retention!.next_due_at as string).getTime()).toBe(e.now.getTime() - 1001 + WEEK);
 
     // A deleted worker that comes back registers again on its heartbeat.
-    await e.query('select ripresa_v1.heartbeat_worker($1)', [dead]);
+    await e.query('select durabo_v1.heartbeat_worker($1)', [dead]);
     expect(await workers(e)).toBe(2);
   });
 
@@ -62,10 +62,10 @@ test.describe('worker registrations', () => {
     const e = await Engine.open(db);
     await register(e, 2);
     await e.advance(WEEK + 1);
-    const held = await e.one<{ id: string }>('select id from ripresa.workers order by id limit 1');
-    const holder = await sessions.holding('holder', 'select 1 from ripresa.workers where id = $1 for update', [held.id]);
+    const held = await e.one<{ id: string }>('select id from durabo.workers order by id limit 1');
+    const holder = await sessions.holding('holder', 'select 1 from durabo.workers where id = $1 for update', [held.id]);
     expect((await e.tick(60_000)).report.retention).toMatchObject({ workers_deleted: 1, errors: 0 });
-    expect(await e.query('select id from ripresa.workers')).toEqual([{ id: held.id }]);
+    expect(await e.query('select id from durabo.workers')).toEqual([{ id: held.id }]);
     await holder.rollback();
     expect((await e.tick(60_000)).report.retention).toMatchObject({ workers_deleted: 1, errors: 0 });
     expect(await workers(e)).toBe(0);

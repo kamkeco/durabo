@@ -39,7 +39,7 @@ The first complete SDK: producers, workers and the testing kit, in plain Python 
   - graceful shutdown on SIGTERM: stop claiming, give running handlers a grace period, then release their leases without using up attempts;
   - liveness and readiness endpoints.
 - **Logging** through the standard `logging` module with useful defaults, and OpenTelemetry ([E18](E18-observability.md)).
-- **Embedded migrations,** `ripresa.migrate()` and `python -m ripresa migrate`, until the CLI arrives ([E19](E19-cli-and-ui.md)).
+- **Embedded migrations,** `durabo.migrate()` and `python -m durabo migrate`, until the CLI arrives ([E19](E19-cli-and-ui.md)).
 - **Hooks for the testing kit** ([E15](E15-fault-injection-workbench.md)): virtual time, an in-process worker, and named fault points.
 
 ## Done when

@@ -84,7 +84,7 @@ test('conformance wire: a clock step returns once every idle connection confirme
   }
   const last = async (app: string): Promise<unknown> =>
     (await direct.query('select query, state from pg_stat_activity where application_name = $1', [app])).rows[0];
-  const fake = async (c: pg.PoolClient): Promise<unknown> => (await c.query("select current_setting('ripresa.fake_now', true) as v")).rows[0].v;
+  const fake = async (c: pg.PoolClient): Promise<unknown> => (await c.query("select current_setting('durabo.fake_now', true) as v")).rows[0].v;
   const at = (s: number): string => `2030-01-01T00:00:0${s}.000Z`;
   let pooled: pg.PoolClient | undefined;
   try {
@@ -112,7 +112,7 @@ test('conformance wire: a clock step returns once every idle connection confirme
     link.delay = 300;
     await recording.setClock(at(2));
     // The idle connection confirmed the new time before the clock step returned, slow link or not.
-    expect(await last('wire-idle')).toEqual({ query: `set ripresa.fake_now = '${at(2)}'`, state: 'idle' });
+    expect(await last('wire-idle')).toEqual({ query: `set durabo.fake_now = '${at(2)}'`, state: 'idle' });
     link.delay = 0;
     // The transaction keeps its time until it ends, then takes the new one before its next statement.
     expect(await fake(pooled)).toBe(at(1));
@@ -131,7 +131,7 @@ test('conformance wire: a clock step returns once every idle connection confirme
     expect({ errors, rows: rows.sort() }).toEqual({ errors: [], rows: [['7'], ['8']] });
     // Idle now, so the clock step waits for them too.
     await recording.setClock(at(2));
-    for (const app of ['wire-parsed', 'wire-bound']) expect(await last(app)).toEqual({ query: `set ripresa.fake_now = '${at(2)}'`, state: 'idle' });
+    for (const app of ['wire-parsed', 'wire-bound']) expect(await last(app)).toEqual({ query: `set durabo.fake_now = '${at(2)}'`, state: 'idle' });
   } finally {
     await recording.close();
     await link.close();
@@ -166,7 +166,7 @@ test('conformance wire: a clock step waits for a statement the server is still r
     slow.catch(() => {});
     while (((await backend()) as { state?: string } | undefined)?.state !== 'active') await new Promise((r) => setTimeout(r, 5));
     await recording.setClock(at(2));
-    expect(await backend()).toEqual({ query: `set ripresa.fake_now = '${at(2)}'`, state: 'idle' });
+    expect(await backend()).toEqual({ query: `set durabo.fake_now = '${at(2)}'`, state: 'idle' });
     await slow;
   } finally {
     await client.end().catch(() => {});
@@ -189,7 +189,7 @@ test("conformance wire: a statement still running past the clock step's wait fai
   await direct.connect();
   try {
     await recording.setClock('2030-01-01T00:00:01.000Z');
-    const slow = client.query("select pg_sleep(1.5), current_setting('ripresa.fake_now') as at");
+    const slow = client.query("select pg_sleep(1.5), current_setting('durabo.fake_now') as at");
     slow.catch(() => {});
     const active = async (): Promise<boolean> =>
       (await direct.query("select 1 from pg_stat_activity where application_name = 'wire-outlasts' and state = 'active'")).rows.length > 0;
@@ -273,9 +273,9 @@ const shape = (c: WireCall): object => ({
 test('conformance wire: each statement of a multi-statement Query is its own call, with its own answer (review F4)', async ({ db }) => {
   const { recording, client, direct, close } = await through(db.url);
   try {
-    await direct.query("select * from ripresa_v1.put_queue('wire', '{}'::jsonb)");
-    const results = await client.query(`select task_id from ripresa_v1.enqueue('wire', 'a', '1', '{}');
-      select task_id from ripresa_v1.enqueue('wire', 'b', '2', '{}')`) as unknown as pg.QueryResult[];
+    await direct.query("select * from durabo_v1.put_queue('wire', '{}'::jsonb)");
+    const results = await client.query(`select task_id from durabo_v1.enqueue('wire', 'a', '1', '{}');
+      select task_id from durabo_v1.enqueue('wire', 'b', '2', '{}')`) as unknown as pg.QueryResult[];
     const aliases = new Map(results.map((r, k) => [String(r.rows[0].task_id), `t${k + 1}`]));
     const traces = buildTraces(recording.calls, { signatures: await loadSignatures(direct), aliases, knownErrors: new Set() });
     expect([1, 2].map((k) => canonical(traces.get(`t${k}`)?.producer.map((e) => (e as JsonObject).args ?? null) ?? []))).toEqual([
@@ -400,7 +400,7 @@ test('conformance wire: COPY is refused, with a documented error, never recorded
     const into = await client.query('copy wire_copy from stdin').then(() => 'ok', (e: { code?: string; message?: string }) => `${e.code}: ${e.message}`);
     expect(into).toMatch(/^57014: .*refused by the conformance recording proxy/);
     expect((await direct.query('select count(*)::int as n from wire_copy')).rows[0].n).toBe(0);
-    const out = await client.query("copy (select ripresa_v1.protocol_range()) to stdout").then(() => 'ok', () => 'failed');
+    const out = await client.query("copy (select durabo_v1.protocol_range()) to stdout").then(() => 'ok', () => 'failed');
     expect(out).toBe('failed');
     expect(recording.unsupported).toEqual([expect.stringMatching(/COPY, which the recording proxy refuses/), expect.stringMatching(/COPY, which the recording proxy refuses/)]);
     expect(recording.calls.filter((c) => c.sql.startsWith('copy')).map((c) => c.unsupported !== undefined)).toEqual([true, true]);
@@ -417,7 +417,7 @@ test('conformance wire: a cancel request passes through the recording proxy with
 });
 
 test('conformance wire: in pooled mode every cycle that starts outside a transaction carries the clock, so each server connection a transaction pooler hands out runs on it (S5)', async ({ db }) => {
-  // Through RIPRESA_TEST_POOLER_URL's PgBouncer when it is set (CI's pgbouncer job), else directly,
+  // Through DURABO_TEST_POOLER_URL's PgBouncer when it is set (CI's pgbouncer job), else directly,
   // where the pooled mode is just as right. Behind PgBouncer, a client whose transaction holds one
   // server connection sends the other client's statements to another: a SET sent once per client
   // connection (the direct mode) lands on one of them and misses the next.
@@ -431,9 +431,9 @@ test('conformance wire: in pooled mode every cycle that starts outside a transac
     await c.connect();
   }
   const at = (s: number): string => `2030-01-01T00:00:0${s}.000Z`;
-  const simple = async (c: pg.Client): Promise<unknown> => (await c.query("select current_setting('ripresa.fake_now', true) as v")).rows[0].v;
+  const simple = async (c: pg.Client): Promise<unknown> => (await c.query("select current_setting('durabo.fake_now', true) as v")).rows[0].v;
   const extended = async (c: pg.Client): Promise<unknown> =>
-    (await c.query({ text: "select current_setting('ripresa.fake_now', true) as v, $1::text as k", values: ['k'] })).rows[0].v;
+    (await c.query({ text: "select current_setting('durabo.fake_now', true) as v, $1::text as k", values: ['k'] })).rows[0].v;
   try {
     await recording.setClock(at(1));
     await a.query('begin'); // holds a server connection until it ends
@@ -451,7 +451,7 @@ test('conformance wire: in pooled mode every cycle that starts outside a transac
     await b.query('commit');
     // The record holds the clients' own statements and answers, never the carried SET.
     expect(recording.calls.filter((c) => /fake_now\s*=/i.test(c.sql))).toEqual([]);
-    const reads = recording.calls.filter((c) => c.sql.startsWith("select current_setting('ripresa.fake_now', true) as v"));
+    const reads = recording.calls.filter((c) => c.sql.startsWith("select current_setting('durabo.fake_now', true) as v"));
     expect(reads.map((c) => c.results[0]?.rows[0]?.[0])).toEqual([at(1), at(1), at(1), at(1), at(2), at(2), at(2), at(2), at(2)]);
     expect(recording.clockError).toBeUndefined();
   } finally {

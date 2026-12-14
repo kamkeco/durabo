@@ -76,7 +76,7 @@ test.describe('the message log', () => {
     const id = await e.enqueue('q', 'job', {});
     const c = await e.claimOne();
     expect((await append(e, c, 0, 'chat', ['a'])).status).toBe('stored');
-    await e.query("update ripresa.checkpoints set value = '{\"from\": -1, \"count\": 1}' where task_id = $1 and seq = 0", [id]);
+    await e.query("update durabo.checkpoints set value = '{\"from\": -1, \"count\": 1}' where task_id = $1 and seq = 0", [id]);
     expect((await append(e, c, 0, 'chat', ['a'])).status).toBe('quarantined');
     const t = await e.task(id);
     expect(t.state).toBe('quarantined');
@@ -100,20 +100,20 @@ test.describe('the message log', () => {
       ['chat', [1, 2 ** 53], /^entries\[1\]: /],
     ];
     for (const [log, value, message] of cases) {
-      const err = await sqlError(e.query('select * from ripresa_v1.log_append($1, $2, $3, 0, $4, $5::jsonb)', [c.task_id, c.epoch, c.lease_token, log, JSON.stringify(value)]));
+      const err = await sqlError(e.query('select * from durabo_v1.log_append($1, $2, $3, 0, $4, $5::jsonb)', [c.task_id, c.epoch, c.lease_token, log, JSON.stringify(value)]));
       expect(err, `${log.slice(0, 10)} ${JSON.stringify(value).slice(0, 30)}`).toMatchObject({ code: '22023', message: expect.stringMatching(message) });
     }
-    const notArray = await sqlError(e.query('select * from ripresa_v1.log_append($1, $2, $3, 0, $4, $5::jsonb)', [c.task_id, c.epoch, c.lease_token, 'chat', '{"a": 1}']));
+    const notArray = await sqlError(e.query('select * from durabo_v1.log_append($1, $2, $3, 0, $4, $5::jsonb)', [c.task_id, c.epoch, c.lease_token, 'chat', '{"a": 1}']));
     expect(notArray?.code).toBe('22023');
     // 255 bytes, the last character 4 bytes, is a name; 100 entries is an append.
     const name = 'n'.repeat(251) + '😀';
     expect(await append(e, c, 0, name, Array.from({ length: 100 }, (_, i) => i))).toEqual({ status: 'stored', ...at(0, 100) });
     for (const [sql, args] of [
-      ['select * from ripresa_v1.log_entries($1, $2, $3, $4)', [id, 'chat', -2, 10]],
-      ['select * from ripresa_v1.log_entries($1, $2, $3, $4)', [id, 'chat', -1, 1001]],
-      ['select * from ripresa_v1.log_tail($1, $2, $3)', [id, 'chat', 0]],
-      ['select * from ripresa_v1.log_head($1, $2)', [null, 'chat']],
-      ['select * from ripresa_v1.log_head($1, $2)', [id, '']],
+      ['select * from durabo_v1.log_entries($1, $2, $3, $4)', [id, 'chat', -2, 10]],
+      ['select * from durabo_v1.log_entries($1, $2, $3, $4)', [id, 'chat', -1, 1001]],
+      ['select * from durabo_v1.log_tail($1, $2, $3)', [id, 'chat', 0]],
+      ['select * from durabo_v1.log_head($1, $2)', [null, 'chat']],
+      ['select * from durabo_v1.log_head($1, $2)', [id, '']],
     ] as const) {
       expect((await sqlError(e.query(sql, [...args])))?.code, `${sql} ${JSON.stringify(args)}`).toBe('22023');
     }
@@ -123,7 +123,7 @@ test.describe('the message log', () => {
   test("RP003 at the queue's max_log_entries, naming it, with nothing written", async ({ db }) => {
     const e = await Engine.open(db);
     await e.putQueue('q', {});
-    await e.query("update ripresa.queues set max_log_entries = 5 where name = 'q'");
+    await e.query("update durabo.queues set max_log_entries = 5 where name = 'q'");
     const id = await e.enqueue('q', 'job', {});
     const c = await e.claimOne();
     expect(await append(e, c, 0, 'chat', [1, 2, 3])).toEqual({ status: 'stored', ...at(0, 3) });
@@ -136,17 +136,17 @@ test.describe('the message log', () => {
     expect(await append(e, c, 2, 'other', [1, 2, 3, 4, 5])).toEqual({ status: 'stored', ...at(0, 5) });
     expect(await head(e, id, 'chat')).toBe(5);
     // Out of range settings are refused by the column's check.
-    expect((await sqlError(e.query("update ripresa.queues set max_log_entries = 0 where name = 'q'")))?.code).toBe('23514');
-    expect((await sqlError(e.query("update ripresa.queues set max_log_entries = 10000001 where name = 'q'")))?.code).toBe('23514');
-    expect((await e.one<{ m: number }>("select max_log_entries as m from ripresa.queues where name = 'q'")).m).toBe(5);
-    expect((await e.one<{ d: string }>("select column_default as d from information_schema.columns where table_schema = 'ripresa' and table_name = 'queues' and column_name = 'max_log_entries'")).d).toBe('100000');
+    expect((await sqlError(e.query("update durabo.queues set max_log_entries = 0 where name = 'q'")))?.code).toBe('23514');
+    expect((await sqlError(e.query("update durabo.queues set max_log_entries = 10000001 where name = 'q'")))?.code).toBe('23514');
+    expect((await e.one<{ m: number }>("select max_log_entries as m from durabo.queues where name = 'q'")).m).toBe(5);
+    expect((await e.one<{ d: string }>("select column_default as d from information_schema.columns where table_schema = 'durabo' and table_name = 'queues' and column_name = 'max_log_entries'")).d).toBe('100000');
   });
 
   test('put_queue sets max_log_entries, returns and audits it, queue() reads it back, and log_append meets the new bound at its next call (S5)', async ({ db }) => {
     const e = await Engine.open(db);
     const put = async (options: Record<string, unknown>) =>
       e.one<{ max_task_children: number; max_log_entries: number }>(
-        'select max_task_children, max_log_entries from ripresa_v1.put_queue($1, $2::jsonb)', ['q', JSON.stringify(options)]);
+        'select max_task_children, max_log_entries from durabo_v1.put_queue($1, $2::jsonb)', ['q', JSON.stringify(options)]);
     // The default, then set, then another setting changed alone: it keeps its value.
     expect(await put({})).toEqual({ max_task_children: 10_000, max_log_entries: 100_000 });
     expect(await put({ max_log_entries: 3 })).toEqual({ max_task_children: 10_000, max_log_entries: 3 });
@@ -159,11 +159,11 @@ test.describe('the message log', () => {
     expect(await put({ max_log_entries: 10_000_000 })).toMatchObject({ max_log_entries: 10_000_000 });
     expect(await put({ max_log_entries: 3 })).toMatchObject({ max_log_entries: 3 });
     // put_queue's last column, and queue() returns what put_queue does.
-    const written = await e.query('select * from ripresa_v1.put_queue($1)', ['q']);
+    const written = await e.query('select * from durabo_v1.put_queue($1)', ['q']);
     expect(Object.keys(written[0] as object).slice(-3)).toEqual(['max_task_messages', 'max_task_children', 'max_log_entries']);
-    expect(await e.query('select * from ripresa_v1.queue($1)', ['q'])).toEqual(written);
+    expect(await e.query('select * from durabo_v1.queue($1)', ['q'])).toEqual(written);
     // Audited like put_queue's other settings.
-    const audited = await e.query<{ changes: unknown }>("select details -> 'changes' as changes from ripresa.audit where action = 'put_queue' order by seq");
+    const audited = await e.query<{ changes: unknown }>("select details -> 'changes' as changes from durabo.audit where action = 'put_queue' order by seq");
     expect(audited).toEqual([
       { changes: { max_log_entries: { from: 100_000, to: 3 } } },
       { changes: { max_task_children: { from: 10_000, to: 7 } } },
@@ -202,7 +202,7 @@ test.describe('the message log', () => {
     expect((await e.fail(c2, { type: 'Boom', message: 'boom' }, false)).status).toBe('failed');
     expect(await logRows(e, id)).toEqual({ entries: 2, logs: 1, counts: 1 });
 
-    expect((await e.one<{ s: string }>('select ripresa_v1.resume($1) as s', [id])).s).toBe('resumed');
+    expect((await e.one<{ s: string }>('select durabo_v1.resume($1) as s', [id])).s).toBe('resumed');
     const c3 = await e.claimOne();
     expect(await append(e, c3, 1, 'chat', ['after resume'])).toEqual({ status: 'stored', ...at(2, 1) });
     expect(await stored(e, id, 'chat')).toEqual([[0, 'turn 1'], [1, 'turn 2'], [2, 'after resume']]);

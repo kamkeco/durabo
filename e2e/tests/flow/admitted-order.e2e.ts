@@ -23,7 +23,7 @@ const BATCH = 100;
 const LIMIT = 100;
 
 const ENQUEUE = `select count(*)::int as n from generate_series(1, $3::int) as g,
-  lateral ripresa_v1.enqueue($1::text, 'job', to_jsonb(g), $2::jsonb) as x`;
+  lateral durabo_v1.enqueue($1::text, 'job', to_jsonb(g), $2::jsonb) as x`;
 
 const SHAPES = [
   { name: "a queue's own rate", settings: { rate_limit: LIMIT, rate_burst: LIMIT }, key: null, burst: LIMIT },
@@ -36,7 +36,7 @@ async function complete(e: Engine, claimed: Claimed[]): Promise<void> {
   if (claimed.length === 0) return;
   await e.query(
     `select count(*) from unnest($1::uuid[], $2::bigint[], $3::uuid[]) as c (id, epoch, token),
-       lateral ripresa_v1.complete(c.id, c.epoch, c.token, 'null'::jsonb) as s`,
+       lateral durabo_v1.complete(c.id, c.epoch, c.token, 'null'::jsonb) as s`,
     [claimed.map((r) => r.task_id), claimed.map((r) => r.epoch), claimed.map((r) => r.lease_token)]);
 }
 
@@ -56,7 +56,7 @@ test.describe('an admitted task keeps its place in claim order', () => {
         // What the limit admitted, before this step's claims: a bucket's rate_admitted tasks, a slot
         // limit's ready tasks it still holds a slot for (held_by kept).
         const admitted = (await e.query<{ id: string }>(
-          `select id::text from ripresa.tasks where queue = 'q' and state = 'ready' and (rate_admitted or held_by is not null)`,
+          `select id::text from durabo.tasks where queue = 'q' and state = 'ready' and (rate_admitted or held_by is not null)`,
         )).map((r) => r.id);
         let started = 0;
         for (let c = 0; c < CLAIMERS; c++) {
@@ -74,7 +74,7 @@ test.describe('an admitted task keeps its place in claim order', () => {
         perStep.push(started);
         if (admitted.length > 0) {
           const left = (await e.one<{ n: number }>(
-            `select count(*)::int as n from ripresa.tasks where id = any ($1::uuid[]) and state in ('ready', 'held')`,
+            `select count(*)::int as n from durabo.tasks where id = any ($1::uuid[]) and state in ('ready', 'held')`,
             [admitted])).n;
           if (left > 0) missed.push(`step ${step}: ${left} of ${admitted.length} admitted not started`);
         }
@@ -85,7 +85,7 @@ test.describe('an admitted task keeps its place in claim order', () => {
       expect(starts, 'starts over the steps').toBeGreaterThanOrEqual(Math.ceil(0.99 * STEPS * LIMIT));
       expect(starts, 'starts over the steps').toBeLessThanOrEqual(STEPS * LIMIT + s.burst);
       expect((await e.one<{ n: number }>(
-        "select count(*)::int as n from ripresa.tasks where queue = 'q' and state in ('ready', 'held')")).n,
+        "select count(*)::int as n from durabo.tasks where queue = 'q' and state in ('ready', 'held')")).n,
         'demand above the limit throughout').toBeGreaterThan(0);
     });
   }

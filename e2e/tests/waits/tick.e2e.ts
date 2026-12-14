@@ -31,7 +31,7 @@ const subxactsOf = (report: Report) =>
  */
 async function growDeferrals(e: Engine, ids: string): Promise<void> {
   await e.query(
-    `insert into ripresa.tick_deferrals (job, task_id, reason, until)
+    `insert into durabo.tick_deferrals (job, task_id, reason, until)
      select j.job, x.id, 'failed', $1::timestamptz + interval '1 hour' from (${ids}) as x(id), (values (10), (11)) as j(job)`,
     [T0],
   );
@@ -73,14 +73,14 @@ test.describe("tick's E06 jobs on the runner", () => {
     expect(t.report.cascade).toMatchObject({ cancel_requested: 1, cancelled: 1, errors: 0, quarantined: 0 });
     // The request is whole, so the CHECK holds: the cascade's time, read after its locks, and the
     // lease in force then.
-    expect(await e.one('select state, cancel_requested, cancel_requested_at, cancel_lease_ms from ripresa_test.tasks where id = $1', [running])).toEqual({
+    expect(await e.one('select state, cancel_requested, cancel_requested_at, cancel_lease_ms from durabo_test.tasks where id = $1', [running])).toEqual({
       state: 'running',
       cancel_requested: true,
       cancel_requested_at: at(1_000),
       cancel_lease_ms: 30_000,
     });
     // The waiting one is cancelled at once, its wait resolved as cancelled.
-    expect(await e.one('select state from ripresa_test.tasks where id = $1', [waiting])).toEqual({ state: 'cancelled' });
+    expect(await e.one('select state from durabo_test.tasks where id = $1', [waiting])).toEqual({ state: 'cancelled' });
     expect(await checkpointAt(e, waiting, 0)).toMatchObject({ value: { outcome: 'cancelled' } });
     // The running child hears of it at its next renewal; tick cancels it one lease after the
     // request, however far renewals moved the lease.
@@ -89,7 +89,7 @@ test.describe("tick's E06 jobs on the runner", () => {
     expect((await e.tick(60_000)).report.running).toMatchObject({ processed: 0 });
     await e.advance(1);
     expect((await e.tick(60_000)).report.running).toMatchObject({ cancelled: 1 });
-    expect(await e.one('select state from ripresa_test.tasks where id = $1', [running])).toEqual({ state: 'cancelled' });
+    expect(await e.one('select state from durabo_test.tasks where id = $1', [running])).toEqual({ state: 'cancelled' });
   });
 
   test('a job another caller holds is skipped, and its report still says when its work falls due', async ({ db, sessions }) => {
@@ -102,7 +102,7 @@ test.describe("tick's E06 jobs on the runner", () => {
     const p = await e.claimOne('q', { caps: [CAPS[0]] });
     const child = (await spawn(e, p, 0, 's', 'child', {})).child_id as string;
     expect((await waitTasks(e, p, 1, 'kids', [child], 'all', 0)).status).toBe('resolved');
-    const holder = await sessions.holding('holder', 'select ripresa.tick_lock(10), ripresa.tick_lock(11)');
+    const holder = await sessions.holding('holder', 'select durabo.tick_lock(10), durabo.tick_lock(11)');
     const t = await e.tick(60_000);
     expect(t.report.skipped).toEqual(['waits', 'cascade']);
     expect(t.report.waits).toEqual({ skipped: true, next_due_at: iso(5_000) });
@@ -130,7 +130,7 @@ test.describe("tick's E06 jobs on the runner", () => {
     await e.advance(2_000);
     // Another transaction holds the waiting task and the abandoned child's owner: both are passed
     // over and stay due.
-    const holder = await sessions.holding('holder', 'select 1 from ripresa.tasks where id = any ($1::uuid[]) for no key update', [
+    const holder = await sessions.holding('holder', 'select 1 from durabo.tasks where id = any ($1::uuid[]) for no key update', [
       [w.task_id, p.task_id],
     ]);
     const held = await e.tick(60_000);
@@ -141,13 +141,13 @@ test.describe("tick's E06 jobs on the runner", () => {
 
     // A timeout that can't be written, on a task that can't be quarantined either, and a queue entry
     // that can't be dequeued: each reported and set aside for a second, then for two.
-    await e.query("insert into ripresa.checkpoints (task_id, seq, kind, name, value, epoch, created_at) values ($1, 0, 'step', 'x', '{}', 1, now())", [
+    await e.query("insert into durabo.checkpoints (task_id, seq, kind, name, value, epoch, created_at) values ($1, 0, 'step', 'x', '{}', 1, now())", [
       w.task_id,
     ]);
     await db.query(`create function public.stuck() returns trigger language plpgsql as $$ begin raise exception 'injected fault'; end $$`);
-    await db.query(`create trigger stuck_quarantine before update on ripresa.tasks for each row
+    await db.query(`create trigger stuck_quarantine before update on durabo.tasks for each row
       when (old.id = '${w.task_id}' and new.state = 'quarantined') execute function public.stuck()`);
-    await db.query(`create trigger stuck_entry before delete on ripresa.cancel_queue for each row
+    await db.query(`create trigger stuck_entry before delete on durabo.cancel_queue for each row
       when (old.task_id = '${child}') execute function public.stuck()`);
     const set = await e.tick(60_000);
     expect(set.report.waits).toMatchObject({ errors: 1, deferred: 1, quarantined: 0, next_due_at: iso(3_000) });
@@ -167,7 +167,7 @@ test.describe("tick's E06 jobs on the runner", () => {
     // 1,000 scheduled tasks due, one in 50 of which can't be promoted: promote splits its batches
     // down to them, and spends its whole share.
     await e.query(
-      `insert into ripresa.tasks (id, queue, task, state, run_at, payload, max_attempts, retry, epoch, enqueued_at, root_id)
+      `insert into durabo.tasks (id, queue, task, state, run_at, payload, max_attempts, retry, epoch, enqueued_at, root_id)
        select x.id, 'q', 'job', 'scheduled', $1::timestamptz - interval '1 second', jsonb_build_object('bad', g % 50 = 0),
               5, '{"kind": "none"}', 0, $1::timestamptz, x.id
        from generate_series(1, 1000) as g, lateral (select ('00000000-0000-7000-0005-' || lpad(to_hex(g), 12, '0'))::uuid as id) as x`,
@@ -175,26 +175,26 @@ test.describe("tick's E06 jobs on the runner", () => {
     );
     await db.query(`create function public.bad_promote() returns trigger language plpgsql as $$
       begin raise exception 'injected promote fault'; end $$`);
-    await db.query(`create trigger bad_promote before update on ripresa.tasks for each row
+    await db.query(`create trigger bad_promote before update on durabo.tasks for each row
       when (old.state = 'scheduled' and new.state = 'ready' and (old.payload ->> 'bad')::boolean) execute function public.bad_promote()`);
     // 20 waits whose timeouts fail (their seq holds a checkpoint already), and a finished parent
     // with 200 open children.
     for (let i = 0; i < 20; i++) await e.enqueue('w', 'job', { i });
     for (const c of await e.claim('w', { limit: 20, leaseMs: 60_000 })) {
       expect((await receive(e, c, 0, 'r', 't', 1_000)).status).toBe('waiting');
-      await e.query("insert into ripresa.checkpoints (task_id, seq, kind, name, value, epoch, created_at) values ($1, 0, 'step', 'x', '{}', 1, now())", [c.task_id]);
+      await e.query("insert into durabo.checkpoints (task_id, seq, kind, name, value, epoch, created_at) values ($1, 0, 'step', 'x', '{}', 1, now())", [c.task_id]);
     }
     const parent = await e.enqueue('c', 'parent', {});
     await e.query(
-      `insert into ripresa.tasks (id, queue, task, state, run_at, payload, max_attempts, retry, epoch, enqueued_at, parent_id, root_id)
-       select ripresa.uuidv7(), 'c', 'child', 'ready', now(), '{}', 5, '{"kind": "none"}', 0, now(), $1, $1 from generate_series(1, 200)`,
+      `insert into durabo.tasks (id, queue, task, state, run_at, payload, max_attempts, retry, epoch, enqueued_at, parent_id, root_id)
+       select durabo.uuidv7(), 'c', 'child', 'ready', now(), '{}', 5, '{"kind": "none"}', 0, now(), $1, $1 from generate_series(1, 200)`,
       [parent],
     );
-    await e.query("update ripresa.tasks set state = 'succeeded', finished_at = $2, expire_at = $2::timestamptz + interval '7 days', cascade_pending = true where id = $1", [parent, T0]);
+    await e.query("update durabo.tasks set state = 'succeeded', finished_at = $2, expire_at = $2::timestamptz + interval '7 days', cascade_pending = true where id = $1", [parent, T0]);
     await e.advance(5_000);
 
     // Every job keeps a minimum share of 4 scopes for each job after it in tick's order.
-    const { jobs } = await e.one<{ jobs: string[] }>('select ripresa.tick_jobs() as jobs');
+    const { jobs } = await e.one<{ jobs: string[] }>('select durabo.tick_jobs() as jobs');
     const after = (job: string) => jobs.length - 1 - jobs.indexOf(job);
     const usedBefore = (report: Report, job: string) =>
       jobs.slice(0, jobs.indexOf(job)).reduce((n, name) => n + Number((report[name] as { subxacts?: number } | undefined)?.subxacts ?? 0), 0);
@@ -225,7 +225,7 @@ test.describe("tick's E06 jobs on the runner", () => {
         `select count(*) filter (where state = 'scheduled')::int as scheduled,
                 count(*) filter (where state = 'waiting')::int as waiting,
                 count(*) filter (where parent_id = $1 and state <> 'cancelled')::int as open
-         from ripresa_test.tasks`,
+         from durabo_test.tasks`,
         [parent],
       );
       if (left.scheduled + left.waiting + left.open === 0) break;
@@ -235,7 +235,7 @@ test.describe("tick's E06 jobs on the runner", () => {
         `select count(*) filter (where queue = 'q' and state = 'ready')::int as promoted,
                 count(*) filter (where queue = 'q' and state = 'quarantined')::int as bad,
                 count(*) filter (where queue = 'w' and state = 'quarantined')::int as timeouts
-         from ripresa_test.tasks`,
+         from durabo_test.tasks`,
       ),
     ).toEqual({ promoted: 980, bad: 20, timeouts: 20 });
   });
@@ -249,7 +249,7 @@ test.describe("tick's E06 jobs on the runner", () => {
       `select ${id(series, 'g')}, 'q', 'job', '${state}', $1::timestamptz, '{}'::jsonb, 5, '{"kind": "none"}'::jsonb, ${state === 'waiting' ? 1 : 0},
               $1::timestamptz, ${parent ?? 'null::uuid'}, coalesce(${parent ?? 'null::uuid'}, ${id(series, 'g')}) from generate_series(1, ${n}) as g`;
     await e.query(
-      `insert into ripresa.tasks (id, queue, task, state, run_at, payload, max_attempts, retry, epoch, enqueued_at, parent_id, root_id)
+      `insert into durabo.tasks (id, queue, task, state, run_at, payload, max_attempts, retry, epoch, enqueued_at, parent_id, root_id)
        ${task(11, 'ready', null, 10_000)}
        union all ${task(12, 'waiting', null, 100)}
        union all ${task(13, 'ready', null, 51)}
@@ -259,19 +259,19 @@ test.describe("tick's E06 jobs on the runner", () => {
     // 100 due waits; a finished parent (the first of series 13) whose 50 children of series 14 the
     // cascade cancels; 50 abandoned rows, two children each; 100 queue entries.
     await e.query(
-      `insert into ripresa.waits (task_id, seq, kind, name, epoch, topic, deadline_at, created_at)
+      `insert into durabo.waits (task_id, seq, kind, name, epoch, topic, deadline_at, created_at)
        select ${id(12, 'g')}, 0, 'receive', 'r', 1, 't', $1::timestamptz - interval '1 second', $1::timestamptz from generate_series(1, 100) as g`,
       [T0],
     );
-    await e.query(`update ripresa.tasks set state = 'succeeded', finished_at = $2, expire_at = $2::timestamptz + interval '7 days', cascade_pending = true
+    await e.query(`update durabo.tasks set state = 'succeeded', finished_at = $2, expire_at = $2::timestamptz + interval '7 days', cascade_pending = true
                    where id = ${id(13, '$1::int')}`, [1, T0]);
     await e.query(
-      `insert into ripresa.abandoned (id, owner_id, children, queued_at)
+      `insert into durabo.abandoned (id, owner_id, children, queued_at)
        select ${id(15, 'g')}, ${id(13, 'g + 1')}, array[${id(14, 'g + 1 + 51')}, ${id(14, 'g + 1 + 102')}], $1::timestamptz from generate_series(1, 50) as g`,
       [T0],
     );
     await e.query(
-      `insert into ripresa.cancel_queue (task_id, reason, owner_id, queued_at)
+      `insert into durabo.cancel_queue (task_id, reason, owner_id, queued_at)
        select ${id(14, 'g + 153')}, 'abandoned', ${id(13, '((g + 152) % 51) + 1')}, $1::timestamptz from generate_series(1, 100) as g`,
       [T0],
     );
@@ -279,7 +279,7 @@ test.describe("tick's E06 jobs on the runner", () => {
     // resolves the wait, recording both, in the trigger of the cascade's statement.
     const [waiter, done, last] = [id(16, '1'), id(16, '2'), id(16, '3')];
     await e.query(
-      `insert into ripresa.tasks (id, queue, task, state, run_at, payload, max_attempts, retry, epoch, enqueued_at, parent_id, root_id, finished_at, expire_at, result)
+      `insert into durabo.tasks (id, queue, task, state, run_at, payload, max_attempts, retry, epoch, enqueued_at, parent_id, root_id, finished_at, expire_at, result)
        values (${waiter}, 'q', 'job', 'waiting', $1::timestamptz, '{}', 5, '{"kind": "none"}', 1, $1::timestamptz, null, ${waiter}, null, null, null),
               (${done}, 'q', 'job', 'succeeded', $1::timestamptz, '{}', 5, '{"kind": "none"}', 1, $1::timestamptz, ${waiter}, ${waiter}, $1::timestamptz,
                $1::timestamptz + interval '7 days', '1'),
@@ -287,36 +287,36 @@ test.describe("tick's E06 jobs on the runner", () => {
       [T0],
     );
     await e.query(
-      `insert into ripresa.waits (task_id, seq, kind, name, epoch, children, mode, created_at)
+      `insert into durabo.waits (task_id, seq, kind, name, epoch, children, mode, created_at)
        values (${waiter}, 0, 'wait', 'w', 1, array[${done}, ${last}], 'all', $1::timestamptz)`,
       [T0],
     );
-    await e.query(`insert into ripresa.cancel_queue (task_id, reason, owner_id, queued_at) values (${last}, 'abandoned', ${waiter}, $1::timestamptz)`, [T0]);
+    await e.query(`insert into durabo.cancel_queue (task_id, reason, owner_id, queued_at) values (${last}, 'abandoned', ${waiter}, $1::timestamptz)`, [T0]);
     await growDeferrals(e, `select ${id(11, 'g')} from generate_series(1, 1500) as g`);
     // And work each job set aside earlier, due again, so each starts with a batch of its deferred
     // rows: ten of the due waits; for the cascade, five queue entries, a child of the finished
     // parent, the finished parent itself and an owner of an abandoned row.
     await e.query(
-      `insert into ripresa.tick_deferrals (job, task_id, reason, until)
+      `insert into durabo.tick_deferrals (job, task_id, reason, until)
        select 10, ${id(12, 'g')}, 'failed', $1::timestamptz - interval '1 second' from generate_series(1, 10) as g
        union all select 11, ${id(14, 'g')}, 'failed', $1::timestamptz - interval '1 second' from generate_series(154, 158) as g
        union all select 11, ${id(14, '52')}, 'quarantined', $1::timestamptz - interval '1 second'
        union all select 11, ${id(13, 'g')}, 'failed', $1::timestamptz - interval '1 second' from generate_series(1, 2) as g`,
       [T0],
     );
-    await e.query('vacuum analyze ripresa.tasks, ripresa.waits, ripresa.abandoned, ripresa.cancel_queue, ripresa.tick_deferrals');
+    await e.query('vacuum analyze durabo.tasks, durabo.waits, durabo.abandoned, durabo.cancel_queue, durabo.tick_deferrals');
     const s = await db.session();
-    await s.query(`set ripresa.fake_now = '${T0}'`);
-    const plans = await statementPlans(s, 'select * from ripresa_v1.tick(null, 60000)');
+    await s.query(`set durabo.fake_now = '${T0}'`);
+    const plans = await statementPlans(s, 'select * from durabo_v1.tick(null, 60000)');
     // The jobs' statements ran: timeouts, cancellations, expansions, dequeues, and each job's batch
     // of deferred rows.
     const texts = plans.map((p) => p.query.replace(/\s+/g, ' '));
     for (const what of [
-      'delete from ripresa.waits as w',
+      'delete from durabo.waits as w',
       "state = 'cancelled', finished_at = p_now",
-      'insert into ripresa.cancel_queue',
-      'delete from ripresa.cancel_queue',
-      'insert into ripresa.wait_results',
+      'insert into durabo.cancel_queue',
+      'delete from durabo.cancel_queue',
+      'insert into durabo.wait_results',
       'coalesce(w.deadline_at, p_now)',
     ]) {
       expect({ what, ran: texts.some((q) => q.includes(what)) }).toEqual({ what, ran: true });
@@ -332,21 +332,21 @@ test.describe("tick's E06 jobs on the runner", () => {
     const id = (g: string) => `('00000000-0000-7000-0017-' || lpad(to_hex(${g}), 12, '0'))::uuid`;
     await e.query(
       `with t as (
-         insert into ripresa.tasks (id, queue, task, state, run_at, payload, max_attempts, retry, epoch, enqueued_at, root_id)
+         insert into durabo.tasks (id, queue, task, state, run_at, payload, max_attempts, retry, epoch, enqueued_at, root_id)
          select ${id('g')}, 'q', 'job', case when g <= 2000 then 'waiting' else 'ready' end, $1::timestamptz, '{}', 5, '{"kind": "none"}',
                 case when g <= 2000 then 1 else 0 end, $1::timestamptz, ${id('g')}
          from generate_series(1, 10000) as g
          returning id, state)
-       insert into ripresa.waits (task_id, seq, kind, name, epoch, topic, deadline_at, created_at)
+       insert into durabo.waits (task_id, seq, kind, name, epoch, topic, deadline_at, created_at)
        select t.id, 0, 'receive', 'r', 1, 't', $1::timestamptz - interval '1 second', $1::timestamptz from t where t.state = 'waiting'`,
       [T0],
     );
     await growDeferrals(e, `select ${id('g')} from generate_series(5001, 6500) as g`);
-    await e.query('vacuum analyze ripresa.tasks, ripresa.waits, ripresa.tick_deferrals');
+    await e.query('vacuum analyze durabo.tasks, durabo.waits, durabo.tick_deferrals');
     const s = await db.session();
-    await s.query(`set ripresa.fake_now = '${T0}'`);
-    const plans = await statementPlans(s, 'select * from ripresa_v1.tick(null, 60000)');
-    expect(plans.some((p) => p.query.includes('delete from ripresa.waits as w'))).toBe(true);
+    await s.query(`set durabo.fake_now = '${T0}'`);
+    const plans = await statementPlans(s, 'select * from durabo_v1.tick(null, 60000)');
+    expect(plans.some((p) => p.query.includes('delete from durabo.waits as w'))).toBe(true);
     // Each batch's timeouts read their own waits: the deadline is checked on the wait, not by
     // reading waits_deadline up to now, which holds every due wait.
     expect(planProblems(plans)).toEqual([]);
@@ -362,19 +362,19 @@ test.describe("tick's E06 jobs on the runner", () => {
     // 10,000 other tasks, and a finished root with 300 children of three children each: the cascade
     // cancels the children from tasks_cascade, then follows them as its frontier to the 900.
     await e.query(
-      `insert into ripresa.tasks (id, queue, task, state, run_at, payload, max_attempts, retry, epoch, enqueued_at, parent_id, root_id, cascade_pending)
+      `insert into durabo.tasks (id, queue, task, state, run_at, payload, max_attempts, retry, epoch, enqueued_at, parent_id, root_id, cascade_pending)
        ${task(21, null, false, 10_000)}
        union all ${task(22, null, true, 1)}
        union all ${task(23, id(22, '1'), true, 300)}
        union all ${task(24, id(23, '((g - 1) % 300) + 1'), false, 900)}`,
       [T0],
     );
-    await e.query(`update ripresa.tasks set state = 'succeeded', finished_at = $1, expire_at = $1::timestamptz + interval '7 days' where id = ${id(22, '1')}`, [T0]);
+    await e.query(`update durabo.tasks set state = 'succeeded', finished_at = $1, expire_at = $1::timestamptz + interval '7 days' where id = ${id(22, '1')}`, [T0]);
     await growDeferrals(e, `select ${id(21, 'g')} from generate_series(1, 1500) as g`);
-    await e.query('vacuum analyze ripresa.tasks, ripresa.tick_deferrals');
+    await e.query('vacuum analyze durabo.tasks, durabo.tick_deferrals');
     const s = await db.session();
-    await s.query(`set ripresa.fake_now = '${T0}'`);
-    const plans = await statementPlans(s, 'select * from ripresa_v1.tick(null, 60000)');
+    await s.query(`set durabo.fake_now = '${T0}'`);
+    const plans = await statementPlans(s, 'select * from durabo_v1.tick(null, 60000)');
     // The frontier was followed, and every parent's flag cleared.
     expect(plans.some((p) => p.query.includes("'parent_finished'") && p.query.includes('p_parents'))).toBe(true);
     expect(plans.some((p) => p.query.includes('set cascade_pending = false'))).toBe(true);
@@ -394,7 +394,7 @@ test.describe("tick's E06 jobs on the runner", () => {
     // N + 1 owners, each with a child queued for cancellation and a child an abandoned row names;
     // the last owner's sort last, in cancel_queue's order and in abandoned's.
     await e.query(
-      `insert into ripresa.tasks (id, queue, task, state, run_at, payload, max_attempts, retry, epoch, enqueued_at, parent_id, root_id)
+      `insert into durabo.tasks (id, queue, task, state, run_at, payload, max_attempts, retry, epoch, enqueued_at, parent_id, root_id)
        select ${id(6, 'g')}, 'q', 'parent', 'ready', $1::timestamptz, '{}'::jsonb, 5, '{"kind": "none"}'::jsonb, 0, $1::timestamptz, null::uuid, ${id(6, 'g')} from generate_series(1, $2::int + 1) as g
        union all
        select ${id(7, 'g')}, 'q', 'child', 'ready', $1::timestamptz, '{}'::jsonb, 5, '{"kind": "none"}'::jsonb, 0, $1::timestamptz, ${id(6, 'g')}, ${id(6, 'g')} from generate_series(1, $2::int + 1) as g
@@ -403,36 +403,36 @@ test.describe("tick's E06 jobs on the runner", () => {
       [T0, N],
     );
     await e.query(
-      `insert into ripresa.cancel_queue (task_id, reason, owner_id, queued_at)
+      `insert into durabo.cancel_queue (task_id, reason, owner_id, queued_at)
        select ${id(7, 'g')}, 'abandoned', ${id(6, 'g')}, $1::timestamptz from generate_series(1, $2::int + 1) as g`,
       [T0, N],
     );
     await e.query(
-      `insert into ripresa.abandoned (id, owner_id, children, queued_at)
+      `insert into durabo.abandoned (id, owner_id, children, queued_at)
        select ${id(9, 'g')}, ${id(6, 'g')}, array[${id(8, 'g')}], $1::timestamptz + g * interval '1 millisecond' from generate_series(1, $2::int + 1) as g`,
       [T0, N],
     );
     // And 10,000 waits due tomorrow, which the waits job answers from its index's head.
     await e.query(
       `with t as (
-         insert into ripresa.tasks (id, queue, task, state, run_at, payload, max_attempts, retry, epoch, enqueued_at, root_id)
+         insert into durabo.tasks (id, queue, task, state, run_at, payload, max_attempts, retry, epoch, enqueued_at, root_id)
          select ${id(10, 'g')}, 'q', 'job', 'waiting', $1::timestamptz, '{}', 5, '{"kind": "none"}', 1, $1::timestamptz, ${id(10, 'g')} from generate_series(1, 10000) as g
          returning id)
-       insert into ripresa.waits (task_id, seq, kind, name, epoch, topic, deadline_at, created_at)
+       insert into durabo.waits (task_id, seq, kind, name, epoch, topic, deadline_at, created_at)
        select t.id, 0, 'receive', 'r', 1, 'never', $1::timestamptz + interval '1 day', $1::timestamptz from t`,
       [T0],
     );
-    await e.query('analyze ripresa.tasks, ripresa.cancel_queue, ripresa.abandoned, ripresa.waits');
+    await e.query('analyze durabo.tasks, durabo.cancel_queue, durabo.abandoned, durabo.waits');
     const owners = (await e.query<{ id: string }>(`select ${id(6, 'g')} as id from generate_series(1, $1::int) as g`, [N])).map((r) => r.id);
     const lastQueued = (await e.one<{ id: string }>(`select ${id(7, '$1::int')} as id`, [N + 1])).id;
     const lastAbandoned = (await e.one<{ id: string }>(`select ${id(8, '$1::int')} as id`, [N + 1])).id;
     // Another transaction holds the first N owners: their entries and abandoned rows are passed over.
-    const holder = await sessions.holding('holder', 'select 1 from ripresa.tasks where id = any ($1::uuid[]) for no key update', [owners]);
+    const holder = await sessions.holding('holder', 'select 1 from durabo.tasks where id = any ($1::uuid[]) for no key update', [owners]);
 
     // A tick that examines every one of them reads at most a window of each per statement.
     const s = await db.session();
-    await s.query(`set ripresa.fake_now = '${T0}'`);
-    expect(planProblems(await statementPlans(s, 'select * from ripresa_v1.tick(null, 60000)'))).toEqual([]);
+    await s.query(`set durabo.fake_now = '${T0}'`);
+    expect(planProblems(await statementPlans(s, 'select * from durabo_v1.tick(null, 60000)'))).toEqual([]);
 
     // Ticks that run one batch each still get to the end, past what's held: the cursor resumes.
     let ticks = 0;
@@ -441,14 +441,14 @@ test.describe("tick's E06 jobs on the runner", () => {
       const t = await e.tick(1);
       ticks++;
       expect(t.report.cascade).toMatchObject({ errors: 0, quarantined: 0 });
-      const done = await e.one<{ n: number }>("select count(*)::int as n from ripresa_test.tasks where id = any ($1::uuid[]) and state = 'cancelled'", [
+      const done = await e.one<{ n: number }>("select count(*)::int as n from durabo_test.tasks where id = any ($1::uuid[]) and state = 'cancelled'", [
         [lastQueued, lastAbandoned],
       ]);
       if (done.n === 2) break;
     }
     // The held work stays: nothing waited for it, nothing failed on it, and it's still due.
-    expect(await e.one('select count(*)::int as n from ripresa.cancel_queue')).toEqual({ n: N });
-    expect(await e.one('select count(*)::int as n from ripresa.abandoned')).toEqual({ n: N });
+    expect(await e.one('select count(*)::int as n from durabo.cancel_queue')).toEqual({ n: N });
+    expect(await e.one('select count(*)::int as n from durabo.abandoned')).toEqual({ n: N });
     expect((await e.tick(1)).next_due_at).toEqual(at(0));
     await holder.rollback();
   });

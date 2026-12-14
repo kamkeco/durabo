@@ -15,7 +15,7 @@ function txCheckpoint(e: Engine, l: Lease, seq: number, name: string, value: unk
   const params: unknown[] = [l.task_id, l.epoch, l.lease_token, seq, name, JSON.stringify(value)];
   const id = xact === 'current' ? 'pg_current_xact_id()' : '$7::xid8';
   return e.one<{ status: string; value: unknown }>(
-    `select * from ripresa_v1.transaction_checkpoint($1, $2, $3, $4, $5, $6, ${id})`,
+    `select * from durabo_v1.transaction_checkpoint($1, $2, $3, $4, $5, $6, ${id})`,
     xact === 'current' ? params : [...params, xact],
   );
 }
@@ -84,7 +84,7 @@ test.describe('E08 SQL: transaction_checkpoint', () => {
     const c = await e.claimOne('q', { leaseMs: 1_000 });
     const holder = await db.session();
     await holder.query('begin');
-    await holder.query('select 1 from ripresa.tasks where id = $1 for update', [id]);
+    await holder.query('select 1 from durabo.tasks where id = $1 for update', [id]);
     const pid = await e.pid();
     await e.query('begin');
     const pending = txCheckpoint(e, c, 0, 'debit', { ok: 1 });
@@ -140,7 +140,7 @@ test.describe('E08 SQL: transaction_checkpoint', () => {
     const c = await e.claimOne();
     const holder = await db.session();
     await holder.query('begin');
-    await holder.query('select 1 from ripresa.tasks where id = $1 for update', [id]);
+    await holder.query('select 1 from durabo.tasks where id = $1 for update', [id]);
     const cases: [Lease, number, string, unknown, RegExp][] = [
       [c, 0, 'debit', { ok: 1, error: { type: 'E', message: 'm' } }, /^value: must be \{"ok": <value>\} or \{"error": <error object>\}/],
       [c, 0, 'debit', [1], /^value: must be/],
@@ -166,7 +166,7 @@ test.describe('E08 SQL: transaction_checkpoint', () => {
     const id = await e.enqueue('q', 'job', {});
     const c = await e.claimOne();
     await e.query(
-      "insert into ripresa.checkpoints (task_id, seq, kind, name, value, epoch, created_at) values ($1, 0, 'transaction', 'debit', '{\"done\": true}', 1, $2)",
+      "insert into durabo.checkpoints (task_id, seq, kind, name, value, epoch, created_at) values ($1, 0, 'transaction', 'debit', '{\"done\": true}', 1, $2)",
       [id, e.now],
     );
     expect(await txCheckpoint(e, c, 0, 'debit', { ok: 1 })).toEqual({
@@ -181,15 +181,15 @@ test.describe('E08 SQL: transaction_checkpoint', () => {
 });
 
 test.describe('E08 SQL: engine_database', () => {
-  test('one id on every connection to the database, another on another Ripresa database, and no function where Ripresa is not installed', { timeout: 60_000 }, async ({ db }) => {
-    const mine = await db.one<{ id: string; database: string }>('select * from ripresa_v1.engine_database()');
+  test('one id on every connection to the database, another on another Durabo database, and no function where Durabo is not installed', { timeout: 60_000 }, async ({ db }) => {
+    const mine = await db.one<{ id: string; database: string }>('select * from durabo_v1.engine_database()');
     expect(mine.database).toBe(db.name);
     expect(mine.id).toMatch(/^\d+\/\d+\/\d{4}-\d\d-\d\dT/);
     const session = await db.session();
-    expect((await session.query('select * from ripresa_v1.engine_database()')).rows).toEqual([mine]);
+    expect((await session.query('select * from durabo_v1.engine_database()')).rows).toEqual([mine]);
     const other = await createTestDb();
     try {
-      const theirs = await other.one<{ id: string; database: string }>('select * from ripresa_v1.engine_database()');
+      const theirs = await other.one<{ id: string; database: string }>('select * from durabo_v1.engine_database()');
       expect(theirs.database).toBe(other.name);
       expect(theirs.id).not.toBe(mine.id);
     } finally {
@@ -198,7 +198,7 @@ test.describe('E08 SQL: engine_database', () => {
     const plain = new pg.Client({ connectionString: urlFor('postgres') });
     await plain.connect();
     try {
-      expect((await sqlError(plain.query('select * from ripresa_v1.engine_database()')))?.code).toBe('3F000');
+      expect((await sqlError(plain.query('select * from durabo_v1.engine_database()')))?.code).toBe('3F000');
     } finally {
       await plain.end();
     }

@@ -1,5 +1,5 @@
 // E17's migration client in the Python SDK (core contract, "Upgrades and history (E17)", the loop):
-// ripresa.migrate() and python -m ripresa migrate, driven by e2e/workers/python/migrator.py, over the
+// durabo.migrate() and python -m durabo migrate, driven by e2e/workers/python/migrator.py, over the
 // migration tests' bundles (e2e/tests/migrations/helpers.ts). The engine plans and records every step;
 // these tests hold the client to the loop: calls 1 to 7 and every status, migrate_begin first in each
 // step's transaction, a write-blocking step's statement, report and COMMIT in one message, every
@@ -26,9 +26,9 @@ type Out = Record<string, unknown> & { ran?: { version: number; step: number; ki
 
 const BUILD: Step = {
   kind: 'nontx',
-  statement: 'create index concurrently e17_py_probe on ripresa.tasks (queue, id)',
-  verify: { index_valid: 'ripresa.e17_py_probe' },
-  cleanup: 'drop index concurrently if exists ripresa.e17_py_probe',
+  statement: 'create index concurrently e17_py_probe on durabo.tasks (queue, id)',
+  verify: { index_valid: 'durabo.e17_py_probe' },
+  cleanup: 'drop index concurrently if exists durabo.e17_py_probe',
   cleanup_effect: 'undoes',
   locks: 'ShareUpdateExclusiveLock',
   lock_budget_ms: 0,
@@ -46,7 +46,7 @@ function urlWith(base: string, application: string): string {
 }
 
 async function migrator(python: PythonScripts, url: string, args: string[], timeoutMs = 150_000): Promise<{ code: number | null; out: Out; log: string }> {
-  const run = await python.run('migrator.py', args, { env: { RIPRESA_DSN: url }, timeoutMs });
+  const run = await python.run('migrator.py', args, { env: { DURABO_DSN: url }, timeoutMs });
   return { code: run.code, out: last(run.stdout), log: run.process.output() };
 }
 
@@ -55,8 +55,8 @@ const ran = (out: Out): string[] => (out.ran ?? []).map((r) => `${r.version}.${r
 async function lockIsFree(db: TestDb): Promise<void> {
   const session = await db.session();
   try {
-    expect((await session.query('select status from ripresa.migrate_lock()')).rows).toEqual([{ status: 'acquired' }]);
-    await session.query('select ripresa.migrate_unlock()');
+    expect((await session.query('select status from durabo.migrate_lock()')).rows).toEqual([{ status: 'acquired' }]);
+    await session.query('select durabo.migrate_unlock()');
   } finally {
     await session.end();
   }
@@ -92,7 +92,7 @@ test.describe('python sdk: migrate (E17)', () => {
         const client = new pg.Client({ connectionString: url });
         await client.connect();
         try {
-          const rows = await client.query('select version, recorded_by, applied_at is not null as applied from ripresa.migrations order by version');
+          const rows = await client.query('select version, recorded_by, applied_at is not null as applied from durabo.migrations order by version');
           expect(rows.rows).toEqual([{ version: 1, recorded_by: 'install', applied: true }, { version: 2, recorded_by: 'load', applied: true }]);
         } finally {
           await client.end();
@@ -106,30 +106,30 @@ test.describe('python sdk: migrate (E17)', () => {
   });
 
   test('an upgrade over a bundle with every step kind: the write-blocking step goes as one message with its report and COMMIT, on the session that holds the lock, and backs off from its lock timeout', { timeout: 180_000 }, async ({ db, python }) => {
-    await db.query("select ripresa_v1.put_queue('e17')");
-    await db.query("select ripresa_v1.enqueue('e17', 'job', '{}') from generate_series(1, 1200)");
+    await db.query("select durabo_v1.put_queue('e17')");
+    await db.query("select durabo_v1.enqueue('e17', 'job', '{}') from generate_series(1, 1200)");
     const file = bundleFile(await bundleWith(db, [{ name: 'demo', steps: DEMO }]));
     const holder = await db.session();
     try {
       await holder.query('begin');
-      await holder.query('select 1 from ripresa.tasks limit 1'); // AccessShareLock: the ALTER waits on it
+      await holder.query('select 1 from durabo.tasks limit 1'); // AccessShareLock: the ALTER waits on it
       const application = uniqueApplicationName('py-e17-demo');
-      const proc = await python.spawn('migrator.py', ['--options', JSON.stringify({ bundle: file.path })], { env: { RIPRESA_DSN: urlWith(db.directUrl, application) } });
-      const pid = await waitingOn(db, application, 'alter table ripresa.tasks add column e17_bucket');
+      const proc = await python.spawn('migrator.py', ['--options', JSON.stringify({ bundle: file.path })], { env: { DURABO_DSN: urlWith(db.directUrl, application) } });
+      const pid = await waitingOn(db, application, 'alter table durabo.tasks add column e17_bucket');
       const [activity] = await db.query<{ query: string }>('select query from pg_stat_activity where pid = $1', [pid]);
-      expect(activity?.query).toBe(`${String(DEMO[0]?.statement)}\n;\nselect ripresa.migrate_done(2, 1);\ncommit`);
-      expect(await db.query("select 1 from pg_locks where locktype = 'advisory' and classid = 1380536402 and objid = 70 and granted and pid = $1", [pid])).toHaveLength(1);
+      expect(activity?.query).toBe(`${String(DEMO[0]?.statement)}\n;\nselect durabo.migrate_done(2, 1);\ncommit`);
+      expect(await db.query("select 1 from pg_locks where locktype = 'advisory' and classid = 1146442305 and objid = 70 and granted and pid = $1", [pid])).toHaveLength(1);
       // Its lock_timeout (300 ms) ends the statement: 55P03, recorded; the client backs off and tries again.
-      await expect.poll(async () => (await db.query<{ e: string | null }>('select last_error as e from ripresa.migration_steps where version = 2 and step = 1'))[0]?.e ?? '', { timeout: 30_000 }).toMatch(/^55P03: /);
+      await expect.poll(async () => (await db.query<{ e: string | null }>('select last_error as e from durabo.migration_steps where version = 2 and step = 1'))[0]?.e ?? '', { timeout: 30_000 }).toMatch(/^55P03: /);
       await holder.query('rollback');
       const exit = await proc.waitForExit({ timeoutMs: 120_000 });
       expect(exit.code, proc.output()).toBe(0);
       const out = last(proc.output('out'));
       expect(ran(out)).toEqual(['2.1 tx run done', '2.2 nontx run done', '2.3 batch run again', '2.3 batch run again', '2.3 batch run again', '2.3 batch run done', '2.4 check run done', '2.5 tx run done', '2.6 tx run applied']);
       expect(out).toMatchObject({ schema_version: 2, migrations: [{ version: 1, status: 'installed' }, { version: 2, status: 'registered' }] });
-      expect(await indexState(db, 'ripresa.e17_tasks_bucket')).toBe('valid');
-      expect(await db.one('select count(*)::int as n from ripresa.tasks where e17_bucket is distinct from 0')).toEqual({ n: 0 });
-      expect(await db.one('select * from ripresa_v1.protocol_range()')).toEqual({ min: 1, max: 2 });
+      expect(await indexState(db, 'durabo.e17_tasks_bucket')).toBe('valid');
+      expect(await db.one('select count(*)::int as n from durabo.tasks where e17_bucket is distinct from 0')).toEqual({ n: 0 });
+      expect(await db.one('select * from durabo_v1.protocol_range()')).toEqual({ min: 1, max: 2 });
     } finally {
       await holder.end().catch(() => {});
       file.cleanup();
@@ -137,29 +137,29 @@ test.describe('python sdk: migrate (E17)', () => {
   });
 
   test('a client killed while its nontx step waits is resumed by the next run: the cleanup, then the statement', { timeout: 180_000 }, async ({ db, python }) => {
-    await db.query("select ripresa_v1.put_queue('e17')");
-    await db.query("select ripresa_v1.enqueue('e17', 'job', '{}') from generate_series(1, 50)");
+    await db.query("select durabo_v1.put_queue('e17')");
+    await db.query("select durabo_v1.enqueue('e17', 'job', '{}') from generate_series(1, 50)");
     const file = bundleFile(await bundleWith(db, [{ name: 'probe index', steps: [BUILD, FINISH] }]));
     const old = await db.session();
     try {
       await old.query('begin isolation level repeatable read');
       await old.query('select 1'); // an old snapshot: CREATE INDEX CONCURRENTLY waits for it
       const application = uniqueApplicationName('py-e17-kill');
-      const proc = await python.spawn('migrator.py', ['--cli', 'migrate', '--json', '--bundle', file.path], { env: { RIPRESA_DSN: urlWith(db.directUrl, application) } });
+      const proc = await python.spawn('migrator.py', ['--cli', 'migrate', '--json', '--bundle', file.path], { env: { DURABO_DSN: urlWith(db.directUrl, application) } });
       const build = await waitingOn(db, application, 'create index concurrently');
-      expect(await db.query("select 1 from pg_locks where locktype = 'advisory' and classid = 1380536402 and objid = 70 and granted and pid = $1", [build])).toHaveLength(1);
+      expect(await db.query("select 1 from pg_locks where locktype = 'advisory' and classid = 1146442305 and objid = 70 and granted and pid = $1", [build])).toHaveLength(1);
       proc.signal('SIGKILL');
       await proc.waitForExit();
       await gone(db, build); // client_connection_check_interval: the server ends the statement of a client gone
       await old.query('rollback');
-      expect(await indexState(db, 'ripresa.e17_py_probe')).toBe('invalid');
+      expect(await indexState(db, 'durabo.e17_py_probe')).toBe('invalid');
       expect((await steps(db, 2)).map((s) => ({ step: s.step, started: s.started, done: s.done }))).toEqual([
         { step: 1, started: true, done: false },
         { step: 2, started: false, done: false },
       ]);
       const again = await migrator(python, db.directUrl, ['--options', JSON.stringify({ bundle: file.path })]);
       expect(ran(again.out)).toEqual(['2.1 nontx cleanup undone', '2.1 nontx run done', '2.2 tx run applied']);
-      expect(await indexState(db, 'ripresa.e17_py_probe')).toBe('valid');
+      expect(await indexState(db, 'durabo.e17_py_probe')).toBe('valid');
     } finally {
       await old.end().catch(() => {});
       file.cleanup();
@@ -171,7 +171,7 @@ test.describe('python sdk: migrate (E17)', () => {
     const stuck = await db.session();
     try {
       const { pid } = (await stuck.query<{ pid: number }>('select pg_backend_pid() as pid')).rows[0]!;
-      expect((await stuck.query('select status from ripresa.migrate_lock()')).rows).toEqual([{ status: 'acquired' }]);
+      expect((await stuck.query('select status from durabo.migrate_lock()')).rows).toEqual([{ status: 'acquired' }]);
       const held = await migrator(python, db.directUrl, ['--options', JSON.stringify({ bundle: file.path, lock_wait: 1.5 })]);
       expect(held.code).toBe(1);
       expect(held.out).toMatchObject({ error: 'MigrationLockHeld', sqlstate: '55P03', call: 'migrate_lock', pid });
@@ -192,7 +192,7 @@ test.describe('python sdk: migrate (E17)', () => {
       await scratch.install();
       const admin = await scratch.session();
       const migration = { version: 2, name: 'noop', steps: [FINISH] };
-      const sum = (await admin.query<{ sum: string }>('select ripresa.migration_checksum($1::jsonb) as sum', [JSON.stringify(migration)])).rows[0]!.sum;
+      const sum = (await admin.query<{ sum: string }>('select durabo.migration_checksum($1::jsonb) as sum', [JSON.stringify(migration)])).rows[0]!.sum;
       const bundle: Bundle = releaseBundle();
       bundle.migrations.push({ ...migration, checksum: sum });
       const file = bundleFile(bundle);
@@ -205,7 +205,7 @@ test.describe('python sdk: migrate (E17)', () => {
           try {
             await stuck.query("select set_config('role', $1, false)", [scratch.owner]);
             const { pid } = (await stuck.query<{ pid: number }>('select pg_backend_pid() as pid')).rows[0]!;
-            expect((await stuck.query('select status from ripresa.migrate_lock()')).rows).toEqual([{ status: 'acquired' }]);
+            expect((await stuck.query('select status from durabo.migrate_lock()')).rows).toEqual([{ status: 'acquired' }]);
             const options = { bundle: file.path, role: scratch.owner, takeover: true };
             const other = await migrator(python, scratch.directUrl, ['--options', JSON.stringify({ ...options, lock_wait: 1.5 })]);
             expect(other.out).toMatchObject({ error: 'MigrationLockHeld', sqlstate: '55P03', pid });
@@ -237,7 +237,7 @@ test.describe('python sdk: migrate (E17)', () => {
       await scratch.install();
       const admin = await scratch.session();
       const migration = { version: 2, name: 'noop', steps: [FINISH] };
-      const sum = (await admin.query<{ sum: string }>('select ripresa.migration_checksum($1::jsonb) as sum', [JSON.stringify(migration)])).rows[0]!.sum;
+      const sum = (await admin.query<{ sum: string }>('select durabo.migration_checksum($1::jsonb) as sum', [JSON.stringify(migration)])).rows[0]!.sum;
       const bundle: Bundle = releaseBundle();
       bundle.migrations.push({ ...migration, checksum: sum });
       const file = bundleFile(bundle);
@@ -251,7 +251,7 @@ test.describe('python sdk: migrate (E17)', () => {
           try {
             await stuck.query("select set_config('role', $1, false)", [scratch.owner]);
             const { pid } = (await stuck.query<{ pid: number }>('select pg_backend_pid() as pid')).rows[0]!;
-            expect((await stuck.query('select status from ripresa.migrate_lock()')).rows).toEqual([{ status: 'acquired' }]);
+            expect((await stuck.query('select status from durabo.migrate_lock()')).rows).toEqual([{ status: 'acquired' }]);
             await stuck.query('reset role');
             // Stuck for 10 s: long enough that the migrator, a process still to start, meets it stuck under load.
             const copying = stuck.query("copy (select 1) to program 'trap '''' TERM; sleep 10'").catch(() => {});
@@ -268,7 +268,7 @@ test.describe('python sdk: migrate (E17)', () => {
             // The signal was sent: the session ends once its program does, and nobody took the lock.
             await copying;
             await expect.poll(async () => (await admin.query('select 1 from pg_stat_activity where pid = $1', [pid])).rows.length, { timeout: 10_000 }).toBe(0);
-            expect((await admin.query('select version from ripresa.migrations order by version')).rows).toEqual([{ version: 1 }]);
+            expect((await admin.query('select version from durabo.migrations order by version')).rows).toEqual([{ version: 1 }]);
           } finally {
             await stuck.end().catch(() => {});
           }
@@ -292,7 +292,7 @@ test.describe('python sdk: migrate (E17)', () => {
     const stuck = await db.session();
     try {
       const { pid } = (await stuck.query<{ pid: number }>('select pg_backend_pid() as pid')).rows[0]!;
-      expect((await stuck.query('select status from ripresa.migrate_lock()')).rows).toEqual([{ status: 'acquired' }]);
+      expect((await stuck.query('select status from durabo.migrate_lock()')).rows).toEqual([{ status: 'acquired' }]);
       // Stuck for 10 s, as above.
       const copying = stuck.query("copy (select 1) to program 'trap '''' TERM; sleep 10'").catch(() => {});
       await expect.poll(async () => (await db.query("select 1 from pg_stat_activity where pid = $1 and state = 'active' and query like 'copy%'", [pid])).length, { timeout: 10_000 }).toBe(1);
@@ -307,7 +307,7 @@ test.describe('python sdk: migrate (E17)', () => {
       // The holder ends once its program does; nothing took the lock or migrated meanwhile.
       await copying;
       await gone(db, pid);
-      expect(await db.query('select version from ripresa.migrations order by version')).toEqual([{ version: 1 }]);
+      expect(await db.query('select version from durabo.migrations order by version')).toEqual([{ version: 1 }]);
       await lockIsFree(db);
     } finally {
       await stuck.end().catch(() => {});
@@ -328,11 +328,11 @@ test.describe('python sdk: migrate (E17)', () => {
     const stuck = await db.session();
     try {
       const { pid } = (await stuck.query<{ pid: number }>('select pg_backend_pid() as pid')).rows[0]!;
-      expect((await stuck.query('select status from ripresa.migrate_lock()')).rows).toEqual([{ status: 'acquired' }]);
+      expect((await stuck.query('select status from durabo.migrate_lock()')).rows).toEqual([{ status: 'acquired' }]);
       const copying = stuck.query(`copy (select 1) to program 'trap '''' TERM; while [ -e ${flag} ]; do sleep 0.1; done'`).catch(() => {});
       await expect.poll(async () => (await db.query("select 1 from pg_stat_activity where pid = $1 and state = 'active' and query like 'copy%'", [pid])).length, { timeout: 10_000 }).toBe(1);
-      const run = await python.spawn('migrator.py', ['--options', JSON.stringify({ bundle: file.path, takeover: true, lock_wait: 60 })], { name: 'migrator-lingers', env: { RIPRESA_DSN: db.directUrl } });
-      await run.waitForLine(new RegExp(`waiting for the migration lock: session ${pid} of the owner holds Ripresa's migration lock .*and was asked to end \\(pg_terminate_backend\\), but was still there 1 s later`), { timeoutMs: 60_000 });
+      const run = await python.spawn('migrator.py', ['--options', JSON.stringify({ bundle: file.path, takeover: true, lock_wait: 60 })], { name: 'migrator-lingers', env: { DURABO_DSN: db.directUrl } });
+      await run.waitForLine(new RegExp(`waiting for the migration lock: session ${pid} of the owner holds Durabo's migration lock .*and was asked to end \\(pg_terminate_backend\\), but was still there 1 s later`), { timeoutMs: 60_000 });
       expect(await db.query('select 1 from pg_stat_activity where pid = $1', [pid]), 'the holder outlived its termination').toHaveLength(1);
       rmSync(flag);
       await copying;
@@ -356,7 +356,7 @@ test.describe('python sdk: migrate (E17)', () => {
   // racing on an empty database both pass call 1 while the install's transaction-level advisory
   // lock is held here; once it is free, one installs and the other, waiting on that lock, finds the
   // install committed and only runs the loop.
-  test('two migrate() calls racing on an empty database: both find no Ripresa, and only one installs; the other finds the install and runs the loop', { timeout: 180_000 }, async ({ db, python }) => {
+  test('two migrate() calls racing on an empty database: both find no Durabo, and only one installs; the other finds the install and runs the loop', { timeout: 180_000 }, async ({ db, python }) => {
     const file = bundleFile(await bundleWith(db, [{ name: 'noop', steps: [FINISH] }]));
     try {
       await withEmptyDatabase(async (url) => {
@@ -365,12 +365,12 @@ test.describe('python sdk: migrate (E17)', () => {
         await gate.connect();
         try {
           await gate.query('begin');
-          await gate.query("select pg_advisory_xact_lock(hashtext('ripresa.migrate'))");
+          await gate.query("select pg_advisory_xact_lock(hashtext('durabo.migrate'))");
           const runs = [1, 2].map((n) => migrator(python, urlWith(url, `py-e17-race-${n}`), ['--options', JSON.stringify({ bundle: file.path })]));
           const waiting = "select count(*)::int as n from pg_locks where locktype = 'advisory' and not granted"
             + ' and database = (select oid from pg_database where datname = current_database())';
           await expect.poll(async () => (await gate.query<{ n: number }>(waiting)).rows[0]!.n, { timeout: 60_000 }).toBe(2);
-          expect((await gate.query("select count(*)::int as n from pg_namespace where nspname in ('ripresa', 'ripresa_v1')")).rows).toEqual([{ n: 0 }]);
+          expect((await gate.query("select count(*)::int as n from pg_namespace where nspname in ('durabo', 'durabo_v1')")).rows).toEqual([{ n: 0 }]);
           await gate.query('commit');
           const done = await Promise.all(runs);
           for (const run of done) {
@@ -378,8 +378,8 @@ test.describe('python sdk: migrate (E17)', () => {
             expect(run.out).toMatchObject({ schema_version: 2, migrations: [{ version: 1, status: 'installed' }, { version: 2 }] });
           }
           expect(done.map((run) => run.out.installed).sort()).toEqual([false, true]);
-          expect(done.filter((run) => run.log.includes('installed the Ripresa engine'))).toHaveLength(1);
-          const rows = await gate.query('select version, recorded_by from ripresa.migrations order by version');
+          expect(done.filter((run) => run.log.includes('installed the Durabo engine'))).toHaveLength(1);
+          const rows = await gate.query('select version, recorded_by from durabo.migrations order by version');
           expect(rows.rows).toEqual([{ version: 1, recorded_by: 'install' }, { version: 2, recorded_by: 'load' }]);
         } finally {
           await gate.end().catch(() => {});
@@ -400,12 +400,12 @@ test.describe('python sdk: migrate (E17)', () => {
       await withLoginRoles(db, ['stranger'], async ({ stranger }) => {
         const refused = await migrator(python, stranger!.url, ['--options', JSON.stringify({ bundle: file.path })]);
         expect(refused.out).toMatchObject({ error: 'MigrationError', sqlstate: '42501', call: 'machinery_version' });
-        expect(String(refused.out.message)).toContain("only the owner of Ripresa's schemas migrates");
+        expect(String(refused.out.message)).toContain("only the owner of Durabo's schemas migrates");
       });
       const damaged = await migrator(python, db.directUrl, ['--options', JSON.stringify({ bundle: bad.path })]);
       expect(damaged.out).toMatchObject({ error: 'MigrationError', sqlstate: '22023', call: 'migrate_load' });
       expect(String(damaged.out.message)).toContain('the bundle is damaged');
-      expect(await db.query('select version from ripresa.migrations order by version')).toEqual([{ version: 1 }]);
+      expect(await db.query('select version from durabo.migrations order by version')).toEqual([{ version: 1 }]);
       await lockIsFree(db);
     } finally {
       file.cleanup();
@@ -427,13 +427,13 @@ test.describe('python sdk: migrate (E17)', () => {
   });
 
   test('a dry run writes nothing, and the run then does what it planned, step by step', { timeout: 180_000 }, async ({ db, python }) => {
-    await db.query("select ripresa_v1.put_queue('e17')");
-    await db.query("select ripresa_v1.enqueue('e17', 'job', '{}') from generate_series(1, 600)");
+    await db.query("select durabo_v1.put_queue('e17')");
+    await db.query("select durabo_v1.enqueue('e17', 'job', '{}') from generate_series(1, 600)");
     const file = bundleFile(await bundleWith(db, [{ name: 'demo', steps: DEMO }]));
     const state = async (): Promise<unknown> => [
-      await db.query('select * from ripresa.migrations order by version'),
-      await db.query('select * from ripresa.migration_steps order by version, step'),
-      await db.query("select count(*)::int as n from pg_attribute where attrelid = 'ripresa.tasks'::regclass and attname = 'e17_bucket'"),
+      await db.query('select * from durabo.migrations order by version'),
+      await db.query('select * from durabo.migration_steps order by version, step'),
+      await db.query("select count(*)::int as n from pg_attribute where attrelid = 'durabo.tasks'::regclass and attname = 'e17_bucket'"),
     ];
     try {
       const before = await state();
@@ -509,7 +509,7 @@ test.describe('python sdk: migrate (E17)', () => {
     const file = bundleFile(await bundleWith(db, [{ name: 'noop', steps: [FINISH] }]));
     const stuck = await db.session();
     try {
-      expect((await stuck.query('select status from ripresa.migrate_lock()')).rows).toEqual([{ status: 'acquired' }]);
+      expect((await stuck.query('select status from durabo.migrate_lock()')).rows).toEqual([{ status: 'acquired' }]);
       const application = uniqueApplicationName('py-e17-cancel');
       const run = await migrator(python, urlWith(db.directUrl, application), ['--cancel-after', '1.5', '--options', JSON.stringify({ bundle: file.path, lock_wait: 30 })]);
       expect(run.out).toMatchObject({ outcome: 'cancelled' });
@@ -521,19 +521,19 @@ test.describe('python sdk: migrate (E17)', () => {
   });
 
   test('the wheel ships the bundle and the install files byte for byte, and migrate() installs from them', { timeout: 180_000 }, async ({ python }) => {
-    const dir = mkdtempSync(join(tmpdir(), 'ripresa-wheel-'));
+    const dir = mkdtempSync(join(tmpdir(), 'durabo-wheel-'));
     try {
       execFileSync(join(REPO_ROOT, 'sdk', 'python', 'scripts', 'build.sh'), [join(dir, 'dist')], { stdio: 'pipe' });
       const wheel = readdirSync(join(dir, 'dist')).find((f) => f.endsWith('.whl'));
       expect(wheel).toBeDefined();
       execFileSync('unzip', ['-q', join(dir, 'dist', wheel!), '-d', join(dir, 'site')]);
-      expect(readFileSync(join(dir, 'site', 'ripresa', 'sql', 'migrations', 'bundle.json'))).toEqual(readFileSync(join(REPO_ROOT, 'sql', 'migrations', 'bundle.json')));
-      const install = readdirSync(join(REPO_ROOT, 'sql', 'ripresa')).filter((f) => f.endsWith('.sql')).sort();
-      expect(readdirSync(join(dir, 'site', 'ripresa', 'sql', 'ripresa')).sort()).toEqual(install);
-      for (const f of install) expect(readFileSync(join(dir, 'site', 'ripresa', 'sql', 'ripresa', f)).equals(readFileSync(join(REPO_ROOT, 'sql', 'ripresa', f))), f).toBe(true);
+      expect(readFileSync(join(dir, 'site', 'durabo', 'sql', 'migrations', 'bundle.json'))).toEqual(readFileSync(join(REPO_ROOT, 'sql', 'migrations', 'bundle.json')));
+      const install = readdirSync(join(REPO_ROOT, 'sql', 'durabo')).filter((f) => f.endsWith('.sql')).sort();
+      expect(readdirSync(join(dir, 'site', 'durabo', 'sql', 'durabo')).sort()).toEqual(install);
+      for (const f of install) expect(readFileSync(join(dir, 'site', 'durabo', 'sql', 'durabo', f)).equals(readFileSync(join(REPO_ROOT, 'sql', 'durabo', f))), f).toBe(true);
       await withEmptyDatabase(async (url) => {
         const run = await migrator(python, url, ['--packaged', join(dir, 'site')]);
-        expect(run.out).toMatchObject({ installed: true, migrations: [{ version: 1, status: 'installed' }], schema_version: 1, module: join(dir, 'site', 'ripresa', '_migrate.py') });
+        expect(run.out).toMatchObject({ installed: true, migrations: [{ version: 1, status: 'installed' }], schema_version: 1, module: join(dir, 'site', 'durabo', '_migrate.py') });
       });
     } finally {
       rmSync(dir, { recursive: true, force: true });

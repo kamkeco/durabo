@@ -5,7 +5,7 @@
 // runner says it did.
 //
 // It also keeps every runner connection on the suite's virtual clock: when the clock moves, it
-// sends `set ripresa.fake_now = '<instant>'` on each connection the next time that connection is
+// sends `set durabo.fake_now = '<instant>'` on each connection the next time that connection is
 // idle (no transaction, nothing in flight), before forwarding the client's next message, and
 // swallows the replies. An SDK can't tell, so any SDK runs on virtual time unchanged. setClock()
 // resolves once every idle connection has confirmed the new time (review F3). Behind a transaction
@@ -140,11 +140,11 @@ function message(type: string, text: string): Buffer {
   return Buffer.concat([head, body]);
 }
 
-/** A call of ripresa_v1.`fn` in SQL text. */
+/** A call of durabo_v1.`fn` in SQL text. */
 function callPattern(fn: string): RegExp {
   // COMMIT: a transactional step's own (E08), whose answer a scenario can lose (scenario-format.md, lose_reply).
   if (fn === 'COMMIT') return /^\s*(commit|end)\b/i;
-  return new RegExp(`ripresa_v1"?\\s*\\.\\s*"?${fn}\\b`, 'i');
+  return new RegExp(`durabo_v1"?\\s*\\.\\s*"?${fn}\\b`, 'i');
 }
 
 /** Where a runner learns why the proxy refused its traffic. */
@@ -328,7 +328,7 @@ class Connection {
         this.#injecting = true;
         this.#injectFailed = false;
         this.#clock = target;
-        this.#server.write(message('Q', target === null ? 'reset ripresa.fake_now' : `set ripresa.fake_now = '${target}'`));
+        this.#server.write(message('Q', target === null ? 'reset durabo.fake_now' : `set durabo.fake_now = '${target}'`));
         return;
       }
       const msg = this.#outbox[0];
@@ -719,7 +719,7 @@ class Connection {
        * BEGIN with an isolation level may follow it. Its replies are swallowed (#fromServer).
        */
       #carry(msg: Buffer, target: string | null): Buffer {
-        const set = target === null ? 'reset ripresa.fake_now' : `set ripresa.fake_now = '${target}'`;
+        const set = target === null ? 'reset durabo.fake_now' : `set durabo.fake_now = '${target}'`;
         if (msg[0] === 0x51) {
           const [sql] = cstring(msg.subarray(5), 0);
           if (sql.trim() === '') return msg;
@@ -750,7 +750,7 @@ export class RecordingProxy {
   /** The clock was set to an instant once: from then on, behind a pooler, every cycle carries it. */
   clockMoved = false;
   /**
-   * The target is a transaction pooler (RIPRESA_TEST_POOLER_URL; e2e/README.md): a session SET lasts
+   * The target is a transaction pooler (DURABO_TEST_POOLER_URL; e2e/README.md): a session SET lasts
    * only for the server connection it ran on, so the clock travels in each cycle that starts outside
    * a transaction (Connection's #carry), instead of once per client connection when it moves.
    */

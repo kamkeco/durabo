@@ -28,13 +28,13 @@ type Report = Record<string, unknown> & { trace?: { step: string; rows: number }
 async function enqueueMany(e: Engine, n: number, opts: { keys?: number; queues?: number; from?: number } = {}): Promise<void> {
   await e.query(
     `select count(*) from generate_series($1::int, $1::int + $2::int - 1) as g,
-       lateral ripresa_v1.enqueue('q' || (g % $4::int), 'k' || (g % $3::int), '{}', '{}') as x`,
+       lateral durabo_v1.enqueue('q' || (g % $4::int), 'k' || (g % $3::int), '{}', '{}') as x`,
     [opts.from ?? 0, n, opts.keys ?? 1, opts.queues ?? 1],
   );
 }
 
 const readyOf = async (e: Engine, opts: { fresh?: boolean; queue?: string } = {}) =>
-  total(await scrape(e.client, { ...opts, histograms: false }), 'ripresa_tasks', ['ready']);
+  total(await scrape(e.client, { ...opts, histograms: false }), 'durabo_tasks', ['ready']);
 
 test.describe('rounds', () => {
   test("a delta in flight at a seal, committed after it, is in the next round's cut and not this one's", async ({ db }) => {
@@ -65,7 +65,7 @@ test.describe('rounds', () => {
     await enqueueMany(e, 300, { from: 500 });
     expect(await runFold(e.client, 0)).toMatchObject({ batches: 1, more: true });
     // The table as of the seal: no transition committed since.
-    const atSeal = (await e.query<{ n: string }>("select count(*) as n from ripresa.tasks where state = 'ready'"))[0]?.n;
+    const atSeal = (await e.query<{ n: string }>("select count(*) as n from durabo.tasks where state = 'ready'"))[0]?.n;
     expect(Number(atSeal)).toBe(800);
     // Transitions after the seal: 60 claims, 20 completions.
     const ls = await e.claim('q0', { limit: 60, caps: [{ task: 'k0', version: 1 }] });
@@ -78,13 +78,13 @@ test.describe('rounds', () => {
     } while (r.published == null && runs < 100);
     expect(runs).toBeGreaterThan(3);
     const cut = await scrape(e.client, { histograms: false });
-    expect(total(cut, 'ripresa_tasks', ['ready'])).toBe(800);
-    expect(total(cut, 'ripresa_tasks', ['running'])).toBe(0);
-    expect(total(cut, 'ripresa_tasks_enqueued_total')).toBe(800);
+    expect(total(cut, 'durabo_tasks', ['ready'])).toBe(800);
+    expect(total(cut, 'durabo_tasks', ['running'])).toBe(0);
+    expect(total(cut, 'durabo_tasks_enqueued_total')).toBe(800);
     const now = await scrape(e.client, { fresh: true, histograms: false });
-    expect(total(now, 'ripresa_tasks', ['ready'])).toBe(740);
-    expect(total(now, 'ripresa_tasks', ['running'])).toBe(40);
-    expect(total(now, 'ripresa_metrics_exact')).toBe(1);
+    expect(total(now, 'durabo_tasks', ['ready'])).toBe(740);
+    expect(total(now, 'durabo_tasks', ['running'])).toBe(40);
+    expect(total(now, 'durabo_metrics_exact')).toBe(1);
     await settle(e.client);
     expect(await publishedDiffs(e.client)).toEqual([]);
     expect(await gaugeDiffs(e.client)).toEqual([]);
@@ -113,7 +113,7 @@ test.describe('rounds', () => {
     await e.enqueue('q', 'job', {});
     await settle(e.client);
     const before = await published(e.client);
-    const cuts = async () => Number((await e.one<{ n: string }>('select count(*) as n from ripresa.metric_queue_cut')).n);
+    const cuts = async () => Number((await e.one<{ n: string }>('select count(*) as n from durabo.metric_queue_cut')).n);
     const n = await cuts();
     await e.advance(9_000);
     expect((await runFold(e.client)).batches).toBe(0);
@@ -135,8 +135,8 @@ test("a transaction holding an xid in another database doesn't stop the mark; on
   await admin.connect();
   let other: pg.Client | undefined;
   // The last delta id allocated (the fold deletes what it folds, so not the table's max).
-  const lastId = async () => Number((await e.one<{ n: string }>('select ripresa.metric_last() as n')).n);
-  const unfolded = async () => total(await scrape(e.client, { histograms: false }), 'ripresa_metrics_unfolded');
+  const lastId = async () => Number((await e.one<{ n: string }>('select durabo.metric_last() as n')).n);
+  const unfolded = async () => total(await scrape(e.client, { histograms: false }), 'durabo_metrics_unfolded');
   try {
     await admin.query(`create database "${name}"`);
     other = new pg.Client({ connectionString: urlFor(name) });
@@ -221,10 +221,10 @@ test.describe('R2-B1: the folder as a writer', () => {
       const r = await runFold(e.client, 0);
       const cut = await scrape(e.client, { histograms: false });
       // Committed states: before (1 ready, other) and after (the same, job succeeded).
-      expect({ i, ready: total(cut, 'ripresa_tasks', ['ready']), running: total(cut, 'ripresa_tasks', ['running']) }).toEqual({ i, ready: 1, running: 0 });
+      expect({ i, ready: total(cut, 'durabo_tasks', ['ready']), running: total(cut, 'durabo_tasks', ['running']) }).toEqual({ i, ready: 1, running: 0 });
       if (r.batches === 0) break;
     }
-    expect(total(await scrape(e.client), 'ripresa_tasks_finished_total', ['succeeded'])).toBe(1);
+    expect(total(await scrape(e.client), 'durabo_tasks_finished_total', ['succeeded'])).toBe(1);
     expect(await belowLow(e.client)).toBe(0);
   });
 
@@ -239,8 +239,8 @@ test.describe('R2-B1: the folder as a writer', () => {
     await e.query('commit');
     await settle(e.client);
     const cut = await scrape(e.client, { histograms: false });
-    expect(total(cut, 'ripresa_tasks', ['ready'])).toBe(1);
-    expect(total(cut, 'ripresa_tasks_enqueued_total')).toBe(1);
+    expect(total(cut, 'durabo_tasks', ['ready'])).toBe(1);
+    expect(total(cut, 'durabo_tasks_enqueued_total')).toBe(1);
     expect(await belowLow(e.client)).toBe(0);
     expect(await gaugeDiffs(e.client)).toEqual([]);
   });
@@ -252,7 +252,7 @@ test.describe('R3-B1: one run per transaction', () => {
     await e.enqueue('q', 'job', {});
     await e.query('begin');
     expect((await e.tick()).report.metrics).toMatchObject({ folded: 1 });
-    const rows = async () => Number((await e.one<{ n: string }>('select ripresa.metric_rows_written() as n')).n);
+    const rows = async () => Number((await e.one<{ n: string }>('select durabo.metric_rows_written() as n')).n);
     const before = await rows();
     for (let i = 0; i < 3; i++) {
       const t = await e.tick();
@@ -310,7 +310,7 @@ test.describe('R2-B3 and R3-B1: the batch budget', () => {
    * batch's rows, counted from pg_stat_xact_user_tables, at most 500.
    */
   async function runBudgeted(e: Engine, label: string): Promise<{ runs: number; max: Record<string, number> }> {
-    await e.query("set ripresa.metrics_trace = 'on'");
+    await e.query("set durabo.metrics_trace = 'on'");
     const max: Record<string, number> = {};
     let runs = 0;
     for (; runs < 5_000; runs++) {
@@ -320,7 +320,7 @@ test.describe('R2-B3 and R3-B1: the batch budget', () => {
       expect(await gaugeDiffs(e.client), `${label}, run ${runs}`).toEqual([]);
       if (r.batches === 0) break;
     }
-    await e.query('reset ripresa.metrics_trace');
+    await e.query('reset durabo.metrics_trace');
     for (const [step, rows] of Object.entries(max)) expect({ label, step, rows: Math.min(rows, 500) }).toEqual({ label, step, rows });
     expect(max.fold ?? 0).toBeLessThanOrEqual(100);
     expect(max.flush ?? 0).toBeLessThanOrEqual(497);
@@ -349,7 +349,7 @@ test.describe('R2-B3 and R3-B1: the batch budget', () => {
     }
     expect(await readyOf(e)).toBe(n);
     // Each key's cut rows at rest: its newest published one and at most the one it superseded.
-    const most = await e.one<{ n: string }>('select max(n) as n from (select count(*) as n from ripresa.metric_key_cut group by queue, task, version) as x');
+    const most = await e.one<{ n: string }>('select max(n) as n from (select count(*) as n from durabo.metric_key_cut group by queue, task, version) as x');
     expect(Number(most.n)).toBeLessThanOrEqual(2);
   });
 
@@ -375,9 +375,9 @@ test('a rolled-back enqueue leaves no delta; with an enqueue left open, the fold
   await e.query("set lock_timeout = '1ms'");
   await settle(e.client);
   expect(await readyOf(e)).toBe(1);
-  expect(Number((await e.one<{ n: string }>('select count(*) as n from ripresa.metric_deltas')).n)).toBe(0);
+  expect(Number((await e.one<{ n: string }>('select count(*) as n from durabo.metric_deltas')).n)).toBe(0);
   await open.query('commit');
-  expect(Number((await e.one<{ n: string }>('select count(*) as n from ripresa.metric_deltas')).n)).toBe(1);
+  expect(Number((await e.one<{ n: string }>('select count(*) as n from durabo.metric_deltas')).n)).toBe(1);
   await settle(e.client);
   expect(await readyOf(e)).toBe(2);
 });

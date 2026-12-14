@@ -1,4 +1,4 @@
-// Connection settings. Every connection Ripresa opens has a connect timeout, a client-side query
+// Connection settings. Every connection Durabo opens has a connect timeout, a client-side query
 // timeout, a server-side statement timeout, an idle-in-transaction timeout and TCP keepalives, so a
 // partitioned process notices quickly instead of waiting for the kernel's retransmission timeout.
 //
@@ -10,7 +10,7 @@
 
 import type pg from 'pg';
 
-export const SDK_NAME = 'ripresa-typescript';
+export const SDK_NAME = 'durabo-typescript';
 export const SDK_VERSION = '0.0.1';
 
 export interface Limits {
@@ -58,10 +58,10 @@ export function clientConfig(url: string, limits: Limits, applicationName: strin
   };
 }
 
-/** The URL to use: the argument, `RIPRESA_DSN`, or `DATABASE_URL`. */
+/** The URL to use: the argument, `DURABO_DSN`, or `DATABASE_URL`. */
 export function resolveUrl(url: string | undefined): string {
-  const found = url ?? process.env.RIPRESA_DSN ?? process.env.DATABASE_URL;
-  if (!found) throw new Error('no database URL: pass one, or set RIPRESA_DSN or DATABASE_URL');
+  const found = url ?? process.env.DURABO_DSN ?? process.env.DATABASE_URL;
+  if (!found) throw new Error('no database URL: pass one, or set DURABO_DSN or DATABASE_URL');
   return found;
 }
 

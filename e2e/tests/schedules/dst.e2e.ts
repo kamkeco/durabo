@@ -1,4 +1,4 @@
-// Ripresa's daylight-saving rules, one example each, through previews and through tick: a local
+// Durabo's daylight-saving rules, one example each, through previews and through tick: a local
 // time the clocks skip fires once at the end of the gap, a repeated one once at its first
 // occurrence, and interval schedules ignore the clocks.
 
@@ -81,7 +81,7 @@ test.describe('daylight saving', () => {
     // Each occurrence is keyed by schedule and fire time, and says so in its headers.
     const first = (await s.occurrences('nightly'))[0];
     expect(first).toMatchObject({
-      idempotency_key: 'ripresa:schedule:nightly@2030-03-30T01:30:00.000000Z',
+      idempotency_key: 'durabo:schedule:nightly@2030-03-30T01:30:00.000000Z',
       fire_at: '2030-03-30T01:30:00.000000Z',
       state: 'ready',
     });

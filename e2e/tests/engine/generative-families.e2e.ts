@@ -22,9 +22,9 @@
 // every wait answered and the clock at 2200, finishes every task. The invariant catalog runs at
 // teardown, as for every test.
 //
-// The seed is printed and in every failure; RIPRESA_E2E_SEED=<seed> replays a run, and
-// RIPRESA_E2E_STEPS sets its length (default 2000). The session runs at READ COMMITTED, as SDKs run
-// their engine connections, whatever RIPRESA_E2E_ISOLATION makes the database's default.
+// The seed is printed and in every failure; DURABO_E2E_SEED=<seed> replays a run, and
+// DURABO_E2E_STEPS sets its length (default 2000). The session runs at READ COMMITTED, as SDKs run
+// their engine connections, whatever DURABO_E2E_ISOLATION makes the database's default.
 
 import { expect, test } from '../../fixtures/index.ts';
 import {
@@ -89,10 +89,10 @@ const BUDGETS_BAD = [
 ];
 const ENQUEUE: OptionTable = {
   ...ENQUEUE_OPTIONS,
-  idempotency_key: [ENQUEUE_OPTIONS.idempotency_key?.[0] ?? [], [...(ENQUEUE_OPTIONS.idempotency_key?.[1] ?? []), '"ripresa:schedule:s0@x"']],
+  idempotency_key: [ENQUEUE_OPTIONS.idempotency_key?.[0] ?? [], [...(ENQUEUE_OPTIONS.idempotency_key?.[1] ?? []), '"durabo:schedule:s0@x"']],
   headers: [
     [...(ENQUEUE_OPTIONS.headers?.[0] ?? []), HEADERS_AT_BOUND[0]],
-    [...(ENQUEUE_OPTIONS.headers?.[1] ?? []), '{"ripresa-schedule": "s0"}', HEADERS_AT_BOUND[1]],
+    [...(ENQUEUE_OPTIONS.headers?.[1] ?? []), '{"durabo-schedule": "s0"}', HEADERS_AT_BOUND[1]],
   ],
   concurrency_key: [KEYS, ['""', '5', JSON.stringify('x'.repeat(256))]],
   notify_result: [['true', 'false'], ['"yes"']],
@@ -128,11 +128,11 @@ const SCHEDULE_TASK: OptionTable = {
   priority: ENQUEUE_OPTIONS.priority ?? [[], []],
   max_attempts: ENQUEUE_OPTIONS.max_attempts ?? [[], []],
   handler_version: ENQUEUE_OPTIONS.handler_version ?? [[], []],
-  // Room is left for the two headers the engine adds: {"a", "ripresa-fire-at", "ripresa-schedule"}
-  // with a 128-byte name and the longest fire time is 209 bytes and the value's string.
+  // Room is left for the two headers the engine adds: {"a", "durabo-fire-at", "durabo-schedule"}
+  // with a 128-byte name and the longest fire time is 207 bytes and the value's string.
   headers: [
-    [...(ENQUEUE_OPTIONS.headers?.[0] ?? []), `{"a": ${sized(16_384 - 209)}}`],
-    ['{"a": 1}', '{"ripresa-fire-at": "x"}', `{"a": ${sized(16_384 - 209 + 1)}}`],
+    [...(ENQUEUE_OPTIONS.headers?.[0] ?? []), `{"a": ${sized(16_384 - 207)}}`],
+    ['{"a": 1}', '{"durabo-fire-at": "x"}', `{"a": ${sized(16_384 - 207 + 1)}}`],
   ],
   deadlines: ENQUEUE_OPTIONS.deadlines ?? [[], []],
 };
@@ -185,12 +185,12 @@ interface QueueModel {
 
 test('seeded: every family whose accepted inputs feed a claim, a transition or tick is processed', { timeout: 1_800_000 }, async ({ db }) => {
   const seed = seedFromEnv();
-  const steps = Number(process.env.RIPRESA_E2E_STEPS ?? 2000);
-  console.log(`generative families run: RIPRESA_E2E_SEED=${seed} RIPRESA_E2E_STEPS=${steps}`);
+  const steps = Number(process.env.DURABO_E2E_STEPS ?? 2000);
+  console.log(`generative families run: DURABO_E2E_SEED=${seed} DURABO_E2E_STEPS=${steps}`);
   const rng = new Rng(seed);
   const e = await Engine.open(db);
   await e.query('set session characteristics as transaction isolation level read committed');
-  await e.query('select ripresa.history_ensure_buckets(ripresa.now())');
+  await e.query('select durabo.history_ensure_buckets(durabo.now())');
   let step = 0;
   let where = '';
 
@@ -227,8 +227,8 @@ test('seeded: every family whose accepted inputs feed a claim, a transition or t
   };
   const counts = () =>
     e.one<{ c: string }>(
-      `select (select count(*) from ripresa_test.tasks) || '/' || (select count(*) from ripresa.queues)
-              || '/' || (select count(*) from ripresa.schedules) || '/' || (select count(*) from ripresa.budgets) as c`,
+      `select (select count(*) from durabo_test.tasks) || '/' || (select count(*) from durabo.queues)
+              || '/' || (select count(*) from durabo.schedules) || '/' || (select count(*) from durabo.budgets) as c`,
     );
   /** An invalid write changes nothing. */
   const unchanged = async (valid: boolean, write: () => Promise<Outcome>, promised: Promised[] = []) => {
@@ -252,7 +252,7 @@ test('seeded: every family whose accepted inputs feed a claim, a transition or t
   // Check before any operator resume can erase the cause, including in the random phase.
   const checkQuarantines = async (id: string | null = null) => {
     const rows = await e.query<{ id: string; error_type: string | null }>(
-      `select id, error ->> 'type' as error_type from ripresa.tasks
+      `select id, error ->> 'type' as error_type from durabo.tasks
        where state = 'quarantined' and ($1::uuid is null or id = $1)`, [id],
     );
     const unexpected = rows.filter((t) => !quarantinedByUs.has(t.id) && t.error_type !== 'recovery_budget_exhausted');
@@ -281,7 +281,7 @@ test('seeded: every family whose accepted inputs feed a claim, a transition or t
     (
       await e.query<{ c: string }>(
         `select coalesce(jsonb_agg(jsonb_build_object('task', task, 'version', handler_version)), '[]')::text as c
-         from (select distinct task, handler_version from ripresa.tasks limit 1000) as d`,
+         from (select distinct task, handler_version from durabo.tasks limit 1000) as d`,
       )
     )[0]?.c ?? '[]';
 
@@ -301,7 +301,7 @@ test('seeded: every family whose accepted inputs feed a claim, a transition or t
   /** tick quarantines a schedule only when its occurrence meets a drained version (RP004). */
   const schedulesHealthy = async () => {
     const bad = await e.query(
-      `select name, error from ripresa_v1.schedules() where state = 'quarantined' and error ->> 'sqlstate' is distinct from 'RP004'`,
+      `select name, error from durabo_v1.schedules() where state = 'quarantined' and error ->> 'sqlstate' is distinct from 'RP004'`,
     );
     expect({ seed, step, quarantinedSchedules: bad }).toEqual({ seed, step, quarantinedSchedules: [] });
   };
@@ -324,7 +324,7 @@ test('seeded: every family whose accepted inputs feed a claim, a transition or t
       valid,
       () =>
         run(`enqueue(${queue}, ${task}, ${payload.text.slice(0, 200)}, ${options.text.slice(0, 300)})`, () =>
-          e.one<{ task_id: string }>('select * from ripresa_v1.enqueue($1, $2, $3, $4)', [queue, task, payload.text, options.text]),
+          e.one<{ task_id: string }>('select * from durabo_v1.enqueue($1, $2, $3, $4)', [queue, task, payload.text, options.text]),
         ),
       valid ? enqueuePromises(queue, task, options.text) : [],
     );
@@ -345,7 +345,7 @@ test('seeded: every family whose accepted inputs feed a claim, a transition or t
       if (extra && !after[suffix]) valid = false;
     }
     const outcome = await unchanged(valid, () =>
-      run(`put_queue(${queue}, ${options.text})`, () => e.query('select * from ripresa_v1.put_queue($1, $2)', [queue, options.text])),
+      run(`put_queue(${queue}, ${options.text})`, () => e.query('select * from durabo_v1.put_queue($1, $2)', [queue, options.text])),
     );
     if (outcome.ok && opts) {
       model.rate = after;
@@ -374,7 +374,7 @@ test('seeded: every family whose accepted inputs feed a claim, a transition or t
     return { text: v.text, valid: v.valid && jsonDepth(v.text) < 64 };
   };
   const genTopic = (): Gen =>
-    rng.chance(0.9) ? { text: rng.pick(TOPICS), valid: true } : { text: rng.pick([...BAD_TEXT, 'ripresa:approval:ok', 'ripresa:x']), valid: false };
+    rng.chance(0.9) ? { text: rng.pick(TOPICS), valid: true } : { text: rng.pick([...BAD_TEXT, 'durabo:approval:ok', 'durabo:x']), valid: false };
 
   const producerSend = async () => {
     const target = genTarget();
@@ -382,7 +382,7 @@ test('seeded: every family whose accepted inputs feed a claim, a transition or t
     const payload = genMessage();
     const valid = target.valid && topic.valid && payload.valid;
     const outcome = await run(`send(${target.text}, ${topic.text.slice(0, 40)}, ${payload.text.slice(0, 200)})`, () =>
-      e.query('select * from ripresa_v1.send($1::jsonb, $2, $3::jsonb)', [target.text, topic.text, payload.text]),
+      e.query('select * from durabo_v1.send($1::jsonb, $2, $3::jsonb)', [target.text, topic.text, payload.text]),
     );
     check(valid, outcome, [{ code: 'RP003' }]);
   };
@@ -405,7 +405,7 @@ test('seeded: every family whose accepted inputs feed a claim, a transition or t
     ]);
     const valid = name.valid && decision !== 'maybe' && options.valid;
     const outcome = await run(`decide(${id}, ${name.text.slice(0, 40)}, ${decision}, ${options.text.slice(0, 200)})`, () =>
-      e.query('select ripresa_v1.decide($1, $2, $3, $4) as s', [id, name.text, decision, options.text]),
+      e.query('select durabo_v1.decide($1, $2, $3, $4) as s', [id, name.text, decision, options.text]),
     );
     check(valid, outcome);
   };
@@ -422,9 +422,9 @@ test('seeded: every family whose accepted inputs feed a claim, a transition or t
     if (which === 'resume') await checkQuarantines(id);
     const outcome = await run(`${which}(${id}, ${options.text})`, () => {
       const params = [id, options.text];
-      if (which === 'cancel') return e.query('select * from ripresa_v1.cancel($1, $2)', params);
-      if (which === 'resume') return e.query('select * from ripresa_v1.resume($1, $2)', params);
-      return e.query('select * from ripresa_v1.rerun($1, $2)', params);
+      if (which === 'cancel') return e.query('select * from durabo_v1.cancel($1, $2)', params);
+      if (which === 'resume') return e.query('select * from durabo_v1.resume($1, $2)', params);
+      return e.query('select * from durabo_v1.rerun($1, $2)', params);
     });
     check(options.valid, outcome, which === 'rerun' ? [{ code: 'RP001' }, { code: 'RP004' }] : []);
     if (outcome.ok && which === 'resume') quarantinedByUs.delete(id);
@@ -511,15 +511,15 @@ test('seeded: every family whose accepted inputs feed a claim, a transition or t
       const spec = genSpec(true, true);
       const valid = spec.valid && name !== 'bad name';
       await unchanged(valid, () =>
-        run(`put_schedule(${name}, ${spec.text.slice(0, 400)})`, () => e.query('select * from ripresa_v1.put_schedule($1, $2)', [name, spec.text])),
+        run(`put_schedule(${name}, ${spec.text.slice(0, 400)})`, () => e.query('select * from durabo_v1.put_schedule($1, $2)', [name, spec.text])),
       );
     } else if (kind < 8) {
       const which = rng.pick(['pause_schedule', 'resume_schedule', 'delete_schedule']);
       const outcome = await run(`${which}(${name}, ${options.text})`, () => {
         const params = [name, options.text];
-        if (which === 'pause_schedule') return e.query('select ripresa_v1.pause_schedule($1, $2) as s', params);
-        if (which === 'resume_schedule') return e.query('select ripresa_v1.resume_schedule($1, $2) as s', params);
-        return e.query('select ripresa_v1.delete_schedule($1, $2) as s', params);
+        if (which === 'pause_schedule') return e.query('select durabo_v1.pause_schedule($1, $2) as s', params);
+        if (which === 'resume_schedule') return e.query('select durabo_v1.resume_schedule($1, $2) as s', params);
+        return e.query('select durabo_v1.delete_schedule($1, $2) as s', params);
       });
       check(name !== 'bad name' && options.valid, outcome);
     } else if (kind === 8) {
@@ -536,7 +536,7 @@ test('seeded: every family whose accepted inputs feed a claim, a transition or t
       }
       const text = `[${items.join(', ')}]`;
       const outcome = await run(`reconcile_schedules(${text.slice(0, 400)})`, () =>
-        e.query('select * from ripresa_v1.reconcile_schedules($1, $2)', [OWNER, text]),
+        e.query('select * from durabo_v1.reconcile_schedules($1, $2)', [OWNER, text]),
       );
       check(valid, outcome);
     } else {
@@ -544,7 +544,7 @@ test('seeded: every family whose accepted inputs feed a claim, a transition or t
       const count = rng.chance(0.95) ? rng.pick([1, 10, 1000]) : rng.pick([0, 1001]);
       const after = rng.pick([null, e.now.toISOString(), '2030-03-10T00:00:00Z', '9999-12-30T00:00:00Z']);
       const outcome = await run(`preview_schedule(${spec.text.slice(0, 300)}, ${count}, ${after})`, () =>
-        e.query('select * from ripresa_v1.preview_schedule($1, $2, $3)', [spec.text, count, after]),
+        e.query('select * from durabo_v1.preview_schedule($1, $2, $3)', [spec.text, count, after]),
       );
       check(spec.valid && count >= 1 && count <= 1000, outcome);
     }
@@ -560,8 +560,8 @@ test('seeded: every family whose accepted inputs feed a claim, a transition or t
     const options: Gen = rng.chance(0.9) ? { text: '{"reason": "rollout"}', valid: true } : { text: '{"bogus": true}', valid: false };
     const outcome = await run(`${which}(${queue}, ${task}, ${version}, ${options.text})`, () => {
       const params = [queue, task, version, options.text];
-      if (which === 'drain_version') return e.query('select ripresa_v1.drain_version($1, $2, $3, $4) as s', params);
-      return e.query('select ripresa_v1.undrain_version($1, $2, $3, $4) as s', params);
+      if (which === 'drain_version') return e.query('select durabo_v1.drain_version($1, $2, $3, $4) as s', params);
+      return e.query('select durabo_v1.undrain_version($1, $2, $3, $4) as s', params);
     });
     check(version >= 1 && options.valid, outcome);
     if (outcome.ok) {
@@ -589,7 +589,7 @@ test('seeded: every family whose accepted inputs feed a claim, a transition or t
     if (rng.chance(0.3)) parts.push('"on_behalf_of": "duy", "reason": "quota"');
     const options = `{${parts.join(', ')}}`;
     const outcome = await run(`put_budget(${key.slice(0, 20)}, ${unit}, ${options})`, () =>
-      e.query('select * from ripresa_v1.put_budget($1, $2, $3)', [key, unit, options]),
+      e.query('select * from durabo_v1.put_budget($1, $2, $3)', [key, unit, options]),
     );
     const id = `${key}/${unit}`;
     check(valid, outcome, hasLimit || budgets.has(id) ? [] : [{ code: '22023', message: /required to create a budget/ }]);
@@ -619,7 +619,7 @@ test('seeded: every family whose accepted inputs feed a claim, a transition or t
     let inTask = false;
     for (let page = 0; page < 5; page++) {
       const outcome = await run(`export_page(${filter.text.slice(0, 200)}, ${(after ?? 'null').slice(0, 200)}, ${limit})`, () =>
-        e.query<{ line: { type?: string; next?: { task?: unknown } | null } }>('select l as line from ripresa_v1.export_page($1, $2, $3) as l', [
+        e.query<{ line: { type?: string; next?: { task?: unknown } | null } }>('select l as line from durabo_v1.export_page($1, $2, $3) as l', [
           filter.text,
           after,
           limit,
@@ -646,27 +646,27 @@ test('seeded: every family whose accepted inputs feed a claim, a transition or t
     const ok = afterBig >= -1 && limit >= 1 && limit <= 1000;
     switch (rng.int(0, 6)) {
       case 0:
-        return check(ok, await run(`stream_read(${id}, ${afterBig}, ${limit})`, () => e.query('select * from ripresa_v1.stream_read($1, $2, $3)', [id, afterBig, limit])));
+        return check(ok, await run(`stream_read(${id}, ${afterBig}, ${limit})`, () => e.query('select * from durabo_v1.stream_read($1, $2, $3)', [id, afterBig, limit])));
       case 1:
         return check(
           ok && BAD_TEXT.every((b) => b !== log),
           await run(`log_entries(${id}, ${log.slice(0, 20)}, ${afterBig}, ${limit})`, () =>
-            e.query('select * from ripresa_v1.log_entries($1, $2, $3, $4)', [id, log, afterBig, limit]),
+            e.query('select * from durabo_v1.log_entries($1, $2, $3, $4)', [id, log, afterBig, limit]),
           ),
         );
       case 2:
         return check(
           limit >= 1 && limit <= 1000 && BAD_TEXT.every((b) => b !== log),
-          await run(`log_tail(${id}, ${log.slice(0, 20)}, ${limit})`, () => e.query('select * from ripresa_v1.log_tail($1, $2, $3)', [id, log, limit])),
+          await run(`log_tail(${id}, ${log.slice(0, 20)}, ${limit})`, () => e.query('select * from durabo_v1.log_tail($1, $2, $3)', [id, log, limit])),
         );
       case 3:
         return check(
           BAD_TEXT.every((b) => b !== log),
-          await run(`log_head(${id}, ${log.slice(0, 20)})`, () => e.query('select ripresa_v1.log_head($1, $2) as h', [id, log])),
+          await run(`log_head(${id}, ${log.slice(0, 20)})`, () => e.query('select durabo_v1.log_head($1, $2) as h', [id, log])),
         );
       case 4: {
         const key = rng.chance(0.95) ? rng.pick(BUDGET_KEYS) : '';
-        return check(key !== '', await run(`budget_status(${key.slice(0, 20)})`, () => e.query('select * from ripresa_v1.budget_status($1)', [key])));
+        return check(key !== '', await run(`budget_status(${key.slice(0, 20)})`, () => e.query('select * from durabo_v1.budget_status($1)', [key])));
       }
       case 5: {
         const seq = rng.chance(0.95) ? rng.int(0, 7) : -1;
@@ -674,11 +674,11 @@ test('seeded: every family whose accepted inputs feed a claim, a transition or t
         const after = rng.pick([-2, -1, 0, 3]);
         return check(
           seq >= 0 && limit >= 1 && limit <= 1000,
-          await run(`wait_results(${id}, ${seq}, ${after}, ${limit})`, () => e.query('select * from ripresa_v1.wait_results($1, $2, $3, $4)', [id, seq, after, limit])),
+          await run(`wait_results(${id}, ${seq}, ${after}, ${limit})`, () => e.query('select * from durabo_v1.wait_results($1, $2, $3, $4)', [id, seq, after, limit])),
         );
       }
       default:
-        return check(true, await run(`replay_outline(${id})`, () => e.query('select * from ripresa_v1.replay_outline($1)', [id])));
+        return check(true, await run(`replay_outline(${id})`, () => e.query('select * from durabo_v1.replay_outline($1)', [id])));
     }
   };
 
@@ -700,30 +700,30 @@ test('seeded: every family whose accepted inputs feed a claim, a transition or t
           { text: '{"bogus": 1}', valid: false },
         ]);
         const outcome = await run(`configure_notifications(${queue}, ${options.text})`, () =>
-          e.query('select * from ripresa_v1.configure_notifications($1, $2)', [queue, options.text]),
+          e.query('select * from durabo_v1.configure_notifications($1, $2)', [queue, options.text]),
         );
         return check(queue !== 'bad name' && options.valid, outcome);
       }
       case 1:
-        return check(true, await run(`watch_result(${id})`, () => e.query('select ripresa_v1.watch_result($1) as s', [id])));
+        return check(true, await run(`watch_result(${id})`, () => e.query('select durabo_v1.watch_result($1) as s', [id])));
       case 2: {
         const ms = rng.chance(0.93) ? rng.pick([1000, 30_000, 600_000]) : rng.pick([999, 600_001]);
-        const outcome = await run(`watch_stream(${id}, ${ms})`, () => e.query('select ripresa_v1.watch_stream($1, $2) as s', [id, ms]));
+        const outcome = await run(`watch_stream(${id}, ${ms})`, () => e.query('select durabo_v1.watch_stream($1, $2) as s', [id, ms]));
         // watch_stream returns the watched task's current state, which may already be an expected quarantine.
         if (outcome.ok && reportsQuarantine(outcome.value)) await checkQuarantines(id);
         return check(ms >= 1000 && ms <= 600_000, outcome, [], true);
       }
       case 3: {
-        const channel = rng.chance(0.9) ? `ripresa_ping_${rng.pick(['a', 'w_1', 'x'.repeat(48)])}` : rng.pick(['ripresa_ping_', 'ripresa_ping_A', `ripresa_ping_${'x'.repeat(49)}`]);
-        const outcome = await run(`ping_listener(${channel})`, () => e.query('select * from ripresa_v1.ping_listener($1)', [channel]));
-        return check(/^ripresa_ping_[a-z0-9_]{1,48}$/.test(channel), outcome);
+        const channel = rng.chance(0.9) ? `durabo_ping_${rng.pick(['a', 'w_1', 'x'.repeat(48)])}` : rng.pick(['durabo_ping_', 'durabo_ping_A', `durabo_ping_${'x'.repeat(49)}`]);
+        const outcome = await run(`ping_listener(${channel})`, () => e.query('select * from durabo_v1.ping_listener($1)', [channel]));
+        return check(/^durabo_ping_[a-z0-9_]{1,48}$/.test(channel), outcome);
       }
       default: {
         // queue_channels, then an arm, perhaps a check, and the release (or the handover alone), as a
         // listener does; the session gives every key back in the same action.
         const names = rng.chance(0.95) ? QUEUES.filter(() => rng.chance(0.7)) : ['bad name'];
         const channels = await run(`queue_channels(${JSON.stringify(names)})`, () =>
-          e.query<{ queue: string; channel: string }>('select * from ripresa_v1.queue_channels($1)', [names]),
+          e.query<{ queue: string; channel: string }>('select * from durabo_v1.queue_channels($1)', [names]),
         );
         check(!names.includes('bad name'), channels);
         if (!channels.ok) return;
@@ -734,7 +734,7 @@ test('seeded: every family whose accepted inputs feed a claim, a transition or t
           ? { text: JSON.stringify(names.map((q) => ({ queue: q, capabilities }))), valid: true }
           : { text: rng.pick(['{}', '[{"queue": "bad name", "capabilities": []}]', '[{"queue": "f0"}]']), valid: false };
         const arm = await run(`wake_arm(${JSON.stringify(wake)}, ${work.text.slice(0, 200)})`, () =>
-          e.query<{ channel: string; key: string | null; state: string }>('select * from ripresa_v1.wake_arm($1, $2)', [wake, work.text]),
+          e.query<{ channel: string; key: string | null; state: string }>('select * from durabo_v1.wake_arm($1, $2)', [wake, work.text]),
         );
         check(work.valid, arm);
         if (!arm.ok) return;
@@ -742,11 +742,11 @@ test('seeded: every family whose accepted inputs feed a claim, a transition or t
         const armed = rows.filter((r) => r.key === 'arm').map((r) => r.channel);
         const covered = rows.filter((r) => r.key === 'cover').map((r) => r.channel);
         if (armed.length + covered.length > 0 && rng.chance(0.5)) {
-          check(true, await run('wake_check', () => e.query('select * from ripresa_v1.wake_check($1, $2)', [[...armed, ...covered], work.text])));
+          check(true, await run('wake_check', () => e.query('select * from durabo_v1.wake_check($1, $2)', [[...armed, ...covered], work.text])));
         }
-        const release = await run(`wake_release(${armed.length}, ${covered.length})`, () => e.query('select * from ripresa_v1.wake_release($1, $2)', [armed, covered]));
+        const release = await run(`wake_release(${armed.length}, ${covered.length})`, () => e.query('select * from durabo_v1.wake_release($1, $2)', [armed, covered]));
         check(true, release);
-        if (rng.chance(0.2)) check(true, await run('wake_handover', () => e.query('select * from ripresa_v1.wake_handover($1)', [wake])));
+        if (rng.chance(0.2)) check(true, await run('wake_handover', () => e.query('select * from durabo_v1.wake_handover($1)', [wake])));
         return;
       }
     }
@@ -757,11 +757,11 @@ test('seeded: every family whose accepted inputs feed a claim, a transition or t
     if (rng.chance(0.6)) {
       const ids = Array.from({ length: rng.int(1, 4) }, pickId);
       const reason = rng.chance(0.93) ? rng.pick(['gdpr', 'é'.repeat(500)]) : rng.pick(['', 'x'.repeat(1001)]);
-      const outcome = await run(`purge(${ids.length} ids, ${reason.slice(0, 20)})`, () => e.query('select * from ripresa_v1.purge($1::uuid[], $2)', [ids, reason]));
+      const outcome = await run(`purge(${ids.length} ids, ${reason.slice(0, 20)})`, () => e.query('select * from durabo_v1.purge($1::uuid[], $2)', [ids, reason]));
       return check(reason !== '' && reason.length <= 1000, outcome);
     }
     const queue = rng.chance(0.95) ? rng.pick(QUEUES) : 'bad name';
-    const outcome = await run(`recount_metrics(${queue})`, () => e.query('select * from ripresa_v1.recount_metrics($1, $2)', [queue, '{"reason": "drift"}']));
+    const outcome = await run(`recount_metrics(${queue})`, () => e.query('select * from durabo_v1.recount_metrics($1, $2)', [queue, '{"reason": "drift"}']));
     return check(queue !== 'bad name', outcome);
   };
 
@@ -774,7 +774,7 @@ test('seeded: every family whose accepted inputs feed a claim, a transition or t
     const queue = rng.pick(QUEUES);
     const capabilities = await caps();
     const outcome = await run(`claim(${queue}, ${limit}, ${leaseMs})`, () =>
-      e.query<Claimed>('select * from ripresa_v1.claim($1, $2, $3, $4, $5)', [WORKER, queue, capabilities, limit, leaseMs]),
+      e.query<Claimed>('select * from durabo_v1.claim($1, $2, $3, $4, $5)', [WORKER, queue, capabilities, limit, leaseMs]),
     );
     check(valid, outcome);
     if (outcome.ok) live.push(...value<Claimed[]>(outcome).filter((c) => c.task_id !== null));
@@ -782,7 +782,7 @@ test('seeded: every family whose accepted inputs feed a claim, a transition or t
 
   /** The payload of a claimed task, as an SDK hands it back after decoding and encoding it. */
   const roundTripped = async (c: Claimed): Promise<string> => {
-    const rows = rng.chance(0.5) ? [] : await e.query<{ text: string }>('select payload::text as text from ripresa_test.tasks where id = $1', [c.task_id]);
+    const rows = rng.chance(0.5) ? [] : await e.query<{ text: string }>('select payload::text as text from durabo_test.tasks where id = $1', [c.task_id]);
     return rows[0] ? pythonRoundTrip(rows[0].text) : javascriptRoundTrip(JSON.stringify(c.payload));
   };
   const genName = (): Gen => (rng.chance(0.95) ? { text: rng.pick(GOOD_TEXT), valid: true } : { text: rng.pick(BAD_TEXT), valid: false });
@@ -815,7 +815,7 @@ test('seeded: every family whose accepted inputs feed a claim, a transition or t
       // A repeat after a lost reply gets the original response, or lease_lost once retention deleted the task.
       const outcome = await run(`repeat on ${c.task_id}`, c.ended.call);
       check(true, outcome, [], reportsQuarantine(c.ended.response));
-      const gone = (await e.query('select 1 from ripresa_test.tasks where id = $1', [c.task_id])).length === 0;
+      const gone = (await e.query('select 1 from durabo_test.tasks where id = $1', [c.task_id])).length === 0;
       const repeated = value<unknown>(outcome);
       if (gone) expect({ seed, step, where, lost: JSON.stringify(repeated).includes('lease_lost') }).toEqual({ seed, step, where, lost: true });
       else expect({ seed, step, where, repeated }).toEqual({ seed, step, where, repeated: c.ended.response });
@@ -829,7 +829,7 @@ test('seeded: every family whose accepted inputs feed a claim, a transition or t
     const kind = toParent && rng.chance(0.6) ? 11 : rng.int(0, 21);
     if (kind <= 1) {
       const result: Gen = rng.chance(0.03) ? genBig(MIB) : rng.chance(0.6) ? { text: await roundTripped(c), valid: true } : genValue(rng);
-      const call = () => e.one('select ripresa_v1.complete($1, $2, $3, $4) as s', [...lease, result.text]);
+      const call = () => e.one('select durabo_v1.complete($1, $2, $3, $4) as s', [...lease, result.text]);
       const outcome = await run(`complete(${c.task_id}, ${result.text.slice(0, 200)})`, call);
       check(result.valid, outcome);
       if (outcome.ok) ending(call, outcome.value);
@@ -838,7 +838,7 @@ test('seeded: every family whose accepted inputs feed a claim, a transition or t
       const big = genBig(65_536 - 26);
       const error = rng.chance(0.04) ? { text: `{"type": "E", "message": ${big.text}}`, valid: big.valid } : genError(rng);
       const retryable = rng.chance(0.8);
-      const call = () => e.one('select * from ripresa_v1.fail($1, $2, $3, $4, $5)', [...lease, error.text, retryable]);
+      const call = () => e.one('select * from durabo_v1.fail($1, $2, $3, $4, $5)', [...lease, error.text, retryable]);
       const outcome = await run(`fail(${c.task_id}, ${error.text.slice(0, 200)}, ${retryable})`, call);
       check(error.valid, outcome);
       if (outcome.ok) ending(call, outcome.value);
@@ -847,10 +847,10 @@ test('seeded: every family whose accepted inputs feed a claim, a transition or t
       const reason = genError(rng);
       const call =
         which === 'quarantine'
-          ? () => e.one('select ripresa_v1.quarantine($1, $2, $3, $4) as s', [...lease, reason.text])
+          ? () => e.one('select durabo_v1.quarantine($1, $2, $3, $4) as s', [...lease, reason.text])
           : which === 'release'
-            ? () => e.one('select ripresa_v1.release($1, $2, $3) as s', lease)
-            : () => e.one('select ripresa_v1.acknowledge_cancel($1, $2, $3) as s', lease);
+            ? () => e.one('select durabo_v1.release($1, $2, $3) as s', lease)
+            : () => e.one('select durabo_v1.acknowledge_cancel($1, $2, $3) as s', lease);
       const outcome = await run(`${which}(${c.task_id})`, call);
       check(which !== 'quarantine' || reason.valid, outcome, [], which === 'quarantine');
       if (outcome.ok && which === 'quarantine' && value<{ s: string }>(outcome).s === 'quarantined') quarantinedByUs.add(c.task_id);
@@ -860,13 +860,13 @@ test('seeded: every family whose accepted inputs feed a claim, a transition or t
       const seq = genSeq();
       const name = genName();
       const outcome = await run(`put_checkpoint(${c.task_id}, ${seq}, ${envelope.text.slice(0, 200)})`, () =>
-        e.one('select * from ripresa_v1.put_checkpoint($1, $2, $3, $4, $5, $6, $7)', [...lease, seq, 'step', name.text, envelope.text]),
+        e.one('select * from durabo_v1.put_checkpoint($1, $2, $3, $4, $5, $6, $7)', [...lease, seq, 'step', name.text, envelope.text]),
       );
       check(envelope.valid && seq >= 0 && name.valid, outcome);
     } else if (kind === 5) {
       const delayMs = rng.chance(0.95) ? rng.pick([0, 1000, 60_000, 86_400_000, MAX_MS]) : -1;
       const seq = genSeq();
-      const call = () => e.one<{ status: string }>('select * from ripresa_v1.sleep($1, $2, $3, $4, $5, $6, $7)', [...lease, seq, 'nap', null, delayMs]);
+      const call = () => e.one<{ status: string }>('select * from durabo_v1.sleep($1, $2, $3, $4, $5, $6, $7)', [...lease, seq, 'nap', null, delayMs]);
       const outcome = await run(`sleep(${c.task_id}, ${seq}, ${delayMs})`, call);
       check(delayMs >= 0 && seq >= 0, outcome);
       const status = outcome.ok ? value<{ status: string }>(outcome).status : null;
@@ -881,7 +881,7 @@ test('seeded: every family whose accepted inputs feed a claim, a transition or t
       const queue = /"queue": "([^"]+)"/.exec(options.text)?.[1] ?? c.queue;
       const promised: Promised[] = [{ code: 'RP003' }, ...enqueuePromises(queue, task, options.text)];
       const outcome = await run(`spawn(${c.task_id}, ${seq}, ${task}, ${payload.text.slice(0, 100)}, ${options.text.slice(0, 300)})`, () =>
-        e.one<{ status: string; child_id: string | null; created: boolean | null }>('select * from ripresa_v1.spawn($1, $2, $3, $4, $5, $6, $7, $8)', [
+        e.one<{ status: string; child_id: string | null; created: boolean | null }>('select * from durabo_v1.spawn($1, $2, $3, $4, $5, $6, $7, $8)', [
           ...lease,
           seq,
           name.text,
@@ -906,27 +906,27 @@ test('seeded: every family whose accepted inputs feed a claim, a transition or t
       const payload = genMessage();
       const valid = seq >= 0 && name.valid && target.valid && topic.valid && payload.valid;
       const outcome = await run(`send durable(${c.task_id}, ${seq}, ${target.text}, ${topic.text.slice(0, 40)}, ${payload.text.slice(0, 100)})`, () =>
-        e.one('select * from ripresa_v1.send($1, $2, $3, $4, $5, $6::jsonb, $7, $8::jsonb)', [...lease, seq, name.text, target.text, topic.text, payload.text]),
+        e.one('select * from durabo_v1.send($1, $2, $3, $4, $5, $6::jsonb, $7, $8::jsonb)', [...lease, seq, name.text, target.text, topic.text, payload.text]),
       );
       check(valid, outcome, [{ code: 'RP003' }]);
     } else if (kind === 9 || kind === 10) {
       const seq = genSeq();
       const name = genName();
       const topic: Gen = rng.chance(0.3)
-        ? { text: `ripresa:approval:${rng.pick(APPROVALS)}`, valid: true }
+        ? { text: `durabo:approval:${rng.pick(APPROVALS)}`, valid: true }
         : rng.chance(0.93)
           ? { text: rng.pick(TOPICS), valid: true }
           : { text: rng.pick(BAD_TEXT), valid: false };
       const timeout = genTimeout();
       const valid = seq >= 0 && name.valid && topic.valid && timeoutOk(timeout);
-      const call = () => e.one<{ status: string }>('select * from ripresa_v1.receive($1, $2, $3, $4, $5, $6, $7)', [...lease, seq, name.text, topic.text, timeout]);
+      const call = () => e.one<{ status: string }>('select * from durabo_v1.receive($1, $2, $3, $4, $5, $6, $7)', [...lease, seq, name.text, topic.text, timeout]);
       const outcome = await run(`receive(${c.task_id}, ${seq}, ${topic.text.slice(0, 40)}, ${timeout})`, call);
       check(valid, outcome);
       const status = outcome.ok ? value<{ status: string }>(outcome).status : null;
       if (status === 'waiting' || status === 'cancelled') ending(call, value<unknown>(outcome));
     } else if (kind === 11) {
       const mine = children.get(c.task_id) ?? [];
-      const existing = (await e.query<{ id: string }>('select id from ripresa_test.tasks where parent_id = $1 and id = any($2::uuid[])', [c.task_id, mine])).map(
+      const existing = (await e.query<{ id: string }>('select id from durabo_test.tasks where parent_id = $1 and id = any($2::uuid[])', [c.task_id, mine])).map(
         (r) => r.id,
       );
       const picked = mine.filter((id) => existing.includes(id) && rng.chance(0.7));
@@ -950,7 +950,7 @@ test('seeded: every family whose accepted inputs feed a claim, a transition or t
       if (!listOk && list.length === 0 && rng.chance(0.9)) return;
       const valid = listOk && seq >= 0 && name.valid && mode !== 'some' && timeoutOk(timeout) && options.valid;
       const call = () =>
-        e.one<{ status: string }>('select * from ripresa_v1.wait_tasks($1, $2, $3, $4, $5, $6::uuid[], $7, $8, $9)', [
+        e.one<{ status: string }>('select * from durabo_v1.wait_tasks($1, $2, $3, $4, $5, $6::uuid[], $7, $8, $9)', [
           ...lease,
           seq,
           name.text,
@@ -967,7 +967,7 @@ test('seeded: every family whose accepted inputs feed a claim, a transition or t
       const seq = genSeq();
       const name: Gen = rng.chance(0.93) ? { text: rng.pick(['fix-1', 'p.2', 'A']), valid: true } : { text: rng.pick(['', 'bad name', 'x'.repeat(129)]), valid: false };
       const outcome = await run(`patched(${c.task_id}, ${seq}, ${name.text.slice(0, 20)})`, () =>
-        e.one('select * from ripresa_v1.patched($1, $2, $3, $4, $5)', [...lease, seq, name.text]),
+        e.one('select * from durabo_v1.patched($1, $2, $3, $4, $5)', [...lease, seq, name.text]),
       );
       check(seq >= 0 && name.valid, outcome, [{ code: 'RP003' }]);
     } else if (kind === 13 || kind === 14) {
@@ -981,7 +981,7 @@ test('seeded: every family whose accepted inputs feed a claim, a transition or t
         entries = { text: rng.pick(['[]', '{}', `[${Array(101).fill('0').join(', ')}]`]), valid: false };
       }
       const outcome = await run(`log_append(${c.task_id}, ${seq}, ${log.text.slice(0, 20)}, ${entries.text.slice(0, 200)})`, () =>
-        e.one('select * from ripresa_v1.log_append($1, $2, $3, $4, $5, $6)', [...lease, seq, log.text, entries.text]),
+        e.one('select * from durabo_v1.log_append($1, $2, $3, $4, $5, $6)', [...lease, seq, log.text, entries.text]),
       );
       check(seq >= 0 && log.valid && entries.valid, outcome, [{ code: 'RP003' }]);
     } else if (kind === 15) {
@@ -1000,7 +1000,7 @@ test('seeded: every family whose accepted inputs feed a claim, a transition or t
         chunks = { text: rng.pick(['[]', '"x"', `[${nested(65)}]`, `[${JSON.stringify('x'.repeat(70_000))}]`, `[${Array(1001).fill('0').join(',')}]`]), valid: false };
       }
       const outcome = await run(`stream_append(${c.task_id}, ${seq}, ${tryNo}, ${chunks.text.slice(0, 200)})`, () =>
-        e.one('select * from ripresa_v1.stream_append($1, $2, $3, $4, $5, $6)', [...lease, seq, tryNo, chunks.text]),
+        e.one('select * from durabo_v1.stream_append($1, $2, $3, $4, $5, $6)', [...lease, seq, tryNo, chunks.text]),
       );
       check(seq >= 0 && tryNo >= 1 && chunks.valid, outcome);
     } else if (kind === 16) {
@@ -1016,7 +1016,7 @@ test('seeded: every family whose accepted inputs feed a claim, a transition or t
       const keys = rng.chance(0.95) ? BUDGET_KEYS.filter(() => rng.chance(0.5)) : rng.pick([[''], Array.from({ length: 17 }, (_, i) => `k${i}`)]);
       const keysOk = keys.length <= 16 && keys.every((k) => k !== '');
       const outcome = await run(`budget_reserve(${c.task_id}, ${seq}, ${amounts.text}, ${keys.length} keys)`, () =>
-        e.query('select * from ripresa_v1.budget_reserve($1, $2, $3, $4, $5, $6)', [...lease, seq, amounts.text, keys]),
+        e.query('select * from durabo_v1.budget_reserve($1, $2, $3, $4, $5, $6)', [...lease, seq, amounts.text, keys]),
       );
       // A seq already holding another reservation of this epoch is refused (22023, 340_budgets.sql).
       check(seq >= 0 && amounts.valid && keysOk, outcome, [{ code: '22023', message: /already holds another reservation/ }]);
@@ -1026,7 +1026,7 @@ test('seeded: every family whose accepted inputs feed a claim, a transition or t
         ? { text: rng.pick(['{}', '{"tokens": 50}', '{"cost": 9007199254740991, "model_calls": 1}', '{"tool_calls": 0}']), valid: true }
         : { text: rng.pick(['{"tokens": -1}', '[]', '{"joules": 2}']), valid: false };
       const outcome = await run(`budget_settle(${c.task_id}, ${seq}, ${usage.text})`, () =>
-        e.query('select ripresa_v1.budget_settle($1, $2, $3, $4, $5) as s', [...lease, seq, usage.text]),
+        e.query('select durabo_v1.budget_settle($1, $2, $3, $4, $5) as s', [...lease, seq, usage.text]),
       );
       check(seq >= 0 && usage.valid, outcome);
     } else if (kind === 18) {
@@ -1040,7 +1040,7 @@ test('seeded: every family whose accepted inputs feed a claim, a transition or t
         try {
           const { x } = await e.one<{ x: string }>('select pg_current_xact_id()::text as x');
           const id = xact === 'own' ? x : xact === 'other' ? '3' : null;
-          const row = await e.one('select * from ripresa_v1.transaction_checkpoint($1, $2, $3, $4, $5, $6, $7::xid8)', [...lease, seq, name.text, envelope.text, id]);
+          const row = await e.one('select * from durabo_v1.transaction_checkpoint($1, $2, $3, $4, $5, $6, $7::xid8)', [...lease, seq, name.text, envelope.text, id]);
           await e.query('commit');
           return row;
         } catch (err) {
@@ -1067,7 +1067,7 @@ test('seeded: every family whose accepted inputs feed a claim, a transition or t
         parts.push(`"delay_ms": ${good ? rng.pick(['0', '1000', '86400000']) : '-1'}`);
       }
       const options = `{${parts.join(', ')}}`;
-      const call = () => e.one<{ status: string }>('select * from ripresa_v1.continue_as_new($1, $2, $3, $4, $5)', [...lease, payload.text, options]);
+      const call = () => e.one<{ status: string }>('select * from durabo_v1.continue_as_new($1, $2, $3, $4, $5)', [...lease, payload.text, options]);
       const outcome = await run(`continue_as_new(${c.task_id}, ${payload.text.slice(0, 100)}, ${options})`, call);
       check(valid, outcome, drained.has(`${c.queue}/${c.task}/${version}`) ? [{ code: 'RP004' }] : []);
       if (outcome.ok) {
@@ -1119,11 +1119,11 @@ test('seeded: every family whose accepted inputs feed a claim, a transition or t
   // time passes until everything due by 2200 has finished, each wait answered (a message on its topic,
   // an approval's decision) and each task completing with its payload after an SDK's decode and encode.
   step = steps;
-  const { fired } = await e.one<{ fired: string }>('select coalesce(sum(fired), 0)::text as fired from ripresa_v1.schedules()');
-  for (const name of SCHEDULES) await e.query('select ripresa_v1.delete_schedule($1)', [name]);
+  const { fired } = await e.one<{ fired: string }>('select coalesce(sum(fired), 0)::text as fired from durabo_v1.schedules()');
+  for (const name of SCHEDULES) await e.query('select durabo_v1.delete_schedule($1)', [name]);
   for (const d of drained) {
     const [q, t, v] = d.split('/');
-    await e.query('select ripresa_v1.undrain_version($1, $2, $3)', [q, t, Number(v)]);
+    await e.query('select durabo_v1.undrain_version($1, $2, $3)', [q, t, Number(v)]);
   }
   for (const name of QUEUES) {
     await e.putQueue(name, {
@@ -1137,14 +1137,14 @@ test('seeded: every family whose accepted inputs feed a claim, a transition or t
     });
   }
   const answerWaits = async () => {
-    const waits = await e.query<{ task_id: string; topic: string }>(`select task_id, topic from ripresa.waits where kind = 'receive'`);
+    const waits = await e.query<{ task_id: string; topic: string }>(`select task_id, topic from durabo.waits where kind = 'receive'`);
     for (const w of waits) {
-      const approval = w.topic.startsWith('ripresa:approval:');
+      const approval = w.topic.startsWith('durabo:approval:');
       const outcome = approval
         ? await run(`drain decide(${w.task_id})`, () =>
-            e.query('select ripresa_v1.decide($1, $2, $3) as s', [w.task_id, w.topic.slice('ripresa:approval:'.length), 'approve']),
+            e.query('select durabo_v1.decide($1, $2, $3) as s', [w.task_id, w.topic.slice('durabo:approval:'.length), 'approve']),
           )
-        : await run(`drain send(${w.task_id})`, () => e.query('select * from ripresa_v1.send($1::jsonb, $2, $3::jsonb)', [JSON.stringify({ task_id: w.task_id }), w.topic, '"go"']));
+        : await run(`drain send(${w.task_id})`, () => e.query('select * from durabo_v1.send($1::jsonb, $2, $3::jsonb)', [JSON.stringify({ task_id: w.task_id }), w.topic, '"go"']));
       check(true, outcome);
     }
   };
@@ -1154,7 +1154,7 @@ test('seeded: every family whose accepted inputs feed a claim, a transition or t
     let claimedAny = false;
     const capabilities = await caps();
     for (const queue of QUEUES) {
-      const claimed = await e.query<Claimed>('select * from ripresa_v1.claim($1, $2, $3, $4, $5)', [WORKER, queue, capabilities, 1000, 3_600_000]);
+      const claimed = await e.query<Claimed>('select * from durabo_v1.claim($1, $2, $3, $4, $5)', [WORKER, queue, capabilities, 1000, 3_600_000]);
       for (const c of claimed) {
         if (c.task_id === null) {
           claimedAny = true;
@@ -1163,7 +1163,7 @@ test('seeded: every family whose accepted inputs feed a claim, a transition or t
         claimedAny = true;
         const result = await roundTripped(c);
         const outcome = await run(`drain complete(${c.task_id}, ${result.slice(0, 200)})`, () =>
-          e.one<{ s: string }>('select ripresa_v1.complete($1, $2, $3, $4) as s', [c.task_id, c.epoch, c.lease_token, result]),
+          e.one<{ s: string }>('select durabo_v1.complete($1, $2, $3, $4) as s', [c.task_id, c.epoch, c.lease_token, result]),
         );
         check(true, outcome);
         expect({ seed, step, where, status: value<unknown>(outcome) }).toEqual({ seed, step, where, status: { s: 'ok' } });
@@ -1179,7 +1179,7 @@ test('seeded: every family whose accepted inputs feed a claim, a transition or t
   // (a quarantined child isn't final: seed 2031374423, a parent waiting on a child its recovery
   // budget quarantined). The operator resumes each one, and the drain finishes them.
   for (const { id } of await checkQuarantines()) {
-    const outcome = await run(`drain resume(${id})`, () => e.one<{ s: string }>('select ripresa_v1.resume($1) as s', [id]));
+    const outcome = await run(`drain resume(${id})`, () => e.one<{ s: string }>('select durabo_v1.resume($1) as s', [id]));
     check(true, outcome);
     quarantinedByUs.delete(id);
   }
@@ -1190,25 +1190,25 @@ test('seeded: every family whose accepted inputs feed a claim, a transition or t
 
   // Every task due by 2200 has finished: the quarantined ones were resumed and drained too.
   const stuck = await e.query<{ id: string; state: string; run_at: Date; error_type: string | null }>(
-    `select id, state, run_at, error ->> 'type' as error_type from ripresa.tasks
+    `select id, state, run_at, error ->> 'type' as error_type from durabo.tasks
      where state not in ('succeeded', 'failed', 'cancelled') and run_at <= '2200-01-01 00:00:00+00'`,
   );
   expect({ seed, stuck }).toEqual({ seed, stuck: [] });
   await schedulesHealthy();
   const health = await e.one(
-    `select (select count(*) from ripresa.maintenance_errors where not (job = 'schedules' and sqlstate = 'RP004')) as maintenance_errors,
-            (select count(*) from ripresa.tasks t where (t.state = 'running') <> exists (select 1 from ripresa.leases l where l.task_id = t.id)) as lease_mismatches,
-            (select count(*) from ripresa.leases l where not exists (select 1 from ripresa.tasks t where t.id = l.task_id and t.state = 'running')) as stray_leases,
-            (select count(*) from ripresa_test.tasks t
-              where not t.deleting and t.epoch <> (select count(*) from ripresa_test.attempts a where a.task_id = t.id)) as attempt_mismatches,
-            (select count(*) from ripresa.waits) as open_waits,
-            (select count(*) from ripresa.budgets where reserved <> 0) as reserved_budgets`,
+    `select (select count(*) from durabo.maintenance_errors where not (job = 'schedules' and sqlstate = 'RP004')) as maintenance_errors,
+            (select count(*) from durabo.tasks t where (t.state = 'running') <> exists (select 1 from durabo.leases l where l.task_id = t.id)) as lease_mismatches,
+            (select count(*) from durabo.leases l where not exists (select 1 from durabo.tasks t where t.id = l.task_id and t.state = 'running')) as stray_leases,
+            (select count(*) from durabo_test.tasks t
+              where not t.deleting and t.epoch <> (select count(*) from durabo_test.attempts a where a.task_id = t.id)) as attempt_mismatches,
+            (select count(*) from durabo.waits) as open_waits,
+            (select count(*) from durabo.budgets where reserved <> 0) as reserved_budgets`,
   );
   expect({ seed, health }).toEqual({
     seed,
     health: { maintenance_errors: '0', lease_mismatches: '0', stray_leases: '0', attempt_mismatches: '0', open_waits: '0', reserved_budgets: '0' },
   });
-  const states = await e.query<{ state: string; n: string }>('select state, count(*) as n from ripresa_test.tasks group by state order by state');
+  const states = await e.query<{ state: string; n: string }>('select state, count(*) as n from durabo_test.tasks group by state order by state');
   console.log(`generative families run ${seed}: calls ${JSON.stringify(tally)}; tasks ${JSON.stringify(states)}; occurrences fired by the schedules left ${fired}`);
   // Not vacuous: every family was accepted at least once.
   for (const name of [

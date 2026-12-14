@@ -29,7 +29,7 @@ const MAX_SAFE = BigInt(Number.MAX_SAFE_INTEGER);
 /**
  * A value of the tagged encoding as a TypeScript user's value: {"$int"} a number, or a BigInt beyond
  * ±(2^53 − 1), which the SDK refuses; {"$float"} a number (NaN and the infinities too, which it
- * refuses); {"$timestamp"} the ripresa.iso() text the SDKs keep timestamps in values as (STATUS);
+ * refuses); {"$timestamp"} the durabo.iso() text the SDKs keep timestamps in values as (STATUS);
  * {"$absent"} an undefined member; {"$object"} its object, keys taken literally.
  */
 export function native(value: unknown): unknown {

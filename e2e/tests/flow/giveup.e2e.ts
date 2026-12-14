@@ -11,7 +11,7 @@ import { flowStatus } from './helpers.ts';
 /** Enqueues `n` tasks of task 'job' in one call, with `options` each. */
 async function enqueueMany(e: Engine, n: number, options: Record<string, unknown> = {}): Promise<void> {
   const items = Array.from({ length: n }, (_, i) => ({ queue: 'q', task: 'job', payload: i, options }));
-  await e.query('select * from ripresa_v1.enqueue_many($1)', [JSON.stringify(items)]);
+  await e.query('select * from durabo_v1.enqueue_many($1)', [JSON.stringify(items)]);
 }
 
 /** Asserts that `rows` is the give-up row alone. */
@@ -34,8 +34,8 @@ test.describe("the claim's give-up row", () => {
     await enqueueMany(e, 101);
     const holder = await db.session();
     await holder.query('begin');
-    await holder.query(`select 1 from ripresa.tasks where id = any (array(
-      select id from ripresa.tasks where state = 'ready' order by claim_rank, run_at, id limit 100)) for update`);
+    await holder.query(`select 1 from durabo.tasks where id = any (array(
+      select id from durabo.tasks where state = 'ready' order by claim_rank, run_at, id limit 100)) for update`);
     expectGiveUp(await e.claim('q', { limit: 5 }));
     await holder.query('rollback');
     const claimed = await e.claim('q', { limit: 5 });
@@ -64,8 +64,8 @@ test.describe("the claim's give-up row", () => {
     await enqueueMany(e, 101, { deadlines: { start_ms: 1000 } });
     await e.advance(2000);
     expectGiveUp(await e.claim('q', { limit: 1 }));
-    expect(await e.query("select count(*)::int as n from ripresa_test.tasks where state = 'failed'")).toEqual([{ n: 100 }]);
+    expect(await e.query("select count(*)::int as n from durabo_test.tasks where state = 'failed'")).toEqual([{ n: 100 }]);
     expect(await e.claim('q', { limit: 1 })).toEqual([]);
-    expect(await e.query("select count(*)::int as n from ripresa_test.tasks where state = 'failed'")).toEqual([{ n: 101 }]);
+    expect(await e.query("select count(*)::int as n from durabo_test.tasks where state = 'failed'")).toEqual([{ n: 101 }]);
   });
 });

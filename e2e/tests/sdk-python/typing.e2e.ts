@@ -23,7 +23,7 @@ interface Result {
 
 test.describe('python sdk: static type checking', () => {
   test('mypy --strict and pyright each fail on a wrong payload type, naming its line, and pass on the right one', { timeout: 300_000 }, async ({ python }) => {
-    const dir = mkdtempSync(join(tmpdir(), 'ripresa-typing-'));
+    const dir = mkdtempSync(join(tmpdir(), 'durabo-typing-'));
     try {
       const run = await python.run('typecheck.py', [dir], { timeoutMs: 280_000 });
       expect(run.code, run.process.output()).toBe(0);

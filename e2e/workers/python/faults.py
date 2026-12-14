@@ -1,4 +1,4 @@
-"""Named fault points (Python round 15, item 3), armed through ``ripresa.testing``. Prints one JSON line.
+"""Named fault points (Python round 15, item 3), armed through ``durabo.testing``. Prints one JSON line.
 
 faults.py checkpoint        drop_answer at checkpoint.committed_unanswered: the step's put_checkpoint
                             committed, its answer lost; the retry answers exists
@@ -18,17 +18,17 @@ import logging
 import sys
 from typing import Any
 
+import durabo
 import psycopg
-import ripresa
-from ripresa import testing
+from durabo import testing
 
-app = ripresa.App()
+app = durabo.App()
 ran: dict[str, int] = {"charge": 0, "debit": 0}
 LEDGER = "create table if not exists public.fx_ledger (task_id uuid not null, epoch bigint not null)"
 
 
 @app.task("fx_step", queue="fx")
-async def fx_step(ctx: ripresa.Context, p: dict[str, Any]) -> int:
+async def fx_step(ctx: durabo.Context, p: dict[str, Any]) -> int:
     def charge() -> int:
         ran["charge"] += 1
         return 42
@@ -37,7 +37,7 @@ async def fx_step(ctx: ripresa.Context, p: dict[str, Any]) -> int:
 
 
 @app.task("fx_tx", queue="fx")
-async def fx_tx(ctx: ripresa.Context, p: dict[str, Any]) -> dict[str, Any]:
+async def fx_tx(ctx: durabo.Context, p: dict[str, Any]) -> dict[str, Any]:
     async def debit(conn: psycopg.AsyncConnection[Any]) -> int:
         ran["debit"] += 1
         await conn.execute("insert into public.fx_ledger values (%s, %s)", (ctx.task_id, ctx.epoch))
@@ -47,7 +47,7 @@ async def fx_tx(ctx: ripresa.Context, p: dict[str, Any]) -> dict[str, Any]:
 
 
 @app.task("fx_hold", queue="fx")
-async def fx_hold(ctx: ripresa.Context, p: dict[str, Any]) -> int:
+async def fx_hold(ctx: durabo.Context, p: dict[str, Any]) -> int:
     await asyncio.sleep(2.5)  # a 2 s lease, renewed every 0.67 s
     return ctx.epoch
 
@@ -69,7 +69,7 @@ async def rows(task_id: Any, sql: str) -> int:
 
 async def scenario(name: str, arg: str | None) -> dict[str, Any]:
     lines = Lines()
-    logging.getLogger("ripresa").addHandler(lines)
+    logging.getLogger("durabo").addHandler(lines)
     async with await psycopg.AsyncConnection.connect(app.dsn, autocommit=True) as db:
         await db.execute(LEDGER)
     if name == "resume":
@@ -92,7 +92,7 @@ async def scenario(name: str, arg: str | None) -> dict[str, Any]:
     out.update(
         charge_ran=ran["charge"],
         debit_ran=ran["debit"],
-        checkpoints=await rows(ref.task_id, "select count(*) from ripresa_test.checkpoints where task_id = %s"),
+        checkpoints=await rows(ref.task_id, "select count(*) from durabo_test.checkpoints where task_id = %s"),
         ledger=await rows(ref.task_id, LEDGER_ROWS),
         logged=[line for line in lines.lines if "renewal" in line or "transactional step" in line],
     )
@@ -102,7 +102,7 @@ async def scenario(name: str, arg: str | None) -> dict[str, Any]:
 LEDGER_ROWS = "select count(*) from public.fx_ledger where task_id = %s"
 
 if __name__ == "__main__":
-    ripresa.enable_logging(logging.INFO)
+    durabo.enable_logging(logging.INFO)
     name = sys.argv[1]
     got = asyncio.run(scenario(name, sys.argv[2] if len(sys.argv) > 2 else None))
     print(json.dumps({"scenario": name, **got}, default=str), flush=True)

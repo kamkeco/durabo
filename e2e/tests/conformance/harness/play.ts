@@ -138,39 +138,39 @@ export function declaredCatch(scenario: Scenario, alias: string, op: number): Js
  */
 export const QUIET_MS = 1_500;
 /** A runner's polling: claims, lease renewals and ticks, and E07's listener's calls, which it sends however idle it is. */
-const POLLING_CALL = /ripresa_v1"?\s*\.\s*"?(claim|renew|tick|wake_arm|wake_check|wake_release|wake_handover|ping_listener)\b/i;
+const POLLING_CALL = /durabo_v1"?\s*\.\s*"?(claim|renew|tick|wake_arm|wake_check|wake_release|wake_handover|ping_listener)\b/i;
 
 /**
  * T22: each state has its predicate (the specification's S1 to S6, docs/spec/invariants.md, and the
  * attempts of state-machine section 7). Rows returned are violations.
  */
 const STATE_PREDICATES = `
-  select 'finished_at is set exactly when the task is terminal' as rule, t.id from ripresa.tasks as t
+  select 'finished_at is set exactly when the task is terminal' as rule, t.id from durabo.tasks as t
     where (t.state in ('succeeded', 'failed', 'cancelled')) <> (t.finished_at is not null)
   union all
-  select 'no cancellation is pending on a task that can still be promoted, claimed or woken', t.id from ripresa.tasks as t
+  select 'no cancellation is pending on a task that can still be promoted, claimed or woken', t.id from durabo.tasks as t
     where t.cancel_requested and t.state in ('scheduled', 'ready', 'held', 'waiting')
   union all
-  select 'a lease token and a worker are set exactly when the task is running', t.id from ripresa.tasks as t
+  select 'a lease token and a worker are set exactly when the task is running', t.id from durabo.tasks as t
     where (t.state = 'running') <> (t.lease_token is not null) or (t.state = 'running') <> (t.worker_id is not null)
   union all
-  select 'a lease row exists exactly when the task is running', t.id from ripresa.tasks as t
-    where (t.state = 'running') <> exists (select 1 from ripresa.leases as l where l.task_id = t.id)
+  select 'a lease row exists exactly when the task is running', t.id from durabo.tasks as t
+    where (t.state = 'running') <> exists (select 1 from durabo.leases as l where l.task_id = t.id)
   union all
-  select 'a failed or quarantined task has an error', t.id from ripresa.tasks as t
+  select 'a failed or quarantined task has an error', t.id from durabo.tasks as t
     where t.state in ('failed', 'quarantined') and t.error is null
   union all
-  select 'only a succeeded task has a result', t.id from ripresa.tasks as t where t.result is not null and t.state <> 'succeeded'
+  select 'only a succeeded task has a result', t.id from durabo.tasks as t where t.result is not null and t.state <> 'succeeded'
   union all
-  select 'a running attempt at the current epoch exists exactly when the task is running', t.id from ripresa.tasks as t
+  select 'a running attempt at the current epoch exists exactly when the task is running', t.id from durabo.tasks as t
     where (t.state = 'running') <> exists (
-      select 1 from ripresa.attempts as a where a.task_id = t.id and a.outcome = 'running' and a.epoch = t.epoch)
+      select 1 from durabo.attempts as a where a.task_id = t.id and a.outcome = 'running' and a.epoch = t.epoch)
   union all
-  select 'attempts are numbered 1..epoch, one per claim', t.id from ripresa.tasks as t
-    where (select count(*) from ripresa.attempts as a where a.task_id = t.id) <> t.epoch
-       or exists (select 1 from ripresa.attempts as a where a.task_id = t.id and (a.epoch < 1 or a.epoch > t.epoch))
+  select 'attempts are numbered 1..epoch, one per claim', t.id from durabo.tasks as t
+    where (select count(*) from durabo.attempts as a where a.task_id = t.id) <> t.epoch
+       or exists (select 1 from durabo.attempts as a where a.task_id = t.id and (a.epoch < 1 or a.epoch > t.epoch))
   union all
-  select 'an attempt has ended exactly when its outcome is final', a.task_id from ripresa.attempts as a
+  select 'an attempt has ended exactly when its outcome is final', a.task_id from durabo.attempts as a
     where (a.outcome = 'running') = (a.ended_at is not null)`;
 
 export async function play(scenario: Scenario, fx: PlayFixtures, options: PlayOptions): Promise<PlayResult> {
@@ -199,25 +199,25 @@ export async function play(scenario: Scenario, fx: PlayFixtures, options: PlayOp
   const events = new Map<string, RunnerEvent[]>();
 
   const session: pg.Client = await clock.session();
-  // E17's history layout: a finished task and its history have left ripresa.tasks and the members,
+  // E17's history layout: a finished task and its history have left durabo.tasks and the members,
   // so the suite's reads of them go through the test views over both places.
   const views = await testViews(session);
   const both = (sql: string): string => overBothPlaces(sql, views);
   await installTransitionLog(session);
   let now = await clock.set(scenario.clock);
   const target = new URL(db.url);
-  // Behind a transaction pooler (RIPRESA_TEST_POOLER_URL), each cycle carries the clock (wire.ts).
+  // Behind a transaction pooler (DURABO_TEST_POOLER_URL), each cycle carries the clock (wire.ts).
   const recording = new RecordingProxy({ host: target.hostname, port: Number(target.port || 5432) }, { pooled: POOLER_URL !== undefined });
   await recording.start();
   await recording.setClock(now);
   const signatures = await loadSignatures(session);
   for (const [name, queue] of Object.entries(scenario.queues)) {
-    // E06's per-task bounds are ripresa.queues columns until put_queue takes them as options
+    // E06's per-task bounds are durabo.queues columns until put_queue takes them as options
     // (contract, "Waits, mailboxes and child workflows (E06)", Bounds): the suite sets them itself.
     const { max_task_messages: messages, max_task_children: children, ...options } = queue;
-    await session.query('select * from ripresa_v1.put_queue($1, $2::jsonb)', [name, canonical(untag(obj(Object.entries(options))))]);
+    await session.query('select * from durabo_v1.put_queue($1, $2::jsonb)', [name, canonical(untag(obj(Object.entries(options))))]);
     if (messages !== undefined || children !== undefined) {
-      await session.query('update ripresa.queues set max_task_messages = coalesce($2, max_task_messages), max_task_children = coalesce($3, max_task_children) where name = $1',
+      await session.query('update durabo.queues set max_task_messages = coalesce($2, max_task_messages), max_task_children = coalesce($3, max_task_children) where name = $1',
         [name, num(messages) ?? null, num(children) ?? null]);
     }
   }
@@ -261,7 +261,7 @@ export async function play(scenario: Scenario, fx: PlayFixtures, options: PlayOp
     for (let more = true; more;) {
       more = false;
       const { rows } = await session.query<{ parent: string; name: string; child: string | null }>(
-        both("select c.task_id::text as parent, c.name, c.value ->> 'task_id' as child from ripresa.checkpoints as c where c.kind = 'spawn' and c.task_id = any($1::uuid[]) order by c.task_id, c.seq"),
+        both("select c.task_id::text as parent, c.name, c.value ->> 'task_id' as child from durabo.checkpoints as c where c.kind = 'spawn' and c.task_id = any($1::uuid[]) order by c.task_id, c.seq"),
         [[...aliases.keys()]]);
       for (const r of rows) {
         if (r.child === null || aliases.has(r.child) || !aliases.has(r.parent)) continue;
@@ -283,7 +283,7 @@ export async function play(scenario: Scenario, fx: PlayFixtures, options: PlayOp
     }
   };
   const stateOf = async (id: string): Promise<string> => {
-    const { rows } = await session.query<{ state: string }>(both('select state from ripresa.tasks where id = $1'), [id]);
+    const { rows } = await session.query<{ state: string }>(both('select state from durabo.tasks where id = $1'), [id]);
     return rows[0]?.state ?? 'deleted';
   };
   /** A graceful stop: `stopped`, then exit code 0 (runner-protocol.md, "Commands"). */
@@ -303,7 +303,7 @@ export async function play(scenario: Scenario, fx: PlayFixtures, options: PlayOp
     for (const call of recording.calls) {
       const result = call.results.at(-1);
       if (call.app !== app || !call.done || call.replyLost === true || call.error !== undefined || call.rolledBack === true || result === undefined) continue;
-      if (!/ripresa_v1"?\s*\.\s*"?claim\b/i.test(call.sql)) continue;
+      if (!/durabo_v1"?\s*\.\s*"?claim\b/i.test(call.sql)) continue;
       const [id, epoch] = ['task_id', 'epoch'].map((c) => result.columns.indexOf(c)) as [number, number];
       // A row with no task_id reports heads the claim couldn't take (STATUS: a claim reports work it couldn't take).
       if (id >= 0 && epoch >= 0) for (const row of result.rows) if (row[id] !== null) started.add(`${row[id]}@${row[epoch]}`);
@@ -425,7 +425,7 @@ export async function play(scenario: Scenario, fx: PlayFixtures, options: PlayOp
     drop_notifications: async (a) => {
       const proxy = runners.get(String(a.runner ?? 'A'))?.proxy;
       if (proxy === undefined) throw new Error(`no runner ${String(a.runner)}`);
-      proxy.setNotificationFaults({ drop: 1, channels: /^ripresa_wake_/ });
+      proxy.setNotificationFaults({ drop: 1, channels: /^durabo_wake_/ });
     },
     await_dropped: async (a) => {
       const proxy = runners.get(String(a.runner ?? 'A'))?.proxy;
@@ -446,7 +446,7 @@ export async function play(scenario: Scenario, fx: PlayFixtures, options: PlayOp
         // The suite's own producer call; with rollback, in a transaction that is then rolled back.
         if (a.rollback === true) await session.query('begin');
         const { rows } = await session.query<{ task_id: string; created: boolean }>(
-          'select task_id, created from ripresa_v1.enqueue($1, $2, $3::jsonb, $4::jsonb)',
+          'select task_id, created from durabo_v1.enqueue($1, $2, $3::jsonb, $4::jsonb)',
           [task.queue, task.task, canonical(untag(task.payload)), canonical(untag(task.options ?? {}))]);
         if (a.rollback === true) await session.query('rollback');
         reply = { event: 'enqueued', task_id: rows[0]!.task_id, created: rows[0]!.created };
@@ -478,7 +478,7 @@ export async function play(scenario: Scenario, fx: PlayFixtures, options: PlayOp
     cancel: async (a) => {
       const id = await taskId(a.task);
       let status: string;
-      if (a.via === 'suite') status = (await session.query<{ s: string }>('select ripresa_v1.cancel($1) as s', [id])).rows[0]!.s;
+      if (a.via === 'suite') status = (await session.query<{ s: string }>('select durabo_v1.cancel($1) as s', [id])).rows[0]!.s;
       else status = String((await runnerFor(a.via).request({ type: 'cancel', task_id: id }, awaitMs)).status);
       if (typeof a.expect === 'string' && status !== a.expect) throw new Error(`cancel ${String(a.task)}: ${status}, expected ${a.expect}`);
     },
@@ -491,30 +491,30 @@ export async function play(scenario: Scenario, fx: PlayFixtures, options: PlayOp
       if (heads !== undefined) throw new Error('lock_heads: heads are locked already');
       const n = num(a.count) ?? 100;
       const { rows } = await session.query<{ id: string }>(
-        "select (ripresa_v1.enqueue($1, $2, 'null'::jsonb, '{}'::jsonb)).task_id as id from generate_series(1, $3)", [String(a.queue), String(a.handler), n]);
+        "select (durabo_v1.enqueue($1, $2, 'null'::jsonb, '{}'::jsonb)).task_id as id from generate_series(1, $3)", [String(a.queue), String(a.handler), n]);
       rows.forEach(({ id }, k) => {
         aliases.set(id, `head-${k + 1}`);
       });
       heads = { locker: await clock.session(), ids: rows.map((r) => r.id) };
       await heads.locker.query('begin');
-      const locked = await heads.locker.query('select id from ripresa.tasks where id = any($1::uuid[]) for update', [heads.ids]);
+      const locked = await heads.locker.query('select id from durabo.tasks where id = any($1::uuid[]) for update', [heads.ids]);
       if (locked.rowCount !== n) throw new Error(`lock_heads: locked ${locked.rowCount} of ${n} heads`);
     },
     unlock_heads: async () => {
       if (heads === undefined) throw new Error('unlock_heads: no heads are locked');
-      for (const id of heads.ids) await heads.locker.query('select ripresa_v1.cancel($1)', [id]);
+      for (const id of heads.ids) await heads.locker.query('select durabo_v1.cancel($1)', [id]);
       await heads.locker.query('commit');
       heads = undefined;
     },
     // E11's drains (contract, "Versions and drains"), as an administrator makes them: the suite's own
     // session, at READ COMMITTED, outside any transaction.
     drain: async (a) => {
-      const { rows } = await session.query<{ s: string }>('select ripresa_v1.drain_version($1, $2, $3) as s', [String(a.queue), String(a.handler), num(a.version)]);
+      const { rows } = await session.query<{ s: string }>('select durabo_v1.drain_version($1, $2, $3) as s', [String(a.queue), String(a.handler), num(a.version)]);
       const want = typeof a.expect === 'string' ? a.expect : 'draining';
       if (rows[0]!.s !== want) throw new Error(`drain ${String(a.queue)}/${String(a.handler)}@${String(num(a.version))}: ${rows[0]!.s}, expected ${want}`);
     },
     undrain: async (a) => {
-      const { rows } = await session.query<{ s: string }>('select ripresa_v1.undrain_version($1, $2, $3) as s', [String(a.queue), String(a.handler), num(a.version)]);
+      const { rows } = await session.query<{ s: string }>('select durabo_v1.undrain_version($1, $2, $3) as s', [String(a.queue), String(a.handler), num(a.version)]);
       const want = typeof a.expect === 'string' ? a.expect : 'undrained';
       if (rows[0]!.s !== want) throw new Error(`undrain ${String(a.queue)}/${String(a.handler)}@${String(num(a.version))}: ${rows[0]!.s}, expected ${want}`);
     },
@@ -524,7 +524,7 @@ export async function play(scenario: Scenario, fx: PlayFixtures, options: PlayOp
       let state = '';
       for (;;) {
         try {
-          const { rows } = await session.query<{ s: { state: string } }>('select ripresa_v1.drain_status($1, $2, $3) as s', [String(a.queue), String(a.handler), num(a.version)]);
+          const { rows } = await session.query<{ s: { state: string } }>('select durabo_v1.drain_status($1, $2, $3) as s', [String(a.queue), String(a.handler), num(a.version)]);
           state = rows[0]!.s.state;
         } catch (error) {
           if ((error as { code?: string }).code !== '40001') throw error;
@@ -535,7 +535,7 @@ export async function play(scenario: Scenario, fx: PlayFixtures, options: PlayOp
       }
     },
     resume_task: async (a) => {
-      const { rows } = await session.query<{ s: string }>('select ripresa_v1.resume($1) as s', [await taskId(a.task)]);
+      const { rows } = await session.query<{ s: string }>('select durabo_v1.resume($1) as s', [await taskId(a.task)]);
       if (rows[0]!.s !== 'resumed') throw new Error(`resume ${String(a.task)}: ${rows[0]!.s}`);
     },
     await_kill_point: async (a) => {
@@ -572,7 +572,7 @@ export async function play(scenario: Scenario, fx: PlayFixtures, options: PlayOp
       let reply: RunnerEvent;
       if (a.via === 'suite') {
         try {
-          const { rows } = await session.query<{ status: string; task_id: string | null }>('select status, task_id from ripresa_v1.send($1::jsonb, $2, $3::jsonb)',
+          const { rows } = await session.query<{ status: string; task_id: string | null }>('select status, task_id from durabo_v1.send($1::jsonb, $2, $3::jsonb)',
             [JSON.stringify(target), String(a.topic), canonical(untag(payload))]);
           reply = { event: 'sent', delivery: rows[0]!.status };
         } catch (error) {
@@ -622,7 +622,7 @@ export async function play(scenario: Scenario, fx: PlayFixtures, options: PlayOp
       const from = recording.calls.length;
       const released = recording.releaseCalls(app, fn);
       if (fn === undefined || released === 0) return;
-      const pattern = new RegExp(`ripresa_v1"?\\s*\\.\\s*"?${fn}\\b`, 'i');
+      const pattern = new RegExp(`durabo_v1"?\\s*\\.\\s*"?${fn}\\b`, 'i');
       const deadline = Date.now() + waitMs(a);
       while (recording.calls.slice(from).filter((c) => c.app === app && c.done && pattern.test(c.sql)).length < released) {
         if (Date.now() > deadline) throw new Error(`runner ${String(a.runner ?? 'A')}: the ${released} ${fn} call(s) released weren't answered within ${waitMs(a)} ms`);
@@ -648,12 +648,12 @@ export async function play(scenario: Scenario, fx: PlayFixtures, options: PlayOp
     await_call: async (a) => {
       const from = recording.calls.length;
       const app = `conformance-${String(a.runner ?? 'A')}`;
-      const pattern = new RegExp(`ripresa_v1"?\\s*\\.\\s*"?${String(a.call)}\\b`, 'i');
+      const pattern = new RegExp(`durabo_v1"?\\s*\\.\\s*"?${String(a.call)}\\b`, 'i');
       const deadline = Date.now() + (waitMs(a));
       if (a.blocked === true) {
         // Until the call waits on a lock, such as the task row lock_task holds (review F12).
         const sql = "select 1 from pg_stat_activity where application_name = $1 and wait_event_type = 'Lock' and query ~* $2";
-        while ((await session.query(sql, [app, `ripresa_v1"?\\s*\\.\\s*"?${String(a.call)}\\M`])).rows.length === 0) {
+        while ((await session.query(sql, [app, `durabo_v1"?\\s*\\.\\s*"?${String(a.call)}\\M`])).rows.length === 0) {
           if (Date.now() > deadline) throw new Error(`runner ${String(a.runner ?? 'A')} had no ${String(a.call)} call waiting on a lock within ${waitMs(a)} ms`);
           await new Promise((r) => setTimeout(r, 25));
         }
@@ -675,25 +675,25 @@ export async function play(scenario: Scenario, fx: PlayFixtures, options: PlayOp
         for (const { name } of rows) await session.query(`alter table ${table} drop constraint "${name.replace(/"/g, '""')}"`);
       };
       if (typeof a.payload === 'string') {
-        await unchecked('ripresa.tasks', 'payload');
-        await session.query('update ripresa.tasks set payload = $2::jsonb where id = $1', [id, a.payload]);
+        await unchecked('durabo.tasks', 'payload');
+        await session.query('update durabo.tasks set payload = $2::jsonb where id = $1', [id, a.payload]);
       }
       // A retry policy tick can't read (T24): only the engine reads it, when a deadline or the reaper ends the attempt.
       if (typeof a.retry === 'string') {
-        await unchecked('ripresa.tasks', 'retry');
-        await session.query('update ripresa.tasks set retry = $2::jsonb where id = $1', [id, a.retry]);
+        await unchecked('durabo.tasks', 'retry');
+        await session.query('update durabo.tasks set retry = $2::jsonb where id = $1', [id, a.retry]);
       }
       if (isObject(a.checkpoint ?? null)) {
         const c = a.checkpoint as JsonObject;
-        await unchecked('ripresa.checkpoints', 'value');
-        await session.query(`insert into ripresa.checkpoints (task_id, seq, kind, name, value, epoch, created_at)
-          select t.id, $2, $3, $4, $5::jsonb, t.epoch, ripresa.now() from ripresa.tasks as t where t.id = $1
+        await unchecked('durabo.checkpoints', 'value');
+        await session.query(`insert into durabo.checkpoints (task_id, seq, kind, name, value, epoch, created_at)
+          select t.id, $2, $3, $4, $5::jsonb, t.epoch, durabo.now() from durabo.tasks as t where t.id = $1
           on conflict (task_id, seq) do update set value = excluded.value`, [id, num(c.seq), String(c.kind), String(c.name), String(c.value)]);
       }
       // A resolved child wait's recorded row gone: a set of rows its record doesn't fit (E06, rule 7).
       if (isObject(a.delete_wait_result ?? null)) {
         const w = a.delete_wait_result as JsonObject;
-        const { rowCount } = await session.query('delete from ripresa.wait_results where task_id = $1 and seq = $2 and idx = $3', [id, num(w.seq), num(w.idx)]);
+        const { rowCount } = await session.query('delete from durabo.wait_results where task_id = $1 and seq = $2 and idx = $3', [id, num(w.seq), num(w.idx)]);
         if (rowCount !== 1) throw new Error(`corrupt: ${String(a.task)} has no recorded row at seq ${num(w.seq)}, idx ${num(w.idx)}`);
       }
     },
@@ -705,11 +705,11 @@ export async function play(scenario: Scenario, fx: PlayFixtures, options: PlayOp
       const id = await taskId(a.task);
       locker = await clock.session();
       await locker.query('begin');
-      await locker.query('select 1 from ripresa.tasks where id = $1 for update', [id]);
+      await locker.query('select 1 from durabo.tasks where id = $1 for update', [id]);
       if (isObject(a.checkpoint ?? null)) {
         const c = a.checkpoint as JsonObject;
-        await locker.query(`insert into ripresa.checkpoints (task_id, seq, kind, name, value, epoch, created_at)
-          select t.id, $2, $3, $4, $5::jsonb, t.epoch, ripresa.now() from ripresa.tasks as t where t.id = $1`,
+        await locker.query(`insert into durabo.checkpoints (task_id, seq, kind, name, value, epoch, created_at)
+          select t.id, $2, $3, $4, $5::jsonb, t.epoch, durabo.now() from durabo.tasks as t where t.id = $1`,
         [id, num(c.seq), String(c.kind), String(c.name), String(c.value)]);
       }
     },
@@ -726,7 +726,7 @@ export async function play(scenario: Scenario, fx: PlayFixtures, options: PlayOp
     tick: async () => {
       const deadline = Date.now() + awaitMs;
       for (;;) {
-        const { rows } = await session.query<{ report: Record<string, unknown> | null }>('select report from ripresa_v1.tick()');
+        const { rows } = await session.query<{ report: Record<string, unknown> | null }>('select report from durabo_v1.tick()');
         const report = rows[0]?.report ?? {};
         const more = Object.values(report).some((job) => job !== null && typeof job === 'object' && (job as { more?: unknown }).more === true);
         const skipped = Array.isArray(report.skipped) ? report.skipped.map(String) : [];
@@ -755,7 +755,7 @@ export async function play(scenario: Scenario, fx: PlayFixtures, options: PlayOp
   if (locker !== undefined) await locker.query('rollback').catch(() => {});
   if (heads !== undefined) {
     // A script that never unlocked its heads: cancel them, as unlock_heads would, so no runner claims the suite's tasks.
-    for (const id of heads.ids) await heads.locker.query('select ripresa_v1.cancel($1)', [id]).catch(() => {});
+    for (const id of heads.ids) await heads.locker.query('select durabo_v1.cancel($1)', [id]).catch(() => {});
     await heads.locker.query('commit').catch(() => {});
     if (!failed) problems.push('the script locked heads it never unlocked (unlock_heads)');
   }
@@ -813,7 +813,7 @@ export async function play(scenario: Scenario, fx: PlayFixtures, options: PlayOp
     if (alias.startsWith('<')) problems.push(`calls the suite could not attribute to a task (${alias}): ${[...trace.producer, ...trace.worker].map(canonical).join('; ')}`);
   }
   // Every row is a task the script enqueued: a refused enqueue must leave none.
-  const { rows: stray } = await session.query<{ id: string }>(both('select id from ripresa.tasks'));
+  const { rows: stray } = await session.query<{ id: string }>(both('select id from durabo.tasks'));
   for (const { id } of stray) if (!aliases.has(id)) problems.push(`task ${id} exists, but no enqueue the script made returned it, and no spawn checkpoint names it`);
   for (const [label, list] of events) problems.push(...auditEvents(scenario, label, list, aliases));
   // When each attempt's handler_done reached the suite, by task@epoch as the audit names it (review 3 N2).

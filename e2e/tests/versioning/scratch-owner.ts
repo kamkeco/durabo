@@ -6,7 +6,7 @@
 //                                          then `rejected <message>`
 //   node scratch-owner.ts freeport-hangs   the same, with net's listen never answering: freePort
 //                                          rejects after its bound (round 1j, Astra's follow-up)
-//   node scratch-owner.ts sql-hangs        startScratchPrimary, run with RIPRESA_E2E_SCRATCH_SQL_MS:
+//   node scratch-owner.ts sql-hangs        startScratchPrimary, run with DURABO_E2E_SCRATCH_SQL_MS:
 //                                          prints `ready <json>` (dir), then, for primary.sql on a
 //                                          60 s pg_sleep, `server <ms> <message>`, and for one
 //                                          with statement_timeout off, `client <ms> <message>`

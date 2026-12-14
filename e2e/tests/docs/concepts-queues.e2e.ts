@@ -16,7 +16,7 @@ test.describe('docs: concepts, queues and flow control', () => {
       const { worker, printed } = await runBeside(procs, at);
       expect(printed.slice(-2)).toEqual(['same task: True, created: True, False', 'ada@example.com']);
       expect(lines(worker, 'welcome sent to ')).toEqual([expect.stringMatching(/^welcome sent to ada@example\.com, key \S+:\d+:send$/)]);
-      expect((await db.one<{ n: number }>("select count(*)::int as n from ripresa_test.tasks where task = 'welcome'")).n).toBe(1);
+      expect((await db.one<{ n: number }>("select count(*)::int as n from durabo_test.tasks where task = 'welcome'")).n).toBe(1);
       await worker.kill();
     } finally {
       rmSync(at.dir, { recursive: true, force: true });
@@ -30,7 +30,7 @@ test.describe('docs: concepts, queues and flow control', () => {
       { name: 'emails', max_running: 5, max_running_per_key: 1, max_outstanding: 10_000 },
     ]);
     // In force for every worker: flow_status reports the queue's own limit and its admission limit.
-    const status = await db.query<{ kind: string }>("select kind from ripresa_v1.flow_status('emails')");
+    const status = await db.query<{ kind: string }>("select kind from durabo_v1.flow_status('emails')");
     expect(status.map((s) => s.kind)).toEqual(expect.arrayContaining(['admission', 'queue']));
   });
 

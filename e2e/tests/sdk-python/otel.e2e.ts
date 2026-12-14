@@ -28,18 +28,18 @@ interface SpanLine {
   readonly pid: number;
 }
 
-const READY = /ripresa\.worker: worker \S+ started/;
+const READY = /durabo\.worker: worker \S+ started/;
 const SCHEMA_URL = 'https://opentelemetry.io/schemas/1.45.0';
 // 2.8's lists: every span name and attribute key the SDK may emit.
 const SPAN_NAMES = [/^send( \S+)?$/, /^process \S+$/, /^step \S+$/, /^sleep \S+$/, /^receive( \S+)?$/, /^wait \S+$/, /^transaction \S+$/, /^message( \S+)?$/];
 const ATTRIBUTE_KEYS = new Set([
   'messaging.system', 'messaging.destination.name', 'messaging.operation.type', 'messaging.operation.name',
-  'messaging.message.id', 'messaging.batch.message_count', 'error.type', 'ripresa.error.code',
-  'ripresa.task.id', 'ripresa.task.name', 'ripresa.task.version', 'ripresa.task.epoch', 'ripresa.task.run',
-  'ripresa.task.failures', 'ripresa.worker.id', 'ripresa.attempt.outcome', 'ripresa.enqueue.outcome',
-  'ripresa.enqueue.created', 'ripresa.enqueue.existing', 'ripresa.step.seq', 'ripresa.step.replayed',
-  'ripresa.step.retry', 'ripresa.sleep.wake_at', 'ripresa.wait.topic', 'ripresa.wait.mode', 'ripresa.wait.children',
-  'ripresa.wait.deadline_at', 'ripresa.wait.outcome', 'ripresa.transaction.isolation', 'ripresa.transaction.outcome',
+  'messaging.message.id', 'messaging.batch.message_count', 'error.type', 'durabo.error.code',
+  'durabo.task.id', 'durabo.task.name', 'durabo.task.version', 'durabo.task.epoch', 'durabo.task.run',
+  'durabo.task.failures', 'durabo.worker.id', 'durabo.attempt.outcome', 'durabo.enqueue.outcome',
+  'durabo.enqueue.created', 'durabo.enqueue.existing', 'durabo.step.seq', 'durabo.step.replayed',
+  'durabo.step.retry', 'durabo.sleep.wake_at', 'durabo.wait.topic', 'durabo.wait.mode', 'durabo.wait.children',
+  'durabo.wait.deadline_at', 'durabo.wait.outcome', 'durabo.transaction.isolation', 'durabo.transaction.outcome',
 ]);
 
 /** What otel_trace.py's enqueue prints: the task, and the producer's own span. */
@@ -61,18 +61,18 @@ function spansOf(...paths: string[]): SpanLine[] {
   return paths.flatMap((p) => lines(p).map((l) => JSON.parse(l) as SpanLine));
 }
 
-/** Ripresa's spans only (the producer's own "producer" span is the test's). */
-function ripresa(spans: SpanLine[]): SpanLine[] {
-  return spans.filter((s) => s.scope === 'ripresa');
+/** Durabo's spans only (the producer's own "producer" span is the test's). */
+function durabo(spans: SpanLine[]): SpanLine[] {
+  return spans.filter((s) => s.scope === 'durabo');
 }
 
-/** The checks every Ripresa span passes: 2.8's names and keys, the scope's schema URL, and B5's failure shape. */
+/** The checks every Durabo span passes: 2.8's names and keys, the scope's schema URL, and B5's failure shape. */
 function checkVocabulary(spans: SpanLine[]): void {
-  for (const span of ripresa(spans)) {
+  for (const span of durabo(spans)) {
     expect(SPAN_NAMES.some((re) => re.test(span.name)), span.name).toBe(true);
     expect(Object.keys(span.attributes).filter((k) => !ATTRIBUTE_KEYS.has(k)), span.name).toEqual([]);
     expect(span.schema_url).toBe(SCHEMA_URL);
-    expect(span.attributes['messaging.system']).toBe('ripresa');
+    expect(span.attributes['messaging.system']).toBe('durabo');
     expect(span.status.description ?? null, span.name).toBeNull();
     if (span.status.code === 'ERROR') {
       expect(typeof span.attributes['error.type'], span.name).toBe('string');
@@ -90,7 +90,7 @@ function leaks(paths: string[], canary: string): string[] {
 test.describe('python sdk: OpenTelemetry (E18)', () => {
   let dir = '';
   test.beforeEach(() => {
-    dir = mkdtempSync(join(tmpdir(), 'ripresa-otel-'));
+    dir = mkdtempSync(join(tmpdir(), 'durabo-otel-'));
   });
   test.afterEach(() => {
     rmSync(dir, { recursive: true, force: true });
@@ -133,63 +133,63 @@ test.describe('python sdk: OpenTelemetry (E18)', () => {
       return found[0] as SpanLine;
     };
     // The producer's send span: a child of the caller's current span.
-    const send = one(ripresa(spansOf(file('producer'))), 'send otel');
+    const send = one(durabo(spansOf(file('producer'))), 'send otel');
     expect(send).toMatchObject({ kind: 'PRODUCER', parent_id: producerSpan, links: [], status: { code: 'UNSET' } });
     expect(send.attributes).toEqual({
-      'messaging.system': 'ripresa', 'messaging.destination.name': 'otel', 'messaging.operation.type': 'send',
-      'messaging.operation.name': 'send', 'messaging.message.id': id, 'ripresa.task.id': id,
-      'ripresa.task.name': 'otel_flow', 'ripresa.task.version': 1, 'ripresa.enqueue.outcome': 'created',
+      'messaging.system': 'durabo', 'messaging.destination.name': 'otel', 'messaging.operation.type': 'send',
+      'messaging.operation.name': 'send', 'messaging.message.id': id, 'durabo.task.id': id,
+      'durabo.task.name': 'otel_flow', 'durabo.task.version': 1, 'durabo.enqueue.outcome': 'created',
     });
 
     // Every attempt of the workflow is a child of it, across the worker processes, numbered by epoch.
-    const processes = all.filter((s) => s.name === 'process otel').sort((a, b) => Number(a.attributes['ripresa.task.epoch']) - Number(b.attributes['ripresa.task.epoch']));
+    const processes = all.filter((s) => s.name === 'process otel').sort((a, b) => Number(a.attributes['durabo.task.epoch']) - Number(b.attributes['durabo.task.epoch']));
     expect(processes.length).toBeGreaterThanOrEqual(3);
-    expect(processes.map((p) => p.attributes['ripresa.task.epoch'])).toEqual(processes.map((_, i) => i + 1));
+    expect(processes.map((p) => p.attributes['durabo.task.epoch'])).toEqual(processes.map((_, i) => i + 1));
     for (const p of processes) {
       expect(p).toMatchObject({ kind: 'CONSUMER', parent_id: send.span_id, links: [] });
       expect(p.attributes).toMatchObject({
         'messaging.operation.type': 'process', 'messaging.operation.name': 'process', 'messaging.message.id': id,
-        'ripresa.task.id': id, 'ripresa.task.name': 'otel_flow', 'ripresa.task.version': 1, 'ripresa.task.run': 1,
+        'durabo.task.id': id, 'durabo.task.name': 'otel_flow', 'durabo.task.version': 1, 'durabo.task.run': 1,
         'messaging.destination.name': 'otel',
       });
-      expect(typeof p.attributes['ripresa.worker.id']).toBe('string');
+      expect(typeof p.attributes['durabo.worker.id']).toBe('string');
     }
     expect(processes.slice(0, 2).every((p) => pids.w1?.has(p.pid))).toBe(true);
     expect(processes.slice(2).every((p) => pids.w2?.has(p.pid))).toBe(true);
-    expect(processes.map((p) => p.attributes['ripresa.attempt.outcome'])).toEqual(['failed', ...processes.slice(1, -1).map(() => 'suspended'), 'completed']);
-    expect(processes.map((p) => p.attributes['ripresa.task.failures'])).toEqual([0, ...processes.slice(1).map(() => 1)]);
+    expect(processes.map((p) => p.attributes['durabo.attempt.outcome'])).toEqual(['failed', ...processes.slice(1, -1).map(() => 'suspended'), 'completed']);
+    expect(processes.map((p) => p.attributes['durabo.task.failures'])).toEqual([0, ...processes.slice(1).map(() => 1)]);
 
     // Attempt 1: step "a" runs; "flaky" fails, and so does the attempt: their types only.
     const [p1, p2, p3] = processes as [SpanLine, SpanLine, SpanLine];
-    const replayed = (span: SpanLine): unknown => span.attributes['ripresa.step.replayed'];
+    const replayed = (span: SpanLine): unknown => span.attributes['durabo.step.replayed'];
     expect(replayed(one(childrenOf(p1), 'step a'))).toBe(false);
     const flaky1 = one(childrenOf(p1), 'step flaky');
     expect(flaky1).toMatchObject({ kind: 'INTERNAL', status: { code: 'ERROR' } });
-    expect(flaky1.attributes).toMatchObject({ 'error.type': 'RuntimeError', 'ripresa.step.replayed': false, 'ripresa.step.retry': 1, 'ripresa.step.seq': 1 });
+    expect(flaky1.attributes).toMatchObject({ 'error.type': 'RuntimeError', 'durabo.step.replayed': false, 'durabo.step.retry': 1, 'durabo.step.seq': 1 });
     expect(p1.status.code).toBe('ERROR');
     expect(p1.attributes['error.type']).toBe('RuntimeError');
-    expect(p1.attributes['ripresa.error.code']).toBeUndefined();
+    expect(p1.attributes['durabo.error.code']).toBeUndefined();
     // Attempt 2 replays "a", runs "flaky" and the transaction, and sleeps.
     expect(replayed(one(childrenOf(p2), 'step a'))).toBe(true);
-    expect(one(childrenOf(p2), 'step flaky')).toMatchObject({ status: { code: 'UNSET' }, attributes: { 'ripresa.step.replayed': false } });
-    expect(one(childrenOf(p2), 'transaction record').attributes).toMatchObject({ 'ripresa.step.replayed': false, 'ripresa.transaction.isolation': 'read committed', 'ripresa.transaction.outcome': 'committed' });
+    expect(one(childrenOf(p2), 'step flaky')).toMatchObject({ status: { code: 'UNSET' }, attributes: { 'durabo.step.replayed': false } });
+    expect(one(childrenOf(p2), 'transaction record').attributes).toMatchObject({ 'durabo.step.replayed': false, 'durabo.transaction.isolation': 'read committed', 'durabo.transaction.outcome': 'committed' });
     const nap = one(childrenOf(p2), 'sleep nap');
     expect(nap).toMatchObject({ kind: 'INTERNAL', status: { code: 'UNSET' } });
-    expect(nap.attributes).toMatchObject({ 'ripresa.step.replayed': false, 'ripresa.step.seq': 3 });
-    expect(String(nap.attributes['ripresa.sleep.wake_at'])).toMatch(/^2030-01-01T01:00:00/);
+    expect(nap.attributes).toMatchObject({ 'durabo.step.replayed': false, 'durabo.step.seq': 3 });
+    expect(String(nap.attributes['durabo.sleep.wake_at'])).toMatch(/^2030-01-01T01:00:00/);
     expect(p2.status.code).toBe('UNSET');
     // Attempt 3 replays everything before the spawn, after the sleep; then spawns the child and waits.
     for (const name of ['step a', 'step flaky', 'transaction record', 'sleep nap']) expect(replayed(one(childrenOf(p3), name)), name).toBe(true);
     const spawn = one(childrenOf(p3), 'send otel_child');
     expect(spawn).toMatchObject({ kind: 'PRODUCER' });
-    expect(spawn.attributes).toMatchObject({ 'messaging.destination.name': 'otel_child', 'ripresa.task.name': 'otel_child', 'ripresa.enqueue.outcome': 'created', 'messaging.operation.type': 'send' });
-    expect(one(childrenOf(p3), 'wait children').attributes).toMatchObject({ 'ripresa.step.replayed': false, 'ripresa.wait.mode': 'all', 'ripresa.wait.children': 1 });
+    expect(spawn.attributes).toMatchObject({ 'messaging.destination.name': 'otel_child', 'durabo.task.name': 'otel_child', 'durabo.enqueue.outcome': 'created', 'messaging.operation.type': 'send' });
+    expect(one(childrenOf(p3), 'wait children').attributes).toMatchObject({ 'durabo.step.replayed': false, 'durabo.wait.mode': 'all', 'durabo.wait.children': 1 });
     // A replayed spawn enqueues nothing and makes no span: the child keeps pointing at the original one.
     expect(all.filter((s) => s.name === 'send otel_child')).toHaveLength(1);
     // The last attempt replays the wait and receives the child's note.
     const lastAttempt = processes.at(-1) as SpanLine;
-    if (lastAttempt !== p3) expect(one(childrenOf(lastAttempt), 'wait children').attributes).toMatchObject({ 'ripresa.step.replayed': true, 'ripresa.wait.outcome': 'children' });
-    expect(one(childrenOf(lastAttempt), 'receive inbox').attributes).toMatchObject({ 'ripresa.wait.topic': 'note', 'ripresa.wait.outcome': 'message' });
+    if (lastAttempt !== p3) expect(one(childrenOf(lastAttempt), 'wait children').attributes).toMatchObject({ 'durabo.step.replayed': true, 'durabo.wait.outcome': 'children' });
+    expect(one(childrenOf(lastAttempt), 'receive inbox').attributes).toMatchObject({ 'durabo.wait.topic': 'note', 'durabo.wait.outcome': 'message' });
 
     // The child: its attempts are children of the spawn's send span, in the third worker.
     const childProcesses = all.filter((s) => s.name === 'process otel_child');
@@ -200,8 +200,8 @@ test.describe('python sdk: OpenTelemetry (E18)', () => {
     }
     const childFirst = childProcesses[0] as SpanLine;
     // A receive named by its topic is named "receive" alone: the topic is an attribute, never a name.
-    expect(one(childrenOf(childFirst), 'receive').attributes).toMatchObject({ 'ripresa.wait.topic': 'nothing', 'ripresa.wait.outcome': 'timeout', 'ripresa.step.replayed': false });
-    expect(one(childrenOf(childFirst), 'message tell').attributes).toMatchObject({ 'ripresa.step.replayed': false, 'ripresa.step.seq': 1 });
+    expect(one(childrenOf(childFirst), 'receive').attributes).toMatchObject({ 'durabo.wait.topic': 'nothing', 'durabo.wait.outcome': 'timeout', 'durabo.step.replayed': false });
+    expect(one(childrenOf(childFirst), 'message tell').attributes).toMatchObject({ 'durabo.step.replayed': false, 'durabo.step.seq': 1 });
 
     // No value anywhere: the canary was in every payload, value, result and message, and in the error.
     expect(leaks(paths, CANARY)).toEqual([]);
@@ -210,21 +210,21 @@ test.describe('python sdk: OpenTelemetry (E18)', () => {
     type Point = { attributes: Record<string, unknown>; unit: string; value?: number; count?: number };
     const metrics = last(w2.output('out')).metrics as Record<string, Point[]>;
     expect(Object.keys(metrics)).toEqual(expect.arrayContaining([
-      'ripresa.client.operation.duration', 'ripresa.step.duration', 'ripresa.worker.slots.used',
-      'ripresa.worker.slots.limit', 'ripresa.worker.ready', 'ripresa.tick.duration',
+      'durabo.client.operation.duration', 'durabo.step.duration', 'durabo.worker.slots.used',
+      'durabo.worker.slots.limit', 'durabo.worker.ready', 'durabo.tick.duration',
     ]));
-    const operations = new Set(metrics['ripresa.client.operation.duration']?.map((p) => p.attributes['ripresa.operation']));
+    const operations = new Set(metrics['durabo.client.operation.duration']?.map((p) => p.attributes['durabo.operation']));
     for (const op of ['claim', 'complete', 'tick', 'spawn', 'wait_tasks']) expect(operations.has(op), op).toBe(true);
-    expect(metrics['ripresa.client.operation.duration']?.every((p) => p.unit === 's' && (p.count ?? 0) > 0)).toBe(true);
-    const steps = metrics['ripresa.step.duration'] ?? [];
-    expect(steps.some((p) => p.attributes['ripresa.step.kind'] === 'step' && p.attributes['ripresa.step.outcome'] === 'replayed' && p.attributes['ripresa.task.name'] === 'otel_flow')).toBe(true);
-    expect(steps.some((p) => p.attributes['ripresa.step.kind'] === 'sleep' && p.attributes['ripresa.step.outcome'] === 'replayed')).toBe(true);
-    expect(steps.some((p) => p.attributes['ripresa.step.kind'] === 'wait')).toBe(true);
-    expect(steps.every((p) => !('ripresa.step.name' in p.attributes))).toBe(true); // step names stay out of metrics
-    expect(metrics['ripresa.worker.slots.used']).toEqual([expect.objectContaining({ value: 0, unit: '{slot}' })]);
-    expect(metrics['ripresa.worker.slots.limit']).toEqual([expect.objectContaining({ value: 4, unit: '{slot}' })]);
-    expect(metrics['ripresa.worker.ready']?.[0]?.attributes['ripresa.worker.id']).toEqual(expect.any(String));
-    expect(metrics['ripresa.tick.duration']?.[0]?.count).toBeGreaterThan(0);
+    expect(metrics['durabo.client.operation.duration']?.every((p) => p.unit === 's' && (p.count ?? 0) > 0)).toBe(true);
+    const steps = metrics['durabo.step.duration'] ?? [];
+    expect(steps.some((p) => p.attributes['durabo.step.kind'] === 'step' && p.attributes['durabo.step.outcome'] === 'replayed' && p.attributes['durabo.task.name'] === 'otel_flow')).toBe(true);
+    expect(steps.some((p) => p.attributes['durabo.step.kind'] === 'sleep' && p.attributes['durabo.step.outcome'] === 'replayed')).toBe(true);
+    expect(steps.some((p) => p.attributes['durabo.step.kind'] === 'wait')).toBe(true);
+    expect(steps.every((p) => !('durabo.step.name' in p.attributes))).toBe(true); // step names stay out of metrics
+    expect(metrics['durabo.worker.slots.used']).toEqual([expect.objectContaining({ value: 0, unit: '{slot}' })]);
+    expect(metrics['durabo.worker.slots.limit']).toEqual([expect.objectContaining({ value: 4, unit: '{slot}' })]);
+    expect(metrics['durabo.worker.ready']?.[0]?.attributes['durabo.worker.id']).toEqual(expect.any(String));
+    expect(metrics['durabo.tick.duration']?.[0]?.count).toBeGreaterThan(0);
   });
 
   test('a run after continue-as-new and a task with an invalid traceparent start roots: the first linked to the run before', { timeout: 120_000 }, async ({ db, python }) => {
@@ -238,17 +238,17 @@ test.describe('python sdk: OpenTelemetry (E18)', () => {
 
     const all = spansOf(file('producer'), file('roots'));
     checkVocabulary(all);
-    const send = ripresa(spansOf(file('producer'))).find((s) => s.name === 'send otel_roots') as SpanLine;
-    const runs = all.filter((s) => s.name === 'process otel_roots' && s.attributes['ripresa.task.id'] === again);
-    const byRun = (n: number): SpanLine[] => runs.filter((s) => s.attributes['ripresa.task.run'] === n);
+    const send = durabo(spansOf(file('producer'))).find((s) => s.name === 'send otel_roots') as SpanLine;
+    const runs = all.filter((s) => s.name === 'process otel_roots' && s.attributes['durabo.task.id'] === again);
+    const byRun = (n: number): SpanLine[] => runs.filter((s) => s.attributes['durabo.task.run'] === n);
     expect(byRun(1)).toHaveLength(1);
-    expect(byRun(1)[0]).toMatchObject({ parent_id: send.span_id, trace_id: traceId, links: [], attributes: { 'ripresa.attempt.outcome': 'completed' } });
+    expect(byRun(1)[0]).toMatchObject({ parent_id: send.span_id, trace_id: traceId, links: [], attributes: { 'durabo.attempt.outcome': 'completed' } });
     expect(byRun(2)).toHaveLength(1);
     const second = byRun(2)[0] as SpanLine;
     expect(second.parent_id).toBeNull(); // a root, so one long-lived workflow doesn't grow one endless trace
     expect(second.trace_id).not.toBe(traceId);
     expect(second.links.map((l) => [l.trace_id, l.span_id])).toEqual([[traceId, send.span_id]]);
-    const plain = all.filter((s) => s.name === 'process otel_roots' && s.attributes['ripresa.task.id'] === invalid);
+    const plain = all.filter((s) => s.name === 'process otel_roots' && s.attributes['durabo.task.id'] === invalid);
     expect(plain).toHaveLength(1);
     expect(plain[0]).toMatchObject({ parent_id: null, links: [] }); // an invalid traceparent is ignored
   });
@@ -270,14 +270,14 @@ test.describe('python sdk: OpenTelemetry (E18)', () => {
 
       const spans = spansOf(file(name));
       checkVocabulary(spans);
-      const attempt = (task: string): SpanLine => spans.find((s) => s.name === 'process otel_fail' && s.attributes['ripresa.task.id'] === ids[task]) as SpanLine;
-      expect(attempt('otel_raise')).toMatchObject({ status: { code: 'ERROR' }, attributes: { 'error.type': 'ValueError', 'ripresa.attempt.outcome': 'failed' } });
-      expect(attempt('otel_raise').attributes['ripresa.error.code']).toBeUndefined();
+      const attempt = (task: string): SpanLine => spans.find((s) => s.name === 'process otel_fail' && s.attributes['durabo.task.id'] === ids[task]) as SpanLine;
+      expect(attempt('otel_raise')).toMatchObject({ status: { code: 'ERROR' }, attributes: { 'error.type': 'ValueError', 'durabo.attempt.outcome': 'failed' } });
+      expect(attempt('otel_raise').attributes['durabo.error.code']).toBeUndefined();
       const tx = spans.find((s) => s.name === 'transaction twice' && s.parent_id === attempt('otel_dberror').span_id) as SpanLine;
       // A database error reaches the handler as a StepError with its SQLSTATE, on the first run as on replay.
-      expect(tx).toMatchObject({ status: { code: 'ERROR' }, attributes: { 'error.type': 'StepError', 'ripresa.error.code': '23505', 'ripresa.transaction.outcome': 'rolled_back' } });
-      expect(attempt('otel_dberror')).toMatchObject({ status: { code: 'ERROR' }, attributes: { 'error.type': 'StepError', 'ripresa.error.code': '23505' } });
-      expect(attempt('otel_invalid')).toMatchObject({ status: { code: 'ERROR' }, attributes: { 'error.type': 'Quarantined', 'ripresa.error.code': 'undecodable_checkpoint', 'ripresa.attempt.outcome': 'quarantined' } });
+      expect(tx).toMatchObject({ status: { code: 'ERROR' }, attributes: { 'error.type': 'StepError', 'durabo.error.code': '23505', 'durabo.transaction.outcome': 'rolled_back' } });
+      expect(attempt('otel_dberror')).toMatchObject({ status: { code: 'ERROR' }, attributes: { 'error.type': 'StepError', 'durabo.error.code': '23505' } });
+      expect(attempt('otel_invalid')).toMatchObject({ status: { code: 'ERROR' }, attributes: { 'error.type': 'Quarantined', 'durabo.error.code': 'undecodable_checkpoint', 'durabo.attempt.outcome': 'quarantined' } });
     }
     expect(leaks(paths, CANARY)).toEqual([]);
   });
@@ -288,7 +288,7 @@ test.describe('python sdk: OpenTelemetry (E18)', () => {
     const out = last(done.stdout) as { cases: Record<string, unknown>; warnings: string[]; dropped: Array<{ attributes: Record<string, string>; value: number }> };
     const cases = out.cases as Record<string, string>;
     const headers = async (id: string): Promise<{ h: Record<string, string>; size: number }> =>
-      db.one('select headers as h, octet_length(headers::text) as size from ripresa.tasks where id = $1', [id]);
+      db.one('select headers as h, octet_length(headers::text) as size from durabo.tasks where id = $1', [id]);
     const STATE = `vendor=${'v'.repeat(193)}`;
     const both = await headers(cases.both as string);
     expect(Object.keys(both.h).sort()).toEqual(['traceparent', 'tracestate', 'x-fill']);
@@ -310,13 +310,13 @@ test.describe('python sdk: OpenTelemetry (E18)', () => {
     expect(out.warnings).toHaveLength(2);
     expect(out.warnings[0]).toMatch(/task 'otel_plain' on queue 'otel_hdr'.*dropped tracestate$/);
     expect(out.warnings[1]).toMatch(/dropped tracestate and traceparent$/);
-    const dropped = Object.fromEntries(out.dropped.map((p) => [p.attributes['ripresa.header'], p.value]));
+    const dropped = Object.fromEntries(out.dropped.map((p) => [p.attributes['durabo.header'], p.value]));
     expect(dropped).toEqual({ tracestate: 2, traceparent: 1 });
 
     // Each send span's context is what its task carries; outside any span, the send span is a root.
-    const spans = ripresa(spansOf(file('headers')));
+    const spans = durabo(spansOf(file('headers')));
     checkVocabulary(spans);
-    const sendFor = (id: string): SpanLine => spans.find((s) => s.attributes['ripresa.task.id'] === id) as SpanLine;
+    const sendFor = (id: string): SpanLine => spans.find((s) => s.attributes['durabo.task.id'] === id) as SpanLine;
     expect(none.h.traceparent?.slice(0, 52)).toBe(`00-${sendFor(cases.none as string).trace_id}-${sendFor(cases.none as string).span_id}`);
     const outside = await headers(cases.outside as string);
     expect(sendFor(cases.outside as string).parent_id).toBeNull();
@@ -326,9 +326,9 @@ test.describe('python sdk: OpenTelemetry (E18)', () => {
     const batch = spans.filter((s) => s.name === 'send');
     expect(batch).toHaveLength(1);
     expect(batch[0]?.attributes).toEqual({
-      'messaging.system': 'ripresa', 'messaging.operation.type': 'send', 'messaging.operation.name': 'send',
-      'messaging.batch.message_count': 2, 'ripresa.task.name': 'otel_plain', 'ripresa.task.version': 1,
-      'ripresa.enqueue.created': 2, 'ripresa.enqueue.existing': 0,
+      'messaging.system': 'durabo', 'messaging.operation.type': 'send', 'messaging.operation.name': 'send',
+      'messaging.batch.message_count': 2, 'durabo.task.name': 'otel_plain', 'durabo.task.version': 1,
+      'durabo.enqueue.created': 2, 'durabo.enqueue.existing': 0,
     });
     for (const id of cases.batch as unknown as string[]) expect((await headers(id)).h.traceparent).toContain(`-${batch[0]?.span_id}-`);
   });

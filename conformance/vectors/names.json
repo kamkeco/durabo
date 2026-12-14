@@ -135,10 +135,10 @@
     {
       "id": "reserved-prefix",
       "class": "reserved prefix",
-      "name": "ripresa:race",
-      "bytes": 12,
+      "name": "durabo:race",
+      "bytes": 11,
       "valid": true,
-      "note": "valid in the profile; an SDK refuses it as a handler's step name (its own checkpoints use it), and both forms of send refuse a topic starting ripresa:"
+      "note": "valid in the profile; an SDK refuses it as a handler's step name (its own checkpoints use it), and both forms of send refuse a topic starting durabo:"
     },
     {
       "id": "ascii-255",

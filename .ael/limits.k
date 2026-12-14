@@ -11,10 +11,10 @@ ael.Config(ref.component("flow"), "limits") {
 
 impl.Bind(ref.component("flow").config("limits")) {
     code = [
-        impl.file("sql/ripresa/100_queues.sql")
-        impl.file("sql/ripresa/750_flow.sql")
-        impl.file("sql/ripresa/770_flow_status.sql")
-        impl.file("sql/ripresa/780_flow_rates.sql")
+        impl.file("sql/durabo/100_queues.sql")
+        impl.file("sql/durabo/750_flow.sql")
+        impl.file("sql/durabo/770_flow_status.sql")
+        impl.file("sql/durabo/780_flow_rates.sql")
     ]
     verified_by = [impl.file("e2e/tests/flow/limits.e2e.ts"), impl.file("e2e/tests/flow/rates.e2e.ts")]
 }
@@ -28,7 +28,7 @@ ael.Config(ref.component("flow"), "keep_slots") {
 }
 
 impl.Bind(ref.component("flow").config("keep_slots")) {
-    code = [impl.file("sql/ripresa/750_flow.sql"), impl.file("sql/ripresa/775_flow_waits.sql")]
+    code = [impl.file("sql/durabo/750_flow.sql"), impl.file("sql/durabo/775_flow_waits.sql")]
 }
 
 ael.Invariant("slot_conservation") {
@@ -152,7 +152,7 @@ ael.State(ref.component("flow"), "slots") {
 }
 
 impl.Bind(ref.component("flow").state("slots")) {
-    code = [impl.file("sql/ripresa/750_flow.sql"), impl.file("sql/ripresa/755_flow_claim.sql")]
+    code = [impl.file("sql/durabo/750_flow.sql"), impl.file("sql/durabo/755_flow_claim.sql")]
 }
 
 ael.State(ref.component("flow"), "buckets") {
@@ -166,7 +166,7 @@ ael.State(ref.component("flow"), "buckets") {
 }
 
 impl.Bind(ref.component("flow").state("buckets")) {
-    code = [impl.file("sql/ripresa/780_flow_rates.sql")]
+    code = [impl.file("sql/durabo/780_flow_rates.sql")]
 }
 
 ael.State(ref.component("flow"), "frontier") {
@@ -179,7 +179,7 @@ ael.State(ref.component("flow"), "frontier") {
 }
 
 impl.Bind(ref.component("flow").state("frontier")) {
-    code = [impl.file("sql/ripresa/760_flow_tick.sql"), impl.file("sql/ripresa/780_flow_rates.sql")]
+    code = [impl.file("sql/durabo/760_flow_tick.sql"), impl.file("sql/durabo/780_flow_rates.sql")]
 }
 
 ael.State(ref.component("flow"), "count") {
@@ -192,7 +192,7 @@ ael.State(ref.component("flow"), "count") {
 }
 
 impl.Bind(ref.component("flow").state("count")) {
-    code = [impl.file("sql/ripresa/750_flow.sql"), impl.file("sql/ripresa/765_flow_count.sql")]
+    code = [impl.file("sql/durabo/750_flow.sql"), impl.file("sql/durabo/765_flow_count.sql")]
 }
 
 ael.Operation(ref.component("flow"), "configure") {
@@ -209,9 +209,9 @@ ael.Operation(ref.component("flow"), "configure") {
 
 impl.Bind(ref.component("flow").operation("configure")) {
     code = [
-        impl.file("sql/ripresa/750_flow.sql")
-        impl.file("sql/ripresa/755_flow_claim.sql")
-        impl.file("sql/ripresa/780_flow_rates.sql")
+        impl.file("sql/durabo/750_flow.sql")
+        impl.file("sql/durabo/755_flow_claim.sql")
+        impl.file("sql/durabo/780_flow_rates.sql")
     ]
     verified_by = [
         impl.file("e2e/tests/flow/changes.e2e.ts")
@@ -231,7 +231,7 @@ ael.Operation(ref.component("flow"), "outstanding") {
 }
 
 impl.Bind(ref.component("flow").operation("outstanding")) {
-    code = [impl.file("sql/ripresa/750_flow.sql"), impl.file("sql/ripresa/765_flow_count.sql")]
+    code = [impl.file("sql/durabo/750_flow.sql"), impl.file("sql/durabo/765_flow_count.sql")]
     verified_by = [impl.file("e2e/tests/flow/counting.e2e.ts"), impl.file("e2e/tests/flow/admission.e2e.ts")]
 }
 
@@ -260,7 +260,7 @@ ael.Operation(ref.component("flow"), "take") {
 }
 
 impl.Bind(ref.component("flow").operation("take")) {
-    code = [impl.file("sql/ripresa/755_flow_claim.sql"), impl.file("sql/ripresa/780_flow_rates.sql")]
+    code = [impl.file("sql/durabo/755_flow_claim.sql"), impl.file("sql/durabo/780_flow_rates.sql")]
     verified_by = [
         impl.file("e2e/tests/flow/burst.e2e.ts")
         impl.file("e2e/tests/flow/multixacts.e2e.ts")
@@ -277,7 +277,7 @@ ael.Operation(ref.component("flow"), "release") {
 }
 
 impl.Bind(ref.component("flow").operation("release")) {
-    code = [impl.file("sql/ripresa/750_flow.sql")]
+    code = [impl.file("sql/durabo/750_flow.sql")]
     verified_by = [impl.file("e2e/tests/flow/crashes.e2e.ts"), impl.file("e2e/tests/flow/limits.e2e.ts")]
 }
 
@@ -299,7 +299,7 @@ ael.Operation(ref.component("flow"), "admit") {
 }
 
 impl.Bind(ref.component("flow").operation("admit")) {
-    code = [impl.file("sql/ripresa/750_flow.sql"), impl.file("sql/ripresa/760_flow_tick.sql"), impl.file("sql/ripresa/780_flow_rates.sql")]
+    code = [impl.file("sql/durabo/750_flow.sql"), impl.file("sql/durabo/760_flow_tick.sql"), impl.file("sql/durabo/780_flow_rates.sql")]
     verified_by = [
         impl.file("conformance/scenarios/rates/held-in-order.json")
         impl.file("e2e/tests/flow/live-frontier.e2e.ts")

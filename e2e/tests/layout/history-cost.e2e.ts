@@ -13,9 +13,9 @@ import { buckets } from './helpers.ts';
 
 /** Tuples the open transaction has read so far, per table of the engine (index fetches and seq scans). */
 const READS = `select relname, (coalesce(idx_tup_fetch, 0) + coalesce(seq_tup_read, 0))::int as n
-                 from pg_stat_xact_user_tables where schemaname = 'ripresa'`;
+                 from pg_stat_xact_user_tables where schemaname = 'durabo'`;
 /** One batch of job 72: its time budget is spent from the start, so it runs its first batch only. */
-const ONE_BATCH = 'select ripresa.tick_history(ripresa.now(), clock_timestamp(), 40) as r';
+const ONE_BATCH = 'select durabo.tick_history(durabo.now(), clock_timestamp(), 40) as r';
 
 type Reads = Map<string, number>;
 
@@ -42,7 +42,7 @@ async function withHistory(e: Engine, n: number) {
   expect(lease.task_id).toBe(id);
   await e.query(
     `select count(*) from generate_series(0, $4::int - 1) as g
-       cross join lateral ripresa_v1.put_checkpoint($1, $2, $3, g, 'step', 's', '{"ok": null}') as c`,
+       cross join lateral durabo_v1.put_checkpoint($1, $2, $3, g, 'step', 's', '{"ok": null}') as c`,
     [id, lease.epoch, lease.lease_token, n],
   );
   return { id, lease };
@@ -51,7 +51,7 @@ async function withHistory(e: Engine, n: number) {
 /** Ticks until task id has no history pending. */
 async function drain(e: Engine, id: string): Promise<void> {
   for (let i = 0; i < 100; i++) {
-    if ((await e.query('select 1 from ripresa.history_moves where task_id = $1', [id])).length === 0) return;
+    if ((await e.query('select 1 from durabo.history_moves where task_id = $1', [id])).length === 0) return;
     await e.tick(60_000);
   }
   throw new Error(`task ${id}'s history did not drain`);
@@ -75,10 +75,10 @@ test('a final transition and a batch of job 72 read a bounded prefix of the hist
     const { id, lease } = await withHistory(e, n);
     const complete = await measured(e, () => e.complete(lease, null));
     expect(complete.value).toBe('ok');
-    expect(await e.one('select count(*)::int as live from ripresa.checkpoints where task_id = $1', [id])).toEqual({ live: n - 500 });
+    expect(await e.one('select count(*)::int as live from durabo.checkpoints where task_id = $1', [id])).toEqual({ live: n - 500 });
     const batch = await measured(e, async () => (await e.one<{ r: Record<string, unknown> }>(ONE_BATCH)).r);
     expect(batch.value).toMatchObject({ batches: 1, moved: 500, errors: 0, tasks_done: 0 });
-    expect(await e.one('select count(*)::int as live from ripresa.checkpoints where task_id = $1', [id])).toEqual({ live: n - 1_000 });
+    expect(await e.one('select count(*)::int as live from durabo.checkpoints where task_id = $1', [id])).toEqual({ live: n - 1_000 });
     sizes[n] = { complete: { checkpoints: complete.checkpoints, total: complete.total }, batch: { checkpoints: batch.checkpoints, total: batch.total } };
     previous = id;
   }

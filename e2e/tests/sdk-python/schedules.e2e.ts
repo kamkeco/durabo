@@ -30,14 +30,14 @@ async function declared(python: { run: (s: string, a: string[], o: { timeoutMs: 
 }
 
 function schedules(db: TestDb, owner: string | null = OWNER): Promise<ScheduleRow[]> {
-  return db.query<ScheduleRow>('select name, owner, state, spec from ripresa_v1.schedules($1) order by name', [owner]);
+  return db.query<ScheduleRow>('select name, owner, state, spec from durabo_v1.schedules($1) order by name', [owner]);
 }
 
 const byName = (rows: ScheduleRow[], name: string): ScheduleRow | undefined => rows.find((r) => r.name === name);
 
 test.describe('python sdk: schedules declared in code (E10)', () => {
   test('a new schedule appears, a changed one is updated, one the code no longer declares is deleted; another owner\'s are left alone', { timeout: 120_000 }, async ({ db, python }) => {
-    await db.query(`select * from ripresa_v1.put_schedule('theirs', '{"cron": "0 0 * * *", "queue": "sch", "task": "sch_report", "owner": "other"}'::jsonb)`);
+    await db.query(`select * from durabo_v1.put_schedule('theirs', '{"cron": "0 0 * * *", "queue": "sch", "task": "sch_report", "owner": "other"}'::jsonb)`);
     expect(await declared(python, 'v1')).toEqual({ sch_a: 'created', sch_b: 'created', sch_c: 'created' });
     let rows = await schedules(db);
     expect(rows.map((r) => r.name)).toEqual(['sch_a', 'sch_b', 'sch_c']);
@@ -58,7 +58,7 @@ test.describe('python sdk: schedules declared in code (E10)', () => {
   test("an operator's pause stays through reconciles, a definition change included; a paused schedule the code drops is deleted", { timeout: 120_000 }, async ({ db, python }) => {
     expect(await declared(python, 'v1')).toEqual({ sch_a: 'created', sch_b: 'created', sch_c: 'created' });
     for (const name of ['sch_a', 'sch_c']) {
-      expect((await db.query<{ s: string }>('select ripresa_v1.pause_schedule($1) as s', [name]))[0]?.s).toBe('paused');
+      expect((await db.query<{ s: string }>('select durabo_v1.pause_schedule($1) as s', [name]))[0]?.s).toBe('paused');
     }
     expect(await declared(python, 'v2')).toEqual({ sch_a: 'updated', sch_b: 'unchanged', sch_c: 'deleted', sch_d: 'created' });
     let rows = await schedules(db);
@@ -87,35 +87,35 @@ test.describe('python sdk: schedules declared in code (E10)', () => {
     expect(logs.match(/schedules of 'billing' reconciled: 3 declared, 0 changed/g) ?? []).toHaveLength(1);
     expect((await schedules(db)).map((r) => r.name)).toEqual(['sch_a', 'sch_b', 'sch_c']);
     // Racing the facades too: one creates, the other finds the same set.
-    await db.query('select * from ripresa_v1.reconcile_schedules($1, $2::jsonb)', [OWNER, '[]']);
+    await db.query('select * from durabo_v1.reconcile_schedules($1, $2::jsonb)', [OWNER, '[]']);
     const [x, y] = await Promise.all([declared(python, 'v2'), declared(python, 'v2', 'sync')]);
     for (const name of ['sch_a', 'sch_b', 'sch_d']) expect([x[name], y[name]].sort()).toEqual(['created', 'unchanged']);
   });
 
   // Astra's follow-up to Python round 13: the engine's reconcile always locks and writes the owner's
-  // row in ripresa.schedule_owners before it reads the set (830_schedule_api.sql), which serializes
+  // row in durabo.schedule_owners before it reads the set (830_schedule_api.sql), which serializes
   // concurrent reconciles and refuses a stale REPEATABLE READ snapshot, and was decided to stay. So
   // "nothing changed" means no schedule, task or audit row: every row of every table of the schema,
   // with its ctid and xmin, is the same after such a reconcile but that one.
-  test("a reconcile with nothing changed, through either facade, changes no schedule, task or audit row: it writes only the owner's row in ripresa.schedule_owners, which serializes reconciles", { timeout: 120_000 }, async ({ db, python }) => {
+  test("a reconcile with nothing changed, through either facade, changes no schedule, task or audit row: it writes only the owner's row in durabo.schedule_owners, which serializes reconciles", { timeout: 120_000 }, async ({ db, python }) => {
     const everyRow = async (): Promise<Map<string, string[]>> => {
-      const tables = await db.query<{ t: string }>("select format('%I.%I', schemaname, tablename) as t from pg_tables where schemaname = 'ripresa' order by 1");
+      const tables = await db.query<{ t: string }>("select format('%I.%I', schemaname, tablename) as t from pg_tables where schemaname = 'durabo' order by 1");
       expect(tables.length).toBeGreaterThan(10);
       const out = new Map<string, string[]>();
       for (const { t } of tables) out.set(t, (await db.query<{ r: string }>(`select x.ctid::text || ' ' || x.xmin::text || ' ' || x::text as r from ${t} as x order by 1`)).map((r) => r.r));
       return out;
     };
-    const owner = async (): Promise<number> => Number((await db.one<{ changes: string }>('select changes from ripresa.schedule_owners where owner = $1', [OWNER])).changes);
+    const owner = async (): Promise<number> => Number((await db.one<{ changes: string }>('select changes from durabo.schedule_owners where owner = $1', [OWNER])).changes);
     expect(await declared(python, 'v2')).toEqual({ sch_a: 'created', sch_b: 'created', sch_d: 'created' });
-    const tasks = await db.query('select id from ripresa_test.tasks order by id');
+    const tasks = await db.query('select id from durabo_test.tasks order by id');
     for (const facade of [[], ['sync']]) {
       const [before, changes] = [await everyRow(), await owner()];
       expect(await declared(python, 'v2', ...facade)).toEqual({ sch_a: 'unchanged', sch_b: 'unchanged', sch_d: 'unchanged' });
       const after = await everyRow();
-      expect([...after.keys()].filter((t) => JSON.stringify(after.get(t)) !== JSON.stringify(before.get(t))), facade.join()).toEqual(['ripresa.schedule_owners']);
+      expect([...after.keys()].filter((t) => JSON.stringify(after.get(t)) !== JSON.stringify(before.get(t))), facade.join()).toEqual(['durabo.schedule_owners']);
       expect(await owner()).toBe(changes + 1);
     }
-    expect(await db.query('select id from ripresa_test.tasks order by id')).toEqual(tasks);
+    expect(await db.query('select id from durabo_test.tasks order by id')).toEqual(tasks);
   });
 
   test('a worker reconciles before its first claim, and the occurrences tick creates run as its tasks', { timeout: 120_000 }, async ({ db, python }) => {
@@ -125,7 +125,7 @@ test.describe('python sdk: schedules declared in code (E10)', () => {
     const log = run.process.output();
     expect(log.indexOf("schedule 'sch_fast' created")).toBeGreaterThan(-1);
     expect(log.indexOf("schedule 'sch_fast' created")).toBeLessThan(log.search(/worker \S+ started/));
-    const fired = await db.query<{ n: string }>("select count(*) as n from ripresa_test.tasks where queue = 'sch' and headers ->> 'ripresa-schedule' = 'sch_fast'");
+    const fired = await db.query<{ n: string }>("select count(*) as n from durabo_test.tasks where queue = 'sch' and headers ->> 'durabo-schedule' = 'sch_fast'");
     expect(Number(fired[0]?.n)).toBeGreaterThanOrEqual(1);
   });
 
@@ -133,7 +133,7 @@ test.describe('python sdk: schedules declared in code (E10)', () => {
     const run = await python.run('schedules.py', ['invalid', 'audit'], { timeoutMs: 60_000 });
     expect(run.code, run.process.output()).toBe(0);
     expect(parse(run.stdout).refused).toEqual({
-      no_owner: "RipresaError: declaring schedules needs the application's name: App(owner=...)",
+      no_owner: "DuraboError: declaring schedules needs the application's name: App(owner=...)",
       both: 'ValueProfileError:schedule',
       neither: 'ValueProfileError:schedule',
       bad_name: 'ValueProfileError:schedule name',
@@ -142,8 +142,8 @@ test.describe('python sdk: schedules declared in code (E10)', () => {
       every_negative: 'ValueProfileError:every',
       priority: 'ValueProfileError:priority',
       payload: 'ValueProfileError:payload',
-      foreign_task: "RipresaError: schedule 'x8': its task must be one of this app's (@app.task)",
-      twice: "RipresaError: schedule 'x9' is already declared",
+      foreign_task: "DuraboError: schedule 'x8': its task must be one of this app's (@app.task)",
+      twice: "DuraboError: schedule 'x9' is already declared",
       engine_cron: 'ValueProfileError:schedules[1].cron',
     });
     expect(await schedules(db, 'audit')).toEqual([]); // all or nothing

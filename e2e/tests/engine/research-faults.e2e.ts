@@ -1,5 +1,5 @@
 // Faults the research reproduced in Absurd that no other test reproduced as such
-// (docs/spec/research-faults.md lists them all, each with the test that shows Ripresa doesn't have
+// (docs/spec/research-faults.md lists them all, each with the test that shows Durabo doesn't have
 // it): a checkpoint written by a finished attempt or under another task's lease (research/astra,
 // probe 3), and a malformed time policy that wedges every claim on its queue (research/opus e15,
 // research/astra probe 2).

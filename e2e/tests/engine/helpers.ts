@@ -1,5 +1,5 @@
-// Helpers for the engine's tests: a dedicated session on a virtual clock (ripresa.fake_now) or on
-// the database's real clock, with typed calls to the ripresa_v1 functions, and a way to catch SQL
+// Helpers for the engine's tests: a dedicated session on a virtual clock (durabo.fake_now) or on
+// the database's real clock, with typed calls to the durabo_v1 functions, and a way to catch SQL
 // errors.
 
 import type pg from 'pg';
@@ -74,7 +74,7 @@ export function nested(depth: number): string {
   return '['.repeat(depth) + '0' + ']'.repeat(depth);
 }
 
-/** A dedicated session whose clock is ripresa.fake_now, starting at T0. */
+/** A dedicated session whose clock is durabo.fake_now, starting at T0. */
 export class Engine {
   private nowMs: number;
 
@@ -98,10 +98,10 @@ export class Engine {
     return engine;
   }
 
-  /** A dedicated session on the database's real clock: ripresa.fake_now is unset. */
+  /** A dedicated session on the database's real clock: durabo.fake_now is unset. */
   static async openRealClock(db: TestDb): Promise<Engine> {
     const engine = new Engine(await db.session(), T0);
-    await engine.client.query("select set_config('ripresa.fake_now', '', false)");
+    await engine.client.query("select set_config('durabo.fake_now', '', false)");
     engine.nowMs = Number.NaN;
     return engine;
   }
@@ -112,7 +112,7 @@ export class Engine {
 
   async setNow(at: string | Date): Promise<void> {
     const iso = typeof at === 'string' ? at : at.toISOString();
-    await this.client.query("select set_config('ripresa.fake_now', $1, false)", [iso]);
+    await this.client.query("select set_config('durabo.fake_now', $1, false)", [iso]);
     this.nowMs = Date.parse(iso);
   }
 
@@ -137,11 +137,11 @@ export class Engine {
   /**
    * put_queue. Outside a transaction of the test's own, in a READ COMMITTED one, as SDKs and the CLI
    * run it: put_queue refuses a change to the per-key settings under REPEATABLE READ and
-   * SERIALIZABLE (25000), which RIPRESA_E2E_ISOLATION may make the database's default. Inside the
+   * SERIALIZABLE (25000), which DURABO_E2E_ISOLATION may make the database's default. Inside the
    * test's transaction, at that transaction's level.
    */
   async putQueue(name: string, options: Record<string, unknown>): Promise<Record<string, unknown>> {
-    const sql = 'select * from ripresa_v1.put_queue($1, $2)';
+    const sql = 'select * from durabo_v1.put_queue($1, $2)';
     const params = [name, JSON.stringify(options)];
     if (this.client.getTransactionStatus() !== 'I') return this.one(sql, params);
     await this.client.query('begin isolation level read committed');
@@ -157,7 +157,7 @@ export class Engine {
 
   async enqueue(queue: string, task: string, payload: unknown, options: Record<string, unknown> = {}): Promise<string> {
     const row = await this.one<{ task_id: string; created: boolean }>(
-      'select * from ripresa_v1.enqueue($1, $2, $3, $4)',
+      'select * from durabo_v1.enqueue($1, $2, $3, $4)',
       [queue, task, JSON.stringify(payload), JSON.stringify(options)],
     );
     return row.task_id;
@@ -167,7 +167,7 @@ export class Engine {
     queue = 'q',
     opts: { worker?: string; caps?: unknown; limit?: number; leaseMs?: number } = {},
   ): Promise<Claimed[]> {
-    return this.query<Claimed>('select * from ripresa_v1.claim($1, $2, $3, $4, $5)', [
+    return this.query<Claimed>('select * from durabo_v1.claim($1, $2, $3, $4, $5)', [
       opts.worker ?? WORKER_A,
       queue,
       JSON.stringify(opts.caps ?? CAPS),
@@ -185,13 +185,13 @@ export class Engine {
   async renew(leases: Lease[], leaseMs = 10_000, worker = WORKER_A) {
     const items = leases.map((l) => ({ task_id: l.task_id, epoch: Number(l.epoch), lease_token: l.lease_token }));
     return this.query<{ task_id: string; status: string; lease_expires_at: Date | null }>(
-      'select * from ripresa_v1.renew($1, $2, $3)',
+      'select * from durabo_v1.renew($1, $2, $3)',
       [worker, JSON.stringify(items), leaseMs],
     );
   }
 
   async complete(l: Lease, result: unknown = null): Promise<string> {
-    const row = await this.one<{ s: string }>('select ripresa_v1.complete($1, $2, $3, $4) as s', [
+    const row = await this.one<{ s: string }>('select durabo_v1.complete($1, $2, $3, $4) as s', [
       l.task_id,
       l.epoch,
       l.lease_token,
@@ -201,7 +201,7 @@ export class Engine {
   }
 
   async fail(l: Lease, error: unknown = BOOM, retryable = true) {
-    return this.one<{ status: string; retry_at: Date | null }>('select * from ripresa_v1.fail($1, $2, $3, $4, $5)', [
+    return this.one<{ status: string; retry_at: Date | null }>('select * from durabo_v1.fail($1, $2, $3, $4, $5)', [
       l.task_id,
       l.epoch,
       l.lease_token,
@@ -211,21 +211,21 @@ export class Engine {
   }
 
   async release(l: Lease): Promise<string> {
-    return (await this.one<{ s: string }>('select ripresa_v1.release($1, $2, $3) as s', [l.task_id, l.epoch, l.lease_token])).s;
+    return (await this.one<{ s: string }>('select durabo_v1.release($1, $2, $3) as s', [l.task_id, l.epoch, l.lease_token])).s;
   }
 
   async acknowledgeCancel(l: Lease): Promise<string> {
-    const sql = 'select ripresa_v1.acknowledge_cancel($1, $2, $3) as s';
+    const sql = 'select durabo_v1.acknowledge_cancel($1, $2, $3) as s';
     return (await this.one<{ s: string }>(sql, [l.task_id, l.epoch, l.lease_token])).s;
   }
 
   async quarantine(l: Lease, reason: unknown = { type: 'Nondeterminism', message: 'diverged' }): Promise<string> {
-    const sql = 'select ripresa_v1.quarantine($1, $2, $3, $4) as s';
+    const sql = 'select durabo_v1.quarantine($1, $2, $3, $4) as s';
     return (await this.one<{ s: string }>(sql, [l.task_id, l.epoch, l.lease_token, JSON.stringify(reason)])).s;
   }
 
   async putCheckpoint(l: Lease, seq: number, kind: string, name: string, value: unknown) {
-    return this.one<{ status: string; value: unknown }>('select * from ripresa_v1.put_checkpoint($1, $2, $3, $4, $5, $6, $7)', [
+    return this.one<{ status: string; value: unknown }>('select * from durabo_v1.put_checkpoint($1, $2, $3, $4, $5, $6, $7)', [
       l.task_id,
       l.epoch,
       l.lease_token,
@@ -237,7 +237,7 @@ export class Engine {
   }
 
   async sleep(l: Lease, seq: number, name: string, at: { wakeAt?: string; delayMs?: number }) {
-    return this.one<{ status: string; wake_at: Date | null }>('select * from ripresa_v1.sleep($1, $2, $3, $4, $5, $6, $7)', [
+    return this.one<{ status: string; wake_at: Date | null }>('select * from durabo_v1.sleep($1, $2, $3, $4, $5, $6, $7)', [
       l.task_id,
       l.epoch,
       l.lease_token,
@@ -250,29 +250,29 @@ export class Engine {
 
   async checkpoints(taskId: string) {
     return this.query<{ seq: number; kind: string; name: string; value: unknown }>(
-      'select seq, kind, name, value from ripresa_v1.checkpoints($1)',
+      'select seq, kind, name, value from durabo_v1.checkpoints($1)',
       [taskId],
     );
   }
 
   async tick(maxMs = 1000) {
     return this.one<{ next_due_at: Date | null; report: Record<string, Record<string, unknown>> }>(
-      'select * from ripresa_v1.tick(null, $1)',
+      'select * from durabo_v1.tick(null, $1)',
       [maxMs],
     );
   }
 
   async cancel(taskId: string): Promise<string> {
-    return (await this.one<{ s: string }>('select ripresa_v1.cancel($1) as s', [taskId])).s;
+    return (await this.one<{ s: string }>('select durabo_v1.cancel($1) as s', [taskId])).s;
   }
 
   async task(taskId: string): Promise<TaskRow> {
-    return this.one<TaskRow>('select * from ripresa_v1.task($1)', [taskId]);
+    return this.one<TaskRow>('select * from durabo_v1.task($1)', [taskId]);
   }
 
   async attempts(taskId: string) {
     return this.query<{ epoch: string; outcome: string; worker_id: string }>(
-      'select epoch, outcome, worker_id from ripresa.attempts where task_id = $1 order by epoch',
+      'select epoch, outcome, worker_id from durabo.attempts where task_id = $1 order by epoch',
       [taskId],
     );
   }
@@ -280,9 +280,9 @@ export class Engine {
 
 export const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
-/** The seed of a generative test: RIPRESA_E2E_SEED when it's set, so a failure replays, else random. */
+/** The seed of a generative test: DURABO_E2E_SEED when it's set, so a failure replays, else random. */
 export function seedFromEnv(): number {
-  const fromEnv = process.env.RIPRESA_E2E_SEED;
+  const fromEnv = process.env.DURABO_E2E_SEED;
   return fromEnv ? Number(fromEnv) >>> 0 : Math.floor(Math.random() * 2 ** 32);
 }
 
@@ -382,10 +382,10 @@ export const lost = (name: string) => (name === 'renew' ? 'lost' : 'lease_lost')
 /** Everything the engine stores about a task. */
 export async function snapshot(e: Engine, id: string) {
   return e.one(
-    `select (select to_jsonb(t) from ripresa.tasks t where t.id = $1) as task,
-            (select jsonb_agg(to_jsonb(a) order by a.epoch) from ripresa.attempts a where a.task_id = $1) as attempts,
-            (select jsonb_agg(to_jsonb(c) order by c.seq) from ripresa.checkpoints c where c.task_id = $1) as checkpoints,
-            (select to_jsonb(l) from ripresa.leases l where l.task_id = $1) as lease`,
+    `select (select to_jsonb(t) from durabo.tasks t where t.id = $1) as task,
+            (select jsonb_agg(to_jsonb(a) order by a.epoch) from durabo.attempts a where a.task_id = $1) as attempts,
+            (select jsonb_agg(to_jsonb(c) order by c.seq) from durabo.checkpoints c where c.task_id = $1) as checkpoints,
+            (select to_jsonb(l) from durabo.leases l where l.task_id = $1) as lease`,
     [id],
   );
 }
@@ -397,7 +397,7 @@ export async function waitUntilLeaseExpired(
 ): Promise<void> {
   for (let i = 0; i < 500; i++) {
     const rows = await session.query<{ past: boolean }>(
-      'select clock_timestamp() > l.expires_at as past from ripresa.leases as l where l.task_id = $1',
+      'select clock_timestamp() > l.expires_at as past from durabo.leases as l where l.task_id = $1',
       [taskId],
     );
     if (rows[0]?.past) return;

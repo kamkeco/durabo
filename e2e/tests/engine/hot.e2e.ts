@@ -14,7 +14,7 @@
 // held over 25 of the 30 rounds gave 92.9%. So it asserts the structure that makes renewals HOT
 // and an 85% floor, which holds beside such transactions and still catches renewals that stop
 // being HOT, and claims nothing about being undisturbed. The 95% target (E03) is a measurement on
-// the durable server, under the bench lock, with RIPRESA_E2E_HEAVY=1.
+// the durable server, under the bench lock, with DURABO_E2E_HEAVY=1.
 
 import { randomBytes } from 'node:crypto';
 
@@ -24,10 +24,10 @@ import { ADMIN_URL, installEngine } from '../../fixtures/db.ts';
 import { expect, test } from '../../fixtures/index.ts';
 import { type Claimed, Engine } from './helpers.ts';
 
-const HEAVY = process.env.RIPRESA_E2E_HEAVY === '1';
+const HEAVY = process.env.DURABO_E2E_HEAVY === '1';
 // The durable server: the test server's address and credentials on port 55442, unless set.
 const BENCH_ADMIN_URL =
-  process.env.RIPRESA_BENCH_ADMIN_URL ??
+  process.env.DURABO_BENCH_ADMIN_URL ??
   (() => {
     const url = new URL(ADMIN_URL);
     url.port = '55442';
@@ -43,9 +43,9 @@ type Reader = { query<R extends pg.QueryResultRow>(text: string, params?: unknow
 async function expectHotShape(e: Engine): Promise<void> {
   const shape = await e.one<{ indexes: string[]; options: string[] }>(
     `select array(select pg_get_indexdef(i.indexrelid) from pg_index as i
-                  where i.indrelid = 'ripresa.leases'::regclass order by 1) as indexes,
+                  where i.indrelid = 'durabo.leases'::regclass order by 1) as indexes,
             array(select o from pg_class as c, unnest(c.reloptions) as o
-                  where c.oid = 'ripresa.leases'::regclass and o like 'fillfactor=%') as options`,
+                  where c.oid = 'durabo.leases'::regclass and o like 'fillfactor=%') as options`,
   );
   // An index definition names its columns, expressions, INCLUDE columns and predicate.
   expect(shape.indexes.length).toBeGreaterThan(0);
@@ -61,7 +61,7 @@ async function expectHotShape(e: Engine): Promise<void> {
 async function renewalHotRatio(e: Engine, reader: Reader, beforeRound?: (round: number) => Promise<void>): Promise<number> {
   // Payloads of different sizes, so task rows vary in width; lease rows don't.
   await e.query(
-    `select ripresa_v1.enqueue_many(jsonb_agg(jsonb_build_object(
+    `select durabo_v1.enqueue_many(jsonb_agg(jsonb_build_object(
        'queue', 'q', 'task', 'job', 'payload', repeat('x', (i % 7) * 300))))
      from generate_series(1, ${LEASES}) as i`,
   );
@@ -70,7 +70,7 @@ async function renewalHotRatio(e: Engine, reader: Reader, beforeRound?: (round: 
   const counters = async () => {
     await e.query('select pg_stat_force_next_flush()');
     const [row] = await reader.query<{ upd: string; hot: string }>(
-      "select n_tup_upd as upd, n_tup_hot_upd as hot from pg_stat_user_tables where relid = 'ripresa.leases'::regclass",
+      "select n_tup_upd as upd, n_tup_hot_upd as hot from pg_stat_user_tables where relid = 'durabo.leases'::regclass",
     );
     return { upd: Number(row?.upd ?? 0), hot: Number(row?.hot ?? 0) };
   };
@@ -106,7 +106,7 @@ test('the 85% floor holds beside a snapshot in this database held over most roun
   const hot = await renewalHotRatio(e, db, async (round) => {
     if (round === 0) {
       await snapshot.query('begin isolation level repeatable read');
-      await snapshot.query('select count(*) from ripresa.leases');
+      await snapshot.query('select count(*) from durabo.leases');
     } else if (round === 25) {
       await snapshot.query('commit');
     }
@@ -117,12 +117,12 @@ test('the 85% floor holds beside a snapshot in this database held over most roun
 
 test(
   'measurement on the durable server, under the bench lock: at least 95% of lease renewals are HOT',
-  { skip: HEAVY ? false : 'heavy: set RIPRESA_E2E_HEAVY=1 (uses the durable server and its bench lock)', timeout: 900_000 },
+  { skip: HEAVY ? false : 'heavy: set DURABO_E2E_HEAVY=1 (uses the durable server and its bench lock)', timeout: 900_000 },
   async () => {
     // One measurement at a time on the durable server: the bench lock, held in its own session.
     const lock = new pg.Client({ connectionString: BENCH_ADMIN_URL });
     await lock.connect();
-    const name = `ripresa_hot_${Date.now()}_${randomBytes(4).toString('hex')}`;
+    const name = `durabo_hot_${Date.now()}_${randomBytes(4).toString('hex')}`;
     const url = new URL(BENCH_ADMIN_URL);
     url.pathname = `/${name}`;
     try {

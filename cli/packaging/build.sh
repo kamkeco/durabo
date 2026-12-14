@@ -2,10 +2,10 @@
 # Build the CLI's packages into <out>, as .github/scripts/build-packages.sh and the release dry run
 # do (nothing is published):
 #
-#   <out>/npm/ripresa-cli-<version>.tgz    the npm package: the bundle (Node 22 or later) as its bin
-#   <out>/wheels/ripresa_cli-<version>-py3-none-<platform>.whl
+#   <out>/npm/durabo-cli-<version>.tgz    the npm package: the bundle (Node 22 or later) as its bin
+#   <out>/wheels/durabo_cli-<version>-py3-none-<platform>.whl
 #                                          the PyPI wheel for this machine's platform: the single
-#                                          executable as its `ripresa` script (cli/packaging/wheel.py)
+#                                          executable as its `durabo` script (cli/packaging/wheel.py)
 #
 #   cli/packaging/build.sh [--wheel-only] <out>
 #
@@ -34,4 +34,4 @@ if [ "$npm_package" = 1 ]; then
   (cd "$root/cli" && npm pack --silent --pack-destination "$out/npm" >/dev/null)
 fi
 
-python3 "$root/cli/packaging/wheel.py" --exe "$root/cli/dist/ripresa" --out "$out/wheels" >/dev/null
+python3 "$root/cli/packaging/wheel.py" --exe "$root/cli/dist/durabo" --out "$out/wheels" >/dev/null

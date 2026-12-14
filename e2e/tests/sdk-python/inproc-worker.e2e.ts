@@ -1,5 +1,5 @@
 // The in-process testing worker (E12's testing kit; Python round 15, item 2):
-// ripresa.testing.worker runs the production Worker on the test's own event loop with a virtual
+// durabo.testing.worker runs the production Worker on the test's own event loop with a virtual
 // clock (e2e/workers/python/inproc.py). drain(auto_advance=True) claims and ticks until nothing is
 // due or running, then moves the clock to the next due moment: a workflow with a step, a week's
 // sleep, a child and a message comes to its result without waiting for any of that time. A sync

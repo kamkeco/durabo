@@ -85,7 +85,7 @@ test.describe('typescript sdk: leases', () => {
 
   test('a renew that hangs on a silent network: the handler is aborted before its lease expires', { timeout: 120_000 }, async ({ db, fx, network, typescript }) => {
     const proxy = await network.proxy();
-    const a = await typescript.worker(WORKER, { name: 'ts-partitioned', env: { RIPRESA_DSN: proxy.url } });
+    const a = await typescript.worker(WORKER, { name: 'ts-partitioned', env: { DURABO_DSN: proxy.url } });
     const id = await enqueue(db, 'fencing', 'slow', { stepMs: 12_000, recordCancel: true });
     await waitForEffect(fx, id, 's2', { phase: 'start', attempt: 1 });
     await a.waitForLine(/started/); // a renewal or two have happened by the time s2 runs a while
@@ -93,7 +93,7 @@ test.describe('typescript sdk: leases', () => {
 
     proxy.blackhole(); // nothing crosses, not even a close: renew, reconnects and claims all hang
     await sleep(300); // a statement already past the proxy finishes; nothing after it reaches the server
-    const lease = await db.one<{ expires_at: Date }>('select expires_at from ripresa.leases where task_id = $1', [id]);
+    const lease = await db.one<{ expires_at: Date }>('select expires_at from durabo.leases where task_id = $1', [id]);
 
     // The watchdog in the lease thread aborts the handler by the local deadline (2/3 of the lease)...
     const cancelled = await waitForEffect(fx, id, 's2', { phase: 'cancelled', attempt: 1, timeoutMs: 8_000 });
@@ -121,13 +121,13 @@ test.describe('typescript sdk: leases', () => {
   test('renewals as slow as a loaded server makes them keep the 10 s lease of tests not about lease timing', { timeout: 90_000 }, async ({ db, fx, typescript }) => {
     // STATUS, lease lengths in tests. Every renew first sleeps 700 ms: past the 500 ms statement
     // timeout a 2 s lease gives a worker's calls, as on the loaded shared machine; 10 s gives 2.5 s.
-    await db.query('alter function ripresa_v1.renew(uuid, jsonb, int) rename to renew_unwrapped');
+    await db.query('alter function durabo_v1.renew(uuid, jsonb, int) rename to renew_unwrapped');
     await db.query(`
-      create function ripresa_v1.renew(p_worker_id uuid, p_leases jsonb, p_lease_ms int)
-      returns table (task_id uuid, status text, lease_expires_at timestamptz) language plpgsql security definer set search_path = pg_catalog, ripresa, pg_temp as $$
+      create function durabo_v1.renew(p_worker_id uuid, p_leases jsonb, p_lease_ms int)
+      returns table (task_id uuid, status text, lease_expires_at timestamptz) language plpgsql security definer set search_path = pg_catalog, durabo, pg_temp as $$
       begin
         perform pg_sleep(0.7);
-        return query select * from ripresa_v1.renew_unwrapped(p_worker_id, p_leases, p_lease_ms);
+        return query select * from durabo_v1.renew_unwrapped(p_worker_id, p_leases, p_lease_ms);
       end $$`);
     const worker = await typescript.worker(HEALTHY, { name: 'ts-slow-renewals' });
     const id = await enqueue(db, 'fencing', 'slow', { stepMs: 8000 });
@@ -143,8 +143,8 @@ test.describe('typescript sdk: leases', () => {
     await waitForEffect(fx, id, 's2', { phase: 'start', attempt: 1 });
 
     // Every connection of the worker (its pool and its lease thread's) dies at once.
-    const backends = "from pg_stat_activity where datname = current_database() and application_name like 'ripresa-worker%'";
-    const leases = "count(*) filter (where application_name = 'ripresa-worker-leases')";
+    const backends = "from pg_stat_activity where datname = current_database() and application_name like 'durabo-worker%'";
+    const leases = "count(*) filter (where application_name = 'durabo-worker-leases')";
     await expect.poll(async () => (await db.one<{ n: number }>(`select (${leases} * 10 + count(*))::int as n ${backends}`)).n).toBeGreaterThanOrEqual(12);
     const killed = await db.query<{ ok: boolean }>(`select pg_terminate_backend(pid) as ok ${backends}`);
     expect(killed.length).toBeGreaterThanOrEqual(2);
@@ -153,7 +153,7 @@ test.describe('typescript sdk: leases', () => {
     expect(await fxSummary(fx, id)).toEqual(ONCE);
     expect(await taskRow(db, id)).toMatchObject({ failures: 0, result: { ok: true, epoch: 1 } });
     // Never silent: the failure and the recovery are both logged.
-    expect(worker.output()).toMatch(/WARN ripresa\.worker: lease renewal failed/);
-    expect(worker.output()).toMatch(/WARN ripresa\.worker: renewal connection re-established/);
+    expect(worker.output()).toMatch(/WARN durabo\.worker: lease renewal failed/);
+    expect(worker.output()).toMatch(/WARN durabo\.worker: renewal connection re-established/);
   });
 });

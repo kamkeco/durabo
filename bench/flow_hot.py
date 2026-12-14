@@ -24,20 +24,20 @@ import uuid
 from common import connect, enqueue_backlog, log, pct, run_benchmark
 
 CAPS = json.dumps([{"task": "job", "version": 1}])
-CLAIM = "select task_id, epoch, lease_token from ripresa_v1.claim(%s, %s, %s::jsonb, 1, 30000)"
-COMPLETE = "select ripresa_v1.complete(%s, %s, %s, 'null'::jsonb)"
+CLAIM = "select task_id, epoch, lease_token from durabo_v1.claim(%s, %s, %s::jsonb, 1, 30000)"
+COMPLETE = "select durabo_v1.complete(%s, %s, %s, 'null'::jsonb)"
 
 
 def shape(run, url: str, name: str, clients: int, tasks: int) -> None:
     queue = f"{name}{clients}"
     admin = connect(url)
     settings = {} if name == "none" else {"max_running_per_key": 8}
-    admin.execute("select ripresa_v1.put_queue(%s, %s::jsonb)", (queue, json.dumps(settings)))
+    admin.execute("select durabo_v1.put_queue(%s, %s::jsonb)", (queue, json.dumps(settings)))
     keys = {"hot": 1, "spread": 8, "none": 0}[name]
     for k in range(max(keys, 1)):
         options = {} if keys == 0 else {"concurrency_key": f"k{k}"}
         enqueue_backlog(url, queue, tasks // max(keys, 1), options=options)
-    admin.execute("vacuum (analyze) ripresa.tasks")
+    admin.execute("vacuum (analyze) durabo.tasks")
     done = 0
     lock = threading.Lock()
     times: list[float] = []
@@ -50,7 +50,7 @@ def shape(run, url: str, name: str, clients: int, tasks: int) -> None:
         c = connect(url)
         while not stop:
             r = c.execute(
-                """select coalesce(max(n), 0) from (select count(*) as n from ripresa.tasks
+                """select coalesce(max(n), 0) from (select count(*) as n from durabo.tasks
                    where queue = %s and state = 'running' group by flow_key) as x""",
                 (queue,),
             ).fetchone()[0]
@@ -77,7 +77,7 @@ def shape(run, url: str, name: str, clients: int, tasks: int) -> None:
                 with lock:
                     empty += 1
                 if idle % 50 == 0:
-                    c.execute("select ripresa_v1.tick(null, 100)")
+                    c.execute("select durabo_v1.tick(null, 100)")
                 continue
             idle = 0
             c.execute(COMPLETE, row)

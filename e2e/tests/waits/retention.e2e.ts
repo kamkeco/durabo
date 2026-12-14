@@ -10,8 +10,8 @@ const CAPS = [
   { task: 'parent', version: 1 },
   { task: 'child', version: 1 },
 ];
-const WAIT_SQL = 'select * from ripresa_v1.wait_tasks($1, $2, $3, $4, $5, $6::uuid[])';
-const TICK_SQL = 'select * from ripresa_v1.tick(null, 60000)';
+const WAIT_SQL = 'select * from durabo_v1.wait_tasks($1, $2, $3, $4, $5, $6::uuid[])';
+const TICK_SQL = 'select * from durabo_v1.tick(null, 60000)';
 
 type Report = Record<string, Record<string, unknown>>;
 
@@ -41,7 +41,7 @@ async function family(e: Engine) {
   return { parent, p, kids, leases };
 }
 
-const exists = async (e: Engine, id: string) => (await e.query('select 1 from ripresa_test.tasks where id = $1', [id])).length === 1;
+const exists = async (e: Engine, id: string) => (await e.query('select 1 from durabo_test.tasks where id = $1', [id])).length === 1;
 
 test.describe('retention of waits and child workflows', () => {
   test("a finished child stays while its parent may wait for it, and goes once a wait recorded it", async ({ db }) => {
@@ -51,7 +51,7 @@ test.describe('retention of waits and child workflows', () => {
     await e.tick(60_000);
     expect(await exists(e, kids[0]!)).toBe(true);
     // Deleting it any other way is refused too.
-    await e.query('delete from ripresa.finished_overflow where id = $1', [kids[0]]);
+    await e.query('delete from durabo.finished_overflow where id = $1', [kids[0]]);
     expect(await exists(e, kids[0]!)).toBe(true);
 
     expect((await waitTasks(e, p, 2, 'all', kids)).status).toBe('waiting');
@@ -84,18 +84,18 @@ test.describe('retention of waits and child workflows', () => {
     await e.tick(60_000);
     expect(await exists(e, root)).toBe(true);
     const grandchild = (await spawn(e, c, 0, 'g', 'child', {})).child_id as string;
-    expect(await e.query('select root_id, parent_id from ripresa.tasks where id = $1', [grandchild])).toEqual([{ root_id: root, parent_id: child }]);
+    expect(await e.query('select root_id, parent_id from durabo.tasks where id = $1', [grandchild])).toEqual([{ root_id: root, parent_id: child }]);
     expect(await e.acknowledgeCancel(c)).toBe('cancelled');
     // Each pass deletes what nothing needs any more, never a task whose descendants remain. A kept
     // task is asked again a minute later, doubling up to an hour: each pass comes an hour later.
     for (let pass = 0; pass < 6; pass++) {
       await e.advance(3_600_000);
       await e.tick(60_000);
-      const left = await e.query<{ id: string; parent_id: string | null }>("select id, parent_id from ripresa_test.tasks where queue = 'q'");
+      const left = await e.query<{ id: string; parent_id: string | null }>("select id, parent_id from durabo_test.tasks where queue = 'q'");
       const ids = new Set(left.map((t) => t.id));
       for (const t of left) if (t.parent_id) expect(ids.has(t.parent_id)).toBe(true);
     }
-    expect(await e.query("select id from ripresa_test.tasks where queue = 'q'")).toEqual([]);
+    expect(await e.query("select id from durabo_test.tasks where queue = 'q'")).toEqual([]);
   });
 
   for (const level of LEVELS) {
@@ -140,7 +140,7 @@ test.describe('retention of waits and child workflows', () => {
       await worker.commit();
       // Asked again a minute later, with the wait committed: kept, the parent waits for it.
       await e.advance(60_000);
-      await ticker.query("select set_config('ripresa.fake_now', $1, false)", [e.now.toISOString()]);
+      await ticker.query("select set_config('durabo.fake_now', $1, false)", [e.now.toISOString()]);
       const [after] = await ticker.query<{ report: Report }>(TICK_SQL);
       expect(after!.report.retention).toMatchObject({ kept: 1, deleted: 0 });
       expect(await exists(e, kids[0]!)).toBe(true);
@@ -181,19 +181,19 @@ test.describe('retention of waits and child workflows', () => {
     // (the finished rows' retention guard included), with its history.
     await e.query('set session_replication_role = replica');
     for (const m of ['checkpoints', 'attempts', 'messages', 'wait_results']) {
-      await e.query(`delete from ripresa.finished_${m} where task_id = $1`, [kids[0]]);
+      await e.query(`delete from durabo.finished_${m} where task_id = $1`, [kids[0]]);
     }
-    await e.query('delete from ripresa.finished where id = $1', [kids[0]]);
-    await e.query('delete from ripresa.finished_overflow where id = $1', [kids[0]]);
+    await e.query('delete from durabo.finished where id = $1', [kids[0]]);
+    await e.query('delete from durabo.finished_overflow where id = $1', [kids[0]]);
     await e.query('set session_replication_role = origin');
-    expect(await e.query('select 1 from ripresa_test.tasks where id = $1', [kids[0]])).toEqual([]);
+    expect(await e.query('select 1 from durabo_test.tasks where id = $1', [kids[0]])).toEqual([]);
     expect(await e.complete(leases[1]!, 'second')).toBe('ok');
-    expect(await e.one('select state, error ->> $2 as type from ripresa.tasks where id = $1', [parent, 'type'])).toEqual({
+    expect(await e.one('select state, error ->> $2 as type from durabo.tasks where id = $1', [parent, 'type'])).toEqual({
       state: 'quarantined',
       type: 'missing_child',
     });
-    expect(await e.query('select * from ripresa.wait_results where task_id = $1', [parent])).toEqual([]);
-    expect(await e.query('select 1 from ripresa.waits where task_id = $1', [parent])).toEqual([]);
+    expect(await e.query('select * from durabo.wait_results where task_id = $1', [parent])).toEqual([]);
+    expect(await e.query('select 1 from durabo.waits where task_id = $1', [parent])).toEqual([]);
   });
 
   test('a new first-wait over children retention deleted compares the completion times their records kept', async ({ db }) => {
@@ -222,7 +222,7 @@ test.describe('retention of waits and child workflows', () => {
     expect((await waitTasks(e, p, 5, 'w5', [a, b], 'first')).status).toBe('resolved');
     expect(await childWaitAt(e, parent, 5)).toEqual(winnerB);
     const kept = await e.query<{ seq: number; child_id: string; finished_at: Date }>(
-      'select seq, child_id, finished_at from ripresa.wait_results where task_id = $1 order by seq, idx',
+      'select seq, child_id, finished_at from durabo.wait_results where task_id = $1 order by seq, idx',
       [parent],
     );
     const at = (s: number) => new Date(Date.parse(e.now.toISOString()) - s * 1000);
@@ -241,7 +241,7 @@ test.describe('retention of waits and child workflows', () => {
     expect((await e.fail(leases[0]!, { type: 'x', message: 'first run' }, false)).status).toBe('failed');
     expect((await waitTasks(e, p, 2, 'w2', [a], 'all')).status).toBe('resolved');
     // Resumed, it runs again and succeeds: a second wait records that.
-    expect((await e.one<{ s: string }>('select ripresa_v1.resume($1) as s', [a])).s).toBe('resumed');
+    expect((await e.one<{ s: string }>('select durabo_v1.resume($1) as s', [a])).s).toBe('resumed');
     const again = await e.claimOne('q', { caps: CAPS });
     expect(again.task_id).toBe(a);
     expect(await e.complete(again, 'second run')).toBe('ok');

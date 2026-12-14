@@ -7,7 +7,7 @@ import { events, gaugeDiffs, publishedDiffs, runFold, settle } from './helpers.t
 
 const recount = (e: Engine, queue = 'q', options: Record<string, unknown> = {}) =>
   e.query<{ task: string; version: number; state: string; was: string; now: string; corrected: string }>(
-    'select task, version, state, was, now, (now - was)::text as corrected from ripresa_v1.recount_metrics($1, $2)',
+    'select task, version, state, was, now, (now - was)::text as corrected from durabo_v1.recount_metrics($1, $2)',
     [queue, JSON.stringify(options)],
   );
 
@@ -30,7 +30,7 @@ test.describe('recount_metrics', () => {
       expect(err?.code, level).toBe('25000');
       expect(err?.hint, level).toMatch(/READ COMMITTED/);
     }
-    expect(await e.query('select * from ripresa.metric_repairs')).toEqual([]);
+    expect(await e.query('select * from durabo.metric_repairs')).toEqual([]);
   });
 
   test('repairs a drift made by hand, moving no event counter, audited; a second call corrects nothing', async ({ db }) => {
@@ -40,7 +40,7 @@ test.describe('recount_metrics', () => {
     await settle(e.client);
     await e.query('begin');
     await e.query("set local session_replication_role = 'replica'");
-    await e.query("update ripresa.tasks set state = 'quarantined', entered_by = 'q', entered_at = ripresa.now(), error = jsonb_build_object('type', 'nondeterminism', 'message', 'by hand') where id = $1", [ids[0]]);
+    await e.query("update durabo.tasks set state = 'quarantined', entered_by = 'q', entered_at = durabo.now(), error = jsonb_build_object('type', 'nondeterminism', 'message', 'by hand') where id = $1", [ids[0]]);
     await e.query('commit');
     await missing(e, 4);
     expect((await gaugeDiffs(e.client)).length).toBeGreaterThan(0);
@@ -57,7 +57,7 @@ test.describe('recount_metrics', () => {
     await settle(e.client);
     expect(await publishedDiffs(e.client)).toEqual([]);
     const audit = await e.query<{ details: { queue: string; corrections: number } }>(
-      "select details from ripresa.audit where action = 'recount_metrics' order by seq");
+      "select details from durabo.audit where action = 'recount_metrics' order by seq");
     const key = (d: { queue: string; corrections: number }) => `${d.queue}:${d.corrections}`;
     expect(audit.map((a) => key(a.details)).sort()).toEqual(['other:0', 'q:0', 'q:1']);
   });
@@ -81,7 +81,7 @@ test.describe('recount_metrics', () => {
     expect(await second).toEqual([]);
     expect(await gaugeDiffs(e.client)).toEqual([]);
     const ready = await e.one<{ n: string }>(
-      `select (select coalesce(sum(n), 0) from ripresa.metric_deltas where to_state = 'ready' and kind = 'r') as n`);
+      `select (select coalesce(sum(n), 0) from durabo.metric_deltas where to_state = 'ready' and kind = 'r') as n`);
     expect(Number(ready.n)).toBe(1);
   });
 

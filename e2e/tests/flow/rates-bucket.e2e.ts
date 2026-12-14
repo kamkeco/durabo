@@ -1,7 +1,7 @@
 // Rate limits' bucket (E09, contract: "Flow control (E09)", "Rate limits"; docs/design/rate-limits.md
-// sections 1, 4 and 5; sql/ripresa/780_flow_rates.sql): GCRA in numeric, the interval rounded up
+// sections 1, 4 and 5; sql/durabo/780_flow_rates.sql): GCRA in numeric, the interval rounded up
 // exactly, available tokens clamped before any cast, the take on the locked row, shards, and
-// put_queue's six options. The take is driven here by ripresa.flow_rate_take at explicit times
+// put_queue's six options. The take is driven here by durabo.flow_rate_take at explicit times
 // (microseconds after BASE), the claim's own path by rates.e2e.ts.
 
 import { expect, test } from '../../fixtures/index.ts';
@@ -27,14 +27,14 @@ test.describe("rate limits: round 2's item 0 (Astra's review of round 1)", () =>
       `select p.oid::regprocedure::text as f, p.proname as name,
               array(select format_type(t, null) from unnest(p.proargtypes) as t) as types
        from pg_proc as p join pg_language as l on l.oid = p.prolang
-       where p.pronamespace = 'ripresa'::regnamespace and p.proname like 'flow\\_rate\\_%' and l.lanname = 'sql'
+       where p.pronamespace = 'durabo'::regnamespace and p.proname like 'flow\\_rate\\_%' and l.lanname = 'sql'
        order by 1`);
     expect(sqlFns.map((f) => f.name)).toEqual(expect.arrayContaining(['flow_rate_t', 'flow_rate_time', 'flow_rate_next', 'flow_rate_tokens', 'flow_rate_allows', 'flow_rate_us']));
     for (const f of sqlFns) {
       const cols = f.types.map((t, i) => `c${i} ${t}`).join(', ');
       await e.query(`create temp table args_${f.name} (${cols})`);
       const rows = await e.query<{ 'QUERY PLAN': string }>(
-        `explain (verbose, costs off) select ripresa.${f.name}(${f.types.map((_, i) => `c${i}`).join(', ')}) from args_${f.name}`);
+        `explain (verbose, costs off) select durabo.${f.name}(${f.types.map((_, i) => `c${i}`).join(', ')}) from args_${f.name}`);
       const plan = rows.map((r) => r['QUERY PLAN']).join('\n');
       expect(plan, f.f).not.toMatch(/double precision|float8|\breal\b|mul_d_interval/);
     }
@@ -60,13 +60,13 @@ test.describe("rate limits: round 2's item 0 (Astra's review of round 1)", () =>
     await p.query('set debug_print_parse = on');
     await p.query('set client_min_messages = log');
     const at = (s: number): string => `timestamptz '2030-01-01T00:00:00Z' + interval '${s} seconds'`;
-    await p.query(`select ripresa.flow_rate_take('q', null, ${at(10)}), ripresa.flow_rate_take('q', null, ${at(10)}),
-                          ripresa.flow_rate_take('q', null, ${at(10)}), ripresa.flow_rate_take('q', 'fresh', ${at(10)})`);
-    await p.query(`select * from ripresa.flow_rate_state('q', '', 2, 1000, 2, ${at(10)})`);
-    await p.query(`select * from ripresa.flow_rate_state('q', 'none', 2, 1000, 2, ${at(10)})`);
-    await p.query(`select * from ripresa.flow_rate_room('q', '', 2, 1000, 2, ${at(20)})`);
-    await p.query(`select ripresa.flow_rate_admit('q', '', ${at(30)}, 100), ripresa.flow_rate_admit('q', 'k', ${at(30)}, 100)`);
-    await p.query(`select ripresa.flow_rate_claim('q', 'k', 2, 1000, 2, 1, null, 1, ${at(40)})`);
+    await p.query(`select durabo.flow_rate_take('q', null, ${at(10)}), durabo.flow_rate_take('q', null, ${at(10)}),
+                          durabo.flow_rate_take('q', null, ${at(10)}), durabo.flow_rate_take('q', 'fresh', ${at(10)})`);
+    await p.query(`select * from durabo.flow_rate_state('q', '', 2, 1000, 2, ${at(10)})`);
+    await p.query(`select * from durabo.flow_rate_state('q', 'none', 2, 1000, 2, ${at(10)})`);
+    await p.query(`select * from durabo.flow_rate_room('q', '', 2, 1000, 2, ${at(20)})`);
+    await p.query(`select durabo.flow_rate_admit('q', '', ${at(30)}, 100), durabo.flow_rate_admit('q', 'k', ${at(30)}, 100)`);
+    await p.query(`select durabo.flow_rate_claim('q', 'k', 2, 1000, 2, 1, null, 1, ${at(40)})`);
     await p.query('set client_min_messages = notice');
     const all = dumps.join('\n');
     // The trace covers the plpgsql bodies: their bucket statements and their numeric arithmetic.
@@ -80,16 +80,16 @@ test.describe("rate limits: round 2's item 0 (Astra's review of round 1)", () =>
     await p.query('set client_min_messages = notice');
     expect(floatNodes(dumps.join('\n')).length).toBeGreaterThan(0);
     // And the values: the conversion is exact to the microsecond, rounded up.
-    expect(await e.one(`select to_char(ripresa.flow_rate_time(1893456000000000.000001) at time zone 'UTC', 'YYYY-MM-DD HH24:MI:SS.US') as a,
-                               to_char(ripresa.flow_rate_time(1893459599999999) at time zone 'UTC', 'YYYY-MM-DD HH24:MI:SS.US') as b,
-                               to_char(ripresa.flow_rate_time(-1.5) at time zone 'UTC', 'YYYY-MM-DD HH24:MI:SS.US') as c`))
+    expect(await e.one(`select to_char(durabo.flow_rate_time(1893456000000000.000001) at time zone 'UTC', 'YYYY-MM-DD HH24:MI:SS.US') as a,
+                               to_char(durabo.flow_rate_time(1893459599999999) at time zone 'UTC', 'YYYY-MM-DD HH24:MI:SS.US') as b,
+                               to_char(durabo.flow_rate_time(-1.5) at time zone 'UTC', 'YYYY-MM-DD HH24:MI:SS.US') as c`))
       .toEqual({ a: '2030-01-01 00:00:00.000001', b: '2030-01-01 00:59:59.999999', c: '1969-12-31 23:59:59.999999' });
   });
 
   test("S2: each of the six rate settings is audited when set, changed and removed; a call that changes nothing writes no row", async ({ db }) => {
     const e = await Engine.open(db);
     const audits = async (): Promise<unknown[]> => (await e.query<{ c: unknown }>(
-      "select details -> 'changes' as c from ripresa.audit where action = 'put_queue' and details ->> 'queue' = 'q' order by seq")).map((r) => r.c);
+      "select details -> 'changes' as c from durabo.audit where action = 'put_queue' and details ->> 'queue' = 'q' order by seq")).map((r) => r.c);
     await e.putQueue('q', {});
     const ch = (name: string, from: unknown, to: unknown): Record<string, unknown> => ({ [name]: { from, to } });
     for (const sfx of ['', '_per_key']) {
@@ -132,7 +132,7 @@ const DAY_MS = 86_400_000;
 /** One take of queue `queue`'s own bucket (key null) or key `key`'s, at BASE + `us` µs. */
 async function take(e: Engine, us: number | string, key: string | null = null, queue = 'q'): Promise<string> {
   const row = await e.one<{ r: string }>(
-    `select ripresa.flow_rate_take($1, $2, timestamptz '${BASE}' + $3::bigint * interval '1 microsecond') as r`,
+    `select durabo.flow_rate_take($1, $2, timestamptz '${BASE}' + $3::bigint * interval '1 microsecond') as r`,
     [queue, key, String(us)],
   );
   return row.r;
@@ -141,9 +141,9 @@ async function take(e: Engine, us: number | string, key: string | null = null, q
 /** The bucket's available tokens and its next token time, in µs after BASE (null: a token now). */
 async function state(e: Engine, us: number | string, key: string | null = null, queue = 'q'): Promise<{ tokens: number; next: string | null }> {
   const row = await e.one<{ tokens: number; next: string | null }>(
-    `select s.tokens, (ripresa.flow_rate_us(s.next_token_at) - ripresa.flow_rate_us(timestamptz '${BASE}'))::text as next
-     from ripresa.queues as q,
-          ripresa.flow_rate_state(q.name, coalesce($2, ''),
+    `select s.tokens, (durabo.flow_rate_us(s.next_token_at) - durabo.flow_rate_us(timestamptz '${BASE}'))::text as next
+     from durabo.queues as q,
+          durabo.flow_rate_state(q.name, coalesce($2, ''),
             case when $2::text is null then q.rate_limit else q.rate_limit_per_key end,
             case when $2::text is null then q.rate_interval_ms else q.rate_interval_ms_per_key end,
             case when $2::text is null then q.rate_burst else q.rate_burst_per_key end,
@@ -157,7 +157,7 @@ async function state(e: Engine, us: number | string, key: string | null = null, 
 /** The shards' tat, in µs after BASE, by shard. */
 async function tats(e: Engine, key = '', queue = 'q'): Promise<string[]> {
   const rows = await e.query<{ tat: string }>(
-    `select (r.tat - ripresa.flow_rate_us(timestamptz '${BASE}'))::text as tat from ripresa.flow_rates as r
+    `select (r.tat - durabo.flow_rate_us(timestamptz '${BASE}'))::text as tat from durabo.flow_rates as r
      where r.queue = $1 and r.key = $2 order by r.shard`,
     [queue, key],
   );
@@ -182,7 +182,7 @@ test.describe('rate limits: the bucket', () => {
       const r = await e.one<{ t: string; scale: number; covers: boolean; tight: boolean }>(
         `select t::text, scale(t) as scale, $1::numeric * t >= $2::numeric * 1000 as covers,
                 $1::numeric * t - $2::numeric * 1000 < $1::numeric * 0.000000000001 as tight
-         from ripresa.flow_rate_t($1, $2) as t`,
+         from durabo.flow_rate_t($1, $2) as t`,
         [l, ms],
       );
       expect(r, `${l} per ${ms} ms`).toMatchObject({ scale: 12, covers: true, tight: true });
@@ -197,7 +197,7 @@ test.describe('rate limits: the bucket', () => {
     expect(await take(e, 0)).toBe('taken');
     expect(await take(e, 0)).toBe('held');
     for (let k = 1; k <= 3; k++) {
-      const at = (await e.one<{ at: string }>('select ceil($1 * ripresa.flow_rate_t(430, $2))::text as at', [k, DAY_MS])).at;
+      const at = (await e.one<{ at: string }>('select ceil($1 * durabo.flow_rate_t(430, $2))::text as at', [k, DAY_MS])).at;
       expect(await take(e, (BigInt(at) - 1n).toString()), `k = ${k}, 1 µs early`).toBe('held');
       expect(await state(e, (BigInt(at) - 1n).toString()), `k = ${k}`).toEqual({ tokens: 0, next: at });
       expect(await take(e, at), `k = ${k}`).toBe('taken');
@@ -211,7 +211,7 @@ test.describe('rate limits: the bucket', () => {
     // (k + 2)·I ≤ L·w + burst·I. Round 2's T, the ceiling divided by 10¹², is 1 µs short.
     const r = await e.one<{ fence: string; holds: boolean; old_fence: string; old_holds: boolean }>(
       `with c as (select 204762130::numeric as k, 430::numeric as l, 86400000000::numeric as i, 2 as burst,
-                         ripresa.flow_rate_t(430, 86400000) as t),
+                         durabo.flow_rate_t(430, 86400000) as t),
             o as (select (div(i * 1000000000000, l) + (mod(i * 1000000000000, l) > 0)::int) / 1000000000000 as t_old from c)
        select ceil(k * t)::text as fence, (k + 2) * i <= l * ceil(k * t) + burst * i as holds,
               ceil(k * t_old)::text as old_fence, (k + 2) * i <= l * ceil(k * t_old) + burst * i as old_holds
@@ -228,18 +228,18 @@ test.describe('rate limits: the bucket', () => {
     // (k − 2)/3 s: it must never come before it, and never more than 1 µs after the later of it and
     // its schedule (T is rounded up by less than 10⁻¹² µs).
     const r = await e.one<{ n: string; early: string; late: string; refused_before: string; drift: string }>(
-      `with recursive c as (select ripresa.flow_rate_t(3, 1000) as t),
+      `with recursive c as (select durabo.flow_rate_t(3, 1000) as t),
        run (k, at, tat, early, late, refused_before) as (
          select -1::bigint, 0::numeric, 0::numeric, 0::bigint, 0::bigint, 0::bigint
          union all
          select x.k, x.at, greatest(r.tat, x.at) + c.t,
                 r.early + (x.at * 3 < (x.k - 2) * 1000000)::int,
                 r.late + (x.at > greatest(x.sched, ceil((x.k - 2) * 1000000 / 3.0)) + 1)::int,
-                r.refused_before + (x.at > x.sched and ripresa.flow_rate_allows(r.tat, x.at - 1, c.t, 3))::int
+                r.refused_before + (x.at > x.sched and durabo.flow_rate_allows(r.tat, x.at - 1, c.t, 3))::int
          from run as r, c,
               lateral (select r.k + 1 as k, (r.k + 1) / 3 * 1000000 as sched) as s,
               lateral (select s.k, s.sched,
-                              case when ripresa.flow_rate_allows(r.tat, s.sched, c.t, 3) then s.sched::numeric
+                              case when durabo.flow_rate_allows(r.tat, s.sched, c.t, 3) then s.sched::numeric
                                    else ceil(r.tat - 2 * c.t) end as at) as x
          where r.k < 299999)
        select count(*)::text as n, max(early)::text as early, max(late)::text as late,
@@ -266,10 +266,10 @@ test.describe('rate limits: the bucket', () => {
       expect(s.tokens, name).toBe(burst - 1);
       // A full burst spent by hand on every shard: no token, the next one no earlier than now.
       await e.query(
-        `update ripresa.flow_rates as r
-         set tat = r.tat + ripresa.flow_rate_t($2::int, $3::int) * $5::int * ripresa.flow_rate_share($4::int, $5::int, r.shard)
+        `update durabo.flow_rates as r
+         set tat = r.tat + durabo.flow_rate_t($2::int, $3::int) * $5::int * durabo.flow_rate_share($4::int, $5::int, r.shard)
          where r.queue = $1`,
-        [name, l, ms, burst, (await e.one<{ s: number }>('select ripresa.flow_rate_shards($1, $2, $3) as s', [l, ms, burst])).s],
+        [name, l, ms, burst, (await e.one<{ s: number }>('select durabo.flow_rate_shards($1, $2, $3) as s', [l, ms, burst])).s],
       );
       const spent = await state(e, 0, null, name);
       expect(spent.tokens, name).toBe(0);
@@ -303,7 +303,7 @@ test.describe('rate limits: the bucket', () => {
     await e.putQueue('s', { rate_limit: 1_000_000, rate_interval_ms: 1, rate_burst: 1_000_000 });
     expect(await take(e, 0, null, 's')).toBe('taken');
     // Every shard's 125,000 tokens spent by hand: 1,000 µs of debt at 0.008 µs a token.
-    await e.query(`update ripresa.flow_rates as r set tat = ripresa.flow_rate_us(timestamptz '${BASE}') + 1000 where r.queue = 's'`);
+    await e.query(`update durabo.flow_rates as r set tat = durabo.flow_rate_us(timestamptz '${BASE}') + 1000 where r.queue = 's'`);
     await e.putQueue('s', { rate_limit: 1, rate_interval_ms: DAY_MS, rate_burst: 1 });
     expect(await state(e, 0, null, 's')).toEqual({ tokens: 0, next: '1000' });
     expect(await state(e, 999, null, 's')).toEqual({ tokens: 0, next: '1000' });
@@ -345,14 +345,14 @@ test.describe('rate limits: the bucket', () => {
     await e.putQueue('q', { rate_limit: 1000 });
     const counts = await e.one<{ taken: number; held: number }>(
       `select count(*) filter (where r = 'taken')::int as taken, count(*) filter (where r = 'held')::int as held
-       from (select ripresa.flow_rate_take('q', null, timestamptz '${BASE}') as r from generate_series(1, 1001)) as g`,
+       from (select durabo.flow_rate_take('q', null, timestamptz '${BASE}') as r from generate_series(1, 1001)) as g`,
     );
     expect(counts).toEqual({ taken: 1000, held: 1 });
     expect(await tats(e)).toEqual(Array(8).fill('1000000'));
     // Each shard's next token: tat − (125 − 1)·8,000 µs = 8,000 µs.
     expect(await state(e, 0)).toEqual({ tokens: 0, next: '8000' });
     // Distinct debts: the earliest shard's time, never one arbitrary shard's.
-    await e.query("update ripresa.flow_rates as r set tat = r.tat + (8 - r.shard) * 1000 where r.queue = 'q'");
+    await e.query("update durabo.flow_rates as r set tat = r.tat + (8 - r.shard) * 1000 where r.queue = 'q'");
     // Shard 7 is 1,000 µs behind the others: 1,001,000 − 992,000.
     expect(await state(e, 0)).toEqual({ tokens: 0, next: '9000' });
     // A lowered rate reads fewer shards: those past S are ignored, their debt kept. 100 a second:
@@ -368,19 +368,19 @@ test.describe('rate limits: the bucket', () => {
     await a.putQueue('q', { rate_limit: 1, rate_burst: 2 });
     expect(await take(a, 0)).toBe('taken');
     for (const level of ['repeatable read', 'serializable']) {
-      await a.query(`delete from ripresa.flow_rates`);
+      await a.query(`delete from durabo.flow_rates`);
       expect(await take(a, 0)).toBe('taken');
       await a.query(`begin isolation level ${level}`);
-      await a.query('select 1 from ripresa.queues limit 1');
+      await a.query('select 1 from durabo.queues limit 1');
       expect(await take(b, 0)).toBe('taken');
       const err = await sqlError(take(a, 0));
       expect(err?.code, level).toBe('40001');
       await a.query('rollback');
     }
-    await a.query(`delete from ripresa.flow_rates`);
+    await a.query(`delete from durabo.flow_rates`);
     expect(await take(a, 0)).toBe('taken');
     await a.query('begin isolation level read committed');
-    await a.query('select 1 from ripresa.queues limit 1');
+    await a.query('select 1 from durabo.queues limit 1');
     expect(await take(b, 0)).toBe('taken');
     // Not 'taken' from the stale one-token tat: the lock returns the latest version.
     expect(await take(a, 0)).toBe('held');
@@ -426,7 +426,7 @@ test.describe('rate limits: the bucket', () => {
     for (const options of [{ rate_burst: 3 }, { rate_interval_ms: 10 }, { rate_burst_per_key: 3 }, { rate_interval_ms_per_key: 10 }]) {
       expect((await sqlError(e.putQueue('fresh', options)))?.code, JSON.stringify(options)).toBe('22023');
     }
-    expect(await e.one('select count(*)::int as n from ripresa.queues where name = $1', ['fresh'])).toEqual({ n: 0 });
+    expect(await e.one('select count(*)::int as n from durabo.queues where name = $1', ['fresh'])).toEqual({ n: 0 });
     // Nothing changed by the refusals.
     expect(await e.putQueue('q', {})).toMatchObject({ rate_limit: 7, rate_interval_ms: 1000, rate_burst: 7, rate_limit_per_key: 2 });
     // Removal clears the interval and burst with the rate.
@@ -435,6 +435,6 @@ test.describe('rate limits: the bucket', () => {
       rate_limit: null, rate_interval_ms: null, rate_burst: null,
       rate_limit_per_key: null, rate_interval_ms_per_key: null, rate_burst_per_key: null,
     });
-    expect(await e.one('select rate_interval_ms, rate_burst from ripresa.queues where name = $1', ['q'])).toEqual({ rate_interval_ms: null, rate_burst: null });
+    expect(await e.one('select rate_interval_ms, rate_burst from durabo.queues where name = $1', ['q'])).toEqual({ rate_interval_ms: null, rate_burst: null });
   });
 });

@@ -8,12 +8,12 @@
 //                 SHARE) for up to half a lease
 //   tick-race     2 to 4 sessions calling tick 3 to 10 times each, at once
 //   producer-kill SIGKILL a producer (its enqueues in flight are in doubt; the workload retries the key)
-//   clock-jump    one tick on a session whose clock (ripresa.fake_now) is 1 to 3 leases ahead: the
+//   clock-jump    one tick on a session whose clock (durabo.fake_now) is 1 to 3 leases ahead: the
 //                 database clock jumping forward and back. Off by default: the catalog's I2 and I4
 //                 compare fence_now() samples and hold only on a clock that never runs backwards
 //                 (docs/spec/invariant-catalog.ts), so the soak leaves them out while it is on.
 // and kill points: a Python worker starts with one of the SDK's fault points armed
-// (RIPRESA_FAULTS, testing.arm_from_env), at a random hit: kill (os._exit(137)), drop_answer (the
+// (DURABO_FAULTS, testing.arm_from_env), at a random hit: kill (os._exit(137)), drop_answer (the
 // in-doubt paths) or raise. The proxies' notification faults (drop, duplicate, reorder) are the fleet's.
 //
 // The i-th fault is drawn from its own stream of the seed (faultPlan), so a seed replays the same
@@ -46,7 +46,7 @@ export const DEFAULT_RATES: FaultRates = {
   'clock-jump': 0,
 };
 
-/** The SDK's fault points the soak arms, with the actions that make sense at each (soak.py's RIPRESA_FAULTS). */
+/** The SDK's fault points the soak arms, with the actions that make sense at each (soak.py's DURABO_FAULTS). */
 export const KILL_POINTS: readonly string[] = [
   'claim.sent:kill', 'claim.sent:drop_answer',
   'checkpoint.before_write:kill', 'checkpoint.before_write:raise',
@@ -174,7 +174,7 @@ export class FaultScheduler {
     const point = rng.pick(KILL_POINTS);
     const spec = `${point}@${rng.int(1, this.#options.killPointMaxAt)}`;
     this.#journal.count(`killpoint:${point}`);
-    return { RIPRESA_FAULTS: spec };
+    return { DURABO_FAULTS: spec };
   }
 
   async #run(): Promise<void> {
@@ -270,7 +270,7 @@ export class FaultScheduler {
       // Waiting for rows another session holds is fine, but not for long.
       await session.query("set local lock_timeout = '2s'");
       const { rows } = await session.query(
-        `select id from ripresa.tasks where state in ('scheduled', 'ready', 'held', 'running', 'waiting')
+        `select id from durabo.tasks where state in ('scheduled', 'ready', 'held', 'running', 'waiting')
           order by random() limit $1 for ${mode}`,
         [count],
       );
@@ -300,7 +300,7 @@ export class FaultScheduler {
       Array.from({ length: sessions }, async () => {
         const session = await this.#session();
         try {
-          for (let i = 0; i < ticks; i += 1) await session.query('select ripresa_v1.tick()');
+          for (let i = 0; i < ticks; i += 1) await session.query('select durabo_v1.tick()');
         } finally {
           await session.end().catch(() => {});
         }
@@ -313,10 +313,10 @@ export class FaultScheduler {
     const session = await this.#session();
     try {
       await session.query(
-        `select set_config('ripresa.fake_now', to_char((clock_timestamp() + $1::int * interval '1 millisecond') at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'), false)`,
+        `select set_config('durabo.fake_now', to_char((clock_timestamp() + $1::int * interval '1 millisecond') at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'), false)`,
         [ms],
       );
-      await session.query('select ripresa_v1.tick()');
+      await session.query('select durabo_v1.tick()');
       this.#journal.note(`fault: a tick ${ms} ms ahead`);
     } finally {
       await session.end().catch(() => {});

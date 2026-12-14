@@ -109,7 +109,7 @@ test('a seed replays the same scenario, and the database follows the model at ev
     traces.push(JSON.stringify(result.trace));
   }
   expect(traces[1]).toBe(traces[0]);
-  expect(lines[0]).toBe('scenario "bank transfers": seed 12648430, 60 steps; replay with RIPRESA_E2E_SEED=12648430');
+  expect(lines[0]).toBe('scenario "bank transfers": seed 12648430, 60 steps; replay with DURABO_E2E_SEED=12648430');
 });
 
 test('a failing step reports its seed, step and trace, and the seed fails the same way again', async ({ db, invariants }) => {
@@ -132,14 +132,14 @@ test('a failing step reports its seed, step and trace, and the seed fails the sa
   const [first, second] = failures as [ScenarioFailure, ScenarioFailure];
   expect(first.op).toBe('skim');
   expect(first.message).toContain(`failed at step ${first.step} (skim), seed 7`);
-  expect(first.message).toContain('reproduce: RIPRESA_E2E_SEED=7 scripts/e2e.sh --grep "bank transfers with a bug"');
+  expect(first.message).toContain('reproduce: DURABO_E2E_SEED=7 scripts/e2e.sh --grep "bank transfers with a bug"');
   expect(first.message).toMatch(/#\d+ skim: 1 from \d, unrecorded {3}<- failed/);
   expect(first.message).toContain('cause: the database has');
   expect(second.step).toBe(first.step);
   expect(JSON.stringify(second.trace)).toBe(JSON.stringify(first.trace));
 });
 
-test('RIPRESA_E2E_SEED and RIPRESA_E2E_STEPS steer a run', async ({ db, invariants }) => {
+test('DURABO_E2E_SEED and DURABO_E2E_STEPS steer a run', async ({ db, invariants }) => {
   const saved = { seed: process.env[SEED_ENV], steps: process.env[STEPS_ENV] };
   const lines: string[] = [];
   try {
@@ -155,11 +155,11 @@ test('RIPRESA_E2E_SEED and RIPRESA_E2E_STEPS steer a run', async ({ db, invarian
     });
     expect(result.seed).toBe(42);
     expect(result.steps).toBe(5);
-    expect(lines).toEqual(['scenario "steered": seed 42 (from RIPRESA_E2E_SEED), 5 steps; replay with RIPRESA_E2E_SEED=42']);
+    expect(lines).toEqual(['scenario "steered": seed 42 (from DURABO_E2E_SEED), 5 steps; replay with DURABO_E2E_SEED=42']);
 
     process.env[SEED_ENV] = 'forty-two';
     const error = await rejection(runScenario({ name: 'bad seed', steps: 1, state: {}, operations: [], log: () => {} }));
-    expect(error.message).toContain('RIPRESA_E2E_SEED must be an integer from 0 to 4294967295 (decimal or 0x hex), got "forty-two"');
+    expect(error.message).toContain('DURABO_E2E_SEED must be an integer from 0 to 4294967295 (decimal or 0x hex), got "forty-two"');
   } finally {
     for (const [name, value] of [
       [SEED_ENV, saved.seed],

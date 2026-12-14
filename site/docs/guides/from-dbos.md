@@ -11,12 +11,12 @@ This page maps DBOS's concepts and API to Durabo's, says what's stricter, and th
 DBOS application, the starter app `dbos init` makes from DBOS's repository, to Durabo. The moved
 application is tested: its test kills its process in both halves of a transaction and checks the
 greeting was counted once (below). Durabo's Python package, environment variables, CLI and SQL
-schemas still carry its former name, `ripresa`.
+schemas still carry its former name, `durabo`.
 
 ## Move new work, not live workflows
 
 Don't convert workflows in flight: Durabo can't read DBOS's system database. Install Durabo's
-engine (its own schemas, `ripresa` and `ripresa_v1`, in your application's database or another),
+engine (its own schemas, `durabo` and `durabo_v1`, in your application's database or another),
 port one workflow, start Durabo workers for it, and send new work there. Keep the DBOS process
 running, or launching on restart, until its last workflow of that kind is final: DBOS recovers a
 process's pending workflows when it launches. Then remove the DBOS code.
@@ -25,13 +25,13 @@ process's pending workflows when it launches. Then remove the DBOS code.
 
 | DBOS | Durabo | Notes |
 |---|---|---|
-| `DBOS(config=...)`, `DBOS.launch()`, `system_database_url` | `ripresa.App()`, `RIPRESA_DSN`, `app.worker(...).run()` | The worker claims and runs tasks; producers only need the App |
+| `DBOS(config=...)`, `DBOS.launch()`, `system_database_url` | `durabo.App()`, `DURABO_DSN`, `app.worker(...).run()` | The worker claims and runs tasks; producers only need the App |
 | `@DBOS.workflow()` | `@app.task("name", queue=...)` | A task has a name and a queue; its handler takes the context first |
 | calling a workflow, `DBOS.start_workflow(fn, ...)` | `task.enqueue(payload)`, then `ref.result(timeout=)` | It runs on a worker, never in the caller |
 | `SetWorkflowID(id)` | `enqueue(..., idempotency_key=id)` | The same key returns the same task (`created` is false) |
 | `@DBOS.step()` | `ctx.step(name, fn)` | Its result is recorded, and a replay returns it without running `fn` |
 | `@db.transaction`, `@DBOS.transaction()` | `ctx.transaction(name, fn)` | `fn(conn)` runs on a psycopg connection to the engine's database, in the transaction that records the step |
-| `DBOS.register_queue(name, ...)`, `DBOS.enqueue_workflow(queue, fn, ...)` | `@app.task(..., queue=name)`; `ctx.spawn` from a task, `enqueue` from outside | A queue exists from its first task; `ripresa_v1.put_queue` sets its limits |
+| `DBOS.register_queue(name, ...)`, `DBOS.enqueue_workflow(queue, fn, ...)` | `@app.task(..., queue=name)`; `ctx.spawn` from a task, `enqueue` from outside | A queue exists from its first task; `durabo_v1.put_queue` sets its limits |
 | `handle.get_result()` on enqueued workflows | `ctx.wait_all(children)`, `ctx.wait_first` | The parent suspends, holding no worker, until its children are final |
 | `worker_concurrency`, `global_concurrency`, `limiter` | the worker's `concurrency=`; the queue's `max_running`, `rate_limit` | Limits are the queue's, enforced by the claim in SQL for every worker |
 | partitions, `queue_partition_key` | concurrency keys, `max_running_per_key`, `rate_limit_per_key` | SQL's `enqueue` takes a concurrency key; the Python SDK's doesn't yet |
@@ -40,8 +40,8 @@ process's pending workflows when it launches. Then remove the DBOS code.
 | `DBOS.sleep(seconds)` | `ctx.sleep(seconds)`, `ctx.sleep_until(when)` | On the database's clock; the sleeping task holds no worker |
 | `DBOS.apply_schedules`, `@DBOS.scheduled` | `task.schedule(name, cron=...)` | The engine computes fire times and creates each occurrence once |
 | `DBOS.cancel_workflow`, `resume_workflow`, `fork_workflow` | `app.cancel(id)`; the CLI's `tasks cancel`, `tasks resume`, `tasks rerun` | Resume keeps the checkpoints; rerun starts a new task from the beginning. Nothing forks from a step |
-| `dbos migrate`, the template's migrations | `python -m ripresa migrate`, `app.migrate()`, and your own migrations | |
-| `dbos start`, `dbos workflow list` | your worker's command; the [`ripresa` CLI](../reference/cli.md)'s `tasks list` | |
+| `dbos migrate`, the template's migrations | `python -m durabo migrate`, `app.migrate()`, and your own migrations | |
+| `dbos start`, `dbos workflow list` | your worker's command; the [`durabo` CLI](../reference/cli.md)'s `tasks list` | |
 
 ## What's stricter
 
@@ -72,7 +72,7 @@ queue's `retention_ms` has passed (7 days by default): plan reads of old results
 
 ## Running it
 
-- **The engine** is SQL in the database: `python -m ripresa migrate` installs it, or migrates it to
+- **The engine** is SQL in the database: `python -m durabo migrate` installs it, or migrates it to
   the bundle the SDK ships, as the owner of Durabo's schemas. Running it again does nothing.
 - **The tick** promotes due tasks, reaps lost leases, wakes timed-out waits and runs retention. Idle
   workers call it; nothing else needs to run.
@@ -131,15 +131,15 @@ from urllib.parse import unquote
 
 import psycopg
 
-import ripresa
+import durabo
 
-app = ripresa.App()  # RIPRESA_DSN: the engine's database, which holds dbos_hello too
+app = durabo.App()  # DURABO_DSN: the engine's database, which holds dbos_hello too
 
 
 # The workflow, now a task. Its transactional step runs its SQL in the transaction that records
 # the step, so the greeting is counted exactly once, however the process dies.
 @app.task("greeting", queue="greetings")
-def greeting_workflow(ctx: ripresa.SyncContext, name: str) -> str:
+def greeting_workflow(ctx: durabo.SyncContext, name: str) -> str:
     return ctx.transaction("insert-greeting", lambda conn: insert_greeting(conn, name))
 
 
@@ -158,7 +158,7 @@ README = """<!DOCTYPE html>
 <body>
 <h1>Welcome to Durabo!</h1>
 <p>Visit the route <code>/greeting/{name}</code> to be greeted!<br>
-For example, visit <a href="/greeting/ripresa">/greeting/ripresa</a>.<br>
+For example, visit <a href="/greeting/durabo">/greeting/durabo</a>.<br>
 The counter increments with each page visit.</p>
 </body>
 </html>
@@ -189,7 +189,7 @@ if __name__ == "__main__":
     server = ThreadingHTTPServer(("127.0.0.1", int(os.environ.get("PORT", "8000"))), Routes)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     print(f"serving http://127.0.0.1:{server.server_port}", flush=True)
-    ripresa.enable_logging()  # the worker's log, on stderr
+    durabo.enable_logging()  # the worker's log, on stderr
     asyncio.run(app.worker(queues=["greetings"]).run())
 ```
 
@@ -217,7 +217,7 @@ with app.sync:
     result = app.sync.migrate()
 print(f"schema version {result.schema_version}", flush=True)
 
-with psycopg.connect(os.environ["RIPRESA_DSN"], autocommit=True) as conn:
+with psycopg.connect(os.environ["DURABO_DSN"], autocommit=True) as conn:
     conn.execute(
         "create table if not exists dbos_hello ("
         " greet_count serial primary key, name text not null)"
@@ -266,26 +266,26 @@ in its own process, as DBOS does, and prints the results:
 import asyncio
 import sys
 
-import ripresa
+import durabo
 
-app = ripresa.App()  # connects to RIPRESA_DSN
+app = durabo.App()  # connects to DURABO_DSN
 
 
 @app.task("process-task", queue="example_queue")
-async def process_task(ctx: ripresa.Context, task: str) -> str:
+async def process_task(ctx: durabo.Context, task: str) -> str:
     return await ctx.step("process", lambda: task.upper())
 
 
 @app.task("process-tasks", queue="workflows")
-async def process_tasks(ctx: ripresa.Context, tasks: list[str]) -> list[str]:
+async def process_tasks(ctx: durabo.Context, tasks: list[str]) -> list[str]:
     # Enqueue each task so all tasks are processed concurrently.
     children = [await ctx.spawn(process_task, task) for task in tasks]
     # Wait for each task to complete and retrieve its result.
     done = await ctx.wait_all(children)
     results = []
     for child in done.children:
-        if not isinstance(child, ripresa.ChildSucceeded):
-            raise ripresa.NonRetryable(f"task {child.task_id} ended {child.state}")
+        if not isinstance(child, durabo.ChildSucceeded):
+            raise durabo.NonRetryable(f"task {child.task_id} ended {child.state}")
         results.append(child.result)
     # Return the results of all tasks.
     return results
@@ -305,7 +305,7 @@ if __name__ == "__main__":
     asyncio.run(main(sys.argv[1:]))
 ```
 
-`max_running` on `example_queue` (set with `ripresa_v1.put_queue`) is DBOS's `global_concurrency`,
+`max_running` on `example_queue` (set with `durabo_v1.put_queue`) is DBOS's `global_concurrency`,
 and `rate_limit` with `rate_interval_ms` its `limiter`.
 
 ## What the test shows
