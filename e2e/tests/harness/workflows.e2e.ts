@@ -177,78 +177,236 @@ test('the release checker binds its benchmark plan to the engine and rejects mis
   }
 });
 
-test('an asserted pass cannot hide a missed wake, a slow claim or one late recovery', () => {
+test('the offline signing check recomputes thresholds and rejects incomplete or contradictory publication rows', () => {
   // Exercise the same offline CLI as a maintainer reviewing a download. All fixtures stay in memory.
   const cli = (option: string, data?: object) => spawnSync('python3', ['bench/reference.py', option], {
     cwd: REPO_ROOT, encoding: 'utf8', input: JSON.stringify(data),
   });
   const { commands, engine_sql_hash } = JSON.parse(cli('--plan').stdout);
   const runs = Object.fromEntries(Object.entries(commands as Record<string, string>).map(([key, command]) => [key, {
-    environment: 'reference', git: { dirty: false, engine_sql_hash },
+    schema: 1, duration_s: 1000, environment: 'reference', git: { dirty: false, engine_sql_hash },
     benchmark: key === 'compare' ? key : command.split(' ')[0]!.split('/')[1]!.replace('.py', ''),
     postgres: { version_num: key === 'reads18' ? 180006 : 170011,
       settings: { fsync: 'on', synchronous_commit: 'on', full_page_writes: 'on' } },
-    results: [] as object[],
+    params: {} as Record<string, unknown>, results: [] as Record<string, unknown>[],
   }]));
-  function add(key: string, name: string, labels: object, n = 300) {
-    const row = { name, labels, latency_ms: { n, p50: 0.1, p99: 0.5, max: 1 }, missed: 0,
-      rows: 1, done: 5000, errors: 0, value: 1000, within_lease_plus_1s: '8/8', holds: true,
-      paired_costs: Array(16).fill(0), call_cost: [0], throughput_cost: [0] };
-    runs[key]!.results.push(row);
-    return row;
+  function add(key: string, name: string, labels: object, measurements: object) {
+    runs[key]!.results.push({ name, labels, ...measurements });
   }
-  for (const pending of [10000, 100000, 10000000]) add('claims', 'claim', { shape: 'fresh', pending, limit: 1 });
-  const claim = add('claims', 'claim', { shape: 'fresh', pending: 1000000, limit: 1 });
-  for (const shape of ['empty', 'priority', 'stranded', 'tomorrow']) {
-    add('scale', 'claim', { shape, limit: 1, backlog: shape === 'empty' ? 0 : 1000000 });
-  }
-  for (const name of ['idle_tick', 'empty_history_pass', 'scrape']) {
-    add('scale', name, { pending: 1000000, finished: name === 'idle_tick' ? 1000000 : 10000000 });
-  }
-  for (const bytes of [64, 4096, 65536]) add('scale', 'enqueue_payload', { bytes });
-  for (const queues of [1, 1000]) add('scale', 'scrape_queues', { queues });
-  for (const pinned of [true, false]) add('scale', 'snapshot_drain', { pinned, tasks: 20000 });
-  const recovery = [1000, 3000].map((lease_ms) =>
-    add('recovery', 'recovery', { lease_ms, poll_ms: 100, tick_cap_ms: 1000 }, 8));
-  const send = [1, 8].map((workers) => {
-    const labels = { sdk: 'python', workers, wake_ups: true };
-    add('wake_sdk', 'wake_latency_sdk', labels, 200);
-    add('wake_sdk', 'send_resume_sdk', { ...labels, wake_ups: false }, 200);
-    return add('wake_sdk', 'send_resume_sdk', labels, 200);
+  const timing = (n: number, ms = 0.5) => ({
+    latency_ms: { n, min: ms, mean: ms, p50: ms, p90: ms, p95: ms, p99: ms, max: ms, unit: 'ms' },
   });
-  add('held', 'claim_behind_held', { held: 1000000, limit: 1 }, 500);
-  for (const workers of [16, 4]) {
-    for (const fleet of ['A', 'B', 'C']) add('fleets', 'wake_fleet', { workers, fleet, total: 400 });
-    add('fleets', 'wake_pair', { workers, pair: 'A-C' });
-    for (const total of workers === 16 ? [8, 16, 32, 64, 128, 256] : [8, 64]) add('fanout', 'wake_fanout', { workers, total });
+  const speed = { value: 1000, unit: 'tasks/s' };
+  const size = { tasks_heap_mib: 2, tasks_total_mib: 5, tasks_ready_index_mib: 1 };
+  const sizes = [10000, 100000, 1000000, 10000000];
+  const lock_depths = [1, 10, 50, 100];
+  runs.claims!.params = { sizes, lock_depths, reps: 300, lease_ms: 30000 };
+  for (const [i, pending] of sizes.entries()) {
+    const dead = Math.min(pending / 10, 20000);
+    add('claims', 'backlog_build', { pending, added: pending - (sizes[i - 1] ?? 0), connections: 4, batch: 1000 }, speed);
+    add('claims', 'table_size', { pending }, size);
+    for (const limit of [1, 10]) {
+      for (const shape of ['fresh', 'drained-unvacuumed', 'drained-vacuumed']) {
+        add('claims', 'claim', { shape, pending, limit, ...(shape === 'fresh' ? {} : { dead }) },
+          { ...timing(300), rows: limit, buffers: 10 });
+      }
+    }
+    for (const locked of lock_depths) {
+      add('claims', 'claim', { shape: `locked-${locked}`, pending, locked, limit: 1 }, { ...timing(300), rows: 1, buffers: 10 });
+    }
+    add('claims', 'drain_for_shape', { pending, drained: dead }, speed);
+    add('claims', 'claim_first_after_drain', { shape: 'drained-unvacuumed', pending, dead, limit: 1 }, { ...timing(1), rows: 1 });
+    add('claims', 'vacuum_after_drain', { pending, dead }, { value: 100, unit: 'ms' });
   }
-  add('peak', 'wake_pair', { workers: 16, pair: 'A-C' });
+  runs.scale!.params = { pending: 1000000, finished: 10000000, reps: 300, smoke: false };
+  for (const shape of ['empty', 'priority', 'stranded', 'tomorrow']) {
+    add('scale', 'claim', { shape, limit: 1, backlog: shape === 'empty' ? 0 : 1000000 }, { ...timing(300), buffers: 10 });
+  }
+  for (const name of ['idle_tick', 'empty_retention', 'empty_buckets', 'empty_history_pass', 'scrape']) {
+    add('scale', name, { pending: 1000000, finished: name === 'idle_tick' ? 1000000 : 10000000 }, { ...timing(300), buffers: 10 });
+  }
+  for (const bytes of [64, 4096, 65536]) add('scale', 'enqueue_payload', { bytes }, timing(300));
+  for (const queues of [1, 1000]) add('scale', 'scrape_queues', { queues }, timing(300));
+  for (const pinned of [true, false]) {
+    add('scale', 'snapshot_drain', { pinned, tasks: 20000 }, { ...speed, before: size, after_vacuum: size, after_release: size });
+  }
+  runs.recovery!.params = { leases: [1000, 3000], trials: 8, poll_ms: 100, tick_cap_ms: 1000 };
+  for (const lease_ms of [1000, 3000]) {
+    const labels = { lease_ms, poll_ms: 100, tick_cap_ms: 1000 };
+    add('recovery', 'recovery', labels, { ...timing(8, lease_ms + 1), within_lease_plus_1s: '8/8', kill_delay_ms_max: 0.2 });
+    add('recovery', 'recovery_overshoot', labels, {
+      ...timing(8, 1), trials: Array(8).fill({ recovery_ms: lease_ms + 1, overshoot_ms: 1, kill_delay_ms: 0.2 }),
+    });
+  }
+  runs.wake_sdk!.params = { mode: 'all', samples: 200, workers: [1, 8], max_gap_s: 0.5 };
+  for (const workers of [1, 8]) {
+    for (const [name, wake_ups] of [['wake_latency_sdk', true], ['send_resume_sdk', true], ['send_resume_sdk', false]] as const) {
+      add('wake_sdk', name, { sdk: 'python', workers, wake_ups, poll_s: wake_ups ? 30 : 1, channel: 'q' },
+        { ...timing(200, wake_ups ? 1 : 500), missed: 0, target_p99_ms: wake_ups ? 20 : null });
+    }
+  }
+  runs.held!.params = { held: 1000000, reps: 500 };
+  for (const held of [0, 1000000]) add('held', 'claim_behind_held', { held, limit: 1 }, { ...timing(500), buffers: 10 });
+
+  const points = commands.fanout.split('--points ')[1].split(' ')[0] as string;
+  const fleetParams = { mode: 'fleets', producers: 8, ks: '16,4', pace: 50, points, warm: 3, phase: 4, rounds: 16, smoke: false };
+  runs.fleets!.params = fleetParams;
+  runs.peak!.params = { ...fleetParams, ks: '16', pace: 8 };
+  runs.fanout!.params = { ...fleetParams, mode: 'fanout', rounds: 3 };
+  function fleetRow(key: string, workers: number, fleet: string, total: number) {
+    const count = key === 'fanout' ? 3 : 16;
+    const calls = total * 4;
+    const call_mean_ms = key === 'peak' && fleet === 'A' ? 2 : 1;
+    add(key, key === 'fanout' ? 'wake_fanout' : 'wake_fleet', { workers, fleet, total }, {
+      ...timing(count * calls), missed: 0, call_mean_ms, enq_s: total,
+      rounds: Array.from({ length: count }, (_, round) => ({ round, calls, starts: calls, commits: calls, seconds: 4, call_mean_ms })),
+      arms_s: 2, releases_s: 1, empty_claims_s: 2, took_s: 2, claims_s: 4, completes_s: 2, renews_s: 0,
+      notifies_s: total, handovers_s: 1, notify_share: 1, overhead_s: 4, work_s: 4, overhead_per_work: 1,
+      server_cpu: 1, machine_cpu: 2, outside_cpu: 0,
+    });
+  }
+  for (const [key, workers, total] of [['fleets', 16, 400], ['fleets', 4, 400], ['peak', 16, 64]] as const) {
+    for (const fleet of ['A', 'B', 'C']) fleetRow(key, workers, fleet, total);
+    for (const pair of ['A-C', 'A-B', 'B-C']) {
+      // Peak is diagnostic. Its measured 50% cost must still be accepted.
+      const cost = key === 'peak' && pair.startsWith('A') ? 0.5 : 0;
+      add(key, 'wake_pair', { workers, pair }, {
+        call_cost: [cost, cost, cost], throughput_cost: [0, 0, 0],
+        paired_costs: Array(16).fill(cost), paired_throughput_costs: Array(16).fill(0),
+      });
+    }
+  }
+  for (const point of points.split(',')) {
+    const [workers, total] = point.split(':').map(Number);
+    fleetRow('fanout', workers!, 'A', total!);
+  }
   for (const [key, rate, workers] of [['rates', 200, 8], ['rates32', 200, 32], ['rates1000', 1000, 8]] as const) {
-    for (const queue of ['own', 'key']) add(key, 'flow_rates', { rate, burst: rate, workers, seconds: 600, queue, backlog: 'held' });
+    const params = { rate, burst: rate, workers, seconds: 600, backlog: 'held' };
+    runs[key]!.params = { ...params, smoke: false };
+    for (const queue of ['own', 'key']) {
+      const holds = key === 'rates'; // the two higher loads are diagnostic
+      const value = holds ? rate : rate / 2;
+      add(key, 'flow_rates', { queue, ...params }, { value, unit: 'starts/s', starts: value * 600,
+        lower: 594 * rate, upper: 601 * rate, worst_1s: value, window_bound: 2 * rate, held_without_due: 0, left: 10, holds });
+    }
   }
-  for (const clients of [8, 32]) for (const shape of ['none', 'hot', 'spread']) add('hot', 'flow_hot_key', { clients, shape });
-  for (const batch of [1, 1000]) for (const mode of ['arming', 'always']) add('wake', 'throughput', { batch, mode, producers: 8 });
-  for (const keys of ['one queue', 'eight shards']) add('wake', 'contention', { keys, producers: 8 });
-  for (const key of ['reads', 'reads18']) for (const clients of [16, 32]) add(key, 'reads_by_id', { clients });
-  for (let i = 0; i < 8; i++) add('enqueue', 'enqueue', {});
-  for (const shape of commands.drain.split('--shapes ')[1].split(',')) {
-    const [checkpoints, workers, batch] = shape.split(':').map(Number);
-    add('drain', 'drain', { checkpoints, workers, batch });
-    for (const engine of ['ripresa', 'absurd', 'pgtask']) add('compare', 'drain', { engine, checkpoints, workers, batch });
+  runs.hot!.params = { clients: [8, 32], tasks: 20000 };
+  for (const clients of [8, 32]) for (const [shape, keys] of [['none', 0], ['hot', 1], ['spread', 8]] as const) {
+    add('hot', 'flow_hot_key', { clients, shape, keys, limit_per_key: keys ? 8 : null },
+      { ...timing(20000), tasks: 20000, tasks_per_s: 1000, empty_share: 0, peak_running_per_key: 2 });
   }
+  runs.wake!.params = { scale: 1, parts: ['contention', 'throughput'], latency_cases: ['arm/claimfirst/parallel', 'listen'] };
+  for (const batch of [1, 1000]) for (const mode of ['arming', 'always']) {
+    add('wake', 'throughput', { batch, mode, producers: 8 },
+      { ...speed, rates: Array(6).fill(1000), off_rates: Array(6).fill(1000), cost_vs_off: 0, paired_costs: Array(6).fill(0) });
+  }
+  for (const keys of ['one queue', 'eight shards']) {
+    add('wake', 'contention', { keys, producers: 8 }, { ...speed, waits: { lock_manager: 0, advisory: 0, notify: 0 } });
+  }
+  for (const key of ['reads', 'reads18']) {
+    runs[key]!.params = { finished: 200000, active: 20000, clients: [16, 32], seconds: 20, max_locks_per_transaction: '64' };
+    const locks = { relation_locks: 20, outside_fast_path: 4 };
+    add(key, 'read_locks', { layout: 'L2' }, { value: 20, unit: 'locks', cold: locks, warm: locks,
+      place: { layout: 'L2', moved: 200000, live_finished: 0, ticks: 5, partitions: 10 } });
+    for (const clients of [16, 32]) add(key, 'reads_by_id', { layout: 'L2', clients }, {
+      value: 1000, unit: 'reads/s', transactions: 20000, tps: 1000, failed: 0, latency_avg_ms: clients, samples: 100,
+      lockmanager_pct: 15, lock_wait_pct: 0, lock_manager_and_lock_pct: 15, cpu_pct: 85, other_waits: {},
+    });
+  }
+  const shapes = [
+    ['enqueue', 1, 1, 2000], ['enqueue', 1, 8, 1000], ['enqueue+key', 1, 1, 2000],
+    ['enqueue_many', 10, 1, 1000], ['enqueue_many', 100, 1, 300], ['enqueue_many', 1000, 1, 50],
+    ['enqueue_many', 100, 8, 100], ['enqueue_many', 1000, 8, 20],
+  ] as const;
+  runs.enqueue!.params = { scale: 1, shapes };
+  for (const [call, batch, connections, calls] of shapes) {
+    add('enqueue', 'enqueue', { call, batch, connections },
+      { ...timing(connections * calls), ...speed, tasks: batch * connections * calls, per_task_us_p50: 500 / batch });
+  }
+  const drains = (commands.drain.split('--shapes ')[1] as string).split(',').map((s) => s.split(':').map(Number));
+  const comparisons = drains.filter(([steps, workers, batch]) => batch === 1 || (steps === 0 && workers === 8 && batch === 10));
+  runs.drain!.params = { tasks: 5000, shapes: drains, lease_ms: 60000 };
+  runs.compare!.params = { tasks: 5000, shapes: comparisons,
+    absurd: '3cfc64f10b0bef7ff159ec4e01a4ae76424c8d05', pgtask: '4de9289baf620b995650d2713374edc6c7265079' };
+  const versions = { ins: 1, upd: 2, hot: 1, del: 1 };
+  for (const shape of drains) {
+    const [checkpoints, workers, batch] = shape;
+    const labels = { checkpoints, workers, batch, tasks: 5000 };
+    const done = { ...speed, done: 5000, elapsed_s: 5 };
+    add('drain', 'drain', labels, { ...done, errors: 0, wal_bytes_per_task: 1200,
+      row_versions_per_task: { tasks: versions, leases: versions, attempts: versions, checkpoints: versions } });
+    add('drain', 'drain_claim_latency', labels, timing(5000 / batch!));
+    add('drain', 'drain_complete_latency', labels, timing(5000));
+    if (checkpoints) add('drain', 'drain_put_latency', labels, timing(5000 * checkpoints));
+    if (comparisons.includes(shape)) {
+      for (const engine of ['ripresa', 'absurd', 'pgtask']) add('compare', 'drain', { engine, checkpoints, workers, batch }, done);
+    }
+  }
+
   const input = { schema: 1, environment: 'reference', engine_sql_hash, commands, runs, passed: true, failures: [] };
-  const verify = () => cli('--check-stdin', input);
+  const verify = (data = input) => cli('--check-stdin', data);
   const ok = verify();
   expect(ok.status, ok.stderr).toBe(0);
-  claim.latency_ms = { n: 300, p50: 2, p99: 3, max: 4 };
-  expect(verify().stderr).toContain('p50 2 ms');
-  claim.latency_ms.p50 = 1;
-  recovery[0]!.latency_ms.max = 2001;
-  expect(verify().stderr).toContain('max 2001 ms');
-  recovery[0]!.latency_ms.max = 2000;
-  send[1]!.missed = 1;
-  expect(verify().stderr).toContain('missed wake');
-  send[1]!.missed = 0;
-  send[1]!.latency_ms.p99 = send[1]!.latency_ms.max = 20;
-  expect(verify().stderr).toContain('p99 20 ms');
+  const accepted: string[] = [];
+  function reject(label: string, key: string, mutate: (run: typeof runs[string]) => void, error?: string) {
+    const copy = structuredClone(input);
+    mutate(copy.runs[key]!);
+    const check = verify(copy);
+    if (check.status === 0) accepted.push(label);
+    else {
+      expect(check.status, label).toBe(1);
+      expect(check.stderr).toContain(error ?? 'Reference check failed');
+    }
+  }
+  const change = (key: string, index: number, patch: object, label: string, error?: string) =>
+    reject(label, key, (run) => Object.assign(run.results[index]!, patch), error);
+  change('claims', 2, timing(300, 2), 'slow claim', 'p50 2 ms');
+  change('recovery', 0, timing(8, 2001), 'late recovery', 'max 2001 ms');
+  change('wake_sdk', 4, { missed: 1 }, 'missed send', 'missed wake');
+  change('wake_sdk', 4, timing(200, 20), 'slow send', 'p99 20 ms');
+  change('rates', 0, { starts: 0, value: 0, worst_1s: 401, held_without_due: 1, left: 0 }, 'contradictory holds');
+  change('rates', 0, { starts: 60000, value: 100 }, 'too few starts');
+  change('rates', 0, { starts: 120600, value: 201 }, 'too many starts');
+  change('rates', 0, { starts: 60000, value: 100, holds: false }, 'honest failure', '200/s outside bounds');
+  change('rates', 1, { worst_1s: 401 }, 'burst');
+  change('rates', 1, { held_without_due: 1 }, 'stranded');
+  change('rates', 1, { left: 0 }, 'no demand');
+  change('rates', 0, { holds: false }, 'false summary');
+  change('fleets', 3, { paired_costs: Array(16).fill(0.95) }, 'call median');
+  change('fleets', 3, { paired_throughput_costs: Array(16).fill(0.95) }, 'throughput median');
+  change('fleets', 3, { throughput_cost: [-0.5, -0.5, -0.5] }, 'wrong summary');
+  change('fleets', 0, timing(1), 'one fleet start');
+  change('fleets', 0, { rounds: [] }, 'missing counts');
+  change('fleets', 3, { paired_costs: Array(16).fill(null) }, 'non-numeric observations');
+  // Change both A comparisons and the observations together. A consistent
+  // measurement over budget must still fail for each of the two costs.
+  for (const metric of ['call', 'throughput']) {
+    reject(`high ${metric} cost`, 'fleets', ({ results }) => {
+      const a = results[0]!;
+      const byCall = metric === 'call';
+      const calls = byCall ? 1600 : 800;
+      Object.assign(a, timing(16 * calls), { call_mean_ms: byCall ? 2 : 1, enq_s: calls / 4 });
+      for (const w of a.rounds as object[]) Object.assign(w, { calls, starts: calls, commits: calls, call_mean_ms: a.call_mean_ms });
+      for (const pair of results.slice(3, 5)) {
+        pair[byCall ? 'paired_costs' : 'paired_throughput_costs'] = Array(16).fill(0.5);
+        pair[metric + '_cost'] = [0.5, 0.5, 0.5];
+      }
+    }, `${metric}_cost at least 10%`);
+  }
+  reject('null enqueue entries', 'enqueue', (run) => { run.results = Array(8).fill(null); });
+  reject('duplicate enqueue', 'enqueue', (run) => { run.results[0] = run.results[1]!; });
+  change('enqueue', 1, timing(1000), 'one producer only');
+  reject('missing peak measurements', 'peak', (run) => {
+    const { name, labels } = run.results[3]!;
+    run.results[3] = { name, labels };
+  });
+  reject('short reads', 'reads', (run) => { run.params.seconds = 1; });
+  reject('short wall time', 'reads', (run) => { run.duration_s = 1; });
+  reject('tiny reads', 'reads18', (run) => { run.params.finished = 3; });
+  change('reads', 1, { transactions: 3 }, 'short pgbench sample');
+  change('hot', 1, { tasks_per_s: null }, 'missing hot-key throughput');
+  change('fanout', 1, { server_cpu: null }, 'missing fanout CPU');
+  change('wake', 0, { off_rates: [] }, 'missing wake control');
+  reject('missing claim control', 'claims', (run) => { run.results.pop(); });
+  expect(accepted).toEqual([]);
 });

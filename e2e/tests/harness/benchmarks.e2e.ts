@@ -1,4 +1,4 @@
-// Run the real CLIs against the durable server, asserting coverage and counts only.
+// Run the real CLIs. Only the heavy smoke cases use the durable server.
 // Each script holds the bench lock and owns its scratch database.
 import { execFileSync, spawnSync } from 'node:child_process';
 import { cpSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -51,6 +51,9 @@ interface Measurement {
   labels: Record<string, string | boolean | number>;
   latency_ms: { n: number; p50: number; p99: number };
   missed: number;
+  rounds?: Array<{ calls: number; starts: number; commits: number; seconds: number; call_mean_ms: number }>;
+  paired_costs?: number[];
+  paired_throughput_costs?: number[];
 }
 
 function smoke(script: string, ...args: string[]): Measurement[] {
@@ -83,12 +86,23 @@ test('wake_cost measures all three warmed fleets, paired costs and a change of f
   const rows = smoke('wake_cost.py', '--mode', 'all');
   const fleets = rows.filter((r) => r.name === 'wake_fleet');
   expect(fleets.map((r) => r.labels.fleet)).toEqual(['A', 'B', 'C']);
-  expect(rows.filter((r) => r.name === 'wake_pair').map((r) => r.labels.pair)).toEqual(['A-C', 'A-B', 'B-C']);
+  const pairs = rows.filter((r) => r.name === 'wake_pair');
+  expect(pairs.map((r) => r.labels.pair)).toEqual(['A-C', 'A-B', 'B-C']);
+  const window = (spec: string) => fleets.find((r) => r.labels.fleet === spec)!.rounds![0]!;
+  for (const pair of pairs) {
+    const [test, ref] = String(pair.labels.pair).split('-');
+    const a = window(test!);
+    const b = window(ref!);
+    expect(pair.paired_costs).toEqual([1 - b.call_mean_ms / a.call_mean_ms]);
+    expect(pair.paired_throughput_costs).toEqual([1 - (a.commits / a.seconds) / (b.commits / b.seconds)]);
+  }
   const sweep = rows.filter((r) => r.name === 'wake_fanout');
   expect(sweep.map((r) => r.labels.total)).toEqual([2, 32]);
   for (const row of [...fleets, ...sweep]) {
     expect(row.latency_ms.n).toBeGreaterThan(0);
     expect(row.missed).toBe(0);
+    expect(row.rounds).toHaveLength(1);
+    expect(row.rounds![0]).toMatchObject({ calls: row.latency_ms.n, starts: row.latency_ms.n });
     expect(row).toMatchObject({ notifies_s: expect.any(Number), handovers_s: expect.any(Number), releases_s: expect.any(Number) });
   }
 });

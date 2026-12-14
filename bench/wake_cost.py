@@ -12,7 +12,6 @@ import re
 import time
 from bisect import bisect_left
 from collections import Counter, defaultdict
-from math import comb
 from pathlib import Path
 from statistics import median
 from time import monotonic as now
@@ -21,6 +20,7 @@ from psycopg import sql
 from psycopg.types.json import Jsonb
 
 from common import connect, log, run_benchmark, summarize
+from evidence import interval
 
 PRODUCERS = 8
 CTX = mp.get_context("spawn")
@@ -274,15 +274,6 @@ def measure(conn, url, k, rates, args, procs):
     return windows, reports, calls, observer.close()[0]
 
 
-def interval(values):
-    """Median and distribution-free 95% interval, or the range for short runs."""
-    xs, n = sorted(values), len(values)
-    k = 0
-    while k < n // 2 and sum(comb(n, i) for i in range(k + 1)) / 2**n <= 0.025:
-        k += 1
-    return [median(xs), xs[max(k - 1, 0)], xs[n - max(k, 1)]]
-
-
 def analyse(run, conn, k, paired, windows, reports, calls, notifications):
     events = [defaultdict(list), defaultdict(list)]
     starts, lost, renewals = {}, [], Counter()
@@ -324,7 +315,8 @@ def analyse(run, conn, k, paired, windows, reports, calls, notifications):
         w["latency_ms"] = summarize([c[4] for c in records if c[4] is not None])
         w["missed"] = len(records) - w["latency_ms"]["n"]
         # Attribute latency by call start, but throughput by observed commit in the window.
-        w["enq_s"] = (bisect_left(commits, b) - bisect_left(commits, a)) / (b - a)
+        w["commits"] = bisect_left(commits, b) - bisect_left(commits, a)
+        w["enq_s"] = w["commits"] / (b - a)
         if not w["enq_s"]:
             raise RuntimeError("no commits in measurement window")
         for key in ("took", "empty_claims", "arms", "releases", "renews", "completes", "notifies", "handovers"):
@@ -360,6 +352,19 @@ def analyse(run, conn, k, paired, windows, reports, calls, notifications):
             "wake_fleet" if paired else "wake_fanout",
             {"workers": k, "fleet": spec, "total": total},
             samples_ms=latencies,
+            # Retained when the publication file drops the per-call traces. Calls are
+            # selected by start time, throughput by commit time, so the counts may differ.
+            rounds=[
+                {
+                    "round": w["round"],
+                    "seconds": w["end"] - w["start"],
+                    "calls": w["call_ms"]["n"],
+                    "starts": w["latency_ms"]["n"],
+                    "commits": w["commits"],
+                    "call_mean_ms": w["call_ms"]["mean"],
+                }
+                for w in group
+            ],
             missed=sum(w["missed"] for w in group),
             call_mean_ms=median(w["call_ms"]["mean"] for w in group),
             overhead_per_work=metrics["overhead_s"] / metrics["work_s"] if metrics["work_s"] else None,
@@ -378,6 +383,7 @@ def analyse(run, conn, k, paired, windows, reports, calls, notifications):
                 call_cost=interval(costs),
                 throughput_cost=interval(rates),
                 paired_costs=costs,
+                paired_throughput_costs=rates,
             )
 
 

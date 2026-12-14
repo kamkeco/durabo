@@ -35,6 +35,7 @@ import uuid
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 
 from common import ENQUEUE_MANY, connect, enqueue_backlog, log, run_benchmark
+from evidence import rate_bounds
 
 CAPS = json.dumps([{"task": "job", "version": 1}])
 LEASE_MS = 600_000
@@ -249,10 +250,8 @@ def shape(run, url: str, args, admin) -> None:
                        where h.queue = %(q)s and h.state in ('ready', 'held'))""",
             {"q": q},
         ).fetchone()
-        lower = 0.99 * args.seconds * args.rate
-        upper = args.seconds * args.rate + args.burst
         worst = worst_window(mine)
-        holds = lower <= n <= upper and worst <= args.rate + args.burst and held_without_due == 0 and left > 0
+        bounds = rate_bounds(args.seconds, args.rate, args.burst, n, worst, held_without_due, left)
         labels = {
             "queue": q,
             "rate": args.rate,
@@ -267,18 +266,16 @@ def shape(run, url: str, args, admin) -> None:
             value=n / args.seconds,
             unit="starts/s",
             starts=n,
-            lower=lower,
-            upper=upper,
             worst_1s=worst,
-            window_bound=args.rate + args.burst,
             held_without_due=held_without_due,
             left=left,
-            holds=holds,
+            **bounds,
         )
         log(
-            f"{q}: {n} starts in {args.seconds} s ({n / args.seconds:.2f}/s; bounds {lower:.0f} to {upper}), worst 1 s "
-            f"window {worst} (bound {args.rate + args.burst}), held without a due time {held_without_due}, "
-            f"left {left}: {'holds' if holds else 'FAILS'}"
+            f"{q}: {n} starts in {args.seconds} s ({n / args.seconds:.2f}/s; "
+            f"bounds {bounds['lower']:.0f} to {bounds['upper']}), worst 1 s window {worst} "
+            f"(bound {bounds['window_bound']}), held without a due time {held_without_due}, "
+            f"left {left}: {'holds' if bounds['holds'] else 'FAILS'}"
         )
 
 
