@@ -8,20 +8,23 @@
         "bench/compare/drain.py": {
           "content_hash": "cc2482dec872087c10f78eaacdfced93ca7d9dc48eca9dbe9d6ea952eaa75e3f"
         },
+        "bench/evidence.py": {
+          "content_hash": "281fa3a37e5cba01658d71112afe6c63752e728eb329746803ae3d7daee29382"
+        },
         "bench/reference.py": {
-          "content_hash": "56815e8a11721ce462ac2709eb74d781ac3f3ea4f2fa2ef78f48bd104c5afde9"
+          "content_hash": "e1bc84a8dd7f9bde3f5007aebb4c5cdac98c7cdfdeb050fbfd602cc2b55f64e7"
         },
         "bench/scale.py": {
           "content_hash": "ac283dd20382097502c12acd143030d55692c98d1ffb4d90aea586cf3febb972"
         },
         "bench/wake_cost.py": {
-          "content_hash": "bce379f1422e2503cd3ad73396d28c40054441bf42918ff650409ce3011735cc"
+          "content_hash": "25501e01d94e0a5ccf11f3fccab4977c6efec482fadd89365027754da405d5ae"
         },
         "bench/wake_sdk.py": {
           "content_hash": "d8cec3302a5a36ce882901c767076706298b0a2e1d26c6a39f8d9d8770be2167"
         },
         "e2e/tests/harness/benchmarks.e2e.ts": {
-          "content_hash": "054e884476effe25c5f014c600140370da48d13b147838f62a227848b2e07c9b"
+          "content_hash": "4f3d7f8fa476a185c1fa34ef72d7f564ade1c61084d3c989a80e5bf38e4745b1"
         }
       }
     },
@@ -31,7 +34,7 @@
           "content_hash": "960fc3bdf6c5a8be13eec5e0852837f675d03a4bb07dcb6df2ad7fd2b1a9b9a2"
         },
         "e2e/tests/conformance/coverage.e2e.ts": {
-          "content_hash": "8575bb7d9019c5c09c37c959680b4cb4334d01f25638098c39351325f7558ee8"
+          "content_hash": "e4f80cb6e72d3fa277f6c4341b861db15e2de36937d0a8e89ebfb417591d5221"
         },
         "e2e/tests/conformance/play.e2e.ts": {
           "content_hash": "e74657b0f1afaf188f929463895e8225b4afa7cf935d4099a6178dee5164983f"
@@ -51,7 +54,7 @@
     "constraint.release": {
       "verifier_files": {
         "e2e/tests/harness/workflows.e2e.ts": {
-          "content_hash": "553e7165c413593d1b96dfbaf67a155e1ac7d78cb96e0424b15f874bb8e9cfc7"
+          "content_hash": "9821016429f9efac82b61ec4218b08cb5299139935a9e84a5696a355870d52fd"
         },
         "e2e/tests/stable/inventory.e2e.ts": {
           "content_hash": "b237d6162547c1d37ade819e37b7a6dfcf7fd1dbc5033c95522ec14d8cad0d19"
@@ -76,8 +79,11 @@
     },
     "invariant.admission_order": {
       "verifier_files": {
+        "bench/evidence.py": {
+          "content_hash": "281fa3a37e5cba01658d71112afe6c63752e728eb329746803ae3d7daee29382"
+        },
         "bench/flow_rates.py": {
-          "content_hash": "7ef86a4a0500b01d776d60e9d753cc49eee3972817bd416fc2e3566b615969b9"
+          "content_hash": "647918fd12d50e8eb742383b81957f3f82eeb2734ad5937e8ffe792c470aae8c"
         },
         "e2e/tests/flow/admitted-order.e2e.ts": {
           "content_hash": "748f33c1ef996632536e64977f1a2884e9766862b3e79ad94c3652d64d26b971"
@@ -718,7 +724,7 @@
           "content_hash": "91194809ec7c1a360a05842202e5d941e1fd1b82d3bb430910fec1f099365ce9"
         },
         "e2e/tests/engine/generative-families.e2e.ts": {
-          "content_hash": "4e517db7764cb6d511f5493e3298fff8639270f10767cd53f7d3b4d9d49c9ee0"
+          "content_hash": "cfc53d9417e10000f4c866eb5a9ce0a4111e1121d6734b3ce9b9e86c1a650647"
         },
         "e2e/tests/engine/value-profile.e2e.ts": {
           "content_hash": "2f1fd780b8fbd772e551a193f75cdab0f1cec7044e58b59a92f923d8c28c0cd1"
@@ -763,7 +769,7 @@
     "invariant.retention_fence": {
       "verifier_files": {
         "e2e/tests/layout/cursor.e2e.ts": {
-          "content_hash": "6a39ebfd76a8052fea8c0cdfce78a9cce163a675e4a8ab25f903ef42c579cec5"
+          "content_hash": "2ff5226a69de412cd02c56460265c71a4ac4f539e65e92db38b38e9d8ff6da1e"
         },
         "e2e/tests/maintenance/retention-change.e2e.ts": {
           "content_hash": "a8b6b4f72a0bed83cc012811b417bf71f0bedbdb5b4d478f61a3708f41c21740"
@@ -1161,8 +1167,11 @@
     },
     "interface.protocol": {
       "verifier_files": {
+        "e2e/tests/engine/fuzz-coverage.e2e.ts": {
+          "content_hash": "1a89a72a3d95668eb580e237a58750395263b7597aa5e8bf49bd8a9c638628c0"
+        },
         "e2e/tests/engine/generative-families.e2e.ts": {
-          "content_hash": "4e517db7764cb6d511f5493e3298fff8639270f10767cd53f7d3b4d9d49c9ee0"
+          "content_hash": "cfc53d9417e10000f4c866eb5a9ce0a4111e1121d6734b3ce9b9e86c1a650647"
         },
         "e2e/tests/stable/inventory.e2e.ts": {
           "content_hash": "b237d6162547c1d37ade819e37b7a6dfcf7fd1dbc5033c95522ec14d8cad0d19"
@@ -2030,7 +2039,7 @@
     "operation.history::expire": {
       "verifier_files": {
         "e2e/tests/layout/cursor.e2e.ts": {
-          "content_hash": "6a39ebfd76a8052fea8c0cdfce78a9cce163a675e4a8ab25f903ef42c579cec5"
+          "content_hash": "2ff5226a69de412cd02c56460265c71a4ac4f539e65e92db38b38e9d8ff6da1e"
         },
         "e2e/tests/layout/purge.e2e.ts": {
           "content_hash": "9251360ce980ceb1e9f6e0cc9b74cef09c1cfb7a9e42d3751be61e65a863f3dd"
@@ -2052,7 +2061,7 @@
     "operation.history::finish": {
       "verifier_files": {
         "e2e/tests/layout/cursor.e2e.ts": {
-          "content_hash": "6a39ebfd76a8052fea8c0cdfce78a9cce163a675e4a8ab25f903ef42c579cec5"
+          "content_hash": "2ff5226a69de412cd02c56460265c71a4ac4f539e65e92db38b38e9d8ff6da1e"
         },
         "e2e/tests/layout/move.e2e.ts": {
           "content_hash": "a44b12c1bd4865f697b6b58a6877d8c06a11f862be204d19b82a500354712f33"
@@ -2094,7 +2103,7 @@
           "content_hash": "453d7655cf1ab02e0d338eaebc9281c9024ed4ae880f12baf7a377b6692a998e"
         },
         "e2e/tests/layout/cursor.e2e.ts": {
-          "content_hash": "6a39ebfd76a8052fea8c0cdfce78a9cce163a675e4a8ab25f903ef42c579cec5"
+          "content_hash": "2ff5226a69de412cd02c56460265c71a4ac4f539e65e92db38b38e9d8ff6da1e"
         },
         "e2e/tests/layout/keep-moves.e2e.ts": {
           "content_hash": "f9085fe5bb94cbc91942bc1cf66c28a4dc83aa47d1c3ee872580375257435433"
@@ -3114,6 +3123,9 @@
         },
         "e2e/tests/waits/children.e2e.ts": {
           "content_hash": "4d8640f355bac805fbc6465ef98f3bd5232ae6d3ef66558c3000d6db7e8ed12d"
+        },
+        "e2e/tests/waits/inputs.e2e.ts": {
+          "content_hash": "1033707c84281a8a1fb400628e935aeafdafec47c3ad4843c3aafe15a5027fb4"
         }
       }
     },

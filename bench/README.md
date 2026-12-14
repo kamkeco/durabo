@@ -124,6 +124,9 @@ latencies. The JSON `traces` retain each window, including producer call starts 
 arm overlap, nearby notifications, handler delays, server and outside CPU, renewal outcomes
 and lost-lease warnings. A notification is nearby if observed during a call or up to 20 ms
 afterward. Latencies use calls started inside the window. Rates use calls committed inside it.
+The compact evidence keeps each window's duration, call count, start count, commit count
+and mean call time in `rounds`. The signing check uses those windows to verify
+`paired_costs` and `paired_throughput_costs` before recomputing both intervals.
 
 ## Result files
 
@@ -247,3 +250,8 @@ and a matching engine. It recomputes the claim, recovery, push latency, warmed f
 idle tick, empty history pass, scrape, held-key and eight-worker 200/s targets. Other loads
 and comparison results are for publication and diagnosis. The release's CI suites cover
 stale commits under faults. They remain required independently of the timing measurements.
+
+For a short rate run, use `bench/flow_rates.py --smoke` with the benchmark interpreter.
+It runs two workers for four seconds at 20 starts/s per queue with a burst of 20.
+The CLI aborts without writing results if a worker, the producer or the ticker fails,
+or if either queue still has no starts after 60 seconds of startup.

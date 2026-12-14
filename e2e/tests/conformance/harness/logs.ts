@@ -52,10 +52,10 @@ const TIMESTAMP = /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2
 const CODEC_ID = /^[a-z0-9][a-z0-9._-]{0,62}\/[1-9][0-9]{0,8}$/;
 /** The words of a name or a text: `payload_order`, `payloadOrder` and `payload.order` are all payload, order. */
 const WORD = /\p{Lu}+(?!\p{Ll})|\p{Lu}?\p{Ll}+|\p{Lo}+|\p{N}+/gu;
-// A UUID in a message or text field is one metadata token. Splitting its hex groups
-// into words would read e.g. the end of -c4a1- as the payload pair a=1.
+// A UUID is one token in names, field keys and text. This matches a UUID-shaped
+// payload key without reading the end of -c4a1- in a worker ID as the pair a=1.
 const LOG_WORD = new RegExp(String.raw`\b${UUID_TEXT}\b|${WORD.source}`, 'gu');
-const words = (text: string): string[] => (text.match(WORD) ?? []).map((w) => w.toLowerCase());
+const words = (text: string): string[] => (text.match(LOG_WORD) ?? []).map((w) => w.toLowerCase());
 /** What may stand between a name and its value: a closing quote, spaces, `=`, `:`, `=>` or `->`, an opening quote. */
 const PAIR = /["'`\])]?[ \t]*(?:=>|->|[=:])?[ \t]*["'`(]?/y;
 /** What may not follow a value's text: a letter, a digit, an underscore, or a decimal point and digit. */

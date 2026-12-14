@@ -269,6 +269,7 @@ ael.Operation(ref.component("signals"), "spawn") {
     writes = [ref.component("signals").state("children")]
     preserves = [ref.invariant("child_owner")]
     errors = {
+        "22023" = "Reject reserved ripresa: idempotency keys and ripresa- headers before taking any lock, including on replay and with a stale lease."
         "RP003" = "Open child bound reached."
         "exists" = "Return the same checkpoint without creating a child."
     }
@@ -276,7 +277,11 @@ ael.Operation(ref.component("signals"), "spawn") {
 
 impl.Bind(ref.component("signals").operation("spawn")) {
     code = [impl.file("sql/ripresa/520_children.sql")]
-    verified_by = [impl.file("e2e/tests/waits/children.e2e.ts"), impl.file("e2e/tests/waits/admission.e2e.ts")]
+    verified_by = [
+        impl.file("e2e/tests/waits/children.e2e.ts")
+        impl.file("e2e/tests/waits/admission.e2e.ts")
+        impl.file("e2e/tests/waits/inputs.e2e.ts")
+    ]
 }
 
 ael.Operation(ref.component("signals"), "continue_run") {

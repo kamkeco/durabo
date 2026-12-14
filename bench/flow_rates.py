@@ -29,11 +29,13 @@ import bisect
 import datetime as dt
 import json
 import multiprocessing
-import threading
+import queue
 import time
 import uuid
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 
 from common import ENQUEUE_MANY, connect, enqueue_backlog, log, run_benchmark
+from evidence import rate_bounds
 
 CAPS = json.dumps([{"task": "job", "version": 1}])
 LEASE_MS = 600_000
@@ -73,50 +75,46 @@ def hold_from_the_start(url: str, queue: str, burst: int) -> None:
     the backlog in claim order and part of the demand (G1b: what the bucket admits keeps its place,
     so a claim that fills up with admitted tasks parks nothing, and at 1,000 a second waiting for no
     ready task left raced the refill)."""
-    conn = connect(url)
-    worker = str(uuid.uuid4())
-    claimed: list[tuple] = []
-    # Claims of 1,000 a round: 100 didn't outpace a refill of 1,000 a second on a loaded machine.
-    setup_batch = 1_000
-    enqueue_backlog(url, queue, 2 * burst + setup_batch, conns=1, options=options(queue))
-    for _ in range(1_000):
-        claimed.extend(conn.execute(CLAIM, (worker, queue, CAPS, setup_batch, LEASE_MS)).fetchall())
-        held, ready = conn.execute(
-            """select count(*) filter (where state = 'held'), count(*) filter (where state = 'ready')
-               from ripresa.tasks where queue = %s and state in ('held', 'ready')""",
-            (queue,),
-        ).fetchone()
-        if held > 0:
-            break
-        if ready < setup_batch:
-            enqueue_backlog(url, queue, 2 * burst + setup_batch, conns=1, options=options(queue))
-    else:
-        raise RuntimeError(f"{queue}: the setup claims left no task held")
-    for i in range(0, len(claimed), 1_000):
-        part = claimed[i : i + 1_000]
-        conn.execute(COMPLETE, ([r[0] for r in part], [r[1] for r in part], [r[2] for r in part]))
-    conn.close()
+    with connect(url) as conn:
+        worker = str(uuid.uuid4())
+        claimed: list[tuple] = []
+        # Claims of 1,000 a round: 100 didn't outpace a refill of 1,000 a second on a loaded machine.
+        setup_batch = 1_000
+        enqueue_backlog(url, queue, 2 * burst + setup_batch, conns=1, options=options(queue))
+        for _ in range(1_000):
+            claimed.extend(conn.execute(CLAIM, (worker, queue, CAPS, setup_batch, LEASE_MS)).fetchall())
+            held, ready = conn.execute(
+                """select count(*) filter (where state = 'held'), count(*) filter (where state = 'ready')
+                   from ripresa.tasks where queue = %s and state in ('held', 'ready')""",
+                (queue,),
+            ).fetchone()
+            if held > 0:
+                break
+            if ready < setup_batch:
+                enqueue_backlog(url, queue, 2 * burst + setup_batch, conns=1, options=options(queue))
+        else:
+            raise RuntimeError(f"{queue}: the setup claims left no task held")
+        for i in range(0, len(claimed), 1_000):
+            part = claimed[i : i + 1_000]
+            conn.execute(COMPLETE, ([r[0] for r in part], [r[1] for r in part], [r[2] for r in part]))
 
 
-def worker_main(url: str, stop, out, firsts) -> None:
-    conn = connect(url, application_name="ripresa-bench-rates-worker")
-    conn.execute("set default_transaction_isolation = 'read committed'")
-    me = str(uuid.uuid4())
-    starts: dict[str, list[float]] = {q: [] for q in QUEUES}
-    while not stop.is_set():
-        got = 0
-        for i, q in enumerate(QUEUES):
-            mine = claim_and_complete(conn, me, q)
-            if mine and not starts[q]:
-                with firsts.get_lock():
-                    if firsts[i] == 0 or mine[0] < firsts[i]:
-                        firsts[i] = mine[0]
-            starts[q].extend(mine)
-            got += len(mine)
-        if got == 0:
-            time.sleep(0.002)
-    conn.close()
-    out.put(starts)
+def worker_main(url: str, stop, out) -> None:
+    with connect(url, application_name="ripresa-bench-rates-worker") as conn:
+        conn.execute("set default_transaction_isolation = 'read committed'")
+        me = str(uuid.uuid4())
+        starts: dict[str, list[float]] = {q: [] for q in QUEUES}
+        while not stop.is_set():
+            got = 0
+            for q in QUEUES:
+                mine = claim_and_complete(conn, me, q)
+                if mine and not starts[q]:
+                    out.put((q, mine[0]))
+                starts[q].extend(mine)
+                got += len(mine)
+            if got == 0:
+                time.sleep(0.002)
+    out.put((None, starts))
 
 
 def worst_window(starts: list[float]) -> int:
@@ -130,8 +128,103 @@ def worst_window(starts: list[float]) -> int:
     return worst
 
 
-def shape(run, url: str, args) -> None:
-    admin = connect(url)
+def measure(url, args, admin):
+    """Watch both background loops and all workers until the last report is in."""
+    ctx = multiprocessing.get_context("spawn")
+    stop = ctx.Event()
+    out = ctx.Queue()
+    procs = [ctx.Process(target=worker_main, args=(url, stop, out)) for _ in range(args.workers)]
+
+    def ticker() -> None:
+        with connect(url, connect_timeout=10, options="-c statement_timeout=30000") as c:
+            while not stop.is_set():
+                c.execute("select ripresa_v1.tick(null, 250)")
+                stop.wait(0.02)
+
+    def producer() -> None:
+        with connect(url, connect_timeout=10, options="-c statement_timeout=30000") as c:
+            while not stop.is_set():
+                for q in QUEUES:
+                    c.execute(
+                        ENQUEUE_MANY,
+                        {"queue": q, "task": "job", "options": json.dumps(options(q)), "n": ENQUEUED_PER_S // 10},
+                    )
+                stop.wait(0.1)
+
+    def check_workers(*, stopping=False):
+        for p in procs:
+            if p.exitcode is not None and not (stopping and p.exitcode == 0):
+                raise RuntimeError(f"rates worker {p.pid} exited with code {p.exitcode}")
+
+    try:
+        deadline = time.monotonic() + 60
+        for p in procs:
+            p.start()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            try:
+                loops = [pool.submit(ticker), pool.submit(producer)]
+                firsts = {}
+                while True:
+                    for loop in loops:
+                        if loop.done():
+                            loop.result()  # propagate its exception
+                            raise RuntimeError("rates background thread exited early")
+                    check_workers()
+                    # The first report from each queue suffices to bound the run.
+                    # Compute the exact window from all workers' starts below.
+                    if len(firsts) < len(QUEUES):
+                        if time.monotonic() >= deadline:
+                            raise TimeoutError("workers did not start both queues within 60 seconds")
+                        try:
+                            q, first = out.get(timeout=0.2)
+                        except queue.Empty:
+                            continue
+                        firsts[q] = min(first, firsts.get(q, first))
+                        continue
+                    now = admin.execute("select extract(epoch from clock_timestamp())::float8 * 1e6").fetchone()[0]
+                    if now >= max(firsts.values()) + (args.seconds + 1.5) * 1e6:
+                        break
+                    wait(loops, timeout=0.5, return_when=FIRST_COMPLETED)
+            finally:
+                stop.set()
+        for loop in loops:
+            loop.result()  # also catch a failure racing the last clock sample
+
+        # Drain large replies before joining: the queue's feeder can block on a full pipe.
+        starts: dict[str, list[float]] = {q: [] for q in QUEUES}
+        deadline = time.monotonic() + 120
+        reports = 0
+        while reports < len(procs):
+            check_workers(stopping=True)
+            if time.monotonic() >= deadline:
+                raise TimeoutError("missing rates worker report")
+            try:
+                label, data = out.get(timeout=0.2)
+            except queue.Empty:
+                continue
+            if label is None:
+                reports += 1
+                for q, mine in data.items():
+                    starts[q].extend(mine)
+        for p in procs:
+            p.join(timeout=max(0, deadline - time.monotonic()))
+            if p.exitcode != 0:
+                raise RuntimeError(f"rates worker {p.pid} failed to finish cleanly (exit code {p.exitcode})")
+        return starts
+    finally:
+        stop.set()
+        deadline = time.monotonic() + 2
+        for p in procs:
+            if p.pid is not None:
+                p.join(timeout=max(0, deadline - time.monotonic()))
+                if p.is_alive():
+                    p.kill()
+                    p.join()
+        out.close()
+        out.join_thread()
+
+
+def shape(run, url: str, args, admin) -> None:
     backlog = int(1.5 * args.seconds * args.rate)
     for q in QUEUES:
         admin.execute("select ripresa_v1.put_queue(%s, %s::jsonb)", (q, json.dumps(settings(q, args.rate, args.burst))))
@@ -142,56 +235,7 @@ def shape(run, url: str, args) -> None:
     admin.execute("vacuum (analyze) ripresa.tasks")
     after = admin.execute("select extract(epoch from clock_timestamp())::float8 * 1e6").fetchone()[0]
 
-    ctx = multiprocessing.get_context("spawn")
-    stop = ctx.Event()
-    out = ctx.Queue()
-    # Each queue's first start, µs since the epoch, the least any worker saw; 0 before one.
-    firsts = ctx.Array("d", len(QUEUES))
-    procs = [ctx.Process(target=worker_main, args=(url, stop, out, firsts)) for _ in range(args.workers)]
-    running = True
-
-    def ticker() -> None:
-        c = connect(url)
-        while running:
-            c.execute("select ripresa_v1.tick(null, 250)")
-            time.sleep(0.02)
-        c.close()
-
-    def producer() -> None:
-        c = connect(url)
-        while running:
-            for q in QUEUES:
-                c.execute(
-                    ENQUEUE_MANY,
-                    {"queue": q, "task": "job", "options": json.dumps(options(q)), "n": ENQUEUED_PER_S // 10},
-                )
-            time.sleep(0.1)
-        c.close()
-
-    threads = [threading.Thread(target=ticker), threading.Thread(target=producer)]
-    for p in procs:
-        p.start()
-    for t in threads:
-        t.start()
-    while True:
-        time.sleep(1)
-        # The later of the two queues' first starts, as the workers saw them (µs; 0 until both started).
-        first = min(firsts[i] for i in range(len(QUEUES))) and max(firsts[i] for i in range(len(QUEUES)))
-        if not first:
-            continue
-        now = admin.execute("select extract(epoch from clock_timestamp())::float8 * 1e6").fetchone()[0]
-        if now >= first + (args.seconds + 1.5) * 1e6:
-            break
-    stop.set()
-    starts: dict[str, list[float]] = {q: [] for q in QUEUES}
-    for _ in procs:
-        for q, mine in out.get(timeout=120).items():
-            starts[q].extend(mine)
-    for p in procs:
-        p.join(timeout=30)
-    running = False
-    for t in threads:
-        t.join()
+    starts = measure(url, args, admin)
     admin.execute("select ripresa_v1.tick(null, 1000)")
 
     for q in QUEUES:
@@ -206,10 +250,8 @@ def shape(run, url: str, args) -> None:
                        where h.queue = %(q)s and h.state in ('ready', 'held'))""",
             {"q": q},
         ).fetchone()
-        lower = 0.99 * args.seconds * args.rate
-        upper = args.seconds * args.rate + args.burst
         worst = worst_window(mine)
-        holds = lower <= n <= upper and worst <= args.rate + args.burst and held_without_due == 0 and left > 0
+        bounds = rate_bounds(args.seconds, args.rate, args.burst, n, worst, held_without_due, left)
         labels = {
             "queue": q,
             "rate": args.rate,
@@ -224,20 +266,17 @@ def shape(run, url: str, args) -> None:
             value=n / args.seconds,
             unit="starts/s",
             starts=n,
-            lower=lower,
-            upper=upper,
             worst_1s=worst,
-            window_bound=args.rate + args.burst,
             held_without_due=held_without_due,
             left=left,
-            holds=holds,
+            **bounds,
         )
         log(
-            f"{q}: {n} starts in {args.seconds} s ({n / args.seconds:.2f}/s; bounds {lower:.0f} to {upper}), worst 1 s "
-            f"window {worst} (bound {args.rate + args.burst}), held without a due time {held_without_due}, "
-            f"left {left}: {'holds' if holds else 'FAILS'}"
+            f"{q}: {n} starts in {args.seconds} s ({n / args.seconds:.2f}/s; "
+            f"bounds {bounds['lower']:.0f} to {bounds['upper']}), worst 1 s window {worst} "
+            f"(bound {bounds['window_bound']}), held without a due time {held_without_due}, "
+            f"left {left}: {'holds' if bounds['holds'] else 'FAILS'}"
         )
-    admin.close()
 
 
 def main() -> None:
@@ -247,8 +286,18 @@ def main() -> None:
     parser.add_argument("--workers", type=int, default=8)
     parser.add_argument("--seconds", type=int, default=60)
     parser.add_argument("--backlog", choices=("held", "ready"), default="held")
+    parser.add_argument("--smoke", action="store_true")
     args = parser.parse_args()
-    run_benchmark("flow_rates", vars(args), lambda run, url: shape(run, url, args))
+    if args.smoke:
+        args.seconds, args.rate, args.burst, args.workers = 4, 20, 20, 2
+    if min(args.seconds, args.rate, args.burst, args.workers) < 1:
+        parser.error("seconds, rate, burst and workers must be positive")
+
+    def body(run, url):
+        with connect(url) as admin:
+            shape(run, url, args, admin)
+
+    run_benchmark("flow_rates", vars(args), body)
 
 
 if __name__ == "__main__":

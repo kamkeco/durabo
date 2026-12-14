@@ -101,11 +101,10 @@ test.describe('the row-delete cursor (B3, 430)', () => {
     expect(r.retention).toMatchObject({ deleted: 1 });
   });
 
-  // T35, RetentionFence's core case (B, "The horizon": idle_no_xid_late_commit): a final transition
-  // fixes expire_at from its transaction's start and can commit long after. Its transaction begins
-  // before the fence is published, idle with no xid, so the seal's barrier doesn't wait for it; the
-  // cursor passes its expiry; then it commits, behind the cursor, which never goes back. Only its
-  // registration in ripresa.retention_deferred finds it.
+  // T35, RetentionFence's idle_no_xid_late_commit case. Two virtual clocks force a late
+  // cancellation behind the cursor. In production cancel samples the fence clock after locking
+  // the task (950_admin.sql) and computes expire_at from that sample. The idle transaction has
+  // no xid, so the seal's barrier can pass it. Only ripresa.retention_deferred finds the late row.
   test('a final transition that commits after the cursor passed its expiry registers a deferral, and the pass deletes the task through it, whole', async ({ db }) => {
     const e = await Engine.open(db);
     await e.putQueue('q', { retention_ms: 3_600_000 });
@@ -115,7 +114,7 @@ test.describe('the row-delete cursor (B3, 430)', () => {
     const { id: late, lease } = await running(e, 0, 'late');
     expect(await e.release(lease)).toBe('ok');
     // Its final transition's transaction begins now, at READ COMMITTED, and stays idle: no xid, no
-    // snapshot. Its session's clock stays at the transaction's start, the time its expire_at is fixed from.
+    // snapshot. Keep its virtual clock here while the other session's clock advances.
     const s = await Engine.open(db, e.now.toISOString());
     await s.query('begin isolation level read committed');
     let open = true;
@@ -137,7 +136,7 @@ test.describe('the row-delete cursor (B3, 430)', () => {
       const cursor = await e.one<{ at: Date; id: string; fence: Date }>(
         'select cursor_expire_at as at, cursor_id::text as id, settled_fence as fence from ripresa.retention_cursor');
       expect(cursor.id).toBe(early);
-      // Now the late transition: cancelled at its transaction's start, its expiry an hour after that,
+      // Now cancel on the frozen clock. The task expires an hour after that clock's reading,
       // behind the cursor and at or before the published fence, so it registers a deferral with its row.
       expect(await s.cancel(late)).toBe('cancelled');
       const row = await s.one<{ expire_at: Date; row_delete: boolean }>('select expire_at, row_delete from ripresa.finished where id = $1', [late]);
