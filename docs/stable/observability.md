@@ -18,9 +18,9 @@ The [observability catalog](../../.ael/catalog.k) lists all labels, including `q
 | `ripresa_attempts_total` | counter | `1` | `queue`, `outcome` | Ended attempts. Lost counts lease losses. |
 | `ripresa_task_retries_total` | counter | `1` | `queue`, `cause` | Handler retries and lease recoveries by bounded cause. |
 | `ripresa_quarantines_total` | counter | `1` | `queue`, `cause` | Quarantines by bounded cause. |
-| `ripresa_schedule_to_start_seconds` | histogram | `s` | `queue` | Claim time minus previous run_at, clamped at zero. |
+| `ripresa_schedule_to_start_seconds` | histogram | `s` | `queue` | Claim time minus previous run_at, clamped at zero. Includes time held by a limit and time in a released attempt. |
 | `ripresa_attempt_duration_seconds` | histogram | `s` | `queue`, `outcome` | Attempt exit time minus claim time for the listed outcomes. |
-| `ripresa_ready_oldest_age_seconds` | gauge | `s` | `queue` | Lower bound from the claim head of up to 1000 routing keys. |
+| `ripresa_ready_oldest_age_seconds` | gauge | `s` | `queue` | Lower bound from the run_at of each claim head across up to 1000 routing keys. Includes time held before admission. |
 | `ripresa_queue_paused` | gauge | `1` | `queue` | One while the queue is paused. |
 | `ripresa_flow_slots_in_use` | gauge | `slots` | `queue` | Holders of the queue-wide concurrency limit. |
 | `ripresa_flow_slots_limit` | gauge | `slots` | `queue` | Configured queue-wide slots. |
@@ -132,6 +132,8 @@ The `quarantined.<type>` row covers `quarantined.nondeterminism`, `quarantined.u
 | `ready.next` | `entered_by`, `live_workers`, `waiting_ms` | `claim` |  |
 | `held.past_deadline` | `at`, `deadline`, `lag` | `fail` | `run_tick`, `cancel` |
 | `held.concurrency` | `held`, `in_use`, `key`, `limit`, `max_running`, `owed` | `admit` | `raise_limit`, `cancel` |
+| `held.rate_limit` | `held`, `key`, `limit`, `next_token_at`, `rate_burst`, `rate_interval_ms`, `rate_limit`, `tokens` | `admit` | `raise_limit`, `cancel` |
+| `held.rate_removed` | `key`, `limit`, `waiting_ms` | `admit` | `run_tick` |
 | `held.limit_removed` | `waiting_ms` | `admit` | `run_tick` |
 | `running.lease_expired` | `expired_at`, `lag`, `losses`, `max_losses`, `will`, `worker_id` | `cancel`, `fail`, `quarantine`, `recover` | `run_tick` |
 | `running.cancel_due` | `enforced_at`, `requested_at` | `cancel` | `run_tick` |

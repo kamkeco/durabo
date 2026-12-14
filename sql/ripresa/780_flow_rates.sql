@@ -609,7 +609,7 @@ begin
       perform 1 from ripresa.tasks as h where h.id = t.id and h.state = 'held' and h.held_by = v_own.o_id
       for no key update skip locked;
       continue when not found;
-      update ripresa.tasks as h set state = 'ready', run_at = p_at, held_by = null, rate_admitted = true,
+      update ripresa.tasks as h set state = 'ready', held_by = null, rate_admitted = true,
         entered_by = ripresa.entered_code('admit'), entered_at = p_at
       where h.id = t.id;
       v_room_own := v_room_own - 1;
@@ -630,7 +630,7 @@ begin
       perform 1 from ripresa.tasks as h where h.id = t.id and h.state = 'held' and h.held_by = v_key.o_id
       for no key update skip locked;
       continue when not found;
-      update ripresa.tasks as h set state = 'ready', run_at = p_at, held_by = null, rate_admitted = true,
+      update ripresa.tasks as h set state = 'ready', held_by = null, rate_admitted = true,
         entered_by = ripresa.entered_code('admit'), entered_at = p_at
       where h.id = t.id;
       v_room_key := v_room_key - 1;
@@ -980,7 +980,7 @@ begin
     for no key update skip locked;
     continue when not found;
     if v_to is null then
-      update ripresa.tasks as h set state = 'ready', run_at = p_at, held_by = null, rate_admitted = true,
+      update ripresa.tasks as h set state = 'ready', held_by = null, rate_admitted = true,
         entered_by = ripresa.entered_code('admit'), entered_at = p_at
       where h.id = t.id;
       foreach b in array v_buckets loop
@@ -1266,7 +1266,7 @@ begin
     if v_to is not null then
       update ripresa.tasks as h set held_by = v_to where h.id = t.id;
     else
-      update ripresa.tasks as h set state = 'ready', run_at = p_at, held_by = null,
+      update ripresa.tasks as h set state = 'ready', held_by = null,
         entered_by = ripresa.entered_code('admit'), entered_at = p_at
       where h.id = t.id;
     end if;

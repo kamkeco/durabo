@@ -154,7 +154,7 @@ impl.Bind(ref.component("telemetry").state("round")) {
 
 ael.Operation(ref.component("telemetry"), "capture") {
     title = "Append from OLD and NEW"
-    statement = "In the task mutation set entered_at, entered_by, error and route together. Insert one m delta, or o and i on a route change with events charged only to the outgoing key. Compute schedule-to-start from run_at and duration from entry to running. Rollback removes the evidence too."
+    statement = "In the task mutation set entered_at, entered_by, error and route together. Insert one m delta, or o and i on a route change with events charged only to the outgoing key. Compute schedule-to-start from OLD.run_at to NEW.entered_at at claim, including time held by a limit or spent in a released attempt. Measure attempt duration from entry to running. Rollback removes the evidence too."
     effects = ["io"]
     writes = [ref.component("telemetry").state("deltas")]
     preserves = [ref.invariant("count_identity"), ref.invariant("telemetry_privacy")]
@@ -202,7 +202,7 @@ impl.Bind(ref.component("telemetry").operation("scrape")) {
 
 ael.Operation(ref.component("telemetry"), "demand") {
     title = "Separate counts from due work"
-    statement = "Use a published cut no older than ten seconds or count running and probe ready up to p_cap (default 10000). Return counts_as_of and counts_exact. Probe global due schedules of tasks and timed out waits independently to that cap. due_unknown marks a lower bound as of due_as_of. Oldest ready age samples claim heads in the first 1000 routes."
+    statement = "Use a published cut no older than ten seconds or count running and probe ready up to p_cap (default 10000). Return counts_as_of and counts_exact. Probe global due schedules of tasks and timed out waits independently to that cap. due_unknown marks a lower bound as of due_as_of. Oldest ready age samples run_at at the claim heads of the first 1000 routes. As in ready_versions.oldest_run_at, admission preserves the original due time."
     effects = ["io"]
     interface = ref.interface("observability")
     reads = [ref.component("telemetry").state("round")]
@@ -237,7 +237,11 @@ impl.Bind(ref.component("telemetry").operation("recount")) {
 
 ael.Operation(ref.component("telemetry"), "explain") {
     title = "Explain the next action in engine order"
-    statement = "Use one snapshot, task provenance, pointed-to audit record, attempt tail and bounded worker, slot, queue, child and sleep probes. Distinguish due maintenance from a future timer. Return reason, facts, next and possible actions. Omit task values, truncate the error message to 500 characters. At the 1000-row cap mark uncertainty. Slot probes do not predict rate admission."
+    statement = "Use one snapshot, task provenance, pointed-to audit record, attempt tail and bounded worker, slot, rate bucket, queue, child and sleep probes. Distinguish due maintenance from a future timer. Return reason, facts, next and possible actions. Omit task values, truncate the error message to 500 characters. At the 1000-row cap mark uncertainty. Slot probes do not predict rate admission."
+    description = "After held.past_deadline, check for a slot limit, then the bucket named by held_by. In 1.0 held.rate_limit reports queue or key scope, effective settings, tokens, next_token_at (null with a token available) and a capped held count. Use held_due for next.at, falling back to next_token_at. A bucket awaiting retirement gives held.rate_removed. Use held.limit_removed only when neither a slot limit nor a bucket matches. Name a removed concurrency limit only while flow_removed confirms it, since a retired bucket can have a late hold. Both removal reasons measure waiting_ms from entered_at. Admission restores ready reasons and ready.next measures waiting_ms from run_at, including time held."
+    post = [
+        "explain_rate reads shard zero, the queue, up to eight shards and up to 1001 held rows. With one shard and 1001 held tasks, the held.rate_limit case in e2e/tests/metrics/explain.e2e.ts measured 1006 entries for explain."
+    ]
     effects = ["io"]
     interface = ref.interface("observability")
     preserves = [ref.invariant("honest_probes")]

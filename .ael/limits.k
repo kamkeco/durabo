@@ -6,7 +6,7 @@ ael.Config(ref.component("flow"), "limits") {
     title = "Queue and optional key limits"
     statement = "put_queue sets max_running 1–100000, max_running_per_key 1–1000 and max_outstanding 1–1000000000. Each rate_limit is 1–1000000 starts per rate_interval_ms 1–86400000 (default 1000) with rate_burst 1–1000000 (default limit). The _per_key family applies only to tasks with a key."
     set_at = "dynamic"
-    description = "NULL removes a limit including its interval and burst. Reject dangling rate options. A change keeps existing shard tat and uses new settings at claim. Ignore excess shards, initialize new shards full. No rate rows in flow_status or dedicated rate reasons in 1.0."
+    description = "NULL removes a limit including its interval and burst. Reject dangling rate options. A change keeps existing shard tat and uses new settings at claim. Ignore excess shards, initialize new shards full. In 1.0 explain reports held.rate_limit and held.rate_removed. Rate rows in flow_status follow in a later release."
 }
 
 impl.Bind(ref.component("flow").config("limits")) {
@@ -92,6 +92,21 @@ impl.Bind(ref.invariant("joint_room")) {
         impl.file("e2e/tests/flow/rates-hold.e2e.ts")
         impl.file("e2e/tests/flow/room.e2e.ts")
         impl.file("e2e/tests/flow/rates-bounds.e2e.ts")
+    ]
+}
+
+ael.Invariant("admission_order") {
+    title = "Admission preserves claim order"
+    statement = "Keep run_at when moving between held lists and when a slot or rate limit admits or releases a task (T21). The task was already due. On return to ready, set entered_at to the admission fence time and entered_by to admit."
+    category = "consistency"
+    scope = [ref.component("flow")]
+}
+
+impl.Bind(ref.invariant("admission_order")) {
+    verified_by = [
+        impl.file("e2e/tests/flow/admitted-order.e2e.ts")
+        impl.file("e2e/tests/flow/rates-heavy.e2e.ts")
+        impl.file("bench/flow_rates.py")
     ]
 }
 
@@ -256,7 +271,7 @@ ael.Operation(ref.component("flow"), "release") {
     statement = "Release each holder in the ending transaction unless suspension retains it. Pay a debt or recreate the free token, and admit held work immediately where possible. A race or rolled-back take leaves work for tick."
     effects = ["io"]
     writes = [ref.component("flow").state("slots")]
-    preserves = [ref.invariant("slot_conservation"), ref.invariant("kept_capacity")]
+    preserves = [ref.invariant("slot_conservation"), ref.invariant("kept_capacity"), ref.invariant("admission_order")]
 }
 
 impl.Bind(ref.component("flow").operation("release")) {
@@ -274,7 +289,7 @@ ael.Operation(ref.component("flow"), "admit") {
         ref.component("flow").state("slots")
         ref.component("flow").state("count")
     ]
-    preserves = [ref.invariant("joint_room"), ref.invariant("bounded_frontier")]
+    preserves = [ref.invariant("joint_room"), ref.invariant("bounded_frontier"), ref.invariant("admission_order")]
     description = "While held_due is set, park unadmitted arrivals. Producers only read the marker. A claim with spare capacity checks up to ten due buckets in its queue after its first walk, then walks once more. Retire removed rates only after locking all shards, checking current settings and moving or releasing remaining holders."
     post = [
         "For live slots revisit the first min(10,half-window) candidates then continue after the later of that head and the saved frontier. One-row lookahead decides wrap. Released head rows get priority while a locked prefix cannot starve the tail."
@@ -282,7 +297,7 @@ ael.Operation(ref.component("flow"), "admit") {
 }
 
 impl.Bind(ref.component("flow").operation("admit")) {
-    code = [impl.file("sql/ripresa/760_flow_tick.sql"), impl.file("sql/ripresa/780_flow_rates.sql")]
+    code = [impl.file("sql/ripresa/750_flow.sql"), impl.file("sql/ripresa/760_flow_tick.sql"), impl.file("sql/ripresa/780_flow_rates.sql")]
     verified_by = [
         impl.file("e2e/tests/flow/live-frontier.e2e.ts")
         impl.file("e2e/tests/flow/rates-hold.e2e.ts")
@@ -319,6 +334,17 @@ ael.Decision("joint_admission") {
         "independent" = "A task can bounce between two buckets that never agree on admission."
         "spend_at_admit" = "Delayed or cancelled admissions waste tokens and bunch subsequent starts."
         "skip_locked_limit" = "A LIMIT on successfully locked rows scans an unbounded locked prefix."
+    }
+}
+
+ael.Decision("preserve_run_at") {
+    title = "Return admitted tasks to their place in claim order (G1b)"
+    statement = "Use the original run_at for admissions and releases. Claims park tasks in claim order. The existing ready index restores their place ahead of the backlog still to park."
+    rationale = "Claims park at most 100 tasks per walk. With admission time as run_at, eight workers started only 183 of 200 tasks per second over 30 seconds with 9000 ready tasks. Preserving the due time also counts time held in schedule-to-start and ready age."
+    governs = [ref.component("flow").operation("admit"), ref.component("flow").operation("release")]
+    rejected_alternatives = {
+        "reset_run_at" = "Setting run_at to now puts admitted tasks behind the ready backlog. Tokens beyond the burst go unused while claims park that backlog."
+        "admitted_lookup" = "A separate search for admitted tasks costs another index probe on every claim of a rate-limited queue."
     }
 }
 

@@ -46,6 +46,19 @@
         }
       }
     },
+    "invariant.admission_order": {
+      "verifier_files": {
+        "bench/flow_rates.py": {
+          "content_hash": "7ef86a4a0500b01d776d60e9d753cc49eee3972817bd416fc2e3566b615969b9"
+        },
+        "e2e/tests/flow/admitted-order.e2e.ts": {
+          "content_hash": "748f33c1ef996632536e64977f1a2884e9766862b3e79ad94c3652d64d26b971"
+        },
+        "e2e/tests/flow/rates-heavy.e2e.ts": {
+          "content_hash": "9649ca3286aac798d9fb60debdd3509042af6f5892612c6a1392851eaf383935"
+        }
+      }
+    },
     "invariant.agent_members": {
       "verifier_files": {
         "e2e/tests/agents/layout.e2e.ts": {
@@ -142,7 +155,7 @@
           "content_hash": "7c00dfe2d4db65077411a37162a305ae30cf602621546a6be5ea3559362ff489"
         },
         "e2e/tests/flow/plans.e2e.ts": {
-          "content_hash": "9d1e71f6e624935fb9fcf3687dbae5088296a44b212a436ba6adfa1588189a3d"
+          "content_hash": "d6b087da47f84fd9fd6586997099a0900277a8b470a8597c846634cf3dd2b6c5"
         },
         "e2e/tests/flow/rates-bounds.e2e.ts": {
           "content_hash": "961e873fd30c0ebfdbd49d2821991d2724f193e75f1b63a56cea73c7f3d43d94"
@@ -348,7 +361,7 @@
           "content_hash": "92deeb8f3fb622b984235b3932165ec503fdd7138bddf0b2536039737f270736"
         },
         "e2e/tests/metrics/explain.e2e.ts": {
-          "content_hash": "dcc1c11dc91d49751efe6d952a52c80374826c50ab22ddf6abdc519909de223d"
+          "content_hash": "9af3a28aa89f5d45b68fbe4125e1bd28f60606e99c720968baf16ec96d41efc7"
         },
         "e2e/tests/metrics/scrape.e2e.ts": {
           "content_hash": "89e7a620b8026f7720a85c08c5d74872a4c912431d4d715b57087d785eb423b4"
@@ -1093,7 +1106,7 @@
       },
       "verifier_files": {
         "e2e/tests/metrics/explain.e2e.ts": {
-          "content_hash": "dcc1c11dc91d49751efe6d952a52c80374826c50ab22ddf6abdc519909de223d"
+          "content_hash": "9af3a28aa89f5d45b68fbe4125e1bd28f60606e99c720968baf16ec96d41efc7"
         },
         "e2e/tests/metrics/scrape.e2e.ts": {
           "content_hash": "89e7a620b8026f7720a85c08c5d74872a4c912431d4d715b57087d785eb423b4"
@@ -3082,7 +3095,7 @@
           "content_hash": "dda60ab441c2d79024b95874409775b2fd560e25f765c01a115cd41547e3828a"
         },
         "e2e/tests/metrics/explain.e2e.ts": {
-          "content_hash": "dcc1c11dc91d49751efe6d952a52c80374826c50ab22ddf6abdc519909de223d"
+          "content_hash": "9af3a28aa89f5d45b68fbe4125e1bd28f60606e99c720968baf16ec96d41efc7"
         }
       }
     },

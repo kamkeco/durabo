@@ -120,8 +120,9 @@ begin
   end if;
 end $$;
 
--- flow's set-based statement for one slice: held tasks ready again (T21), at the fence time; those
--- of a limit that no longer exists wait for nothing. Each task read by its id, its state in a scalar
+-- flow's set-based statement for one slice: held tasks ready again (T21), their run_at kept (their
+-- place in claim order, G1b); those of a limit that no longer exists wait for nothing. p_now is the
+-- time they entered ready (entered_at, E18). Each task read by its id, its state in a scalar
 -- subquery (rule g, as promote_rows): beside t.id = any (p_ids), a plain t.state = 'held' made
 -- tasks_listed and tasks_held candidates, which statistics taken before any hold cost as empty, and
 -- a scan of tasks_listed walks every held task's entry (round 9, measured on 17).
@@ -132,7 +133,7 @@ declare
   v_n int;
 begin
   update ripresa.tasks as t set
-    state = 'ready', run_at = p_now, entered_by = ripresa.entered_code('admit'), entered_at = p_now,
+    state = 'ready', entered_by = ripresa.entered_code('admit'), entered_at = p_now,
     held_by = (select k.id from ripresa.flow_keys as k where k.id = t.held_by)
   where t.id = any (p_ids) and (select t.state = 'held');
   get diagnostics v_n = row_count;

@@ -58,6 +58,25 @@ async function held(e: Engine, options: Record<string, unknown> = {}): Promise<s
   return e.enqueue('q', 'job', {}, options);
 }
 
+/**
+ * A task held by a rate limit: the queue's own (key null) or key `key`'s, 1 a second with burst 1.
+ * Two enqueued: the claim starts the first with the one token and parks the second on the bucket,
+ * whose next token, and so its admission, is due a second later.
+ */
+async function rateHeld(e: Engine, key: string | null = null): Promise<string> {
+  await e.putQueue('q', key === null ? { rate_limit: 1, rate_burst: 1 } : { rate_limit_per_key: 1, rate_burst_per_key: 1 });
+  const options = key === null ? {} : { concurrency_key: key };
+  await e.enqueue('q', 'job', {}, options);
+  const id = await e.enqueue('q', 'job', {}, options);
+  expect((await e.claim('q', { limit: 2 })).map((c) => c.task_id)).not.toContain(id);
+  return id;
+}
+
+/** What explain says of a task rateHeld made, the bucket's facts but its scope. */
+const RATE_HELD = {
+  rate_limit: 1, rate_interval_ms: 1000, rate_burst: 1, tokens: 0, next_token_at: '2030-01-01T00:00:01.000000Z', held: { count: 1, capped: false },
+};
+
 /** A ready task behind a full limit: two enqueued, then a claim takes the one slot. */
 async function behindFullLimit(e: Engine): Promise<string> {
   await e.putQueue('q', { max_running: 1 });
@@ -175,12 +194,32 @@ const REASONS: Array<[string, Build, Check?]> = [
   ['held.concurrency', (e) => held(e), (v) => expect(v.facts).toEqual({
     limit: 'queue', key: null, max_running: 1, in_use: { count: 1, capped: false }, owed: { count: 0, capped: false }, held: { count: 1, capped: false },
   })],
+  ['held.rate_limit', async (e) => {
+    const id = await rateHeld(e);
+    await e.advance(250);
+    return id;
+  }, (v) => {
+    expect(v.facts).toEqual({ limit: 'queue', key: null, ...RATE_HELD });
+    expect(v.next).toEqual({ at: '2030-01-01T00:00:01.000000Z', what: 'admit', actions: ['raise_limit', 'cancel'] });
+  }],
+  ['held.rate_removed', async (e) => {
+    const id = await rateHeld(e);
+    await e.putQueue('q', { rate_limit: null });
+    await e.advance(500);
+    return id;
+  }, (v) => {
+    expect(v.facts).toEqual({ limit: 'queue', key: null, waiting_ms: 500 });
+    expect(v.next).toEqual({ at: null, what: 'admit', actions: ['run_tick'] });
+  }],
   ['held.limit_removed', async (e) => {
     const id = await held(e);
     await e.putQueue('q', { max_running: null });
     await e.advance(500);
     return id;
-  }, (v) => expect(v.facts).toEqual({ waiting_ms: 500 })],
+  }, (v) => {
+    expect(v.facts).toEqual({ waiting_ms: 500 });
+    expect(v.message).toContain('The concurrency limit it waits for was removed');
+  }],
   ['running.lease_expired', async (e) => {
     const id = await e.enqueue('q', 'job', {});
     await e.claimOne();
@@ -340,6 +379,49 @@ test.describe('explain: one test per reason', () => {
     expect([...codes].sort()).toEqual(REASONS.map(([r]) => r).sort());
     const e = await Engine.open(db);
     expect(await e.one('select ripresa_v1.explain($1) as v', ['00000000-0000-4000-8000-000000000999'])).toEqual({ v: null });
+  });
+});
+
+// E18 Done-when 3 (the 1.0 re-audit's G1): a task a rate bucket holds was explained as
+// held.limit_removed, "the concurrency limit it waits for was removed", since a bucket's id is no
+// flow_keys row. Its own reason, the bucket's scope, settings and due time, for a queue's rate (in
+// REASONS) and a key's; a removed rate is its own reason until tick's flow job releases the task.
+test.describe('explain: a task held by a rate limit', () => {
+  test("a key's rate: held.rate_limit, the key's bucket, its settings and its due admission", async ({ db }) => {
+    const e = await Engine.open(db);
+    const id = await rateHeld(e, 'k');
+    const v = await explain(e, id);
+    expect(v.reason, JSON.stringify(v)).toBe('held.rate_limit');
+    expect(v.facts).toEqual({ limit: 'key', key: 'k', ...RATE_HELD });
+    expect(v.next).toEqual({ at: '2030-01-01T00:00:01.000000Z', what: 'admit', actions: ['raise_limit', 'cancel'] });
+    expect(v.message).toContain("key's rate limit (1 per 1000 ms, burst 1)");
+    // At the due time tick's flow job admits it, and the claim after starts it.
+    await e.advance(1_000);
+    await e.tick();
+    expect((await explain(e, id)).state).toBe('ready');
+    expect((await e.claim('q', { limit: 2 })).map((c) => c.task_id)).toEqual([id]);
+  });
+
+  test("a queue's and a key's rate on one queue: the bucket that holds the task is the one explained", async ({ db }) => {
+    const e = await Engine.open(db);
+    await e.putQueue('q', { rate_limit: 10, rate_burst: 10, rate_limit_per_key: 1, rate_interval_ms_per_key: 60_000, rate_burst_per_key: 1 });
+    await e.enqueue('q', 'job', {}, { concurrency_key: 'k' });
+    const id = await e.enqueue('q', 'job', {}, { concurrency_key: 'k' });
+    expect((await e.claim('q', { limit: 2 })).map((c) => c.task_id)).not.toContain(id);
+    const v = await explain(e, id);
+    expect(v.reason, JSON.stringify(v)).toBe('held.rate_limit');
+    expect(v.facts).toMatchObject({ limit: 'key', key: 'k', rate_limit: 1, rate_interval_ms: 60_000, rate_burst: 1, tokens: 0 });
+  });
+
+  test("a removed rate: held.rate_removed until tick's flow job releases the task, then ready", async ({ db }) => {
+    const e = await Engine.open(db);
+    const id = await rateHeld(e, 'k');
+    await e.putQueue('q', { rate_limit_per_key: null });
+    const v = await explain(e, id);
+    expect(v.reason, JSON.stringify(v)).toBe('held.rate_removed');
+    expect(v.facts).toEqual({ limit: 'key', key: 'k', waiting_ms: 0 });
+    await e.tick();
+    expect((await explain(e, id)).state).toBe('ready');
   });
 });
 
@@ -1153,6 +1235,13 @@ test('the budget: every probe bounded, within cli_scan_rows() on a large databas
   await e.claimOne('h');
   await e.query("select ripresa_v1.enqueue('h', 'job', '{}') from generate_series(1, 1001)");
   const [heldOne] = await e.query<{ id: string }>("select id from ripresa.tasks where state = 'held' limit 1");
+  // 1,001 tasks held by a queue's rate of one a day: the claim parks the second, and every task
+  // enqueued while the bucket holds tasks is held at once.
+  await e.putQueue('b', { rate_limit: 1, rate_interval_ms: 86_400_000, rate_burst: 1 });
+  await e.query("select ripresa_v1.enqueue('b', 'job', '{}') from generate_series(1, 2)");
+  expect(await e.claim('b', { limit: 2 })).toHaveLength(1);
+  await e.query("select ripresa_v1.enqueue('b', 'job', '{}') from generate_series(1, 1000)");
+  const [rateOne] = await e.query<{ id: string }>("select id from ripresa.tasks where state = 'held' and queue = 'b' limit 1");
   // 1,001 running tasks past their run deadline, for the running job's probe.
   await e.query(`select ripresa_v1.enqueue('r', 'job', '{}', '{"deadlines": {"run_ms": 1000}}') from generate_series(1, 1001)`);
   await e.claim('r', { limit: 1000 });
@@ -1161,11 +1250,12 @@ test('the budget: every probe bounded, within cli_scan_rows() on a large databas
   await e.advance(1_001);
 
   const calls: Array<[string, string]> = [
-    [behind, 'ready.behind'], [p.task_id, 'waiting.children'], [heldOne?.id ?? '', 'held.concurrency'], [running?.id ?? '', 'running.past_deadline'],
+    [behind, 'ready.behind'], [p.task_id, 'waiting.children'], [heldOne?.id ?? '', 'held.concurrency'], [rateOne?.id ?? '', 'held.rate_limit'],
+    [running?.id ?? '', 'running.past_deadline'],
   ];
   const reads: Record<string, number[]> = {};
   for (const stats of ['stale', 'fresh']) {
-    if (stats === 'fresh') await s.query('analyze ripresa.tasks, ripresa.workers, ripresa.leases, ripresa.waits, ripresa.flow_slots, ripresa.audit, ripresa.attempts');
+    if (stats === 'fresh') await s.query('analyze ripresa.tasks, ripresa.workers, ripresa.leases, ripresa.waits, ripresa.flow_slots, ripresa.flow_rates, ripresa.audit, ripresa.attempts');
     for (const [id, reason] of calls) {
       const v = await explain(e, id);
       expect(v.reason, JSON.stringify(v)).toBe(reason);
@@ -1179,6 +1269,7 @@ test('the budget: every probe bounded, within cli_scan_rows() on a large databas
   expect((await explain(e, behind)).facts).toMatchObject({ ahead: { count: 1000, capped: true }, live_workers: 1000 });
   expect((await explain(e, p.task_id)).facts).toMatchObject({ open: { count: 1000, capped: true }, children: 1000 });
   expect((await explain(e, heldOne?.id ?? '')).facts).toMatchObject({ held: { count: 1000, capped: true } });
+  expect((await explain(e, rateOne?.id ?? '')).facts).toMatchObject({ limit: 'queue', tokens: 0, held: { count: 1000, capped: true } });
   expect((await explain(e, running?.id ?? '')).facts).toMatchObject({ lag: { job: 'running', capped: true } });
   const limit = (await e.one<{ n: number }>('select ripresa.cli_scan_rows() as n')).n;
   for (const [reason, n] of Object.entries(reads)) for (const x of n) expect(x, reason).toBeLessThanOrEqual(limit);
