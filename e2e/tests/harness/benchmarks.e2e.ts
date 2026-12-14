@@ -66,3 +66,17 @@ test('scale times idle work over history, a scrape and each adversarial claim ba
     expect(rows.find((r) => r.name === name)?.latency_ms.n).toBeGreaterThan(0);
   }
 });
+
+test('compare drains the six research shapes on each installed engine with no missing completions', heavy, () => {
+  const rows = smoke('compare/drain.py');
+  const shapes = [[0, 1, 1], [0, 8, 1], [0, 32, 1], [0, 8, 10], [3, 8, 1], [3, 32, 1]];
+  for (const engine of ['ripresa', 'pgtask', 'absurd']) {
+    const mine = rows.filter((r) => r.labels.engine === engine);
+    if (engine === 'absurd' && mine[0]?.name === 'unavailable') {
+      expect(mine).toHaveLength(1);
+      continue;
+    }
+    expect(mine.map(({ labels }) => [labels.checkpoints, labels.workers, labels.batch])).toEqual(shapes);
+    for (const row of mine) expect(row).toMatchObject({ name: 'drain', done: 40 });
+  }
+});

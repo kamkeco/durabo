@@ -145,14 +145,14 @@ def bench_lock(wait_s: float = 1800.0):
 
 
 @contextlib.contextmanager
-def bench_database(tag: str):
+def bench_database(tag: str, *, install=install_engine):
     """A new database with the engine installed, dropped afterwards whatever happens."""
     name = f"ripresa_bench_{tag}_{os.getpid()}_{uuid.uuid4().hex[:6]}"
     with connect(url_for("postgres")) as admin:
         admin.execute(f'create database "{name}"')
     log(f"created database {name}")
     try:
-        install_engine(url_for(name))
+        install(url_for(name))
         yield url_for(name)
     finally:
         try:
