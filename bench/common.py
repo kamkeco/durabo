@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import contextlib
 import datetime as dt
-import hashlib
 import json
 import multiprocessing
 import os
@@ -32,6 +31,8 @@ from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 
 import psycopg
+
+from sql_image import sql_hash
 
 ROOT = Path(__file__).resolve().parents[1]
 # Another engine to measure, for before-and-after runs: a directory of NNN_area.sql files.
@@ -100,10 +101,7 @@ def engine_files() -> list[Path]:
 
 def engine_hash() -> str:
     """The same key as e2e/fixtures/db.ts's template: every engine file's name and text."""
-    digest = hashlib.sha256()
-    for f in engine_files():
-        digest.update(f"{f.name}\0{f.read_text(encoding='utf-8')}\0".encode())
-    return digest.hexdigest()[:16]
+    return sql_hash(SQL_DIR)
 
 
 def install_engine(url: str) -> None:

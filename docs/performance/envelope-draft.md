@@ -124,8 +124,9 @@ excludes setup. The run took 572.4 s. All 60,000 completions matched the stored 
 Ripresa was faster than pgtask on these six runs. The pgtask schema was present in
 the research archive at the `4de9289` pin. Absurd's `3cfc64f` SQL lives in a separate
 checkout (`research/src/absurd/sql/absurd.sql`) that was unavailable offline.
-The reference run requires that pin and compares each shape with the faster of both
-peers. These two-engine measurements leave that criterion open.
+The reference run requires that pin. For each shape, compare Ripresa with the faster
+peer and explain any shortfall in the published envelope. These two-engine measurements
+leave that criterion open.
 
 ### Enqueue
 
@@ -459,8 +460,9 @@ reference environment replaces these figures.
 
 The 2026-11-07 flow slice 4 run used [flow_hot.py](../../bench/flow_hot.py) at
 `d7002ed1` with `--tasks 20000 --clients 8,32` on the durable server at :55442
-(load 5–30). The source is `20261107T002655-flow_hot.json`, summarized in the slice 4
-report, lines 74–87. Each READ COMMITTED client claimed one task and immediately completed
+(load 5–30). The table comes from `report_flow_r4.md:74–87`, which records
+`bench/results/20261107T002655-flow_hot.json`. Both are local run records.
+Each READ COMMITTED client claimed one task and immediately completed
 it. Latency includes empty calls. Peak concurrency is sampled.
 
 | keys (8 slots per key) | clients | tasks/s | claim p50 / p95 / p99 (ms) | empty | peak per key |

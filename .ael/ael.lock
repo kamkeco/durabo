@@ -1,5 +1,30 @@
 {
   "entities": {
+    "requirement.bounded_work": {
+      "verifier_files": {
+        "bench/claims.py": {
+          "content_hash": "cda0430327c0953f901e391c12ee3ed5115367f8a5943632658fe9ab0959a738"
+        },
+        "bench/compare/drain.py": {
+          "content_hash": "cc2482dec872087c10f78eaacdfced93ca7d9dc48eca9dbe9d6ea952eaa75e3f"
+        },
+        "bench/reference.py": {
+          "content_hash": "56815e8a11721ce462ac2709eb74d781ac3f3ea4f2fa2ef78f48bd104c5afde9"
+        },
+        "bench/scale.py": {
+          "content_hash": "ac283dd20382097502c12acd143030d55692c98d1ffb4d90aea586cf3febb972"
+        },
+        "bench/wake_cost.py": {
+          "content_hash": "bce379f1422e2503cd3ad73396d28c40054441bf42918ff650409ce3011735cc"
+        },
+        "bench/wake_sdk.py": {
+          "content_hash": "d8cec3302a5a36ce882901c767076706298b0a2e1d26c6a39f8d9d8770be2167"
+        },
+        "e2e/tests/harness/benchmarks.e2e.ts": {
+          "content_hash": "054e884476effe25c5f014c600140370da48d13b147838f62a227848b2e07c9b"
+        }
+      }
+    },
     "constraint.node_scope": {
       "verifier_files": {
         "conformance/runners.json": {
@@ -25,6 +50,9 @@
     },
     "constraint.release": {
       "verifier_files": {
+        "e2e/tests/harness/workflows.e2e.ts": {
+          "content_hash": "553e7165c413593d1b96dfbaf67a155e1ac7d78cb96e0424b15f874bb8e9cfc7"
+        },
         "e2e/tests/stable/inventory.e2e.ts": {
           "content_hash": "b237d6162547c1d37ade819e37b7a6dfcf7fd1dbc5033c95522ec14d8cad0d19"
         }

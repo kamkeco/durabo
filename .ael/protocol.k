@@ -12,6 +12,18 @@ ael.Requirement("bounded_work") {
     statement = "Claims, wake checks and normal scrapes scale with served heads, active dimensions and explicit budgets. Recovery and retention make resumable progress without walking all history."
 }
 
+impl.Bind(ref.requirement("bounded_work")) {
+    verified_by = [
+        impl.file("bench/claims.py")
+        impl.file("bench/scale.py")
+        impl.file("bench/wake_sdk.py")
+        impl.file("bench/wake_cost.py")
+        impl.file("bench/compare/drain.py")
+        impl.file("bench/reference.py")
+        impl.file("e2e/tests/harness/benchmarks.e2e.ts")
+    ]
+}
+
 ael.Requirement("diagnose") {
     title = "Explain a stalled workflow"
     statement = "Operators can distinguish unavailable workers, stuck maintenance, retries, waits, limits and quarantines without payload access."
@@ -27,11 +39,14 @@ ael.Constraint("release") {
     statement = "Durabo retains ripresa, RIPRESA_*, ripresa_v1 and persisted encoding identifiers. The 1.0 surface covers SQL including E22, Python, CLI and observability. Application TypeScript, the web UI and E22 SDK wrappers are 1.1 work. The tested Node admin client already ships inside the CLI."
     category = "compatibility"
     scope = [ref.component("engine"), ref.component("cli"), ref.component("python"), ref.component("typescript")]
-    description = "1.x is additive. Keep public arguments, results, errors, replay semantics, state transitions and telemetry names stable. Preserve historical checksums. Recovery, upgrades and observability stay open under Apache-2.0."
+    description = "1.x is additive. Keep public arguments, results, errors, replay semantics, state transitions and telemetry names stable. Preserve historical checksums. Recovery, upgrades and observability stay open under Apache-2.0. Signing requires a passing reference run committed under the release engine's SQL hash. Release CI also checks fencing under faults."
 }
 
 impl.Bind(ref.constraint("release")) {
-    verified_by = [impl.file("e2e/tests/stable/inventory.e2e.ts")]
+    verified_by = [
+        impl.file("e2e/tests/stable/inventory.e2e.ts")
+        impl.file("e2e/tests/harness/workflows.e2e.ts")
+    ]
 }
 
 ael.Constraint("plain_postgres") {

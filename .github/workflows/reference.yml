@@ -1,0 +1,52 @@
+# Measure before tagging, review the artifact and commit the result for this SQL image.
+# A tag also repeats the measurements. The release gate only reads committed evidence.
+name: Reference benchmarks
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: reference-benchmarks
+  cancel-in-progress: false
+
+jobs:
+  reference:
+    runs-on: [self-hosted, reference]
+    timeout-minutes: 1440
+    env:
+      RIPRESA_BENCH_ENV: reference
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check out the pinned Absurd engine
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: earendil-works/absurd
+          ref: 3cfc64f10b0bef7ff159ec4e01a4ae76424c8d05
+          path: research/src/absurd
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
+      - run: uv sync --frozen --project sdk/python --python 3.13
+      - name: Run S9 on the local durable servers
+        id: measure
+        run: sdk/python/.venv/bin/python bench/reference.py --run
+      - name: Preserve the result even when a target was missed
+        if: ${{ !cancelled() && steps.measure.outputs.engine != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: reference-${{ steps.measure.outputs.engine }}
+          path: docs/performance/results/${{ steps.measure.outputs.engine }}.json
+          if-no-files-found: error
+      - name: Preserve the individual measurements and call traces
+        if: ${{ !cancelled() && steps.measure.outputs.raw != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: raw-${{ steps.measure.outputs.engine }}
+          path: ${{ steps.measure.outputs.raw }}
+          if-no-files-found: error

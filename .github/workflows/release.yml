@@ -442,8 +442,14 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          sparse-checkout: .github/scripts
+          sparse-checkout: |
+            .github/scripts
+            bench
+            sql/ripresa
+            docs/performance/results
           persist-credentials: false
+      - name: Require passing committed reference results for this engine
+        run: python3 bench/reference.py --check
       # Every artifact of the run, each in a directory of its own: the packages, the CLI's wheels,
       # and the images whose Dockerfiles exist.
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
