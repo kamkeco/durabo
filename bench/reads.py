@@ -1,11 +1,11 @@
 """Reads of finished tasks by id at 16 and 32 clients: the history layout's acceptance (E17, B6).
 
   uv run --project bench python bench/reads.py [--finished 200000] [--active 20000] [--clients 16,32]
-  RIPRESA_BENCH_SQL_DIR=<an older engine's sql/ripresa> uv run --project bench python bench/reads.py
+  DURABO_BENCH_SQL_DIR=<an older engine's sql/durabo> uv run --project bench python bench/reads.py
 
 This benchmark for .ael/history.k (tradeoff.bucket_width) measures L2 (finished tasks in
-ripresa.finished, partitioned by expiry bucket, at the install's partition cap) beside L1
-(main's last pre-layout engine, finished tasks left in ripresa.tasks) with RIPRESA_BENCH_SQL_DIR.
+durabo.finished, partitioned by expiry bucket, at the install's partition cap) beside L1
+(main's last pre-layout engine, finished tasks left in durabo.tasks) with DURABO_BENCH_SQL_DIR.
 It passes when lock-manager waits
 (LWLock:LockManager and Lock:* samples) stay under about 10% of active backend time at 16 and 32
 clients on 17 and 18, and reads of finished tasks aren't halved against L1 on 17.
@@ -13,7 +13,7 @@ clients on 17 and 18, and reads of finished tasks aren't halved against L1 on 17
 The database holds `finished` succeeded tasks (claimed and completed through the API, then moved
 by tick's bucket job where the engine has one) and `active` pending ones on another queue. Each
 shape runs pgbench -M prepared for `seconds` with `clients` clients, each transaction reading one
-random finished task through ripresa_v1.task(id), the public read; a sampler reads
+random finished task through durabo_v1.task(id), the public read; a sampler reads
 pg_stat_activity every 10 ms and counts the active pgbench backends' samples by wait event. Before
 that, one session counts the relation locks a read takes, and how many miss the fast path, on its
 first call (a custom plan) and after ten (the cached one).
@@ -36,11 +36,11 @@ from pathlib import Path
 from common import connect, enqueue_backlog, log, run_benchmark
 
 CAPS = json.dumps([{"task": "job", "version": 1}])
-APP = "ripresa-bench-reads"
+APP = "durabo-bench-reads"
 FINAL = "('succeeded', 'failed', 'cancelled')"
-READ = "select * from ripresa_v1.task(%s)"
+READ = "select * from durabo_v1.task(%s)"
 SCRIPT = """\\set n random(1, {count})
-select t.* from bench_reads.ids as i cross join lateral ripresa_v1.task(i.id) as t where i.n = :n;
+select t.* from bench_reads.ids as i cross join lateral durabo_v1.task(i.id) as t where i.n = :n;
 """
 LOCKS = """select count(*) filter (where locktype = 'relation')::int,
                   count(*) filter (where locktype = 'relation' and not fastpath)::int
@@ -48,9 +48,9 @@ LOCKS = """select count(*) filter (where locktype = 'relation')::int,
 
 
 def pgbench() -> str:
-    found = os.environ.get("RIPRESA_BENCH_PGBENCH") or shutil.which("pgbench")
+    found = os.environ.get("DURABO_BENCH_PGBENCH") or shutil.which("pgbench")
     if not found:
-        raise SystemExit("pgbench not found: put it on PATH or set RIPRESA_BENCH_PGBENCH")
+        raise SystemExit("pgbench not found: put it on PATH or set DURABO_BENCH_PGBENCH")
     return found
 
 
@@ -72,7 +72,7 @@ def finish_tasks(url: str, queue: str, n: int, conns: int = 4) -> float:
                     if left <= 0:
                         return
                     rows = conn.execute(
-                        "select task_id, epoch, lease_token from ripresa_v1.claim(%s, %s, %s::jsonb, %s, 3600000)",
+                        "select task_id, epoch, lease_token from durabo_v1.claim(%s, %s, %s::jsonb, %s, 3600000)",
                         (worker, queue, CAPS, min(left, 1000)),
                     ).fetchall()
                     # An empty claim answers one row without a task; others' claims may hold the rest.
@@ -85,9 +85,7 @@ def finish_tasks(url: str, queue: str, n: int, conns: int = 4) -> float:
                         continue
                     empty = 0
                     for task_id, epoch, token in rows:
-                        conn.execute(
-                            "select ripresa_v1.complete(%s, %s, %s, '{\"ok\": true}')", (task_id, epoch, token)
-                        )
+                        conn.execute("select durabo_v1.complete(%s, %s, %s, '{\"ok\": true}')", (task_id, epoch, token))
                     with guard:
                         done[0] += len(rows)
         except BaseException as error:  # noqa: BLE001 - re-raised in the caller's thread
@@ -107,20 +105,20 @@ def finish_tasks(url: str, queue: str, n: int, conns: int = 4) -> float:
 def settle(conn) -> dict:
     """Where the finished tasks are: with a history layout, tick until none is left in the live
     table (the bucket job moves them). Returns the counts by place and the finished table's partitions."""
-    layout = conn.execute("select to_regclass('ripresa.finished') is not null").fetchone()[0]
+    layout = conn.execute("select to_regclass('durabo.finished') is not null").fetchone()[0]
     ticks = 0
     if layout:
-        while conn.execute(f"select exists (select 1 from ripresa.tasks where state in {FINAL})").fetchone()[0]:
-            conn.execute("select ripresa_v1.tick(null, 1000)")
+        while conn.execute(f"select exists (select 1 from durabo.tasks where state in {FINAL})").fetchone()[0]:
+            conn.execute("select durabo_v1.tick(null, 1000)")
             ticks += 1
             if ticks > 2000:
-                raise RuntimeError("tick left finished tasks in ripresa.tasks after 2,000 ticks")
-    live = conn.execute(f"select count(*) from ripresa.tasks where state in {FINAL}").fetchone()[0]
+                raise RuntimeError("tick left finished tasks in durabo.tasks after 2,000 ticks")
+    live = conn.execute(f"select count(*) from durabo.tasks where state in {FINAL}").fetchone()[0]
     where = {"live_finished": live, "ticks": ticks, "layout": "L2" if layout else "L1"}
     if layout:
-        where["moved"] = conn.execute("select count(*) from ripresa.finished").fetchone()[0]
+        where["moved"] = conn.execute("select count(*) from durabo.finished").fetchone()[0]
         where["partitions"] = conn.execute(
-            "select count(*) from pg_inherits where inhparent = 'ripresa.finished'::regclass"
+            "select count(*) from pg_inherits where inhparent = 'durabo.finished'::regclass"
         ).fetchone()[0]
     return where
 
@@ -141,7 +139,7 @@ def read_locks(url: str, task_id) -> dict:
 
 
 def sample_waits(url: str, database: str, stop: threading.Event, counts: dict) -> None:
-    with connect(url, application_name="ripresa-bench-sampler") as conn:
+    with connect(url, application_name="durabo-bench-sampler") as conn:
         while not stop.is_set():
             for event_type, event in conn.execute(
                 """select wait_event_type, wait_event from pg_stat_activity
@@ -198,8 +196,8 @@ def run_pgbench(url: str, script: Path, clients: int, seconds: int) -> dict:
 def body(run, url: str, args) -> None:
     database = url.rsplit("/", 1)[1]
     with connect(url) as conn:
-        conn.execute("select ripresa_v1.put_queue('reads', '{}')")
-        conn.execute("select ripresa_v1.put_queue('active', '{}')")
+        conn.execute("select durabo_v1.put_queue('reads', '{}')")
+        conn.execute("select durabo_v1.put_queue('active', '{}')")
         run.data["params"]["max_locks_per_transaction"] = conn.execute("show max_locks_per_transaction").fetchone()[0]
     built = enqueue_backlog(url, "reads", args.finished)
     log(f"enqueued {args.finished} tasks in {built:.1f} s")
@@ -209,7 +207,7 @@ def body(run, url: str, args) -> None:
         where = settle(conn)
         conn.execute("create schema bench_reads")
         conn.execute("create table bench_reads.ids (n int primary key, id uuid not null)")
-        source = "ripresa.finished" if where["layout"] == "L2" else "ripresa.tasks"
+        source = "durabo.finished" if where["layout"] == "L2" else "durabo.tasks"
         conn.execute(
             f"""insert into bench_reads.ids select row_number() over (order by random())::int, t.id
                   from {source} as t where t.queue = 'reads' and t.state in {FINAL}"""

@@ -31,7 +31,7 @@ function endedAtDeadline(a: ManagedProcess, status: ExitStatus, id: string, epoc
     return;
   }
   expect(status.code, a.output()).toBe(EXIT_STUCK_HANDLER);
-  const critical = /CRITICAL ripresa\.worker: task (\S+) \(epoch (\d+)\): user code of this attempt is still running (.+?) \(/.exec(a.output());
+  const critical = /CRITICAL durabo\.worker: task (\S+) \(epoch (\d+)\): user code of this attempt is still running (.+?) \(/.exec(a.output());
   if (critical !== null) expect(critical.slice(1, 4)).toEqual([id, String(epoch), 'at its local lease deadline']);
 }
 
@@ -47,7 +47,7 @@ test.describe('python sdk: tracked work', () => {
     const summary = await fxSummary(fx, id);
     expect(Object.keys(summary).sort()).toEqual(['after/done@2', expect.stringMatching(/^late\/aborted while (scheduled|ready|running)@1$/)]);
     const late = (await taskEffects(fx, id)).find((e) => e.effect === `${id}/late`);
-    const sleep = await db.one<{ created_at: Date }>("select created_at from ripresa_test.checkpoints where task_id = $1 and kind = 'sleep'", [id]);
+    const sleep = await db.one<{ created_at: Date }>("select created_at from durabo_test.checkpoints where task_id = $1 and kind = 'sleep'", [id]);
     expect(late?.at.getTime()).toBeGreaterThanOrEqual(sleep.created_at.getTime());
     expect(await taskRow(db, id)).toMatchObject({ result: 2, failures: 0 });
   });
@@ -59,7 +59,7 @@ test.describe('python sdk: tracked work', () => {
       await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('succeeded');
       expect(await fxSummary(fx, id)).toEqual({ 'late/aborted while running@1': 1 });
       const late = await waitForEffect(fx, id, 'late', { phase: 'aborted while running' });
-      const row = await db.one<{ finished_at: Date }>('select finished_at from ripresa_test.tasks where id = $1', [id]);
+      const row = await db.one<{ finished_at: Date }>('select finished_at from durabo_test.tasks where id = $1', [id]);
       expect(late.at.getTime()).toBeLessThanOrEqual(row.finished_at.getTime());
       expect(await taskRow(db, id)).toMatchObject({ result: 'done', epoch: '1' });
     });
@@ -74,7 +74,7 @@ test.describe('python sdk: tracked work', () => {
     // handler survived, was checkpointed before the sleep, and epoch 2 replayed it.
     expect(await fxSummary(fx, id)).toEqual({ 'bg/done@1': 1 });
     const rows = await db.query<{ seq: number; name: string; value: unknown }>(
-      'select seq, name, value from ripresa_v1.checkpoints($1) order by seq',
+      'select seq, name, value from durabo_v1.checkpoints($1) order by seq',
       [id],
     );
     expect(rows.map((r) => `${r.seq} ${r.name}`)).toEqual(['0 bg', '1 sleep']);
@@ -89,11 +89,11 @@ test.describe('python sdk: tracked work', () => {
       await db.query(
         "create function public.slow_checkpoint() returns trigger language plpgsql as $$ begin if new.name = 'slow_checkpoint' then perform pg_sleep(1); end if; return new; end $$",
       );
-      await db.query('create trigger slow_checkpoint before insert on ripresa.checkpoints for each row execute function public.slow_checkpoint()');
+      await db.query('create trigger slow_checkpoint before insert on durabo.checkpoints for each row execute function public.slow_checkpoint()');
       await python.worker(WORKER);
       const id = await enqueue(db, 'work', 'step_returns_as_attempt_ends', { end });
       await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('succeeded');
-      const rows = await db.query<{ seq: number; name: string }>('select seq, name from ripresa_v1.checkpoints($1) order by seq', [id]);
+      const rows = await db.query<{ seq: number; name: string }>('select seq, name from durabo_v1.checkpoints($1) order by seq', [id]);
       expect(rows.map((r) => `${r.seq} ${r.name}`)).toEqual(end === 'complete' ? ['0 slow_checkpoint'] : ['0 slow_checkpoint', '1 sleep']);
       expect(await taskRow(db, id)).toMatchObject({ result: end === 'complete' ? 1 : 2 });
       // The step's effect ran once, never again on replay; the step after it never ran: aborted by
@@ -190,7 +190,7 @@ test.describe('python sdk: the lease keeper', () => {
     await enqueue(db, 'work', 'pause', { secs: 30 });
     const status = await a.waitForExit({ timeoutMs: 20_000 });
     expect(status.code).toBe(71);
-    expect(a.output()).toMatch(/the lease keeper's ripresa-renewer thread failed \(RuntimeError: hostile log handler: lease renewal connected\); ending the process \(exit status 71\)/);
+    expect(a.output()).toMatch(/the lease keeper's durabo-renewer thread failed \(RuntimeError: hostile log handler: lease renewal connected\); ending the process \(exit status 71\)/);
   });
 
   test('C code holding the GIL past the local deadline: faulthandler ends the process with status 1 and a traceback', { timeout: 60_000 }, async ({ db, fx, python }) => {
@@ -246,11 +246,11 @@ test.describe('python sdk: the lease keeper', () => {
     expect(out).not.toMatch(/STILL ALIVE/);
     expect(out).not.toMatch(/Timeout \(/);
     expect(run.code).toBe(EXIT_STUCK_HANDLER);
-    expect(out).toMatch(/CRITICAL ripresa\.worker: task \S+ \(epoch 1\): user code of this attempt is still running 1 s after the engine let go of its attempt \(it suspended\)/);
+    expect(out).toMatch(/CRITICAL durabo\.worker: task \S+ \(epoch 1\): user code of this attempt is still running 1 s after the engine let go of its attempt \(it suspended\)/);
   });
 
   test("an arming the watchdog computed before the handler started can't cancel the backstop: the process ends before the lease expires, and nothing of it acts after another worker's takeover", { timeout: 90_000 }, async ({ db, fx, python }) => {
-    const a = await python.spawn('backstop.py', ['worker', '4'], { name: 'worker-a', ready: /ripresa\.worker: worker \S+ started/ });
+    const a = await python.spawn('backstop.py', ['worker', '4'], { name: 'worker-a', ready: /durabo\.worker: worker \S+ started/ });
     const exit = a.exited.then((status) => ({ status, at: Date.now() }));
     const id = await enqueue(db, 'work', 'gil_takeover', { hold: 7 });
     await waitForEffect(fx, id, 'gil', { phase: 'start', attempt: 1 });
@@ -262,7 +262,7 @@ test.describe('python sdk: the lease keeper', () => {
     const until = Date.now() + 12_000;
     while (a.running && Date.now() < until) {
       const rows = await db.query<{ expires_at: Date; epoch: string }>(
-        'select l.expires_at, t.epoch from ripresa.leases l join ripresa.tasks t on t.id = l.task_id where l.task_id = $1',
+        'select l.expires_at, t.epoch from durabo.leases l join durabo.tasks t on t.id = l.task_id where l.task_id = $1',
         [id],
       );
       const row = rows[0];
@@ -295,8 +295,8 @@ test.describe('python sdk: the lease keeper', () => {
     // the local deadline, logging or not.
     const blocker = await db.session();
     await blocker.query('begin');
-    await blocker.query('select 1 from ripresa.tasks where id = $1 for update', [id]);
-    const { rows } = await blocker.query<{ expires_at: Date }>('select expires_at from ripresa.leases where task_id = $1', [id]);
+    await blocker.query('select 1 from durabo.tasks where id = $1 for update', [id]);
+    const { rows } = await blocker.query<{ expires_at: Date }>('select expires_at from durabo.leases where task_id = $1', [id]);
     const status = await a.waitForExit({ timeoutMs: 10_000 });
     const exitedAt = Date.now();
     await blocker.query('rollback');
@@ -360,7 +360,7 @@ test.describe('python sdk: user callbacks', () => {
     try {
       await blocker.query('begin');
       // Not FOR UPDATE: renewals, which take a key-share lock on the row, go on while the handler runs.
-      await blocker.query('select 1 from ripresa.tasks where id = $1 for no key update', [id]);
+      await blocker.query('select 1 from durabo.tasks where id = $1 for no key update', [id]);
       await db.query('insert into public.work_signal values ($1)', [id]);
       await a.waitForLine(new RegExp(`slow log handler: blocking 30 s on a record of _fetch_timed`), { timeoutMs: 30_000 });
       endedAtDeadline(a, await a.waitForExit({ timeoutMs: 20_000 }), id, 1);
@@ -401,7 +401,7 @@ test.describe('python sdk: payload decoding', () => {
     // Renewals now block on the task's row, as on a partitioned network.
     const blocker = await db.session();
     await blocker.query('begin');
-    await blocker.query('select 1 from ripresa.tasks where id = $1 for update', [id]);
+    await blocker.query('select 1 from durabo.tasks where id = $1 for update', [id]);
     const status = await a.waitForExit({ timeoutMs: 15_000 });
     await blocker.query('rollback');
     expect(status.code).toBe(EXIT_STUCK_HANDLER);
@@ -418,7 +418,7 @@ test.describe('python sdk: payload decoding', () => {
       // Renewals now block on the task's row, as on a partitioned network.
       const blocker = await db.session();
       await blocker.query('begin');
-      await blocker.query('select 1 from ripresa.tasks where id = $1 for update', [id]);
+      await blocker.query('select 1 from durabo.tasks where id = $1 for update', [id]);
       const status = await a.waitForExit({ timeoutMs: 15_000 });
       await blocker.query('rollback');
       expect(status.code).toBe(EXIT_STUCK_HANDLER);

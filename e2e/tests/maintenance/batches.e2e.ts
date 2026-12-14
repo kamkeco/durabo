@@ -13,7 +13,7 @@ async function enqueueDue(e: Engine, n: number): Promise<string[]> {
   const ids: string[] = [];
   for (let from = 0; from < n; from += 1000) {
     const rows = await e.query<{ task_id: string }>(
-      `select task_id from ripresa_v1.enqueue_many((
+      `select task_id from durabo_v1.enqueue_many((
          select jsonb_agg(jsonb_build_object('queue', 'q', 'task', 'job', 'payload', i,
                                              'options', jsonb_build_object('delay_ms', 1000)) order by i)
          from generate_series($1::int, $2::int) as i)) order by idx`,
@@ -51,8 +51,8 @@ test.describe('tick batches', () => {
     // it is sure of left over (running has nothing to do). 16 batches of 500 since E17's history
     // and bucket jobs joined the list, so the 10,000 rows take two ticks, each batch one scope.
     const { share } = await e.one<{ share: number }>(
-      `select ripresa.tick_max_subxacts()
-                - ripresa.tick_min_share() * (cardinality(ripresa.tick_jobs()) - array_position(ripresa.tick_jobs(), 'promote')) as share`,
+      `select durabo.tick_max_subxacts()
+                - durabo.tick_min_share() * (cardinality(durabo.tick_jobs()) - array_position(durabo.tick_jobs(), 'promote')) as share`,
     );
     let done = 0;
     for (let call = 1; done < 10_000; call++) {
@@ -80,7 +80,7 @@ test.describe('tick batches', () => {
       if (cache !== null) expect(cache).toEqual({ subxact_count: scopes, subxact_overflowed: false });
       done += batches * 500;
     }
-    const { ready } = await e.one<{ ready: string }>("select count(*) as ready from ripresa.tasks where state = 'ready'");
+    const { ready } = await e.one<{ ready: string }>("select count(*) as ready from durabo.tasks where state = 'ready'");
     expect(ready).toBe('10000');
   });
 
@@ -119,7 +119,7 @@ test.describe('tick batches', () => {
           end if;
           return null;
         end $$`);
-      await e.query(`create trigger slices after update on ripresa.tasks referencing new table as changed
+      await e.query(`create trigger slices after update on durabo.tasks referencing new table as changed
                      for each statement execute function public.slices()`);
       const slices: string[][] = [];
       e.client.on('notice', (n) => {
@@ -135,7 +135,7 @@ test.describe('tick batches', () => {
         slices.length = 0;
         await e.query('begin');
         const { r } = await e.one<{ r: { subxacts: number; promoted: number; quarantined: number; errors: number; split: number; more: boolean } }>(
-          `select ripresa.tick_promote(ripresa.now(), clock_timestamp() + interval '1 minute', ${budget}) as r`,
+          `select durabo.tick_promote(durabo.now(), clock_timestamp() + interval '1 minute', ${budget}) as r`,
         );
         const cache = await subxactCache(e.client);
         await e.query('commit');
@@ -174,7 +174,7 @@ test.describe('tick batches', () => {
         if (left !== null) {
           // The stop deferred it as 'suspect'; the rows beside it in the batch weren't deferred.
           const { suspect } = await e.one<{ suspect: string[] }>(
-            "select coalesce(array_agg(d.task_id::text order by d.task_id), '{}') as suspect from ripresa.tick_deferrals as d where d.job = 1 and d.reason = 'suspect'",
+            "select coalesce(array_agg(d.task_id::text order by d.task_id), '{}') as suspect from durabo.tick_deferrals as d where d.job = 1 and d.reason = 'suspect'",
           );
           expect({ call: sums.calls, deferred: [...left].every((x) => suspect.includes(x)), bad: suspect.includes(bad) }).toEqual({
             call: sums.calls,
@@ -195,7 +195,7 @@ test.describe('tick batches', () => {
         state: 'quarantined',
         error: { type: 'maintenance_error', job: 'promote', message: 'injected fault', sqlstate: 'P0001' },
       });
-      const { ready } = await e.one<{ ready: string }>("select count(*) as ready from ripresa.tasks where state = 'ready'");
+      const { ready } = await e.one<{ ready: string }>("select count(*) as ready from durabo.tasks where state = 'ready'");
       expect(ready).toBe('9999');
     });
   }

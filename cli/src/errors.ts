@@ -2,7 +2,7 @@
 // top-level handler (main.ts) turns any error into one of these, so no stack trace ever reaches
 // the user.
 
-import { isConnectionError, ProtocolMismatchError, sqlstate, ValueProfileError } from 'ripresa/admin';
+import { isConnectionError, ProtocolMismatchError, sqlstate, ValueProfileError } from 'durabo/admin';
 
 import { passFileTrouble } from './pgpass.ts';
 
@@ -15,9 +15,9 @@ export const EXIT = {
   usage: 2,
   /** PostgreSQL can't be reached or used: refused, unknown host, authentication, timeout. */
   connection: 3,
-  /** The database has no Ripresa engine, a partial one, or one of another protocol. */
+  /** The database has no Durabo engine, a partial one, or one of another protocol. */
   schema: 4,
-  /** The connecting role may not do this (SQLSTATE 42501): its Ripresa role mapping. */
+  /** The connecting role may not do this (SQLSTATE 42501): its Durabo role mapping. */
   permission: 5,
   /** The task or schedule doesn't exist. */
   notFound: 6,
@@ -63,7 +63,7 @@ export class CliError extends Error {
   }
 }
 
-export function usage(message: string, fix = 'run `ripresa help` for the commands and their flags'): CliError {
+export function usage(message: string, fix = 'run `durabo help` for the commands and their flags'): CliError {
   return new CliError('usage', message, fix);
 }
 
@@ -71,7 +71,7 @@ export function usage(message: string, fix = 'run `ripresa help` for the command
 export interface Target {
   readonly description: string;
   readonly role: string;
-  /** Where the settings came from: --url, RIPRESA_URL, PG* variables or the defaults. */
+  /** Where the settings came from: --url, DURABO_URL, PG* variables or the defaults. */
   readonly source: string;
 }
 
@@ -111,8 +111,8 @@ function networkCode(err: unknown): string | undefined {
 }
 
 const GRANT_FIX = (role: string) =>
-  `map the role to a Ripresa role, as the engine's owner: select * from ripresa_v1.configure_grants('{"observer": ["${role}"]}') ` +
-  `for reads, or "administrator" to cancel, resume and pause too; \`ripresa doctor\` lists what the role holds`;
+  `map the role to a Durabo role, as the engine's owner: select * from durabo_v1.configure_grants('{"observer": ["${role}"]}') ` +
+  `for reads, or "administrator" to cancel, resume and pause too; \`durabo doctor\` lists what the role holds`;
 
 /** When an error happened: while connecting, or during a command on a connection already made. */
 export type Phase = 'connect' | 'command';
@@ -130,11 +130,11 @@ export function toCliError(err: unknown, target?: Target, phase?: Phase): CliErr
       'check the options parameter of the URL (options=-c name=value) and PGOPTIONS: each must name a setting PostgreSQL knows, with a value it accepts');
   }
   if (err instanceof ProtocolMismatchError || state === 'RP002') {
-    return new CliError('schema', `incompatible Ripresa engine${where}: ${text}`, 'use a CLI of the same release as the engine; `ripresa doctor` shows both versions');
+    return new CliError('schema', `incompatible Durabo engine${where}: ${text}`, 'use a CLI of the same release as the engine; `durabo doctor` shows both versions');
   }
-  if (state === '3F000' || (state === '42883' && /ripresa(_v1)?\./.test(text))) {
-    return new CliError('schema', `no usable Ripresa engine${where}: ${text}`,
-      'install the engine with `ripresa migrate` (see what it would do with --dry-run); `ripresa doctor` checks the install');
+  if (state === '3F000' || (state === '42883' && /durabo(_v1)?\./.test(text))) {
+    return new CliError('schema', `no usable Durabo engine${where}: ${text}`,
+      'install the engine with `durabo migrate` (see what it would do with --dry-run); `durabo doctor` checks the install');
   }
   if (state === '42501') {
     return new CliError('permission', `permission denied${where}: ${text}`, GRANT_FIX(target?.role ?? '<role>'));
@@ -142,13 +142,13 @@ export function toCliError(err: unknown, target?: Target, phase?: Phase): CliErr
   if (state === '28P01' || /password authentication failed|SASL|client password must be a string/i.test(text)) {
     const file = passFileTrouble();
     return new CliError('connection', `authentication failed${where} for role ${target?.role ?? '?'}: ${text}`,
-      `check the user and password in --url or RIPRESA_URL, or PGUSER, PGPASSWORD and ~/.pgpass${file === undefined ? '' : `; the ${file.problem}: ${file.fix}`}`);
+      `check the user and password in --url or DURABO_URL, or PGUSER, PGPASSWORD and ~/.pgpass${file === undefined ? '' : `; the ${file.problem}: ${file.fix}`}`);
   }
   if (state === '28000') {
     return new CliError('connection', `PostgreSQL refused the role${where}: ${text}`, 'check the user name, and that pg_hba.conf lets it connect from this host');
   }
   if (state === '3D000') {
-    return new CliError('connection', `no such database${where}: ${text}`, 'check the database name in --url, RIPRESA_URL or PGDATABASE');
+    return new CliError('connection', `no such database${where}: ${text}`, 'check the database name in --url, DURABO_URL or PGDATABASE');
   }
   if (state === '57014') {
     return new CliError('connection', `PostgreSQL cancelled the statement${where}: ${text}`,
@@ -163,7 +163,7 @@ export function toCliError(err: unknown, target?: Target, phase?: Phase): CliErr
   // A queue's max_outstanding refused a new task (contract, "Flow control (E09)"): tasks rerun's.
   if (state === 'RP001') {
     return new CliError('refused', `the queue refused the new task${where}: ${text}`,
-      'the queue holds as many outstanding tasks as its max_outstanding allows: run the command again once some finish, or raise the limit (ripresa queues set <queue> max_outstanding=<n>)');
+      'the queue holds as many outstanding tasks as its max_outstanding allows: run the command again once some finish, or raise the limit (durabo queues set <queue> max_outstanding=<n>)');
   }
   if (state !== undefined && /^(08|53|57P0)/.test(state)) {
     return new CliError('connection', `PostgreSQL${where} is unavailable: ${text}`, 'check the server, then run the command again');
@@ -174,16 +174,16 @@ export function toCliError(err: unknown, target?: Target, phase?: Phase): CliErr
   if (networkCode(err) !== undefined || isConnectionError(err)) {
     if (phase === 'command') {
       return new CliError('connection', `lost the connection to PostgreSQL${where} during the command: ${text}`,
-        'check the server and the network in between (a proxy, pooler or firewall may cut connections), then run the command again; an action in flight may have taken effect, which `ripresa tasks show` or `schedules show` tells');
+        'check the server and the network in between (a proxy, pooler or firewall may cut connections), then run the command again; an action in flight may have taken effect, which `durabo tasks show` or `schedules show` tells');
     }
     const source = target === undefined ? '' : ` (settings from ${target.source})`;
     return new CliError('connection', `cannot connect to PostgreSQL${where}${source}: ${text}`,
-      'check that PostgreSQL runs there, then pass --url or set RIPRESA_URL (or PGHOST, PGPORT, PGDATABASE, PGUSER)');
+      'check that PostgreSQL runs there, then pass --url or set DURABO_URL (or PGHOST, PGPORT, PGDATABASE, PGUSER)');
   }
   if (state !== undefined) {
     return new CliError('internal', `PostgreSQL reported an error${where} (SQLSTATE ${state}): ${text}`,
-      'this is unexpected: report it with the command you ran and `ripresa version`');
+      'this is unexpected: report it with the command you ran and `durabo version`');
   }
   const name = err instanceof Error ? err.name : typeof err;
-  return new CliError('internal', `unexpected ${name}: ${text}`, 'this is a bug in the CLI: report it with the command you ran and `ripresa version`');
+  return new CliError('internal', `unexpected ${name}: ${text}`, 'this is a bug in the CLI: report it with the command you ran and `durabo version`');
 }

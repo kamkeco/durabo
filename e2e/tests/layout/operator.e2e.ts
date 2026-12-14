@@ -11,7 +11,7 @@ import { buckets, place } from './helpers.ts';
 type Page = { tasks: Array<{ task_id: string; state: string }>; next: unknown; capped: boolean };
 
 async function list(e: Engine, args: { queue?: string; state?: string; limit: number }, after: unknown = null): Promise<Page> {
-  return (await e.one<{ p: Page }>('select ripresa_v1.list_tasks($1, $2, null, $3::jsonb, $4) as p',
+  return (await e.one<{ p: Page }>('select durabo_v1.list_tasks($1, $2, null, $3::jsonb, $4) as p',
     [args.queue ?? null, args.state ?? null, after === null ? null : JSON.stringify(after), args.limit])).p;
 }
 
@@ -71,7 +71,7 @@ test.describe('operator reads over both places', () => {
       expect(await e.complete(await e.claimOne('q', { caps: CAPS }), {})).toBe('ok');
       ok.push(id);
       const c = await e.enqueue('r', 'job', {});
-      await e.query('select ripresa_v1.cancel($1)', [c]);
+      await e.query('select durabo_v1.cancel($1)', [c]);
       cancelled.push(c);
     }
     await e.enqueue('q', 'job', {});
@@ -88,9 +88,9 @@ test.describe('operator reads over both places', () => {
     const refused = await list(e, { state: 'scheduled', limit: 1 }, { ...(first.next as object), state: 'scheduled' }).then(() => 'accepted', (err: Error) => err.message);
     expect(refused).toMatch(/must be the cursor of a page of this listing/);
 
-    const counts = Object.fromEntries((await e.query<{ state: string; count: number; capped: boolean }>('select * from ripresa_v1.task_counts(null, 100)')).map((c) => [c.state, `${c.count}${c.capped ? '+' : ''}`]));
+    const counts = Object.fromEntries((await e.query<{ state: string; count: number; capped: boolean }>('select * from durabo_v1.task_counts(null, 100)')).map((c) => [c.state, `${c.count}${c.capped ? '+' : ''}`]));
     expect(counts).toMatchObject({ finished: '6', failed: '0', cancelled: '3', ready: '1' });
-    const inQ = Object.fromEntries((await e.query<{ state: string; count: number; capped: boolean }>("select * from ripresa_v1.task_counts('q', 100)")).map((c) => [c.state, `${c.count}${c.capped ? '+' : ''}`]));
+    const inQ = Object.fromEntries((await e.query<{ state: string; count: number; capped: boolean }>("select * from durabo_v1.task_counts('q', 100)")).map((c) => [c.state, `${c.count}${c.capped ? '+' : ''}`]));
     expect(inQ).toMatchObject({ finished: '3', cancelled: '0', ready: '1' });
   });
 
@@ -104,24 +104,24 @@ test.describe('operator reads over both places', () => {
     expect(await e.complete(await e.claimOne('q', { caps: CAPS }), {})).toBe('ok');
     expect((await place(e, id)).place).toBe('bucket');
     const oldest = async () => Object.fromEntries((await e.one<{ p: { queues: Array<{ queue: string; oldest_finished_at: string | null }> } }>(
-      'select ripresa_v1.list_queues(null, 100, 1000) as p')).p.queues.map((q) => [q.queue, q.oldest_finished_at]));
+      'select durabo_v1.list_queues(null, 100, 1000) as p')).p.queues.map((q) => [q.queue, q.oldest_finished_at]));
     // The oldest bucket neither retiring nor gone, less q's retention: no later than the task finished.
     const { want, finished } = await e.one<{ want: string; finished: Date }>(
-      `select ripresa.iso(ripresa.add_ms(b.lo, -q.retention_ms)) as want, f.finished_at as finished
-       from ripresa.history_buckets as b, ripresa.queues as q, ripresa.finished as f
+      `select durabo.iso(durabo.add_ms(b.lo, -q.retention_ms)) as want, f.finished_at as finished
+       from durabo.history_buckets as b, durabo.queues as q, durabo.finished as f
        where b.state in ('open', 'closing', 'sealed') and q.name = 'q' and f.id = $1 order by b.lo limit 1`, [id]);
     const before = await oldest();
     expect(before).toEqual({ q: want, r: null });
     expect(new Date(want).getTime()).toBeLessThanOrEqual(finished.getTime());
     // The oldest held bucket retiring: the next one's start.
-    await e.query(`update ripresa.history_buckets set state = 'retiring' where id = (
-                     select id from ripresa.history_buckets where state = 'open' order by lo limit 1)`);
-    const next = (await e.one<{ w: string }>(`select ripresa.iso(ripresa.add_ms(b.lo, -q.retention_ms)) as w
-                     from ripresa.history_buckets as b, ripresa.queues as q
+    await e.query(`update durabo.history_buckets set state = 'retiring' where id = (
+                     select id from durabo.history_buckets where state = 'open' order by lo limit 1)`);
+    const next = (await e.one<{ w: string }>(`select durabo.iso(durabo.add_ms(b.lo, -q.retention_ms)) as w
+                     from durabo.history_buckets as b, durabo.queues as q
                      where b.state = 'open' and q.name = 'q' order by b.lo limit 1`)).w;
     expect((await oldest()).q).toBe(next);
     expect(next > want).toBe(true);
-    await e.query("update ripresa.history_buckets set state = 'open' where state = 'retiring'");
+    await e.query("update durabo.history_buckets set state = 'open' where state = 'retiring'");
   });
 
   test('task_detail and find_tasks_by_key read a moved task: its attempts, checkpoints and deleting from its finished row', async ({ db }) => {
@@ -130,17 +130,17 @@ test.describe('operator reads over both places', () => {
     await e.putQueue('q', {});
     const id = await e.enqueue('q', 'job', {}, { idempotency_key: 'k' });
     const lease = await e.claimOne('q', { caps: CAPS });
-    await e.query(`insert into ripresa.checkpoints (task_id, seq, kind, name, value, epoch, created_at)
-                   select $1, g, 'step', 's', '{"outcome": "value", "value": 1}', $2, ripresa.now() from generate_series(0, 2) as g`, [id, lease.epoch]);
+    await e.query(`insert into durabo.checkpoints (task_id, seq, kind, name, value, epoch, created_at)
+                   select $1, g, 'step', 's', '{"outcome": "value", "value": 1}', $2, durabo.now() from generate_series(0, 2) as g`, [id, lease.epoch]);
     expect(await e.complete(lease, { r: 1 })).toBe('ok');
     expect((await place(e, id)).place).toBe('bucket');
-    const detail = (await e.one<{ d: Record<string, unknown> }>('select ripresa_v1.task_detail($1) as d', [id])).d;
+    const detail = (await e.one<{ d: Record<string, unknown> }>('select durabo_v1.task_detail($1) as d', [id])).d;
     expect(detail).toMatchObject({ task_id: id, state: 'succeeded', deleting: false, result: { r: 1 }, checkpoints: { count: 3, capped: false } });
     expect((detail.attempts as Array<{ outcome: string }>).map((a) => a.outcome)).toEqual(['succeeded']);
-    await e.query('update ripresa.finished set deleting = true where id = $1', [id]);
-    expect((await e.one<{ d: { deleting: boolean } }>('select ripresa_v1.task_detail($1) as d', [id])).d.deleting).toBe(true);
-    expect(await e.one('select ripresa_v1.task_detail(gen_random_uuid()) as d')).toEqual({ d: null });
-    const found = (await e.one<{ f: { tasks: Array<{ task: { state: string } | null }> } }>("select ripresa_v1.find_tasks_by_key('k', 'q', null) as f")).f;
+    await e.query('update durabo.finished set deleting = true where id = $1', [id]);
+    expect((await e.one<{ d: { deleting: boolean } }>('select durabo_v1.task_detail($1) as d', [id])).d.deleting).toBe(true);
+    expect(await e.one('select durabo_v1.task_detail(gen_random_uuid()) as d')).toEqual({ d: null });
+    const found = (await e.one<{ f: { tasks: Array<{ task: { state: string } | null }> } }>("select durabo_v1.find_tasks_by_key('k', 'q', null) as f")).f;
     expect(found.tasks.map((t) => t.task?.state)).toEqual(['succeeded']);
   });
 
@@ -151,13 +151,13 @@ test.describe('operator reads over both places', () => {
     const id = await e.enqueue('q', 'job', {});
     const lease = await e.claimOne('q', { caps: CAPS });
     // 25 patches at seqs -1 to -25, taken in the order p1, p2, ..., and 2 checkpoints of the run's own.
-    await e.query(`insert into ripresa.checkpoints (task_id, seq, kind, name, value, epoch, created_at)
-                   select $1::uuid, -g, 'patch', 'p' || g, jsonb_build_object('seq', g), $2::bigint, ripresa.now() from generate_series(1, 25) as g
-                   union all select $1::uuid, g, 'step', 's', '{"outcome": "value", "value": 1}'::jsonb, $2::bigint, ripresa.now() from generate_series(0, 1) as g`, [id, lease.epoch]);
+    await e.query(`insert into durabo.checkpoints (task_id, seq, kind, name, value, epoch, created_at)
+                   select $1::uuid, -g, 'patch', 'p' || g, jsonb_build_object('seq', g), $2::bigint, durabo.now() from generate_series(1, 25) as g
+                   union all select $1::uuid, g, 'step', 's', '{"outcome": "value", "value": 1}'::jsonb, $2::bigint, durabo.now() from generate_series(0, 1) as g`, [id, lease.epoch]);
     expect(await e.complete(lease, { r: 1 })).toBe('ok');
     expect(await place(e, id)).toMatchObject({ place: 'bucket', pending: false });
-    expect(await e.one('select count(*)::int as n from ripresa.checkpoints where task_id = $1', [id])).toEqual({ n: 0 });
-    const detail = (await e.one<{ d: { patches: unknown; checkpoints: unknown } }>('select ripresa_v1.task_detail($1) as d', [id])).d;
+    expect(await e.one('select count(*)::int as n from durabo.checkpoints where task_id = $1', [id])).toEqual({ n: 0 });
+    const detail = (await e.one<{ d: { patches: unknown; checkpoints: unknown } }>('select durabo_v1.task_detail($1) as d', [id])).d;
     expect(detail.patches).toEqual({ names: Array.from({ length: 20 }, (_, i) => `p${i + 1}`), count: 25 });
     expect(detail.checkpoints).toEqual({ count: 27, capped: false });
   });

@@ -1,7 +1,7 @@
 // Static checks on the engine's SQL (E20), run by scripts/check-sql.sh; docs/security/threat-model.md
 // explains why each rule exists.
 //
-// Every function in ripresa and ripresa_v1, and every statement of the install files, is read with
+// Every function in durabo and durabo_v1, and every statement of the install files, is read with
 // PostgreSQL's own parser: libpg-query, the server's grammar, lexer and PL/pgSQL compiler built to
 // WASM (a dev dependency of e2e/). Nothing is tokenized by hand, so quoting, comments, dollar quotes
 // and SQL-standard bodies read exactly as the server reads them. A body or statement the checker
@@ -9,13 +9,13 @@
 //
 //   dynamic-sql  Nothing runs SQL text built at run time, or calls what could: an allow-list,
 //                not a deny-list. Every function, procedure and operator, in any statement,
-//                clause, default, check, view, index or trigger and at any depth, is Ripresa's
-//                own (written with its schema, ripresa or ripresa_v1) or a pg_catalog function or
+//                clause, default, check, view, index or trigger and at any depth, is Durabo's
+//                own (written with its schema, durabo or durabo_v1) or a pg_catalog function or
 //                operator on the list in scripts/check-sql.allow, each with its reason. Anything
 //                else fails, and the list can't hold an evaluator (NEVER: query_to_xml and its
 //                kin, ts_stat, xpath, the cursor and dblink families). set_config and
 //                current_setting take only a literal setting name, set_config never search_path;
-//                a type or relation named with its schema is pg_catalog's or Ripresa's. Every dynamic command (EXECUTE, FOR ... IN
+//                a type or relation named with its schema is pg_catalog's or Durabo's. Every dynamic command (EXECUTE, FOR ... IN
 //                EXECUTE, RETURN QUERY EXECUTE, OPEN ... FOR EXECUTE) is one bare string literal,
 //                with no FROM, WHERE or other clause around it, values passed with USING, and the
 //                SQL inside the literal is checked like any other. The functions in ALLOW are the
@@ -28,34 +28,34 @@
 //                stands (EXECUTABLE, TOP_LEVEL):
 //                above all a function or procedure created inside executable code, whose body
 //                nothing would read. Functions are created only at the top level of an install
-//                file, in ripresa or ripresa_v1, where the checker reads each body as written (so
+//                file, in durabo or durabo_v1, where the checker reads each body as written (so
 //                one a later file replaces is read too) and again as installed; nothing drops,
 //                renames or moves one.
-//   definer      Every ripresa_v1 function is SECURITY DEFINER with
-//                search_path = pg_catalog, ripresa, pg_temp; no ripresa function is.
+//   definer      Every durabo_v1 function is SECURITY DEFINER with
+//                search_path = pg_catalog, durabo, pg_temp; no durabo function is.
 //   public       PUBLIC holds no privilege on the schemas or anything in them, types included.
 //                (The owner's default privileges are the deployment's: the install doesn't
 //                change them unless asked to, so they aren't checked.)
-//   provenance   An UPDATE of ripresa.tasks that sets state, at any depth (a CTE's included, and the
+//   provenance   An UPDATE of durabo.tasks that sets state, at any depth (a CTE's included, and the
 //                update arm of a MERGE or of an INSERT ... ON CONFLICT DO UPDATE), also
 //                sets entered_by and entered_at, so the metric trigger reads the whole transition
 //                from OLD and NEW (E18, contract "Observability (E18)"); and only ENDERS end an
-//                attempt (an UPDATE of ripresa.attempts that sets outcome): end_running, and tick's
+//                attempt (an UPDATE of durabo.attempts that sets outcome): end_running, and tick's
 //                running job, which takes the outcome and entered_by from one column of its CTE.
 //   writer       Only the functions on the checkpoint writers' list in scripts/check-sql.allow
-//                ("writer <schema.function> <why>") insert into ripresa.checkpoints, by INSERT or
+//                ("writer <schema.function> <why>") insert into durabo.checkpoints, by INSERT or
 //                MERGE at any depth; no install statement does. patched's guard (E11, .ael/versioning.k,
 //                invariant.patch_guard) rests on every writer of a checkpoint at a seq of 0 or more taking the
 //                task row lock before it inserts and keeping it to its transaction's end, so a new
 //                writer is reviewed against that rule before it's listed.
-//   truncate     Only ripresa.metric_truncated, the reset of the counts after TRUNCATE
-//                ripresa.tasks in a test install, truncates, and only the metric tables (E18):
+//   truncate     Only durabo.metric_truncated, the reset of the counts after TRUNCATE
+//                durabo.tasks in a test install, truncates, and only the metric tables (E18):
 //                TRUNCATE isn't MVCC-safe, so the reset truncates them all, never deletes.
 //
 // Usage: node scripts/check-sql.mjs [--url <database url>] [--sql-dir <dir>]
 //   --url      check that database's engine; without it, install the --sql-dir files into a
 //              scratch database, check it and drop it
-//   --sql-dir  the install files whose statements are checked (default sql/ripresa)
+//   --sql-dir  the install files whose statements are checked (default sql/durabo)
 // Exit status: 0 clean, 1 violations (one line each), 2 the check couldn't run.
 
 import { randomBytes } from 'node:crypto';
@@ -70,21 +70,21 @@ const requireE2e = createRequire(join(root, 'e2e', 'package.json'));
 const pg = requireE2e('pg');
 const parser = requireE2e('libpg-query');
 
-const SCHEMAS = ['ripresa', 'ripresa_v1'];
-const SEARCH_PATH = 'search_path=pg_catalog, ripresa, pg_temp';
+const SCHEMAS = ['durabo', 'durabo_v1'];
+const SEARCH_PATH = 'search_path=pg_catalog, durabo, pg_temp';
 /** Schemas whose types and relations engine code may name. */
-const TRUSTED = new Set(['pg_catalog', 'ripresa', 'ripresa_v1']);
+const TRUSTED = new Set(['pg_catalog', 'durabo', 'durabo_v1']);
 /**
  * The only functions that end an attempt (the provenance rule): end_running, and tick's running job
  * (running_rows), which ends attempts set-based with the outcome and entered_by from one CTE column.
  */
-const ENDERS = new Set(['ripresa.end_running', 'ripresa.running_rows']);
+const ENDERS = new Set(['durabo.end_running', 'durabo.running_rows']);
 
 /**
- * The truncate rule (E18): the one function that truncates, the reset after TRUNCATE ripresa.tasks
+ * The truncate rule (E18): the one function that truncates, the reset after TRUNCATE durabo.tasks
  * in a test install (900_metrics_counts.sql), and the tables it may truncate.
  */
-const TRUNCATE_RESET = 'ripresa.metric_truncated';
+const TRUNCATE_RESET = 'durabo.metric_truncated';
 const TRUNCATED = new Set(['metric_deltas', 'metric_pending', 'metric_queue_cut', 'metric_key_cut', 'metric_key_dir', 'metric_published']);
 
 /**
@@ -100,13 +100,13 @@ const LIST = { functions: new Map(), operators: new Map(), writers: new Map() };
  * is declared with.
  */
 const ALLOW = {
-  'ripresa.set_privilege(text,text,oid,text,oid)': {
+  'durabo.set_privilege(text,text,oid,text,oid)': {
     why:
       'GRANT and REVOKE take no parameters, and nothing in the command comes from a client: the object ' +
       'is written by PostgreSQL from an OID (regnamespace, regprocedure, regclass, regtype), the privilege ' +
       'is checked against the fixed list of its object kind, the role is an existing role name quoted ' +
       "with %I or PUBLIC, and its one caller, apply_grants, passes what it read from the catalogs " +
-      '(sql/ripresa/960_roles.sql). Only these templates pass: grant, revoke and revoke grant option.',
+      '(sql/durabo/960_roles.sql). Only these templates pass: grant, revoke and revoke grant option.',
     templates: [
       ['grant %s on %s to %s', 'p_privilege text', 'v_target text', 'v_role text'],
       ['revoke %s on %s from %s cascade', 'p_privilege text', 'v_target text', 'v_role text'],
@@ -116,27 +116,27 @@ const ALLOW = {
   // The history layout's DDL (E17, 070_history.sql): no role may call these (the lock-down revokes
   // PUBLIC's EXECUTE and the role map grants them to none), and their callers are the install, an
   // upgrade's steps and the owner's own functions, passing constants or what they read from the
-  // catalogs and ripresa.history_tables.
-  'ripresa.history_create_twin(text,boolean)': {
+  // catalogs and durabo.history_tables.
+  'durabo.history_create_twin(text,boolean)': {
     why:
-      "a finished twin's empty table, named by its caller's constant with %I (sql/ripresa/070_history.sql)",
+      "a finished twin's empty table, named by its caller's constant with %I (sql/durabo/070_history.sql)",
     templates: [
-      ['create table ripresa.%I (bucket_at timestamptz not null) partition by range (bucket_at)', 'p_twin text'],
-      ['create table ripresa.%I (bucket_at timestamptz not null)', 'p_twin text'],
+      ['create table durabo.%I (bucket_at timestamptz not null) partition by range (bucket_at)', 'p_twin text'],
+      ['create table durabo.%I (bucket_at timestamptz not null)', 'p_twin text'],
     ],
   },
-  'ripresa.history_create_partition(regclass,bigint,timestamp with time zone,timestamp with time zone)': {
+  'durabo.history_create_partition(regclass,bigint,timestamp with time zone,timestamp with time zone)': {
     why:
       "a bucket's partition of a finished table: the name from the table's relname and the bucket's id with " +
       '%I, the table written by PostgreSQL from its OID, the bounds two timestamps as literals (%L)',
-    templates: [['create table ripresa.%I partition of %s for values from (%L) to (%L)', 'v_name text', 'p_twin regclass', 'v_lo text', 'v_hi text']],
+    templates: [['create table durabo.%I partition of %s for values from (%L) to (%L)', 'v_name text', 'p_twin regclass', 'v_lo text', 'v_hi text']],
   },
-  'ripresa.history_add_member(regclass,text,text[],text,text,integer)': {
+  'durabo.history_add_member(regclass,text,text[],text,text,integer)': {
     why:
       "a member's twin index: its name and the twin's with %I, its columns the member's ordering key, each quoted with %I",
-    templates: [['create index %I on ripresa.%I (task_id, %s)', 'v_index text', 'p_twin text', 'v_keys text']],
+    templates: [['create index %I on durabo.%I (task_id, %s)', 'v_index text', 'p_twin text', 'v_keys text']],
   },
-  'ripresa.history_mirror()': {
+  'durabo.history_mirror()': {
     why:
       "a twin's column copied from its live table's catalog row: the twin written from its OID, the name with %I, " +
       'the type by format_type and the default by pg_get_expr from the live column, both PostgreSQL deparsing its own catalog',
@@ -144,29 +144,29 @@ const ALLOW = {
   },
   // The move's statements (E17, P1; B2, item 1), built once: history_compile replaces five functions
   // whose signatures the install file declares, each body a static PL/pgSQL text that names the
-  // members' tables with their schemas and their columns (from ripresa.history_tables and the
+  // members' tables with their schemas and their columns (from durabo.history_tables and the
   // catalog, each quoted with %I), passed whole as one literal (%L). Nothing in a body comes from a
   // client, and this checker reads each installed body from pg_proc like any other function's, so
   // what it writes is held to every rule here (history_members_back is on the writers' list). No role
   // may call them; their callers are the install, an upgrade's steps and history_add_member.
-  'ripresa.history_compile()': {
-    why: "the move's seven static functions rewritten for the members and columns there are (sql/ripresa/070_history.sql)",
+  'durabo.history_compile()': {
+    why: "the move's seven static functions rewritten for the members and columns there are (sql/durabo/070_history.sql)",
     templates: [
-      ['create or replace function ripresa.history_members_out(p_id uuid, p_bucket_at timestamptz, p_rows int, p_bytes bigint, out o_moved int, out o_pending boolean, out o_over text) language plpgsql set enable_seqscan = off set enable_bitmapscan = off set enable_sort = off as %L', 'v_body text'],
-      ['create or replace function ripresa.history_members_count(p_id uuid, p_limit int) returns int language plpgsql as %L', 'v_body text'],
+      ['create or replace function durabo.history_members_out(p_id uuid, p_bucket_at timestamptz, p_rows int, p_bytes bigint, out o_moved int, out o_pending boolean, out o_over text) language plpgsql set enable_seqscan = off set enable_bitmapscan = off set enable_sort = off as %L', 'v_body text'],
+      ['create or replace function durabo.history_members_count(p_id uuid, p_limit int) returns int language plpgsql as %L', 'v_body text'],
       // E22's heads (a tick job's admission of a held unit: history_move_writes), one probe each.
-      ['create or replace function ripresa.history_heads_count(p_id uuid) returns int language plpgsql as %L', 'v_body text'],
-      ['create or replace function ripresa.history_members_back(p_id uuid) returns void language plpgsql as %L', 'v_body text'],
-      ['create or replace function ripresa.history_task_out(p_task ripresa.tasks, p_bucket_at timestamptz, p_bucket bigint, p_row_delete boolean) returns void language plpgsql as %L', 'v_body text'],
-      ['create or replace function ripresa.history_task_back(p_id uuid, p_overflow boolean) returns void language plpgsql as %L', 'v_body text'],
-      ['create or replace function ripresa.history_locate(p_id uuid, p_share boolean, out o_task ripresa.tasks, out o_bucket bigint, out o_bucket_at timestamptz) language plpgsql as %L', 'v_body text'],
+      ['create or replace function durabo.history_heads_count(p_id uuid) returns int language plpgsql as %L', 'v_body text'],
+      ['create or replace function durabo.history_members_back(p_id uuid) returns void language plpgsql as %L', 'v_body text'],
+      ['create or replace function durabo.history_task_out(p_task durabo.tasks, p_bucket_at timestamptz, p_bucket bigint, p_row_delete boolean) returns void language plpgsql as %L', 'v_body text'],
+      ['create or replace function durabo.history_task_back(p_id uuid, p_overflow boolean) returns void language plpgsql as %L', 'v_body text'],
+      ['create or replace function durabo.history_locate(p_id uuid, p_share boolean, out o_task durabo.tasks, out o_bucket bigint, out o_bucket_at timestamptz) language plpgsql as %L', 'v_body text'],
       // The operator reads' lookup of a finished task (L2-B2r, item 2): a read, no lock.
-      ['create or replace function ripresa.history_read(p_id uuid, out o_task ripresa.tasks, out o_bucket bigint, out o_from bigint) language plpgsql stable as %L', 'v_body text'],
+      ['create or replace function durabo.history_read(p_id uuid, out o_task durabo.tasks, out o_bucket bigint, out o_from bigint) language plpgsql stable as %L', 'v_body text'],
     ],
   },
-  'ripresa.history_reset_entries()': {
-    why: "SET ripresa.moving TO '' on a ripresa_v1 function, written by PostgreSQL from its OID (P1, S2)",
-    templates: [["alter function %s set ripresa.moving to ''", 'v_fn regprocedure']],
+  'durabo.history_reset_entries()': {
+    why: "SET durabo.moving TO '' on a durabo_v1 function, written by PostgreSQL from its OID (P1, S2)",
+    templates: [["alter function %s set durabo.moving to ''", 'v_fn regprocedure']],
   },
   // History reads naming their partitions (E17, B "Partitions and reads", round 4; L2-B2r, item 1):
   // a finished task's history rows are read from the partitions its bucket and history_from name,
@@ -174,14 +174,14 @@ const ALLOW = {
   // partitions. The only things composed are two partition names, each a fixed twin name, '_' and
   // a bigint bucket id read from the task's finished row (history_create_partition's naming), quoted
   // with %I; every value is passed with USING.
-  'ripresa.recorded_response(uuid,bigint,uuid,text,bytea,jsonb,jsonb)': {
-    why: "OI-15's recorded response of a finished task, from finished_attempts' partitions of its bucket and history_from (sql/ripresa/070_history.sql)",
+  'durabo.recorded_response(uuid,bigint,uuid,text,bytea,jsonb,jsonb)': {
+    why: "OI-15's recorded response of a finished task, from finished_attempts' partitions of its bucket and history_from (sql/durabo/070_history.sql)",
     templates: [
       [
         'select x.response_status, x.response_at from (' +
-          'select a.response_status, a.response_at from ripresa.attempts as a where a.task_id = $1 and a.epoch = $2 and a.lease_token = $3 and a.operation = $4 and a.request_hash = $5 and ($6::jsonb is null or a.error = $6) and $7' +
-          ' union all select a.response_status, a.response_at from ripresa.%I as a where a.task_id = $1 and a.epoch = $2 and a.lease_token = $3 and a.operation = $4 and a.request_hash = $5 and ($6::jsonb is null or a.error = $6) and $7' +
-          ' union all select a.response_status, a.response_at from ripresa.%I as a where $8 and a.task_id = $1 and a.epoch = $2 and a.lease_token = $3 and a.operation = $4 and a.request_hash = $5 and ($6::jsonb is null or a.error = $6) and $7' +
+          'select a.response_status, a.response_at from durabo.attempts as a where a.task_id = $1 and a.epoch = $2 and a.lease_token = $3 and a.operation = $4 and a.request_hash = $5 and ($6::jsonb is null or a.error = $6) and $7' +
+          ' union all select a.response_status, a.response_at from durabo.%I as a where a.task_id = $1 and a.epoch = $2 and a.lease_token = $3 and a.operation = $4 and a.request_hash = $5 and ($6::jsonb is null or a.error = $6) and $7' +
+          ' union all select a.response_status, a.response_at from durabo.%I as a where $8 and a.task_id = $1 and a.epoch = $2 and a.lease_token = $3 and a.operation = $4 and a.request_hash = $5 and ($6::jsonb is null or a.error = $6) and $7' +
           ') as x limit 1',
         'v_part text',
         'v_from_part text',
@@ -190,27 +190,27 @@ const ALLOW = {
   },
   // task_detail's and explain's reads of a finished task's history (E18 round 2's helpers, merged
   // with the layout in B3): its newest attempts with their operation, and its checkpoints' count.
-  'ripresa.cli_detail_attempt_rows(uuid,bigint,bigint,integer)': {
-    why: "a finished task's newest attempts, from the partitions of finished_attempts its bucket and history_from name (sql/ripresa/932_reads_task_detail.sql)",
+  'durabo.cli_detail_attempt_rows(uuid,bigint,bigint,integer)': {
+    why: "a finished task's newest attempts, from the partitions of finished_attempts its bucket and history_from name (sql/durabo/932_reads_task_detail.sql)",
     templates: [
       [
         'select a.epoch, a.worker_id, a.started_at, a.ended_at, a.outcome, a.error, a.operation' +
-          ' from (select a.task_id, a.epoch, a.worker_id, a.started_at, a.ended_at, a.outcome, a.error, a.operation from ripresa.attempts as a' +
-          ' union all select a.task_id, a.epoch, a.worker_id, a.started_at, a.ended_at, a.outcome, a.error, a.operation from ripresa.%I as a' +
-          ' union all select a.task_id, a.epoch, a.worker_id, a.started_at, a.ended_at, a.outcome, a.error, a.operation from ripresa.%I as a where $2)' +
+          ' from (select a.task_id, a.epoch, a.worker_id, a.started_at, a.ended_at, a.outcome, a.error, a.operation from durabo.attempts as a' +
+          ' union all select a.task_id, a.epoch, a.worker_id, a.started_at, a.ended_at, a.outcome, a.error, a.operation from durabo.%I as a' +
+          ' union all select a.task_id, a.epoch, a.worker_id, a.started_at, a.ended_at, a.outcome, a.error, a.operation from durabo.%I as a where $2)' +
           ' as a where a.task_id = $1 order by a.task_id desc, a.epoch desc limit $3',
         'v_part text',
         'v_from_part text',
       ],
     ],
   },
-  'ripresa.cli_detail_checkpoints(uuid,bigint,bigint)': {
-    why: "a finished task's checkpoints' count, from the partitions of finished_checkpoints its bucket and history_from name (sql/ripresa/932_reads_task_detail.sql)",
+  'durabo.cli_detail_checkpoints(uuid,bigint,bigint)': {
+    why: "a finished task's checkpoints' count, from the partitions of finished_checkpoints its bucket and history_from name (sql/durabo/932_reads_task_detail.sql)",
   templates: [
       [
-      'select count(*) from (select 1 from (select c.task_id from ripresa.checkpoints as c' +
-        ' union all select c.task_id from ripresa.%I as c' +
-        ' union all select c.task_id from ripresa.%I as c where $2) as c where c.task_id = $1 limit 1001) as x',
+      'select count(*) from (select 1 from (select c.task_id from durabo.checkpoints as c' +
+        ' union all select c.task_id from durabo.%I as c' +
+        ' union all select c.task_id from durabo.%I as c where $2) as c where c.task_id = $1 limit 1001) as x',
       'v_part text',
       'v_from_part text',
     ],
@@ -218,21 +218,21 @@ const ALLOW = {
 },
 // task_detail's read of a finished task's patches (E11's helper, merged with the layout): its first
   // 20 patch names and their count, over the places cli_detail_checkpoints reads.
-  'ripresa.cli_detail_patches(uuid,bigint,bigint)': {
-    why: "a finished task's patches, from the partitions of finished_checkpoints its bucket and history_from name (sql/ripresa/932_reads_task_detail.sql)",
+  'durabo.cli_detail_patches(uuid,bigint,bigint)': {
+    why: "a finished task's patches, from the partitions of finished_checkpoints its bucket and history_from name (sql/durabo/932_reads_task_detail.sql)",
     templates: [
       [
-        'select array(select c.name from (select c.task_id, c.seq, c.name from ripresa.checkpoints as c' +
-          ' union all select c.task_id, c.seq, c.name from ripresa.%I as c' +
-          ' union all select c.task_id, c.seq, c.name from ripresa.%I as c where $2)' +
+        'select array(select c.name from (select c.task_id, c.seq, c.name from durabo.checkpoints as c' +
+          ' union all select c.task_id, c.seq, c.name from durabo.%I as c' +
+          ' union all select c.task_id, c.seq, c.name from durabo.%I as c where $2)' +
           ' as c where c.task_id = $1 and c.seq < 0 order by c.task_id desc, c.seq desc limit 20)',
         'v_part text',
         'v_from_part text',
       ],
       [
-        'select count(*) from (select c.task_id, c.seq from ripresa.checkpoints as c' +
-          ' union all select c.task_id, c.seq from ripresa.%I as c' +
-          ' union all select c.task_id, c.seq from ripresa.%I as c where $2)' +
+        'select count(*) from (select c.task_id, c.seq from durabo.checkpoints as c' +
+          ' union all select c.task_id, c.seq from durabo.%I as c' +
+          ' union all select c.task_id, c.seq from durabo.%I as c where $2)' +
           ' as c where c.task_id = $1 and c.seq < 0',
         'v_part text',
         'v_from_part text',
@@ -242,24 +242,24 @@ const ALLOW = {
   // tick's buckets ahead (E17 B3, 440_tick_buckets.sql; B "Where the drop runs"): a bucket's
 // partition, created empty like its twin and attached, from the bucket's id and the bounds the
 // engine computed, as history_create_partition's.
-'ripresa.history_attach_partition(regclass,bigint,timestamp with time zone,timestamp with time zone)': {
+'durabo.history_attach_partition(regclass,bigint,timestamp with time zone,timestamp with time zone)': {
   why:
     "a bucket's partition of a finished table, added ahead by tick: the name from the table's relname and the bucket's id with " +
     '%I, the table its schema-qualified name from its OID, the bounds two timestamps as literals (%L); ' +
     "the parent's lock first, NOWAIT, by the same name",
   templates: [
     ['lock table %s in share update exclusive mode nowait', 'v_twin text'],
-    ['create table ripresa.%I (like %s including defaults including constraints)', 'v_name text', 'v_twin text'],
-    ['alter table %s attach partition ripresa.%I for values from (%L) to (%L)', 'v_twin text', 'v_name text', 'v_lo text', 'v_hi text'],
+    ['create table durabo.%I (like %s including defaults including constraints)', 'v_name text', 'v_twin text'],
+    ['alter table %s attach partition durabo.%I for values from (%L) to (%L)', 'v_twin text', 'v_name text', 'v_lo text', 'v_hi text'],
   ],
 },
 // tick's keep-moves (E17 B3, 440_tick_buckets.sql; P2 step 3): a batch of a kept task's history
 // from its source bucket's partitions to its destination's, each member's twin and columns from
 // the catalog, the values all parameters.
-'ripresa.history_keep_rows(uuid,timestamp with time zone,timestamp with time zone,timestamp with time zone,integer,bigint)': {
+'durabo.history_keep_rows(uuid,timestamp with time zone,timestamp with time zone,timestamp with time zone,integer,bigint)': {
   why:
     "a keep-move's history batch: the twin its schema-qualified name from its OID, its size column quoted with %I and " +
-    'its ordering key each quoted with %I from ripresa.history_tables; the task, bounds and limits parameters',
+    'its ordering key each quoted with %I from durabo.history_tables; the task, bounds and limits parameters',
   templates: [
     [
       'with r as (select x.ctid as c, sum(x.%1$s) over w as s, row_number() over w as n from %2$s as x where x.task_id = $1 and x.bucket_at >= $2 and x.bucket_at < $3 window w as (order by %3$s) order by %3$s limit $5 + 1), u as (update %2$s as l set bucket_at = $4 from r where l.ctid = r.c and l.task_id = $1 and l.bucket_at >= $2 and l.bucket_at < $3 and r.n <= $5 and (r.s <= $6 or (r.n = 1 and $7)) returning l.%1$s as z) select (select count(*) from u)::int, (select coalesce(sum(u.z), 0) from u)::bigint, (select count(*) from r)::int',
@@ -271,23 +271,23 @@ const ALLOW = {
 },
 // tick's drop of a detached bucket's tables (E17 B3, 440_tick_buckets.sql; P2 step 5): the name
 // from the twin's relname and the bucket's id, as history_create_partition writes it.
-'ripresa.history_drop_detached(bigint)': {
+'durabo.history_drop_detached(bigint)': {
   why: "a detached bucket's table, by the name history_create_partition gave it (the twin's relname and the bucket's id, %I), its lock NOWAIT first",
   templates: [
-    ['lock table ripresa.%I in access exclusive mode nowait', 'v_name text'],
-    ['drop table ripresa.%I', 'v_name text'],
+    ['lock table durabo.%I in access exclusive mode nowait', 'v_name text'],
+    ['drop table durabo.%I', 'v_name text'],
   ],
 },
 };
 
 /**
- * ripresa functions that are SECURITY DEFINER, with why (every other must not be): the history
+ * durabo functions that are SECURITY DEFINER, with why (every other must not be): the history
  * layout's deferred check (E17, 070_history.sql), a constraint trigger that fires at the caller's
  * commit, outside every engine call, as whatever role the session is then, and reads one row of
- * ripresa.tasks by the id of the row that fired it.
+ * durabo.tasks by the id of the row that fired it.
  */
 const DEFINERS = {
-  'ripresa.tasks_final_moved()': 'a deferred constraint trigger runs as the committing session, which needn\'t read ripresa.tasks',
+  'durabo.tasks_final_moved()': 'a deferred constraint trigger runs as the committing session, which needn\'t read durabo.tasks',
 };
 
 /**
@@ -539,7 +539,7 @@ class Inspector {
     }
   }
 
-  /** A call of a function or procedure: Ripresa's own, written with its schema, or on the allow-list. */
+  /** A call of a function or procedure: Durabo's own, written with its schema, or on the allow-list. */
   call(fc, context) {
     const names = (fc.funcname ?? []).map(sval);
     if (names.length === 0 || names.length > 2 || names.some((n) => typeof n !== 'string')) {
@@ -549,7 +549,7 @@ class Inspector {
     const [schema, name] = names.length === 2 ? names : [undefined, names[0]];
     if (SCHEMAS.includes(schema)) return; // its body is read where it's created
     if (schema !== undefined && schema !== 'pg_catalog') {
-      this.report('dynamic-sql', `${context}: calls ${names.join('.')}, outside pg_catalog and Ripresa's schemas`);
+      this.report('dynamic-sql', `${context}: calls ${names.join('.')}, outside pg_catalog and Durabo's schemas`);
     } else if (NEVER.test(name)) {
       this.report('dynamic-sql', `${context}: calls ${name}, which runs SQL or reads what a value names`);
     } else if (!LIST.functions.has(name)) {
@@ -582,63 +582,63 @@ class Inspector {
     }
   }
 
-  /** A type named with its schema is pg_catalog's or Ripresa's (%TYPE names a column, not a type). */
+  /** A type named with its schema is pg_catalog's or Durabo's (%TYPE names a column, not a type). */
   type(t, context) {
     const names = (t?.names ?? []).map(sval);
     if (t?.pct_type) return;
     if (names.length === 0 || names.length > 2 || names.some((n) => typeof n !== 'string')) {
       this.report('uninspected', `${context}: a type without a plain name`);
     } else if (names.length === 2 && !TRUSTED.has(names[0])) {
-      this.report('dynamic-sql', `${context}: type ${names.join('.')}, outside pg_catalog and Ripresa's schemas`);
+      this.report('dynamic-sql', `${context}: type ${names.join('.')}, outside pg_catalog and Durabo's schemas`);
     }
   }
 
-  /** A relation named with its schema is pg_catalog's or Ripresa's: a view or policy elsewhere could call anything. */
+  /** A relation named with its schema is pg_catalog's or Durabo's: a view or policy elsewhere could call anything. */
   relation(r, context) {
     if (r?.catalogname !== undefined || (r?.schemaname !== undefined && !TRUSTED.has(r.schemaname))) {
       const name = [r.catalogname, r.schemaname, r.relname].filter((n) => n !== undefined).join('.');
-      this.report('dynamic-sql', `${context}: relation ${name}, outside pg_catalog and Ripresa's schemas`);
+      this.report('dynamic-sql', `${context}: relation ${name}, outside pg_catalog and Durabo's schemas`);
     }
   }
 
   /**
-       * The provenance rule (E18): an UPDATE of ripresa.tasks (named with its schema or not) that sets
-       * state sets entered_by and entered_at too; an UPDATE of ripresa.attempts that sets outcome is in
+       * The provenance rule (E18): an UPDATE of durabo.tasks (named with its schema or not) that sets
+       * state sets entered_by and entered_at too; an UPDATE of durabo.attempts that sets outcome is in
        * one of ENDERS.
        */
           transition(r, targetList, context, form) {
-        if (r === undefined || (r.schemaname !== undefined && r.schemaname !== 'ripresa')) return;
+        if (r === undefined || (r.schemaname !== undefined && r.schemaname !== 'durabo')) return;
         const set = new Set((targetList ?? []).map((t) => t?.ResTarget?.name));
         if (r.relname === 'tasks' && set.has('state')) {
           const missing = ['entered_by', 'entered_at'].filter((c) => !set.has(c));
           if (missing.length > 0) {
-            this.report('provenance', `${context}: ${form} of ripresa.tasks sets state without ${missing.join(' and ')}: every writer records what made the transition and when, in the same statement (contract, "Observability (E18)")`);
+            this.report('provenance', `${context}: ${form} of durabo.tasks sets state without ${missing.join(' and ')}: every writer records what made the transition and when, in the same statement (contract, "Observability (E18)")`);
           }
         } else if (r.relname === 'attempts' && set.has('outcome') && !ENDERS.has(this.fn)) {
-          this.report('provenance', `${context}: ends an attempt outside ${[...ENDERS].join(' and ')} (${form}): an attempt ends only through ripresa.end_running, so its outcome and the task's entered_by can't disagree`);
+          this.report('provenance', `${context}: ends an attempt outside ${[...ENDERS].join(' and ')} (${form}): an attempt ends only through durabo.end_running, so its outcome and the task's entered_by can't disagree`);
         }
       }
 
       /**
        * The truncate rule (E18): only TRUNCATE_RESET, the trigger that resets the counts with
-       * TRUNCATE ripresa.tasks (test installs), truncates, and only the metric tables (TRUNCATED).
+       * TRUNCATE durabo.tasks (test installs), truncates, and only the metric tables (TRUNCATED).
        * A TRUNCATE is not MVCC-safe: the reset truncates them so an old snapshot sees them all empty.
        */
       truncate(stmt, context) {
         const names = (stmt?.relations ?? []).map((n) => n?.RangeVar);
-        const metric = names.every((r) => r !== undefined && r.catalogname === undefined && (r.schemaname === undefined || r.schemaname === 'ripresa') && TRUNCATED.has(r.relname));
+        const metric = names.every((r) => r !== undefined && r.catalogname === undefined && (r.schemaname === undefined || r.schemaname === 'durabo') && TRUNCATED.has(r.relname));
         if (this.fn === TRUNCATE_RESET && metric && names.length > 0) return;
         this.report('truncate', `${context}: a TRUNCATE outside ${TRUNCATE_RESET}'s reset of the metric tables (${[...TRUNCATED].join(', ')})`);
       }
 
-  /** An INSERT or MERGE into ripresa.checkpoints (named with its schema or not): only by a listed writer. */
+  /** An INSERT or MERGE into durabo.checkpoints (named with its schema or not): only by a listed writer. */
   write(stmt, context) {
     const r = stmt?.relation;
-    if (r?.relname !== 'checkpoints' || (r.schemaname !== undefined && r.schemaname !== 'ripresa')) return;
+    if (r?.relname !== 'checkpoints' || (r.schemaname !== undefined && r.schemaname !== 'durabo')) return;
     if (this.fn !== undefined && LIST.writers.has(this.fn)) return;
     this.report(
       'writer',
-      `${context}: writes ripresa.checkpoints, and ${this.fn ?? 'an install statement'} isn't on the checkpoint writers' list (scripts/check-sql.allow): ` +
+      `${context}: writes durabo.checkpoints, and ${this.fn ?? 'an install statement'} isn't on the checkpoint writers' list (scripts/check-sql.allow): ` +
         'a writer takes the task row lock before it inserts (.ael/versioning.k, invariant.patch_guard)',
     );
   }
@@ -661,7 +661,7 @@ class Inspector {
       this.report('uninspected', `${context}: a DO block in ${language ?? 'an unknown language'}`);
       return;
     }
-    this.plpgsql(`create function pg_temp.ripresa_do_block() returns void language plpgsql as ${dollarQuote(body)}`, `${context}, DO block`);
+    this.plpgsql(`create function pg_temp.durabo_do_block() returns void language plpgsql as ${dollarQuote(body)}`, `${context}, DO block`);
   }
 
   /** Reads a CREATE FUNCTION ... LANGUAGE plpgsql statement with the PL/pgSQL compiler. */
@@ -818,7 +818,7 @@ class Inspector {
 
 /** Dollar-quotes a body with a tag it doesn't contain. */
 function dollarQuote(body) {
-  let tag = 'ripresa_body';
+  let tag = 'durabo_body';
   while (body.includes(`$${tag}$`)) tag += '_';
   return `$${tag}$${body}$${tag}$`;
 }
@@ -848,7 +848,7 @@ function readAllowList(file) {
     if (m === null) throw new Error(`${where}: expected "function <name> <why>", "operator <name> <why>" or "writer <schema.function> <why>"`);
     const [, kind, name, why] = m;
     const list = { function: LIST.functions, operator: LIST.operators, writer: LIST.writers }[kind];
-    if (kind === 'writer' && !/^ripresa(_v1)?\.[a-z_][a-z0-9_]*$/.test(name)) throw new Error(`${where}: a writer is a function named with its schema, ripresa or ripresa_v1`);
+    if (kind === 'writer' && !/^durabo(_v1)?\.[a-z_][a-z0-9_]*$/.test(name)) throw new Error(`${where}: a writer is a function named with its schema, durabo or durabo_v1`);
     if (list.has(name)) throw new Error(`${where}: ${kind} ${name} is listed twice`);
     if (kind === 'function' && NEVER.test(name)) throw new Error(`${where}: ${name} runs SQL or reads what a value names, so it can't be allowed`);
     list.set(name, why);
@@ -858,7 +858,7 @@ function readAllowList(file) {
 /**
  * The CREATE FUNCTION the PL/pgSQL compiler reads for a function: its body and its parameters'
  * names and modes. The compiler here has no catalog: it takes a type it doesn't know for a record,
- * which serves Ripresa's composites, but an array of records can't be returned or read INTO beside
+ * which serves Durabo's composites, but an array of records can't be returned or read INTO beside
  * other targets. So arrays of types outside pg_catalog become text[], in the signature and in the
  * body: types decide only what a value may hold at run time, never which statements or SQL the
  * body contains.
@@ -869,7 +869,7 @@ function plpgsqlDefinition(fn) {
   const params = (fn.args ?? []).map((a) => `${modes[a.mode] ?? '?'}${a.name ? `"${a.name.replaceAll('"', '""')}" ` : ''}${typeOf(a)}`);
   const out = (fn.args ?? []).some((a) => ['o', 'b', 't'].includes(a.mode));
   const result = out ? 'record' : typeOf({ type: fn.rettype, catalog: fn.ret_catalog, array: fn.ret_array });
-  return `create function pg_temp.ripresa_check(${params.join(', ')}) returns ${fn.retset ? 'setof ' : ''}${result} ` +
+  return `create function pg_temp.durabo_check(${params.join(', ')}) returns ${fn.retset ? 'setof ' : ''}${result} ` +
     `language plpgsql as ${dollarQuote(arraysAsText(fn.src ?? ''))}`;
 }
 
@@ -1038,11 +1038,11 @@ async function check(client, sqlDir) {
   );
   for (const fn of fns) {
     violations.push(...inspectFunction(fn));
-    if (fn.schema === 'ripresa_v1' && !(fn.secdef && (fn.config ?? []).includes(SEARCH_PATH))) {
+    if (fn.schema === 'durabo_v1' && !(fn.secdef && (fn.config ?? []).includes(SEARCH_PATH))) {
       violations.push(`definer ${fn.signature}: must be SECURITY DEFINER with SET ${SEARCH_PATH.replace('=', ' = ')}`);
     }
-    if (fn.schema !== 'ripresa_v1' && fn.secdef && !(fn.signature in DEFINERS && (fn.config ?? []).includes('search_path=pg_catalog, pg_temp'))) {
-      violations.push(`definer ${fn.signature}: only ripresa_v1 functions may be SECURITY DEFINER`);
+    if (fn.schema !== 'durabo_v1' && fn.secdef && !(fn.signature in DEFINERS && (fn.config ?? []).includes('search_path=pg_catalog, pg_temp'))) {
+      violations.push(`definer ${fn.signature}: only durabo_v1 functions may be SECURITY DEFINER`);
     }
   }
   violations.push(...inspectFiles(sqlDir));
@@ -1076,7 +1076,7 @@ function engineFiles(dir) {
 }
 
 async function connect(url) {
-  const client = new pg.Client({ connectionString: url, application_name: 'ripresa-check-sql', connectionTimeoutMillis: 10_000 });
+  const client = new pg.Client({ connectionString: url, application_name: 'durabo-check-sql', connectionTimeoutMillis: 10_000 });
   client.on('error', () => {});
   await client.connect();
   return client;
@@ -1098,12 +1098,12 @@ async function main() {
     console.error('usage: check-sql.sh [--url <database url>] [--sql-dir <dir>]');
     return 2;
   }
-  const sqlDir = resolve(opts['sql-dir'] ?? join(root, 'sql', 'ripresa'));
+  const sqlDir = resolve(opts['sql-dir'] ?? join(root, 'sql', 'durabo'));
   readAllowList(ALLOW_FILE);
   await parser.loadModule();
   let url = opts.url;
   let scratch;
-  const admin = process.env.RIPRESA_TEST_ADMIN_URL ?? 'postgresql://ripresa:ripresa@127.0.0.1:55440/postgres';
+  const admin = process.env.DURABO_TEST_ADMIN_URL ?? 'postgresql://durabo:durabo@127.0.0.1:55440/postgres';
   if (url === undefined) {
     // A name the e2e harness's stale cleanup recognises, in case this run dies before dropping it.
     scratch = `t_${Date.now()}_${randomBytes(4).toString('hex')}`;
@@ -1128,7 +1128,7 @@ async function main() {
   try {
     const client = await connect(url);
     const { checked, violations } = await check(client, sqlDir).finally(() => client.end());
-    const where = scratch === undefined ? new URL(url).pathname.slice(1) : `a scratch install of ${opts['sql-dir'] ?? 'sql/ripresa'}`;
+    const where = scratch === undefined ? new URL(url).pathname.slice(1) : `a scratch install of ${opts['sql-dir'] ?? 'sql/durabo'}`;
     for (const v of violations) console.log(`check-sql: ${v}`);
     console.log(`check-sql: ${checked} functions in ${where}: ${violations.length === 0 ? 'ok' : `${violations.length} violations`}`);
     for (const [fn, { why }] of Object.entries(ALLOW)) console.log(`check-sql: allowed dynamic SQL in ${fn}: ${why}`);

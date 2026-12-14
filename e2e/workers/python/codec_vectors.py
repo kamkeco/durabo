@@ -1,9 +1,9 @@
 """Runs conformance/vectors/codec-envelopes.json through the Python SDK's reader and writer
-(``ripresa._encryption``: ``Codec.open`` and ``Codec.seal``, what every stored value goes through).
+(``durabo._encryption``: ``Codec.open`` and ``Codec.seal``, what every stored value goes through).
 Prints {"read": [...], "write": [...], "layers": {"read": [...], "write": [...]}}: each vector with
 what the SDK made of it, for codec-envelopes.e2e.ts to compare. The ``layers`` vectors run under the
 reader or writer they name: ``plain``, without encryption, or ``encrypting``, with the reference
-cipher (``ripresa.encryption.AesGcmSiv``) holding the vectors' published key and reading encrypted
+cipher (``durabo.encryption.AesGcmSiv``) holding the vectors' published key and reading encrypted
 values only. No database.
 """
 
@@ -14,9 +14,9 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from ripresa import CodecError, ValueProfileError
-from ripresa._encryption import PLAIN, Codec
-from ripresa.encryption import AesGcmSiv
+from durabo import CodecError, ValueProfileError
+from durabo._encryption import PLAIN, Codec
+from durabo.encryption import AesGcmSiv
 
 VECTORS = Path(__file__).resolve().parents[3] / "conformance" / "vectors" / "codec-envelopes.json"
 

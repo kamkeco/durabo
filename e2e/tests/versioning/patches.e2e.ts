@@ -1,4 +1,4 @@
-// Patches (E11): ripresa_v1.patched and replay_outline (contract section "Changing workflow code
+// Patches (E11): durabo_v1.patched and replay_outline (contract section "Changing workflow code
 // (E11)", "Patches"; design docs/design/versioning.md, section 2.1). A patch is a change id the run
 // records at a negative seq, outside the operations' numbering; patched refuses to record one while
 // the run holds a checkpoint at its k or later, and decides that at READ COMMITTED only.
@@ -15,7 +15,7 @@ async function running(db: Parameters<typeof Engine.open>[0]) {
   const id = await e.enqueue('q', 'job', {});
   const l = await e.claimOne('q');
   // No progress deadline: put_checkpoint then changes no task tuple, the case the guard must hold in.
-  expect(await e.one('select progress_ms from ripresa.tasks where id = $1', [id])).toEqual({ progress_ms: null });
+  expect(await e.one('select progress_ms from durabo.tasks where id = $1', [id])).toEqual({ progress_ms: null });
   return { e, id, l };
 }
 
@@ -35,16 +35,16 @@ test.describe('patched records a change id outside the numbering', () => {
     await e.putCheckpoint(l, 3, 'step', 'd', { ok: 3 });
     expect(await patched(e, l, 1, 'p2')).toEqual({ status: 'conflict', seq: 3, kind: 'step', name: 'd' });
     expect(await patched(e, l, 4, 'p2')).toEqual({ status: 'stored', seq: 4, kind: 'patch', name: 'p2' });
-    // Names starting ripresa: are the SDK's, and the engine records them like any other.
-    expect(await patched(e, l, 4, 'ripresa:sdk')).toEqual({ status: 'stored', seq: 4, kind: 'patch', name: 'ripresa:sdk' });
+    // Names starting durabo: are the SDK's, and the engine records them like any other.
+    expect(await patched(e, l, 4, 'durabo:sdk')).toEqual({ status: 'stored', seq: 4, kind: 'patch', name: 'durabo:sdk' });
     expect(await history(e, id)).toEqual([
-      { seq: -3, kind: 'patch', name: 'ripresa:sdk', value: { seq: 4 } },
+      { seq: -3, kind: 'patch', name: 'durabo:sdk', value: { seq: 4 } },
       { seq: -2, kind: 'patch', name: 'p2', value: { seq: 4 } },
       { seq: -1, kind: 'patch', name: 'p1', value: { seq: 0 } },
       { seq: 0, kind: 'step', name: 'a', value: { ok: 0 } },
       { seq: 3, kind: 'step', name: 'd', value: { ok: 3 } },
     ]);
-    expect(await outline(e, id)).toEqual({ last_seq: 3, patches: ['p1', 'p2', 'ripresa:sdk'] });
+    expect(await outline(e, id)).toEqual({ last_seq: 3, patches: ['p1', 'p2', 'durabo:sdk'] });
     expect((await e.checkpoints(id)).map((c) => c.seq)).toEqual([0, 3]);
     // stored, exists and conflict end no attempt.
     expect((await e.task(id)).state).toBe('running');
@@ -112,7 +112,7 @@ test.describe("patched's guard reads what is committed (progress_ms unset, so a 
       { seq: 1, kind: 'step', name: 'b', value: { ok: 1 } },
     ]);
     // The patch committed first: its row is older than the step's.
-    const order = await e.query<{ seq: number }>('select seq from ripresa.checkpoints where task_id = $1 order by xmin::text::bigint', [id]);
+    const order = await e.query<{ seq: number }>('select seq from durabo.checkpoints where task_id = $1 order by xmin::text::bigint', [id]);
     expect(order.map((r) => r.seq)).toEqual([-1, 1]);
   });
 
@@ -153,7 +153,7 @@ test.describe("patched's quarantine and its bound", () => {
   }) => {
     const { e, id, l } = await running(db);
     expect((await patched(e, l, 1, 'p')).status).toBe('stored');
-    await e.query(`update ripresa.checkpoints set value = '{"seq": "one"}' where task_id = $1 and seq = -1`, [id]);
+    await e.query(`update durabo.checkpoints set value = '{"seq": "one"}' where task_id = $1 and seq = -1`, [id]);
     expect(await patched(e, l, 1, 'p')).toEqual({ status: 'quarantined', ...NONE });
     const t = await e.task(id);
     expect(t.state).toBe('quarantined');
@@ -164,7 +164,7 @@ test.describe("patched's quarantine and its bound", () => {
       kind: 'patch',
       name: 'p',
     });
-    expect(await e.one('select outcome, operation, response_status from ripresa.attempts where task_id = $1', [id])).toEqual({
+    expect(await e.one('select outcome, operation, response_status from durabo.attempts where task_id = $1', [id])).toEqual({
       outcome: 'quarantined',
       operation: 'patched',
       response_status: 'quarantined',
@@ -183,8 +183,8 @@ test.describe("patched's quarantine and its bound", () => {
   }) => {
     const { e, id, l } = await running(db);
     await e.query(
-      `insert into ripresa.checkpoints (task_id, seq, kind, name, value, epoch, created_at)
-       select $1, -n, 'patch', 'p' || n, '{"seq": 0}', $2, ripresa.now() from generate_series(1, 999) as n`,
+      `insert into durabo.checkpoints (task_id, seq, kind, name, value, epoch, created_at)
+       select $1, -n, 'patch', 'p' || n, '{"seq": 0}', $2, durabo.now() from generate_series(1, 999) as n`,
       [id, l.epoch],
     );
     expect(await patched(e, l, 0, 'p1000')).toEqual({ status: 'stored', seq: 0, kind: 'patch', name: 'p1000' });
@@ -194,7 +194,7 @@ test.describe("patched's quarantine and its bound", () => {
     }
     // A recorded id still answers.
     expect((await patched(e, l, 0, 'p7')).status).toBe('exists');
-    expect(await e.one('select count(*)::int as n, min(seq) as low from ripresa.checkpoints where task_id = $1', [id])).toEqual({
+    expect(await e.one('select count(*)::int as n, min(seq) as low from durabo.checkpoints where task_id = $1', [id])).toEqual({
       n: 1000,
       low: -1000,
     });
@@ -202,7 +202,7 @@ test.describe("patched's quarantine and its bound", () => {
     const insert = (seq: number, kind: string) =>
       sqlError(
         e.query(
-          `insert into ripresa.checkpoints (task_id, seq, kind, name, value, epoch, created_at) values ($1, $2, $3, 'x', '{"seq": 0}', $4, ripresa.now())`,
+          `insert into durabo.checkpoints (task_id, seq, kind, name, value, epoch, created_at) values ($1, $2, $3, 'x', '{"seq": 0}', $4, durabo.now())`,
           [id, seq, kind, l.epoch],
         ),
       );
@@ -226,7 +226,7 @@ test.describe("a run's history, patches included", () => {
     expect(await e.complete(l, 'done')).toBe('ok');
     expect(await outline(e, id)).toEqual({ last_seq: 2, patches: ['zeta', 'alpha'] });
     expect(await outline(e, '00000000-0000-4000-8000-000000000099')).toEqual({ last_seq: -1, patches: [] });
-    expect((await sqlError(e.query('select * from ripresa_v1.replay_outline(null)')))?.code).toBe('22023');
+    expect((await sqlError(e.query('select * from durabo_v1.replay_outline(null)')))?.code).toBe('22023');
   });
 
   test("continue_as_new deletes the run's patches with its checkpoints, and the next run takes its patches anew", async ({ db }) => {
@@ -253,7 +253,7 @@ test.describe("a run's history, patches included", () => {
     // E17: the tick that publishes the retention fence, then the one whose seal settles it.
     await e.tick(10_000);
     await e.tick(10_000);
-    expect(await e.query('select id from ripresa_test.tasks where id = $1', [id])).toEqual([]);
-    expect(await e.query('select seq from ripresa.checkpoints where task_id = $1', [id])).toEqual([]);
+    expect(await e.query('select id from durabo_test.tasks where id = $1', [id])).toEqual([]);
+    expect(await e.query('select seq from durabo.checkpoints where task_id = $1', [id])).toEqual([]);
   });
 });

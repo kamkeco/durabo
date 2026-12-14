@@ -48,7 +48,7 @@ const cases: Array<{ defect: string; what: string; scenario: string; reads?: Reg
   },
   { defect: 'no-handler-done', what: 'never reports that an attempt ended', scenario: 'lifecycle/two-steps', reads: /runner A never reported handler_done for t1 attempt 1/, timesOut: true },
   { defect: 'stale-checkpoint', what: 'writes 1.2 s after it was told lease_lost', scenario: 'fencing/paused-past-lease', reads: /put_checkpoint sent for t1@1 after the runner was told the attempt had ended \(\w+ answered "lease_lost"\), \d+ ms after it was told, past the 1000 ms grace/ },
-  { defect: 'unfenced-renew', what: 'renews leases without the fence', scenario: 'cancel/running-acknowledged', reads: /the runner sent SQL outside ripresa_v1: update ripresa.leases/ },
+  { defect: 'unfenced-renew', what: 'renews leases without the fence', scenario: 'cancel/running-acknowledged', reads: /the runner sent SQL outside durabo_v1: update durabo.leases/ },
   { defect: 'leaky-nondeterminism', what: 'puts checkpoint values in its nondeterminism diagnostic', scenario: 'replay/renamed-step-quarantines', reads: /nondeterminism diagnostic carries a checkpoint value \(s3cr3t-marker\)/ },
   {
     defect: 'leaky-unreplayed', what: "quotes an unreplayed operation's value in its nondeterminism diagnostic", scenario: 'replay/unreplayed-checkpoint-quarantines',

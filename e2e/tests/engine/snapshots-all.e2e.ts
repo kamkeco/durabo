@@ -1,4 +1,4 @@
-// Every decision a ripresa_v1 function takes from data another transaction can change, against a
+// Every decision a durabo_v1 function takes from data another transaction can change, against a
 // snapshot older than the change (contract section 3, "Snapshots"; the final review's A4, D2 and D5,
 // and FD-A's audit, .empryo/report_fd_a.md). One row per decision: the function, what it decides
 // from, and the change that invalidates it. For each row and level, A begins and takes its snapshot,
@@ -48,12 +48,12 @@ async function started(e: Engine, options: Record<string, unknown> = {}, queue: 
 const lease = (c: Partial<Ctx>) => c.l as Claimed;
 const retentionOf = async (e: Engine, id: string) =>
   String((await e.one<{ ms: number }>(
-    'select (extract(epoch from expire_at - finished_at) * 1000)::bigint::int as ms from ripresa_test.tasks where id = $1', [id])).ms);
+    'select (extract(epoch from expire_at - finished_at) * 1000)::bigint::int as ms from durabo_test.tasks where id = $1', [id])).ms);
 const reserve = (r: Engine, c: Partial<Ctx>, seq: number, amount: number, keys: string[] = []) =>
-  r.one<{ status: string }>('select * from ripresa_v1.budget_reserve($1, $2, $3, $4, $5::jsonb, $6)', [
+  r.one<{ status: string }>('select * from durabo_v1.budget_reserve($1, $2, $3, $4, $5::jsonb, $6)', [
     c.id, lease(c).epoch, lease(c).lease_token, seq, JSON.stringify({ tokens: amount }), keys]);
 const settle = (r: Engine, c: Partial<Ctx>, seq: number) =>
-  r.one<{ s: string }>(`select ripresa_v1.budget_settle($1, $2, $3, $4, '{"tokens": 0}') as s`, [
+  r.one<{ s: string }>(`select durabo_v1.budget_settle($1, $2, $3, $4, '{"tokens": 0}') as s`, [
     c.id, lease(c).epoch, lease(c).lease_token, seq]);
 const SCHEDULE = { every_ms: 60_000, queue: 'q', task: 'job' };
 
@@ -70,7 +70,7 @@ const DECISIONS: Decision[] = [
     setup: async (e) => { await e.putQueue('q', { default_max_attempts: 3 }); return {}; },
     alter: (e) => e.putQueue('q', { default_max_attempts: 7 }),
     call: (a) => a.enqueue('q', 'job', {}),
-    observe: async (e, _c, id) => String((await e.one<{ n: number }>('select max_attempts as n from ripresa_test.tasks where id = $1', [id])).n),
+    observe: async (e, _c, id) => String((await e.one<{ n: number }>('select max_attempts as n from durabo_test.tasks where id = $1', [id])).n),
     fresh: '7', stale: '3',
   },
   {
@@ -125,14 +125,14 @@ const DECISIONS: Decision[] = [
     fn: 'stream_append', from: 'stream_keep', change: 'raised from 1 to 10 (the ring keeps both chunks)',
     setup: async (e) => {
       const c = await started(e);
-      await e.query("update ripresa.queues set stream_keep = 1 where name = 'q'");
-      await e.query('select * from ripresa_v1.stream_append($1, $2, $3, 0, 1, $4::jsonb)', [c.id, c.l.epoch, c.l.lease_token, '["a"]']);
+      await e.query("update durabo.queues set stream_keep = 1 where name = 'q'");
+      await e.query('select * from durabo_v1.stream_append($1, $2, $3, 0, 1, $4::jsonb)', [c.id, c.l.epoch, c.l.lease_token, '["a"]']);
       return c;
     },
-    alter: (e) => e.query("update ripresa.queues set stream_keep = 10 where name = 'q'"),
-    call: async (a, c) => (await a.one<{ status: string }>('select * from ripresa_v1.stream_append($1, $2, $3, 1, 1, $4::jsonb)', [
+    alter: (e) => e.query("update durabo.queues set stream_keep = 10 where name = 'q'"),
+    call: async (a, c) => (await a.one<{ status: string }>('select * from durabo_v1.stream_append($1, $2, $3, 1, 1, $4::jsonb)', [
       c.id, lease(c).epoch, lease(c).lease_token, '["b"]'])).status,
-    observe: async (e, c) => String((await e.one<{ n: number }>('select count(*)::int as n from ripresa.stream_chunks where task_id = $1', [c.id])).n),
+    observe: async (e, c) => String((await e.one<{ n: number }>('select count(*)::int as n from durabo.stream_chunks where task_id = $1', [c.id])).n),
     fresh: '2', stale: '1',
   },
   {
@@ -147,7 +147,7 @@ const DECISIONS: Decision[] = [
     fn: 'cancel', from: 'retention_ms', change: 'one hour to two',
     setup: async (e) => { await e.putQueue('q', { retention_ms: HOUR }); return { id: await e.enqueue('q', 'job', {}) }; },
     alter: (e) => e.putQueue('q', { retention_ms: 2 * HOUR }),
-    call: async (a, c) => (await a.one<{ s: string }>('select ripresa_v1.cancel($1) as s', [c.id])).s,
+    call: async (a, c) => (await a.one<{ s: string }>('select durabo_v1.cancel($1) as s', [c.id])).s,
     observe: (e, c) => retentionOf(e, c.id as string),
     fresh: String(2 * HOUR), stale: String(HOUR),
   },
@@ -179,7 +179,7 @@ const DECISIONS: Decision[] = [
     },
     alter: (e, c) => reserve(e, c, 1, 9),
     call: async (a, c) => (await settle(a, c, 1)).s,
-    observe: async (e, c) => String((await e.one<{ n: number }>('select reserved::int as n from ripresa.budgets where owner = $1', [c.id])).n),
+    observe: async (e, c) => String((await e.one<{ n: number }>('select reserved::int as n from durabo.budgets where owner = $1', [c.id])).n),
     fresh: '0', stale: '9',
   },
   {
@@ -191,31 +191,31 @@ const DECISIONS: Decision[] = [
     },
     alter: (e, c) => settle(e, c, 0),
     call: async (a, c) => (await reserve(a, c, 0, 9)).status,
-    observe: async (e, c) => String((await e.one<{ n: number }>('select reserved::int as n from ripresa.budgets where owner = $1', [c.id])).n),
+    observe: async (e, c) => String((await e.one<{ n: number }>('select reserved::int as n from durabo.budgets where owner = $1', [c.id])).n),
     fresh: '9', stale: '0',
   },
   {
     fn: 'budget_reserve', from: "a key budget's limit", change: 'lowered from 10 to 1',
     setup: async (e) => {
-      await e.query(`select * from ripresa_v1.put_budget('k', 'tokens', '{"limit": 10}')`);
+      await e.query(`select * from durabo_v1.put_budget('k', 'tokens', '{"limit": 10}')`);
       return started(e);
     },
-    alter: (e) => e.query(`select * from ripresa_v1.put_budget('k', 'tokens', '{"limit": 1}')`),
+    alter: (e) => e.query(`select * from durabo_v1.put_budget('k', 'tokens', '{"limit": 1}')`),
     call: async (a, c) => (await reserve(a, c, 0, 5, ['k'])).status,
     fresh: 'exhausted', stale: 'reserved',
   },
   {
     fn: 'decide', from: "the task's open wait", change: 'the approval wait opened',
     setup: (e) => started(e),
-    alter: async (e, c) => { expect((await receive(e, lease(c), 0, 'approval', 'ripresa:approval:x')).status).toBe('waiting'); },
-    call: async (a, c) => (await a.one<{ s: string }>(`select ripresa_v1.decide($1, 'x', 'approve') as s`, [c.id])).s,
+    alter: async (e, c) => { expect((await receive(e, lease(c), 0, 'approval', 'durabo:approval:x')).status).toBe('waiting'); },
+    call: async (a, c) => (await a.one<{ s: string }>(`select durabo_v1.decide($1, 'x', 'approve') as s`, [c.id])).s,
     fresh: 'delivered', stale: 'not_waiting',
   },
   {
     fn: 'pause_schedule', from: "the schedule's state", change: 'paused by another call',
-    setup: async (e) => { await e.query('select * from ripresa_v1.put_schedule($1, $2)', ['s', JSON.stringify(SCHEDULE)]); return {}; },
-    alter: (e) => e.query(`select ripresa_v1.pause_schedule('s')`),
-    call: async (a) => (await a.one<{ s: string }>(`select ripresa_v1.pause_schedule('s') as s`)).s,
+    setup: async (e) => { await e.query('select * from durabo_v1.put_schedule($1, $2)', ['s', JSON.stringify(SCHEDULE)]); return {}; },
+    alter: (e) => e.query(`select durabo_v1.pause_schedule('s')`),
+    call: async (a) => (await a.one<{ s: string }>(`select durabo_v1.pause_schedule('s') as s`)).s,
     fresh: 'already_paused', stale: 'paused',
   },
 ];

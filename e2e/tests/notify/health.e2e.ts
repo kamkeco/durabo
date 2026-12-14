@@ -10,8 +10,8 @@ import { ALL_WAKE_CHANNELS, Listener, resultChannel } from './helpers.ts';
 test('a ping reaches the listener that LISTENs on its channel, even with notifications off', async ({ db }) => {
   const listener = await Listener.open(db);
   const other = await Listener.open(db);
-  await db.query(`select * from ripresa_v1.configure_notifications(null, '{"wake": false, "results": false}')`);
-  const ping = await db.one<{ channel: string; queue_usage: number }>('select * from ripresa_v1.ping_listener($1)', [listener.fence]);
+  await db.query(`select * from durabo_v1.configure_notifications(null, '{"wake": false, "results": false}')`);
+  const ping = await db.one<{ channel: string; queue_usage: number }>('select * from durabo_v1.ping_listener($1)', [listener.fence]);
   expect(ping.channel).toBe(listener.fence);
   expect(ping.queue_usage).toBeGreaterThan(-1);
   expect(ping.queue_usage).toBeLessThanOrEqual(0.5);
@@ -23,21 +23,21 @@ test('a ping reaches the listener that LISTENs on its channel, even with notific
   // A ping inside a transaction arrives when it commits, never when it rolls back.
   const s = await db.session();
   await s.query('begin');
-  await s.query('select ripresa_v1.ping_listener($1)', [other.fence]);
+  await s.query('select durabo_v1.ping_listener($1)', [other.fence]);
   await s.query('rollback');
   expect(await other.drain(db.pool)).toEqual([]);
 
-  for (const channel of [null, 'ripresa_ping_', 'ripresa_wake_1', 'ripresa_ping_UPPER', `ripresa_ping_${'x'.repeat(49)}`, 'other']) {
-    const err = await sqlError(db.query('select ripresa_v1.ping_listener($1)', [channel]));
-    expect(err).toMatchObject({ code: '22023', message: 'channel: must match ^ripresa_ping_[a-z0-9_]{1,48}$' });
+  for (const channel of [null, 'durabo_ping_', 'durabo_wake_1', 'durabo_ping_UPPER', `durabo_ping_${'x'.repeat(49)}`, 'other']) {
+    const err = await sqlError(db.query('select durabo_v1.ping_listener($1)', [channel]));
+    expect(err).toMatchObject({ code: '22023', message: 'channel: must match ^durabo_ping_[a-z0-9_]{1,48}$' });
   }
 });
 
 test('queue_channels maps every queue to one of 64 wake shards, in request order', async ({ db }) => {
   const names = Array.from({ length: 1000 }, (_, i) => `tenant-${i}.orders`);
-  const rows = await db.query<{ queue: string; channel: string; enabled: boolean }>('select * from ripresa_v1.queue_channels($1)', [names]);
+  const rows = await db.query<{ queue: string; channel: string; enabled: boolean }>('select * from durabo_v1.queue_channels($1)', [names]);
   expect(rows.map((r) => r.queue)).toEqual(names);
-  expect(rows.every((r) => r.enabled && /^ripresa_wake_([0-9]|[1-5][0-9]|6[0-3])$/.test(r.channel))).toBe(true);
+  expect(rows.every((r) => r.enabled && /^durabo_wake_([0-9]|[1-5][0-9]|6[0-3])$/.test(r.channel))).toBe(true);
   const shards = new Set(rows.map((r) => r.channel));
   console.log(`1000 queue names over ${shards.size} of 64 wake shards`);
   expect(shards.size).toBe(64);
@@ -46,10 +46,10 @@ test('queue_channels maps every queue to one of 64 wake shards, in request order
   for (const r of rows) perShard.set(r.channel, (perShard.get(r.channel) ?? 0) + 1);
   expect(new Set(perShard.values())).toEqual(new Set([15, 16]));
   // Stable: the same name always maps to the same shard, and repeats are answered in place.
-  const again = await db.query<{ channel: string }>('select channel from ripresa_v1.queue_channels($1)', [['tenant-7.orders', 'x', 'tenant-7.orders']]);
+  const again = await db.query<{ channel: string }>('select channel from durabo_v1.queue_channels($1)', [['tenant-7.orders', 'x', 'tenant-7.orders']]);
   expect(again[0]?.channel).toBe(rows[7]?.channel);
   expect(again[2]?.channel).toBe(rows[7]?.channel);
-  expect(await db.query('select * from ripresa_v1.queue_channels($1)', [[]])).toEqual([]);
+  expect(await db.query('select * from durabo_v1.queue_channels($1)', [[]])).toEqual([]);
 
   const cases: [unknown, string][] = [
     [null, 'queues: must be an array of at most 1000 queue names'],
@@ -58,12 +58,12 @@ test('queue_channels maps every queue to one of 64 wake shards, in request order
     [['ok', null], 'queues[1]: must match ^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$'],
   ];
   for (const [queues, message] of cases) {
-    const err = await sqlError(db.query('select * from ripresa_v1.queue_channels($1)', [queues]));
+    const err = await sqlError(db.query('select * from durabo_v1.queue_channels($1)', [queues]));
     expect(err).toMatchObject({ code: '22023', message });
   }
-  const twoDims = await sqlError(db.query("select * from ripresa_v1.queue_channels('{{a,b},{c,d}}')"));
+  const twoDims = await sqlError(db.query("select * from durabo_v1.queue_channels('{{a,b},{c,d}}')"));
   expect(twoDims).toMatchObject({ code: '22023', message: 'queues: must be an array of at most 1000 queue names' });
-  const noTask = await sqlError(db.query('select * from ripresa_v1.result_channel(null)'));
+  const noTask = await sqlError(db.query('select * from durabo_v1.result_channel(null)'));
   expect(noTask).toMatchObject({ code: '22023', message: 'task_id: must not be null' });
 });
 
@@ -71,7 +71,7 @@ test('above the notification queue limit nothing is sent, and the work still flo
   // Filling PostgreSQL's notification queue for real would take gigabytes (8 GB by default, a
   // server-start setting) in a queue that every database on the server shares, other worktrees'
   // suites included. So the limit moves instead: at 0, the queue is always past it.
-  await db.query(`create or replace function ripresa.notify_queue_limit() returns double precision
+  await db.query(`create or replace function durabo.notify_queue_limit() returns double precision
                   language sql immutable parallel safe as $$ select 0::double precision $$`);
   const e = await Engine.open(db);
   const listener = await Listener.open(db, ALL_WAKE_CHANNELS);

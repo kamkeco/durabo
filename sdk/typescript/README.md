@@ -1,15 +1,15 @@
-# ripresa (TypeScript SDK)
+# durabo (TypeScript SDK)
 
-Durable execution on plain PostgreSQL: producers and workers for the Ripresa engine, in TypeScript
+Durable execution on plain PostgreSQL: producers and workers for the Durabo engine, in TypeScript
 on node-postgres. ESM, strict types, Node 22.22+ and 24. Node runs the sources directly through type
 stripping (`erasableSyntaxOnly`); `npm run build` emits `dist/` for publishing later. The engine
 contract is [`docs/design/core-contract.md`](../../docs/design/core-contract.md); the plan is
 [E13](../../epics/E13-typescript-sdk.md). This is the first slice of E13, mirroring the Python SDK's.
 
 ```ts
-import { connect, NonRetryableError } from 'ripresa';
+import { connect, NonRetryableError } from 'durabo';
 
-const app = connect(process.env.DATABASE_URL);          // or RIPRESA_DSN
+const app = connect(process.env.DATABASE_URL);          // or DURABO_DSN
 
 interface Order { orderId: string; cents: number }
 
@@ -60,8 +60,8 @@ console.log(await ref.result(120_000));
   (40001, 40P01) reruns the SDK's own call (its own transaction) up to 5 times, 50 ms to 800 ms
   apart, in the producer API, the worker, the lease thread and `migrate`; with `client`, it's raised
   at once: your transaction is aborted, and rerunning all of it is yours to do.
-- `app.migrate()` installs `sql/ripresa` (read from the repository for now, or `RIPRESA_SQL_DIR`) when
-  the database has no Ripresa; refuses a partial or foreign install and an unsupported protocol.
+- `app.migrate()` installs `sql/durabo` (read from the repository for now, or `DURABO_SQL_DIR`) when
+  the database has no Durabo; refuses a partial or foreign install and an unsupported protocol.
 
 ## Durable API
 
@@ -73,7 +73,7 @@ console.log(await ref.result(120_000));
 - A step failure the handler survives (catches and goes on) is checkpointed as `{"error": {...}}`
   before the handler's next durable operation or its completion; a replay throws it again without
   running the step, and the handler sees what it saw the first time. A thrown string, safe number,
-  boolean or `null` stays itself. Built-in errors, Ripresa's and classes registered with
+  boolean or `null` stays itself. Built-in errors, Durabo's and classes registered with
   `registerError(Class, name?)` keep their class, name, message, own enumerable properties (exact
   JSON values only), `cause` and `errors`. A replay rebuilds them as native errors of their class
   without running its constructor, so private fields (`#x`) and other state the constructor sets
@@ -92,10 +92,10 @@ console.log(await ref.result(120_000));
 - Durable calls belong to the handler: `ctx.step`, `ctx.sleep`, `ctx.race` and the calls of the next
   section inside a step's function throw (a replay returns the step's checkpoint without running its
   function).
-- Step names starting with `ripresa:` are reserved for the SDK's own checkpoints and refused.
+- Step names starting with `durabo:` are reserved for the SDK's own checkpoints and refused.
 - `ctx.race([call, ...])`: settles like the first of these durable calls to settle (`ctx.step` or
   `ctx.race` promises of the same context, each once), and records the winner's index as a step
-  checkpoint named `ripresa:race`, `{"ok": index}`, at its own number, taken at the call after its
+  checkpoint named `durabo:race`, `{"ok": index}`, at its own number, taken at the call after its
   calls' numbers. A replay waits for the recorded winner, whatever settles first then. The losers
   run on and checkpoint as usual, unless the attempt ends first (the handler settling) and aborts
   them. Only steps and races can race: a sleep or a wait (`ctx.sleep`, `ctx.sleepUntil`,
@@ -229,7 +229,7 @@ anyway: `catch (err) { rethrowControlFlow(err); ... }`, or test with `isControlF
 
 - **Claims:** free slots are filled with one batch claim per queue, a freed slot is refilled at once,
   and one worker serves several queues. When nothing is claimed it ticks and waits until the next due
-  time *on the database clock* (from `tick`'s report, so `ripresa.fake_now` works) or the poll
+  time *on the database clock* (from `tick`'s report, so `durabo.fake_now` works) or the poll
   interval. It also ticks at least once a second while busy, and heartbeats every 5 s.
 - **The lease thread:** a `worker_thread` with its own connection renews every held lease in one
   `renew` call every `lease / 3`, so a handler that blocks the event loop with synchronous CPU work
@@ -318,7 +318,7 @@ transaction holds the task's row; `renew` never waits for it) keeps the lease an
 ## Logging
 
 A `Logger` (`debug`, `info`, `warn`, `error`, each `(message, fields?)`); the default `ConsoleLogger`
-writes one line per record to stderr at `RIPRESA_LOG_LEVEL` (default `info`). Lost leases, retries,
+writes one line per record to stderr at `DURABO_LOG_LEVEL` (default `info`). Lost leases, retries,
 permanent failures, quarantines, reconnections and stuck handlers are warnings or errors.
 
 A handler's or step's error is logged with its type, the first 2,000 bytes of its message and its

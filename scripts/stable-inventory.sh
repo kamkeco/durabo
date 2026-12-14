@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 # The stable interfaces' inventories (docs/stable/, docs/versioning.md "What it covers"): installs
-# sql/ripresa into a scratch database on RIPRESA_TEST_ADMIN_URL's server, reads each surface from the
+# sql/durabo into a scratch database on DURABO_TEST_ADMIN_URL's server, reads each surface from the
 # code and writes docs/stable/<surface>.md, or with --check compares and exits 1 on a difference.
 # The rules are in scripts/stable-inventory.mjs; e2e/tests/stable/inventory.e2e.ts runs --check.
 #
 #   scripts/stable-inventory.sh [--check] [--only sql,python,cli,observability]
 #
-# Environment: RIPRESA_TEST_ADMIN_URL (required: no server is started for you);
-# RIPRESA_INVENTORY_PYTHON, the interpreter with the SDK installed (default sdk/python/.venv's,
-# made with `uv sync --frozen` when missing). The CLI's bundle, cli/dist/ripresa.cjs, is built when
+# Environment: DURABO_TEST_ADMIN_URL (required: no server is started for you);
+# DURABO_INVENTORY_PYTHON, the interpreter with the SDK installed (default sdk/python/.venv's,
+# made with `uv sync --frozen` when missing). The CLI's bundle, cli/dist/durabo.cjs, is built when
 # it's missing or older than its sources.
 set -euo pipefail
 
@@ -18,8 +18,8 @@ if ! node -e 'const [a, b] = process.versions.node.split(".").map(Number); proce
   echo "stable-inventory: Node ^22.22.3 or >=24.8.0 is required" >&2
   exit 2
 fi
-if [ -z "${RIPRESA_TEST_ADMIN_URL:-}" ]; then
-  echo "stable-inventory: set RIPRESA_TEST_ADMIN_URL to an admin URL of a PostgreSQL 15+ server" >&2
+if [ -z "${DURABO_TEST_ADMIN_URL:-}" ]; then
+  echo "stable-inventory: set DURABO_TEST_ADMIN_URL to an admin URL of a PostgreSQL 15+ server" >&2
   exit 2
 fi
 if [ ! -d "$root/e2e/node_modules/pg" ]; then

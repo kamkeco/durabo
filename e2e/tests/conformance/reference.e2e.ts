@@ -11,7 +11,7 @@ import { loadRunners, loadScenarios } from './harness/scenario.ts';
 // the scenario expects one at its bound. A runner that guesses the bound from the call (a spawn
 // meets children, a send messages) passes them, and fails these tests.
 async function playWithUnnamedBound(id: string, fx: PlayFixtures): Promise<string> {
-  await fx.db.query(`create or replace function ripresa.check_task_bound(p_what text, p_task_id uuid, p_count bigint, p_max int)
+  await fx.db.query(`create or replace function durabo.check_task_bound(p_what text, p_task_id uuid, p_count bigint, p_max int)
     returns void language plpgsql as $$
     begin
       if p_count >= p_max then

@@ -23,13 +23,13 @@ test.describe('retention', () => {
     const kept = ids[0] as string;
     // The keep rule (E06's, in its stead): keep the first task, and count the questions.
     await e.query(`create table public.asked (task_id uuid);
-      create or replace function ripresa.retention_keeps(p_task_id uuid) returns boolean
+      create or replace function durabo.retention_keeps(p_task_id uuid) returns boolean
       language plpgsql volatile as $$
       begin insert into public.asked values (p_task_id); return p_task_id = '${kept}'; end $$;`);
     expect((await e.tick()).report.retention).toMatchObject({ fence_published: true, deleted: 0 });
     const first = await e.tick();
     expect(first.report.retention).toMatchObject({ deleted: 2, kept: 1, errors: 0 });
-    expect((await e.query('select id from ripresa_test.tasks')).map((r) => r.id)).toEqual([kept]);
+    expect((await e.query('select id from durabo_test.tasks')).map((r) => r.id)).toEqual([kept]);
     // The kept task is asked once, then not again until the recheck: ticks pass over it.
     for (let i = 0; i < 3; i++) {
       await e.advance(10_000);
@@ -42,11 +42,11 @@ test.describe('retention', () => {
     expect((await e.tick()).report.retention).toMatchObject({ deleted: 0, kept: 1 });
     expect(await asked()).toBe('2');
     // Once the rule lets it go, it is deleted at its next recheck.
-    await e.query(`create or replace function ripresa.retention_keeps(p_task_id uuid) returns boolean
+    await e.query(`create or replace function durabo.retention_keeps(p_task_id uuid) returns boolean
       language sql volatile as $$ select false $$`);
     await e.advance(120_000);
     expect((await e.tick()).report.retention).toMatchObject({ deleted: 1 });
-    expect(await e.query('select id from ripresa_test.tasks')).toEqual([]);
+    expect(await e.query('select id from durabo_test.tasks')).toEqual([]);
   });
 
   test('a task with 2,000 checkpoints is deleted in chunks of at most one batch, over several ticks', async ({ db }) => {
@@ -55,8 +55,8 @@ test.describe('retention', () => {
     const id = await e.enqueue('q', 'job', {});
     const lease = await e.claimOne();
     await e.query(
-      `insert into ripresa.checkpoints (task_id, seq, kind, name, value, epoch, created_at)
-       select $1, g, 'step', 's', '{"ok": 1}', 1, ripresa.now() from generate_series(0, 1999) as g`,
+      `insert into durabo.checkpoints (task_id, seq, kind, name, value, epoch, created_at)
+       select $1, g, 'step', 's', '{"ok": 1}', 1, durabo.now() from generate_series(0, 1999) as g`,
       [id],
     );
     await e.complete(lease);
@@ -70,14 +70,14 @@ test.describe('retention', () => {
       const r = report.retention as { deleted: number; history: number };
       // Every row deleted counts against the batch bound of 500.
       expect(r.history + r.deleted).toBeLessThanOrEqual(500);
-      gone = (await e.query('select 1 from ripresa_test.tasks where id = $1', [id])).length === 0;
+      gone = (await e.query('select 1 from durabo_test.tasks where id = $1', [id])).length === 0;
       // What's left is due at once.
       if (!gone) expect(next_due_at?.getTime()).toBe(e.now.getTime());
     }
     expect(gone).toBe(true);
     expect(ticks).toBeGreaterThan(1);
-    expect(await e.query('select 1 from ripresa.checkpoints where task_id = $1', [id])).toEqual([]);
-    expect(await e.query('select 1 from ripresa.attempts where task_id = $1', [id])).toEqual([]);
+    expect(await e.query('select 1 from durabo.checkpoints where task_id = $1', [id])).toEqual([]);
+    expect(await e.query('select 1 from durabo.attempts where task_id = $1', [id])).toEqual([]);
   });
 
   test('history a clean batch leaves is due at once, and history another transaction holds in a second, with a budget too large for more to say so', async ({ db }) => {
@@ -87,14 +87,14 @@ test.describe('retention', () => {
       const id = await e.enqueue(queue, 'job', {});
       const lease = await e.claimOne(queue);
       await e.query(
-        `insert into ripresa.checkpoints (task_id, seq, kind, name, value, epoch, created_at)
-         select $1, g, 'step', 's', '{"ok": 1}', 1, ripresa.now() from generate_series(0, $2::int - 1) as g`,
+        `insert into durabo.checkpoints (task_id, seq, kind, name, value, epoch, created_at)
+         select $1, g, 'step', 's', '{"ok": 1}', 1, durabo.now() from generate_series(0, $2::int - 1) as g`,
         [id, n],
       );
       await e.complete(lease);
       return id;
     };
-    const left = async (id: string) => (await e.query('select 1 from ripresa_test.tasks where id = $1', [id])).length > 0;
+    const left = async (id: string) => (await e.query('select 1 from durabo_test.tasks where id = $1', [id])).length > 0;
     const tick = async () => {
       const t = await e.tick(60_000);
       const r = t.report.retention as { more: boolean; deleted: number; history: number; next_due_at: string | null };
@@ -124,7 +124,7 @@ test.describe('retention', () => {
     const held = await history('held', 10);
     const s = await db.session();
     await s.query('begin');
-    await s.query('select 1 from ripresa.checkpoints where task_id = $1 and seq = 0 for update', [held]);
+    await s.query('select 1 from durabo.checkpoints where task_id = $1 and seq = 0 for update', [held]);
     const first = await tick();
     await s.query('rollback');
     expect(first.r).toMatchObject({ more: false, deleted: 0 });
@@ -139,32 +139,32 @@ test.describe('retention', () => {
     invariants.optOut('inserts its finished tasks directly, without the attempts the engine would write', ['I5']);
     const e = await Engine.open(db);
     const s = await db.session();
-    await s.query(`set ripresa.fake_now = ${lit('2030-01-01T00:00:00.000Z')}`);
+    await s.query(`set durabo.fake_now = ${lit('2030-01-01T00:00:00.000Z')}`);
     // Each measurement is of a warm call (review 3, N2). The first tick in a session reads
     // thousands of catalog buffers, and the first after new statistics re-plans tick's statements
     // inside itself: so autovacuum is off on the tables the test grows, they are vacuumed and
     // analyzed after each growth, and ticks that plan and cache what the measured one runs go
     // before it. A tick that read every queue fails the first bound (shown in round 4's report).
-    await e.query('alter table ripresa.queues set (autovacuum_enabled = off)');
-    await e.query('alter table ripresa.tasks set (autovacuum_enabled = off)');
-    await e.query('alter table ripresa.finished_overflow set (autovacuum_enabled = off)');
-    await e.query('alter table ripresa.retention_due set (autovacuum_enabled = off)');
+    await e.query('alter table durabo.queues set (autovacuum_enabled = off)');
+    await e.query('alter table durabo.tasks set (autovacuum_enabled = off)');
+    await e.query('alter table durabo.finished_overflow set (autovacuum_enabled = off)');
+    await e.query('alter table durabo.retention_due set (autovacuum_enabled = off)');
     const warm = async (): Promise<number> => {
-      await s.query('vacuum analyze ripresa.queues, ripresa.tasks, ripresa.finished_overflow, ripresa.retention_due');
+      await s.query('vacuum analyze durabo.queues, durabo.tasks, durabo.finished_overflow, durabo.retention_due');
       // The metrics job (E18) folds the inserted tasks' deltas first, until it has nothing to do.
       for (let i = 0; i < 1000; i++) {
-        const { rows } = await s.query<{ report: { metrics: { batches?: number } } }>('select report from ripresa_v1.tick(null, 100)');
+        const { rows } = await s.query<{ report: { metrics: { batches?: number } } }>('select report from durabo_v1.tick(null, 100)');
         if (rows[0]?.report.metrics.batches === 0) break;
       }
-      for (let i = 0; i < 6; i++) await s.query('select * from ripresa_v1.tick(null, 1)');
-      return callBuffers(s, 'select * from ripresa_v1.tick(null, 1)');
+      for (let i = 0; i < 6; i++) await s.query('select * from durabo_v1.tick(null, 1)');
+      return callBuffers(s, 'select * from durabo_v1.tick(null, 1)');
     };
     // 2,000 queues without finished tasks, then 10,000.
-    await e.query(`insert into ripresa.queues (name, created_at, updated_at)
-                   select 'cold-' || g, ripresa.now(), ripresa.now() from generate_series(1, 2000) as g`);
+    await e.query(`insert into durabo.queues (name, created_at, updated_at)
+                   select 'cold-' || g, durabo.now(), durabo.now() from generate_series(1, 2000) as g`);
     const few = await warm();
-    await s.query(`insert into ripresa.queues (name, created_at, updated_at)
-                   select 'cold2-' || g, ripresa.now(), ripresa.now() from generate_series(1, 8000) as g`);
+    await s.query(`insert into durabo.queues (name, created_at, updated_at)
+                   select 'cold2-' || g, durabo.now(), durabo.now() from generate_series(1, 8000) as g`);
     const many = await warm();
     expect(many - few).toBeLessThanOrEqual(5);
 
@@ -172,18 +172,18 @@ test.describe('retention', () => {
     // the overflow table with their due entries, as the move puts them there on this clock (E17): the
     // cursor reads the due list in expiry order, every queue at once, so one tick sees that nothing
     // has expired, and reports the first expiry.
-    await e.query(`insert into ripresa.queues (name, retention_ms, created_at, updated_at)
-                   select 'warm-' || lpad(g::text, 4, '0'), 86400000, ripresa.now(), ripresa.now()
+    await e.query(`insert into durabo.queues (name, retention_ms, created_at, updated_at)
+                   select 'warm-' || lpad(g::text, 4, '0'), 86400000, durabo.now(), durabo.now()
                    from generate_series(1, 1000) as g`);
     await e.query(`with x as (select gen_random_uuid() as id, g from generate_series(1, 1000) as g),
-                   f as (insert into ripresa.finished_overflow (id, queue, task, state, run_at, payload, max_attempts, retry,
+                   f as (insert into durabo.finished_overflow (id, queue, task, state, run_at, payload, max_attempts, retry,
                            enqueued_at, root_id, epoch, finished_at, expire_at, result, bucket_at, row_delete)
-                         select x.id, 'warm-' || lpad(x.g::text, 4, '0'), 'job', 'succeeded', ripresa.now(), '{}', 1,
-                           '{"kind": "none"}', ripresa.now(), x.id, 1, ripresa.now() + x.g * interval '1 ms',
-                           ripresa.now() + x.g * interval '1 ms' + interval '1 day', '{}',
-                           ripresa.now() + x.g * interval '1 ms' + interval '1 day', true
+                         select x.id, 'warm-' || lpad(x.g::text, 4, '0'), 'job', 'succeeded', durabo.now(), '{}', 1,
+                           '{"kind": "none"}', durabo.now(), x.id, 1, durabo.now() + x.g * interval '1 ms',
+                           durabo.now() + x.g * interval '1 ms' + interval '1 day', '{}',
+                           durabo.now() + x.g * interval '1 ms' + interval '1 day', true
                          from x returning id, expire_at)
-                   insert into ripresa.retention_due (expire_at, task_id) select f.expire_at, f.id from f`);
+                   insert into durabo.retention_due (expire_at, task_id) select f.expire_at, f.id from f`);
     const finished = await warm();
     console.log(`retention: a warm tick reads ${few} buffers over 2,000 queues, ${many} over 10,000, ${finished} with 1,000 finished tasks`);
     expect(finished - many).toBeLessThanOrEqual(5);

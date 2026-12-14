@@ -1,6 +1,6 @@
 // CLI slice 5, item 5: `queues pause`, `queues resume` and `queues set`, an administrator's changes
 // to a queue through put_queue, each audited with --on-behalf-of (the transaction's
-// ripresa.on_behalf_of) and shown as what changed. An unknown queue is refused with exit 6
+// durabo.on_behalf_of) and shown as what changed. An unknown queue is refused with exit 6
 // (put_queue would create it), an unknown setting, a bad value or one out of the engine's range with
 // exit 2, each changing nothing. At 7a19862 none of the three commands exists.
 
@@ -13,20 +13,20 @@ type Change = Record<string, { from: unknown; to: unknown }>;
 type Audit = { actor: string; on_behalf_of: string | null; details: { queue: string; changes: Change } };
 
 test('CLI slice 5, item 5: queues pause, resume and set change a queue through put_queue as an administrator, show what changed and are audited with --on-behalf-of; an unknown queue exits 6 and creates nothing, an unknown setting or a bad value exits 2 and changes nothing', async ({ db, procs }) => {
-  await db.query(`select * from ripresa_v1.put_queue('q', '{"max_running": 1}')`);
-  const audit = async () => db.query<Audit>("select actor, on_behalf_of, details from ripresa.audit where action = 'put_queue' order by seq");
-  const settings = async () => (await db.query<{ s: Record<string, unknown> }>("select to_jsonb(q) - 'updated_at' as s from ripresa.queues as q where name = 'q'"))[0]?.s;
+  await db.query(`select * from durabo_v1.put_queue('q', '{"max_running": 1}')`);
+  const audit = async () => db.query<Audit>("select actor, on_behalf_of, details from durabo.audit where action = 'put_queue' order by seq");
+  const settings = async () => (await db.query<{ s: Record<string, unknown> }>("select to_jsonb(q) - 'updated_at' as s from durabo.queues as q where name = 'q'"))[0]?.s;
   const startAudit = (await audit()).length;
   await withLoginRoles(db, { admin: ['administrator'], watcher: ['observer'] }, async (urls, roles) => {
     const as = (args: string[], env: Record<string, string> = {}, who = urls.admin as string) => cli(procs, null, args, { url: who, env });
     const message = (r: { stderr: string }) => (JSON.parse(r.stderr) as { error: { message: string } }).error.message;
 
     const paused = await as(['queues', 'pause', 'q', '--on-behalf-of', 'alice']);
-    expect({ code: paused.code, stdout: paused.stdout.trim() }).toEqual({ code: 0, stdout: 'queue q: paused: nothing in it is claimed until `ripresa queues resume q`\n  paused: false -> true' });
+    expect({ code: paused.code, stdout: paused.stdout.trim() }).toEqual({ code: 0, stdout: 'queue q: paused: nothing in it is claimed until `durabo queues resume q`\n  paused: false -> true' });
     // Nothing to change: said so, and nothing audited.
     expect((await as(['queues', 'pause', 'q'])).stdout.trim()).toBe('queue q: already paused, nothing changed');
 
-    const set = await as(['queues', 'set', 'q', 'max_running=3', 'keep_slots=true', 'max_outstanding=50', 'retention_ms=86400000', '--json'], { RIPRESA_ON_BEHALF_OF: 'bob' });
+    const set = await as(['queues', 'set', 'q', 'max_running=3', 'keep_slots=true', 'max_outstanding=50', 'retention_ms=86400000', '--json'], { DURABO_ON_BEHALF_OF: 'bob' });
     expect(set.code).toBe(0);
     expect(json(set)).toEqual({
       queue: 'q',
@@ -66,10 +66,10 @@ test('CLI slice 5, item 5: queues pause, resume and set change a queue through p
     const nosuch = await as(['queues', 'pause', 'nosuch', '--json']);
     expect({ code: nosuch.code, message: message(nosuch) }).toEqual({ code: 6, message: 'no queue "nosuch"' });
     expect((await as(['queues', 'set', 'nosuch', 'max_running=1'])).code).toBe(6);
-    expect(await db.query("select name from ripresa.queues where name = 'nosuch'")).toEqual([]);
+    expect(await db.query("select name from durabo.queues where name = 'nosuch'")).toEqual([]);
     const refusals: Array<[string[], string]> = [
       [['bogus=1'], 'unknown setting "bogus": `queues set` changes max_running, max_running_per_key, keep_slots, keep_slots_per_key, max_outstanding, retention_ms, max_task_messages, max_task_children, max_log_entries'],
-      [['paused=true'], 'unknown setting "paused": `ripresa queues pause` and `queues resume` pause and resume a queue'],
+      [['paused=true'], 'unknown setting "paused": `durabo queues pause` and `queues resume` pause and resume a queue'],
       [['default_lease_ms=5000'], 'unknown setting "default_lease_ms"'],
       [['max_running=lots'], 'max_running takes a whole number, or none to remove the limit, not "lots"'],
       [['retention_ms=none'], 'retention_ms takes a whole number of milliseconds, not "none"'],
@@ -83,7 +83,7 @@ test('CLI slice 5, item 5: queues pause, resume and set change a queue through p
       [['=4'], '"=4" isn\'t <setting>=<value>'],
       [['max_running=0'], 'max_running'],
       [['max_running_per_key=1001'], 'max_running_per_key'],
-      [[], '`ripresa queues set` needs <setting>=<value>'],
+      [[], '`durabo queues set` needs <setting>=<value>'],
     ];
     for (const [words, said] of refusals) {
       const r = await as(['queues', 'set', 'q', ...words, '--json']);

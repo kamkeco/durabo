@@ -25,14 +25,14 @@ test.describe('python sdk: enqueue in the application transaction', () => {
       const back = JSON.parse(rolled.stdout.trim().split('\n').at(-1) ?? '{}') as Placed;
       expect(back).toMatchObject({ orders: 0, task: null });
       expect(back.task_id).toMatch(/^[0-9a-f-]{36}$/);
-      expect(await db.query('select count(*)::int as n from ripresa_test.tasks')).toEqual([{ n: 0 }]);
-      expect(await db.query('select count(*)::int as n from ripresa.idempotency_keys')).toEqual([{ n: 0 }]);
+      expect(await db.query('select count(*)::int as n from durabo_test.tasks')).toEqual([{ n: 0 }]);
+      expect(await db.query('select count(*)::int as n from durabo.idempotency_keys')).toEqual([{ n: 0 }]);
 
       const committed = await python.run('adapters.py', [example, 'commit', flavor], { timeoutMs: 60_000 });
       expect(committed.code).toBe(0);
       const kept = JSON.parse(committed.stdout.trim().split('\n').at(-1) ?? '{}') as Placed;
       expect(kept).toMatchObject({ orders: 1, task: 'ready' });
-      expect(await db.query('select id::text, queue, task, state from ripresa_test.tasks')).toEqual([
+      expect(await db.query('select id::text, queue, task, state from durabo_test.tasks')).toEqual([
         { id: kept.task_id, queue: 'orders', task: 'charge-order', state: 'ready' },
       ]);
     });

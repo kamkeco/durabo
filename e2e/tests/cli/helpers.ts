@@ -1,9 +1,9 @@
 // Helpers for the CLI's tests: the built CLI, run as a process through `procs` against test
-// databases, and login roles mapped onto Ripresa's roles.
+// databases, and login roles mapped onto Durabo's roles.
 //
-// The CLI under test is cli/dist/ripresa.cjs, run with this Node, or RIPRESA_CLI_BIN when set (CI
+// The CLI under test is cli/dist/durabo.cjs, run with this Node, or DURABO_CLI_BIN when set (CI
 // points it at the single executable). The bundle is built here when it's missing or older than
-// its sources (cli/src, the SDK's sources, sql/ripresa, sql/migrations), once per run: test
+// its sources (cli/src, the SDK's sources, sql/durabo, sql/migrations), once per run: test
 // workers take a lock directory, and the first builds while the others wait.
 
 import { execFileSync } from 'node:child_process';
@@ -16,7 +16,7 @@ import type { ManagedProcess } from '../../support/processes.ts';
 import { quoteIdent, withRoles } from '../security/helpers.ts';
 
 export const CLI_DIR = join(REPO_ROOT, 'cli');
-const BUNDLE = join(CLI_DIR, 'dist', 'ripresa.cjs');
+const BUNDLE = join(CLI_DIR, 'dist', 'durabo.cjs');
 const LOCK = join(CLI_DIR, '.build-lock');
 
 function newest(dir: string): number {
@@ -33,7 +33,7 @@ function stale(): boolean {
   const built = statSync(BUNDLE).mtimeMs;
   const sources = Math.max(
     newest(join(CLI_DIR, 'src')), statSync(join(CLI_DIR, 'build.mjs')).mtimeMs, statSync(join(CLI_DIR, 'package-lock.json')).mtimeMs,
-    newest(join(REPO_ROOT, 'sdk', 'typescript', 'src')), newest(join(REPO_ROOT, 'sql', 'ripresa')), newest(join(REPO_ROOT, 'sql', 'migrations')),
+    newest(join(REPO_ROOT, 'sdk', 'typescript', 'src')), newest(join(REPO_ROOT, 'sql', 'durabo')), newest(join(REPO_ROOT, 'sql', 'migrations')),
   );
   return sources > built;
 }
@@ -74,7 +74,7 @@ async function ensureBuilt(): Promise<void> {
   }
 }
 
-/** The bundle, built if stale, even when RIPRESA_CLI_BIN names the single executable: to copy it. */
+/** The bundle, built if stale, even when DURABO_CLI_BIN names the single executable: to copy it. */
 export async function cliBundle(): Promise<string> {
   await ensureBuilt();
   return BUNDLE;
@@ -82,7 +82,7 @@ export async function cliBundle(): Promise<string> {
 
 /** The command that runs the CLI. */
 export async function cliCommand(): Promise<string[]> {
-  const bin = process.env.RIPRESA_CLI_BIN;
+  const bin = process.env.DURABO_CLI_BIN;
   if (bin) return [bin];
   await ensureBuilt();
   return [process.execPath, BUNDLE];
@@ -105,14 +105,14 @@ export interface CliOptions {
 
 /** Variables a developer's shell may set that would point the CLI elsewhere. */
 const CLEAN_ENV: Record<string, undefined> = Object.fromEntries(
-  ['RIPRESA_URL', 'PGHOST', 'PGHOSTADDR', 'PGPORT', 'PGDATABASE', 'PGUSER', 'PGPASSWORD', 'PGSSLMODE', 'PGSSLROOTCERT', 'PGSSLCERT', 'PGSSLKEY', 'PGOPTIONS', 'PGSERVICE', 'RIPRESA_SQL_DIR', 'RIPRESA_BUNDLE', 'RIPRESA_MIGRATE_BACKOFF_MS', 'RIPRESA_ON_BEHALF_OF'].map((k) => [k, undefined]),
+  ['DURABO_URL', 'PGHOST', 'PGHOSTADDR', 'PGPORT', 'PGDATABASE', 'PGUSER', 'PGPASSWORD', 'PGSSLMODE', 'PGSSLROOTCERT', 'PGSSLCERT', 'PGSSLKEY', 'PGOPTIONS', 'PGSERVICE', 'DURABO_SQL_DIR', 'DURABO_BUNDLE', 'DURABO_MIGRATE_BACKOFF_MS', 'DURABO_ON_BEHALF_OF'].map((k) => [k, undefined]),
 );
 
 /** Starts the CLI and returns its process, for a test that stops it or runs another beside it. */
 export async function startCli(procs: Processes, db: Pick<TestDb, 'directUrl'> | null, args: readonly string[], options: CliOptions = {}): Promise<ManagedProcess> {
   const url = options.url === undefined ? db?.directUrl : options.url;
   const command = [...(options.bundle === undefined ? await cliCommand() : [process.execPath, options.bundle]), ...args, ...(url ? ['--url', url] : [])];
-  return procs.spawn(`ripresa-${args[0] ?? 'cli'}`, command, { env: { ...CLEAN_ENV, ...options.env } });
+  return procs.spawn(`durabo-${args[0] ?? 'cli'}`, command, { env: { ...CLEAN_ENV, ...options.env } });
 }
 
 /** A process the CLI ran, waited for: its exit code and output. */
@@ -143,7 +143,7 @@ export function stackTraceIn(text: string): string | null {
 }
 
 /**
- * Login roles named `<database>_<suffix>` with password `secret`, mapped onto Ripresa roles by
+ * Login roles named `<database>_<suffix>` with password `secret`, mapped onto Durabo roles by
  * configure_grants, and URLs for them; dropped afterwards, pass or fail.
  */
 export async function withLoginRoles<T>(
@@ -154,16 +154,16 @@ export async function withLoginRoles<T>(
   return withRoles(db, Object.keys(mapping), async (roles) => {
     const grants: Record<string, string[]> = {};
     const urls: Record<string, string> = {};
-    for (const [suffix, ripresaRoles] of Object.entries(mapping)) {
+    for (const [suffix, duraboRoles] of Object.entries(mapping)) {
       const role = roles[suffix] as string;
       await db.query(`alter role ${quoteIdent(role)} login password 'secret'`);
-      for (const r of ripresaRoles) (grants[r] ??= []).push(role);
+      for (const r of duraboRoles) (grants[r] ??= []).push(role);
       const url = new URL(db.directUrl);
       url.username = role;
       url.password = 'secret';
       urls[suffix] = url.toString();
     }
-    await db.query('select * from ripresa_v1.configure_grants($1)', [JSON.stringify(grants)]);
+    await db.query('select * from durabo_v1.configure_grants($1)', [JSON.stringify(grants)]);
     return fn(urls, roles);
   });
 }
@@ -173,7 +173,7 @@ export const WORKER_ID = '00000000-0000-4000-8000-0000000000e1';
 /** Enqueues `n` tasks of `task` in `queue`; returns their ids in order. */
 export async function enqueue(db: TestDb, queue: string, task: string, n: number, options: Record<string, unknown> = {}): Promise<string[]> {
   const rows = await db.query<{ task_id: string }>(
-    `select (ripresa_v1.enqueue($1, $2, '{}'::jsonb, $3::jsonb)).task_id from generate_series(1, $4::int)`,
+    `select (durabo_v1.enqueue($1, $2, '{}'::jsonb, $3::jsonb)).task_id from generate_series(1, $4::int)`,
     [queue, task, JSON.stringify(options), n],
   );
   return rows.map((r) => r.task_id);
@@ -181,7 +181,7 @@ export async function enqueue(db: TestDb, queue: string, task: string, n: number
 
 /** Claims up to `limit` tasks of `task`@`version` in `queue` as WORKER_ID. */
 export async function claim(db: TestDb, queue: string, task: string, limit = 1, version = 1): Promise<Array<{ task_id: string; epoch: string; lease_token: string }>> {
-  return db.query('select task_id, epoch, lease_token from ripresa_v1.claim($1, $2, $3::jsonb, $4, 30000)', [
+  return db.query('select task_id, epoch, lease_token from durabo_v1.claim($1, $2, $3::jsonb, $4, 30000)', [
     WORKER_ID, queue, JSON.stringify([{ task, version }]), limit,
   ]);
 }

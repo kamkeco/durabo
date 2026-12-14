@@ -29,9 +29,9 @@ import sys
 import time
 from typing import Any
 
+import durabo
+import durabo._worker as worker_module
 import psycopg
-import ripresa
-import ripresa._worker as worker_module
 from psycopg_pool import AsyncConnectionPool, ConnectionPool
 
 KIND, MODE = sys.argv[1], sys.argv[2]
@@ -40,7 +40,7 @@ TERMINAL = ("succeeded", "failed", "quarantined", "cancelled")
 
 
 def _short(kwargs: dict[str, Any]) -> dict[str, Any]:
-    if str(kwargs.get("name", "")).startswith("ripresa-transactions"):
+    if str(kwargs.get("name", "")).startswith("durabo-transactions"):
         kwargs["max_lifetime"] = LIFETIME
     return kwargs
 
@@ -58,11 +58,11 @@ class _SyncPool(ConnectionPool):  # type: ignore[type-arg]
 worker_module.AsyncConnectionPool = _AsyncPool  # type: ignore[misc]
 worker_module.ConnectionPool = _SyncPool  # type: ignore[misc]
 
-app = ripresa.App()
+app = durabo.App()
 
 
 @app.task("txpool_async", queue="txpool")
-async def txpool_async(ctx: ripresa.Context, p: dict[str, Any]) -> dict[str, int]:
+async def txpool_async(ctx: durabo.Context, p: dict[str, Any]) -> dict[str, int]:
     async def write(conn: psycopg.AsyncConnection[Any]) -> dict[str, int]:
         await conn.execute("select 1")
         return {"epoch": ctx.epoch, "pid": conn.info.backend_pid}
@@ -71,7 +71,7 @@ async def txpool_async(ctx: ripresa.Context, p: dict[str, Any]) -> dict[str, int
 
 
 @app.task("txpool_sync", queue="txpool")
-def txpool_sync(ctx: ripresa.SyncContext, p: dict[str, Any]) -> dict[str, int]:
+def txpool_sync(ctx: durabo.SyncContext, p: dict[str, Any]) -> dict[str, int]:
     def write(conn: psycopg.Connection[Any]) -> dict[str, int]:
         conn.execute("select 1")
         return {"epoch": ctx.epoch, "pid": conn.info.backend_pid}
@@ -88,7 +88,7 @@ async def round_of(db: psycopg.AsyncConnection[Any], n: int) -> list[int]:
     ids = []
     for _ in range(3):
         cur = await db.execute(
-            "select task_id from ripresa_v1.enqueue('txpool', %s, '{}', '{\"max_attempts\": 1}')", (f"txpool_{KIND}",)
+            "select task_id from durabo_v1.enqueue('txpool', %s, '{}', '{\"max_attempts\": 1}')", (f"txpool_{KIND}",)
         )
         row = await cur.fetchone()
         assert row is not None
@@ -96,7 +96,7 @@ async def round_of(db: psycopg.AsyncConnection[Any], n: int) -> list[int]:
     deadline = time.monotonic() + 30.0
     while True:
         cur = await db.execute(
-            "select state, result, error->>'type' from ripresa_test.tasks where id = any(%s) order by id", (ids,)
+            "select state, result, error->>'type' from durabo_test.tasks where id = any(%s) order by id", (ids,)
         )
         rows = await cur.fetchall()
         if all(r[0] in TERMINAL for r in rows) or time.monotonic() > deadline:
@@ -151,5 +151,5 @@ async def main() -> None:
 
 
 if __name__ == "__main__":
-    ripresa.enable_logging(logging.INFO)
+    durabo.enable_logging(logging.INFO)
     asyncio.run(main())

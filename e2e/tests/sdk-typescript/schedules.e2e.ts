@@ -45,7 +45,7 @@ test.describe('typescript sdk: schedules (E10)', () => {
     // deleteSchedule: deleted, then not found; audited without values.
     expect([r.deleted, r.deletedAgain]).toEqual(['deleted', 'not_found']);
     const audit = await db.query<{ action: string; reason: string | null }>(
-      "select action, details ->> 'reason' as reason from ripresa.audit where details ->> 'schedule' = 'nightly' and action like '%delete%'",
+      "select action, details ->> 'reason' as reason from durabo.audit where details ->> 'schedule' = 'nightly' and action like '%delete%'",
     );
     expect(audit).toEqual([{ action: expect.stringMatching(/delete/), reason: 'the e2e test' }]);
 
@@ -53,13 +53,13 @@ test.describe('typescript sdk: schedules (E10)', () => {
     expect(r.both).toEqual({ name: 'ValueProfileError', message: 'schedule: give cron or everyMs, not both' });
     expect(r.refused).toMatchObject({ name: 'ValueProfileError', message: expect.stringMatching(/cron/) });
     expect(r.byName).toEqual({ name: 'ValueProfileError', message: 'queue: is required with a task given by its name' });
-    expect(await db.one("select count(*)::int as n from ripresa.schedules where name = 'x'")).toEqual({ n: 0 });
+    expect(await db.one("select count(*)::int as n from durabo.schedules where name = 'x'")).toEqual({ n: 0 });
   });
 
   test('a definition with every field, by interval and by cron: each stored value is the one sent, field by field, and calls on a client roll back with its transaction', { timeout: 60_000 }, async ({ db, typescript }) => {
     const r = lastJson((await typescript.run('producer.ts', ['schedules-full'])).stdout);
     expect([r.every, r.cron]).toMatchObject([{ name: 'every_field', status: 'created' }, { name: 'cron_field', status: 'created' }]);
-    const stored = async (name: string): Promise<Record<string, unknown>> => (await db.one<{ spec: Record<string, unknown> }>('select spec from ripresa.schedules where name = $1', [name])).spec;
+    const stored = async (name: string): Promise<Record<string, unknown>> => (await db.one<{ spec: Record<string, unknown> }>('select spec from durabo.schedules where name = $1', [name])).spec;
 
     const every = await stored('every_field');
     expect(Object.keys(every).sort()).toEqual(['anchor', 'catch_up_max', 'every_ms', 'grace_ms', 'missed', 'options', 'overlap', 'payload', 'queue', 'task', 'time_zone']);
@@ -114,7 +114,7 @@ test.describe('typescript sdk: schedules (E10)', () => {
     expect(r.reconcileInTx).toMatchObject([{ name: 'tx_a', status: 'created' }]);
     expect([r.seenInTx, r.seenAfter]).toEqual([2, 0]);
     expect([r.deleteInTx, r.goneInTx, r.keptAfter]).toEqual(['deleted', 0, 'cron_field']);
-    expect(await db.one("select count(*)::int as n from ripresa.schedules where name in ('rolled_back', 'tx_a')")).toEqual({ n: 0 });
-    expect(await db.one("select count(*)::int as n from ripresa.audit where details ->> 'schedule' = 'cron_field' and action like '%delete%'")).toEqual({ n: 0 });
+    expect(await db.one("select count(*)::int as n from durabo.schedules where name in ('rolled_back', 'tx_a')")).toEqual({ n: 0 });
+    expect(await db.one("select count(*)::int as n from durabo.audit where details ->> 'schedule' = 'cron_field' and action like '%delete%'")).toEqual({ n: 0 });
   });
 });

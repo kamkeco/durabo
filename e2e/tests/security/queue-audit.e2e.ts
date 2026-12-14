@@ -24,12 +24,12 @@ const SETTINGS: [string, unknown][] = [
 const LIMITS = ['max_running', 'max_running_per_key', 'max_outstanding'];
 
 async function settings(e: Engine, queue: string): Promise<Record<string, unknown>> {
-  return (await e.one<{ s: Record<string, unknown> }>('select to_jsonb(q) as s from ripresa.queues as q where q.name = $1', [queue])).s;
+  return (await e.one<{ s: Record<string, unknown> }>('select to_jsonb(q) as s from durabo.queues as q where q.name = $1', [queue])).s;
 }
 
 async function audited(e: Engine, queue: string): Promise<unknown[]> {
   const rows = await e.query<{ changes: unknown }>(
-    "select details -> 'changes' as changes from ripresa.audit where action = 'put_queue' and details ->> 'queue' = $1 order by seq",
+    "select details -> 'changes' as changes from durabo.audit where action = 'put_queue' and details ->> 'queue' = $1 order by seq",
     [queue],
   );
   return rows.map((r) => r.changes);

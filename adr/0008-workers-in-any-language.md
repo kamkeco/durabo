@@ -8,7 +8,7 @@ pgtask keeps its state machine in Rust, so its TypeScript and Go SDKs can only e
 
 ## Decision
 
-The SQL protocol `ripresa_v1` is the only interface between the engine and workers. Every transition, fence, retry decision and timer lives in it (ADR 0002), so an SDK needs nothing but a PostgreSQL driver. The protocol is versioned: `protocol_range()` says which versions a schema speaks; an SDK's first call on every connection, the stateless `hello(p_protocol, p_client)`, raises `RP002` when the schema doesn't speak the SDK's protocol (OI-17), though nothing can force a client that skips it to negotiate; and an incompatible change is a new schema (`ripresa_v2`) installed beside the old one. The value profile (contract §4) guarantees that every value the engine accepts can be decoded by every conforming SDK, and the conformance suite (E14) defines what conforming means.
+The SQL protocol `durabo_v1` is the only interface between the engine and workers. Every transition, fence, retry decision and timer lives in it (ADR 0002), so an SDK needs nothing but a PostgreSQL driver. The protocol is versioned: `protocol_range()` says which versions a schema speaks; an SDK's first call on every connection, the stateless `hello(p_protocol, p_client)`, raises `RP002` when the schema doesn't speak the SDK's protocol (OI-17), though nothing can force a client that skips it to negotiate; and an incompatible change is a new schema (`durabo_v2`) installed beside the old one. The value profile (contract §4) guarantees that every value the engine accepts can be decoded by every conforming SDK, and the conformance suite (E14) defines what conforming means.
 
 ## Consequences
 

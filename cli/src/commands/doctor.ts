@@ -28,7 +28,7 @@ export const doctor: CommandSpec<Ctx> = {
     const facts = await gatherFacts(db, Number(db.client.port));
     const checks: CheckResult[] = [checkVersion(facts), await checkEngine(db, facts), await checkPrivileges(db, facts)];
     checks.push(await checkSchema(db, facts));
-    const other = await ctx.open({ applicationName: 'ripresa-cli-doctor' });
+    const other = await ctx.open({ applicationName: 'durabo-cli-doctor' });
     checks.push(await checkListen(db, other));
     checks.push(await checkPooler(db, other, facts));
     checks.push(await checkTick(db, facts));
@@ -41,7 +41,7 @@ export const doctor: CommandSpec<Ctx> = {
     if (ctx.json) {
       ctx.emit({ target: db.target.description, checks, problems, warnings });
     } else {
-      ctx.out(`ripresa doctor: ${db.target.description}\n`);
+      ctx.out(`durabo doctor: ${db.target.description}\n`);
       const width = Math.max(...checks.map((c) => c.check.length)) + 2;
       for (const c of checks) {
         ctx.out(`${LABEL[c.status].padEnd(9)}${c.check.padEnd(width)}${c.summary}`);

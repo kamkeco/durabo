@@ -37,7 +37,7 @@ ael.Requirement("online_upgrade") {
 
 ael.Constraint("release") {
     title = "Durabo release boundary"
-    statement = "Durabo retains ripresa, RIPRESA_*, ripresa_v1 and persisted encoding identifiers. The 1.0 surface covers SQL including E22, Python, CLI and observability. Application TypeScript, the web UI and E22 SDK wrappers are 1.1 work. The tested Node admin client already ships inside the CLI."
+    statement = "The package and CLI use durabo, environment variables use DURABO_*, and the SQL schemas are durabo and durabo_v1. Encrypted values use durabo/1. The 1.0 surface covers SQL including E22, Python, CLI and observability. Application TypeScript, the web UI and E22 SDK wrappers are 1.1 work. The tested Node admin client already ships inside the CLI."
     category = "compatibility"
     scope = [ref.component("engine"), ref.component("cli"), ref.component("python"), ref.component("typescript")]
     description = "1.x is additive. Keep public arguments, results, errors, replay semantics, state transitions and telemetry names stable. Preserve historical checksums. Recovery, upgrades and observability stay open under Apache-2.0. Signing requires a passing reference run committed under the release engine's SQL hash. Release CI also checks fencing under faults."
@@ -52,7 +52,7 @@ impl.Bind(ref.constraint("release")) {
 
 ael.Constraint("plain_postgres") {
     title = "One ordinary PostgreSQL database"
-    statement = "PostgreSQL 15–18 in UTF-8, no required extension or coordinator. Apply sql/ripresa lexically in one transaction on a fresh database. Keep hot SQL static with cached plans."
+    statement = "PostgreSQL 15–18 in UTF-8, no required extension or coordinator. Apply sql/durabo lexically in one transaction on a fresh database. Keep hot SQL static with cached plans."
     category = "platform"
     scope = [ref.component("engine")]
 }
@@ -62,7 +62,7 @@ impl.Bind(ref.constraint("plain_postgres")) {
 }
 
 ael.Interface("protocol") {
-    title = "ripresa_v1"
+    title = "durabo_v1"
     statement = "Clients bind parameters to versioned SECURITY DEFINER functions. hello checks the caller protocol without session state. protocol_range advertises compatibility. Expected outcomes are data."
     mechanism = "wire"
     delivery = "PostgreSQL transaction commit. A missing response leaves the outcome unknown."
@@ -73,10 +73,10 @@ ael.Interface("protocol") {
 
 impl.Bind(ref.interface("protocol")) {
     code = [
-        impl.file("sql/ripresa/000_schemas.sql")
-        impl.file("sql/ripresa/100_queues.sql")
-        impl.file("sql/ripresa/960_roles.sql")
-        impl.file("sql/ripresa/990_finish.sql")
+        impl.file("sql/durabo/000_schemas.sql")
+        impl.file("sql/durabo/100_queues.sql")
+        impl.file("sql/durabo/960_roles.sql")
+        impl.file("sql/durabo/990_finish.sql")
     ]
     verified_by = [
         impl.file("e2e/tests/stable/inventory.e2e.ts")
@@ -95,7 +95,7 @@ ael.Interface("json_values") {
 }
 
 impl.Bind(ref.interface("json_values")) {
-    code = [impl.file("sql/ripresa/010_value_profile.sql"), impl.file("sql/ripresa/060_constraints.sql")]
+    code = [impl.file("sql/durabo/010_value_profile.sql"), impl.file("sql/durabo/060_constraints.sql")]
     verified_by = [
         impl.file("e2e/tests/engine/value-profile.e2e.ts")
         impl.file("e2e/tests/sdk-python/boundary.e2e.ts")
@@ -132,7 +132,7 @@ impl.Bind(ref.invariant("snapshots")) {
 
 ael.Config(ref.component("engine"), "test_install") {
     title = "Virtual clock eligibility"
-    statement = "Only an installation stamped by ripresa.install_test=on honors a valid ripresa.fake_now on both clocks. Ignore it elsewhere."
+    statement = "Only an installation stamped by durabo.install_test=on honors a valid durabo.fake_now on both clocks. Ignore it elsewhere."
     values = ["off", "on"]
     default = "off"
     set_at = "boot"
@@ -140,9 +140,9 @@ ael.Config(ref.component("engine"), "test_install") {
 
 impl.Bind(ref.component("engine").config("test_install")) {
     code = [
-        impl.file("sql/ripresa/000_schemas.sql")
-        impl.file("sql/ripresa/005_clock.sql")
-        impl.file("sql/ripresa/990_finish.sql")
+        impl.file("sql/durabo/000_schemas.sql")
+        impl.file("sql/durabo/005_clock.sql")
+        impl.file("sql/durabo/990_finish.sql")
     ]
 }
 
@@ -188,7 +188,7 @@ ael.Decision("database_authority") {
 
 ael.Decision("two_clocks") {
     title = "Select at statement time, decide after locking"
-    statement = "ripresa.now() fixes selection and report time. Sample ripresa.fence_now() after each row lock for expiry, due times and transition timestamps. Wall time also budgets tick work and supplies UUID time."
+    statement = "durabo.now() fixes selection and report time. Sample durabo.fence_now() after each row lock for expiry, due times and transition timestamps. Wall time also budgets tick work and supplies UUID time."
     rationale = "A statement can wait through expiry. Only the authority that holds the lock can safely decide whether to write."
     governs = [ref.component("engine"), ref.component("maintenance")]
     rejected_alternatives = {

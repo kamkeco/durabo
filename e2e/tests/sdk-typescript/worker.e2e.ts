@@ -39,7 +39,7 @@ test.describe('typescript sdk: workers', () => {
       expect(await taskRow(db, id)).toMatchObject({ state: 'ready', failures: 0 });
       expect(await attempts(db, id)).toEqual([{ epoch: 1, outcome: 'released' }]);
     }
-    expect((await db.one<{ draining: boolean }>('select draining from ripresa.workers')).draining).toBe(true);
+    expect((await db.one<{ draining: boolean }>('select draining from durabo.workers')).draining).toBe(true);
 
     await typescript.worker(['--queues', 'slots', '--concurrency', '2']);
     for (const id of ids) await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('succeeded');
@@ -48,13 +48,13 @@ test.describe('typescript sdk: workers', () => {
 
   test('a task enqueued from SQL runs on a TypeScript worker serving several queues', { timeout: 60_000 }, async ({ db, typescript }) => {
     await typescript.worker(['--queues', 'basic,slots', '--concurrency', '2']);
-    const sum = (await db.one<{ task_id: string }>(`select task_id from ripresa_v1.enqueue('basic', 'add', '{"a": 2, "b": 3}')`)).task_id;
+    const sum = (await db.one<{ task_id: string }>(`select task_id from durabo_v1.enqueue('basic', 'add', '{"a": 2, "b": 3}')`)).task_id;
     const held = await enqueue(db, 'slots', 'hold', { ms: 50 });
     await expect.poll(() => taskState(db, sum), { timeout: 20_000 }).toBe('succeeded');
     await expect.poll(() => taskState(db, held), { timeout: 20_000 }).toBe('succeeded');
     expect((await taskRow(db, sum)).result).toEqual({ sum: 5 });
-    const info = await db.one<{ queues: string[]; sdk: string; capabilities: Array<{ task: string; version: number }> }>('select queues, sdk, capabilities from ripresa.workers');
-    expect(info).toMatchObject({ queues: ['basic', 'slots'], sdk: 'ripresa-typescript/0.0.1' });
+    const info = await db.one<{ queues: string[]; sdk: string; capabilities: Array<{ task: string; version: number }> }>('select queues, sdk, capabilities from durabo.workers');
+    expect(info).toMatchObject({ queues: ['basic', 'slots'], sdk: 'durabo-typescript/0.0.1' });
     expect(info.capabilities.map((c) => `${c.task}@${c.version}`)).toContain('add@1');
   });
 
@@ -62,15 +62,15 @@ test.describe('typescript sdk: workers', () => {
     const worker = await typescript.worker(['--queues', 'basic']);
     const id = await enqueue(db, 'basic', 'cancellable', {});
     await waitForEffect(fx, id, 'wait', { phase: 'start' });
-    expect((await db.one<{ status: string }>('select ripresa_v1.cancel($1) as status', [id])).status).toBe('cancel_requested');
+    expect((await db.one<{ status: string }>('select durabo_v1.cancel($1) as status', [id])).status).toBe('cancel_requested');
 
     await expect.poll(() => taskState(db, id), { timeout: 10_000 }).toBe('cancelled');
     const aborted = await waitForEffect(fx, id, 'wait', { phase: 'cancelled' });
     expect(aborted.detail).toEqual({ reason: 'Cancelled' });
     expect(await fxSummary(fx, id)).toEqual({ 's1/done@1': 1, 'wait/start@1': 1, 'wait/cancelled@1': 1 });
     expect(await attempts(db, id)).toEqual([{ epoch: 1, outcome: 'cancelled' }]);
-    await worker.waitForLine(/INFO ripresa\.worker: cancellation requested for task \S+; aborting its handler/);
-    await worker.waitForLine(/INFO ripresa\.worker: task \S+ cancelled/);
+    await worker.waitForLine(/INFO durabo\.worker: cancellation requested for task \S+; aborting its handler/);
+    await worker.waitForLine(/INFO durabo\.worker: task \S+ cancelled/);
   });
 
   test('failures: retried, non-retryable, unstorable error reports and oversized results', { timeout: 60_000 }, async ({ db, fx, typescript }) => {
@@ -90,8 +90,8 @@ test.describe('typescript sdk: workers', () => {
     expect(await taskRow(db, badError)).toMatchObject({ failures: 1 });
     expect(await taskRow(db, huge)).toMatchObject({ failures: 1, error: { type: 'value_profile', message: expect.stringMatching(/^result: must be at most 1048576 bytes/) } });
     // Logged with type and message (logging.e2e.ts checks the bounds and what's never logged).
-    expect(worker.output()).toMatch(/WARN ripresa\.worker: task \S+ failed on attempt 1 \(Error: boom\); retry at/);
-    expect(worker.output()).toMatch(/ERROR ripresa\.worker: task \S+ failed for good on attempt 2: Error: boom \{/);
+    expect(worker.output()).toMatch(/WARN durabo\.worker: task \S+ failed on attempt 1 \(Error: boom\); retry at/);
+    expect(worker.output()).toMatch(/ERROR durabo\.worker: task \S+ failed for good on attempt 2: Error: boom \{/);
   });
 
   test('an error whose getters or proxy traps throw is still reported: the task fails with it, not lease_expired', { timeout: 60_000 }, async ({ db, typescript }) => {
@@ -124,7 +124,7 @@ test.describe('typescript sdk: workers', () => {
           if nextval('public.rp_${table}') <= ${times} then raise exception '${message}' using errcode = '${code}'; end if;
           return new;
         end $$`);
-      await db.query(`create or replace trigger rp_${table} before insert on ripresa.${table} for each row execute function public.rp_${table}()`);
+      await db.query(`create or replace trigger rp_${table} before insert on durabo.${table} for each row execute function public.rp_${table}()`);
     };
     const inserts = async (table: string): Promise<number> => Number((await db.one<{ n: string }>(`select last_value as n from public.rp_${table}`)).n);
     await inject('attempts', '40P01', 1); // the claim's
@@ -150,7 +150,7 @@ test.describe('typescript sdk: workers', () => {
     await waitForEffect(fx, busy, 'hold', { phase: 'start' });
     // Another worker claims a task with a 1 s lease and vanishes.
     const orphan = await enqueue(db, 'other', 'job', {}, { max_attempts: 3, retry: { kind: 'fixed', delay_ms: 60_000 } });
-    await db.query(`select * from ripresa_v1.claim(gen_random_uuid(), 'other', '[{"task": "job", "version": 1}]', 1, 1000)`);
+    await db.query(`select * from durabo_v1.claim(gen_random_uuid(), 'other', '[{"task": "job", "version": 1}]', 1, 1000)`);
     // Reaped as a loss of the recovery budget (revised OI-14), retried at once whatever the policy's
     // 60 s delay, and nobody serves 'other', so it stays ready.
     await expect.poll(async () => (await taskRow(db, orphan)).losses, { timeout: 10_000 }).toBe(1);
@@ -160,12 +160,12 @@ test.describe('typescript sdk: workers', () => {
   });
 
   test("idle waits come from tick's report, on the database clock", { timeout: 60_000 }, async ({ db, typescript }) => {
-    // The worker's clock is frozen in 2020 (ripresa.fake_now); the next task is due a minute later.
+    // The worker's clock is frozen in 2020 (durabo.fake_now); the next task is due a minute later.
     const at = '2020-01-01T00:00:00.000Z';
     const session = await db.session();
     await setFakeNow(session, at);
-    await session.query(`select ripresa_v1.enqueue('basic', 'add', '{"a": 1, "b": 1}', '{"run_at": "2020-01-01T00:01:00Z"}')`);
-    const worker = await typescript.worker(['--queues', 'basic', '--poll', '1000'], { env: { ...fakeNowEnv(at), RIPRESA_LOG_LEVEL: 'debug' } });
+    await session.query(`select durabo_v1.enqueue('basic', 'add', '{"a": 1, "b": 1}', '{"run_at": "2020-01-01T00:01:00Z"}')`);
+    const worker = await typescript.worker(['--queues', 'basic', '--poll', '1000'], { env: { ...fakeNowEnv(at), DURABO_LOG_LEVEL: 'debug' } });
     await worker.waitForLine(/idle: next item due in 60000 ms \(database clock\); waiting 1000 ms/, { timeoutMs: 10_000 });
     expect(worker.output()).not.toMatch(/waiting 10 ms/);
   });
@@ -176,7 +176,7 @@ test.describe('typescript sdk: workers', () => {
     // wrapper's first nine calls return that row. Polls are a minute apart: only the backoff claims.
     const held = await enqueue(db, 'basic', 'cancellable', {});
     await wrapClaim(db, { giveUp: 9 });
-    const worker = await typescript.worker(['--queues', 'basic', '--poll', '60000'], { env: { RIPRESA_LOG_LEVEL: 'debug' } });
+    const worker = await typescript.worker(['--queues', 'basic', '--poll', '60000'], { env: { DURABO_LOG_LEVEL: 'debug' } });
     await waitForEffect(fx, held, 'wait', { phase: 'start' });
     const backoffs = (): number[] =>
       [...worker.output().matchAll(/a claim gave up at its bound of heads it couldn't take; claiming again in (\d+) ms/g)].map((m) => Number(m[1]));
@@ -192,7 +192,7 @@ test.describe('typescript sdk: workers', () => {
     // Once a claim has taken work, the backoff starts at 10 ms again.
     const next = await enqueue(db, 'basic', 'add', { a: 1, b: 2 });
     await db.query('truncate public.claim_calls'); // nine more calls give up
-    await db.query('select ripresa_v1.cancel($1)', [held]); // frees the worker's only slot
+    await db.query('select durabo_v1.cancel($1)', [held]); // frees the worker's only slot
     await expect.poll(() => taskState(db, next), { timeout: 30_000 }).toBe('succeeded');
     expect(backoffs()).toEqual([...repeats, ...repeats]);
     expect(await attempts(db, held)).toEqual([{ epoch: 1, outcome: 'cancelled' }]);
@@ -206,7 +206,7 @@ test.describe('typescript sdk: workers', () => {
     // it doubled the wait before the error (80 ms here) instead of starting at 10 ms.
     const held = await enqueue(db, 'basic', 'cancellable', {});
     await wrapClaim(db, { giveUp: 6, failAt: 4 }); // calls 1 to 3 give up, call 4 fails, calls 5 to 7 give up
-    const worker = await typescript.worker(['--queues', 'basic', '--poll', '60000'], { env: { RIPRESA_LOG_LEVEL: 'debug' } });
+    const worker = await typescript.worker(['--queues', 'basic', '--poll', '60000'], { env: { DURABO_LOG_LEVEL: 'debug' } });
     await waitForEffect(fx, held, 'wait', { phase: 'start' });
     const backoffs = (): number[] =>
       [...worker.output().matchAll(/a claim gave up at its bound of heads it couldn't take; claiming again in (\d+) ms/g)].map((m) => Number(m[1]));

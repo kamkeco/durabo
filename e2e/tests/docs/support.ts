@@ -25,7 +25,7 @@
 //   own-checks     shell commands that are only the repository's own checks and test suites
 //                  (OWN_CHECKS), which scripts/lint.sh and CI run: a docs test is part of the suite
 //   other-library  the code of a library a migration guide moves from (OTHER_LIBRARIES: Absurd,
-//                  DBOS), shown beside its Ripresa version: it uses that library and never Ripresa
+//                  DBOS), shown beside its Durabo version: it uses that library and never Durabo
 
 import { execFile, execFileSync } from 'node:child_process';
 import { mkdtempSync, readdirSync, readFileSync } from 'node:fs';
@@ -177,7 +177,7 @@ export const REASONS = ['needs-docker', 'placeholder', 'excerpt', 'fragment', 'd
 /**
  * The libraries the migration guides move from, each by what marks its code: its Python package
  * imported, its CLI run, or its SQL functions called. An "other-library" sample shows one of them
- * (a test can't run it without that library) and never names Ripresa (code that does is ours to run).
+ * (a test can't run it without that library) and never names Durabo (code that does is ours to run).
  */
 export const OTHER_LIBRARIES: Readonly<Record<string, RegExp>> = {
   Absurd: /^\s*(?:from|import)\s+absurd_sdk\b|^\s*absurdctl\s|\babsurd\.[a-z_]+\s*\(/m,
@@ -237,7 +237,7 @@ function simpleCommands(line: string): string[][] | null {
 /**
  * The commands of a shell sample that aren't the repository's own checks (comments and blank lines
  * aside): each simple command that isn't one of OWN_CHECKS's, word for word, with its arguments and
- * the suite's own settings (`RIPRESA_...=` before it); and each line whole that holds shell syntax
+ * the suite's own settings (`DURABO_...=` before it); and each line whole that holds shell syntax
  * `simpleCommands` doesn't read.
  */
 export function notOwnChecks(code: string): string[] {
@@ -250,7 +250,7 @@ export function notOwnChecks(code: string): string[] {
     }
     for (const words of commands) {
       let at = 0;
-      while (at < words.length && /^RIPRESA_[A-Z0-9_]*=/.test(words[at] as string)) at += 1;
+      while (at < words.length && /^DURABO_[A-Z0-9_]*=/.test(words[at] as string)) at += 1;
       const command = words.slice(at);
       const own = OWN_CHECKS.some((check) => {
         const wanted = check.split(' ');
@@ -359,7 +359,7 @@ export function sampleProblems(samples: readonly Sample[], claimed: ReadonlySet<
       case 'other-library': {
         const library = Object.keys(OTHER_LIBRARIES).find((name) => (OTHER_LIBRARIES[name] as RegExp).test(s.code));
         if (library === undefined) problems.push(`${where}: "other-library", but the sample uses none of ${Object.keys(OTHER_LIBRARIES).join(', ')}: a test can run it`);
-        else if (/ripresa/i.test(s.code)) problems.push(`${where}: "other-library", but the sample names Ripresa beside ${library}: a test can run Ripresa's code`);
+        else if (/durabo/i.test(s.code)) problems.push(`${where}: "other-library", but the sample names Durabo beside ${library}: a test can run Durabo's code`);
         break;
       }
       default:
@@ -444,7 +444,7 @@ export class Terminal {
   }
 
   static async open(procs: Processes, name: string, cwd: string, env: Readonly<Record<string, string | undefined>> = {}): Promise<Terminal> {
-    const state = mkdtempSync(join(tmpdir(), 'ripresa-docs-terminal-'));
+    const state = mkdtempSync(join(tmpdir(), 'durabo-docs-terminal-'));
     const proc = await procs.spawn(name, ['bash', '--noprofile', '--norc'], { cwd, env, stdin: true });
     return new Terminal(proc, state);
   }

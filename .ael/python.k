@@ -12,12 +12,12 @@ ael.Interface("python_api") {
 
 impl.Bind(ref.interface("python_api")) {
     code = [
-        impl.file("sdk/python/src/ripresa/__init__.py")
-        impl.symbol("App", file="sdk/python/src/ripresa/_app.py")
-        impl.symbol("SyncApp", file="sdk/python/src/ripresa/_app.py")
-        impl.symbol("Context", file="sdk/python/src/ripresa/_context.py")
-        impl.symbol("SyncContext", file="sdk/python/src/ripresa/_context.py")
-        impl.symbol("Worker", file="sdk/python/src/ripresa/_worker.py")
+        impl.file("sdk/python/src/durabo/__init__.py")
+        impl.symbol("App", file="sdk/python/src/durabo/_app.py")
+        impl.symbol("SyncApp", file="sdk/python/src/durabo/_app.py")
+        impl.symbol("Context", file="sdk/python/src/durabo/_context.py")
+        impl.symbol("SyncContext", file="sdk/python/src/durabo/_context.py")
+        impl.symbol("Worker", file="sdk/python/src/durabo/_worker.py")
     ]
     verified_by = [
         impl.file("e2e/tests/sdk-python/typing.e2e.ts")
@@ -36,8 +36,8 @@ ael.Config(ref.component("python"), "stuck_handler") {
 
 impl.Bind(ref.component("python").config("stuck_handler")) {
     code = [
-        impl.symbol("Worker::__init__", file="sdk/python/src/ripresa/_worker.py")
-        impl.symbol("Keeper::_stuck", file="sdk/python/src/ripresa/_lease.py")
+        impl.symbol("Worker::__init__", file="sdk/python/src/durabo/_worker.py")
+        impl.symbol("Keeper::_stuck", file="sdk/python/src/durabo/_lease.py")
     ]
     verified_by = [impl.file("e2e/tests/sdk-python/stuck.e2e.ts")]
 }
@@ -146,10 +146,10 @@ ael.State(ref.component("python"), "authority") {
 
 impl.Bind(ref.component("python").state("authority")) {
     code = [
-        impl.symbol("Lease", file="sdk/python/src/ripresa/_lease.py")
-        impl.symbol("Keeper", file="sdk/python/src/ripresa/_lease.py")
-        impl.symbol("CountingExecutor", file="sdk/python/src/ripresa/_work.py")
-        impl.symbol("task_factory", file="sdk/python/src/ripresa/_work.py")
+        impl.symbol("Lease", file="sdk/python/src/durabo/_lease.py")
+        impl.symbol("Keeper", file="sdk/python/src/durabo/_lease.py")
+        impl.symbol("CountingExecutor", file="sdk/python/src/durabo/_work.py")
+        impl.symbol("task_factory", file="sdk/python/src/durabo/_work.py")
     ]
 }
 
@@ -164,10 +164,10 @@ ael.State(ref.component("python"), "cursor") {
 
 impl.Bind(ref.component("python").state("cursor")) {
     code = [
-        impl.symbol("Run", file="sdk/python/src/ripresa/_run.py")
-        impl.symbol("Run::load", file="sdk/python/src/ripresa/_run.py")
-        impl.symbol("Run::lookup", file="sdk/python/src/ripresa/_run.py")
-        impl.symbol("Run::outline", file="sdk/python/src/ripresa/_run.py")
+        impl.symbol("Run", file="sdk/python/src/durabo/_run.py")
+        impl.symbol("Run::load", file="sdk/python/src/durabo/_run.py")
+        impl.symbol("Run::lookup", file="sdk/python/src/durabo/_run.py")
+        impl.symbol("Run::outline", file="sdk/python/src/durabo/_run.py")
     ]
 }
 
@@ -184,15 +184,15 @@ ael.Operation(ref.component("python"), "connect") {
 
 impl.Bind(ref.component("python").operation("connect")) {
     code = [
-        impl.symbol("greet", file="sdk/python/src/ripresa/_hello.py")
-        impl.symbol("greet_sync", file="sdk/python/src/ripresa/_hello.py")
-        impl.symbol("accept", file="sdk/python/src/ripresa/_hello.py")
-        impl.symbol("connect_kwargs", file="sdk/python/src/ripresa/_conn.py")
-        impl.symbol("Limits::for_lease", file="sdk/python/src/ripresa/_conn.py")
-        impl.symbol("check_session", file="sdk/python/src/ripresa/_conn.py")
-        impl.symbol("exact_loads", file="sdk/python/src/ripresa/_conn.py")
-        impl.symbol("Worker::_greet", file="sdk/python/src/ripresa/_worker.py")
-        impl.symbol("Worker::refused", file="sdk/python/src/ripresa/_worker.py")
+        impl.symbol("greet", file="sdk/python/src/durabo/_hello.py")
+        impl.symbol("greet_sync", file="sdk/python/src/durabo/_hello.py")
+        impl.symbol("accept", file="sdk/python/src/durabo/_hello.py")
+        impl.symbol("connect_kwargs", file="sdk/python/src/durabo/_conn.py")
+        impl.symbol("Limits::for_lease", file="sdk/python/src/durabo/_conn.py")
+        impl.symbol("check_session", file="sdk/python/src/durabo/_conn.py")
+        impl.symbol("exact_loads", file="sdk/python/src/durabo/_conn.py")
+        impl.symbol("Worker::_greet", file="sdk/python/src/durabo/_worker.py")
+        impl.symbol("Worker::refused", file="sdk/python/src/durabo/_worker.py")
     ]
     verified_by = [
         impl.file("e2e/tests/sdk-python/session-settings.e2e.ts")
@@ -213,10 +213,10 @@ ael.Operation(ref.component("python"), "virtual_time") {
 
 impl.Bind(ref.component("python").operation("virtual_time")) {
     code = [
-        impl.symbol("VirtualClock::advance", file="sdk/python/src/ripresa/_clock.py")
-        impl.symbol("VirtualClock::_still", file="sdk/python/src/ripresa/_clock.py")
-        impl.symbol("sync_fake_now", file="sdk/python/src/ripresa/_clock.py")
-        impl.symbol("Worker::held_attempts", file="sdk/python/src/ripresa/_worker.py")
+        impl.symbol("VirtualClock::advance", file="sdk/python/src/durabo/_clock.py")
+        impl.symbol("VirtualClock::_still", file="sdk/python/src/durabo/_clock.py")
+        impl.symbol("sync_fake_now", file="sdk/python/src/durabo/_clock.py")
+        impl.symbol("Worker::held_attempts", file="sdk/python/src/durabo/_worker.py")
     ]
     verified_by = [
         impl.file("e2e/tests/sdk-python/virtual-clock-gate.e2e.ts")
@@ -236,16 +236,16 @@ ael.Operation(ref.component("python"), "produce") {
 
 impl.Bind(ref.component("python").operation("produce")) {
     code = [
-        impl.symbol("App::enqueue", file="sdk/python/src/ripresa/_app.py")
-        impl.symbol("App::enqueue_many", file="sdk/python/src/ripresa/_app.py")
-        impl.symbol("App::result", file="sdk/python/src/ripresa/_app.py")
-        impl.symbol("App::send", file="sdk/python/src/ripresa/_app.py")
-        impl.symbol("App::cancel", file="sdk/python/src/ripresa/_app.py")
-        impl.symbol("App::reconcile_schedules", file="sdk/python/src/ripresa/_app.py")
-        impl.symbol("SyncApp::enqueue_many", file="sdk/python/src/ripresa/_app.py")
-        impl.symbol("SyncApp::result", file="sdk/python/src/ripresa/_app.py")
-        impl.symbol("Schedule::item", file="sdk/python/src/ripresa/_schedules.py")
-        impl.symbol("items", file="sdk/python/src/ripresa/_schedules.py")
+        impl.symbol("App::enqueue", file="sdk/python/src/durabo/_app.py")
+        impl.symbol("App::enqueue_many", file="sdk/python/src/durabo/_app.py")
+        impl.symbol("App::result", file="sdk/python/src/durabo/_app.py")
+        impl.symbol("App::send", file="sdk/python/src/durabo/_app.py")
+        impl.symbol("App::cancel", file="sdk/python/src/durabo/_app.py")
+        impl.symbol("App::reconcile_schedules", file="sdk/python/src/durabo/_app.py")
+        impl.symbol("SyncApp::enqueue_many", file="sdk/python/src/durabo/_app.py")
+        impl.symbol("SyncApp::result", file="sdk/python/src/durabo/_app.py")
+        impl.symbol("Schedule::item", file="sdk/python/src/durabo/_schedules.py")
+        impl.symbol("items", file="sdk/python/src/durabo/_schedules.py")
     ]
     verified_by = [
         impl.file("e2e/tests/sdk-python/producer.e2e.ts")
@@ -264,17 +264,17 @@ ael.Operation(ref.component("python"), "listen") {
 
 impl.Bind(ref.component("python").operation("listen")) {
     code = [
-        impl.symbol("Worker::_listen", file="sdk/python/src/ripresa/_worker.py")
-        impl.symbol("Worker::_wake_loop", file="sdk/python/src/ripresa/_worker.py")
-        impl.symbol("Worker::_arm_after", file="sdk/python/src/ripresa/_worker.py")
-        impl.symbol("Worker::_poll_loop", file="sdk/python/src/ripresa/_worker.py")
-        impl.symbol("Listener::connect", file="sdk/python/src/ripresa/_listener.py")
-        impl.symbol("Listener::arm", file="sdk/python/src/ripresa/_listener.py")
-        impl.symbol("Listener::check", file="sdk/python/src/ripresa/_listener.py")
-        impl.symbol("Listener::release", file="sdk/python/src/ripresa/_listener.py")
-        impl.symbol("Listener::pay", file="sdk/python/src/ripresa/_listener.py")
-        impl.symbol("Listener::health", file="sdk/python/src/ripresa/_listener.py")
-        impl.symbol("Listener::_read", file="sdk/python/src/ripresa/_listener.py")
+        impl.symbol("Worker::_listen", file="sdk/python/src/durabo/_worker.py")
+        impl.symbol("Worker::_wake_loop", file="sdk/python/src/durabo/_worker.py")
+        impl.symbol("Worker::_arm_after", file="sdk/python/src/durabo/_worker.py")
+        impl.symbol("Worker::_poll_loop", file="sdk/python/src/durabo/_worker.py")
+        impl.symbol("Listener::connect", file="sdk/python/src/durabo/_listener.py")
+        impl.symbol("Listener::arm", file="sdk/python/src/durabo/_listener.py")
+        impl.symbol("Listener::check", file="sdk/python/src/durabo/_listener.py")
+        impl.symbol("Listener::release", file="sdk/python/src/durabo/_listener.py")
+        impl.symbol("Listener::pay", file="sdk/python/src/durabo/_listener.py")
+        impl.symbol("Listener::health", file="sdk/python/src/durabo/_listener.py")
+        impl.symbol("Listener::_read", file="sdk/python/src/durabo/_listener.py")
     ]
     verified_by = [
         impl.file("e2e/tests/sdk-python/wake.e2e.ts")
@@ -297,14 +297,14 @@ ael.Operation(ref.component("python"), "dispatch") {
 
 impl.Bind(ref.component("python").operation("dispatch")) {
     code = [
-        impl.symbol("Worker::run", file="sdk/python/src/ripresa/_worker.py")
-        impl.symbol("Worker::_run", file="sdk/python/src/ripresa/_worker.py")
-        impl.symbol("Worker::_claim_round", file="sdk/python/src/ripresa/_worker.py")
-        impl.symbol("Worker::_tick_loop", file="sdk/python/src/ripresa/_worker.py")
-        impl.symbol("Worker::_attempt", file="sdk/python/src/ripresa/_worker.py")
-        impl.symbol("Worker::_execute", file="sdk/python/src/ripresa/_worker.py")
-        impl.symbol("Worker::_quarantine_unknown", file="sdk/python/src/ripresa/_worker.py")
-        impl.symbol("Run::load", file="sdk/python/src/ripresa/_run.py")
+        impl.symbol("Worker::run", file="sdk/python/src/durabo/_worker.py")
+        impl.symbol("Worker::_run", file="sdk/python/src/durabo/_worker.py")
+        impl.symbol("Worker::_claim_round", file="sdk/python/src/durabo/_worker.py")
+        impl.symbol("Worker::_tick_loop", file="sdk/python/src/durabo/_worker.py")
+        impl.symbol("Worker::_attempt", file="sdk/python/src/durabo/_worker.py")
+        impl.symbol("Worker::_execute", file="sdk/python/src/durabo/_worker.py")
+        impl.symbol("Worker::_quarantine_unknown", file="sdk/python/src/durabo/_worker.py")
+        impl.symbol("Run::load", file="sdk/python/src/durabo/_run.py")
     ]
     verified_by = [
         impl.file("e2e/tests/sdk-python/claim.e2e.ts")
@@ -328,15 +328,15 @@ ael.Operation(ref.component("python"), "renew") {
 
 impl.Bind(ref.component("python").operation("renew")) {
     code = [
-        impl.symbol("Keeper::_renew_loop", file="sdk/python/src/ripresa/_lease.py")
-        impl.symbol("Keeper::_renew", file="sdk/python/src/ripresa/_lease.py")
-        impl.symbol("Keeper::_watch_loop", file="sdk/python/src/ripresa/_lease.py")
-        impl.symbol("Keeper::_stuck", file="sdk/python/src/ripresa/_lease.py")
-        impl.symbol("Keeper::_failed", file="sdk/python/src/ripresa/_lease.py")
-        impl.symbol("Lease::renewed", file="sdk/python/src/ripresa/_lease.py")
-        impl.symbol("Lease::take_abort", file="sdk/python/src/ripresa/_lease.py")
-        impl.symbol("deadline_margin", file="sdk/python/src/ripresa/_lease.py")
-        impl.symbol("_Backstop", file="sdk/python/src/ripresa/_lease.py")
+        impl.symbol("Keeper::_renew_loop", file="sdk/python/src/durabo/_lease.py")
+        impl.symbol("Keeper::_renew", file="sdk/python/src/durabo/_lease.py")
+        impl.symbol("Keeper::_watch_loop", file="sdk/python/src/durabo/_lease.py")
+        impl.symbol("Keeper::_stuck", file="sdk/python/src/durabo/_lease.py")
+        impl.symbol("Keeper::_failed", file="sdk/python/src/durabo/_lease.py")
+        impl.symbol("Lease::renewed", file="sdk/python/src/durabo/_lease.py")
+        impl.symbol("Lease::take_abort", file="sdk/python/src/durabo/_lease.py")
+        impl.symbol("deadline_margin", file="sdk/python/src/durabo/_lease.py")
+        impl.symbol("_Backstop", file="sdk/python/src/durabo/_lease.py")
     ]
     verified_by = [
         impl.file("e2e/tests/sdk-python/fencing.e2e.ts")
@@ -357,17 +357,17 @@ ael.Operation(ref.component("python"), "replay") {
 
 impl.Bind(ref.component("python").operation("replay")) {
     code = [
-        impl.symbol("Run::reserve", file="sdk/python/src/ripresa/_run.py")
-        impl.symbol("Run::lookup", file="sdk/python/src/ripresa/_run.py")
-        impl.symbol("Run::flush", file="sdk/python/src/ripresa/_run.py")
-        impl.symbol("Run::diverged", file="sdk/python/src/ripresa/_run.py")
-        impl.symbol("Run::patched", file="sdk/python/src/ripresa/_run.py")
-        impl.symbol("Run::returning", file="sdk/python/src/ripresa/_run.py")
-        impl.symbol("Run::quarantine", file="sdk/python/src/ripresa/_run.py")
-        impl.symbol("_Base::patched", file="sdk/python/src/ripresa/_context.py")
-        impl.symbol("Context::_replay", file="sdk/python/src/ripresa/_context.py")
-        impl.symbol("rebuild", file="sdk/python/src/ripresa/_stepfail.py")
-        impl.symbol("survived", file="sdk/python/src/ripresa/_stepfail.py")
+        impl.symbol("Run::reserve", file="sdk/python/src/durabo/_run.py")
+        impl.symbol("Run::lookup", file="sdk/python/src/durabo/_run.py")
+        impl.symbol("Run::flush", file="sdk/python/src/durabo/_run.py")
+        impl.symbol("Run::diverged", file="sdk/python/src/durabo/_run.py")
+        impl.symbol("Run::patched", file="sdk/python/src/durabo/_run.py")
+        impl.symbol("Run::returning", file="sdk/python/src/durabo/_run.py")
+        impl.symbol("Run::quarantine", file="sdk/python/src/durabo/_run.py")
+        impl.symbol("_Base::patched", file="sdk/python/src/durabo/_context.py")
+        impl.symbol("Context::_replay", file="sdk/python/src/durabo/_context.py")
+        impl.symbol("rebuild", file="sdk/python/src/durabo/_stepfail.py")
+        impl.symbol("survived", file="sdk/python/src/durabo/_stepfail.py")
     ]
     verified_by = [
         impl.file("e2e/tests/sdk-python/replay.e2e.ts")
@@ -380,7 +380,7 @@ impl.Bind(ref.component("python").operation("replay")) {
 
 ael.Operation(ref.component("python"), "step") {
     title = "Run an external step under a stable key"
-    statement = "Use <task_id>:<seq>:<name> on run 1, then <task_id>:r<run>:<seq>:<name>. A reconciled step reserves n and n+1 together. Store ripresa:started at n+1 before the body. With an earlier marker and missing result, reconcile before repeating. Record the ctx.race winner index at ripresa:race. Restrict races to in-attempt steps and avoid completion-order combinators."
+    statement = "Use <task_id>:<seq>:<name> on run 1, then <task_id>:r<run>:<seq>:<name>. A reconciled step reserves n and n+1 together. Store durabo:started at n+1 before the body. With an earlier marker and missing result, reconcile before repeating. Record the ctx.race winner index at durabo:race. Restrict races to in-attempt steps and avoid completion-order combinators."
     effects = ["io"]
     interface = ref.interface("python_api")
     calls = [ref.component("python").operation("replay"), ref.component("python").operation("call")]
@@ -389,15 +389,15 @@ ael.Operation(ref.component("python"), "step") {
 
 impl.Bind(ref.component("python").operation("step")) {
     code = [
-        impl.symbol("_Base::idempotency_key", file="sdk/python/src/ripresa/_context.py")
-        impl.symbol("_Base::fencing_token", file="sdk/python/src/ripresa/_context.py")
-        impl.symbol("_Base::_started", file="sdk/python/src/ripresa/_context.py")
-        impl.symbol("Context::step", file="sdk/python/src/ripresa/_context.py")
-        impl.symbol("Context::_step_at", file="sdk/python/src/ripresa/_context.py")
-        impl.symbol("SyncContext::step", file="sdk/python/src/ripresa/_context.py")
-        impl.symbol("Context::race", file="sdk/python/src/ripresa/_context.py")
-        impl.symbol("Context::_race", file="sdk/python/src/ripresa/_context.py")
-        impl.symbol("Run::step_failed", file="sdk/python/src/ripresa/_run.py")
+        impl.symbol("_Base::idempotency_key", file="sdk/python/src/durabo/_context.py")
+        impl.symbol("_Base::fencing_token", file="sdk/python/src/durabo/_context.py")
+        impl.symbol("_Base::_started", file="sdk/python/src/durabo/_context.py")
+        impl.symbol("Context::step", file="sdk/python/src/durabo/_context.py")
+        impl.symbol("Context::_step_at", file="sdk/python/src/durabo/_context.py")
+        impl.symbol("SyncContext::step", file="sdk/python/src/durabo/_context.py")
+        impl.symbol("Context::race", file="sdk/python/src/durabo/_context.py")
+        impl.symbol("Context::_race", file="sdk/python/src/durabo/_context.py")
+        impl.symbol("Run::step_failed", file="sdk/python/src/durabo/_run.py")
     ]
     verified_by = [
         impl.file("e2e/tests/sdk-python/keys.e2e.ts")
@@ -416,20 +416,20 @@ ael.Operation(ref.component("python"), "wait") {
 
 impl.Bind(ref.component("python").operation("wait")) {
     code = [
-        impl.symbol("Context::sleep", file="sdk/python/src/ripresa/_context.py")
-        impl.symbol("Context::sleep_until", file="sdk/python/src/ripresa/_context.py")
-        impl.symbol("Context::receive", file="sdk/python/src/ripresa/_context.py")
-        impl.symbol("Context::send", file="sdk/python/src/ripresa/_context.py")
-        impl.symbol("Context::spawn", file="sdk/python/src/ripresa/_context.py")
-        impl.symbol("Context::wait_all", file="sdk/python/src/ripresa/_context.py")
-        impl.symbol("Context::wait_first", file="sdk/python/src/ripresa/_context.py")
-        impl.symbol("Context::continue_as_new", file="sdk/python/src/ripresa/_context.py")
-        impl.symbol("Run::wait", file="sdk/python/src/ripresa/_run.py")
-        impl.symbol("Run::resleep", file="sdk/python/src/ripresa/_run.py")
-        impl.symbol("Run::suspend", file="sdk/python/src/ripresa/_run.py")
-        impl.symbol("wait_outcome", file="sdk/python/src/ripresa/_waits.py")
-        impl.symbol("child_outcome", file="sdk/python/src/ripresa/_waits.py")
-        impl.symbol("message_json", file="sdk/python/src/ripresa/_waits.py")
+        impl.symbol("Context::sleep", file="sdk/python/src/durabo/_context.py")
+        impl.symbol("Context::sleep_until", file="sdk/python/src/durabo/_context.py")
+        impl.symbol("Context::receive", file="sdk/python/src/durabo/_context.py")
+        impl.symbol("Context::send", file="sdk/python/src/durabo/_context.py")
+        impl.symbol("Context::spawn", file="sdk/python/src/durabo/_context.py")
+        impl.symbol("Context::wait_all", file="sdk/python/src/durabo/_context.py")
+        impl.symbol("Context::wait_first", file="sdk/python/src/durabo/_context.py")
+        impl.symbol("Context::continue_as_new", file="sdk/python/src/durabo/_context.py")
+        impl.symbol("Run::wait", file="sdk/python/src/durabo/_run.py")
+        impl.symbol("Run::resleep", file="sdk/python/src/durabo/_run.py")
+        impl.symbol("Run::suspend", file="sdk/python/src/durabo/_run.py")
+        impl.symbol("wait_outcome", file="sdk/python/src/durabo/_waits.py")
+        impl.symbol("child_outcome", file="sdk/python/src/durabo/_waits.py")
+        impl.symbol("message_json", file="sdk/python/src/durabo/_waits.py")
     ]
     verified_by = [
         impl.file("e2e/tests/sdk-python/sleep.e2e.ts")
@@ -454,15 +454,15 @@ ael.Operation(ref.component("python"), "call") {
 
 impl.Bind(ref.component("python").operation("call")) {
     code = [
-        impl.symbol("unanswered", file="sdk/python/src/ripresa/_dberrors.py")
-        impl.symbol("no_answer_code", file="sdk/python/src/ripresa/_dberrors.py")
-        impl.symbol("mapped_error", file="sdk/python/src/ripresa/_dberrors.py")
-        impl.symbol("earlier_unanswered", file="sdk/python/src/ripresa/_dberrors.py")
-        impl.symbol("Run::_fetch", file="sdk/python/src/ripresa/_run.py")
-        impl.symbol("Run::abandon", file="sdk/python/src/ripresa/_run.py")
-        impl.symbol("Run::write", file="sdk/python/src/ripresa/_run.py")
-        impl.symbol("Run::admit", file="sdk/python/src/ripresa/_run.py")
-        impl.symbol("shielded", file="sdk/python/src/ripresa/_run.py")
+        impl.symbol("unanswered", file="sdk/python/src/durabo/_dberrors.py")
+        impl.symbol("no_answer_code", file="sdk/python/src/durabo/_dberrors.py")
+        impl.symbol("mapped_error", file="sdk/python/src/durabo/_dberrors.py")
+        impl.symbol("earlier_unanswered", file="sdk/python/src/durabo/_dberrors.py")
+        impl.symbol("Run::_fetch", file="sdk/python/src/durabo/_run.py")
+        impl.symbol("Run::abandon", file="sdk/python/src/durabo/_run.py")
+        impl.symbol("Run::write", file="sdk/python/src/durabo/_run.py")
+        impl.symbol("Run::admit", file="sdk/python/src/durabo/_run.py")
+        impl.symbol("shielded", file="sdk/python/src/durabo/_run.py")
     ]
     verified_by = [
         impl.file("e2e/tests/sdk-python/database-errors.e2e.ts")
@@ -482,17 +482,17 @@ ael.Operation(ref.component("python"), "transaction") {
 
 impl.Bind(ref.component("python").operation("transaction")) {
     code = [
-        impl.symbol("Context::transaction", file="sdk/python/src/ripresa/_context.py")
-        impl.symbol("SyncContext::transaction", file="sdk/python/src/ripresa/_context.py")
-        impl.symbol("transact", file="sdk/python/src/ripresa/_transaction.py")
-        impl.symbol("transact_sync", file="sdk/python/src/ripresa/_transaction.py")
-        impl.symbol("_attempt", file="sdk/python/src/ripresa/_transaction.py")
-        impl.symbol("_attempt_sync", file="sdk/python/src/ripresa/_transaction.py")
-        impl.symbol("probe", file="sdk/python/src/ripresa/_transaction.py")
-        impl.symbol("probe_sync", file="sdk/python/src/ripresa/_transaction.py")
-        impl.symbol("_doubt", file="sdk/python/src/ripresa/_transaction.py")
-        impl.symbol("_Hold::_restore", file="sdk/python/src/ripresa/_transaction.py")
-        impl.symbol("Worker::_open_transaction_pools", file="sdk/python/src/ripresa/_worker.py")
+        impl.symbol("Context::transaction", file="sdk/python/src/durabo/_context.py")
+        impl.symbol("SyncContext::transaction", file="sdk/python/src/durabo/_context.py")
+        impl.symbol("transact", file="sdk/python/src/durabo/_transaction.py")
+        impl.symbol("transact_sync", file="sdk/python/src/durabo/_transaction.py")
+        impl.symbol("_attempt", file="sdk/python/src/durabo/_transaction.py")
+        impl.symbol("_attempt_sync", file="sdk/python/src/durabo/_transaction.py")
+        impl.symbol("probe", file="sdk/python/src/durabo/_transaction.py")
+        impl.symbol("probe_sync", file="sdk/python/src/durabo/_transaction.py")
+        impl.symbol("_doubt", file="sdk/python/src/durabo/_transaction.py")
+        impl.symbol("_Hold::_restore", file="sdk/python/src/durabo/_transaction.py")
+        impl.symbol("Worker::_open_transaction_pools", file="sdk/python/src/durabo/_worker.py")
     ]
     verified_by = [
         impl.file("e2e/tests/sdk-python/transactions.e2e.ts")
@@ -512,16 +512,16 @@ ael.Operation(ref.component("python"), "finish") {
 
 impl.Bind(ref.component("python").operation("finish")) {
     code = [
-        impl.symbol("Worker::_finish_call", file="sdk/python/src/ripresa/_worker.py")
-        impl.symbol("Worker::_fail", file="sdk/python/src/ripresa/_worker.py")
-        impl.symbol("Worker::_abort", file="sdk/python/src/ripresa/_worker.py")
-        impl.symbol("Worker::_request_stop", file="sdk/python/src/ripresa/_worker.py")
-        impl.symbol("Worker::_shutdown", file="sdk/python/src/ripresa/_worker.py")
-        impl.symbol("Run::quiesce", file="sdk/python/src/ripresa/_run.py")
-        impl.symbol("Run::drain", file="sdk/python/src/ripresa/_run.py")
-        impl.symbol("error_object", file="sdk/python/src/ripresa/_failure.py")
-        impl.symbol("minimal_error", file="sdk/python/src/ripresa/_failure.py")
-        impl.symbol("database_error", file="sdk/python/src/ripresa/_failure.py")
+        impl.symbol("Worker::_finish_call", file="sdk/python/src/durabo/_worker.py")
+        impl.symbol("Worker::_fail", file="sdk/python/src/durabo/_worker.py")
+        impl.symbol("Worker::_abort", file="sdk/python/src/durabo/_worker.py")
+        impl.symbol("Worker::_request_stop", file="sdk/python/src/durabo/_worker.py")
+        impl.symbol("Worker::_shutdown", file="sdk/python/src/durabo/_worker.py")
+        impl.symbol("Run::quiesce", file="sdk/python/src/durabo/_run.py")
+        impl.symbol("Run::drain", file="sdk/python/src/durabo/_run.py")
+        impl.symbol("error_object", file="sdk/python/src/durabo/_failure.py")
+        impl.symbol("minimal_error", file="sdk/python/src/durabo/_failure.py")
+        impl.symbol("database_error", file="sdk/python/src/durabo/_failure.py")
     ]
     verified_by = [
         impl.file("e2e/tests/sdk-python/drain.e2e.ts")
@@ -542,12 +542,12 @@ ael.Operation(ref.component("python"), "offline") {
 
 impl.Bind(ref.component("python").operation("offline")) {
     code = [
-        impl.symbol("read_histories", file="sdk/python/src/ripresa/_replay.py")
-        impl.symbol("_Offline", file="sdk/python/src/ripresa/_replay.py")
-        impl.symbol("_OfflineRun::lookup", file="sdk/python/src/ripresa/_replay.py")
-        impl.symbol("replay_one", file="sdk/python/src/ripresa/_replay.py")
-        impl.symbol("replay_all", file="sdk/python/src/ripresa/_replay.py")
-        impl.symbol("main", file="sdk/python/src/ripresa/_replay.py")
+        impl.symbol("read_histories", file="sdk/python/src/durabo/_replay.py")
+        impl.symbol("_Offline", file="sdk/python/src/durabo/_replay.py")
+        impl.symbol("_OfflineRun::lookup", file="sdk/python/src/durabo/_replay.py")
+        impl.symbol("replay_one", file="sdk/python/src/durabo/_replay.py")
+        impl.symbol("replay_all", file="sdk/python/src/durabo/_replay.py")
+        impl.symbol("main", file="sdk/python/src/durabo/_replay.py")
     ]
     verified_by = [
         impl.file("e2e/tests/sdk-python/replay-offline.e2e.ts")
@@ -564,15 +564,15 @@ ael.Operation(ref.component("python"), "migrate") {
 
 impl.Bind(ref.component("python").operation("migrate")) {
     code = [
-        impl.symbol("App::migrate", file="sdk/python/src/ripresa/_app.py")
-        impl.symbol("SyncApp::migrate", file="sdk/python/src/ripresa/_app.py")
-        impl.symbol("run", file="sdk/python/src/ripresa/_migrate.py")
-        impl.symbol("bundle_text", file="sdk/python/src/ripresa/_migrate.py")
-        impl.symbol("_Loop::lock", file="sdk/python/src/ripresa/_migrate.py")
-        impl.symbol("_Loop::load", file="sdk/python/src/ripresa/_migrate.py")
-        impl.symbol("_Loop::transactional", file="sdk/python/src/ripresa/_migrate.py")
-        impl.symbol("_Loop::outside", file="sdk/python/src/ripresa/_migrate.py")
-        impl.symbol("_Loop::finish", file="sdk/python/src/ripresa/_migrate.py")
+        impl.symbol("App::migrate", file="sdk/python/src/durabo/_app.py")
+        impl.symbol("SyncApp::migrate", file="sdk/python/src/durabo/_app.py")
+        impl.symbol("run", file="sdk/python/src/durabo/_migrate.py")
+        impl.symbol("bundle_text", file="sdk/python/src/durabo/_migrate.py")
+        impl.symbol("_Loop::lock", file="sdk/python/src/durabo/_migrate.py")
+        impl.symbol("_Loop::load", file="sdk/python/src/durabo/_migrate.py")
+        impl.symbol("_Loop::transactional", file="sdk/python/src/durabo/_migrate.py")
+        impl.symbol("_Loop::outside", file="sdk/python/src/durabo/_migrate.py")
+        impl.symbol("_Loop::finish", file="sdk/python/src/durabo/_migrate.py")
     ]
     verified_by = [
         impl.file("e2e/tests/sdk-python/migrate.e2e.ts")

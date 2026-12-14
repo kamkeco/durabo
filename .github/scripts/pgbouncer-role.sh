@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Create (or update) the login role that processes reach PostgreSQL with through a transaction
-# pooler, carrying the session settings Ripresa's SDKs need. A transaction pooler drops the startup
+# pooler, carrying the session settings Durabo's SDKs need. A transaction pooler drops the startup
 # options the SDKs send them in (PgBouncer: ignore_startup_parameters = extra_float_digits, options),
 # so the role sets them instead, for the shortest lease of the workers that use it (core contract,
 # "Poll-only mode"; sdk/python/README.md, "Behind PgBouncer"):

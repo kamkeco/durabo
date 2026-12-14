@@ -21,12 +21,12 @@ test('a TLS test server given a port another listener holds at 127.0.0.1 moves t
   const other = createServer((socket) => socket.destroy());
   await new Promise<void>((resolve) => other.listen(0, '127.0.0.1', resolve));
   const taken = (other.address() as AddressInfo).port;
-  const home = mkdtempSync('/tmp/ripresa-tls-port-home-');
+  const home = mkdtempSync('/tmp/durabo-tls-port-home-');
   try {
     const server = await startTlsServer(BIN, { port: taken });
     try {
       expect({ moved: server.port !== taken, owns: await ownsLocalhost(server.port, basename(server.dir)) }).toEqual({ moved: true, owns: true });
-      const r = await cli(procs, null, ['version', '--json'], { url: server.url('ripresa', 'localhost', { sslmode: 'verify-full', sslrootcert: server.serverCert }), env: { HOME: home } });
+      const r = await cli(procs, null, ['version', '--json'], { url: server.url('durabo', 'localhost', { sslmode: 'verify-full', sslrootcert: server.serverCert }), env: { HOME: home } });
       expect(r.code, r.stderr).toBe(0);
       expect(await server.sql('select ssl from public.seen')).toEqual([{ ssl: true }]);
     } finally {
@@ -53,7 +53,7 @@ function bindable(port: number): Promise<boolean> {
 // then bind at 127.0.0.1.
 test('a TLS test server given a port a listener holds at 127.0.0.1 until just after the start moves to one every address of localhost reaches it at, none left for another run to bind (CLI Astra review 6, B2)', { timeout: 120_000, skip: skipWithoutPg(BIN) }, async () => {
   const real = BIN as string;
-  const dir = mkdtempSync('/tmp/ripresa-tls-gap-');
+  const dir = mkdtempSync('/tmp/durabo-tls-gap-');
   const holder = spawn(process.execPath, ['-e', "require('node:net').createServer((s) => s.destroy()).listen(0, '127.0.0.1', function () { console.log(this.address().port); })"], { stdio: ['ignore', 'pipe', 'inherit'] });
   try {
     const taken = await new Promise<number>((resolve, reject) => {

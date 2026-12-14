@@ -161,13 +161,13 @@ test.describe('python sdk: wake-ups', () => {
   // deadline instead. The database's default here is 300 ms, and the test's wake_release takes 1 s.
   test('the listener runs without a statement timeout whatever the database default: a release that takes a second answers', { timeout: 60_000 }, async ({ db, fx, python }) => {
     const [q] = await onShards(db, 1);
-    await db.query('alter function ripresa_v1.wake_release(text[], text[]) rename to wake_release_real');
+    await db.query('alter function durabo_v1.wake_release(text[], text[]) rename to wake_release_real');
     await db.query(
-      `create function ripresa_v1.wake_release(p_armed text[], p_covered text[]) returns setof text
-       language plpgsql volatile security definer set search_path = pg_catalog, ripresa, pg_temp as $$
+      `create function durabo_v1.wake_release(p_armed text[], p_covered text[]) returns setof text
+       language plpgsql volatile security definer set search_path = pg_catalog, durabo, pg_temp as $$
        begin
          perform pg_sleep(1);
-         return query select * from ripresa_v1.wake_release_real(p_armed, p_covered);
+         return query select * from durabo_v1.wake_release_real(p_armed, p_covered);
        end $$`,
     );
     await db.query(`alter database ${db.name} set statement_timeout = '300ms'`);
@@ -194,7 +194,7 @@ test.describe('python sdk: wake-ups', () => {
     // Another backend, standing in for a worker that gave the shard's arm up, hands over: B holds
     // the cover, so the handover is sent.
     const other = await db.session();
-    const sent = await other.query<{ handed_over: string }>('select * from ripresa_v1.wake_handover($1) as handed_over', [[q!.channel]]);
+    const sent = await other.query<{ handed_over: string }>('select * from durabo_v1.wake_handover($1) as handed_over', [[q!.channel]]);
     expect(sent.rows.map((r) => r.handed_over)).toEqual([q!.channel]);
     const sender = (await other.query<{ pid: number }>('select pg_backend_pid() as pid')).rows[0]?.pid;
     await a.waitForLine(new RegExp(`handover on ${q!.channel} from backend ${sender} dropped: this worker holds the arm`));
@@ -211,15 +211,15 @@ test.describe('python sdk: wake-ups', () => {
     const pid = await listenerPid(worker);
     await holds(db, pid, `arm ${q!.shard}`, 'the worker');
     // A ready task in a paused queue, which nothing claims; then a cancellation holds its row, open.
-    await db.query('select * from ripresa_v1.put_queue($1, $2)', [q!.queue, JSON.stringify({ paused: true })]);
+    await db.query('select * from durabo_v1.put_queue($1, $2)', [q!.queue, JSON.stringify({ paused: true })]);
     const id = await enqueue(db, q!.queue, 'wake_job', {});
     const locker = await db.session();
     await locker.query('begin');
-    expect((await locker.query<{ cancel: string }>('select * from ripresa_v1.cancel($1) as cancel', [id])).rows[0]?.cancel).toBe('cancelled');
+    expect((await locker.query<{ cancel: string }>('select * from durabo_v1.cancel($1) as cancel', [id])).rows[0]?.cancel).toBe('cancelled');
     // The unpause wakes the sentinel: its claim skips the locked row, and wake_arm's check reads it
     // committed and ready: it backs off, keeping the arm, instead of sleeping beside it.
     const mark = worker.cursor;
-    await db.query('select * from ripresa_v1.put_queue($1, $2)', [q!.queue, JSON.stringify({ paused: false })]);
+    await db.query('select * from durabo_v1.put_queue($1, $2)', [q!.queue, JSON.stringify({ paused: false })]);
     await worker.waitForLine(new RegExp(`wake_arm: ${q!.channel} arm locked`), { after: mark, timeoutMs: 20_000 });
     await holds(db, pid, `arm ${q!.shard}`, 'the worker');
     await locker.query('rollback');

@@ -55,8 +55,8 @@ const REFUSED: [Record<string, unknown>, string][] = [
   [{ ...job, cron: '0 0 * * *', options: { deadlines: { start_ms: -1 } } }, 'spec.options.deadlines.start_ms: must be an integer'],
   [{ ...job, cron: '0 0 * * *', options: { deadlines: { soon: 1 } } }, 'spec.options.deadlines.soon: is not a known option'],
   [{ ...job, cron: '0 0 * * *', options: { headers: { a: 1 } } }, 'spec.options.headers: must be a JSON object of string to string'],
-  [{ ...job, cron: '0 0 * * *', options: { headers: { 'ripresa-fire-at': 'x' } } }, 'spec.options.headers: names starting with ripresa- are reserved'],
-  [{ ...job, cron: '0 0 * * *', options: { headers: { 'ripresa-trace': 'x' } } }, 'spec.options.headers: names starting with ripresa- are reserved'],
+  [{ ...job, cron: '0 0 * * *', options: { headers: { 'durabo-fire-at': 'x' } } }, 'spec.options.headers: names starting with durabo- are reserved'],
+  [{ ...job, cron: '0 0 * * *', options: { headers: { 'durabo-trace': 'x' } } }, 'spec.options.headers: names starting with durabo- are reserved'],
   [{ ...job, cron: '0 0 * * *', options: { headers: { big: 'x'.repeat(16_300) } } }, 'spec.options.headers: must be at most 16384 bytes'],
   [{ ...job, cron: '0 0 * * *', missed: 'sometimes' }, 'spec.missed: must be one of skip, latest, catch_up'],
   [{ ...job, cron: '0 0 * * *', catch_up_max: 3 }, 'spec.catch_up_max: is only for missed = catch_up'],
@@ -80,10 +80,10 @@ test.describe('schedule validation', () => {
     }
     expect(wrong).toEqual([]);
     expect(await sqlError(s.put('no spaces', { ...job, cron: '0 0 * * *' }))).toMatchObject({ code: '22023', message: expect.stringMatching(/^name: must match/) });
-    expect(await sqlError(s.e.query("select * from ripresa_v1.put_schedule('x', '[]')"))).toMatchObject({ code: '22023', message: 'spec: must be a JSON object' });
+    expect(await sqlError(s.e.query("select * from durabo_v1.put_schedule('x', '[]')"))).toMatchObject({ code: '22023', message: 'spec: must be a JSON object' });
     const written = await s.e.one<{ schedules: string; queues: string; tasks: string }>(
-      `select (select count(*) from ripresa.schedules) as schedules, (select count(*) from ripresa.queues) as queues,
-              (select count(*) from ripresa.tasks) as tasks`,
+      `select (select count(*) from durabo.schedules) as schedules, (select count(*) from durabo.queues) as queues,
+              (select count(*) from durabo.tasks) as tasks`,
     );
     expect(written).toEqual({ schedules: '0', queues: '0', tasks: '0' });
   });
@@ -122,24 +122,24 @@ test.describe('schedule validation', () => {
     // JSON text, not JavaScript numbers: a double can't hold 9007199254740991.1.
     const spec = (n: string) => `{"every_ms": 1000, "queue": "q", "task": "job", "payload": {"n": ${n}}}`;
     for (const n of ['9007199254740991.1', '-9007199254740991.1', '9007199254740992', '1e16']) {
-      const put = await sqlError(s.e.query('select * from ripresa_v1.put_schedule($1, $2::jsonb)', ['num', spec(n)]));
+      const put = await sqlError(s.e.query('select * from durabo_v1.put_schedule($1, $2::jsonb)', ['num', spec(n)]));
       expect([n, put?.code, put?.message]).toEqual([n, '22023', expect.stringMatching(/^spec\.payload: numbers must be within -9007199254740991\.\.9007199254740991/)]);
       const items = `[{"name": "num", ${spec(n).slice(1)}]`;
-      const reconciled = await sqlError(s.e.query('select * from ripresa_v1.reconcile_schedules($1, $2::jsonb)', ['app', items]));
+      const reconciled = await sqlError(s.e.query('select * from durabo_v1.reconcile_schedules($1, $2::jsonb)', ['app', items]));
       expect([n, reconciled?.code, reconciled?.message]).toEqual([n, '22023', expect.stringMatching(/^schedules\[0\]\.payload: numbers must be within/)]);
     }
     expect(await s.list()).toEqual([]);
     // The bound itself is a number of the profile: declared, and fired with the payload intact.
-    expect((await s.e.one<{ status: string }>('select * from ripresa_v1.put_schedule($1, $2::jsonb)', ['num', spec('9007199254740991')])).status).toBe('created');
+    expect((await s.e.one<{ status: string }>('select * from durabo_v1.put_schedule($1, $2::jsonb)', ['num', spec('9007199254740991')])).status).toBe('created');
     await s.advance(1000);
     expect((await s.tick()).report).toMatchObject({ fired: 1, quarantined: 0, errors: 0 });
-    expect(await s.e.query<{ n: string }>("select payload ->> 'n' as n from ripresa.tasks")).toEqual([{ n: '9007199254740991' }]);
+    expect(await s.e.query<{ n: string }>("select payload ->> 'n' as n from durabo.tasks")).toEqual([{ n: '9007199254740991' }]);
   });
 
   test('a preview keeps the microseconds of a fire time in its local time', async ({ db }) => {
     const s = await Scheduler.open(db);
     const spec = { every_ms: 60_000, anchor: '2030-01-01T00:00:00.123456Z', time_zone: 'Asia/Kolkata' };
-    expect(await s.e.query('select ripresa.iso(fire_at) as fire_at, local_time from ripresa_v1.preview_schedule($1, 2, $2)', [JSON.stringify(spec), '2030-01-01T00:00:00Z'])).toEqual([
+    expect(await s.e.query('select durabo.iso(fire_at) as fire_at, local_time from durabo_v1.preview_schedule($1, 2, $2)', [JSON.stringify(spec), '2030-01-01T00:00:00Z'])).toEqual([
       { fire_at: '2030-01-01T00:00:00.123456Z', local_time: '2030-01-01T05:30:00.123456+05:30' },
       { fire_at: '2030-01-01T00:01:00.123456Z', local_time: '2030-01-01T05:31:00.123456+05:30' },
     ]);
@@ -147,13 +147,13 @@ test.describe('schedule validation', () => {
 
   test('a preview writes nothing: a time zone missing from the engine list is checked and used, not added; put_schedule adds it', async ({ db }) => {
     const s = await Scheduler.open(db);
-    const listed = async () => (await s.e.one<{ n: number }>("select count(*)::int as n from ripresa.time_zones where name = 'Asia/Kolkata'")).n;
+    const listed = async () => (await s.e.one<{ n: number }>("select count(*)::int as n from durabo.time_zones where name = 'Asia/Kolkata'")).n;
     // As if the time-zone data gained the name after the install.
-    await s.e.query("delete from ripresa.time_zones where name = 'Asia/Kolkata'");
+    await s.e.query("delete from durabo.time_zones where name = 'Asia/Kolkata'");
     expect(await listed()).toBe(0);
     const spec = { every_ms: 60_000, anchor: '2030-01-01T00:00:00Z', time_zone: 'asia/kolkata' };
     await s.e.query('begin');
-    const rows = await s.e.query<{ local_time: string }>('select local_time from ripresa_v1.preview_schedule($1, 1, $2)', [
+    const rows = await s.e.query<{ local_time: string }>('select local_time from durabo_v1.preview_schedule($1, 1, $2)', [
       JSON.stringify(spec),
       '2030-01-01T00:00:00Z',
     ]);
@@ -165,7 +165,7 @@ test.describe('schedule validation', () => {
     // A stored definition adds it, spelled as the time-zone data spells it.
     await s.put('kolkata', { ...job, ...spec });
     expect(await listed()).toBe(1);
-    expect(await s.e.one("select time_zone from ripresa.schedules where name = 'kolkata'")).toEqual({ time_zone: 'Asia/Kolkata' });
+    expect(await s.e.one("select time_zone from durabo.schedules where name = 'kolkata'")).toEqual({ time_zone: 'Asia/Kolkata' });
   });
 
   test('reconcile_schedules names the item at fault', async ({ db }) => {
@@ -181,7 +181,7 @@ test.describe('schedule validation', () => {
       [Array.from({ length: 1001 }, (_, i) => ({ ...ok, name: `s${i}` })), 'reports', 'schedules: must hold at most 1000 schedules'],
     ];
     for (const [items, owner, message] of cases) {
-      const error = await sqlError(s.e.query('select * from ripresa_v1.reconcile_schedules($1, $2)', [owner, JSON.stringify(items)]));
+      const error = await sqlError(s.e.query('select * from durabo_v1.reconcile_schedules($1, $2)', [owner, JSON.stringify(items)]));
       expect([message, error?.code, error?.message?.startsWith(message)]).toEqual([message, '22023', true]);
     }
     expect(await s.list()).toEqual([]);

@@ -4,8 +4,8 @@
 //
 //   scripts/e2e.sh tests/conformance                                  everything
 //   scripts/e2e.sh --grep "conformance sql: lifecycle/two-steps"      one scenario
-//   RIPRESA_CONFORMANCE_UPDATE=1 scripts/e2e.sh tests/conformance     rewrite the goldens (reference runner only)
-//   RIPRESA_CONFORMANCE_PENDING=1 scripts/e2e.sh tests/conformance    also run pending scenarios, to see whether
+//   DURABO_CONFORMANCE_UPDATE=1 scripts/e2e.sh tests/conformance     rewrite the goldens (reference runner only)
+//   DURABO_CONFORMANCE_PENDING=1 scripts/e2e.sh tests/conformance    also run pending scenarios, to see whether
 //                                                                     their decision has landed (they fail until it has)
 
 import { mkdirSync, writeFileSync } from 'node:fs';
@@ -19,9 +19,9 @@ import { play } from './harness/play.ts';
 import { availableRunners, CATALOG_OPT_OUTS, currentRoute, loadRunners, loadScenarios, missingApis, plays, unavailable, unroutedApis } from './harness/scenario.ts';
 
 const scenarios = loadScenarios();
-const PENDING = process.env.RIPRESA_CONFORMANCE_PENDING === '1';
-/** RIPRESA_CONFORMANCE_DUMP=<dir>: each run's normalized history goes to <dir>/<runner>/<scenario id>.json. */
-const DUMP = process.env.RIPRESA_CONFORMANCE_DUMP;
+const PENDING = process.env.DURABO_CONFORMANCE_PENDING === '1';
+/** DURABO_CONFORMANCE_DUMP=<dir>: each run's normalized history goes to <dir>/<runner>/<scenario id>.json. */
+const DUMP = process.env.DURABO_CONFORMANCE_DUMP;
 const runners = availableRunners();
 
 // What each runner plays (item 8), so nothing is left out quietly: how many scenarios run, how many
@@ -51,7 +51,7 @@ test('conformance: what each runner plays', async () => {
       + `${pendingSdk} pending for its SDK, ${pendingAll} pending for every runner, ${unit} for another duration unit than its ${runner.duration_unit ?? 'ms'}, `
       + `${apis} outside its suite${later.length > 0 ? ` (APIs its SDK doesn't ship: ${later.join('; ')})` : ''}`
       + `${unrouted.length > 0 ? `, ${unrouted.length} outside it on this route (${currentRoute()}: APIs needing a session of their own, in ${unrouted.map((s) => s.id).join(', ')})` : ''}`
-      + `${PENDING ? ' (run anyway: RIPRESA_CONFORMANCE_PENDING=1)' : ''}`);
+      + `${PENDING ? ' (run anyway: DURABO_CONFORMANCE_PENDING=1)' : ''}`);
   }
   console.log(`conformance summary:\n  ${lines.join('\n  ')}`);
   expect(lines.length).toBe(loadRunners().length);

@@ -4,7 +4,7 @@
 
 ## Goal
 
-Upgrading Ripresa, and keeping its history under control, never takes the system down, never blocks writes for long, and never needs a paid tool.
+Upgrading Durabo, and keeping its history under control, never takes the system down, never blocks writes for long, and never needs a paid tool.
 
 ## Why
 
@@ -23,7 +23,7 @@ Upgrading Ripresa, and keeping its history under control, never takes the system
   - indexes are built `CONCURRENTLY` outside transactions;
   - incompatible changes go through expand and contract.
 - **A versioned SQL API:**
-  - public functions live in `ripresa_v1`;
+  - public functions live in `durabo_v1`;
   - SDKs negotiate a supported protocol range, and refuse an incompatible schema with a clear message;
   - old function signatures stay for all of 1.x.
 - **Mixed versions:** workers on any 1.x SDK work against any newer 1.x schema.

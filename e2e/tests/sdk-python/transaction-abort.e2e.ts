@@ -20,7 +20,7 @@ function rows(db: TestDb, id: string): Promise<{ epoch: string; n: number }[]> {
 }
 
 function checkpoints(db: TestDb, id: string): Promise<{ seq: number; kind: string; name: string; value: unknown }[]> {
-  return db.query('select seq, kind, name, value from ripresa_v1.checkpoints($1) order by seq', [id]);
+  return db.query('select seq, kind, name, value from durabo_v1.checkpoints($1) order by seq', [id]);
 }
 
 test.describe('python sdk: a transactional step\'s timeout and a function that outlives it', () => {

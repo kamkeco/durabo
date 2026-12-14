@@ -61,7 +61,7 @@ ael.Interface("history_export") {
 }
 
 impl.Bind(ref.interface("history_export")) {
-    code = [impl.file("sql/ripresa/870_export.sql")]
+    code = [impl.file("sql/durabo/870_export.sql")]
     verified_by = [
         impl.file("e2e/tests/versioning/export.e2e.ts")
         impl.file("e2e/tests/sdk-python/replay-offline.e2e.ts")
@@ -78,7 +78,7 @@ ael.State(ref.component("versions"), "patches") {
 }
 
 impl.Bind(ref.component("versions").state("patches")) {
-    code = [impl.file("sql/ripresa/850_patches.sql")]
+    code = [impl.file("sql/durabo/850_patches.sql")]
 }
 
 ael.State(ref.component("versions"), "drain") {
@@ -102,12 +102,12 @@ ael.State(ref.component("versions"), "drain") {
 }
 
 impl.Bind(ref.component("versions").state("drain")) {
-    code = [impl.file("sql/ripresa/855_drains.sql")]
+    code = [impl.file("sql/durabo/855_drains.sql")]
 }
 
 ael.Operation(ref.component("versions"), "patch") {
     title = "Fence an in-place code change"
-    description = "The engine checks the task name grammar. The SDK also reserves the ripresa: prefix. The Python context uses k equal to the number of reserved positions, even before asynchronous calls begin. Persist only newly taken choices. A recorded patch stays true even when later calls have crossed k. The guard also accounts for E22 log checkpoints."
+    description = "The engine checks the task name grammar. The SDK also reserves the durabo: prefix. The Python context uses k equal to the number of reserved positions, even before asynchronous calls begin. Persist only newly taken choices. A recorded patch stays true even when later calls have crossed k. The guard also accounts for E22 log checkpoints."
     statement = "At READ COMMITTED lock the leased task in one statement and inspect history in later statements. Return exists for a recorded ID. Refuse an absent ID with any nonnegative checkpoint at or beyond k. Every checkpoint writer must lock the same task first."
     effects = ["io"]
     writes = [ref.component("versions").state("patches")]
@@ -121,7 +121,7 @@ ael.Operation(ref.component("versions"), "patch") {
 }
 
 impl.Bind(ref.component("versions").operation("patch")) {
-    code = [impl.file("sql/ripresa/850_patches.sql"), impl.file("sql/ripresa/310_checkpoints.sql")]
+    code = [impl.file("sql/durabo/850_patches.sql"), impl.file("sql/durabo/310_checkpoints.sql")]
     verified_by = [
         impl.file("e2e/tests/versioning/patches.e2e.ts")
         impl.file("e2e/tests/engine/checkpoint-kinds.e2e.ts")
@@ -138,7 +138,7 @@ ael.Operation(ref.component("versions"), "drain") {
 }
 
 impl.Bind(ref.component("versions").operation("drain")) {
-    code = [impl.file("sql/ripresa/855_drains.sql")]
+    code = [impl.file("sql/durabo/855_drains.sql")]
     verified_by = [impl.file("e2e/tests/versioning/signal.e2e.ts"), impl.file("e2e/tests/versioning/drains.e2e.ts")]
 }
 
@@ -156,9 +156,9 @@ ael.Operation(ref.component("versions"), "check_drain") {
 
 impl.Bind(ref.component("versions").operation("check_drain")) {
     code = [
-        impl.file("sql/ripresa/855_drains.sql")
-        impl.file("sql/ripresa/110_enqueue.sql")
-        impl.file("sql/ripresa/520_children.sql")
+        impl.file("sql/durabo/855_drains.sql")
+        impl.file("sql/durabo/110_enqueue.sql")
+        impl.file("sql/durabo/520_children.sql")
     ]
     verified_by = [impl.file("e2e/tests/versioning/writers.e2e.ts"), impl.file("e2e/tests/versioning/signal.e2e.ts")]
 }
@@ -183,7 +183,7 @@ ael.Operation(ref.component("versions"), "barrier") {
 }
 
 impl.Bind(ref.component("versions").operation("barrier")) {
-    code = [impl.file("sql/ripresa/855_drains.sql")]
+    code = [impl.file("sql/durabo/855_drains.sql")]
     verified_by = [impl.file("e2e/tests/versioning/barrier.e2e.ts"), impl.file("e2e/tests/versioning/drains.e2e.ts")]
 }
 
@@ -198,7 +198,7 @@ ael.Operation(ref.component("versions"), "inventory") {
 }
 
 impl.Bind(ref.component("versions").operation("inventory")) {
-    code = [impl.file("sql/ripresa/860_inventory.sql")]
+    code = [impl.file("sql/durabo/860_inventory.sql")]
     verified_by = [
         impl.file("e2e/tests/versioning/inventory.e2e.ts")
         impl.file("e2e/tests/versioning/stranded-scale.e2e.ts")
@@ -219,7 +219,7 @@ ael.Operation(ref.component("versions"), "export") {
 }
 
 impl.Bind(ref.component("versions").operation("export")) {
-    code = [impl.file("sql/ripresa/870_export.sql")]
+    code = [impl.file("sql/durabo/870_export.sql")]
     verified_by = [impl.file("e2e/tests/versioning/export.e2e.ts"), impl.file("e2e/tests/cli/export.e2e.ts")]
 }
 

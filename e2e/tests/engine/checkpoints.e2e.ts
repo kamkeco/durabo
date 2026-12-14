@@ -59,7 +59,7 @@ test.describe('checkpoints', () => {
       });
     }
     const sqlNull = await sqlError(
-      e.query("select * from ripresa_v1.put_checkpoint($1, $2, $3, 0, 'step', 's', null)", [c.task_id, c.epoch, c.lease_token]),
+      e.query("select * from durabo_v1.put_checkpoint($1, $2, $3, 0, 'step', 's', null)", [c.task_id, c.epoch, c.lease_token]),
     );
     expect(sqlNull?.code).toBe('22023');
     expect(await e.checkpoints(id)).toEqual([]);
@@ -96,7 +96,7 @@ test.describe('checkpoints', () => {
     const claimedWithStoredSleep = async (value: unknown) => {
       const id = await e.enqueue('q', 'job', {});
       await e.query(
-        `insert into ripresa.checkpoints (task_id, seq, kind, name, value, epoch, created_at)
+        `insert into durabo.checkpoints (task_id, seq, kind, name, value, epoch, created_at)
          values ($1, 0, 'sleep', 'nap', $2, 0, $3)`,
         [id, JSON.stringify(value), e.now],
       );
@@ -120,7 +120,7 @@ test.describe('checkpoints', () => {
         },
       });
       expect(await e.attempts(c.task_id)).toEqual([expect.objectContaining({ outcome: 'quarantined' })]);
-      const { leases } = await e.one<{ leases: string }>('select count(*) as leases from ripresa.leases where task_id = $1', [c.task_id]);
+      const { leases } = await e.one<{ leases: string }>('select count(*) as leases from durabo.leases where task_id = $1', [c.task_id]);
       expect(leases).toBe('0');
     }
 
@@ -153,7 +153,7 @@ test.describe('checkpoints', () => {
     const claimedWith = async (kind: string, name: string, value: unknown) => {
       const id = await e.enqueue('q', 'job', {});
       await e.query(
-        `insert into ripresa.checkpoints (task_id, seq, kind, name, value, epoch, created_at)
+        `insert into durabo.checkpoints (task_id, seq, kind, name, value, epoch, created_at)
          values ($1, 0, $2, $3, $4, 0, $5)`,
         [id, kind, name, JSON.stringify(value), e.now],
       );
@@ -178,7 +178,7 @@ test.describe('checkpoints', () => {
         const error = { type: 'corrupt_checkpoint', seq: 0, kind, name, message: expect.stringMatching(/^checkpoints\[0\]\.value/) };
         expect({ ...what, task: await e.task(c.task_id) }).toMatchObject({ ...what, task: { state: 'quarantined', failures: 0, error } });
         expect({ ...what, attempts: await e.attempts(c.task_id) }).toEqual({ ...what, attempts: [expect.objectContaining({ outcome: 'quarantined' })] });
-        const { leases } = await e.one<{ leases: string }>('select count(*) as leases from ripresa.leases where task_id = $1', [c.task_id]);
+        const { leases } = await e.one<{ leases: string }>('select count(*) as leases from durabo.leases where task_id = $1', [c.task_id]);
         expect({ ...what, leases }).toEqual({ ...what, leases: '0' });
         // The quarantine ended the attempt, so it's recorded: a repeat gets it again, another call
         // gets lease_lost, and the lease is gone.
@@ -193,7 +193,7 @@ test.describe('checkpoints', () => {
     // The quarantining call is recorded with its arguments, its value included, which a repeat must
     // equal as jsonb: numbers by value, whatever their scale.
     const scaled = await claimedWith('step', 's', {});
-    const put = 'select status, value from ripresa_v1.put_checkpoint($1, $2, $3, 0, $4, $5, $6::jsonb)';
+    const put = 'select status, value from durabo_v1.put_checkpoint($1, $2, $3, 0, $4, $5, $6::jsonb)';
     const lease = [scaled.task_id, scaled.epoch, scaled.lease_token];
     const quarantined = { status: 'quarantined', value: null };
     expect(await e.one(put, [...lease, 'step', 's', '{"ok": {"n": [2.50, -0.0, 1.00e1], "s": "1.0"}}'])).toEqual(quarantined);

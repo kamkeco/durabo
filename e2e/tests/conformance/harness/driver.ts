@@ -12,14 +12,14 @@ let python: string | undefined;
 
 /**
  * "python" in a runner's command: the Python SDK's own virtualenv, sdk/python/.venv, made or brought
- * up to date with `uv sync` once per test process, as the python fixture makes it (RIPRESA_UV names
+ * up to date with `uv sync` once per test process, as the python fixture makes it (DURABO_UV names
  * another uv). The Python runner is never skipped for want of it: a failure here fails the scenario.
  */
 function pythonInterpreter(): string {
   if (python !== undefined) return python;
   const sdk = join(ROOT, 'sdk', 'python');
   const venv = join(sdk, '.venv');
-  execFileSync(process.env.RIPRESA_UV ?? 'uv', ['sync', '--quiet', '--python', '3.13'], { cwd: sdk, stdio: 'pipe', env: { ...process.env, UV_PROJECT_ENVIRONMENT: venv } });
+  execFileSync(process.env.DURABO_UV ?? 'uv', ['sync', '--quiet', '--python', '3.13'], { cwd: sdk, stdio: 'pipe', env: { ...process.env, UV_PROJECT_ENVIRONMENT: venv } });
   python = join(venv, 'bin', 'python');
   return python;
 }

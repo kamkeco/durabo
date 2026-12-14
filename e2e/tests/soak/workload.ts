@@ -2,7 +2,7 @@
 // seed's tasks (plan.ts) through the SDKs' producers or, with a concurrency key, itself; sends
 // messages to tasks that receive them, cancels and resumes tasks, repeats idempotency keys, drains
 // a Python version for a while and rolls the Python workers forward to a deploy with one more patch.
-// It tracks every task it enqueued through the public reads (ripresa_v1.task) until it ends, and
+// It tracks every task it enqueued through the public reads (durabo_v1.task) until it ends, and
 // judges each end: the state the program and the cancellations allow, never quarantined, never
 // past its deadline, and a succeeded task's effects all in the ledger and its transactional
 // writes all in soak.tx. A finished task must then be deleted by retention.
@@ -98,7 +98,7 @@ export function queueSettings(retentionMs: number): Record<string, Record<string
 /** Creates the soak's queues and soak.tx, before any worker starts. */
 export async function setUp(db: TestDb, retentionMs: number): Promise<void> {
   for (const [name, options] of Object.entries(queueSettings(retentionMs))) {
-    await db.query('select ripresa_v1.put_queue($1, $2::jsonb)', [name, JSON.stringify(options)]);
+    await db.query('select durabo_v1.put_queue($1, $2::jsonb)', [name, JSON.stringify(options)]);
   }
   await db.query(`
     create schema if not exists soak;
@@ -154,10 +154,10 @@ export class Workload {
   readonly #tracked = new Map<string, Tracked>();
   /**
    * Tasks seen finished, oldest first: retention must delete each. `cursor`: E17's history layout
-   * routed it to the row-delete cursor (in ripresa.retention_due), else it goes with its bucket.
+   * routed it to the row-delete cursor (in durabo.retention_due), else it goes with its bucket.
    */
   readonly #finished: { id: string; at: number; cursor: boolean }[] = [];
-  /** The soak queues' own width (ripresa.history_queue_width): a task routed to its bucket goes within it. */
+  /** The soak queues' own width (durabo.history_queue_width): a task routed to its bucket goes within it. */
   #queueWidthMs: number | undefined;
   readonly #drains: DrainWindow[] = [];
   #next = 0;
@@ -190,7 +190,7 @@ export class Workload {
     return this.#maxPopulation;
   }
 
-  /** The most tasks ripresa.tasks (the live ones) held at once. */
+  /** The most tasks durabo.tasks (the live ones) held at once. */
   get maxLive(): number {
     return this.#maxLive;
   }
@@ -362,7 +362,7 @@ export class Workload {
     };
     try {
       const [row] = await this.#db.query<{ task_id: string; created: boolean }>(
-        "select task_id, created from ripresa_v1.enqueue($1, 'flow', $2::jsonb, $3::jsonb)",
+        "select task_id, created from durabo_v1.enqueue($1, 'flow', $2::jsonb, $3::jsonb)",
         [plan.queue, JSON.stringify(plan.payload), JSON.stringify(options)],
       );
       return { id: row?.task_id, created: row?.created };
@@ -382,7 +382,7 @@ export class Workload {
     const candidates = [...this.#tracked.values()];
     if (candidates.length === 0) return;
     const task = rng.pick(candidates);
-    const [row] = await this.#db.query<{ status: string }>("select ripresa_v1.cancel($1, '{\"reason\": \"soak\"}') as status", [task.id]);
+    const [row] = await this.#db.query<{ status: string }>("select durabo_v1.cancel($1, '{\"reason\": \"soak\"}') as status", [task.id]);
     this.#journal.count(`cancel:${row?.status}`);
     if (row?.status === 'cancelled' || row?.status === 'cancel_requested') task.cancelRequested = true;
   }
@@ -417,7 +417,7 @@ export class Workload {
     const window: DrainWindow = { start: Date.now() };
     this.#drains.push(window);
     for (const queue of ['soak_py', 'soak_py_keyed']) {
-      await this.#db.query("select ripresa_v1.drain_version($1, 'flow', 1, '{\"reason\": \"soak\"}')", [queue]);
+      await this.#db.query("select durabo_v1.drain_version($1, 'flow', 1, '{\"reason\": \"soak\"}')", [queue]);
     }
     this.#journal.count('drain:drained');
     this.#journal.note('drained flow v1 of the Python queues');
@@ -427,7 +427,7 @@ export class Workload {
 
   async #undrain(window: DrainWindow): Promise<void> {
     for (const queue of ['soak_py', 'soak_py_keyed']) {
-      await this.#db.query("select ripresa_v1.undrain_version($1, 'flow', 1, '{\"reason\": \"soak\"}')", [queue]);
+      await this.#db.query("select durabo_v1.undrain_version($1, 'flow', 1, '{\"reason\": \"soak\"}')", [queue]);
     }
     window.end = Date.now();
     this.#journal.note('undrained flow v1 of the Python queues');
@@ -445,13 +445,13 @@ export class Workload {
     if (this.#tracked.size === 0) return;
     const rows = await this.#db.query<TaskRow>(
       `select u.id, t.state, t.result, t.error, t.epoch, t.failures, t.losses
-         from unnest($1::uuid[]) as u (id) left join lateral ripresa_v1.task(u.id) as t on true`,
+         from unnest($1::uuid[]) as u (id) left join lateral durabo_v1.task(u.id) as t on true`,
       [[...this.#tracked.keys()]],
     );
-    // E17's history layout: ripresa.tasks holds the live tasks, a finished one is in ripresa.finished
+    // E17's history layout: durabo.tasks holds the live tasks, a finished one is in durabo.finished
     // (or the overflow table) until retention's cursor deletes it; the test view reads both places.
     const [{ live, all }] = (await this.#db.query<{ live: string; all: string }>(
-      'select (select count(*) from ripresa.tasks) as live, (select count(*) from ripresa_test.tasks) as all',
+      'select (select count(*) from durabo.tasks) as live, (select count(*) from durabo_test.tasks) as all',
     )) as [{ live: string; all: string }];
     this.#maxPopulation = Math.max(this.#maxPopulation, Number(all));
     this.#maxLive = Math.max(this.#maxLive, Number(live));
@@ -471,7 +471,7 @@ export class Workload {
       }
       if (!FINAL.has(row.state)) {
         if (Date.now() > task.deadline) {
-          const [explained] = await this.#db.query<{ e: unknown }>('select ripresa_v1.explain($1) as e', [task.id]);
+          const [explained] = await this.#db.query<{ e: unknown }>('select durabo_v1.explain($1) as e', [task.id]);
           this.#journal.violate('stuck', `${where} is still ${row.state} ${Math.round((Date.now() - task.enqueuedAt) / 1000)} s after its enqueue`, {
             task: task.id,
             row,
@@ -495,7 +495,7 @@ export class Workload {
         return;
       }
       if ((row.state === 'cancelled' || row.state === 'failed') && this.#rng.fork(`resume:${task.id}:${row.epoch}`).bool(this.#options.resumeShare)) {
-        const [resumed] = await this.#db.query<{ status: string }>("select ripresa_v1.resume($1, '{\"reason\": \"soak\"}') as status", [task.id]);
+        const [resumed] = await this.#db.query<{ status: string }>("select durabo_v1.resume($1, '{\"reason\": \"soak\"}') as status", [task.id]);
         this.#journal.count(`resume:${resumed?.status}`);
         if (resumed?.status === 'resumed') {
           if (row.state === 'cancelled') task.resumedFromCancel = true;
@@ -549,7 +549,7 @@ export class Workload {
         if (ripe.length === 0) return 0;
         // Through the public read, which finds a finished task wherever the engine keeps it.
         const rows = await this.#db.query<{ id: string }>(
-          'select u.id::text as id from unnest($1::uuid[]) as u (id) where exists (select 1 from ripresa_v1.task(u.id))',
+          'select u.id::text as id from unnest($1::uuid[]) as u (id) where exists (select 1 from durabo_v1.task(u.id))',
           [ripe.map((f) => f.id)],
         );
         const present = new Set(rows.map((r) => r.id));
@@ -561,7 +561,7 @@ export class Workload {
         const waiting = this.#finished.filter((f) => f.cursor && present.has(f.id)).length;
         if (quietly) return waiting;
         this.#queueWidthMs ??= Number(
-          (await this.#db.query<{ ms: string }>('select (extract(epoch from ripresa.history_queue_width($1)) * 1000)::bigint as ms', [this.#options.retentionMs]))[0]?.ms,
+          (await this.#db.query<{ ms: string }>('select (extract(epoch from durabo.history_queue_width($1)) * 1000)::bigint as ms', [this.#options.retentionMs]))[0]?.ms,
         );
         const bound = (f: { cursor: boolean }): number => this.#options.retentionMs + this.#options.deleteSlackMs + (f.cursor ? 0 : this.#queueWidthMs ?? 0);
         const late = this.#finished.filter((f) => present.has(f.id) && f.at + bound(f) <= now);
@@ -577,15 +577,15 @@ export class Workload {
 
       /**
        * E17's history layout: a finished task leaves by the row-delete cursor (the final transition put
-       * it in ripresa.retention_due) when its bucket ends more than its queue's own width (a day) after
+       * it in durabo.retention_due) when its bucket ends more than its queue's own width (a day) after
        * its expiry, else with its bucket; which one depends on where the run falls in its bucket (two
        * days wide at the default cap). A task already gone counts as the cursor's.
        */
       async #route(ids: string[]): Promise<void> {
         const rows = await this.#db.query<{ id: string }>(
           `select u.id::text as id from unnest($1::uuid[]) as u (id)
-        where not exists (select 1 from ripresa.retention_due as d where d.task_id = u.id)
-          and exists (select 1 from ripresa_v1.task(u.id))`,
+        where not exists (select 1 from durabo.retention_due as d where d.task_id = u.id)
+          and exists (select 1 from durabo_v1.task(u.id))`,
           [ids],
         );
         const withBucket = new Set(rows.map((r) => r.id));

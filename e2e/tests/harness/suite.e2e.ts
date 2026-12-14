@@ -1,5 +1,5 @@
 // The suite itself: a clear failure when PostgreSQL is unreachable, stale database cleanup,
-// RIPRESA_E2E_KEEP_DB, and the evidence a failing test carries.
+// DURABO_E2E_KEEP_DB, and the evidence a failing test carries.
 
 import { randomBytes } from 'node:crypto';
 import { readFileSync } from 'node:fs';
@@ -49,11 +49,11 @@ async function connectedTo(name: string): Promise<number> {
 test('the preflight stops the run in one clear line when PostgreSQL is unreachable', async ({ network, procs }) => {
   // A proxy in reset mode is a server that refuses every connection.
   const refusing = await network.proxy({ url: ADMIN_URL, mode: 'reset' });
-  const preflight = await procs.node('preflight', PREFLIGHT, ['--no-cleanup'], { env: { RIPRESA_TEST_ADMIN_URL: refusing.url } });
+  const preflight = await procs.node('preflight', PREFLIGHT, ['--no-cleanup'], { env: { DURABO_TEST_ADMIN_URL: refusing.url } });
   expect(await preflight.waitForExit({ timeoutMs: 20_000 })).toEqual({ code: 2, signal: null });
   const message = preflight.output('err');
-  expect(message).toMatch(/^e2e: cannot reach the test PostgreSQL at postgresql:\/\/ripresa:\*\*\*@127\.0\.0\.1:\d+\/postgres: .+\. check RIPRESA_TEST_ADMIN_URL\.$/);
-  expect(message).not.toContain(':ripresa@');
+  expect(message).toMatch(/^e2e: cannot reach the test PostgreSQL at postgresql:\/\/durabo:\*\*\*@127\.0\.0\.1:\d+\/postgres: .+\. check DURABO_TEST_ADMIN_URL\.$/);
+  expect(message).not.toContain(':durabo@');
 });
 
 test('the preflight names the server when it is reachable', async ({ procs }) => {
@@ -78,9 +78,9 @@ test('stale test databases and unused templates are dropped; fresh, busy and cur
     staleDb: `t_${old}_${tag}a1`,
     busyDb: `t_${old}_${tag}a2`,
     freshDb: `t_${Date.now()}_${tag}a3`,
-    staleTemplate: `ripresa_tpl_${tag}b1`,
-    freshTemplate: `ripresa_tpl_${tag}b2`,
-    unmarkedTemplate: `ripresa_tpl_${tag}b3`,
+    staleTemplate: `durabo_tpl_${tag}b1`,
+    freshTemplate: `durabo_tpl_${tag}b2`,
+    unmarkedTemplate: `durabo_tpl_${tag}b3`,
   };
   const all = Object.values(names);
   const busy = new pg.Client({ connectionString: db.url.replace(`/${db.name}`, `/${names.busyDb}`) });
@@ -90,8 +90,8 @@ test('stale test databases and unused templates are dropped; fresh, busy and cur
       for (const name of [names.staleTemplate, names.freshTemplate, names.unmarkedTemplate]) {
         await admin.query(`alter database ${quote(name)} with is_template true allow_connections false`);
       }
-      await admin.query(`comment on database ${quote(names.staleTemplate)} is 'ripresa e2e template; last used ${new Date(old).toISOString()}'`);
-      await admin.query(`comment on database ${quote(names.freshTemplate)} is 'ripresa e2e template; last used ${new Date().toISOString()}'`);
+      await admin.query(`comment on database ${quote(names.staleTemplate)} is 'durabo e2e template; last used ${new Date(old).toISOString()}'`);
+      await admin.query(`comment on database ${quote(names.freshTemplate)} is 'durabo e2e template; last used ${new Date().toISOString()}'`);
     });
     await busy.connect();
 
@@ -105,7 +105,7 @@ test('stale test databases and unused templates are dropped; fresh, busy and cur
       const { rows } = await admin.query<{ note: string }>("select shobj_description(oid, 'pg_database') as note from pg_database where datname = $1", [names.unmarkedTemplate]);
       return rows[0]?.note ?? '';
     });
-    expect(note).toMatch(/^ripresa e2e template; last used \d{4}-\d\d-\d\dT/);
+    expect(note).toMatch(/^durabo e2e template; last used \d{4}-\d\d-\d\dT/);
   } finally {
     await busy.end().catch(() => {});
     await withAdmin(async (admin) => {
@@ -118,8 +118,8 @@ test('stale test databases and unused templates are dropped; fresh, busy and cur
 });
 
 test('unqualified names in a test database mean public, not the schema named like the test role', async ({ db, procs }) => {
-  // The engine's schema is named like the role (ripresa), which "$user" in the default path finds.
-  await db.query('create schema if not exists ripresa');
+  // The engine's schema is named like the role (durabo), which "$user" in the default path finds.
+  await db.query('create schema if not exists durabo');
   expect(await db.query('show search_path')).toEqual([{ search_path: 'public' }]);
   await db.query('create table orders (id int)');
   const where = "select n.nspname from pg_class c join pg_namespace n on n.oid = c.relnamespace where c.relname = 'orders'";
@@ -154,7 +154,7 @@ test('a template a live run holds a lease on stays, however old its last-used ma
   expect(2 * OWN_STALE_MS).toBeLessThan(STALE_AFTER_MS);
   const tag = randomBytes(4).toString('hex');
   const old = new Date(Date.now() - 2 * OWN_STALE_MS).toISOString();
-  const [leased, abandoned] = [`ripresa_tpl_${tag}e1`, `ripresa_tpl_${tag}e2`];
+  const [leased, abandoned] = [`durabo_tpl_${tag}e1`, `durabo_tpl_${tag}e2`];
   const only = (name: string): boolean => name.includes(tag);
   let release: (() => Promise<void>) | undefined;
   try {
@@ -162,7 +162,7 @@ test('a template a live run holds a lease on stays, however old its last-used ma
       for (const name of [leased, abandoned]) {
         await admin.query(`create database ${quote(name)}`);
         await admin.query(`alter database ${quote(name)} with is_template true allow_connections false`);
-        await admin.query(`comment on database ${quote(name)} is 'ripresa e2e template; last used ${old}'`);
+        await admin.query(`comment on database ${quote(name)} is 'durabo e2e template; last used ${old}'`);
       }
     });
     // Another run's cleanup takes neither, even unleased.
@@ -206,10 +206,10 @@ test('db.keep(name) keeps the test database renamed out of the cleanup\'s reach,
   }
 });
 
-test('RIPRESA_E2E_KEEP_DB=1 keeps the test database and prints its name', async ({ procs }) => {
-  const run = await procs.node('keep-db', KEEP_DB, [], { env: { RIPRESA_E2E_KEEP_DB: '1' } });
+test('DURABO_E2E_KEEP_DB=1 keeps the test database and prints its name', async ({ procs }) => {
+  const run = await procs.node('keep-db', KEEP_DB, [], { env: { DURABO_E2E_KEEP_DB: '1' } });
   expect(await run.waitForExit({ timeoutMs: 30_000 })).toEqual({ code: 0, signal: null });
-  const kept = /^kept test database (t_\d{13}_[0-9a-f]+) \(RIPRESA_E2E_KEEP_DB=1\): postgresql:\/\/\S+$/m.exec(run.output('out'))?.[1];
+  const kept = /^kept test database (t_\d{13}_[0-9a-f]+) \(DURABO_E2E_KEEP_DB=1\): postgresql:\/\/\S+$/m.exec(run.output('out'))?.[1];
   expect(kept).toBeDefined();
   try {
     expect(await existing([kept as string])).toEqual([kept]);
@@ -218,7 +218,7 @@ test('RIPRESA_E2E_KEEP_DB=1 keeps the test database and prints its name', async 
   }
 });
 
-test('with RIPRESA_TEST_POOLER_URL, only processes under test go through the pooler', async ({ db, network, procs }) => {
+test('with DURABO_TEST_POOLER_URL, only processes under test go through the pooler', async ({ db, network, procs }) => {
   if (POOLER_URL === undefined) {
     expect(db.directUrl).toBe(db.url); // no pooler in this run
   } else {
@@ -237,7 +237,7 @@ test('with RIPRESA_TEST_POOLER_URL, only processes under test go through the poo
   }
   // A pass-through proxy stands in for the pooler, so we can count what goes through it.
   const pooler = await network.proxy({ name: 'pooler', url: ADMIN_URL });
-  const env = { RIPRESA_TEST_POOLER_URL: pooler.url };
+  const env = { DURABO_TEST_POOLER_URL: pooler.url };
   const run = await procs.node('pooler-urls', POOLER_URLS, [], { env });
   expect(await run.waitForExit({ timeoutMs: 30_000 })).toEqual({ code: 0, signal: null });
   const seen = JSON.parse(run.output('out')) as { name: string; url: string; directUrl: string; workerSaw: string };
@@ -250,12 +250,12 @@ test('with RIPRESA_TEST_POOLER_URL, only processes under test go through the poo
 
   const preflight = await procs.node('preflight', PREFLIGHT, ['--no-cleanup'], { env });
   expect(await preflight.waitForExit({ timeoutMs: 20_000 })).toEqual({ code: 0, signal: null });
-  expect(preflight.output('out')).toContain(`processes under test connect through postgresql://ripresa:***@127.0.0.1:${pooler.port}/postgres`);
+  expect(preflight.output('out')).toContain(`processes under test connect through postgresql://durabo:***@127.0.0.1:${pooler.port}/postgres`);
   pooler.reset();
   const refused = await procs.node('preflight-refused', PREFLIGHT, ['--no-cleanup'], { env });
   expect(await refused.waitForExit({ timeoutMs: 20_000 })).toEqual({ code: 2, signal: null });
-  expect(refused.output('err')).toContain('e2e: cannot reach the pooler at postgresql://ripresa:***@127.0.0.1:');
-  expect(refused.output('err')).toContain('Check RIPRESA_TEST_POOLER_URL.');
+  expect(refused.output('err')).toContain('e2e: cannot reach the pooler at postgresql://durabo:***@127.0.0.1:');
+  expect(refused.output('err')).toContain('Check DURABO_TEST_POOLER_URL.');
 });
 
 test("a failing test's error carries what every fixture saw", async (fixtures) => {

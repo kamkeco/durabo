@@ -24,12 +24,12 @@ import sys
 import threading
 from typing import Any
 
-import ripresa
-from ripresa import testing
-from ripresa._lease import Keeper, Lease
-from ripresa._worker import Worker
+import durabo
+from durabo import testing
+from durabo._lease import Keeper, Lease
+from durabo._worker import Worker
 
-app = ripresa.App()
+app = durabo.App()
 QUEUE = "lease_race"
 WAIT_S = 20.0
 
@@ -40,14 +40,14 @@ state: dict[str, Any] = {"task_id": None, "rows": None, "statuses": [], "renews"
 
 
 @app.task("lr_race", queue=QUEUE)
-async def lr_race(ctx: ripresa.Context, p: dict[str, Any]) -> int:
+async def lr_race(ctx: durabo.Context, p: dict[str, Any]) -> int:
     while not entered.is_set():  # returns once the renew is held, before it is sent
         await asyncio.sleep(0.01)
     return ctx.epoch
 
 
 @app.task("lr_sleep", queue=QUEUE)
-async def lr_sleep(ctx: ripresa.Context, p: dict[str, Any]) -> int:
+async def lr_sleep(ctx: durabo.Context, p: dict[str, Any]) -> int:
     while not entered.is_set():  # the sleep is sent once the renew is held, before it is sent
         await asyncio.sleep(0.01)
     await ctx.sleep(0.5)
@@ -55,7 +55,7 @@ async def lr_sleep(ctx: ripresa.Context, p: dict[str, Any]) -> int:
 
 
 @app.task("lr_wait", queue=QUEUE)
-async def lr_wait(ctx: ripresa.Context, p: dict[str, Any]) -> int:
+async def lr_wait(ctx: durabo.Context, p: dict[str, Any]) -> int:
     while not entered.is_set():
         await asyncio.sleep(0.01)
     await ctx.receive("never", timeout=0.5)  # no message: the wait suspends the run
@@ -63,7 +63,7 @@ async def lr_wait(ctx: ripresa.Context, p: dict[str, Any]) -> int:
 
 
 @app.task("lr_short", queue=QUEUE)
-async def lr_short(ctx: ripresa.Context, p: dict[str, Any]) -> int:
+async def lr_short(ctx: durabo.Context, p: dict[str, Any]) -> int:
     await asyncio.sleep(0.3)
     return ctx.epoch
 
@@ -143,7 +143,7 @@ async def count(n: int) -> dict[str, Any]:
 
 async def main(name: str) -> dict[str, Any]:
     lines = Lines()
-    logging.getLogger("ripresa").addHandler(lines)
+    logging.getLogger("durabo").addHandler(lines)
     Keeper._renew = renew  # type: ignore[method-assign]
     Keeper._apply = apply  # type: ignore[method-assign]
     Worker._reported = reported  # type: ignore[method-assign]
@@ -154,6 +154,6 @@ async def main(name: str) -> dict[str, Any]:
 
 
 if __name__ == "__main__":
-    ripresa.enable_logging(logging.INFO)
+    durabo.enable_logging(logging.INFO)
     name = sys.argv[1]
     print(json.dumps({"scenario": name, **asyncio.run(main(name))}, default=str), flush=True)

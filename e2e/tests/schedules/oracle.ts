@@ -14,18 +14,18 @@ export const ZONES = [
   'Africa/Casablanca',
 ];
 
-// independent implementation on Node's own time-zone data (ICU), reconciled with Ripresa's rules
+// independent implementation on Node's own time-zone data (ICU), reconciled with Durabo's rules
 // for daylight saving.
 //
-// Ripresa: every matching local time fires once, at the first instant whose local time is that
+// Durabo: every matching local time fires once, at the first instant whose local time is that
 // time or later. A time the clocks skip fires at the end of the gap; a repeated one at its first
 // occurrence. croner follows Vixie cron instead (its README, "DST handling"):
 // - "fixed-time" expressions, a single value in each of seconds, minutes and hours, behave as
-//   Ripresa's: a skipped time runs at the first valid time after the gap, a repeated one once, at
+//   Durabo's: a skipped time runs at the first valid time after the gap, a repeated one once, at
 //   the first occurrence;
 // - "interval" expressions, with a wildcard, step, range or list in seconds, minutes or hours,
 //   skip times in a gap and run repeated times on both occurrences.
-// `reconcile` turns croner's answer into Ripresa's: it drops fires in the second pass through a
+// `reconcile` turns croner's answer into Durabo's: it drops fires in the second pass through a
 // repeated stretch, and adds the end of every gap that a matching local time falls in. For
 // fixed-time expressions it must change nothing, which the tests check too.
 
@@ -137,7 +137,7 @@ function matchesWallClock(expr: string, from: number, to: number): boolean {
   return next !== null && next.getTime() < to;
 }
 
-/** croner's fire times (`fires`, between `from` and `to`) under Ripresa's daylight-saving rules. */
+/** croner's fire times (`fires`, between `from` and `to`) under Durabo's daylight-saving rules. */
 export function reconcile(expr: string, fires: number[], zoneTransitions: Transition[], from: number, to: number): number[] {
   const out = new Set(fires);
   for (const t of zoneTransitions) {

@@ -29,7 +29,7 @@ test.describe('python sdk: the canary (E20)', () => {
     const CANARY = `CANARY-${randomBytes(8).toString('hex')}`;
     const env = { LOG_LEVEL: 'DEBUG' };
     const processes: ManagedProcess[] = [];
-    const dir = mkdtempSync(join(tmpdir(), 'ripresa-canary-'));
+    const dir = mkdtempSync(join(tmpdir(), 'durabo-canary-'));
     const spanFiles: string[] = [];
     const spans = (): string => {
       spanFiles.push(join(dir, `${spanFiles.length}.jsonl`));
@@ -47,7 +47,7 @@ test.describe('python sdk: the canary (E20)', () => {
     const worker = await python.spawn('secret_values.py', ['-', '-', 'work', 'enc'], {
       name: 'canary-worker',
       env: { ...env, HEALTH: '1', MARKER: CANARY, SPANS: spans() }, // and enc_every's occurrences, every second, carry it too
-      ready: /ripresa\.worker: worker \S+ started/,
+      ready: /durabo\.worker: worker \S+ started/,
     });
     processes.push(worker);
 
@@ -55,14 +55,14 @@ test.describe('python sdk: the canary (E20)', () => {
     const again = String((await run('enqueue', 'enc', 'enc_again', CANARY)).task_id);
     await listener.listen(await Promise.all([flow, again].map((id) => resultChannel(db, id))));
     for (const id of [flow, again]) await expect.poll(() => taskState(db, id), { timeout: 90_000 }).toBe('succeeded');
-    await expect.poll(async () => (await db.query("select 1 from ripresa_test.tasks where task = 'enc_tick' and state = 'succeeded'")).length, { timeout: 30_000 }).toBeGreaterThan(0);
+    await expect.poll(async () => (await db.query("select 1 from durabo_test.tasks where task = 'enc_tick' and state = 'succeeded'")).length, { timeout: 30_000 }).toBeGreaterThan(0);
     await expect.poll(() => worker.output('out').split('\n').filter((l) => l.startsWith('health: ')).length, { timeout: 30_000 }).toBeGreaterThan(10);
 
     // The workload carried it: in the values the database stores, and in what the producer reads.
     expect((await run('result', flow)).value).toMatchObject({ secret: CANARY, step: { step: CANARY }, tx: { tx: CANARY }, child: { child: CANARY }, note: { secret: CANARY }, hello: { secret: CANARY } });
-    const stored = await db.one<{ n: number }>("select count(*)::int as n from ripresa_test.tasks where strpos(payload::text, $1) > 0 and strpos(result::text, $1) > 0", [CANARY]);
+    const stored = await db.one<{ n: number }>("select count(*)::int as n from durabo_test.tasks where strpos(payload::text, $1) > 0 and strpos(result::text, $1) > 0", [CANARY]);
     expect(stored.n).toBeGreaterThanOrEqual(4); // enc_flow, enc_child, enc_again, enc_tick
-    const failed = await db.one<{ failures: number }>('select failures from ripresa_test.tasks where id = $1', [flow]);
+    const failed = await db.one<{ failures: number }>('select failures from durabo_test.tasks where id = $1', [flow]);
     expect(failed.failures).toBe(1); // the retry ran
 
     const notes = await listener.drain(db);
@@ -87,7 +87,7 @@ test.describe('python sdk: the canary (E20)', () => {
     const listed = (label: string) => new Set([...(new RegExp(`^${label}: (.*)$`, 'm').exec(inventory)?.[1] ?? '').matchAll(/`([^`]+)`/g)].map((m) => m[1] as string));
     const words = new Set([...listed('Span names')].map((n) => n.split(' ')[0]));
     const keys = listed('Attribute keys');
-    const ours = spanLines.map((l) => JSON.parse(l) as { name: string; scope: string; attributes: Record<string, unknown>; events: Array<{ attributes: Record<string, unknown> }> }).filter((s) => s.scope === 'ripresa');
+    const ours = spanLines.map((l) => JSON.parse(l) as { name: string; scope: string; attributes: Record<string, unknown>; events: Array<{ attributes: Record<string, unknown> }> }).filter((s) => s.scope === 'durabo');
     expect(ours.length).toBeGreaterThan(0);
     expect({
       names: [...new Set(ours.map((s) => s.name.split(' ')[0]))].filter((w) => !words.has(w)),

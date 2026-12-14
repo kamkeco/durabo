@@ -23,9 +23,9 @@ export interface Note {
   payload: string;
 }
 
-/** The shard of a wake channel (ripresa_wake_<shard>), or undefined for any other channel. */
+/** The shard of a wake channel (durabo_wake_<shard>), or undefined for any other channel. */
 export function shardOf(channel: string): number | undefined {
-  const m = /^ripresa_wake_([0-9]+)$/.exec(channel);
+  const m = /^durabo_wake_([0-9]+)$/.exec(channel);
   return m ? Number(m[1]) : undefined;
 }
 
@@ -38,7 +38,7 @@ export async function armShards(client: pg.Client, channels: Iterable<string>): 
   const shards = [...channels].map(shardOf).filter((s): s is number => s !== undefined);
   const row = (
     await client.query<{ armed: boolean }>(
-      'select coalesce(bool_and(pg_try_advisory_lock(ripresa.lock_space(), 1000 + s)), true) as armed from unnest($1::int[]) as s',
+      'select coalesce(bool_and(pg_try_advisory_lock(durabo.lock_space(), 1000 + s)), true) as armed from unnest($1::int[]) as s',
       [shards],
     )
   ).rows[0];
@@ -51,7 +51,7 @@ interface Queryable {
 
 export class Listener {
   readonly seen: Note[] = [];
-  readonly fence = `ripresa_ping_${randomBytes(6).toString('hex')}`;
+  readonly fence = `durabo_ping_${randomBytes(6).toString('hex')}`;
 
   private constructor(readonly client: pg.Client) {
     client.on('notification', (n) => this.seen.push({ channel: n.channel, payload: n.payload ?? '' }));
@@ -82,7 +82,7 @@ export class Listener {
    */
   async drain(via: Queryable): Promise<Note[]> {
     const before = this.seen.filter((n) => n.channel === this.fence).length;
-    await via.query('select * from ripresa_v1.ping_listener($1)', [this.fence]);
+    await via.query('select * from durabo_v1.ping_listener($1)', [this.fence]);
     await waitUntil(
       () => (this.seen.filter((n) => n.channel === this.fence).length > before ? true : undefined),
       `the fence notification on ${this.fence}`,
@@ -103,16 +103,16 @@ export class Listener {
 
 /** The wake channel of each queue, from queue_channels. */
 export async function wakeChannels(db: TestDb, queues: string[]): Promise<Map<string, string>> {
-  const rows = await db.query<{ queue: string; channel: string }>('select queue, channel from ripresa_v1.queue_channels($1)', [queues]);
+  const rows = await db.query<{ queue: string; channel: string }>('select queue, channel from durabo_v1.queue_channels($1)', [queues]);
   return new Map(rows.map((r) => [r.queue, r.channel]));
 }
 
-/** Every wake channel: ripresa_wake_0 to ripresa_wake_63. */
-export const ALL_WAKE_CHANNELS = Array.from({ length: 64 }, (_, i) => `ripresa_wake_${i}`);
+/** Every wake channel: durabo_wake_0 to durabo_wake_63. */
+export const ALL_WAKE_CHANNELS = Array.from({ length: 64 }, (_, i) => `durabo_wake_${i}`);
 
 /** The result channel of a task, from result_channel. */
 export async function resultChannel(db: TestDb, taskId: string): Promise<string> {
-  return (await db.one<{ channel: string }>('select channel from ripresa_v1.result_channel($1)', [taskId])).channel;
+  return (await db.one<{ channel: string }>('select channel from durabo_v1.result_channel($1)', [taskId])).channel;
 }
 
 /** Counts per channel, for readable assertions. */

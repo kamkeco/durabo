@@ -43,7 +43,7 @@ ael.State(ref.component("maintenance"), "progress") {
 }
 
 impl.Bind(ref.component("maintenance").state("progress")) {
-    code = [impl.file("sql/ripresa/400_tick.sql"), impl.file("sql/ripresa/401_tick_run.sql")]
+    code = [impl.file("sql/durabo/400_tick.sql"), impl.file("sql/durabo/401_tick_run.sql")]
 }
 
 ael.Operation(ref.component("maintenance"), "tick") {
@@ -74,11 +74,11 @@ ael.Operation(ref.component("maintenance"), "tick") {
 
 impl.Bind(ref.component("maintenance").operation("tick")) {
     code = [
-        impl.file("sql/ripresa/400_tick.sql")
-        impl.file("sql/ripresa/401_tick_run.sql")
-        impl.file("sql/ripresa/405_tick_promote.sql")
-        impl.file("sql/ripresa/420_tick_deadlines.sql")
-        impl.file("sql/ripresa/490_tick_api.sql")
+        impl.file("sql/durabo/400_tick.sql")
+        impl.file("sql/durabo/401_tick_run.sql")
+        impl.file("sql/durabo/405_tick_promote.sql")
+        impl.file("sql/durabo/420_tick_deadlines.sql")
+        impl.file("sql/durabo/490_tick_api.sql")
     ]
     verified_by = [
         impl.file("e2e/tests/maintenance/idle-jobs.e2e.ts")
@@ -102,7 +102,7 @@ ael.Operation(ref.component("maintenance"), "reap") {
 }
 
 impl.Bind(ref.component("maintenance").operation("reap")) {
-    code = [impl.file("sql/ripresa/410_tick_running.sql")]
+    code = [impl.file("sql/durabo/410_tick_running.sql")]
     verified_by = [
         impl.file("e2e/tests/maintenance/expiry.e2e.ts")
         impl.file("e2e/tests/engine/recovery.e2e.ts")
@@ -173,7 +173,7 @@ ael.State(ref.component("signals"), "wait") {
 }
 
 impl.Bind(ref.component("signals").state("wait")) {
-    code = [impl.file("sql/ripresa/500_waits.sql"), impl.file("sql/ripresa/530_wait_jobs.sql")]
+    code = [impl.file("sql/durabo/500_waits.sql"), impl.file("sql/durabo/530_wait_jobs.sql")]
 }
 
 ael.State(ref.component("signals"), "mailbox") {
@@ -185,7 +185,7 @@ ael.State(ref.component("signals"), "mailbox") {
 }
 
 impl.Bind(ref.component("signals").state("mailbox")) {
-    code = [impl.file("sql/ripresa/510_mailboxes.sql")]
+    code = [impl.file("sql/durabo/510_mailboxes.sql")]
 }
 
 ael.State(ref.component("signals"), "children") {
@@ -198,7 +198,7 @@ ael.State(ref.component("signals"), "children") {
 }
 
 impl.Bind(ref.component("signals").state("children")) {
-    code = [impl.file("sql/ripresa/520_children.sql"), impl.file("sql/ripresa/530_wait_jobs.sql")]
+    code = [impl.file("sql/durabo/520_children.sql"), impl.file("sql/durabo/530_wait_jobs.sql")]
 }
 
 ael.Operation(ref.component("signals"), "wait") {
@@ -219,10 +219,10 @@ ael.Operation(ref.component("signals"), "wait") {
 
 impl.Bind(ref.component("signals").operation("wait")) {
     code = [
-        impl.file("sql/ripresa/500_waits.sql")
-        impl.file("sql/ripresa/510_mailboxes.sql")
-        impl.file("sql/ripresa/520_children.sql")
-        impl.file("sql/ripresa/775_flow_waits.sql")
+        impl.file("sql/durabo/500_waits.sql")
+        impl.file("sql/durabo/510_mailboxes.sql")
+        impl.file("sql/durabo/520_children.sql")
+        impl.file("sql/durabo/775_flow_waits.sql")
     ]
     verified_by = [
         impl.file("e2e/tests/waits/deadlock.e2e.ts")
@@ -250,10 +250,10 @@ ael.Operation(ref.component("signals"), "resolve") {
 
 impl.Bind(ref.component("signals").operation("resolve")) {
     code = [
-        impl.file("sql/ripresa/500_waits.sql")
-        impl.file("sql/ripresa/510_mailboxes.sql")
-        impl.file("sql/ripresa/520_children.sql")
-        impl.file("sql/ripresa/530_wait_jobs.sql")
+        impl.file("sql/durabo/500_waits.sql")
+        impl.file("sql/durabo/510_mailboxes.sql")
+        impl.file("sql/durabo/520_children.sql")
+        impl.file("sql/durabo/530_wait_jobs.sql")
     ]
     verified_by = [
         impl.file("e2e/tests/waits/mailbox.e2e.ts")
@@ -269,14 +269,14 @@ ael.Operation(ref.component("signals"), "spawn") {
     writes = [ref.component("signals").state("children")]
     preserves = [ref.invariant("child_owner")]
     errors = {
-        "22023" = "Reject reserved ripresa: idempotency keys and ripresa- headers before taking any lock, including on replay and with a stale lease."
+        "22023" = "Reject reserved durabo: idempotency keys and durabo- headers before taking any lock, including on replay and with a stale lease."
         "RP003" = "Open child bound reached."
         "exists" = "Return the same checkpoint without creating a child."
     }
 }
 
 impl.Bind(ref.component("signals").operation("spawn")) {
-    code = [impl.file("sql/ripresa/520_children.sql")]
+    code = [impl.file("sql/durabo/520_children.sql")]
     verified_by = [
         impl.file("e2e/tests/waits/children.e2e.ts")
         impl.file("e2e/tests/waits/admission.e2e.ts")
@@ -297,7 +297,7 @@ ael.Operation(ref.component("signals"), "continue_run") {
 }
 
 impl.Bind(ref.component("signals").operation("continue_run")) {
-    code = [impl.file("sql/ripresa/520_children.sql")]
+    code = [impl.file("sql/durabo/520_children.sql")]
     verified_by = [
         impl.file("e2e/tests/engine/runs.e2e.ts")
         impl.file("e2e/tests/waits/children.e2e.ts")
@@ -317,7 +317,7 @@ ael.Operation(ref.component("signals"), "cascade") {
 }
 
 impl.Bind(ref.component("signals").operation("cascade")) {
-    code = [impl.file("sql/ripresa/530_wait_jobs.sql")]
+    code = [impl.file("sql/durabo/530_wait_jobs.sql")]
     verified_by = [impl.file("e2e/tests/waits/cascade.e2e.ts"), impl.file("e2e/tests/waits/batches.e2e.ts")]
 }
 
@@ -374,7 +374,7 @@ ael.Operation(ref.component("transactions"), "record") {
 }
 
 impl.Bind(ref.component("transactions").operation("record")) {
-    code = [impl.file("sql/ripresa/700_transactions.sql")]
+    code = [impl.file("sql/durabo/700_transactions.sql")]
     verified_by = [
         impl.file("e2e/tests/sdk-python/transaction-sql.e2e.ts")
         impl.file("e2e/tests/sdk-python/transaction-pool.e2e.ts")

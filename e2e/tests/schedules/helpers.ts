@@ -1,5 +1,5 @@
 // Helpers for the schedule tests: a session on the virtual clock (the engine tests' Engine) with
-// typed calls to the ripresa_v1 schedule functions.
+// typed calls to the durabo_v1 schedule functions.
 
 import type { TestDb } from '../../fixtures/index.ts';
 import { Engine, T0 } from '../engine/helpers.ts';
@@ -16,7 +16,7 @@ export interface StoreResult {
   next_fire_at: Date | null;
 }
 
-/** ripresa_v1.schedule(); bigint counters arrive as strings. */
+/** durabo_v1.schedule(); bigint counters arrive as strings. */
 export interface ScheduleInfo {
   name: string;
   owner: string | null;
@@ -83,35 +83,35 @@ export class Scheduler {
   }
 
   async put(name: string, spec: Record<string, unknown>): Promise<StoreResult> {
-    return this.e.one<StoreResult>('select * from ripresa_v1.put_schedule($1, $2)', [name, JSON.stringify(spec)]);
+    return this.e.one<StoreResult>('select * from durabo_v1.put_schedule($1, $2)', [name, JSON.stringify(spec)]);
   }
 
   async reconcile(owner: string, items: Record<string, unknown>[]): Promise<StoreResult[]> {
-    return this.e.query<StoreResult>('select * from ripresa_v1.reconcile_schedules($1, $2)', [owner, JSON.stringify(items)]);
+    return this.e.query<StoreResult>('select * from durabo_v1.reconcile_schedules($1, $2)', [owner, JSON.stringify(items)]);
   }
 
   async pause(name: string, options: Record<string, unknown> = {}): Promise<string> {
-    return (await this.e.one<{ s: string }>('select ripresa_v1.pause_schedule($1, $2) as s', [name, JSON.stringify(options)])).s;
+    return (await this.e.one<{ s: string }>('select durabo_v1.pause_schedule($1, $2) as s', [name, JSON.stringify(options)])).s;
   }
 
   async resume(name: string, options: Record<string, unknown> = {}): Promise<string> {
-    return (await this.e.one<{ s: string }>('select ripresa_v1.resume_schedule($1, $2) as s', [name, JSON.stringify(options)])).s;
+    return (await this.e.one<{ s: string }>('select durabo_v1.resume_schedule($1, $2) as s', [name, JSON.stringify(options)])).s;
   }
 
   async remove(name: string, options: Record<string, unknown> = {}): Promise<string> {
-    return (await this.e.one<{ s: string }>('select ripresa_v1.delete_schedule($1, $2) as s', [name, JSON.stringify(options)])).s;
+    return (await this.e.one<{ s: string }>('select durabo_v1.delete_schedule($1, $2) as s', [name, JSON.stringify(options)])).s;
   }
 
   async get(name: string): Promise<ScheduleInfo> {
-    return this.e.one<ScheduleInfo>('select * from ripresa_v1.schedule($1)', [name]);
+    return this.e.one<ScheduleInfo>('select * from durabo_v1.schedule($1)', [name]);
   }
 
   async list(owner: string | null = null): Promise<ScheduleInfo[]> {
-    return this.e.query<ScheduleInfo>('select * from ripresa_v1.schedules($1)', [owner]);
+    return this.e.query<ScheduleInfo>('select * from durabo_v1.schedules($1)', [owner]);
   }
 
   async preview(spec: Record<string, unknown>, count = 10, after: string | Date | null = null): Promise<FireTime[]> {
-    return this.e.query<FireTime>('select * from ripresa_v1.preview_schedule($1, $2, $3)', [
+    return this.e.query<FireTime>('select * from durabo_v1.preview_schedule($1, $2, $3)', [
       JSON.stringify(spec),
       count,
       after instanceof Date ? after.toISOString() : after,
@@ -119,7 +119,7 @@ export class Scheduler {
   }
 
   async nextFireTimes(name: string, count = 10): Promise<FireTime[]> {
-    return this.e.query<FireTime>('select * from ripresa_v1.next_fire_times($1, $2)', [name, count]);
+    return this.e.query<FireTime>('select * from durabo_v1.next_fire_times($1, $2)', [name, count]);
   }
 
   /**
@@ -149,11 +149,11 @@ export class Scheduler {
     throw new Error('the schedules job still had work after 1000 ticks');
   }
 
-  /** A schedule's occurrences, oldest first, live or finished (E17's history layout: ripresa_test.tasks). */
+  /** A schedule's occurrences, oldest first, live or finished (E17's history layout: durabo_test.tasks). */
   async occurrences(name: string): Promise<Occurrence[]> {
     return this.e.query<Occurrence>(
-      `select id as task_id, state, run_at, headers ->> 'ripresa-fire-at' as fire_at, idempotency_key, payload
-         from ripresa_test.tasks where headers ->> 'ripresa-schedule' = $1 order by run_at, id`,
+      `select id as task_id, state, run_at, headers ->> 'durabo-fire-at' as fire_at, idempotency_key, payload
+         from durabo_test.tasks where headers ->> 'durabo-schedule' = $1 order by run_at, id`,
       [name],
     );
   }

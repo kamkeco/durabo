@@ -2,11 +2,11 @@
 
 > **Draft, pending approval by the project lead.** Nothing in this document is in force until the project lead approves it. The points still open are listed at the end.
 
-Ripresa is an open-source durable-execution library on plain PostgreSQL, licensed under [Apache-2.0](LICENSE). This document says what the project promises, who decides, and how people become maintainers.
+Durabo is an open-source durable-execution library on plain PostgreSQL, licensed under [Apache-2.0](LICENSE). This document says what the project promises, who decides, and how people become maintainers.
 
 ## What will never be paid for
 
-Ripresa exists so that running durable workflows correctly never depends on a paid tier. Everything below is, and will stay, free and open source under Apache-2.0, in this repository, with no licence keys, usage limits, feature flags or separate "enterprise" builds:
+Durabo exists so that running durable workflows correctly never depends on a paid tier. Everything below is, and will stay, free and open source under Apache-2.0, in this repository, with no licence keys, usage limits, feature flags or separate "enterprise" builds:
 
 - **Recovery**, including recovery from other workers: any worker can pick up a dead worker's workflows, with no coordinator.
 - **Leases and fencing**: a worker that has lost its lease can't change anything.
@@ -23,7 +23,7 @@ This list can only grow. No decision made under this document can remove an item
 
 ## Money
 
-If Ripresa ever makes money, it comes from things around the software: hosting it as a managed service, support, and service-level agreements. Never from the ability to recover correctly.
+If Durabo ever makes money, it comes from things around the software: hosting it as a managed service, support, and service-level agreements. Never from the ability to recover correctly.
 
 Any paid offering follows three rules:
 
@@ -44,7 +44,7 @@ Contributors keep the copyright to their work and license it under Apache-2.0, a
 ## How decisions are made
 
 - **Day to day, by lazy consensus.** Every change is a pull request. It merges when CI passes, a maintainer other than its author approves it, and no maintainer has an unresolved objection. Until there are two maintainers, the only maintainer merges their own changes once CI passes; that gap is the main reason the project is looking for a second maintainer.
-- **Significant changes start with a written proposal**, an architecture decision record in `adr/`, open for comment for at least seven days before anything is decided. A change is significant if it touches anything the [versioning policy](docs/versioning.md) covers (the `ripresa_v1` SQL API, the SDK APIs, the CLI, metric and span names, configuration), the contract between the engine and the SDKs, the failure model and its guarantees, the supported PostgreSQL versions, or a new dependency every user would have to install.
+- **Significant changes start with a written proposal**, an architecture decision record in `adr/`, open for comment for at least seven days before anything is decided. A change is significant if it touches anything the [versioning policy](docs/versioning.md) covers (the `durabo_v1` SQL API, the SDK APIs, the CLI, metric and span names, configuration), the contract between the engine and the SDKs, the failure model and its guarantees, the supported PostgreSQL versions, or a new dependency every user would have to install.
 - **Disagreements are settled by discussion.** If discussion doesn't settle one, the project lead decides and writes the reasons down in the issue, pull request or decision record.
 - **Security fixes** may be prepared in private and merged with one maintainer's approval, as [SECURITY.md](SECURITY.md) describes.
 

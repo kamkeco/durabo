@@ -15,7 +15,7 @@ test('cancel and resume that waited for the task row take their times from when 
     const { started } = await e.one<{ started: Date }>('select clock_timestamp() as started');
     await holder.query('begin');
     // The task's row where it is: live, or (E17's history layout) its finished row, which resume locks.
-    for (const place of ['ripresa.tasks', 'ripresa.finished', 'ripresa.finished_overflow']) {
+    for (const place of ['durabo.tasks', 'durabo.finished', 'durabo.finished_overflow']) {
       await holder.query(`select 1 from ${place} where id = $1 for update`, [id]);
     }
     const pending = call();
@@ -34,7 +34,7 @@ test('cancel and resume that waited for the task row take their times from when 
   expect(afterCancel.finished_at?.getTime()).toBeGreaterThanOrEqual(cancelled.released);
   expect(cancelled.released - cancelled.started).toBeGreaterThanOrEqual(300);
 
-  const resumed = await stalled(id, () => e.one('select ripresa_v1.resume($1) as s', [id]));
+  const resumed = await stalled(id, () => e.one('select durabo_v1.resume($1) as s', [id]));
   const afterResume = await e.task(id);
   expect(afterResume.state).toBe('ready');
   expect(afterResume.run_at.getTime()).toBeGreaterThanOrEqual(resumed.released);

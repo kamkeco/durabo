@@ -9,7 +9,7 @@ schedules.py invalid OWNER                   the ways a declaration is refused, 
 
 Variants: v1 declares sch_a (cron, Paris), sch_b (every hour) and sch_c (cron); v2 changes sch_a's
 payload and overlap, keeps sch_b, drops sch_c and adds sch_d; fires declares sch_fast, every second,
-whose task records an effect; none declares nothing. RIPRESA_DSN names the database, FX_URL the ledger.
+whose task records an effect; none declares nothing. DURABO_DSN names the database, FX_URL the ledger.
 """
 
 from __future__ import annotations
@@ -22,19 +22,19 @@ from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
+import durabo
 import psycopg
-import ripresa
-from ripresa import Context
+from durabo import Context
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "support"))
 import fx as ledger
 
 MODE, OWNER = sys.argv[1], sys.argv[2]
 VARIANT = sys.argv[3] if len(sys.argv) > 3 else ""
-DSN = os.environ["RIPRESA_DSN"]
+DSN = os.environ["DURABO_DSN"]
 FX_URL = os.environ.get("FX_URL") or DSN
-app = ripresa.App(DSN, owner=OWNER)
-ripresa.enable_logging()
+app = durabo.App(DSN, owner=OWNER)
+durabo.enable_logging()
 
 
 @app.task("sch_report", queue="sch")
@@ -57,7 +57,7 @@ def declare(variant: str) -> None:
         report.schedule("sch_fast", every=1, payload={"n": 7}, overlap="allow")
 
 
-def results(found: list[ripresa.Reconciled]) -> dict[str, str]:
+def results(found: list[durabo.Reconciled]) -> dict[str, str]:
     return {r.name: r.status for r in found}
 
 
@@ -69,12 +69,12 @@ def invalid() -> dict[str, str]:
         try:
             call()
             out[case] = "accepted"
-        except ripresa.ValueProfileError as exc:
+        except durabo.ValueProfileError as exc:
             out[case] = f"ValueProfileError:{exc.field}"
-        except ripresa.RipresaError as exc:
+        except durabo.DuraboError as exc:
             out[case] = f"{type(exc).__name__}: {exc}"
 
-    other = ripresa.App(DSN)
+    other = durabo.App(DSN)
     other_task = other.task("sch_other", queue="sch")(report.fn)
     refused("no_owner", lambda: other.schedule("x", other_task, cron="* * * * *"))
     refused("both", lambda: report.schedule("x1", cron="* * * * *", every=60))

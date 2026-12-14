@@ -15,7 +15,7 @@ test.describe('docs: concepts, time', () => {
     const at = script(docPage('concepts/time.md').sample('remind'), db.url);
     const T0 = Date.parse('2030-01-01T00:00:00.000Z');
     const iso = (ms: number): string => new Date(ms).toISOString();
-    const task = async () => (await db.query<{ state: string; run_at: Date }>("select state, run_at from ripresa.tasks where task = 'remind'"))[0];
+    const task = async () => (await db.query<{ state: string; run_at: Date }>("select state, run_at from durabo.tasks where task = 'remind'"))[0];
     try {
       await clock.set(iso(T0));
       await clock.followDatabase();
@@ -59,9 +59,9 @@ test.describe('docs: concepts, time', () => {
     expect(md).toContain("An enqueue's `run_at` (now, or now plus its delay) counts from when the enqueue's statement started");
     const e = await Engine.openRealClock(db);
     const row = await e.one<{ started: Date; id: string; after: Date }>(
-      "select statement_timestamp() as started, (ripresa_v1.enqueue('q', 'job', '{}', '{\"delay_ms\": 1000}')).task_id as id, clock_timestamp() as after from pg_sleep(0.3)",
+      "select statement_timestamp() as started, (durabo_v1.enqueue('q', 'job', '{}', '{\"delay_ms\": 1000}')).task_id as id, clock_timestamp() as after from pg_sleep(0.3)",
     );
-    const task = await e.one<{ run_at: Date; enqueued_at: Date }>('select run_at, enqueued_at from ripresa.tasks where id = $1', [row.id]);
+    const task = await e.one<{ run_at: Date; enqueued_at: Date }>('select run_at, enqueued_at from durabo.tasks where id = $1', [row.id]);
     expect(task.enqueued_at.getTime()).toBe(row.started.getTime());
     expect(task.run_at.getTime()).toBe(row.started.getTime() + 1000);
     expect(row.after.getTime() - row.started.getTime()).toBeGreaterThanOrEqual(300);

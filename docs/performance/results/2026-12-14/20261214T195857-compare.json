@@ -82,7 +82,7 @@
     {
       "name": "drain",
       "labels": {
-        "engine": "ripresa",
+        "engine": "durabo",
         "checkpoints": 0,
         "workers": 1,
         "batch": 1
@@ -110,7 +110,7 @@
     {
       "name": "drain",
       "labels": {
-        "engine": "ripresa",
+        "engine": "durabo",
         "checkpoints": 0,
         "workers": 8,
         "batch": 1
@@ -138,7 +138,7 @@
     {
       "name": "drain",
       "labels": {
-        "engine": "ripresa",
+        "engine": "durabo",
         "checkpoints": 0,
         "workers": 32,
         "batch": 1
@@ -166,7 +166,7 @@
     {
       "name": "drain",
       "labels": {
-        "engine": "ripresa",
+        "engine": "durabo",
         "checkpoints": 0,
         "workers": 8,
         "batch": 10
@@ -194,7 +194,7 @@
     {
       "name": "drain",
       "labels": {
-        "engine": "ripresa",
+        "engine": "durabo",
         "checkpoints": 3,
         "workers": 8,
         "batch": 1
@@ -222,7 +222,7 @@
     {
       "name": "drain",
       "labels": {
-        "engine": "ripresa",
+        "engine": "durabo",
         "checkpoints": 3,
         "workers": 32,
         "batch": 1

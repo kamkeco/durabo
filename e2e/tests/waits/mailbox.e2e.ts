@@ -36,7 +36,7 @@ test.describe('mailboxes', () => {
     const r = await receive(e, c, 0, 'approval', 'decision');
     expect(r).toEqual({ status: 'waiting', outcome: null, deadline_at: null });
     expect((await e.task(id)).state).toBe('waiting');
-    expect(await e.query('select * from ripresa.leases where task_id = $1', [id])).toEqual([]);
+    expect(await e.query('select * from durabo.leases where task_id = $1', [id])).toEqual([]);
     expect(await e.attempts(id)).toEqual([expect.objectContaining({ epoch: '1', outcome: 'waiting' })]);
     expect(await waitRow(e, id)).toMatchObject({ seq: 0, kind: 'receive', topic: 'decision' });
     // The old lease is dead.
@@ -131,7 +131,7 @@ test.describe('mailboxes', () => {
     const replay = await sendDurable(e, cs!, 0, 'notify', target, 'hello', { from: 'sender' });
     expect(replay).toEqual({ status: 'exists', value: { task_id: target, delivery: 'queued' } });
     expect(await mailbox(e, target)).toEqual([{ from: 'sender' }]);
-    expect(await e.query('select sender_id from ripresa.messages where task_id = $1', [target])).toEqual([{ sender_id: sender }]);
+    expect(await e.query('select sender_id from durabo.messages where task_id = $1', [target])).toEqual([{ sender_id: sender }]);
     expect(await checkpointAt(e, sender, 0)).toMatchObject({ kind: 'send', name: 'notify' });
     // Another kind or name at that seq has diverged.
     expect((await sendDurable(e, cs!, 0, 'other', target, 'hello', {})).status).toBe('conflict');
@@ -176,7 +176,7 @@ test.describe('mailboxes', () => {
       [() => send(e, { task_id: id, queue: 'q', idempotency_key: 'k' } as never, 't', {}), /^target: /],
       [() => send(e, { queue: 'q' } as never, 't', {}), /^target\.idempotency_key: /],
       [() => send(e, { task_id: 'nope' } as never, 't', {}), /^target\.task_id: /],
-      [() => e.query("select ripresa_v1.send('{\"task_id\": null, \"x\": 1}'::jsonb, 't', '{}')"), /^target\.x: /],
+      [() => e.query("select durabo_v1.send('{\"task_id\": null, \"x\": 1}'::jsonb, 't', '{}')"), /^target\.x: /],
       [() => send(e, id, 't', { n: 2 ** 60 }), /^payload/],
       [() => receive(e, c, 0, 'n', 't', -1), /^timeout_ms: /],
       [() => receive(e, c, -1, 'n', 't'), /^seq: /],
@@ -200,7 +200,7 @@ test.describe('mailboxes', () => {
     expect((await send(e, id, 'decision', 1)).status).toBe('delivered');
     expect(await waitRow(e, id)).toBeUndefined();
     // The wait row is gone; the attempt that ended waiting keeps what it registered.
-    expect(await e.query('select epoch::text, outcome, wait_seq, wait_name from ripresa.attempts where task_id = $1', [id])).toEqual([
+    expect(await e.query('select epoch::text, outcome, wait_seq, wait_name from durabo.attempts where task_id = $1', [id])).toEqual([
       { epoch: '1', outcome: 'waiting', wait_seq: 3, wait_name: 'approval' },
     ]);
 
@@ -211,7 +211,7 @@ test.describe('mailboxes', () => {
     expect(await violations()).toEqual([]);
     for (const corrupt of ["set seq = 7 where task_id = $1 and seq = 3", "set name = 'other' where task_id = $1 and seq = 3"]) {
       await e.query('begin');
-      await e.query(`update ripresa.checkpoints ${corrupt}`, [id]);
+      await e.query(`update durabo.checkpoints ${corrupt}`, [id]);
       expect({ corrupt, rows: (await violations()).length }).toEqual({ corrupt, rows: 1 });
       await e.query('rollback');
     }
@@ -220,11 +220,11 @@ test.describe('mailboxes', () => {
     // Once the task finishes into a bucket, its attempts move with it to the history layout's twins
     // (E17; without a bucket it goes to the overflow table with its history left live): the moved
     // attempt keeps its seq and name, and I2r, read over both places, still holds.
-    await e.query('select ripresa.history_ensure_buckets(ripresa.now())');
+    await e.query('select durabo.history_ensure_buckets(durabo.now())');
     const again = await e.claimOne();
     expect(await e.complete(again, null)).toBe('ok');
-    expect(await e.query('select place from ripresa_test.tasks where id = $1', [id])).toEqual([{ place: 'bucket' }]);
-    expect(await e.query('select finished, epoch::text, outcome, wait_seq, wait_name from ripresa_test.attempts where task_id = $1 order by epoch', [id])).toEqual([
+    expect(await e.query('select place from durabo_test.tasks where id = $1', [id])).toEqual([{ place: 'bucket' }]);
+    expect(await e.query('select finished, epoch::text, outcome, wait_seq, wait_name from durabo_test.attempts where task_id = $1 order by epoch', [id])).toEqual([
       { finished: true, epoch: '1', outcome: 'waiting', wait_seq: 3, wait_name: 'approval' },
       { finished: true, epoch: '2', outcome: 'succeeded', wait_seq: null, wait_name: null },
     ]);

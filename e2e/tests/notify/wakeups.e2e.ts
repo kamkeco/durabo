@@ -9,7 +9,7 @@ import { ALL_WAKE_CHANNELS, countByChannel, Listener, wakeChannels } from './hel
 const one = (channel: string | undefined) => [{ channel, payload: '' }];
 
 async function readyCount(e: Engine, queue: string): Promise<number> {
-  const row = await e.one<{ n: number }>("select count(*)::int as n from ripresa.tasks where queue = $1 and state = 'ready'", [queue]);
+  const row = await e.one<{ n: number }>("select count(*)::int as n from durabo.tasks where queue = $1 and state = 'ready'", [queue]);
   return row.n;
 }
 
@@ -17,13 +17,13 @@ test('an enqueue wakes its queue shard once per transaction, for one task or a b
   const e = await Engine.open(db);
   const listener = await Listener.open(db, ALL_WAKE_CHANNELS);
   const q = (await wakeChannels(db, ['q'])).get('q');
-  expect(q).toMatch(/^ripresa_wake_([0-9]|[1-5][0-9]|6[0-3])$/);
+  expect(q).toMatch(/^durabo_wake_([0-9]|[1-5][0-9]|6[0-3])$/);
 
   await e.enqueue('q', 'job', { n: 1 });
   expect(await listener.drain(e.client)).toEqual(one(q));
 
   const items = Array.from({ length: 100 }, (_, i) => ({ queue: 'q', task: 'job', payload: { i } }));
-  expect(await e.query('select * from ripresa_v1.enqueue_many($1)', [JSON.stringify(items)])).toHaveLength(100);
+  expect(await e.query('select * from durabo_v1.enqueue_many($1)', [JSON.stringify(items)])).toHaveLength(100);
   expect(await listener.drain(e.client)).toEqual(one(q));
 
   // Several enqueues in one transaction, one inside a released savepoint: still one.
@@ -47,7 +47,7 @@ test('an enqueue wakes its queue shard once per transaction, for one task or a b
   const queues = Array.from({ length: 40 }, (_, i) => `q${i}`);
   const shards = [...new Set((await wakeChannels(db, queues)).values())].sort();
   const batch = queues.flatMap((queue) => [0, 1, 2].map((i) => ({ queue, task: 'job', payload: { i } })));
-  await e.query('select * from ripresa_v1.enqueue_many($1)', [JSON.stringify(batch)]);
+  await e.query('select * from durabo_v1.enqueue_many($1)', [JSON.stringify(batch)]);
   const notes = await listener.drain(e.client);
   console.log(`enqueue_many of 120 tasks over 40 queues: ${notes.length} notifications for ${shards.length} shards`);
   expect(Object.values(countByChannel(notes)).every((n) => n === 1)).toBe(true);
@@ -60,7 +60,7 @@ test('tick promoting due tasks wakes their shard once, and nothing wakes before 
   const listener = await Listener.open(db, ALL_WAKE_CHANNELS);
   const q = (await wakeChannels(db, ['q'])).get('q');
   const items = Array.from({ length: 250 }, (_, i) => ({ queue: 'q', task: 'job', payload: { i }, options: { delay_ms: 60_000 } }));
-  await e.query('select * from ripresa_v1.enqueue_many($1)', [JSON.stringify(items)]);
+  await e.query('select * from durabo_v1.enqueue_many($1)', [JSON.stringify(items)]);
   await e.tick();
   expect(await listener.drain(e.client)).toEqual([]);
   expect(await readyCount(e, 'q')).toBe(0);
@@ -125,7 +125,7 @@ test('a release, a resume, an elapsed sleep, an unpause and a resolved wait each
 
   expect((await e.fail(b, BOOM, false)).status).toBe('failed');
   expect(await listener.drain(e.client)).toEqual([]);
-  expect(await e.one('select ripresa_v1.resume($1) as s', [b.task_id])).toEqual({ s: 'resumed' });
+  expect(await e.one('select durabo_v1.resume($1) as s', [b.task_id])).toEqual({ s: 'resumed' });
   expect(await listener.drain(e.client)).toEqual(one(q));
 
   // A sleep whose wake_at has already passed makes the task ready at once.
@@ -153,8 +153,8 @@ test('transitions that make nothing claimable send no wake-up', async ({ db }) =
   const later = await e.enqueue('q', 'job', {}, { delay_ms: 60_000 });
   const listener = await Listener.open(db, ALL_WAKE_CHANNELS);
 
-  await e.query("select ripresa_v1.register_worker($1, '{}')", ['00000000-0000-4000-8000-00000000000a']);
-  await e.query('select ripresa_v1.heartbeat_worker($1)', ['00000000-0000-4000-8000-00000000000a']);
+  await e.query("select durabo_v1.register_worker($1, '{}')", ['00000000-0000-4000-8000-00000000000a']);
+  await e.query('select durabo_v1.heartbeat_worker($1)', ['00000000-0000-4000-8000-00000000000a']);
   const claimed = await e.claim('q', { limit: 6 });
   expect(claimed).toHaveLength(6);
   const [a, b, c, d, f, g] = claimed;

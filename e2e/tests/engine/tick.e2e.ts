@@ -15,7 +15,7 @@ async function injectFault(e: Engine, taskId: string) {
       return new;
     end $$`);
   await e.query(
-    'create trigger inject_fault before update on ripresa.tasks for each row execute function public.inject_fault()',
+    'create trigger inject_fault before update on durabo.tasks for each row execute function public.inject_fault()',
   );
 }
 
@@ -63,7 +63,7 @@ test.describe('tick', () => {
     }
     const claimed = await e.claim('q', { limit: 20, leaseMs: 60_000 });
     const bad = claimed[5]?.task_id as string;
-    await e.query(`update ripresa.tasks set retry = '{"kind": "exponential", "base_ms": "soon"}' where id = $1`, [bad]);
+    await e.query(`update durabo.tasks set retry = '{"kind": "exponential", "base_ms": "soon"}' where id = $1`, [bad]);
 
     await e.advance(1000);
     const { report } = await e.tick();
@@ -72,7 +72,7 @@ test.describe('tick', () => {
     expect((await e.attempts(bad)).map((a) => a.outcome)).toEqual(['quarantined']);
     expect(await e.claim('q', { limit: 100 })).toHaveLength(19);
     // The quarantined row holds no lease, and nothing is left for tick.
-    const { leases } = await e.one<{ leases: string }>('select count(*) as leases from ripresa.leases where task_id = $1', [bad]);
+    const { leases } = await e.one<{ leases: string }>('select count(*) as leases from durabo.leases where task_id = $1', [bad]);
     expect(leases).toBe('0');
   });
 
@@ -80,12 +80,12 @@ test.describe('tick', () => {
     const setup = await Engine.open(db);
     await setup.putQueue('q', { default_retry: { kind: 'fixed', delay_ms: 0 } });
     await setup.query(
-      `select ripresa_v1.enqueue_many(jsonb_agg(jsonb_build_object('queue', 'q', 'task', 'job', 'payload', i)))
+      `select durabo_v1.enqueue_many(jsonb_agg(jsonb_build_object('queue', 'q', 'task', 'job', 'payload', i)))
        from generate_series(1, 300) as i`,
     );
     expect(await setup.claim('q', { limit: 300, leaseMs: 1000 })).toHaveLength(300);
     await setup.query(
-      `select ripresa_v1.enqueue_many(jsonb_agg(jsonb_build_object(
+      `select durabo_v1.enqueue_many(jsonb_agg(jsonb_build_object(
          'queue', 'q', 'task', 'job', 'payload', i, 'options', jsonb_build_object('delay_ms', 500))))
        from generate_series(1, 300) as i`,
     );
@@ -98,9 +98,9 @@ test.describe('tick', () => {
     expect(sum('promote', 'promoted')).toBe(300);
 
     const stats = await setup.one<{ ready: string; lost: string; twice: string }>(
-      `select (select count(*) from ripresa.tasks where state = 'ready') as ready,
-              (select count(*) from ripresa.attempts where outcome = 'lost') as lost,
-              (select count(*) from ripresa.tasks where failures > 1) as twice`,
+      `select (select count(*) from durabo.tasks where state = 'ready') as ready,
+              (select count(*) from durabo.attempts where outcome = 'lost') as lost,
+              (select count(*) from durabo.tasks where failures > 1) as twice`,
     );
     expect(stats).toEqual({ ready: '600', lost: '300', twice: '0' });
   });
@@ -163,7 +163,7 @@ test.describe('tick', () => {
     expect(await e.task(leased)).toMatchObject({ state: 'ready', failures: 0, losses: 1 });
     const next = after.next_due_at?.getTime() ?? 0;
     expect(next).toBeGreaterThan(e.now.getTime());
-    const lost = await e.query<{ worker_id: string }>("select worker_id from ripresa.attempts where outcome = 'lost'");
+    const lost = await e.query<{ worker_id: string }>("select worker_id from durabo.attempts where outcome = 'lost'");
     expect(lost).toEqual([{ worker_id: WORKER_A }]);
   });
 });

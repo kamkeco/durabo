@@ -4,8 +4,8 @@
 // in the claims' backlog tests (claims/backlog-shapes.ts), a claim's plans keep to indexes, the
 // buffers it touches stay within the same bounds, and grow by at most one B-tree level from the
 // smaller backlog to the larger; p50s are recorded (e2e/.e2e/hot-path.jsonl), never asserted. Then
-// version_inventory and `ripresa versions` show the old version stranded, its count capped, and the
-// new one served. 1,000,000 old tasks with RIPRESA_E2E_HEAVY=1; 10,000 by default.
+// version_inventory and `durabo versions` show the old version stranded, its count capped, and the
+// new one served. 1,000,000 old tasks with DURABO_E2E_HEAVY=1; 10,000 by default.
 
 import { expect, test } from '../../fixtures/index.ts';
 import { MAX_BUFFERS, MAX_GROWTH } from '../claims/backlog-shapes.ts';
@@ -18,13 +18,13 @@ const NEW = [{ task: 'job', version: 2 }];
 
 test(`claims for version 2 behind ${(SIZES.at(-1) ?? 0).toLocaleString('en')} stranded tasks of version 1 cost what they cost behind ${(SIZES[0] ?? 0).toLocaleString('en')}, and the inventory shows the stranded work`, { timeout: HEAVY ? 900_000 : 120_000 }, async ({ db, procs }) => {
   const s = await db.session();
-  await s.query(`set ripresa.fake_now = ${lit(T0)}`);
-  await s.query("select ripresa_v1.put_queue('sv', '{}')");
+  await s.query(`set durabo.fake_now = ${lit(T0)}`);
+  await s.query("select durabo_v1.put_queue('sv', '{}')");
   // The deploy: every live worker serves version 2 only.
-  await s.query(`select ripresa_v1.register_worker($1, '{"queues": ["sv"], "capabilities": [{"task": "job", "version": 2}]}')`, [WORKER]);
+  await s.query(`select durabo_v1.register_worker($1, '{"queues": ["sv"], "capabilities": [{"task": "job", "version": 2}]}')`, [WORKER]);
   // Ten tasks of the new version, due now; claim order is id order.
   const { rows } = await s.query<{ task_id: string }>(`
-    select task_id from ripresa_v1.enqueue_many((
+    select task_id from durabo_v1.enqueue_many((
       select jsonb_agg(jsonb_build_object('queue', 'sv', 'task', 'job', 'payload', i, 'options', jsonb_build_object('handler_version', 2)))
       from generate_series(1, 10) as i))`);
   const due = rows.map((r) => r.task_id).sort();
@@ -37,7 +37,7 @@ test(`claims for version 2 behind ${(SIZES.at(-1) ?? 0).toLocaleString('en')} st
   for (const target of SIZES) {
     await growBacklog(s, old, size, target);
     size = target;
-    await s.query('vacuum analyze ripresa.tasks');
+    await s.query('vacuum analyze durabo.tasks');
     await rolledBack(s, one);
     await rolledBack(s, ten);
     expect({ size, ids: (await rolledBack<{ task_id: string }>(s, one)).map((r) => r.task_id) }).toEqual({ size, ids: due.slice(0, 1) });
@@ -59,13 +59,13 @@ test(`claims for version 2 behind ${(SIZES.at(-1) ?? 0).toLocaleString('en')} st
 
   // The inventory: version 1 stranded, its ready count capped at 1,000, its oldest the backlog's first
   // task; version 2 served.
-  const inv = (await s.query<{ v: Inventory }>("select ripresa_v1.version_inventory('sv', 30000, null, 100) as v")).rows[0]?.v as Inventory;
+  const inv = (await s.query<{ v: Inventory }>("select durabo_v1.version_inventory('sv', 30000, null, 100) as v")).rows[0]?.v as Inventory;
   const row = (version: number) => inv.versions.find((v) => v.version === version);
   expect(inv.workers_exact).toBe(true);
   expect(row(1)).toMatchObject({ queue: 'sv', task: 'job', ready: 1000, capped: expect.arrayContaining(['ready']), workers: 0, stranded: true, drain: null });
   expect(row(1)?.oldest?.task_id).toBe(`00000000-0000-7000-0001-${'1'.padStart(12, '0')}`);
   expect(row(2)).toMatchObject({ ready: 10, capped: [], workers: 1, stranded: false });
-  // `ripresa versions` says so.
+  // `durabo versions` says so.
   const run = await cli(procs, db, ['versions', '--queue', 'sv']);
   expect(run.code, run.stderr).toBe(0);
   expect(run.stdout).toMatch(/^stranded: sv job version 1 has 1,000\+ live task\(s\) and no live worker registers it/m);

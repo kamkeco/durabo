@@ -9,7 +9,7 @@ import { ALL_WAKE_CHANNELS, Listener, resultChannel, wakeChannels } from './help
 
 async function configure(e: Engine, queue: string | null, options: Record<string, unknown>) {
   return e.one<{ queue: string | null; wake: boolean; results: boolean; streams: boolean }>(
-    'select * from ripresa_v1.configure_notifications($1, $2)',
+    'select * from durabo_v1.configure_notifications($1, $2)',
     [queue, JSON.stringify(options)],
   );
 }
@@ -22,13 +22,13 @@ test('notifications off silence every channel, and tick next_due_at still gets t
     results: false,
     streams: true,
   });
-  expect(await e.query('select queue, enabled from ripresa_v1.queue_channels($1)', [['q']])).toEqual([{ queue: 'q', enabled: false }]);
+  expect(await e.query('select queue, enabled from durabo_v1.queue_channels($1)', [['q']])).toEqual([{ queue: 'q', enabled: false }]);
   const listener = await Listener.open(db, ALL_WAKE_CHANNELS);
 
   const now = await e.enqueue('q', 'job', { n: 1 }, { notify_result: true });
   const later = await e.enqueue('q', 'job', { n: 2 }, { delay_ms: 30_000, notify_result: true });
   await listener.listen([await resultChannel(db, now), await resultChannel(db, later)]);
-  expect(await e.one('select enabled from ripresa_v1.result_channel($1)', [now])).toEqual({ enabled: false });
+  expect(await e.one('select enabled from durabo_v1.result_channel($1)', [now])).toEqual({ enabled: false });
 
   // The worker's loop without notifications: claim what's ready, then sleep until next_due_at.
   const first = await e.claim('q');
@@ -50,16 +50,16 @@ test('notifications off silence every channel, and tick next_due_at still gets t
   expect(await listener.drain(e.client)).toEqual([{ channel: (await wakeChannels(db, ['q'])).get('q'), payload: '' }]);
 
   const audit = await e.query<{ actor: string; on_behalf_of: string | null; details: Record<string, unknown> }>(
-    "select actor, on_behalf_of, details from ripresa.audit where action = 'configure_notifications' order by seq",
+    "select actor, on_behalf_of, details from durabo.audit where action = 'configure_notifications' order by seq",
   );
   expect(audit).toEqual([
     {
-      actor: 'ripresa',
+      actor: 'durabo',
       on_behalf_of: 'ops@example.com',
       details: { queue: null, from: { wake: true, results: true, streams: true }, to: { wake: false, results: false, streams: true }, reason: 'lock cost' },
     },
     {
-      actor: 'ripresa',
+      actor: 'durabo',
       on_behalf_of: null,
       details: { queue: null, from: { wake: false, results: false, streams: true }, to: { wake: true, results: true, streams: true }, reason: null },
     },
@@ -75,7 +75,7 @@ test('a queue switch silences only that queue, and only the kind it turns off', 
   const quiet = names.find((n) => map.get(n) !== map.get(loud)) ?? '';
   expect(await configure(e, quiet, { wake: false })).toEqual({ queue: quiet, wake: false, results: true, streams: true });
   expect(await configure(e, quiet, {})).toEqual({ queue: quiet, wake: false, results: true, streams: true });
-  const rows = await e.query('select queue, enabled from ripresa_v1.queue_channels($1)', [[loud, quiet]]);
+  const rows = await e.query('select queue, enabled from durabo_v1.queue_channels($1)', [[loud, quiet]]);
   expect(rows).toEqual([
     { queue: loud, enabled: true },
     { queue: quiet, enabled: false },
@@ -95,7 +95,7 @@ test('a queue switch silences only that queue, and only the kind it turns off', 
   const [tl] = await e.claim(loud);
   expect(await e.complete(tl ?? { task_id: '', epoch: 0, lease_token: '' })).toBe('ok');
   expect(await listener.drain(e.client)).toEqual([]);
-  expect(await e.one('select enabled from ripresa_v1.result_channel($1)', [l1])).toEqual({ enabled: false });
+  expect(await e.one('select enabled from durabo_v1.result_channel($1)', [l1])).toEqual({ enabled: false });
 
   // The installation switch wins over a queue that's on.
   await configure(e, null, { wake: false });
@@ -114,10 +114,10 @@ test('configure_notifications validates its input', async ({ db }) => {
     [null, { on_behalf_of: '' }, 'options.on_behalf_of: must be text of 1 to 255 bytes'],
   ];
   for (const [queue, options, message] of cases) {
-    const err = await sqlError(db.query('select * from ripresa_v1.configure_notifications($1, $2)', [queue, JSON.stringify(options)]));
+    const err = await sqlError(db.query('select * from durabo_v1.configure_notifications($1, $2)', [queue, JSON.stringify(options)]));
     expect(err).toMatchObject({ code: '22023', message });
   }
-  expect(await db.query("select * from ripresa.audit where action = 'configure_notifications'")).toEqual([]);
+  expect(await db.query("select * from durabo.audit where action = 'configure_notifications'")).toEqual([]);
 });
 
 test("two first configurations of a scope racing: the second waits, and audits the first one's switches as its predecessor", async ({ db }) => {
@@ -132,7 +132,7 @@ test("two first configurations of a scope racing: the second waits, and audits t
   expect(await pending).toEqual({ queue: 'race-new', wake: false, results: false, streams: true });
 
   const audit = await db.query<{ details: Record<string, unknown> }>(
-    "select details from ripresa.audit where action = 'configure_notifications' order by seq",
+    "select details from durabo.audit where action = 'configure_notifications' order by seq",
   );
   expect(audit.map((a) => [a.details.from, a.details.to])).toEqual([
     [{ wake: true, results: true, streams: true }, { wake: false, results: true, streams: true }],

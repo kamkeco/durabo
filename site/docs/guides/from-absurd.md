@@ -9,7 +9,7 @@ make the same calls in the same order, and a message goes to a task rather than 
 This page maps Absurd's concepts to Durabo's, says what's stricter, and then moves one real Absurd
 application, the Python quickstart from Absurd's repository, to Durabo. The moved application is
 tested end to end, its worker killed in the middle of the task (below). Durabo's Python package,
-environment variables, CLI and SQL schemas still carry its former name, `ripresa`.
+environment variables, CLI and SQL schemas still carry its former name, `durabo`.
 
 ## Move new work, not live tasks
 
@@ -17,7 +17,7 @@ Don't convert tasks in flight. Durabo can't read Absurd's checkpoints, and a hal
 safest finished by the code that started it. Instead:
 
 1. Install Durabo's engine beside Absurd's, in the same database or another one: it lives in its
-   own schemas (`ripresa`, `ripresa_v1`), so the two don't meet.
+   own schemas (`durabo`, `durabo_v1`), so the two don't meet.
 2. Port one task type, and deploy Durabo workers for it.
 3. Point the producers of that task type at Durabo: from then on, new tasks start there.
 4. Keep Absurd's workers running until that task type's last Absurd task is final, then stop them.
@@ -28,23 +28,23 @@ One task type at a time, the two systems run side by side for as long as the lon
 
 | Absurd | Durabo | Notes |
 |---|---|---|
-| `Absurd(queue_name=...)`, `ABSURD_DATABASE_URL` | `ripresa.App()`, `RIPRESA_DSN` | A task names its queue when it's defined (`@app.task(..., queue=...)`) |
+| `Absurd(queue_name=...)`, `ABSURD_DATABASE_URL` | `durabo.App()`, `DURABO_DSN` | A task names its queue when it's defined (`@app.task(..., queue=...)`) |
 | `@app.register_task("name")`, `handler(params, ctx)` | `@app.task("name")`, `handler(ctx, payload)` | The context comes first; the payload is decoded into the handler's type |
 | `ctx.step(name, fn)`, `@ctx.run_step` | `ctx.step(name, fn)` | Same: the result is checkpointed, and a replay returns it without running `fn` |
 | `ctx.begin_step` and `ctx.complete_step` | `ctx.step`, or `ctx.failures` to know a retry | There is no half-made step to look at: a step either has its checkpoint or runs |
 | `ctx.sleep_for(name, seconds)`, `ctx.sleep_until` | `ctx.sleep(seconds)`, `ctx.sleep_until(when)` | No name: a sleep is numbered like every durable call |
 | `ctx.await_event(name, timeout=)`, `app.emit_event(name, payload)` | `ctx.receive(topic, timeout=)`, `app.send(target, topic, payload)` | A message goes to one task's mailbox, not to every waiter of a name (below) |
-| `TimeoutError` from `await_event` | `ripresa.TimedOut`, returned | Decide in code what a timeout means, recorded once |
+| `TimeoutError` from `await_event` | `durabo.TimedOut`, returned | Decide in code what a timeout means, recorded once |
 | `app.spawn(task, params, idempotency_key=)` | `task.enqueue(payload, idempotency_key=)` | The same key returns the same task (`created` is false) |
 | `app.spawn` in a task, then `ctx.await_task_result` | `ctx.spawn`, then `ctx.wait_all` or `ctx.wait_first` | The spawn is a durable call (a replay returns the same child), and a waiting parent suspends, holding no worker, where Absurd's polls in a step |
 | `app.fetch_task_result`, `app.await_task_result` | `app.info(task_id)`, `ref.result(timeout=)` | |
 | `max_attempts`, `retry_strategy` | `max_attempts=`, `retry=` | Queue defaults from `put_queue` |
 | `claim_timeout`, `ctx.heartbeat()` | the worker's `lease=` | The worker renews its leases itself, on its own thread: there's nothing to call |
 | `app.start_worker()` | `app.worker(queues=[...]).run()` | Async, with sync handlers in a thread pool |
-| `absurdctl init`, `absurdctl migrate` | `python -m ripresa migrate`, `app.migrate()` | Installs the engine, or migrates it to the SDK's bundle |
-| `absurdctl create-queue` | nothing, or `ripresa_v1.put_queue` for settings | A queue exists from its first task |
+| `absurdctl init`, `absurdctl migrate` | `python -m durabo migrate`, `app.migrate()` | Installs the engine, or migrates it to the SDK's bundle |
+| `absurdctl create-queue` | nothing, or `durabo_v1.put_queue` for settings | A queue exists from its first task |
 | `absurd.cleanup_all_queues()` and its `cleanup_ttl` | `tick`'s retention job and the queue's `retention_ms` | Workers run `tick`; no `pg_cron` job to add |
-| `absurdctl` | the [`ripresa` CLI](../reference/cli.md) | `tasks list`, `tasks show`, `queues`, `workers`, and the operator's writes |
+| `absurdctl` | the [`durabo` CLI](../reference/cli.md) | `tasks list`, `tasks show`, `queues`, `workers`, and the operator's writes |
 
 ## What's stricter
 
@@ -80,11 +80,11 @@ cleanup to schedule. The history of a finished task, its checkpoints included, g
 
 ## Running it
 
-- **The engine** is SQL in the database, like Absurd's. `python -m ripresa migrate` installs it in a
+- **The engine** is SQL in the database, like Absurd's. `python -m durabo migrate` installs it in a
   database that doesn't have it, or migrates it to the bundle the SDK ships; run it as the owner of
   Durabo's schemas, before the workers start. Running it again does nothing.
 - **The tick.** Promoting due tasks, reaping lost leases, waking timed-out waits, retention: one
-  call, `ripresa_v1.tick()`, which idle workers make on their own. Nothing else needs to run.
+  call, `durabo_v1.tick()`, which idle workers make on their own. Nothing else needs to run.
 - **Workers** claim in batches, are woken by the enqueue that gives them work (PostgreSQL's
   notifications, with a poll as the safety net), renew their leases on a thread of their own, and end
   their process if a handler runs past its lease
@@ -129,13 +129,13 @@ Moved to Durabo, as `worker.py`:
 import asyncio
 from datetime import datetime, timezone
 
-import ripresa
+import durabo
 
-app = ripresa.App()  # connects to RIPRESA_DSN
+app = durabo.App()  # connects to DURABO_DSN
 
 
 @app.task("provision-user", queue="default", max_attempts=5)
-def provision_user(ctx: ripresa.SyncContext, params: dict) -> dict:
+def provision_user(ctx: durabo.SyncContext, params: dict) -> dict:
     def create_user_record():
         print(f"[{ctx.task_id}] creating user record for {params['user_id']}", flush=True)
         return {
@@ -167,8 +167,8 @@ def provision_user(ctx: ripresa.SyncContext, params: dict) -> dict:
 
     print(f"[{ctx.task_id}] waiting for user-activated", flush=True)
     activation = ctx.receive("user-activated", timeout=3600)
-    if isinstance(activation, ripresa.TimedOut):
-        raise ripresa.NonRetryable("the user didn't activate within an hour")
+    if isinstance(activation, durabo.TimedOut):
+        raise durabo.NonRetryable("the user didn't activate within an hour")
 
     return {
         "user_id": user["user_id"],
@@ -180,7 +180,7 @@ def provision_user(ctx: ripresa.SyncContext, params: dict) -> dict:
 
 
 if __name__ == "__main__":
-    ripresa.enable_logging()  # the worker's log, on stderr
+    durabo.enable_logging()  # the worker's log, on stderr
     print("worker listening on queue default", flush=True)
     asyncio.run(app.worker(queues=["default"]).run())
 ```
@@ -251,7 +251,7 @@ with app.sync:
 print(f"user-activated for {user_id}: {sent.delivery}", flush=True)
 ```
 
-Run it as Absurd's quickstart runs: install the engine (`python -m ripresa migrate`), start the
+Run it as Absurd's quickstart runs: install the engine (`python -m durabo migrate`), start the
 worker (`python worker.py`), and in a second terminal, `python client.py alice alice@example.com
 --await`. The worker creates the record, fails once, retries a second later from the record's
 checkpoint, sends the email and waits. Then `python activate.py alice`, and the client prints the

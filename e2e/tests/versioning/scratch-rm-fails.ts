@@ -9,7 +9,7 @@ import { syncBuiltinESMExports } from 'node:module';
 const rmSync = fs.rmSync;
 Object.assign(fs, {
   rmSync: (path: fs.PathLike, options?: fs.RmOptions) => {
-    if (String(path).startsWith('/tmp/ripresa-scratch-')) throw Object.assign(new Error(`injected EPERM removing ${String(path)}`), { code: 'EPERM' });
+    if (String(path).startsWith('/tmp/durabo-scratch-')) throw Object.assign(new Error(`injected EPERM removing ${String(path)}`), { code: 'EPERM' });
     rmSync(path, options);
   },
 });

@@ -6,7 +6,7 @@
 
 ## Goal
 
-The second complete SDK, workers included, on the same SQL and passing the same conformance suite. It's the proof that Ripresa's workers aren't tied to one language.
+The second complete SDK, workers included, on the same SQL and passing the same conformance suite. It's the proof that Durabo's workers aren't tied to one language.
 
 ## Why
 

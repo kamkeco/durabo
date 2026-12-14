@@ -66,7 +66,7 @@ test.describe('export_page: lines', () => {
     expect((await patched(e, l, 1, 'p2')).status).toBe('stored');
     await e.putCheckpoint(l, 1, 'step', 'b', { ok: 2 });
     const child = '00000000-0000-7000-0000-0000000000c1';
-    await e.query(`insert into ripresa.wait_results (task_id, seq, idx, child_id, state, result) values
+    await e.query(`insert into durabo.wait_results (task_id, seq, idx, child_id, state, result) values
                    ($1, 1, 1, $2, 'succeeded', '{"n": 1}'), ($1, 1, 0, $2, 'failed', null)`, [id, child]);
     expect(await e.complete(l, { done: true })).toBe('ok');
     const other = await e.enqueue('q', 'other', {});
@@ -241,7 +241,7 @@ test.describe('export_page: bounds and one snapshot per task', () => {
       } else {
         await e.advance(1_000);
         await e.tick(10_000);
-        expect(await e.query('select id from ripresa_test.tasks where id = $1', [id])).toEqual([]);
+        expect(await e.query('select id from durabo_test.tasks where id = $1', [id])).toEqual([]);
       }
       // Continued at READ COMMITTED, in another transaction, read-write, or holding an xid: 25000.
       const rc = await sessionAt(sessions, 'rc', 'read committed');
@@ -323,7 +323,7 @@ test.describe('export_page: bounds and one snapshot per task', () => {
       const { id } = await bigTask(e);
       await scratch.replayed();
       const client = await scratch.standby();
-      expect((await client.query("select count(*)::int as n from ripresa.checkpoints where task_id = $1 and kind = 'step'", [id])).rows[0]).toEqual({ n: 33 });
+      expect((await client.query("select count(*)::int as n from durabo.checkpoints where task_id = $1 and kind = 'step'", [id])).rows[0]).toEqual({ n: 33 });
       const r: Runner = {
         query: async (sql, params) => (await client.query(sql, params)).rows,
         one: async (sql, params) => (await client.query(sql, params)).rows[0],

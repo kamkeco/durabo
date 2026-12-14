@@ -16,8 +16,8 @@ test.describe('tick faults', () => {
     // Valid for PostgreSQL, and progress_at + progress_ms overflows timestamptz. The engine's CHECK
     // keeps such a value out, so this test's own database drops it to stand for corrupt storage
     // (a restore, a manual edit with the constraint off).
-    await e.query('alter table ripresa.tasks drop constraint tasks_progress_at_in_profile');
-    await e.query("update ripresa.tasks set progress_at = '294276-12-31 00:00:00+00' where id = $1", [corrupt]);
+    await e.query('alter table durabo.tasks drop constraint tasks_progress_at_in_profile');
+    await e.query("update durabo.tasks set progress_at = '294276-12-31 00:00:00+00' where id = $1", [corrupt]);
     await e.advance(1000);
     const { next_due_at, report } = await e.tick();
     expect(report.running).toMatchObject({ reaped: 1, errors: 0 });
@@ -36,8 +36,8 @@ test.describe('tick faults', () => {
     await e.complete(await e.claimOne());
     // Corrupt storage: this test's own database drops the CHECKs that keep such values out. The
     // sweep reads expire_at (E17), and the deletion finished_at too, for the reservation's expiry.
-    await e.query('alter table ripresa.tasks drop constraint tasks_finished_at_in_profile, drop constraint tasks_expire_at_in_profile');
-    await e.query("update ripresa.tasks set finished_at = '294276-12-31 00:00:00+00', expire_at = '294276-12-31 00:00:00+00' where id = $1", [id]);
+    await e.query('alter table durabo.tasks drop constraint tasks_finished_at_in_profile, drop constraint tasks_expire_at_in_profile');
+    await e.query("update durabo.tasks set finished_at = '294276-12-31 00:00:00+00', expire_at = '294276-12-31 00:00:00+00' where id = $1", [id]);
     const { report } = await e.tick();
     expect(report.retention).toMatchObject({ errors: 0, deleted: 0 });
   });
@@ -87,7 +87,7 @@ test.describe('tick faults', () => {
     await e.advance(1000);
     const holder = await db.session();
     await holder.query('begin');
-    await holder.query("select 1 from ripresa.idempotency_keys where key = 'a' for update");
+    await holder.query("select 1 from durabo.idempotency_keys where key = 'a' for update");
     await e.query("set statement_timeout = '5s'");
     expect((await e.tick()).report.retention).toMatchObject({ keys_expired: 1 });
     await holder.query('commit');
@@ -98,7 +98,7 @@ test.describe('tick faults', () => {
   test('next_due_at counts retention, and a full batch left over is due now', async ({ db }) => {
     const e = await Engine.open(db);
     await e.putQueue('q', { retention_ms: 1000 });
-    await e.query(`select ripresa_v1.enqueue_many(jsonb_agg(jsonb_build_object('queue', 'q', 'task', 'job', 'payload', i)))
+    await e.query(`select durabo_v1.enqueue_many(jsonb_agg(jsonb_build_object('queue', 'q', 'task', 'job', 'payload', i)))
                    from generate_series(1, 501) as i`);
     for (const c of await e.claim('q', { limit: 1000 })) await e.complete(c);
     expect((await e.tick()).next_due_at?.getTime()).toBe(e.now.getTime() + 1000);
@@ -127,7 +127,7 @@ test.describe('tick faults', () => {
     // own tick deletes the reservation, then commits.
     const holder = await Engine.open(db, e.now.toISOString());
     await holder.query('begin');
-    await holder.query("select 1 from ripresa.idempotency_keys where queue = 'q' and key = 'k' for update");
+    await holder.query("select 1 from durabo.idempotency_keys where queue = 'q' and key = 'k' for update");
     const pid = await e.pid();
     const pending = e.enqueue('q', 'job', {}, { idempotency_key: 'k' });
     await waitUntilBlocked(db, pid);
@@ -135,7 +135,7 @@ test.describe('tick faults', () => {
     await holder.query('commit');
     const first = await pending;
     expect(await e.enqueue('q', 'job', {}, { idempotency_key: 'k' })).toBe(first);
-    expect(await e.query("select id from ripresa.tasks where queue = 'q'")).toEqual([{ id: first }]);
-    expect(await e.query("select task_id from ripresa.idempotency_keys where queue = 'q'")).toEqual([{ task_id: first }]);
+    expect(await e.query("select id from durabo.tasks where queue = 'q'")).toEqual([{ id: first }]);
+    expect(await e.query("select task_id from durabo.idempotency_keys where queue = 'q'")).toEqual([{ task_id: first }]);
   });
 });

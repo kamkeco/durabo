@@ -4,7 +4,7 @@ import ael.impl
 
 ael.Invariant("least_privilege") {
     title = "Converge exact grants at every install and upgrade"
-    statement = "Grant nothing to PUBLIC in either schema, including default type USAGE. Only the owner has direct privileges in ripresa. Public functions run as SECURITY DEFINER with search_path pg_catalog, ripresa, pg_temp. Internal helpers run as invoker. Treat each overload separately and fail closed on an unmapped signature."
+    statement = "Grant nothing to PUBLIC in either schema, including default type USAGE. Only the owner has direct privileges in durabo. Public functions run as SECURITY DEFINER with search_path pg_catalog, durabo, pg_temp. Internal helpers run as invoker. Treat each overload separately and fail closed on an unmapped signature."
     category = "security"
     scope = [ref.component("access"), ref.component("upgrades")]
 }
@@ -53,13 +53,13 @@ impl.Bind(ref.invariant("operator_data")) {
 
 ael.Config(ref.component("access"), "harden_defaults") {
     title = "Owner-wide default hardening"
-    statement = "Set ripresa.install_harden_defaults before install for a dedicated owner to revoke PUBLIC's future function EXECUTE and type USAGE throughout this database. The normal install leaves owner defaults unchanged. A manual object created later can otherwise have PUBLIC grants until convergence."
+    statement = "Set durabo.install_harden_defaults before install for a dedicated owner to revoke PUBLIC's future function EXECUTE and type USAGE throughout this database. The normal install leaves owner defaults unchanged. A manual object created later can otherwise have PUBLIC grants until convergence."
     values = ["on", "off"]
     default = "off"
 }
 
 impl.Bind(ref.component("access").config("harden_defaults")) {
-    code = [impl.file("sql/ripresa/990_finish.sql")]
+    code = [impl.file("sql/durabo/990_finish.sql")]
     verified_by = [impl.file("e2e/tests/security/install.e2e.ts")]
 }
 
@@ -73,7 +73,7 @@ ael.State(ref.component("access"), "mapping") {
 }
 
 impl.Bind(ref.component("access").state("mapping")) {
-    code = [impl.file("sql/ripresa/960_roles.sql")]
+    code = [impl.file("sql/durabo/960_roles.sql")]
 }
 
 ael.State(ref.component("access"), "audit") {
@@ -86,7 +86,7 @@ ael.State(ref.component("access"), "audit") {
 }
 
 impl.Bind(ref.component("access").state("audit")) {
-    code = [impl.file("sql/ripresa/050_tables.sql"), impl.file("sql/ripresa/950_admin.sql")]
+    code = [impl.file("sql/durabo/050_tables.sql"), impl.file("sql/durabo/950_admin.sql")]
 }
 
 ael.Operation(ref.component("access"), "grants") {
@@ -104,10 +104,10 @@ ael.Operation(ref.component("access"), "grants") {
 
 impl.Bind(ref.component("access").operation("grants")) {
     code = [
-        impl.file("sql/ripresa/000_schemas.sql")
-        impl.file("sql/ripresa/960_roles.sql")
-        impl.file("sql/ripresa/974_migration_finish.sql")
-        impl.file("sql/ripresa/990_finish.sql")
+        impl.file("sql/durabo/000_schemas.sql")
+        impl.file("sql/durabo/960_roles.sql")
+        impl.file("sql/durabo/974_migration_finish.sql")
+        impl.file("sql/durabo/990_finish.sql")
     ]
     verified_by = [
         impl.file("e2e/tests/security/access.e2e.ts")
@@ -127,9 +127,9 @@ ael.Operation(ref.component("access"), "audit_change") {
 
 impl.Bind(ref.component("access").operation("audit_change")) {
     code = [
-        impl.file("sql/ripresa/100_queues.sql")
-        impl.file("sql/ripresa/830_schedule_api.sql")
-        impl.file("sql/ripresa/950_admin.sql")
+        impl.file("sql/durabo/100_queues.sql")
+        impl.file("sql/durabo/830_schedule_api.sql")
+        impl.file("sql/durabo/950_admin.sql")
     ]
     verified_by = [
         impl.file("e2e/tests/engine/audit-order.e2e.ts")
@@ -150,12 +150,12 @@ ael.Operation(ref.component("access"), "inspect") {
 
 impl.Bind(ref.component("access").operation("inspect")) {
     code = [
-        impl.file("sql/ripresa/930_reads_tasks.sql")
-        impl.file("sql/ripresa/931_reads_task_pages.sql")
-        impl.file("sql/ripresa/932_reads_task_detail.sql")
-        impl.file("sql/ripresa/935_reads_fleet.sql")
-        impl.file("sql/ripresa/940_reads_health.sql")
-        impl.file("sql/ripresa/960_roles.sql")
+        impl.file("sql/durabo/930_reads_tasks.sql")
+        impl.file("sql/durabo/931_reads_task_pages.sql")
+        impl.file("sql/durabo/932_reads_task_detail.sql")
+        impl.file("sql/durabo/935_reads_fleet.sql")
+        impl.file("sql/durabo/940_reads_health.sql")
+        impl.file("sql/durabo/960_roles.sql")
     ]
     verified_by = [
         impl.file("e2e/tests/cli/filters.e2e.ts")

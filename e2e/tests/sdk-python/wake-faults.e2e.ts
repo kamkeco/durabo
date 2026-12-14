@@ -12,9 +12,9 @@ import { awaitsOf, cpuSeconds, failHandovers, holds, IDLE, keys, latestPid, list
 
 /** `ping_listener` answers without notifying: no listener ever hears its ping. */
 async function silencePings(db: TestDb): Promise<void> {
-  await db.query('alter function ripresa_v1.ping_listener(text) rename to ping_listener_real');
+  await db.query('alter function durabo_v1.ping_listener(text) rename to ping_listener_real');
   await db.query(
-    `create function ripresa_v1.ping_listener(p_channel text) returns table (channel text, queue_usage double precision)
+    `create function durabo_v1.ping_listener(p_channel text) returns table (channel text, queue_usage double precision)
      language sql as $$ select p_channel, 0::double precision $$`,
   );
 }
@@ -38,7 +38,7 @@ async function stopsPromptly(worker: ManagedProcess): Promise<void> {
   const mark = worker.cursor;
   const asked = Date.now();
   worker.signal('SIGTERM');
-  const stopping = await worker.waitForLine(/ripresa\.worker: stopping: no more claims/, { after: mark, timeoutMs: 20_000 });
+  const stopping = await worker.waitForLine(/durabo\.worker: stopping: no more claims/, { after: mark, timeoutMs: 20_000 });
   expect(stopping.at - asked).toBeLessThan(1_000);
   expect((await worker.waitForExit({ timeoutMs: 15_000 })).code).toBe(0);
 }
@@ -54,7 +54,7 @@ test.describe('python sdk: wake-ups when the listener fails', () => {
     // only sent, and so only fails, while a worker is covered: a session stands in for one.
     await failHandovers(db);
     const covered = await db.session();
-    await covered.query('select pg_advisory_lock_shared(ripresa.lock_space(), 1100 + $1::int)', [q!.shard]);
+    await covered.query('select pg_advisory_lock_shared(durabo.lock_space(), 1100 + $1::int)', [q!.shard]);
     // Three fresh sessions lose their first ping (10 s each), each after it armed the shard: the
     // last loss owes a handover that no session will pay.
     const worker = await python.worker(['--queues', q!.queue, '--poll', '5', '--lease', '10', '--concurrency', '2']);
@@ -71,7 +71,7 @@ test.describe('python sdk: wake-ups when the listener fails', () => {
     const [q] = await onShards(db, 1);
     await silencePings(db);
     const covered = await Listener.open(db, [q!.channel], { arm: false });
-    await covered.client.query('select pg_advisory_lock_shared(ripresa.lock_space(), 1100 + $1::int)', [q!.shard]);
+    await covered.client.query('select pg_advisory_lock_shared(durabo.lock_space(), 1100 + $1::int)', [q!.shard]);
     const worker = await python.worker(['--queues', q!.queue, '--poll', '5', '--lease', '10', '--concurrency', '2']);
     const off = await worker.waitForLine(/wake-ups are off, and the worker only polls/, { timeoutMs: 60_000 });
     const old = await worker.waitForLine(/old listener backend \d+ has ended/, { after: off.seq, timeoutMs: 20_000 });
@@ -109,7 +109,7 @@ test.describe('python sdk: wake-ups when the listener fails', () => {
   // pass of the loop asked again at once and logged a warning (2,334 a second at the pin).
   test('a queue_channels that fails takes the reconnect back-off: a handful of warnings in 3 s, claims on the poll meanwhile, and wake-ups once it is back', { timeout: 60_000 }, async ({ db, fx, python }) => {
     const [q] = await onShards(db, 1);
-    await db.query('alter function ripresa_v1.queue_channels(text[]) rename to queue_channels_real');
+    await db.query('alter function durabo_v1.queue_channels(text[]) rename to queue_channels_real');
     let renamed = true;
     try {
       const worker = await python.worker(['--queues', q!.queue, '--poll', '2', '--lease', '10', '--concurrency', '2', '--debug']);
@@ -117,21 +117,21 @@ test.describe('python sdk: wake-ups when the listener fails', () => {
       const id = await enqueue(db, q!.queue, 'wake_job', {});
       await waitForEffect(fx, id, 'start', { timeoutMs: 20_000 });
       await sleep(Math.max(0, ready + 3_000 - Date.now()));
-      const warnings = worker.lines.filter((l) => /WARNING ripresa\.listener: queue_channels failed/.test(l.text) && l.at <= ready + 3_000);
+      const warnings = worker.lines.filter((l) => /WARNING durabo\.listener: queue_channels failed/.test(l.text) && l.at <= ready + 3_000);
       console.log(`queue_channels failing: ${warnings.length} warnings in the worker's first 3 s`);
       expect(warnings.length).toBeGreaterThan(0);
       expect(warnings.length).toBeLessThanOrEqual(8);
       expect(warnings[0]?.text).toMatch(/queue_channels failed \(UndefinedFunction: .*\(SQLSTATE 42883\)\); polling meanwhile, connecting again in 0\.1 s/);
       expect(worker.output()).not.toMatch(/listening for wake-ups/);
       const mark = worker.cursor;
-      await db.query('alter function ripresa_v1.queue_channels_real(text[]) rename to queue_channels');
+      await db.query('alter function durabo_v1.queue_channels_real(text[]) rename to queue_channels');
       renamed = false;
       await holds(db, await listenerPid(worker, mark), `arm ${q!.shard}`, 'the worker');
       const id2 = await enqueue(db, q!.queue, 'wake_job', {});
       expect(await wokenIn(db, fx, id2)).toBeLessThan(2_000);
       await worker.waitForLine(new RegExp(`notification on ${q!.channel} \\(work\\)`), { after: mark });
     } finally {
-      if (renamed) await db.query('alter function ripresa_v1.queue_channels_real(text[]) rename to queue_channels');
+      if (renamed) await db.query('alter function durabo_v1.queue_channels_real(text[]) rename to queue_channels');
     }
   });
 
@@ -228,16 +228,16 @@ test.describe('python sdk: wake-ups when the listener fails', () => {
   test('a queue_usage above 0.5 is warned about at most once a minute, the minute running across reconnects', { timeout: 90_000 }, async ({ db, python }) => {
     const [q] = await onShards(db, 1);
     await db.query('create table public.ping_calls (at timestamptz not null default clock_timestamp())');
-    await db.query('alter function ripresa_v1.ping_listener(text) rename to ping_listener_real');
+    await db.query('alter function durabo_v1.ping_listener(text) rename to ping_listener_real');
     await db.query(
-      `create function ripresa_v1.ping_listener(p_channel text) returns table (channel text, queue_usage double precision)
+      `create function durabo_v1.ping_listener(p_channel text) returns table (channel text, queue_usage double precision)
        language plpgsql as $$
        begin
          insert into public.ping_calls default values;
-         return query select r.channel, 0.75::double precision from ripresa_v1.ping_listener_real(p_channel) as r;
+         return query select r.channel, 0.75::double precision from durabo_v1.ping_listener_real(p_channel) as r;
        end $$`,
     );
-    const warning = "ripresa\\.listener: PostgreSQL's notification queue, which every database on the server shares, is 75% full: above 50%";
+    const warning = "durabo\\.listener: PostgreSQL's notification queue, which every database on the server shares, is 75% full: above 50%";
     const worker = await python.worker(['--queues', q!.queue, ...IDLE]);
     let pid = await listenerPid(worker);
     await worker.waitForLine(new RegExp(warning), { timeoutMs: 20_000 });
@@ -266,16 +266,16 @@ test.describe('python sdk: wake-ups when the listener fails', () => {
     await db.query('create table public.ping_calls (at timestamptz not null)');
     await db.query('create table public.ping_silent (silent boolean not null)');
     await db.query('insert into public.ping_silent values (true)');
-    await db.query('alter function ripresa_v1.ping_listener(text) rename to ping_listener_real');
+    await db.query('alter function durabo_v1.ping_listener(text) rename to ping_listener_real');
     await db.query(
-      `create function ripresa_v1.ping_listener(p_channel text) returns table (channel text, queue_usage double precision)
+      `create function durabo_v1.ping_listener(p_channel text) returns table (channel text, queue_usage double precision)
        language plpgsql as $$
        begin
          insert into public.ping_calls values (clock_timestamp());
          if (select silent from public.ping_silent) then
            return query select p_channel, 0::double precision;
          else
-           return query select * from ripresa_v1.ping_listener_real(p_channel);
+           return query select * from durabo_v1.ping_listener_real(p_channel);
          end if;
        end $$`,
     );
@@ -373,7 +373,7 @@ test.describe('python sdk: wake-ups when the listener fails', () => {
       const direct = new URL(urls.listener as string);
       const dsn = `postgresql://${direct.username}:${direct.password}@${via.hostname}:${via.port},${direct.hostname}:${direct.port || '5432'}${direct.pathname}`;
       const args = ['--queues', q!.queue, '--poll', '1', '--lease', '10', '--debug', '--listener-dsn', dsn];
-      const a = await python.worker(args, { name: 'worker-a', env: { RIPRESA_DSN: urls.pool } });
+      const a = await python.worker(args, { name: 'worker-a', env: { DURABO_DSN: urls.pool } });
       try {
         const old = await listenerPid(a);
         const started = (await db.one<{ at: string }>('select (extract(epoch from backend_start) * 1000000)::bigint::text as at from pg_stat_activity where pid = $1', [old])).at;
@@ -467,39 +467,39 @@ test.describe('python sdk: wake-ups when the listener fails', () => {
     for (const fn of ['wake_arm', 'wake_check']) {
       await renameFunction(db, fn, `${fn}_real`);
       await db.query(
-        `create function ripresa_v1.${fn}(p_channels text[], p_work jsonb) returns table (channel text, ${fn === 'wake_arm' ? 'key text, ' : ''}state text)
+        `create function durabo_v1.${fn}(p_channels text[], p_work jsonb) returns table (channel text, ${fn === 'wake_arm' ? 'key text, ' : ''}state text)
          language plpgsql as $$ begin
            insert into public.listener_calls (fn) values ('${fn}');
-           return query select * from ripresa_v1.${fn}_real(p_channels, p_work);
+           return query select * from durabo_v1.${fn}_real(p_channels, p_work);
          end $$`,
       );
     }
     await renameFunction(db, 'wake_release', 'wake_release_real');
     await db.query(
-      `create function ripresa_v1.wake_release(p_armed text[], p_covered text[]) returns setof text
+      `create function durabo_v1.wake_release(p_armed text[], p_covered text[]) returns setof text
        language plpgsql as $$ begin
          insert into public.listener_calls (fn) values ('wake_release');
-         return query select * from ripresa_v1.wake_release_real(p_armed, p_covered);
+         return query select * from durabo_v1.wake_release_real(p_armed, p_covered);
        end $$`,
     );
     await db.query('create table public.slow_claims (slow boolean)');
     const sig = await db.one<{ args: string; result: string }>(
-      "select pg_get_function_identity_arguments(p.oid) as args, pg_get_function_result(p.oid) as result from pg_proc p where p.oid = 'ripresa_v1.claim'::regproc",
+      "select pg_get_function_identity_arguments(p.oid) as args, pg_get_function_result(p.oid) as result from pg_proc p where p.oid = 'durabo_v1.claim'::regproc",
     );
     const names = sig.args.split(',').map((a) => a.trim().split(' ')[0]).join(', ');
-    await db.query(`alter function ripresa_v1.claim(${sig.args}) rename to claim_unslowed`);
+    await db.query(`alter function durabo_v1.claim(${sig.args}) rename to claim_unslowed`);
     await db.query(
-      `create function ripresa_v1.claim(${sig.args}) returns ${sig.result} language plpgsql as $$
+      `create function durabo_v1.claim(${sig.args}) returns ${sig.result} language plpgsql as $$
        begin
          if exists (select 1 from public.slow_claims) then perform pg_sleep(2); end if;
-         return query select * from ripresa_v1.claim_unslowed(${names});
+         return query select * from durabo_v1.claim_unslowed(${names});
        end $$`,
     );
     const worker = await python.worker(['--queues', q!.queue, '--poll', '1', '--lease', '10', '--concurrency', '2', '--debug']);
     await holds(db, await listenerPid(worker), `arm ${q!.shard}`, 'the worker');
     await db.query('insert into public.slow_claims values (true)');
     await waitUntil(
-      async () => ((await db.one<{ n: number }>("select count(*)::int as n from pg_stat_activity where wait_event = 'PgSleep' and query like '%ripresa_v1.claim(%'")).n > 0 ? true : undefined),
+      async () => ((await db.one<{ n: number }>("select count(*)::int as n from pg_stat_activity where wait_event = 'PgSleep' and query like '%durabo_v1.claim(%'")).n > 0 ? true : undefined),
       'a safety poll claim held up',
       { timeoutMs: 20_000, intervalMs: 20 },
     );
@@ -520,12 +520,12 @@ test.describe('python sdk: wake-ups when the listener fails', () => {
     const [one, two] = await onShards(db, 2);
     await renameFunction(db, 'wake_arm', 'wake_arm_real');
     await db.query(
-      `create function ripresa_v1.wake_arm(p_channels text[], p_work jsonb) returns table (channel text, key text, state text)
+      `create function durabo_v1.wake_arm(p_channels text[], p_work jsonb) returns table (channel text, key text, state text)
        language plpgsql as $$ begin
          if p_channels = array['${two!.channel}'] then
            raise exception 'the test refuses this arm' using errcode = '22023';
          end if;
-         return query select * from ripresa_v1.wake_arm_real(p_channels, p_work);
+         return query select * from durabo_v1.wake_arm_real(p_channels, p_work);
        end $$`,
     );
     const worker = await python.worker(['--queues', `${one!.queue},${two!.queue}`, ...IDLE]);
@@ -547,7 +547,7 @@ test.describe('python sdk: wake-ups when the listener fails', () => {
     const [q] = await onShards(db, 1);
     await renameFunction(db, 'wake_release', 'wake_release_real');
     await db.query(
-      `create function ripresa_v1.wake_release(p_armed text[], p_covered text[]) returns setof text
+      `create function durabo_v1.wake_release(p_armed text[], p_covered text[]) returns setof text
        language plpgsql as $$ begin raise exception 'the test fails every release' using errcode = 'XX000'; end $$`,
     );
     const worker = await python.worker(['--queues', q!.queue, ...IDLE]);
@@ -575,7 +575,7 @@ test.describe('python sdk: wake-ups when the listener fails', () => {
       const id = await enqueue(db, q!.queue, 'wake_job', {});
       await worker.waitForLine(/claim failed: .*42883.*; retrying in 0\.4 s/, { timeoutMs: 20_000 });
       const killed = await db.query<{ ok: boolean }>(
-        "select pg_terminate_backend(pid) as ok from pg_stat_activity where datname = current_database() and application_name = 'ripresa-listener'",
+        "select pg_terminate_backend(pid) as ok from pg_stat_activity where datname = current_database() and application_name = 'durabo-listener'",
       );
       expect(killed.map((k) => k.ok)).toEqual([true]);
       const mark = worker.cursor;
@@ -584,7 +584,7 @@ test.describe('python sdk: wake-ups when the listener fails', () => {
       await sleep(3_000);
       const used = (await cpuSeconds(worker)) - cpu;
       const elapsed = (Date.now() - began) / 1000;
-      const warnings = worker.lines.filter((l) => l.seq >= mark && /WARNING ripresa\.worker: claim failed/.test(l.text));
+      const warnings = worker.lines.filter((l) => l.seq >= mark && /WARNING durabo\.worker: claim failed/.test(l.text));
       console.log(`claims failing, listener lost: ${warnings.length} warnings and ${(used / elapsed).toFixed(3)} cores over ${elapsed.toFixed(1)} s`);
       expect(warnings.length).toBeLessThanOrEqual(8);
       expect(used / elapsed).toBeLessThan(0.1);

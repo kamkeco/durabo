@@ -40,7 +40,7 @@ Every point is recorded in fx too (``point:<point>``, with its epoch). Prints on
 that ran, with their epoch), ``held`` (whether the hold began) and ``state`` (the task's final
 state).
 
-RIPRESA_DSN names the database, FX_URL the ledger.
+DURABO_DSN names the database, FX_URL the ledger.
 """
 
 from __future__ import annotations
@@ -55,13 +55,13 @@ import time
 from collections.abc import Awaitable
 from typing import Any, Literal
 
+import durabo
 import psycopg
-import ripresa
-from ripresa import Context, SyncContext
-from ripresa.testing import BoundaryInfo, BoundaryPoint, BoundarySignal
+from durabo import Context, SyncContext
+from durabo.testing import BoundaryInfo, BoundaryPoint, BoundarySignal
 
 MODE = sys.argv[1]
-DSN = os.environ["RIPRESA_DSN"]
+DSN = os.environ["DURABO_DSN"]
 FX_URL = os.environ.get("FX_URL") or DSN
 STUCK: Literal["exit", "warn"] = "warn" if MODE == "stubborn" and sys.argv[2] == "warn" else "exit"
 EFFECT_ID = sys.argv[-1] if MODE in ("stubborn", "polite", "takeover") else None
@@ -69,7 +69,7 @@ OBSERVED = asyncio.Event()  # stubborn: the observer and the task it started hav
 EVENTS: list[dict[str, Any]] = []
 EFFECTS: list[str] = []
 HELD = asyncio.Event()
-app = ripresa.App(DSN)
+app = durabo.App(DSN)
 TARGET: dict[str, Any] = {}
 
 
@@ -194,7 +194,7 @@ def _ledger_sync(conn: psycopg.Connection[Any]) -> int:
 
 def _flaky(ctx: Context | SyncContext) -> None:
     _effect(ctx, "flaky")
-    raise ripresa.NonRetryable("the step fails, and the handler catches it")
+    raise durabo.NonRetryable("the step fails, and the handler catches it")
 
 
 @app.task("bnd_flow", queue="bnd")
@@ -202,7 +202,7 @@ async def bnd_flow(ctx: Context, p: dict[str, Any]) -> str:
     await ctx.step("first", lambda: _effect(ctx, "first"))
     try:
         await ctx.step("flaky", lambda: _flaky(ctx))
-    except ripresa.NonRetryable:
+    except durabo.NonRetryable:
         pass
     await ctx.transaction("ledger", _ledger)
     await ctx.sleep(float(p.get("secs", 0.3)), name="nap")
@@ -214,7 +214,7 @@ def bnd_flow_sync(ctx: SyncContext, p: dict[str, Any]) -> str:
     ctx.step("first", lambda: _effect(ctx, "first"))
     try:
         ctx.step("flaky", lambda: _flaky(ctx))
-    except ripresa.NonRetryable:
+    except durabo.NonRetryable:
         pass
     ctx.transaction("ledger", _ledger_sync)
     ctx.sleep(float(p.get("secs", 0.3)), name="nap")
@@ -223,7 +223,7 @@ def bnd_flow_sync(ctx: SyncContext, p: dict[str, Any]) -> str:
 
 @app.task("bnd_fails", queue="bnd")
 async def bnd_fails(ctx: Context, p: dict[str, Any]) -> str:
-    raise ripresa.NonRetryable("it fails for good")
+    raise durabo.NonRetryable("it fails for good")
 
 
 @app.task("bnd_effect", queue="bnd_effect")
@@ -237,8 +237,8 @@ EXPIRED = asyncio.Event()
 
 
 def _hold_acknowledge() -> None:
-    from ripresa import _worker
-    from ripresa._sql import ACKNOWLEDGE_CANCEL
+    from durabo import _worker
+    from durabo._sql import ACKNOWLEDGE_CANCEL
 
     finish = _worker.Worker._finish_call
 
@@ -253,9 +253,9 @@ def _hold_acknowledge() -> None:
 
 async def _expire(db: psycopg.AsyncConnection[Any]) -> None:
     async with db.transaction():
-        await db.execute("select 1 from ripresa.tasks where id = %s for no key update", (TARGET["id"],))
+        await db.execute("select 1 from durabo.tasks where id = %s for no key update", (TARGET["id"],))
         await db.execute(
-            "update ripresa.leases set expires_at = clock_timestamp() - interval '1 second' where task_id = %s",
+            "update durabo.leases set expires_at = clock_timestamp() - interval '1 second' where task_id = %s",
             (TARGET["id"],),
         )
 
@@ -272,24 +272,24 @@ async def effect_main() -> dict[str, Any]:
             await asyncio.wait_for(HELD.wait(), 30)
         if MODE == "stubborn":
             async with db.transaction():  # no renewal gets through: it waits for this lock
-                await db.execute("select 1 from ripresa.tasks where id = %s for update", (EFFECT_ID,))
+                await db.execute("select 1 from durabo.tasks where id = %s for update", (EFFECT_ID,))
                 query = ("select extract(epoch from expires_at) * 1000 as expires_ms,"
                          " extract(epoch from expires_at - clock_timestamp()) as left_s"
-                         " from ripresa.leases where task_id = %s")  # fmt: skip
+                         " from durabo.leases where task_id = %s")  # fmt: skip
                 row = await (await db.execute(query, (EFFECT_ID,))).fetchone()
                 assert row is not None
                 mark("lease", "expires", 1, {"expires_ms": float(row[0])})
                 await asyncio.sleep(max(0.0, float(row[1])) + 0.35)
         elif MODE == "polite":
             row = await (await db.execute(
-                "select extract(epoch from expires_at) * 1000 from ripresa.leases where task_id = %s", (EFFECT_ID,)
+                "select extract(epoch from expires_at) * 1000 from durabo.leases where task_id = %s", (EFFECT_ID,)
             )).fetchone()  # fmt: skip
             assert row is not None
             mark("lease", "expires", 1, {"expires_ms": float(row[0])})
             worker.stop()  # the signal aborts: the observer and its task are cancelled, and end
         for _ in range(400):
             found = await (
-                await db.execute("select state from ripresa_test.tasks where id = %s", (EFFECT_ID,))
+                await db.execute("select state from durabo_test.tasks where id = %s", (EFFECT_ID,))
             ).fetchone()
             state = str(found[0]) if found is not None else ""
             ended = any(e["point"] == "attempt_ended" and e.get("task_id") == EFFECT_ID for e in EVENTS)
@@ -321,7 +321,7 @@ async def main() -> dict[str, Any]:
             await _expire(db)
         elif MODE in ("cancel", "cancel_lost"):
             await HELD.wait()
-            await db.execute("select ripresa_v1.cancel(%s)", (TARGET["id"],))
+            await db.execute("select durabo_v1.cancel(%s)", (TARGET["id"],))
             if MODE == "cancel_lost":
                 await ACKNOWLEDGING.wait()
                 await _expire(db)
@@ -332,7 +332,7 @@ async def main() -> dict[str, Any]:
             worker.stop()  # a second stop skips the grace: the held attempt is stopped at once
         states: dict[str, str] = {}
         for _ in range(300):
-            query = "select id, state from ripresa_test.tasks where id = any(%s)"
+            query = "select id, state from durabo_test.tasks where id = any(%s)"
             rows = await (await db.execute(query, ([ref.task_id for ref in refs],))).fetchall()
             states = {str(row[0]): str(row[1]) for row in rows}
             epoch = {"lost": 1, "raises": 1, "sync_raises": 1, "stop": 2}.get(MODE)

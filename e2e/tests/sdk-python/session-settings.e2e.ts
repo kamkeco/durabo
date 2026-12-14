@@ -94,7 +94,7 @@ async function optionsDroppingProxy(upstream: string): Promise<DroppingProxy> {
 
 /** A producer client's first call through `url`: its pool opens, and the check runs (session_settings.py). */
 async function producerThrough(python: PythonScripts, url: string) {
-  const env = { RIPRESA_DSN: url };
+  const env = { DURABO_DSN: url };
   const producer = await python.run('session_settings.py', [], { env, timeoutMs: 60_000 });
   const lines = producer.stdout.trim().split('\n');
   const answer = JSON.parse(lines[lines.length - 1] ?? '{}') as { ok?: boolean; error?: string; message?: string; found?: Record<string, unknown> };
@@ -124,7 +124,7 @@ test('options dropped on the way and nothing on the role or the database: the wo
     // The values for this worker's lease: 0.8 of a third of it, and four times that or 10 s.
     expect(err).toContain("SET statement_timeout = '800ms'");
     expect(err).toContain("SET idle_in_transaction_session_timeout = '10000ms'");
-    expect(err).not.toMatch(/ripresa\.worker: worker \S+ started/);
+    expect(err).not.toMatch(/durabo\.worker: worker \S+ started/);
     expect(proxy.dropped()).toBeGreaterThanOrEqual(2);
   } finally {
     await proxy.close();
@@ -152,7 +152,7 @@ test('a statement_timeout above a third of the lease is refused, and so is an id
   try {
     await db.query(`alter database "${db.name}" set statement_timeout = '2s'`);
     await db.query(`alter database "${db.name}" set idle_in_transaction_session_timeout = '1min'`);
-    const env = { RIPRESA_DSN: proxy.url };
+    const env = { DURABO_DSN: proxy.url };
     const worker = await python.spawn('worker.py', ['--lease', '3', '--no-wake-ups'], { name: 'worker', env });
     const exit = await worker.waitForExit({ timeoutMs: 60_000 });
     const err = worker.output('err');

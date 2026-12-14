@@ -23,7 +23,7 @@ test.describe('schedules declared in code', () => {
 
     // Things happen in between: an operator pauses a, c fires, b breaks and is quarantined.
     expect(await s.pause('a')).toBe('paused');
-    await s.e.query("update ripresa.schedules set time_zone = 'Atlantis/Capital' where name = 'b'");
+    await s.e.query("update durabo.schedules set time_zone = 'Atlantis/Capital' where name = 'b'");
     await s.setNow(at(30 * MINUTE));
     expect((await s.tick()).report).toMatchObject({ fired: 1, quarantined: 1 });
 
@@ -65,7 +65,7 @@ test.describe('schedules declared in code', () => {
     expect((await s.reconcile('reports', [])).map((r) => [r.name, r.status])).toEqual([['a', 'deleted'], ['b', 'deleted'], ['d', 'deleted']]);
     expect((await s.list()).map((x) => x.name)).toEqual(['manual', 'theirs']);
     const audit = await s.e.query<{ action: string; schedule: string; via: string | null }>(
-      "select action, details ->> 'schedule' as schedule, details ->> 'via' as via from ripresa.audit where details ->> 'schedule' = 'c' order by seq",
+      "select action, details ->> 'schedule' as schedule, details ->> 'via' as via from durabo.audit where details ->> 'schedule' = 'c' order by seq",
     );
     expect(audit).toEqual([
       { action: 'put_schedule', schedule: 'c', via: null },
@@ -112,11 +112,11 @@ test.describe('schedules declared in code', () => {
     expect(await s.remove('hourly')).toBe('not_found');
     expect(await s.pause('hourly')).toBe('not_found');
     expect(await s.resume('hourly')).toBe('not_found');
-    expect(await s.e.query('select * from ripresa_v1.schedule($1)', ['hourly'])).toEqual([]);
+    expect(await s.e.query('select * from durabo_v1.schedule($1)', ['hourly'])).toEqual([]);
     expect(await s.nextFireTimes('hourly')).toEqual([]);
     expect(await s.fired('hourly')).toEqual([at(6 * HOUR)]);
     const audit = await s.e.query<{ action: string; on_behalf_of: string | null; reason: string | null }>(
-      "select action, on_behalf_of, details ->> 'reason' as reason from ripresa.audit where details ->> 'schedule' = 'hourly' order by seq",
+      "select action, on_behalf_of, details ->> 'reason' as reason from durabo.audit where details ->> 'schedule' = 'hourly' order by seq",
     );
     expect(audit).toEqual([
       { action: 'put_schedule', on_behalf_of: null, reason: null },

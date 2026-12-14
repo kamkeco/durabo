@@ -15,9 +15,9 @@ durable sleep ends the attempt, so the code after it always runs in a replay:
 import asyncio
 import sys
 
-import ripresa
+import durabo
 
-app = ripresa.App("postgresql://ripresa:ripresa@localhost:5432/ripresa")
+app = durabo.App("postgresql://durabo:durabo@localhost:5432/durabo")
 
 
 def compose(name: str) -> str:
@@ -30,7 +30,7 @@ def deliver(text: str) -> None:
 
 
 @app.task("greet", queue="greetings")
-async def greet(ctx: ripresa.Context, name: str) -> str:
+async def greet(ctx: durabo.Context, name: str) -> str:
     print("handler starts", flush=True)  # every attempt: it isn't a step
     text = await ctx.step("compose", lambda: compose(name))
     await ctx.sleep(1)  # durable: this attempt ends here, and the next one replays
@@ -70,7 +70,7 @@ With `python greet.py worker` running, `python greet.py` prints `Hello, Ada!`. T
   pick another winner on a replay, where recorded calls settle at once, and `asyncio.as_completed`
   may yield them in another order: use `ctx.race`, which records its winner. `asyncio.gather` and
   `TaskGroup` don't depend on order and are fine.
-- **Durable calls belong to the handler.** One made inside a step's function raises `RipresaError`,
+- **Durable calls belong to the handler.** One made inside a step's function raises `DuraboError`,
   since a replay returns the step's checkpoint without running it.
 - **Control flow can't be swallowed.** `Suspended`, `Cancelled`, `LeaseLost`, `Nondeterminism` and
   `WorkerStopping` are `BaseException` subclasses: `except Exception` doesn't catch them.

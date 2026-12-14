@@ -17,16 +17,16 @@ test.describe('python sdk: late claims', () => {
       const proxy = await network.proxy({ name: 'worker-a' });
       const url = new URL(proxy.url);
       url.searchParams.set('application_name', 'worker-a');
-      const a = await python.worker(ARGS, { name: 'worker-a', env: { RIPRESA_DSN: url.toString() } });
+      const a = await python.worker(ARGS, { name: 'worker-a', env: { DURABO_DSN: url.toString() } });
 
       // Due in a second, so that the lease row its claim inserts can be taken first.
       const id = await enqueue(db, 'late', task, {}, { ...RETRY_AT_ONCE, delay_ms: 1_000 });
-      const holder = await sessions.holding('holder', 'insert into ripresa.leases (task_id, expires_at) values ($1, clock_timestamp())', [id]);
+      const holder = await sessions.holding('holder', 'insert into durabo.leases (task_id, expires_at) values ($1, clock_timestamp())', [id]);
       const claim = await waitUntil(
         async () =>
           (
             await db.query<{ pid: number }>(
-              "select pid from pg_stat_activity where application_name = 'worker-a' and query like '%ripresa_v1.claim(%' and state = 'active'",
+              "select pid from pg_stat_activity where application_name = 'worker-a' and query like '%durabo_v1.claim(%' and state = 'active'",
             )
           )[0],
         "worker A's claim",
@@ -71,16 +71,16 @@ test.describe('python sdk: late claims', () => {
     const proxy = await network.proxy({ name: 'worker-a' });
     const url = new URL(proxy.url);
     url.searchParams.set('application_name', 'worker-a');
-    const a = await python.worker(['--queues', 'late', '--lease', String(LEASE_S), '--concurrency', '1', '--poll', '0.1'], { name: 'worker-a', env: { RIPRESA_DSN: url.toString() } });
+    const a = await python.worker(['--queues', 'late', '--lease', String(LEASE_S), '--concurrency', '1', '--poll', '0.1'], { name: 'worker-a', env: { DURABO_DSN: url.toString() } });
     const id = await enqueue(db, 'late', 'once', {}, { ...RETRY_AT_ONCE, delay_ms: 1_000 });
-    const holder = await sessions.holding('holder', 'insert into ripresa.leases (task_id, expires_at) values ($1, clock_timestamp())', [id]);
+    const holder = await sessions.holding('holder', 'insert into durabo.leases (task_id, expires_at) values ($1, clock_timestamp())', [id]);
     // The claim that took the task: it waits for the holder's lease row (the claims before the task
     // was due don't, and end at once).
     const claim = await waitUntil(
       async () =>
         (
           await db.query<{ pid: number }>(
-            "select pid from pg_stat_activity where application_name = 'worker-a' and query like '%ripresa_v1.claim(%' and state = 'active' and $1::int = any(pg_blocking_pids(pid))",
+            "select pid from pg_stat_activity where application_name = 'worker-a' and query like '%durabo_v1.claim(%' and state = 'active' and $1::int = any(pg_blocking_pids(pid))",
             [holder.pid],
           )
         )[0],
@@ -101,7 +101,7 @@ test.describe('python sdk: late claims', () => {
     // Not released: a second on, the lease still holds and the task is still attempt 1's. A released
     // task would have been claimed again at once by A, which polls every 100 ms and has a free slot.
     await sleep(1_000);
-    const held = await db.one<{ held: boolean }>('select exists (select 1 from ripresa.leases where task_id = $1 and expires_at > clock_timestamp()) as held', [id]);
+    const held = await db.one<{ held: boolean }>('select exists (select 1 from durabo.leases where task_id = $1 and expires_at > clock_timestamp()) as held', [id]);
     expect(held.held, a.output()).toBe(true);
     expect(await taskRow(db, id)).toMatchObject({ state: 'running', epoch: '1' });
     expect((await attempts(db, id)).map((x) => x.outcome)).not.toContain('released');

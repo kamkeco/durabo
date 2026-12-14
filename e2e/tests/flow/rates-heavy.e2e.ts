@@ -9,9 +9,9 @@
 // workers' first start, by attempts.started_at (the fence time the bucket spent at): the starts are
 // between 0.99 · S · N and S · N + B; every 1 s window, the setup's starts included, holds at most
 // N + B; at the end no task is held without a due time (its bucket's held_due), and tasks are left
-// (the backlog never ran out). The default suite runs it for 30 s; RIPRESA_E2E_HEAVY=1 adds the
+// (the backlog never ran out). The default suite runs it for 30 s; DURABO_E2E_HEAVY=1 adds the
 // Done-when itself (N 200, burst 200, 8 workers, 600 s), then 1,000 a second (8 shards: clamp(ceil(
-// 1000 / 100), 1, least(8, 1000))) and 32 workers. RIPRESA_E2E_RATES_S sets the heavy runs' seconds.
+// 1000 / 100), 1, least(8, 1000))) and 32 workers. DURABO_E2E_RATES_S sets the heavy runs' seconds.
 // bench/flow_rates.py measures the same on the durable server.
 //
 // Held from the start and, in the default suite, ready too: a ready backlog
@@ -28,8 +28,8 @@ import { expect, test } from '../../fixtures/index.ts';
 import type { ManagedProcess } from '../../fixtures/processes.ts';
 import { Engine } from '../engine/helpers.ts';
 
-const HEAVY = process.env.RIPRESA_E2E_HEAVY === '1';
-const HEAVY_S = Number(process.env.RIPRESA_E2E_RATES_S ?? 600);
+const HEAVY = process.env.DURABO_E2E_HEAVY === '1';
+const HEAVY_S = Number(process.env.DURABO_E2E_RATES_S ?? 600);
 const WORKER = join(import.meta.dirname, 'rates-worker.ts');
 const BATCH = 100;
 const ENQUEUED_PER_S = 50;
@@ -37,14 +37,14 @@ const SETUP_WORKER = '00000000-0000-4000-8000-0000000000a1';
 const CAPS = JSON.stringify([{ task: 'job', version: 1 }]);
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-// RIPRESA_E2E_RATES_CEILING=<workers> (with RIPRESA_E2E_HEAVY=1) adds the machine's ceiling: the
+// DURABO_E2E_RATES_CEILING=<workers> (with DURABO_E2E_HEAVY=1) adds the machine's ceiling: the
 // same workers, queues and demand with no rate set, a backlog of 5 · S · 1,000 ready each, starts a
 // second per queue printed (flow-ceiling:), nothing asserted but that demand lasted. A run below its
 // bound is the laptop's when the ceiling is below the rate (both queues) plus 20% (G1b brief).
-const CEILING = Number(process.env.RIPRESA_E2E_RATES_CEILING ?? 0);
-// RIPRESA_E2E_RATES_EXTRA=<rate> (with RIPRESA_E2E_HEAVY=1) adds that rate, burst the same, 8
+const CEILING = Number(process.env.DURABO_E2E_RATES_CEILING ?? 0);
+// DURABO_E2E_RATES_EXTRA=<rate> (with DURABO_E2E_HEAVY=1) adds that rate, burst the same, 8
 // workers: the largest rate the machine sustains with its margin, when 1,000 a second is past it.
-const EXTRA = Number(process.env.RIPRESA_E2E_RATES_EXTRA ?? 0);
+const EXTRA = Number(process.env.DURABO_E2E_RATES_EXTRA ?? 0);
 const SETUP_BATCH = 1_000;
 
 interface Shape { rate: number; burst: number; workers: number; seconds: number; backlog?: 'held' | 'ready'; ceiling?: boolean }
@@ -68,7 +68,7 @@ const QUEUES = [
 ] as const;
 
 const ENQUEUE = `select count(*)::int as n from generate_series(1, $3::int) as g,
-  lateral ripresa_v1.enqueue($1::text, 'job', to_jsonb(g), $2::jsonb) as x`;
+  lateral durabo_v1.enqueue($1::text, 'job', to_jsonb(g), $2::jsonb) as x`;
 
 async function enqueue(e: Engine, queue: string, key: string | null, n: number): Promise<void> {
   const options = JSON.stringify(key === null ? {} : { concurrency_key: key });
@@ -92,25 +92,25 @@ async function holdFromTheStart(e: Engine, queue: string, key: string | null, bu
   let n = { held: 0, ready: 0 };
   for (let round = 0; round < 1_000 && !done; round++) {
     claimed.push(...await e.query<{ task_id: string; epoch: string; lease_token: string }>(
-      'select task_id, epoch, lease_token from ripresa_v1.claim($1, $2, $3, $4, 600000) where task_id is not null',
+      'select task_id, epoch, lease_token from durabo_v1.claim($1, $2, $3, $4, 600000) where task_id is not null',
       [SETUP_WORKER, queue, CAPS, SETUP_BATCH]));
     n = await e.one<{ held: number; ready: number }>(
       `select count(*) filter (where state = 'held')::int as held, count(*) filter (where state = 'ready')::int as ready
-       from ripresa.tasks where queue = $1 and state in ('held', 'ready')`, [queue]);
+       from durabo.tasks where queue = $1 and state in ('held', 'ready')`, [queue]);
     done = n.held > 0;
     if (!done && n.ready < SETUP_BATCH) await enqueue(e, queue, key, 2 * burst + SETUP_BATCH);
   }
   if (!done) {
     const tasks = await e.query(
-      `select state, rate_admitted, held_by::text, run_at <= ripresa.fence_now() as due, count(*)::int as n,
+      `select state, rate_admitted, held_by::text, run_at <= durabo.fence_now() as due, count(*)::int as n,
               min(run_at)::text as min_run_at, max(entered_by) as entered_by
-       from ripresa.tasks where queue = $1 and state in ('ready', 'held', 'running') group by 1, 2, 3, 4`, [queue]);
+       from durabo.tasks where queue = $1 and state in ('ready', 'held', 'running') group by 1, 2, 3, 4`, [queue]);
     const shards = await e.query(
-      `select id::text, shard, (tat - ripresa.flow_rate_us(ripresa.fence_now()))::bigint as tat_ahead_us, held_due::text
-       from ripresa.flow_rates where queue = $1 order by shard`, [queue]);
+      `select id::text, shard, (tat - durabo.flow_rate_us(durabo.fence_now()))::bigint as tat_ahead_us, held_due::text
+       from durabo.flow_rates where queue = $1 order by shard`, [queue]);
     const probe = await e.query(
       `select count(*)::int as rows, count(task_id)::int as tasks
-       from ripresa_v1.claim($1, $2, $3, $4, 600000)`, [SETUP_WORKER, queue, CAPS, BATCH]);
+       from durabo_v1.claim($1, $2, $3, $4, 600000)`, [SETUP_WORKER, queue, CAPS, BATCH]);
     const others = await e.query(
       `select pid, state, left(query, 120) as query from pg_stat_activity
        where datname = current_database() and pid <> pg_backend_pid() and state <> 'idle'`);
@@ -121,7 +121,7 @@ async function holdFromTheStart(e: Engine, queue: string, key: string | null, bu
     const part = claimed.slice(i, i + 1_000);
     await e.query(
       `select count(*) from unnest($1::uuid[], $2::bigint[], $3::uuid[]) as c (id, epoch, token),
-         lateral ripresa_v1.complete(c.id, c.epoch, c.token, 'null'::jsonb) as s`,
+         lateral durabo_v1.complete(c.id, c.epoch, c.token, 'null'::jsonb) as s`,
       [part.map((r) => r.task_id), part.map((r) => r.epoch), part.map((r) => r.lease_token)]);
   }
 }
@@ -138,16 +138,16 @@ interface Outcome {
 async function outcome(e: Engine, queue: string, s: Shape, after: string): Promise<Outcome> {
   const r = await e.one<{ starts: number; worst: number; held_without_due: number; left: number }>(
     `with s as (
-       select a.started_at from ripresa_test.attempts as a join ripresa_test.tasks as t on t.id = a.task_id
+       select a.started_at from durabo_test.attempts as a join durabo_test.tasks as t on t.id = a.task_id
        where t.queue = $1),
      t0 as (select min(started_at) as t0 from s where started_at > $3::timestamptz)
      select (select count(*) from s, t0 where s.started_at >= t0.t0 and s.started_at < t0.t0 + make_interval(secs => $2))::int as starts,
             (select coalesce(max(n), 0) from (
                select count(*) over (order by started_at range between current row and interval '999999 microseconds' following) as n
                from s) as w)::int as worst,
-            (select count(*) from ripresa.tasks as h left join ripresa.flow_rates as b on b.id = h.held_by and b.shard = 0
+            (select count(*) from durabo.tasks as h left join durabo.flow_rates as b on b.id = h.held_by and b.shard = 0
              where h.queue = $1 and h.state = 'held' and b.held_due is null)::int as held_without_due,
-            (select count(*) from ripresa.tasks as h where h.queue = $1 and h.state in ('ready', 'held'))::int as left`,
+            (select count(*) from durabo.tasks as h where h.queue = $1 and h.state in ('ready', 'held'))::int as left`,
     [queue, s.seconds, after]);
   return {
     queue, starts: r.starts, lower: Math.ceil(0.99 * s.seconds * s.rate), upper: s.seconds * s.rate + s.burst,
@@ -184,10 +184,10 @@ for (const s of SHAPES) {
       }
       await holdFromTheStart(e, q.queue, q.key, s.burst);
       await enqueue(e, q.queue, q.key, backlog);
-      expect((await e.one<{ n: number }>("select count(*)::int as n from ripresa.tasks where queue = $1 and state = 'held'", [q.queue])).n,
+      expect((await e.one<{ n: number }>("select count(*)::int as n from durabo.tasks where queue = $1 and state = 'held'", [q.queue])).n,
         `${q.queue}: the backlog is held from the start`).toBeGreaterThan(backlog);
     }
-    await e.query('analyze ripresa.tasks');
+    await e.query('analyze durabo.tasks');
     const { after } = await e.one<{ after: string }>('select clock_timestamp()::text as after');
     const workers: ManagedProcess[] = await Promise.all(Array.from({ length: s.workers }, async (_, i) => {
       const p = await procs.node(`rates-worker-${i}`, WORKER, [db.url, QUEUES.map((q) => q.queue).join(','), String(BATCH)]);
@@ -224,20 +224,20 @@ for (const s of SHAPES) {
       if (failures.length > 0) break;
       first ??= (await e.one<{ f: number | null }>(
         `select case when count(f) = count(*) then extract(epoch from max(f))::float8 end as f from (
-           select (select min(a.started_at) from ripresa_test.attempts as a join ripresa_test.tasks as t on t.id = a.task_id
+           select (select min(a.started_at) from durabo_test.attempts as a join durabo_test.tasks as t on t.id = a.task_id
                    where t.queue = q.name and a.started_at > $2::timestamptz) as f
            from unnest($1::text[]) as q (name)) as x`, [QUEUES.map((q) => q.queue), after])).f;
       if (first !== null) {
         for (const q of QUEUES.filter(() => !s.ceiling)) {
           const r = await e.one<{ n: number; tokens: number }>(
-            `select (select count(*)::int from (select 1 from ripresa.tasks
+            `select (select count(*)::int from (select 1 from durabo.tasks
                      where queue = $1 and state = 'ready' and rate_admitted limit 2000) as x) as n,
-                    (select coalesce((ripresa.flow_rate_state(q.name, coalesce($2, ''),
+                    (select coalesce((durabo.flow_rate_state(q.name, coalesce($2, ''),
                        case when $2::text is null then q.rate_limit else q.rate_limit_per_key end,
                        case when $2::text is null then q.rate_interval_ms else q.rate_interval_ms_per_key end,
                        case when $2::text is null then q.rate_burst else q.rate_burst_per_key end,
-                       ripresa.fence_now())).tokens::int, -1)
-                     from ripresa.queues as q where q.name = $1) as tokens`, [q.queue, q.key]);
+                       durabo.fence_now())).tokens::int, -1)
+                     from durabo.queues as q where q.name = $1) as tokens`, [q.queue, q.key]);
           pool[q.queue]?.push(r.n);
           (tokens[q.queue] ??= []).push(r.tokens);
         }

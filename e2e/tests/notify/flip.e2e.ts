@@ -9,11 +9,11 @@ import { Engine } from '../engine/helpers.ts';
 import { ALL_WAKE_CHANNELS, Listener, wakeChannels } from './helpers.ts';
 
 async function configure(e: Engine, queue: string | null, options: Record<string, unknown>) {
-  return e.one('select * from ripresa_v1.configure_notifications($1, $2)', [queue, JSON.stringify(options)]);
+  return e.one('select * from durabo_v1.configure_notifications($1, $2)', [queue, JSON.stringify(options)]);
 }
 
 async function setLimit(e: Engine, limit: number) {
-  await e.query(`create or replace function ripresa.notify_queue_limit() returns double precision
+  await e.query(`create or replace function durabo.notify_queue_limit() returns double precision
                  language sql immutable parallel safe as $$ select ${limit}::double precision $$`);
 }
 
@@ -37,7 +37,7 @@ for (const scope of [null, 'q'] as const) {
     await producer.query('begin');
     await producer.enqueue('q', 'job', { n: 3 });
     await configure(admin, scope, { wake: true });
-    expect(await producer.one('select enabled from ripresa_v1.queue_channels($1)', [['q']])).toEqual({ enabled: true });
+    expect(await producer.one('select enabled from durabo_v1.queue_channels($1)', [['q']])).toEqual({ enabled: true });
     await producer.enqueue('q', 'job', { n: 4 });
     await producer.query('commit');
     expect(await listener.drain(admin.client)).toEqual([{ channel, payload: '' }]);
@@ -73,9 +73,9 @@ test('a notification queue that drains in the middle of a transaction gets the s
     await setLimit(admin, 0);
     await producer.query('begin');
     const items = Array.from({ length: 10 }, (_, i) => ({ queue: 'q', task: 'job', payload: { i } }));
-    expect(await producer.query('select * from ripresa_v1.enqueue_many($1)', [JSON.stringify(items)])).toHaveLength(10);
+    expect(await producer.query('select * from durabo_v1.enqueue_many($1)', [JSON.stringify(items)])).toHaveLength(10);
     await setLimit(admin, 0.5);
-    expect(await producer.query('select * from ripresa_v1.enqueue_many($1)', [JSON.stringify(items)])).toHaveLength(10);
+    expect(await producer.query('select * from durabo_v1.enqueue_many($1)', [JSON.stringify(items)])).toHaveLength(10);
     await producer.query('commit');
     expect(await listener.drain(admin.client)).toEqual([{ channel, payload: '' }]);
   } finally {

@@ -10,7 +10,7 @@ const CAPS = [
   { task: 'parent', version: 1 },
   { task: 'child', version: 1 },
 ];
-const TICK_SQL = 'select * from ripresa_v1.tick(null, 60000)';
+const TICK_SQL = 'select * from durabo_v1.tick(null, 60000)';
 const NOW = new Date(T0);
 
 type Report = Record<string, Record<string, unknown>>;
@@ -39,13 +39,13 @@ async function abandoned(e: Engine) {
   const p = await e.claimOne('q', { caps: CAPS });
   const child = (await spawn(e, p, 0, 'spawn', 'child', {})).child_id as string;
   expect(await waitTasks(e, p, 1, 'kids', [child], 'all', 0)).toMatchObject({ status: 'resolved', outcome: { outcome: 'timeout' } });
-  expect(await e.query('select owner_id, children, next_idx from ripresa.abandoned')).toEqual([
+  expect(await e.query('select owner_id, children, next_idx from durabo.abandoned')).toEqual([
     { owner_id: parent, children: [child], next_idx: 0 },
   ]);
   return { parent, p, child };
 }
 
-const stateOf = async (e: Engine, id: string) => (await e.one<{ state: string }>('select state from ripresa_test.tasks where id = $1', [id])).state;
+const stateOf = async (e: Engine, id: string) => (await e.one<{ state: string }>('select state from durabo_test.tasks where id = $1', [id])).state;
 
 /** The exception scopes every job of a tick opened together. */
 const subxactsOf = (report: Report) =>
@@ -56,12 +56,12 @@ test.describe("tick's wait and cascade jobs", () => {
     const e = await Engine.open(db);
     const [[parent, child]] = (await finishedFamilies(e, 1)) as [[string, string]];
     // Another transaction, left uncommitted, holds the finished parent's row the cascade locks: its
-    // ripresa.final_parents row (E17's history layout; a send to a finished task answers from the
+    // durabo.final_parents row (E17's history layout; a send to a finished task answers from the
     // finished row and locks nothing now).
     const producer = await sessionAt(sessions, 'producer', 'read committed');
     await producer.begin();
     expect(await producer.query(SEND_SQL, [JSON.stringify({ task_id: parent }), 't', '1'])).toEqual([{ status: 'finished', task_id: parent }]);
-    expect(await producer.query('select task_id from ripresa.final_parents where task_id = $1 for no key update', [parent])).toEqual([{ task_id: parent }]);
+    expect(await producer.query('select task_id from durabo.final_parents where task_id = $1 for no key update', [parent])).toEqual([{ task_id: parent }]);
     // A blocked tick would hold every job's advisory lock; a lock timeout turns a wait into an error.
     const ticker = await sessionAt(sessions, 'ticker', 'read committed');
     await ticker.query("select set_config('lock_timeout', '30s', false)");
@@ -74,7 +74,7 @@ test.describe("tick's wait and cascade jobs", () => {
     // next tick after it is due again takes the family.
     expect(held!.report.cascade).toMatchObject({ locked: 1 });
     await producer.commit();
-    await ticker.query("select set_config('ripresa.fake_now', $1, false)", [new Date(NOW.getTime() + 1_000).toISOString()]);
+    await ticker.query("select set_config('durabo.fake_now', $1, false)", [new Date(NOW.getTime() + 1_000).toISOString()]);
     const [done] = await ticker.query<{ next_due_at: Date | null; report: Report }>(TICK_SQL);
     expect(done!.report.cascade).toMatchObject({ cancelled: 1, parents_done: 1, quarantined: 0, next_due_at: null });
     expect(await stateOf(e, child)).toBe('cancelled');
@@ -96,7 +96,7 @@ test.describe("tick's wait and cascade jobs", () => {
     await producer.commit();
     const [done] = await ticker.query<{ report: Report }>(TICK_SQL);
     expect(done!.report.cascade).toMatchObject({ cancelled: 1, dequeued: 1 });
-    expect(await e.query('select state, error ->> $2 as reason from ripresa_test.tasks where id = $1', [child, 'reason'])).toEqual([
+    expect(await e.query('select state, error ->> $2 as reason from durabo_test.tasks where id = $1', [child, 'reason'])).toEqual([
       { state: 'cancelled', reason: 'abandoned' },
     ]);
   });
@@ -113,7 +113,7 @@ test.describe("tick's wait and cascade jobs", () => {
       const rows = await settle(level, ticker, ticker.start<{ report: Report }>(TICK_SQL), TICK_SQL, []);
       expect(rows[0]!.report.cascade).toMatchObject({ cancelled: 1, dequeued: 1, quarantined: 0, errors: 0 });
       expect(await stateOf(e, child)).toBe('cancelled');
-      expect(await e.query('select * from ripresa.maintenance_errors')).toEqual([]);
+      expect(await e.query('select * from durabo.maintenance_errors')).toEqual([]);
     });
   }
 
@@ -121,14 +121,14 @@ test.describe("tick's wait and cascade jobs", () => {
     const e = await Engine.open(db);
     const families = await finishedFamilies(e, 101);
     const kids = families.map(([, child]) => child);
-    const holder = await sessions.holding('holder', 'select 1 from ripresa.tasks where id = any ($1::uuid[]) for update', [kids.slice(0, 100)]);
+    const holder = await sessions.holding('holder', 'select 1 from durabo.tasks where id = any ($1::uuid[]) for update', [kids.slice(0, 100)]);
     const t = await e.tick(60_000);
     expect(t.report.cascade).toMatchObject({ cancelled: 1, quarantined: 0, errors: 0 });
     expect(await stateOf(e, kids[100]!)).toBe('cancelled');
     expect(t.next_due_at).toEqual(NOW);
     await holder.commit();
     expect((await e.tick(60_000)).report.cascade).toMatchObject({ cancelled: 100 });
-    expect((await e.query("select count(*)::int as n from ripresa_test.tasks where state = 'cancelled'"))[0]).toEqual({ n: 101 });
+    expect((await e.query("select count(*)::int as n from durabo_test.tasks where state = 'cancelled'"))[0]).toEqual({ n: 101 });
   });
 
   test("a parent whose flag can't be cleared is reported, and the rest of the cascade commits", async ({ db }) => {
@@ -138,7 +138,7 @@ test.describe("tick's wait and cascade jobs", () => {
     await db.query(`create function public.stuck_flag() returns trigger language plpgsql as $$
       begin raise exception 'injected flag fault'; end $$`);
     // The parent has moved (E17's history layout): its flag is cleared on its finished row.
-    for (const place of ['ripresa.tasks', 'ripresa.finished', 'ripresa.finished_overflow']) {
+    for (const place of ['durabo.tasks', 'durabo.finished', 'durabo.finished_overflow']) {
       await db.query(`create trigger stuck_flag before update of cascade_pending on ${place} for each row
         when (old.id = '${bad}' and old.cascade_pending and not new.cascade_pending) execute function public.stuck_flag()`);
     }
@@ -148,7 +148,7 @@ test.describe("tick's wait and cascade jobs", () => {
     expect(t.report.cascade!.next_due_at).toBe('2030-01-01T00:00:01.000000Z');
     expect(await stateOf(e, badChild)).toBe('cancelled');
     expect(await stateOf(e, goodChild)).toBe('cancelled');
-    expect(await e.query('select job, task_id, message from ripresa.maintenance_errors')).toEqual([
+    expect(await e.query('select job, task_id, message from durabo.maintenance_errors')).toEqual([
       { job: 'cascade', task_id: bad, message: 'injected flag fault' },
     ]);
     // Passed over until it's due again, then reported again, never silent, never blocking the rest.
@@ -168,7 +168,7 @@ test.describe("tick's wait and cascade jobs", () => {
     expect((await receive(e, w, 0, 'r', 'topic', 1_000)).status).toBe('waiting');
     await db.query(`create function public.stuck_entry() returns trigger language plpgsql as $$
       begin raise exception 'injected queue fault'; end $$`);
-    await db.query(`create trigger stuck_entry before delete on ripresa.cancel_queue for each row
+    await db.query(`create trigger stuck_entry before delete on durabo.cancel_queue for each row
       when (old.task_id = '${child}') execute function public.stuck_entry()`);
     await e.advance(5_000);
     const t = await e.tick(60_000);
@@ -176,7 +176,7 @@ test.describe("tick's wait and cascade jobs", () => {
     expect(t.report.cascade).toMatchObject({ cancelled: 1, dequeued: 0, errors: 1, quarantined: 0 });
     expect(await stateOf(e, waiter)).toBe('ready');
     expect(await stateOf(e, child)).toBe('cancelled');
-    expect(await e.query('select job, task_id, message from ripresa.maintenance_errors')).toEqual([
+    expect(await e.query('select job, task_id, message from durabo.maintenance_errors')).toEqual([
       { job: 'cascade', task_id: child, message: 'injected queue fault' },
     ]);
   });
@@ -188,7 +188,7 @@ test.describe("tick's wait and cascade jobs", () => {
     for (let i = 0; i < 40; i++) await e.enqueue('q', 'job', { i });
     for (const c of await e.claim('q', { limit: 40 })) {
       expect((await receive(e, c, 0, 'r', 't', 1_000)).status).toBe('waiting');
-      await e.query("insert into ripresa.checkpoints (task_id, seq, kind, name, value, epoch, created_at) values ($1, 0, 'step', 'x', '{}', 1, now())", [c.task_id]);
+      await e.query("insert into durabo.checkpoints (task_id, seq, kind, name, value, epoch, created_at) values ($1, 0, 'step', 'x', '{}', 1, now())", [c.task_id]);
     }
     await e.advance(5_000);
     // pg_stat_get_backend_subxact exists from PostgreSQL 16: older servers skip that assertion.
@@ -217,7 +217,7 @@ test.describe("tick's wait and cascade jobs", () => {
       const later = await e.tick(60_000);
       expect(subxactsOf(later.report)).toBeLessThanOrEqual(48);
     }
-    expect((await e.query("select count(*)::int as n from ripresa_test.tasks where state = 'quarantined'"))[0]).toEqual({ n: 40 });
+    expect((await e.query("select count(*)::int as n from durabo_test.tasks where state = 'quarantined'"))[0]).toEqual({ n: 40 });
   });
 
   test("a timed-out wait's abandoned children don't count in its batch, and the queue's head is indexed", async ({ db, invariants }) => {
@@ -229,15 +229,15 @@ test.describe("tick's wait and cascade jobs", () => {
     for (let i = 0; i < 2; i++) {
       const parent = await e.enqueue('q', 'parent', { i });
       await e.query(
-        `insert into ripresa.tasks (id, queue, task, state, run_at, payload, max_attempts, retry, epoch, enqueued_at, parent_id, root_id)
-         select ripresa.uuidv7(), 'q', 'child', 'ready', now(), '{}', 5, '{"kind": "none"}', 0, now(), $1, $1 from generate_series(1, 200)`,
+        `insert into durabo.tasks (id, queue, task, state, run_at, payload, max_attempts, retry, epoch, enqueued_at, parent_id, root_id)
+         select durabo.uuidv7(), 'q', 'child', 'ready', now(), '{}', 5, '{"kind": "none"}', 0, now(), $1, $1 from generate_series(1, 200)`,
         [parent],
       );
-      await e.query("update ripresa.tasks set state = 'waiting', cascade_pending = true where id = $1", [parent]);
+      await e.query("update durabo.tasks set state = 'waiting', cascade_pending = true where id = $1", [parent]);
       await e.query(
-        `insert into ripresa.waits (task_id, seq, kind, name, epoch, children, mode, deadline_at, created_at)
+        `insert into durabo.waits (task_id, seq, kind, name, epoch, children, mode, deadline_at, created_at)
          select $1, 0, 'wait', 'kids', 1, array_agg(id order by id), 'all', $2::timestamptz + interval '1 second', $2
-         from ripresa_test.tasks where parent_id = $1`,
+         from durabo_test.tasks where parent_id = $1`,
         [parent, T0],
       );
     }
@@ -246,7 +246,7 @@ test.describe("tick's wait and cascade jobs", () => {
     expect(t.report.waits).toMatchObject({ resolved: 2, batches: 1 });
     // The cascade then queues and drains the 400 abandoned children, 33 queue entries per batch,
     // within its share of the tick's scopes. It did all 400 in this one tick until E17's history
-    // job (72, 445_tick_history.sql) joined ripresa.tick_jobs(): rule (a) reserves a minimum share
+    // job (72, 445_tick_history.sql) joined durabo.tick_jobs(): rule (a) reserves a minimum share
     // (tick_min_share, 4) of the 48 scopes for every job still to come, so the cascade now did 398
     // and said more. The contract promises the cascade no count a tick (coordinator, 2026-11-11):
     // what it does promise is asserted here, each level cancelled, every tick within its bound
@@ -264,9 +264,9 @@ test.describe("tick's wait and cascade jobs", () => {
     }
     expect(total).toMatchObject({ cancelled: 400, queued: 400, dequeued: 400 });
     expect(total.batches >= 13).toBe(true);
-    await e.query("insert into ripresa.cancel_queue (task_id, reason, queued_at) select gen_random_uuid(), 'abandoned', now() from generate_series(1, 5000)");
-    await e.query('analyze ripresa.cancel_queue');
-    const plan = await e.query<{ 'QUERY PLAN': string }>('explain select min(queued_at) from ripresa.cancel_queue');
+    await e.query("insert into durabo.cancel_queue (task_id, reason, queued_at) select gen_random_uuid(), 'abandoned', now() from generate_series(1, 5000)");
+    await e.query('analyze durabo.cancel_queue');
+    const plan = await e.query<{ 'QUERY PLAN': string }>('explain select min(queued_at) from durabo.cancel_queue');
     expect(plan.map((r) => r['QUERY PLAN']).join('\n')).toContain('cancel_queue_queued');
   });
 });

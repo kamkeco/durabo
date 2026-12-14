@@ -16,27 +16,27 @@ test.describe('answers about a moved task', () => {
     const { id, lease } = await running(e, 1);
     expect(await e.complete(lease, { ok: 1 })).toBe('ok');
     expect((await place(e, id)).place).toBe('bucket');
-    expect(await e.one('select status, task_id from ripresa_v1.send($1, $2, $3)', [JSON.stringify({ task_id: id }), 'topic', '{}'])).toEqual({ status: 'finished', task_id: id });
-    expect(await e.query('select 1 from ripresa_test.messages where task_id = $1', [id])).toEqual([]);
+    expect(await e.one('select status, task_id from durabo_v1.send($1, $2, $3)', [JSON.stringify({ task_id: id }), 'topic', '{}'])).toEqual({ status: 'finished', task_id: id });
+    expect(await e.query('select 1 from durabo_test.messages where task_id = $1', [id])).toEqual([]);
     expect(await e.cancel(id)).toBe('already_finished');
     expect(await e.task(id)).toMatchObject({ task_id: id, state: 'succeeded', result: { ok: 1 } });
     // An unknown task stays unknown everywhere.
     const missing = '00000000-0000-4000-8000-000000000002';
-    expect(await e.one('select status from ripresa_v1.send($1, $2, $3)', [JSON.stringify({ task_id: missing }), 'topic', '{}'])).toEqual({ status: 'not_found' });
+    expect(await e.one('select status from durabo_v1.send($1, $2, $3)', [JSON.stringify({ task_id: missing }), 'topic', '{}'])).toEqual({ status: 'not_found' });
     expect(await e.cancel(missing)).toBe('not_found');
-    expect(await e.query('select * from ripresa_v1.task($1)', [missing])).toEqual([]);
+    expect(await e.query('select * from durabo_v1.task($1)', [missing])).toEqual([]);
     // A failed one resumes from its bucket; one in the overflow table too.
     const failed = await running(e, 0);
     expect((await e.fail(failed.lease, { type: 'boom', message: 'boom' }, false)).status).toBe('failed');
-    await e.query("update ripresa.history_buckets set state = 'closing' where state = 'open'");
+    await e.query("update durabo.history_buckets set state = 'closing' where state = 'open'");
     const over = await running(e, 0);
     expect((await e.fail(over.lease, { type: 'boom', message: 'boom' }, false)).status).toBe('failed');
     expect((await place(e, over.id)).place).toBe('overflow');
     for (const t of [failed.id, over.id]) {
-      expect(await e.one<{ s: string }>('select ripresa_v1.resume($1) as s', [t])).toEqual({ s: 'resumed' });
+      expect(await e.one<{ s: string }>('select durabo_v1.resume($1) as s', [t])).toEqual({ s: 'resumed' });
       expect(await place(e, t)).toEqual({ place: 'active', state: 'ready', pending: false });
     }
-    expect(await e.one<{ s: string }>('select ripresa_v1.resume($1) as s', [id])).toEqual({ s: 'not_resumable' });
+    expect(await e.one<{ s: string }>('select durabo_v1.resume($1) as s', [id])).toEqual({ s: 'not_resumable' });
   });
 
   test("a claim reads a moved parent as gone: it fails a child past its deadline at once, the parent's row untouched", async ({ db }) => {
@@ -45,8 +45,8 @@ test.describe('answers about a moved task', () => {
     await e.putQueue('q', {});
     const parent = await e.enqueue('q', 'job', {});
     const lease = await e.claimOne('q', { caps: CAPS });
-    const child = (await e.one<{ child_id: string }>("select child_id from ripresa_v1.spawn($1, $2, $3, 0, 'c', 'job', '{}', '{}')", [parent, lease.epoch, lease.lease_token])).child_id;
-    await e.query('update ripresa.tasks set start_deadline_at = ripresa.now() + interval \'1 second\' where id = $1', [child]);
+    const child = (await e.one<{ child_id: string }>("select child_id from durabo_v1.spawn($1, $2, $3, 0, 'c', 'job', '{}', '{}')", [parent, lease.epoch, lease.lease_token])).child_id;
+    await e.query('update durabo.tasks set start_deadline_at = durabo.now() + interval \'1 second\' where id = $1', [child]);
     expect(await e.complete(lease, { ok: 1 })).toBe('ok');
     expect((await place(e, parent)).place).toBe('bucket');
     await e.advance(2000);

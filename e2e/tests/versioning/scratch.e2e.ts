@@ -28,11 +28,11 @@ import { lock, unlock } from './scratch-lock.ts';
 const BIN = pgBin();
 /** The process that owns the scratch servers in these tests, and runs their sweeps. */
 const OWNER = join(E2E_DIR, 'tests', 'versioning', 'scratch-owner.ts');
-const HEAVY = process.env.RIPRESA_E2E_HEAVY === '1';
-const SCRATCH = '/tmp/ripresa-scratch-';
+const HEAVY = process.env.DURABO_E2E_HEAVY === '1';
+const SCRATCH = '/tmp/durabo-scratch-';
 
 test("E11 engine round 1f, B2: a port startScratchPrimary can't have (listen fails with EMFILE) rejects the start and leaves no directory behind", { timeout: 60_000, skip: skipWithoutPg(BIN) }, async ({ procs }) => {
-  const run = await procs.node('scratch-owner', OWNER, ['freeport-fails'], { env: { RIPRESA_E2E_PG_BIN: BIN } });
+  const run = await procs.node('scratch-owner', OWNER, ['freeport-fails'], { env: { DURABO_E2E_PG_BIN: BIN } });
   expect(await run.waitForExit({ timeoutMs: 30_000 })).toEqual({ code: 0, signal: null });
   const out = run.output('out');
   const made = [...out.matchAll(/^made (\S+)$/gm)].map((m) => m[1] as string);
@@ -48,7 +48,7 @@ test("E11 engine round 1f, B2: a port startScratchPrimary can't have (listen fai
 // Round 1j (Astra's follow-up to round 1i): freePort is bounded. At 291bc84f it waits forever, and
 // the owner exits on the unsettled await without a `rejected` line.
 test("E11 engine round 1j: a port startScratchPrimary waits for in vain (listen never answers) rejects the start within freePort's 10 s and leaves no directory behind", { timeout: 60_000, skip: skipWithoutPg(BIN) }, async ({ procs }) => {
-  const run = await procs.node('scratch-owner', OWNER, ['freeport-hangs'], { env: { RIPRESA_E2E_PG_BIN: BIN } });
+  const run = await procs.node('scratch-owner', OWNER, ['freeport-hangs'], { env: { DURABO_E2E_PG_BIN: BIN } });
   expect(await run.waitForExit({ timeoutMs: 40_000 })).toEqual({ code: 0, signal: null });
   const out = run.output('out');
   const made = [...out.matchAll(/^made (\S+)$/gm)].map((m) => m[1] as string);
@@ -83,7 +83,7 @@ interface Pair {
 
 /** A scratch primary and standby held by a scratch-owner.ts process. */
 async function holdPair(procs: Processes, env: Record<string, string> = {}): Promise<Pair> {
-  const owner = await procs.node('scratch-owner', OWNER, ['hold'], { env: { RIPRESA_E2E_PG_BIN: BIN, ...env }, ready: /^ready /, readyTimeoutMs: 120_000 });
+  const owner = await procs.node('scratch-owner', OWNER, ['hold'], { env: { DURABO_E2E_PG_BIN: BIN, ...env }, ready: /^ready /, readyTimeoutMs: 120_000 });
   const line = await owner.waitForLine(/^ready (.*)$/);
   const { dir } = JSON.parse(line.match[1] as string) as { dir: string };
   return { owner, dir, pids: ['data', 'standby'].map((d) => postmaster(join(dir, d))) };
@@ -104,7 +104,7 @@ async function dropPair(pair: Pair): Promise<void> {
 for (const failure of ['pidfile', 'start'] as const) {
   const what = failure === 'pidfile' ? "guardian.pid's write fails (ENOSPC) after its guardian listens" : "the answer to the first server's start is lost (the connection reset once the server runs)";
   test(`E11 engine round 1h (round 1g's B4): when ${what}, startScratchPrimary rejects with its guardian and servers exited and its directory removed, while the owner lives on`, { timeout: 240_000, skip: skipWithoutPg(BIN) }, async ({ procs }) => {
-    const owner = await procs.node('scratch-owner', OWNER, [`${failure}-fails`], { env: { RIPRESA_E2E_PG_BIN: BIN }, ready: /^rejected /, readyTimeoutMs: 200_000 });
+    const owner = await procs.node('scratch-owner', OWNER, [`${failure}-fails`], { env: { DURABO_E2E_PG_BIN: BIN }, ready: /^rejected /, readyTimeoutMs: 200_000 });
     const out = owner.output('out');
     const made = [...out.matchAll(/^made (\S+)$/gm)].map((m) => m[1] as string);
     const pids = (name: string): number[] => [...out.matchAll(new RegExp(`^${name} (\\d+)$`, 'gm'))].map((m) => Number(m[1]));
@@ -155,7 +155,7 @@ async function dropHeld(owner: ManagedProcess, h: Held | undefined): Promise<voi
 // Round 1i (round 1h's B5): withScratch stops its servers before it ends a pool or a client, and
 // ends each for a bounded time, so a client the callback never released can't hold the teardown.
 test("E11 engine round 1i (round 1h's B5): when the callback of withScratch checks out a pool client and throws, withScratch rejects within 15 s with its guardian, servers and directory gone, while the owner lives on", { timeout: 240_000, skip: skipWithoutPg(BIN) }, async ({ procs }) => {
-  const owner = await procs.node('scratch-owner', OWNER, ['checkout-throws'], { env: { RIPRESA_E2E_PG_BIN: BIN }, ready: /^threw$/, readyTimeoutMs: 200_000 });
+  const owner = await procs.node('scratch-owner', OWNER, ['checkout-throws'], { env: { DURABO_E2E_PG_BIN: BIN }, ready: /^threw$/, readyTimeoutMs: 200_000 });
   const h = held(owner);
   try {
     expect(h.pids).toHaveLength(2);
@@ -170,7 +170,7 @@ test("E11 engine round 1i (round 1h's B5): when the callback of withScratch chec
 
 // Round 1j (round 1i's S1): the pool's clients get their no-op error listener only at teardown.
 test("E11 engine round 1j (round 1i's S1): when a pool client the callback of withScratch holds idle in a transaction loses its connection, the error reaches the owner, and nothing is left", { timeout: 240_000, skip: skipWithoutPg(BIN) }, async ({ procs }) => {
-  const owner = await procs.node('scratch-owner', OWNER, ['idle-dies'], { env: { RIPRESA_E2E_PG_BIN: BIN }, ready: /^(rejected|resolved)\b/, readyTimeoutMs: 200_000 });
+  const owner = await procs.node('scratch-owner', OWNER, ['idle-dies'], { env: { DURABO_E2E_PG_BIN: BIN }, ready: /^(rejected|resolved)\b/, readyTimeoutMs: 200_000 });
   const ready = /^ready (.*)$/m.exec(owner.output('out'));
   const h = ready === null ? undefined : (JSON.parse(ready[1] as string) as { dir: string; postmaster: number });
   try {
@@ -189,7 +189,7 @@ test("E11 engine round 1j (round 1i's S1): when a pool client the callback of wi
 // (statement_timeout) and in the client (query_timeout, 5 s later). At 291bc84f each sleep runs its
 // 60 s, and the owner isn't done within 100 s.
 test("E11 engine round 1j: a statement of primary.sql that runs past its bound is cancelled by the server, and one the server doesn't answer is given up by the client 5 s later", { timeout: 180_000, skip: skipWithoutPg(BIN) }, async ({ procs }) => {
-  const owner = await procs.node('scratch-owner', OWNER, ['sql-hangs'], { env: { RIPRESA_E2E_PG_BIN: BIN, RIPRESA_E2E_SCRATCH_SQL_MS: '1500' }, ready: /^stopped$/, readyTimeoutMs: 100_000 });
+  const owner = await procs.node('scratch-owner', OWNER, ['sql-hangs'], { env: { DURABO_E2E_PG_BIN: BIN, DURABO_E2E_SCRATCH_SQL_MS: '1500' }, ready: /^stopped$/, readyTimeoutMs: 100_000 });
   const out = owner.output('out');
   const ready = /^ready (.*)$/m.exec(out);
   const dir = ready === null ? undefined : (JSON.parse(ready[1] as string) as { dir: string }).dir;
@@ -208,7 +208,7 @@ test("E11 engine round 1j: a statement of primary.sql that runs past its bound i
 });
 
 test("E11 engine round 1i: when the callback of withScratch hangs on a query to the scratch server and the test's own timeout fires, its guardian, servers and directory are gone within the guardian's bound once the owner exits", { timeout: 240_000, skip: skipWithoutPg(BIN) }, async ({ procs }) => {
-  const owner = await procs.node('scratch-owner', OWNER, ['query-hangs'], { env: { RIPRESA_E2E_PG_BIN: BIN }, ready: /^ready /, readyTimeoutMs: 200_000 });
+  const owner = await procs.node('scratch-owner', OWNER, ['query-hangs'], { env: { DURABO_E2E_PG_BIN: BIN }, ready: /^ready /, readyTimeoutMs: 200_000 });
   const h = held(owner);
   try {
     await owner.waitForLine(/^timed out$/, { timeoutMs: 30_000 });
@@ -232,7 +232,7 @@ interface Swept {
 
 /** A sweep narrowed to `dirs`, in a process of its own with `env` over the worker's environment. */
 async function sweep(procs: Processes, dirs: readonly string[], env: Record<string, string> = {}): Promise<Swept> {
-  const run = await procs.node('sweep', OWNER, ['sweep', ...dirs], { env: { RIPRESA_E2E_PG_BIN: BIN, ...env } });
+  const run = await procs.node('sweep', OWNER, ['sweep', ...dirs], { env: { DURABO_E2E_PG_BIN: BIN, ...env } });
   expect(await run.waitForExit({ timeoutMs: 120_000 })).toEqual({ code: 0, signal: null });
   const line = /^swept (.*)$/m.exec(run.output('out'));
   expect(line, run.output('out')).not.toBeNull();
@@ -340,7 +340,7 @@ test('E11 engine round 1g: a scratch pair whose owner and guardian were both kil
   }
 });
 
-test('E11 engine round 1g: the orphaned servers of a directory the sweep removed exit by themselves within 90 s (the postmaster rechecks its postmaster.pid once a minute)', { timeout: 300_000, skip: skipWithoutPg(BIN) || (HEAVY ? false : 'heavy: set RIPRESA_E2E_HEAVY=1 to run it') }, async ({ procs }) => {
+test('E11 engine round 1g: the orphaned servers of a directory the sweep removed exit by themselves within 90 s (the postmaster rechecks its postmaster.pid once a minute)', { timeout: 300_000, skip: skipWithoutPg(BIN) || (HEAVY ? false : 'heavy: set DURABO_E2E_HEAVY=1 to run it') }, async ({ procs }) => {
   const pair = await orphanPair(procs);
   try {
     expect(await sweep(procs, [pair.dir])).toEqual({ removed: [pair.dir], unknown: [] });
@@ -407,7 +407,7 @@ for (const outcome of ['passes', 'fails'] as const) {
 for (const outcome of ['passes', 'fails'] as const) {
   test(`E11 engine round 1j (round 1i's B6): when the callback of withScratch ${outcome} after making a nested directory in its scratch directory 0500, the directory is removed by the time it returns, and a symlink's target outside is left as it is`, { timeout: 180_000, skip: skipWithoutPg(BIN) }, async () => {
     let dir = '';
-    const outside = mkdtempSync('/tmp/ripresa-outside-');
+    const outside = mkdtempSync('/tmp/durabo-outside-');
     writeFileSync(join(outside, 'kept'), 'kept\n');
     chmodSync(outside, 0o500);
     try {
@@ -446,7 +446,7 @@ test("E11 engine round 1j (round 1i's B6): when the owner of a scratch pair whos
 });
 
 test("E11 engine round 1j (round 1i's B6): when the scratch directory can't be removed (rmSync fails with EPERM, in the owner and in its guardian), withScratch rejects naming it, its server stopped", { timeout: 240_000, skip: skipWithoutPg(BIN) }, async ({ procs }) => {
-  const owner = await procs.node('scratch-owner', OWNER, ['rm-fails'], { env: { RIPRESA_E2E_PG_BIN: BIN }, ready: /^(rejected|resolved)\b/, readyTimeoutMs: 200_000 });
+  const owner = await procs.node('scratch-owner', OWNER, ['rm-fails'], { env: { DURABO_E2E_PG_BIN: BIN }, ready: /^(rejected|resolved)\b/, readyTimeoutMs: 200_000 });
   const ready = /^ready (.*)$/m.exec(owner.output('out'));
   const h = ready === null ? undefined : (JSON.parse(ready[1] as string) as { dir: string; postmaster: number });
   try {

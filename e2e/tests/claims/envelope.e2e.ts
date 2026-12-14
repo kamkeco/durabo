@@ -5,7 +5,7 @@
 // structure the constant is checked against the live backlog behind the head too, and that check
 // is shown to catch a claim that walks the ready index from its start.
 //
-// A vacuum or analyze that changes ripresa.tasks's pg_class row makes each session's next claim
+// A vacuum or analyze that changes durabo.tasks's pg_class row makes each session's next claim
 // rebuild the relcache entries and replan its statements once: about 70 buffers, whatever the
 // backlog. So every claim measured here comes right after a claim on another queue (warmClaim),
 // which pays that and never reaches q's entries, and every vacuum round invalidates the entry.
@@ -16,10 +16,10 @@ import { expect, test } from '../../fixtures/index.ts';
 import { backlogId, callBuffers, claimSql, growBacklog, HEAVY, lit, record, rolledBack, T0, vacuumTasks, warmClaim } from './helpers.ts';
 
 const CAPS = [{ task: 'job', version: 1 }];
-// 1M deleted rows with RIPRESA_E2E_HEAVY=1 (the review's shape); 10k by default.
+// 1M deleted rows with DURABO_E2E_HEAVY=1 (the review's shape); 10k by default.
 const ROWS = HEAVY ? 1_000_000 : 10_000;
 const READY = { queue: 'q', state: 'ready' as const, version: 1, runAt: `${lit(T0)}::timestamptz - interval '1 hour'` };
-// Live ready tasks behind the head: 10k and 1M with RIPRESA_E2E_HEAVY=1, 1k and 10k by default.
+// Live ready tasks behind the head: 10k and 1M with DURABO_E2E_HEAVY=1, 1k and 10k by default.
 const BEHIND = HEAVY ? [10_000, 1_000_000] : [1_000, 10_000];
 // How much more a claim may touch with the larger backlog behind its head: a B-tree level more on
 // each of its index descents (measured: 0 from 1k to 10k, 6 from 10k to 1M). The walking claim
@@ -30,7 +30,7 @@ test.describe('the vacuum envelope', () => {
   test('tasks and leases are vacuumed after a small number of dead rows, not 20% of the table', async ({ db }) => {
     const rows = await db.query<{ relname: string; reloptions: string[] }>(
       `select c.relname, c.reloptions from pg_class as c join pg_namespace as n on n.oid = c.relnamespace
-       where n.nspname = 'ripresa' and c.relname in ('tasks', 'leases') order by c.relname`,
+       where n.nspname = 'durabo' and c.relname in ('tasks', 'leases') order by c.relname`,
     );
     const autovacuum = (options: string[]) => options.filter((o) => o.startsWith('autovacuum_')).sort();
     expect(rows.map((r) => [r.relname, autovacuum(r.reloptions)])).toEqual([
@@ -51,10 +51,10 @@ test.describe('the vacuum envelope', () => {
     db,
   }) => {
     const s = await db.session();
-    await s.query(`set ripresa.fake_now = ${lit(T0)}`);
-    await s.query("select ripresa_v1.put_queue('q', '{}')");
+    await s.query(`set durabo.fake_now = ${lit(T0)}`);
+    await s.query("select durabo_v1.put_queue('q', '{}')");
     // Autovacuum stays out of the measurement.
-    await s.query('alter table ripresa.tasks set (autovacuum_enabled = off)');
+    await s.query('alter table durabo.tasks set (autovacuum_enabled = off)');
     const claim = claimSql('q', CAPS, 1);
     const warm = await warmClaim(s, 950);
     const measure = async () => {
@@ -64,19 +64,19 @@ test.describe('the vacuum envelope', () => {
     const vacuum = () => vacuumTasks(s);
     const build = async (series: number) => {
       await growBacklog(s, { ...READY, series }, 0, ROWS);
-      await s.query('vacuum analyze ripresa.tasks');
+      await s.query('vacuum analyze durabo.tasks');
     };
     // Dead rows at the head of the routing key, ten live ones behind them.
     const kill = async (series: number) => {
-      await s.query(`delete from ripresa.tasks where queue = 'q' and id::text like ${lit(`00000000-0000-7000-${series.toString(16).padStart(4, '0')}-%`)}`);
+      await s.query(`delete from durabo.tasks where queue = 'q' and id::text like ${lit(`00000000-0000-7000-${series.toString(16).padStart(4, '0')}-%`)}`);
       await growBacklog(s, { ...READY, series: series + 100, runAt: `${lit(T0)}::timestamptz` }, 0, 10);
     };
     // The vacuumed baseline: ten ready rows.
     await growBacklog(s, { ...READY, series: 900, runAt: `${lit(T0)}::timestamptz` }, 0, 10);
-    await s.query('vacuum analyze ripresa.tasks');
+    await s.query('vacuum analyze durabo.tasks');
     const baseline = await measure();
-    await s.query("delete from ripresa.tasks where queue = 'q'");
-    await s.query('vacuum ripresa.tasks');
+    await s.query("delete from durabo.tasks where queue = 'q'");
+    await s.query('vacuum durabo.tasks');
 
     // Deleted, before vacuum: the probe steps over the dead entries.
     await build(1);
@@ -92,12 +92,12 @@ test.describe('the vacuum envelope', () => {
     }
 
     // A snapshot older than the deletion: vacuum can't remove what it can still see.
-    await s.query("delete from ripresa.tasks where queue = 'q'");
-    await s.query('vacuum ripresa.tasks');
+    await s.query("delete from durabo.tasks where queue = 'q'");
+    await s.query('vacuum durabo.tasks');
     await build(2);
     const pinner = await db.session();
     await pinner.query('begin isolation level repeatable read');
-    await pinner.query('select count(*) from ripresa.tasks');
+    await pinner.query('select count(*) from durabo.tasks');
     await kill(2);
     await vacuum();
     const pinned = await measure();
@@ -120,19 +120,19 @@ test.describe('the vacuum envelope', () => {
     db,
   }) => {
     const s = await db.session();
-    await s.query(`set ripresa.fake_now = ${lit(T0)}`);
-    await s.query("select ripresa_v1.put_queue('q', '{}')");
-    await s.query('alter table ripresa.tasks set (autovacuum_enabled = off)');
+    await s.query(`set durabo.fake_now = ${lit(T0)}`);
+    await s.query("select durabo_v1.put_queue('q', '{}')");
+    await s.query('alter table durabo.tasks set (autovacuum_enabled = off)');
     // The mutant: the claim itself, with its queue condition hidden from the index, so its probe
     // for the head starts at the start of the ready index and reads all of it.
-    const [source] = await rolledBack<{ def: string }>(s, "select pg_get_functiondef('ripresa_v1.claim'::regproc) as def");
-    const mutant = (source?.def ?? '').replace('ripresa_v1.claim(', 'public.claim_walk(').replaceAll('t.queue = p_queue', "t.queue || '' = p_queue");
+    const [source] = await rolledBack<{ def: string }>(s, "select pg_get_functiondef('durabo_v1.claim'::regproc) as def");
+    const mutant = (source?.def ?? '').replace('durabo_v1.claim(', 'public.claim_walk(').replaceAll('t.queue = p_queue', "t.queue || '' = p_queue");
     expect({ renamed: mutant.includes('public.claim_walk('), mutated: mutant.includes("t.queue || '' = p_queue") }).toEqual({
       renamed: true,
       mutated: true,
     });
     await s.query(mutant);
-    const claims = { claim: claimSql('q', CAPS, 1), walk: claimSql('q', CAPS, 1).replace('ripresa_v1.claim(', 'public.claim_walk(') };
+    const claims = { claim: claimSql('q', CAPS, 1), walk: claimSql('q', CAPS, 1).replace('durabo_v1.claim(', 'public.claim_walk(') };
     const warm = await warmClaim(s, 950);
     // A measured claim follows a warm claim, and a call of its own that plans its statements.
     const measure = async (sql: string) => {
@@ -149,7 +149,7 @@ test.describe('the vacuum envelope', () => {
     for (const n of BEHIND) {
       await growBacklog(s, behind, size, n);
       size = n;
-      await s.query('vacuum analyze ripresa.tasks');
+      await s.query('vacuum analyze durabo.tasks');
       await vacuumTasks(s);
       const [head] = await rolledBack<{ task_id: string }>(s, claims.claim);
       const [walked] = await rolledBack<{ task_id: string }>(s, claims.walk);

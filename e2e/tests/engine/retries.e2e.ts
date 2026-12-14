@@ -1,4 +1,4 @@
-// Retries run on the database clock: every wait here is virtual time (ripresa.fake_now).
+// Retries run on the database clock: every wait here is virtual time (durabo.fake_now).
 
 import { expect, test } from '../../fixtures/index.ts';
 import { BOOM, Engine, WORKER_A } from './helpers.ts';
@@ -72,7 +72,7 @@ test.describe('retries', () => {
     const jitters = ['1e-1000', '1e-400', '1e-323', '5e-324', '2.2250738585072014e-308', '1e-7', '0.999999999999999999999999', '1'];
     for (const jitter of jitters) {
       for (let i = 0; i < 10; i++) {
-        await e.query('select ripresa_v1.enqueue($1, $2, $3, $4)', [
+        await e.query('select durabo_v1.enqueue($1, $2, $3, $4)', [
           'q',
           'job',
           JSON.stringify(jitter),
@@ -102,12 +102,12 @@ test.describe('retries', () => {
     // backoff instead, revised OI-14). Tick promotes every retry that wasn't ready at once.
     await e.advance(1000);
     expect((await e.tick()).report.promote).toMatchObject({ promoted: tasks - readyAtOnce, quarantined: 0, errors: 0 });
-    await e.query(`update ripresa.tasks set run_ms = 1000`);
+    await e.query(`update durabo.tasks set run_ms = 1000`);
     expect(await e.claim('q', { limit: 1000, leaseMs: 60_000 })).toHaveLength(tasks);
     await e.advance(1000);
     expect((await e.tick()).report.running).toMatchObject({ deadline_run: tasks, quarantined: 0, errors: 0 });
     const states = await e.query<{ state: string; failures: number; n: string }>(
-      'select state, failures, count(*) as n from ripresa.tasks group by state, failures',
+      'select state, failures, count(*) as n from durabo.tasks group by state, failures',
     );
     expect(states.every((s) => s.failures === 2 && ['scheduled', 'ready'].includes(s.state))).toBe(true);
   });

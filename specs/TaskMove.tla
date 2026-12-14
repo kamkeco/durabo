@@ -7,7 +7,7 @@
 (* One task T with two history rows: h1 fits the final transition's bound  *)
 (* (1 MiB and 500 rows) and h2 doesn't, so the transition leaves it        *)
 (* pending. T's parent waits, or doesn't (chosen at the start): when it    *)
-(* waits, the retention guard on ripresa.tasks would keep T's row.         *)
+(* waits, the retention guard on durabo.tasks would keep T's row.         *)
 (*                                                                         *)
 (* Places: T's row is in the active table or in its finished partition b;  *)
 (* each history row in the live tables or in b. Every action is a          *)

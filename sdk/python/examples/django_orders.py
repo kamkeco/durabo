@@ -2,7 +2,7 @@
 # Django ships no type information: pyright checks this file in basic mode, mypy treats Django as Any.
 """Enqueue a task in the same Django transaction as the application's own rows (E08).
 
-    RIPRESA_DSN=postgresql://... python examples/django_orders.py commit|rollback
+    DURABO_DSN=postgresql://... python examples/django_orders.py commit|rollback
 
 places an order and enqueues the task that charges it inside ``transaction.atomic()``, then commits
 or rolls back (a declined payment, say): after a rollback there is neither the order nor the task.
@@ -25,14 +25,14 @@ from django.conf import settings
 from django.db import connection, transaction
 from psycopg.conninfo import conninfo_to_dict
 
-import ripresa
-import ripresa.adapters.django as ripresa_django
+import durabo
+import durabo.adapters.django as durabo_django
 
 # Django ships no type information: its transaction.atomic, typed for the checkers.
 _atomic = cast("Callable[[], AbstractContextManager[object]]", transaction.atomic)
 
-DSN = os.environ.get("RIPRESA_DSN") or "postgresql://localhost/orders"
-app = ripresa.App(DSN)
+DSN = os.environ.get("DURABO_DSN") or "postgresql://localhost/orders"
+app = durabo.App(DSN)
 
 
 @dataclass
@@ -42,7 +42,7 @@ class Charge:
 
 
 @app.task("charge-order", queue="orders")
-async def charge_order(ctx: ripresa.Context, charge: Charge) -> int:
+async def charge_order(ctx: durabo.Context, charge: Charge) -> int:
     return charge.amount_cents
 
 
@@ -60,11 +60,11 @@ def configure() -> None:
     django.setup()
 
 
-def place_order(order_id: str, amount_cents: int) -> ripresa.SyncTaskRef[int]:
+def place_order(order_id: str, amount_cents: int) -> durabo.SyncTaskRef[int]:
     """The order and its charge task, in the atomic block's transaction."""
     with connection.cursor() as cursor:
         cursor.execute("insert into orders (order_id, amount_cents) values (%s, %s)", [order_id, amount_cents])
-    return charge_order.sync.enqueue(Charge(order_id, amount_cents), conn=ripresa_django.connection())
+    return charge_order.sync.enqueue(Charge(order_id, amount_cents), conn=durabo_django.connection())
 
 
 class Declined(Exception):

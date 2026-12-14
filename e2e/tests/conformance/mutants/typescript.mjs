@@ -1,6 +1,6 @@
 // Mutation controls for the TypeScript runner (mutants.e2e.ts): a Node load hook that patches one
 // file of the SDK, or of the runner, as it is loaded into the runner's own process, never on disk.
-// RIPRESA_CONFORMANCE_MUTANT names the mutation; each replaces an anchor that must be in the file
+// DURABO_CONFORMANCE_MUTANT names the mutation; each replaces an anchor that must be in the file
 // as loaded, and a missing anchor stops the process at once, so a refactor can't quietly disable a
 // control. Each application prints `conformance mutant <mode>: applied to <file>` on stderr, which
 // the control checks before it reads the scenario's verdict.
@@ -9,7 +9,7 @@
 
 import { registerHooks } from 'node:module';
 
-const mode = process.env.RIPRESA_CONFORMANCE_MUTANT;
+const mode = process.env.DURABO_CONFORMANCE_MUTANT;
 
 /** Each mutation: the file it patches (a URL suffix), and the anchors it replaces there. */
 const MUTATIONS = {

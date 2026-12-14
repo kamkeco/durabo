@@ -13,7 +13,7 @@ const at = (first: number, last: number) => ({ status: 'stored', first_position:
 
 async function started(e: Engine, keep?: number): Promise<{ id: string; c: Claimed }> {
   await e.putQueue('q', {});
-  if (keep !== undefined) await e.query("update ripresa.queues set stream_keep = $1 where name = 'q'", [keep]);
+  if (keep !== undefined) await e.query("update durabo.queues set stream_keep = $1 where name = 'q'", [keep]);
   const id = await e.enqueue('q', 'job', {});
   return { id, c: await e.claimOne() };
 }
@@ -138,7 +138,7 @@ test.describe('streams', () => {
     expect(await streamAppend(e, c2, 0, 1, ['r2 a', 'r2 b'])).toEqual(at(2, 3));
     expect(await streamStored(e, id)).toEqual({ chunks: [[1, 'r1 b'], [2, 'r2 a'], [3, 'r2 b']], head: 4 });
     expect((await e.fail(c2, { type: 'Boom', message: 'boom' }, false)).status).toBe('failed');
-    expect((await e.one<{ s: string }>('select ripresa_v1.resume($1) as s', [id])).s).toBe('resumed');
+    expect((await e.one<{ s: string }>('select durabo_v1.resume($1) as s', [id])).s).toBe('resumed');
     const c3 = await e.claimOne();
     // The ring is full: each append keeps the newest three, and positions go on from the head.
     expect(await streamAppend(e, c3, 0, 1, ['x4'])).toEqual(at(4, 4));
@@ -151,7 +151,7 @@ test.describe('streams', () => {
       [9, 2, 3, '7'],
     ]);
     // A ring larger than one append keeps it whole; lowering stream_keep trims on the next append.
-    await e.query("update ripresa.queues set stream_keep = 1 where name = 'q'");
+    await e.query("update durabo.queues set stream_keep = 1 where name = 'q'");
     expect(await streamAppend(e, c3, 2, 1, ['x10'])).toEqual(at(10, 10));
     expect(await streamStored(e, id)).toEqual({ chunks: [[10, 'x10']], head: 11 });
   });
@@ -164,11 +164,11 @@ test.describe('streams', () => {
     }
     // One more: the ring is full at 10,000 and the append pushes out its own one chunk.
     expect(await streamAppend(e, c, 10, 1, [10_000])).toEqual(at(10_000, 10_000));
-    const count = async () => (await e.one<{ n: number }>('select count(*)::int as n from ripresa.stream_chunks where task_id = $1', [id])).n;
+    const count = async () => (await e.one<{ n: number }>('select count(*)::int as n from durabo.stream_chunks where task_id = $1', [id])).n;
     expect(await count()).toBe(10_000);
     expect(Number((await streamRead(e, id, -1, 1))[0]!.first_position)).toBe(1);
 
-    await e.query("update ripresa.queues set stream_keep = 10 where name = 'q'");
+    await e.query("update durabo.queues set stream_keep = 10 where name = 'q'");
     let first = 1;
     let head = 10_001;
     let stored = 10_000;
@@ -237,13 +237,13 @@ test.describe('streams', () => {
     expect(await streamAppend(e, { task_id: other, epoch: 1, lease_token: c.lease_token }, 0, 1, ['x'])).toEqual(lost);
     expect(await streamStored(e, other)).toEqual({ chunks: [], head: null });
     // No checkpoint: an append isn't a durable operation.
-    expect(await e.query('select seq from ripresa.checkpoints where task_id = $1', [id])).toEqual([]);
+    expect(await e.query('select seq from durabo.checkpoints where task_id = $1', [id])).toEqual([]);
   });
 
   test('arguments outside the bounds are refused with 22023 before anything is written', async ({ db }) => {
     const e = await Engine.open(db);
     const { id, c } = await started(e);
-    const sql = 'select * from ripresa_v1.stream_append($1, $2, $3, $4, $5, $6::jsonb)';
+    const sql = 'select * from durabo_v1.stream_append($1, $2, $3, $4, $5, $6::jsonb)';
     const cases: Array<[number, number, string, RegExp]> = [
       [0, 1, '[]', /^chunks: /],
       [0, 1, '{"a": 1}', /^chunks: /],
@@ -266,9 +266,9 @@ test.describe('streams', () => {
     expect(await streamAppend(e, c, 0, 1, ['x'.repeat(65_534)])).toEqual(at(0, 0));
     expect(await streamAppend(e, c, 0, 1, Array.from({ length: 1000 }, (_, i) => i))).toEqual(at(1, 1000));
     for (const [after, limit] of [[-2, 10], [-1, 0], [-1, 1001], [2 ** 53, 10]] as const) {
-      expect((await sqlError(e.query('select * from ripresa_v1.stream_read($1, $2, $3)', [id, after, limit])))?.code, `${after} ${limit}`).toBe('22023');
+      expect((await sqlError(e.query('select * from durabo_v1.stream_read($1, $2, $3)', [id, after, limit])))?.code, `${after} ${limit}`).toBe('22023');
     }
-    expect((await sqlError(e.query('select * from ripresa_v1.stream_read($1)', [null])))?.code).toBe('22023');
+    expect((await sqlError(e.query('select * from durabo_v1.stream_read($1)', [null])))?.code).toBe('22023');
     expect((await streamRead(e, id, -1, 1000)).length).toBe(1000);
     expect((await streamStored(e, id)).head).toBe(1001);
   });
@@ -276,12 +276,12 @@ test.describe('streams', () => {
   test("stream_keep is a queue setting: 10,000 by default, 1 to 1,000,000", async ({ db }) => {
     const e = await Engine.open(db);
     await e.putQueue('q', {});
-    expect((await e.one<{ k: number }>("select stream_keep as k from ripresa.queues where name = 'q'")).k).toBe(10_000);
+    expect((await e.one<{ k: number }>("select stream_keep as k from durabo.queues where name = 'q'")).k).toBe(10_000);
     for (const bad of [0, 1_000_001]) {
-      expect((await sqlError(e.query("update ripresa.queues set stream_keep = $1 where name = 'q'", [bad])))?.code).toBe('23514');
+      expect((await sqlError(e.query("update durabo.queues set stream_keep = $1 where name = 'q'", [bad])))?.code).toBe('23514');
     }
-    await e.query("update ripresa.queues set stream_keep = 1000000 where name = 'q'");
-    await e.query("update ripresa.queues set stream_keep = 1 where name = 'q'");
+    await e.query("update durabo.queues set stream_keep = 1000000 where name = 'q'");
+    await e.query("update durabo.queues set stream_keep = 1 where name = 'q'");
   });
 
   test('four READ COMMITTED appenders against a reconnecting reader and a REPEATABLE READ reader: every chunk once and in order', { timeout: 120_000 }, async ({ db, sessions }) => {
@@ -330,7 +330,7 @@ test.describe('streams', () => {
     // Each append's chunks are contiguous, and carry its call and try.
     expect(results.flat().every((r) => r.status === 'stored' && Number(r.last_position) - Number(r.first_position) === 2)).toBe(true);
     const rows = await e.query<{ position: string; seq: number; try: number; value: string }>(
-      "select position, seq, try, value #>> '{}' as value from ripresa.stream_chunks where task_id = $1 order by position",
+      "select position, seq, try, value #>> '{}' as value from durabo.stream_chunks where task_id = $1 order by position",
       [id],
     );
     expect(rows.length).toBe(total);

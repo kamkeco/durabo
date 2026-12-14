@@ -5,7 +5,7 @@
 // once, written by the attempt whose checkpoint they committed with; each killed attempt's write of
 // its step and its checkpoint of it are both there or both absent; and each task completed exactly
 // once (Python round 13, Part 3 item 3). 200 killed attempts in the default suite, 10,000 with
-// RIPRESA_E2E_HEAVY=1.
+// DURABO_E2E_HEAVY=1.
 //
 // Where each killed attempt was comes from public.tx_trace, which the workload writes on a
 // connection of its own: `start` (inside a step's transaction), `end` (its function returned: the
@@ -17,7 +17,7 @@ import { expect, test } from '../../fixtures/index.ts';
 import type { ManagedProcess } from '../../support/processes.ts';
 import { sleep } from './support.ts';
 
-const HEAVY = process.env.RIPRESA_E2E_HEAVY === '1';
+const HEAVY = process.env.DURABO_E2E_HEAVY === '1';
 const RUNS = HEAVY ? 10_000 : 200;
 const STEPS = 3;
 // Not a test of lease timing: a killed attempt is reaped once its lease runs out, so the lease only
@@ -44,11 +44,11 @@ function killedAttempts(db: TestDb, pids: number[]): Promise<Killed[]> {
        select distinct on (task_id, epoch) task_id, epoch, step, phase
        from public.tx_trace where pid = any($1::int[]) order by task_id, epoch, id desc)
      select l.phase, a.outcome,
-       exists (select 1 from ripresa_test.checkpoints c where c.task_id = l.task_id and c.seq = l.step and c.epoch = l.epoch) as committed,
+       exists (select 1 from durabo_test.checkpoints c where c.task_id = l.task_id and c.seq = l.step and c.epoch = l.epoch) as committed,
        exists (select 1 from public.tx_ledger w where w.task_id = l.task_id and w.n = l.step and w.epoch = l.epoch) as wrote,
-       exists (select 1 from ripresa_test.checkpoints c where c.task_id = l.task_id and c.seq = l.step) as stored,
+       exists (select 1 from durabo_test.checkpoints c where c.task_id = l.task_id and c.seq = l.step) as stored,
        count(*)::int as n
-     from last l left join ripresa_test.attempts a on a.task_id = l.task_id and a.epoch = l.epoch
+     from last l left join durabo_test.attempts a on a.task_id = l.task_id and a.epoch = l.epoch
      where a.outcome is distinct from 'succeeded'
      group by 1, 2, 3, 4, 5 order by 1, 2, 3, 4, 5`,
     [pids],
@@ -72,7 +72,7 @@ test.describe('python sdk: transactional steps under kills', () => {
     const ids: string[] = [];
     const feed = async (n: number) => {
       const items = Array.from({ length: n }, () => ({ queue: 'txcrash', task: 'tx_crash', payload: { steps: STEPS }, options: OPTIONS }));
-      const rows = await db.query<{ task_id: string }>('select task_id from ripresa_v1.enqueue_many($1::jsonb)', [JSON.stringify(items)]);
+      const rows = await db.query<{ task_id: string }>('select task_id from durabo_v1.enqueue_many($1::jsonb)', [JSON.stringify(items)]);
       ids.push(...rows.map((r) => r.task_id));
     };
     let started = 0;
@@ -83,7 +83,7 @@ test.describe('python sdk: transactional steps under kills', () => {
     let counted = 0;
     while (counted < RUNS) {
       await sleep(200 + Math.random() * 500);
-      const waiting = await db.one<{ n: number }>("select count(*)::int as n from ripresa.tasks where state in ('ready', 'scheduled')");
+      const waiting = await db.one<{ n: number }>("select count(*)::int as n from durabo.tasks where state in ('ready', 'scheduled')");
       if (waiting.n < 32) await feed(64);
       const i = Math.floor(Math.random() * workers.length);
       const victim = workers[i] as ManagedProcess;
@@ -94,19 +94,19 @@ test.describe('python sdk: transactional steps under kills', () => {
     }
     // No more kills: every task finishes, its killed attempts reaped and retried.
     await expect
-      .poll(async () => (await db.one<{ n: number }>("select count(*)::int as n from ripresa_test.tasks where state <> 'succeeded'")).n, { timeout: 180_000, interval: 500 })
+      .poll(async () => (await db.one<{ n: number }>("select count(*)::int as n from durabo_test.tasks where state <> 'succeeded'")).n, { timeout: 180_000, interval: 500 })
       .toBe(0);
     const rows = await killedAttempts(db, killed);
     console.log(`transactional steps under kills: ${killed.length} kills, ${ids.length} tasks, killed attempts ${JSON.stringify(rows)}`);
 
     // Exactly once: one row for each step of each task, from the attempt that committed its checkpoint.
-    expect(await db.query("select count(*)::int as n from ripresa_test.tasks where result <> '{\"steps\": [0, 1, 2]}'::jsonb")).toEqual([{ n: 0 }]);
+    expect(await db.query("select count(*)::int as n from durabo_test.tasks where result <> '{\"steps\": [0, 1, 2]}'::jsonb")).toEqual([{ n: 0 }]);
     expect(await db.query('select task_id, n, count(*)::int as copies from public.tx_ledger group by 1, 2 having count(*) <> 1')).toEqual([]);
     expect(await db.one('select count(*)::int as n from public.tx_ledger')).toEqual({ n: ids.length * STEPS });
-    expect(await db.one("select count(*)::int as n from ripresa_test.checkpoints where kind = 'transaction'")).toEqual({ n: ids.length * STEPS });
+    expect(await db.one("select count(*)::int as n from durabo_test.checkpoints where kind = 'transaction'")).toEqual({ n: ids.length * STEPS });
     expect(
       await db.one(
-        `select count(*)::int as n from public.tx_ledger l join ripresa_test.checkpoints c
+        `select count(*)::int as n from public.tx_ledger l join durabo_test.checkpoints c
            on c.task_id = l.task_id and c.seq = l.n and c.kind = 'transaction' and c.name = 'write ' || l.n and c.epoch = l.epoch`,
       ),
     ).toEqual({ n: ids.length * STEPS });
@@ -126,7 +126,7 @@ test.describe('python sdk: transactional steps under kills', () => {
     expect(
       await db.query(
         `select t.id, count(a.*) filter (where a.outcome = 'succeeded')::int as succeeded, max(a.epoch) as last, t.epoch
-           from ripresa_test.tasks t left join ripresa_test.attempts a on a.task_id = t.id
+           from durabo_test.tasks t left join durabo_test.attempts a on a.task_id = t.id
           group by t.id, t.epoch
          having count(a.*) filter (where a.outcome = 'succeeded') <> 1
              or max(a.epoch) filter (where a.outcome = 'succeeded') is distinct from t.epoch`,

@@ -3,7 +3,7 @@
 // is there to take, from the limit and its debts as committed. Under REPEATABLE READ or SERIALIZABLE
 // a transaction reads its snapshot, which can predate a lowering committed since: a free that missed
 // it returned a token instead of paying the new debt, and a take in the same transaction then
-// granted that slot over the limit in force. ripresa.flow_fresh makes both lock the limit's row
+// granted that slot over the limit in force. durabo.flow_fresh makes both lock the limit's row
 // first (without waiting), so a change committed since the snapshot raises 40001, which the caller
 // retries in a new transaction, and one under way leaves the task ready. The claim reads the queue's
 // settings the same way (review A4): a limit set, changed or removed since its snapshot raises 40001.
@@ -59,7 +59,7 @@ const SETTINGS_CHANGES: {
 
 /** How many of the queue's tasks are running. */
 async function runningIn(e: Engine, queue: string): Promise<number> {
-  return (await e.one<{ n: number }>("select count(*)::int as n from ripresa.tasks where queue = $1 and state = 'running'", [queue])).n;
+  return (await e.one<{ n: number }>("select count(*)::int as n from durabo.tasks where queue = $1 and state = 'running'", [queue])).n;
 }
 
 /** A's isolation level, then the administrator's: the administrator lowers after A's snapshot. */
@@ -247,7 +247,7 @@ test.describe('flow decisions and snapshots', () => {
       await admin.query(`begin isolation level ${levelB}`);
       await admin.putQueue(queue, { max_running: 1 });
       // While the lowering runs, a worker's free returns its slot as a token: it can't see the debt.
-      // At READ COMMITTED whatever the database's default (RIPRESA_E2E_ISOLATION): under
+      // At READ COMMITTED whatever the database's default (DURABO_E2E_ISOLATION): under
       // SERIALIZABLE, SSI may abort this free or the lowering instead, which proves nothing here.
       await worker.query('begin isolation level read committed');
       expect(await worker.complete(lease(held[0] as Claimed))).toBe('ok');

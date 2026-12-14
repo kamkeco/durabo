@@ -93,7 +93,7 @@ jobs:
         python: ['3.13']
         # Every other CPython version still supported upstream (https://devguide.python.org/versions/),
         # which sdk/python/pyproject.toml's classifiers list too: the Python SDK's tests, on one
-        # PostgreSQL version. 3.11 is the oldest Ripresa 1.0 supports (3.10's support ended in
+        # PostgreSQL version. 3.11 is the oldest Durabo 1.0 supports (3.10's support ended in
         # October 2026). Every row through 3.15 is required by ci-passed.
         include:
           - { postgres: '17', python: '3.11', suite: tests/sdk-python }
@@ -104,20 +104,20 @@ jobs:
       postgres:
         image: postgres:${{ matrix.postgres }}-alpine
         env:
-          POSTGRES_USER: ripresa
-          POSTGRES_PASSWORD: ripresa
-          POSTGRES_DB: ripresa
+          POSTGRES_USER: durabo
+          POSTGRES_PASSWORD: durabo
+          POSTGRES_DB: durabo
         ports:
           - 5432:5432
         options: >-
           --shm-size 256m
-          --health-cmd "pg_isready -U ripresa -d postgres"
+          --health-cmd "pg_isready -U durabo -d postgres"
           --health-interval 2s
           --health-timeout 5s
           --health-retries 30
     env:
-      # The suite uses this server instead of starting ripresa-dev-pg (see scripts/dev-postgres.sh).
-      RIPRESA_TEST_ADMIN_URL: postgres://ripresa:ripresa@127.0.0.1:5432/postgres
+      # The suite uses this server instead of starting durabo-dev-pg (see scripts/dev-postgres.sh).
+      DURABO_TEST_ADMIN_URL: postgres://durabo:durabo@127.0.0.1:5432/postgres
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -131,7 +131,7 @@ jobs:
           node-version: 24
           cache: npm
           cache-dependency-path: '**/package-lock.json'
-      # The Python SDK's tests start Python workers, on the matrix's CPython (RIPRESA_PYTHON).
+      # The Python SDK's tests start Python workers, on the matrix's CPython (DURABO_PYTHON).
       - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
         if: hashFiles('sdk/python/pyproject.toml') != ''
         with:
@@ -146,14 +146,14 @@ jobs:
         run: |
           if [ ! -x /usr/lib/postgresql/16/bin/initdb ] || [ ! -x /usr/lib/postgresql/16/bin/pg_ctl ]; then
             sudo mkdir -p /etc/postgresql-common/createcluster.d
-            echo 'create_main_cluster = false' | sudo tee /etc/postgresql-common/createcluster.d/ripresa-e2e.conf >/dev/null
+            echo 'create_main_cluster = false' | sudo tee /etc/postgresql-common/createcluster.d/durabo-e2e.conf >/dev/null
             sudo apt-get update -qq
             sudo apt-get install -y -qq --no-install-recommends postgresql-16
           fi
-          echo "RIPRESA_E2E_PG_BIN=/usr/lib/postgresql/16/bin" >> "$GITHUB_ENV"
+          echo "DURABO_E2E_PG_BIN=/usr/lib/postgresql/16/bin" >> "$GITHUB_ENV"
       - name: Run the e2e suite (the Python SDK's tests alone, on another CPython)
         env:
-          RIPRESA_PYTHON: ${{ matrix.python }}
+          DURABO_PYTHON: ${{ matrix.python }}
           SUITE: ${{ matrix.suite }}
         run: scripts/e2e.sh ${SUITE:+"$SUITE"}
       - name: Keep the test output
@@ -181,23 +181,23 @@ jobs:
       postgres:
         image: postgres:17-alpine
         env:
-          POSTGRES_USER: ripresa
-          POSTGRES_PASSWORD: ripresa
-          POSTGRES_DB: ripresa
+          POSTGRES_USER: durabo
+          POSTGRES_PASSWORD: durabo
+          POSTGRES_DB: durabo
         ports:
           - 5432:5432
         options: >-
           --shm-size 256m
-          --health-cmd "pg_isready -U ripresa -d postgres"
+          --health-cmd "pg_isready -U durabo -d postgres"
           --health-interval 2s
           --health-timeout 5s
           --health-retries 30
     env:
       # Admin work and the tests' own connections: PostgreSQL itself.
-      RIPRESA_TEST_ADMIN_URL: postgres://ripresa:ripresa@127.0.0.1:5432/postgres
+      DURABO_TEST_ADMIN_URL: postgres://durabo:durabo@127.0.0.1:5432/postgres
       # db.url, which the SDK workers and other processes under test get: PgBouncer, as the pooled
       # role (pgbouncer-role.sh, below).
-      RIPRESA_TEST_POOLER_URL: postgres://ripresa_pooled:ripresa@127.0.0.1:6432/postgres
+      DURABO_TEST_POOLER_URL: postgres://durabo_pooled:durabo@127.0.0.1:6432/postgres
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -209,9 +209,9 @@ jobs:
       # The role processes connect as: read committed and the timeouts for the scenarios' shortest
       # lease, 3 s (conformance/scenarios), since PgBouncer drops the SDK's startup options.
       - name: Create the pooled role with the session settings
-        run: .github/scripts/pgbouncer-role.sh "$RIPRESA_TEST_ADMIN_URL" ripresa_pooled ripresa 3000
+        run: .github/scripts/pgbouncer-role.sh "$DURABO_TEST_ADMIN_URL" durabo_pooled durabo 3000
       - name: Start PgBouncer in transaction mode
-        run: .github/scripts/start-pgbouncer.sh 5432 ripresa_pooled ripresa
+        run: .github/scripts/start-pgbouncer.sh 5432 durabo_pooled durabo
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 24
@@ -237,19 +237,19 @@ jobs:
       postgres:
         image: postgres:17-alpine
         env:
-          POSTGRES_USER: ripresa
-          POSTGRES_PASSWORD: ripresa
-          POSTGRES_DB: ripresa
+          POSTGRES_USER: durabo
+          POSTGRES_PASSWORD: durabo
+          POSTGRES_DB: durabo
         ports:
           - 5432:5432
         options: >-
           --shm-size 256m
-          --health-cmd "pg_isready -U ripresa -d postgres"
+          --health-cmd "pg_isready -U durabo -d postgres"
           --health-interval 2s
           --health-timeout 5s
           --health-retries 30
     env:
-      RIPRESA_TEST_ADMIN_URL: postgres://ripresa:ripresa@127.0.0.1:5432/postgres
+      DURABO_TEST_ADMIN_URL: postgres://durabo:durabo@127.0.0.1:5432/postgres
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -273,19 +273,19 @@ jobs:
         run: |
           if [ ! -x /usr/lib/postgresql/16/bin/initdb ] || [ ! -x /usr/lib/postgresql/16/bin/pg_ctl ]; then
             sudo mkdir -p /etc/postgresql-common/createcluster.d
-            echo 'create_main_cluster = false' | sudo tee /etc/postgresql-common/createcluster.d/ripresa-e2e.conf >/dev/null
+            echo 'create_main_cluster = false' | sudo tee /etc/postgresql-common/createcluster.d/durabo-e2e.conf >/dev/null
             sudo apt-get update -qq
             sudo apt-get install -y -qq --no-install-recommends postgresql-16
           fi
-          echo "RIPRESA_E2E_PG_BIN=/usr/lib/postgresql/16/bin" >> "$GITHUB_ENV"
+          echo "DURABO_E2E_PG_BIN=/usr/lib/postgresql/16/bin" >> "$GITHUB_ENV"
       - name: Run the CLI's e2e tests against the executable
         env:
-          RIPRESA_CLI_BIN: ${{ github.workspace }}/cli/dist/ripresa
+          DURABO_CLI_BIN: ${{ github.workspace }}/cli/dist/durabo
         run: scripts/e2e.sh --workers 2 tests/cli
       - name: Build the container image and run it
         run: |
-          docker build -f cli/Dockerfile -t ripresa-cli .
-          docker run --rm ripresa-cli version
+          docker build -f cli/Dockerfile -t durabo-cli .
+          docker run --rm durabo-cli version
       - name: Keep the test output
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -297,7 +297,7 @@ jobs:
           retention-days: 7
 
   # E11's CI job (epics/E11-changing-workflow-code.md, Done-when 3): a workload records 10,000
-  # histories, `ripresa export` writes them, and `python -m ripresa replay` passes a compatible change
+  # histories, `durabo export` writes them, and `python -m durabo replay` passes a compatible change
   # and flags a diverging one, with no engine connection (e2e/tests/versioning/replay-ci.e2e.ts; the
   # default suite runs the same with 200 histories).
   replay:
@@ -308,19 +308,19 @@ jobs:
       postgres:
         image: postgres:17-alpine
         env:
-          POSTGRES_USER: ripresa
-          POSTGRES_PASSWORD: ripresa
-          POSTGRES_DB: ripresa
+          POSTGRES_USER: durabo
+          POSTGRES_PASSWORD: durabo
+          POSTGRES_DB: durabo
         ports:
           - 5432:5432
         options: >-
           --shm-size 256m
-          --health-cmd "pg_isready -U ripresa -d postgres"
+          --health-cmd "pg_isready -U durabo -d postgres"
           --health-interval 2s
           --health-timeout 5s
           --health-retries 30
     env:
-      RIPRESA_TEST_ADMIN_URL: postgres://ripresa:ripresa@127.0.0.1:5432/postgres
+      DURABO_TEST_ADMIN_URL: postgres://durabo:durabo@127.0.0.1:5432/postgres
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -339,7 +339,7 @@ jobs:
           python-version: '3.13'
       - name: Record, export and replay 10,000 histories
         env:
-          RIPRESA_E2E_HEAVY: '1'
+          DURABO_E2E_HEAVY: '1'
         run: scripts/e2e.sh --workers 2 tests/versioning/replay-ci.e2e.ts
       - name: Keep the test output
         if: failure()
@@ -371,19 +371,19 @@ jobs:
       postgres:
         image: postgres:${{ matrix.postgres }}-alpine
         env:
-          POSTGRES_USER: ripresa
-          POSTGRES_PASSWORD: ripresa
-          POSTGRES_DB: ripresa
+          POSTGRES_USER: durabo
+          POSTGRES_PASSWORD: durabo
+          POSTGRES_DB: durabo
         ports:
           - 5432:5432
         options: >-
           --shm-size 256m
-          --health-cmd "pg_isready -U ripresa -d postgres"
+          --health-cmd "pg_isready -U durabo -d postgres"
           --health-interval 2s
           --health-timeout 5s
           --health-retries 30
     env:
-      RIPRESA_TEST_ADMIN_URL: postgres://ripresa:ripresa@127.0.0.1:5432/postgres
+      DURABO_TEST_ADMIN_URL: postgres://durabo:durabo@127.0.0.1:5432/postgres
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -403,7 +403,7 @@ jobs:
           python-version: '3.13'
       - name: Upgrade under a mixed fleet (the long run)
         env:
-          RIPRESA_E2E_HEAVY: '1'
+          DURABO_E2E_HEAVY: '1'
         run: scripts/e2e.sh --workers 1 tests/migrations/upgrade.e2e.ts
       - name: Keep the test output
         if: failure()
@@ -429,19 +429,19 @@ jobs:
       postgres:
         image: postgres:17-alpine
         env:
-          POSTGRES_USER: ripresa
-          POSTGRES_PASSWORD: ripresa
-          POSTGRES_DB: ripresa
+          POSTGRES_USER: durabo
+          POSTGRES_PASSWORD: durabo
+          POSTGRES_DB: durabo
         ports:
           - 5432:5432
         options: >-
           --shm-size 256m
-          --health-cmd "pg_isready -U ripresa -d postgres"
+          --health-cmd "pg_isready -U durabo -d postgres"
           --health-interval 2s
           --health-timeout 5s
           --health-retries 30
     env:
-      RIPRESA_TEST_ADMIN_URL: postgres://ripresa:ripresa@127.0.0.1:5432/postgres
+      DURABO_TEST_ADMIN_URL: postgres://durabo:durabo@127.0.0.1:5432/postgres
     steps:
       # The history: the upgrade guide's test (tests/docs/upgrading.e2e.ts) installs the engine of
       # the version ci/upgrade-from names, once it names a commit or tag.
@@ -516,7 +516,7 @@ jobs:
       - name: Check the model
         env:
           # Use the Java set up above rather than pulling a JRE image.
-          RIPRESA_TLC_LOCAL: '1'
+          DURABO_TLC_LOCAL: '1'
           MODULE: ${{ matrix.module }}
         run: scripts/check-tla.sh --module "$MODULE"
 
@@ -534,20 +534,20 @@ jobs:
       postgres:
         image: postgres:17-alpine
         env:
-          POSTGRES_USER: ripresa
-          POSTGRES_PASSWORD: ripresa
-          POSTGRES_DB: ripresa
+          POSTGRES_USER: durabo
+          POSTGRES_PASSWORD: durabo
+          POSTGRES_DB: durabo
         ports:
           - 5432:5432
         options: >-
           --shm-size 256m
-          --health-cmd "pg_isready -U ripresa -d postgres"
+          --health-cmd "pg_isready -U durabo -d postgres"
           --health-interval 2s
           --health-timeout 5s
           --health-retries 30
     env:
-      RIPRESA_BENCH_ADMIN_URL: postgres://ripresa:ripresa@127.0.0.1:5432/postgres
-      RIPRESA_BENCH_ENV: ci
+      DURABO_BENCH_ADMIN_URL: postgres://durabo:durabo@127.0.0.1:5432/postgres
+      DURABO_BENCH_ENV: ci
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

@@ -27,7 +27,7 @@ async function snapshotAt(db: Parameters<typeof Engine.open>[0], level: string):
 }
 
 async function logCount(e: Engine, id: string): Promise<number> {
-  return (await e.one<{ n: number }>('select count(*)::int as n from ripresa.log_entries where task_id = $1', [id])).n;
+  return (await e.one<{ n: number }>('select count(*)::int as n from durabo.log_entries where task_id = $1', [id])).n;
 }
 
 for (const level of LEVELS) {
@@ -64,7 +64,7 @@ for (const level of LEVELS) {
     const a = await snapshotAt(db, level);
     const admin = await Engine.open(db);
     await admin.query('begin isolation level read committed');
-    await admin.query(`select * from ripresa_v1.put_queue('q', '{"max_log_entries": 1}')`);
+    await admin.query(`select * from durabo_v1.put_queue('q', '{"max_log_entries": 1}')`);
     // At READ COMMITTED the append reads the committed bound (10) and doesn't lock the queue's row: the
     // change applies from the next call. A stronger level can't tell whether the change will commit, so
     // it raises 40001 rather than wait on a worker's path.
@@ -85,15 +85,15 @@ for (const level of LEVELS) {
     const id = await e.enqueue('q', 'job', {}, { budgets: [{ scope: 'task', unit: 'tokens', limit: 10 }] });
     const l = await e.claimOne();
     const reserve = (seq: number, amount: number) =>
-      e.one<{ status: string }>('select * from ripresa_v1.budget_reserve($1, $2, $3, $4, $5::jsonb)', [
+      e.one<{ status: string }>('select * from durabo_v1.budget_reserve($1, $2, $3, $4, $5::jsonb)', [
         id, l.epoch, l.lease_token, seq, JSON.stringify({ tokens: amount }),
       ]);
     const settle = (s: Engine, seq: number) =>
-      s.one<{ status: string }>(`select ripresa_v1.budget_settle($1, $2, $3, $4, '{"tokens": 0}') as status`, [
+      s.one<{ status: string }>(`select durabo_v1.budget_settle($1, $2, $3, $4, '{"tokens": 0}') as status`, [
         id, l.epoch, l.lease_token, seq,
       ]);
     const budget = () => e.one<{ spent: number; reserved: number }>(
-      'select spent::int, reserved::int from ripresa.budgets where owner = $1', [id]);
+      'select spent::int, reserved::int from durabo.budgets where owner = $1', [id]);
 
     expect((await reserve(0, 1)).status).toBe('reserved');
     expect((await settle(e, 0)).status).toBe('settled'); // budget_held stays true for the attempt
@@ -125,15 +125,15 @@ for (const level of LEVELS) {
     const id = await e.enqueue('q', 'job', {}, { budgets: [{ scope: 'task', unit: 'tokens', limit: 10 }] });
     const l = await e.claimOne();
     const reserve = (s: Engine) =>
-      s.one<{ status: string }>(`select * from ripresa_v1.budget_reserve($1, $2, $3, 0, '{"tokens": 9}')`, [
+      s.one<{ status: string }>(`select * from durabo_v1.budget_reserve($1, $2, $3, 0, '{"tokens": 9}')`, [
         id, l.epoch, l.lease_token,
       ]);
     const settle = (s: Engine, used: number) =>
-      s.one<{ status: string }>('select ripresa_v1.budget_settle($1, $2, $3, 0, $4::jsonb) as status', [
+      s.one<{ status: string }>('select durabo_v1.budget_settle($1, $2, $3, 0, $4::jsonb) as status', [
         id, l.epoch, l.lease_token, JSON.stringify({ tokens: used }),
       ]);
     const budget = () => e.one<{ spent: number; reserved: number }>(
-      'select spent::int, reserved::int from ripresa.budgets where owner = $1', [id]);
+      'select spent::int, reserved::int from durabo.budgets where owner = $1', [id]);
 
     expect((await reserve(e)).status).toBe('reserved');
     const a = await snapshotAt(db, level);
@@ -172,10 +172,10 @@ test('RFD1: at READ COMMITTED a repeated reservation answers exists and locks no
   const id = await e.enqueue('q', 'job', {}, { budgets: [{ scope: 'task', unit: 'tokens', limit: 10 }] });
   const l = await e.claimOne();
   const reserve = (s: Engine) =>
-    s.one<{ status: string }>(`select * from ripresa_v1.budget_reserve($1, $2, $3, 0, '{"tokens": 9}')`, [id, l.epoch, l.lease_token]);
+    s.one<{ status: string }>(`select * from durabo_v1.budget_reserve($1, $2, $3, 0, '{"tokens": 9}')`, [id, l.epoch, l.lease_token]);
   // The hold row's xmax, read in the repeating transaction: 0 unless a lock (or a delete) marked it.
   const locked = async (s: Engine) =>
-    (await s.one<{ locked: boolean }>("select bool_or(h.xmax::text <> '0') as locked from ripresa.budget_holds as h where h.task_id = $1", [id])).locked;
+    (await s.one<{ locked: boolean }>("select bool_or(h.xmax::text <> '0') as locked from durabo.budget_holds as h where h.task_id = $1", [id])).locked;
   expect((await reserve(e)).status).toBe('reserved');
   for (const level of LEVELS) {
     const a = await snapshotAt(db, level);

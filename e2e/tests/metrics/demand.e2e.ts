@@ -1,5 +1,5 @@
 // The demand read for autoscalers (E18, contract "Observability (E18)", design 2.4 and 2.9's
-// "Waking from zero"): ripresa_v1.demand(p_queue, p_cap) counts the due work no tick has promoted
+// "Waking from zero"): durabo_v1.demand(p_queue, p_cap) counts the due work no tick has promoted
 // yet, says when its capped walks can't exclude any (due_unknown), and gives each field its own time.
 import { expect, test } from '../../fixtures/index.ts';
 import { Engine } from '../engine/helpers.ts';
@@ -17,11 +17,11 @@ interface Demand {
   oldest_ready_age_ms: string;
 }
 
-const demand = (e: Engine, queue: string, cap = 10_000) => e.one<Demand>('select * from ripresa_v1.demand($1, $2)', [queue, cap]);
+const demand = (e: Engine, queue: string, cap = 10_000) => e.one<Demand>('select * from durabo_v1.demand($1, $2)', [queue, cap]);
 /** KEDA's query from the design's example: any ready, running or due task, or due work unknown, wakes a worker. */
 const keda = async (e: Engine, queue: string, cap = 10_000) =>
   Number((await e.one<{ v: string }>(
-    'select ready + running + due + case when due_unknown then 1 else 0 end as v from ripresa_v1.demand($1, $2)', [queue, cap])).v);
+    'select ready + running + due + case when due_unknown then 1 else 0 end as v from durabo_v1.demand($1, $2)', [queue, cap])).v);
 
 test.describe('waking from zero', () => {
   test('a delay, a retry and a sleep whose time has passed are due with no worker and no tick, exactly', async ({ db }) => {
@@ -52,7 +52,7 @@ test.describe('waking from zero', () => {
     const e = await Engine.open(db);
     await e.query(
       `select count(*) from generate_series(1, 100) as g,
-         lateral ripresa_v1.enqueue('first', 'job', jsonb_build_object('g', g), '{"delay_ms": 1000}') as x`,
+         lateral durabo_v1.enqueue('first', 'job', jsonb_build_object('g', g), '{"delay_ms": 1000}') as x`,
     );
     await e.enqueue('last', 'job', {}, { delay_ms: 2_000 });
     await e.enqueue('later', 'job', {}, { delay_ms: 600_000 });
@@ -71,7 +71,7 @@ test.describe('waking from zero', () => {
     const last = await demand(e, 'last', 100);
     expect(last).toMatchObject({ ready: '1', due: '0', due_unknown: false, counts_exact: true });
     // A recent cut: ready and running as of its seal.
-    const pub = await e.one<{ as_of: Date }>('select as_of from ripresa.metric_published order by gen desc limit 1');
+    const pub = await e.one<{ as_of: Date }>('select as_of from durabo.metric_published order by gen desc limit 1');
     expect(last.counts_as_of.getTime()).toBe(pub.as_of.getTime());
     expect(await demand(e, 'first', 100)).toMatchObject({ ready: '100', due: '0', due_unknown: false });
     expect(await demand(e, 'later', 100)).toMatchObject({ due: '0', due_unknown: false });

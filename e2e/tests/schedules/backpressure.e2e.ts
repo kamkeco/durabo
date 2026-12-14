@@ -22,7 +22,7 @@ test('a full queue leaves its schedules due and active while the others fire, an
       end if;
       return new;
     end $$`);
-  await s.e.query('create trigger queue_full before insert on ripresa.tasks for each row execute function public.queue_full()');
+  await s.e.query('create trigger queue_full before insert on durabo.tasks for each row execute function public.queue_full()');
 
   await s.setNow(at(1000));
   const first = await s.tick();
@@ -36,10 +36,10 @@ test('a full queue leaves its schedules due and active while the others fire, an
   expect((await s.tick()).report).toMatchObject({ fired: 3, backpressure: 2, quarantined: 0 });
 
   // Room again: what is due fires, the occurrences that waited included (within grace).
-  await s.e.query('drop trigger queue_full on ripresa.tasks');
+  await s.e.query('drop trigger queue_full on durabo.tasks');
   await s.setNow(at(3000));
   expect((await s.tick()).report).toMatchObject({ fired: 3 + 2 * 3, backpressure: 0 });
   expect(await s.fired('full-a')).toEqual([at(1000), at(2000), at(3000)]);
   expect(await s.fired('ok-c')).toEqual([at(1000), at(2000), at(3000)]);
-  expect(await s.e.query("select count(*)::int as n from ripresa.maintenance_errors")).toEqual([{ n: 0 }]);
+  expect(await s.e.query("select count(*)::int as n from durabo.maintenance_errors")).toEqual([{ n: 0 }]);
 });

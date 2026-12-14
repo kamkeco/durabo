@@ -41,7 +41,7 @@ test.describe('typescript sdk: control flow', () => {
     const keys = (await taskEffects(fx, id)).map((e) => e.detail);
     expect(keys).toEqual([`${id}:0:x`, `${id}:1:x`, `${id}:3:x`]);
     const checkpoints = await db.query<{ seq: number; kind: string; name: string; value: unknown }>(
-      'select seq, kind, name, value from ripresa_v1.checkpoints($1)', [id],
+      'select seq, kind, name, value from durabo_v1.checkpoints($1)', [id],
     );
     expect(checkpoints.map((c) => [c.seq, c.kind, c.name, c.value])).toEqual([
       [0, 'step', 'x', { ok: 1 }],
@@ -66,7 +66,7 @@ test.describe('typescript sdk: control flow', () => {
     expect(keys).toEqual([`${id}:0:x`, `${id}:1:x`, `${id}:3:x#2`]);
     expect(new Set(keys).size).toBe(3);
     const checkpoints = await db.query<{ seq: number; kind: string; name: string; value: unknown }>(
-      'select seq, kind, name, value from ripresa_v1.checkpoints($1)', [id],
+      'select seq, kind, name, value from durabo_v1.checkpoints($1)', [id],
     );
     expect(checkpoints.filter((c) => c.kind === 'step').map((c) => [c.seq, c.name, c.value])).toEqual([
       [0, 'x', { ok: 1 }],
@@ -90,7 +90,7 @@ test.describe('typescript sdk: control flow', () => {
       recorded: { kind: 'step', name: 'a' },
     });
     expect(await attempts(db, id)).toEqual([{ epoch: 1, outcome: 'suspended' }, { epoch: 2, outcome: 'quarantined' }]);
-    await worker.waitForLine(/ERROR ripresa\.worker: task \S+ quarantined: replay diverged at seq 0/);
+    await worker.waitForLine(/ERROR durabo\.worker: task \S+ quarantined: replay diverged at seq 0/);
     expect(worker.output()).not.toContain('RV_SECRET_123'); // the step's value is in the history only
   });
 
@@ -133,7 +133,7 @@ test.describe('typescript sdk: control flow', () => {
     expect(await fxSummary(fx, id)).toEqual({ 'x/done@1': 1, 'seen/done@1': 1, 'seen/done@2': 1, 'y/done@2': 1 });
     const seen = (await taskEffects(fx, id)).filter((e) => e.effect.endsWith('/seen')).map((e) => e.detail);
     expect(seen).toEqual([{ x: 'declined:R01', z }, { x: 'declined:R01', z }]);
-    const values = await db.query<{ seq: number; value: Record<string, unknown> }>('select seq, value from ripresa_v1.checkpoints($1) order by seq', [id]);
+    const values = await db.query<{ seq: number; value: Record<string, unknown> }>('select seq, value from durabo_v1.checkpoints($1) order by seq', [id]);
     expect(values[0]?.value).toMatchObject({
       error: { type: 'PaymentDeclined', class: 'PaymentDeclined', message: 'card declined', properties: [['name', '"PaymentDeclined"'], ['code', '"R01"']] },
     });
@@ -189,7 +189,7 @@ test.describe('typescript sdk: control flow', () => {
 
     expect(await taskRow(db, id)).toMatchObject({ result: 'a failed', failures: 1 });
     expect(await fxSummary(fx, id)).toEqual({ 'a/done@1': 1, 'survived/done@1': 1 }); // replayed, not run again
-    const history = await db.query<{ seq: number; name: string; value: Record<string, unknown> }>('select seq, name, value from ripresa_v1.checkpoints($1) order by seq', [id]);
+    const history = await db.query<{ seq: number; name: string; value: Record<string, unknown> }>('select seq, name, value from durabo_v1.checkpoints($1) order by seq', [id]);
     expect(history.map((c) => [c.seq, c.name, Object.keys(c.value)])).toEqual([[0, 'a', ['error']]]);
     expect(await attempts(db, id)).toEqual([{ epoch: 1, outcome: 'failed' }, { epoch: 2, outcome: 'succeeded' }]);
   });
@@ -206,7 +206,7 @@ test.describe('typescript sdk: control flow', () => {
     await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('succeeded');
     expect(await taskRow(db, id)).toMatchObject({ result: 'a failed', failures: 0 });
     expect(await fxSummary(fx, id)).toEqual({ 'a/done@1': 1, 'survived/done@1': 1 });
-    const history = await db.query<{ seq: number; name: string; value: Record<string, unknown> }>('select seq, name, value from ripresa_v1.checkpoints($1) order by seq', [id]);
+    const history = await db.query<{ seq: number; name: string; value: Record<string, unknown> }>('select seq, name, value from durabo_v1.checkpoints($1) order by seq', [id]);
     expect(history.map((c) => [c.seq, c.name, Object.keys(c.value)])).toEqual([[0, 'a', ['error']]]);
   });
 
@@ -215,7 +215,7 @@ test.describe('typescript sdk: control flow', () => {
     const id = await enqueue(db, 'basic', 'fails', {}, { max_attempts: 2, retry: { kind: 'fixed', delay_ms: 0 } });
     await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('failed');
     expect(await fxSummary(fx, id)).toEqual({ 'fails/done@1': 1, 'fails/done@2': 1 });
-    expect(await db.query('select seq from ripresa_v1.checkpoints($1)', [id])).toEqual([]);
+    expect(await db.query('select seq from durabo_v1.checkpoints($1)', [id])).toEqual([]);
   });
 
   test('steps started together are numbered in call order, and every failure the handler survives replays', { timeout: 60_000 }, async ({ db, fx, typescript }) => {
@@ -227,12 +227,12 @@ test.describe('typescript sdk: control flow', () => {
 
     // A caught failure before Promise.all([first, second]) doesn't let second overtake first.
     expect(await taskRow(db, together)).toMatchObject({ result: [1, 2], error: null });
-    const history = await db.query<{ seq: number; name: string }>('select seq, name from ripresa_v1.checkpoints($1) order by seq', [together]);
+    const history = await db.query<{ seq: number; name: string }>('select seq, name from durabo_v1.checkpoints($1) order by seq', [together]);
     expect(history.map((c) => [c.seq, c.name])).toEqual([[0, 'bad'], [1, 'first'], [2, 'second'], [3, 'sleep']]);
     // Two failures at once are both checkpointed: the replay sees both again, running neither step.
     expect(await taskRow(db, settled)).toMatchObject({ result: ['rejected', 'rejected'], error: null });
     expect(await fxSummary(fx, settled)).toEqual({ 'a/done@1': 1, 'b/done@1': 1 });
-    const values = await db.query<{ seq: number; value: Record<string, unknown> }>('select seq, value from ripresa_v1.checkpoints($1) order by seq', [settled]);
+    const values = await db.query<{ seq: number; value: Record<string, unknown> }>('select seq, value from durabo_v1.checkpoints($1) order by seq', [settled]);
     expect(values.map((c) => Object.keys(c.value))).toEqual([['error'], ['error'], ['ok'], ['wake_at']]);
   });
 
@@ -252,7 +252,7 @@ test.describe('typescript sdk: control flow', () => {
     // went on to sleep), so the failure was checkpointed before the sleep. The replay raised it
     // again from the history: awaited, it was caught; never awaited, it was left unobserved.
     const history = async (id: string): Promise<unknown[]> => (await db.query<{ seq: number; name: string; value: Record<string, unknown> }>(
-      'select seq, name, value from ripresa_v1.checkpoints($1) order by seq', [id],
+      'select seq, name, value from durabo_v1.checkpoints($1) order by seq', [id],
     )).map((c) => [c.seq, c.name, Object.keys(c.value)]);
     for (const id of [awaited, never]) {
       expect(await history(id)).toEqual([[0, 'long', ['error']], [1, 'sleep', ['wake_at']]]);
@@ -270,7 +270,7 @@ test.describe('typescript sdk: control flow', () => {
     // The slow step ignores its signal, and nothing aborted it: the sleep waited for it to finish
     // and be recorded (STATUS, suspending calls drain), so the replay ran neither step again.
     expect(await fxSummary(fx, id)).toEqual({ 'slow/done@1': 1, 'fast/done@1': 1 });
-    const history = await db.query<{ seq: number; name: string; created_at: Date }>('select seq, name, created_at from ripresa_test.checkpoints where task_id = $1 order by seq', [id]);
+    const history = await db.query<{ seq: number; name: string; created_at: Date }>('select seq, name, created_at from durabo_test.checkpoints where task_id = $1 order by seq', [id]);
     expect(history.map((c) => [c.seq, c.name])).toEqual([[0, 'slow'], [1, 'fast'], [2, 'sleep']]);
     expect((history[0]?.created_at as Date).getTime()).toBeLessThanOrEqual((history[2]?.created_at as Date).getTime());
   });
@@ -298,7 +298,7 @@ test.describe('typescript sdk: control flow', () => {
 
     expect(await taskRow(db, id)).toMatchObject({ result: { flaky: 3, timedOut: true }, failures: 0 });
     expect(await fxSummary(fx, id)).toEqual({ 'flaky/done@1': 3, 'hangs/start@1': 2 });
-    expect(worker.output()).toMatch(/WARN ripresa\.worker: task \S+: step "flaky" failed \(attempt 1 of 3\): Error: attempt 1 failed; retrying in 100 ms/);
+    expect(worker.output()).toMatch(/WARN durabo\.worker: task \S+: step "flaky" failed \(attempt 1 of 3\): Error: attempt 1 failed; retrying in 100 ms/);
     expect(worker.output()).toMatch(/step "hangs" failed \(attempt 1 of 2\): StepTimeoutError: step attempt timed out after 300 ms/);
     expect(worker.output()).toMatch(/retrying in 100 ms \{[^\n]*\}\n +at .*tasks\.ts:\d+/); // then the stack's frames
   });
@@ -316,15 +316,15 @@ test.describe('typescript sdk: control flow', () => {
     await typescript.worker(WORKER);
     const id = await enqueue(db, 'flow', 'repeat', { ms: 4000 }); // x, x, sleep 4 s, x
     await expect.poll(async () => (await attempts(db, id))[0]?.outcome, { timeout: 10_000 }).toBe('suspended');
-    const wake = async (): Promise<string> => (await db.one<{ w: string }>("select value->>'wake_at' as w from ripresa_v1.checkpoints($1) where kind = 'sleep'", [id])).w;
+    const wake = async (): Promise<string> => (await db.one<{ w: string }>("select value->>'wake_at' as w from durabo_v1.checkpoints($1) where kind = 'sleep'", [id])).w;
     const wakeAt = await wake();
 
     // An administrator cancels the sleeping task, then resumes it: it runs again at once.
-    expect((await db.one<{ s: string }>('select ripresa_v1.cancel($1) as s', [id])).s).toBe('cancelled');
-    expect((await db.one<{ s: string }>('select ripresa_v1.resume($1) as s', [id])).s).toBe('resumed');
+    expect((await db.one<{ s: string }>('select durabo_v1.cancel($1) as s', [id])).s).toBe('cancelled');
+    expect((await db.one<{ s: string }>('select durabo_v1.resume($1) as s', [id])).s).toBe('resumed');
     await expect.poll(async () => (await attempts(db, id)).map((a) => a.outcome), { timeout: 10_000 }).toEqual(['suspended', 'suspended']);
     // Asleep again until the recorded wake time, not for another 4 s from the replay.
-    const again = await db.one<{ state: string; run_at: Date }>('select state, run_at from ripresa_test.tasks where id = $1', [id]);
+    const again = await db.one<{ state: string; run_at: Date }>('select state, run_at from durabo_test.tasks where id = $1', [id]);
     expect(again.state).toBe('scheduled');
     expect(again.run_at.getTime()).toBe(Date.parse(wakeAt));
     await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('succeeded');
@@ -339,7 +339,7 @@ test.describe('typescript sdk: control flow', () => {
 
   test('sleepUntil wakes at an absolute time on the database clock', { timeout: 60_000 }, async ({ db, fx, typescript }) => {
     await typescript.worker(WORKER);
-    const at = (await db.one<{ at: string }>("select ripresa.iso(clock_timestamp() + interval '2 seconds') as at")).at;
+    const at = (await db.one<{ at: string }>("select durabo.iso(clock_timestamp() + interval '2 seconds') as at")).at;
     const id = await enqueue(db, 'flow', 'until', { at });
     await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('succeeded');
 

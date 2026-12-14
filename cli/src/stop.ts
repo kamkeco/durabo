@@ -76,7 +76,7 @@ export async function stopSessions(dbs: readonly Db[], settings: Settings, start
   // The second connection: same settings, TLS included; never longer than what is left.
   const second = connect(settings, {
     limits: { connectMs: Math.max(1, Math.ceil(left())), statementMs: 0, queryMs: 0, keepAliveMs: 10_000, idleInTransactionMs: 0 },
-    applicationName: 'ripresa-stop',
+    applicationName: 'durabo-stop',
     connectBound: true,
   }).then((db) => ({ db }), (error: unknown) => ({ error }));
   const aux = async (): Promise<Db | string> => {
@@ -132,7 +132,7 @@ export async function stopSessions(dbs: readonly Db[], settings: Settings, start
 /** The message and fix for a stop's report: what was done, and only what was confirmed. */
 export function stopMessage(signal: 'SIGINT' | 'SIGTERM', report: StopReport): { message: string; fix: string } {
   const how = signal === 'SIGINT' ? 'interrupted by SIGINT' : 'stopped by SIGTERM';
-  const rerun = 'run the command again: a stopped `ripresa migrate` resumes where it stopped';
+  const rerun = 'run the command again: a stopped `durabo migrate` resumes where it stopped';
   if (report.sessions.length === 0) return { message: `${how}: no database session was open`, fix: rerun };
   const migration = report.sessions.some((s) => s.migration);
   const pids = (list: readonly SessionStop[]): string => list.map((s) => (s.pid === null ? '?' : String(s.pid))).join(', ');

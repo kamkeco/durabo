@@ -17,17 +17,17 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+import durabo
 import psycopg
-import ripresa
+from durabo import Context, SyncContext
 from pydantic import BaseModel
-from ripresa import Context, SyncContext
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "support"))
 import fx as ledger
 
-app = ripresa.App()
+app = durabo.App()
 
-FX_URL = os.environ.get("FX_URL") or os.environ["RIPRESA_DSN"]
+FX_URL = os.environ.get("FX_URL") or os.environ["DURABO_DSN"]
 _fx_lock = threading.Lock()
 
 
@@ -171,11 +171,11 @@ async def retrying(ctx: Context, p: dict[str, Any]) -> dict[str, Any]:
         await asyncio.sleep(5)
         return 0
 
-    got = await ctx.step("flaky", flaky, max_attempts=3, retry=ripresa.RetryPolicy.fixed(0.1))
+    got = await ctx.step("flaky", flaky, max_attempts=3, retry=durabo.RetryPolicy.fixed(0.1))
     try:
-        await ctx.step("hangs", hangs, max_attempts=2, retry=ripresa.RetryPolicy.fixed(0), timeout=0.3)
+        await ctx.step("hangs", hangs, max_attempts=2, retry=durabo.RetryPolicy.fixed(0), timeout=0.3)
         timed_out = False
-    except ripresa.StepTimeout:
+    except durabo.StepTimeout:
         timed_out = True
     return {"flaky": got, "timed_out": timed_out}
 
@@ -262,7 +262,7 @@ async def caught_local(ctx: Context, p: dict[str, Any]) -> str:
     try:
         await ctx.step("fails", fails)
         caught = "nothing"
-    except ripresa.StepError as exc:
+    except durabo.StepError as exc:
         caught = f"StepError({exc.type_name}, {exc.message}) at epoch {ctx.epoch}"
     except LocalError:
         caught = f"LocalError at epoch {ctx.epoch}"
@@ -518,7 +518,7 @@ async def bad_error(ctx: Context, p: dict[str, Any]) -> None:
     messages = {"nul": "nul\0error", "surrogate": "lone \ud800 surrogate", "emoji": "😀" * 40_000}
     if p.get("retryable"):
         raise CardDeclined(messages[p["kind"]])
-    raise ripresa.NonRetryable(messages[p["kind"]])
+    raise durabo.NonRetryable(messages[p["kind"]])
 
 
 class CardDeclined(Exception):
@@ -538,9 +538,9 @@ async def receipt_in(ctx: Context, receipt: Receipt) -> int:
     return receipt.total
 
 
-@app.task("fails", queue="basic", max_attempts=2, retry=ripresa.RetryPolicy.fixed(0))
+@app.task("fails", queue="basic", max_attempts=2, retry=durabo.RetryPolicy.fixed(0))
 async def fails(ctx: Context, p: dict[str, Any]) -> None:
     fx(ctx, "fails", "done")
     if p.get("non_retryable"):
-        raise ripresa.NonRetryable("this payload can never work")
+        raise durabo.NonRetryable("this payload can never work")
     raise RuntimeError("boom")

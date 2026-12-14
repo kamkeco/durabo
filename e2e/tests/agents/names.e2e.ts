@@ -127,16 +127,16 @@ test.describe('the names vectors', () => {
       const receive = (seq: number) => e.one<{ status: string }>(RECEIVE_SQL, [c.task_id, c.epoch, c.lease_token, seq, name, name, 0]);
       expect((await receive(2)).status, id).toBe('resolved');
       expect((await receive(2)).status, id).toBe('exists');
-      const rows = await e.query<{ name: string; hex: string }>("select name, encode(convert_to(name, 'UTF8'), 'hex') as hex from ripresa.checkpoints where task_id = $1 order by seq", [task]);
+      const rows = await e.query<{ name: string; hex: string }>("select name, encode(convert_to(name, 'UTF8'), 'hex') as hex from durabo.checkpoints where task_id = $1 order by seq", [task]);
       const hex = Buffer.from(name, 'utf8').toString('hex');
       expect(rows, id).toEqual([{ name, hex }, { name, hex }, { name, hex }]);
-      expect(await e.query<{ log: string }>('select log from ripresa.logs where task_id = $1', [task]), id).toEqual([{ log: name }]);
+      expect(await e.query<{ log: string }>('select log from durabo.logs where task_id = $1', [task]), id).toEqual([{ log: name }]);
       // As a topic: a message keeps it byte for byte, except the reserved prefix, which send refuses.
-      if (name.startsWith('ripresa:')) {
+      if (name.startsWith('durabo:')) {
         expect((await sqlError(send(e, task, name, 1)))?.code, id).toBe('22023');
       } else {
         expect((await send(e, task, name, 1)).status, id).toBe('queued');
-        expect(await e.query('select topic from ripresa.messages where task_id = $1', [task]), id).toEqual([{ topic: name }]);
+        expect(await e.query('select topic from durabo.messages where task_id = $1', [task]), id).toEqual([{ topic: name }]);
       }
       expect(await e.complete(c)).toBe('ok');
     }

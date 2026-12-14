@@ -16,26 +16,26 @@ import json
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+import durabo
 import psycopg
-import ripresa
-from ripresa import testing
-from ripresa._clock import sync_fake_now
+from durabo import testing
+from durabo._clock import sync_fake_now
 
 START = datetime.now(UTC).replace(microsecond=0)
 clock = testing.VirtualClock(START)
-app = ripresa.App()
+app = durabo.App()
 testing.install_clock(app, clock)
 entered, release = asyncio.Event(), asyncio.Event()
 aborted: list[int] = []
 
 LEASE = (
-    "select t.state, t.epoch, l.expires_at > ripresa.now(), extract(epoch from l.expires_at - ripresa.now())::float8"
-    " from ripresa_test.tasks t left join ripresa.leases l on l.task_id = t.id where t.id = %s"
+    "select t.state, t.epoch, l.expires_at > durabo.now(), extract(epoch from l.expires_at - durabo.now())::float8"
+    " from durabo_test.tasks t left join durabo.leases l on l.task_id = t.id where t.id = %s"
 )
 
 
 @app.task("jump", queue="jump")
-async def jump(ctx: ripresa.Context, p: dict[str, Any]) -> str:
+async def jump(ctx: durabo.Context, p: dict[str, Any]) -> str:
     entered.set()
     try:
         await release.wait()

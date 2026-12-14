@@ -33,15 +33,15 @@ from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+import durabo
 import psycopg
-import ripresa
-from ripresa._profile import MAX_JSON_BYTES, debug_values
+from durabo._profile import MAX_JSON_BYTES, debug_values
 
 from tasks import Order, add_async, add_sync, app, fails, typed, until, when
 
 
 async def tx() -> dict[str, Any]:
-    dsn = os.environ["RIPRESA_DSN"]
+    dsn = os.environ["DURABO_DSN"]
     out: dict[str, Any] = {}
     async with await psycopg.AsyncConnection.connect(dsn) as conn:
         ref = await add_async.enqueue({"a": 1, "b": 1}, conn=conn)
@@ -65,7 +65,7 @@ async def tx() -> dict[str, Any]:
 async def profile() -> dict[str, Any]:
     """Every case must fail with ValueProfileError before any connection is attempted: the app
     points at a port where nothing listens."""
-    offline = ripresa.App("postgresql://nobody@127.0.0.1:1/none?connect_timeout=2")
+    offline = durabo.App("postgresql://nobody@127.0.0.1:1/none?connect_timeout=2")
     task = offline.task("probe", queue="probe")(add_async.fn)
     nested: Any = 1
     for _ in range(70):
@@ -82,7 +82,7 @@ async def profile() -> dict[str, Any]:
         "delay": lambda: task.enqueue({"a": 1}, delay=-1),
         "run_at": lambda: task.enqueue({"a": 1}, run_at=datetime(2030, 1, 1)),
         "headers": lambda: task.enqueue({"a": 1}, headers={"k": 1}),
-        "retry": lambda: task.enqueue({"a": 1}, retry=ripresa.RetryPolicy.fixed(timedelta(days=8))),
+        "retry": lambda: task.enqueue({"a": 1}, retry=durabo.RetryPolicy.fixed(timedelta(days=8))),
         "nul": lambda: task.enqueue({"a": "x\0y"}),
         "nul_key": lambda: task.enqueue({"a\0": 1}),
         "surrogate": lambda: task.enqueue({"a": "\ud800"}),
@@ -104,9 +104,9 @@ async def profile() -> dict[str, Any]:
         ),
         "unknown_option": lambda: task.enqueue({"a": 1}, max_attemps=3),  # type: ignore[call-arg]
         "retry_not_a_policy": lambda: task.enqueue({"a": 1}, retry={"kind": "none"}),  # type: ignore[typeddict-item]
-        "retry_kind": lambda: task.enqueue({"a": 1}, retry=ripresa.RetryPolicy(kind="later")),  # type: ignore[arg-type]
-        "retry_factor": lambda: task.enqueue({"a": 1}, retry=ripresa.RetryPolicy.exponential(factor="2")),  # type: ignore[arg-type]
-        "retry_seconds": lambda: task.enqueue({"a": 1}, retry=ripresa.RetryPolicy.fixed("1")),  # type: ignore[arg-type]
+        "retry_kind": lambda: task.enqueue({"a": 1}, retry=durabo.RetryPolicy(kind="later")),  # type: ignore[arg-type]
+        "retry_factor": lambda: task.enqueue({"a": 1}, retry=durabo.RetryPolicy.exponential(factor="2")),  # type: ignore[arg-type]
+        "retry_seconds": lambda: task.enqueue({"a": 1}, retry=durabo.RetryPolicy.fixed("1")),  # type: ignore[arg-type]
         "headers_not_a_mapping": lambda: task.enqueue({"a": 1}, headers=["k"]),  # type: ignore[typeddict-item]
         "enqueue_many_item": lambda: offline.enqueue_many([{"a": 1}]),  # type: ignore[list-item]
         "enqueue_many_item_sync": lambda: _sync(lambda: offline.sync.enqueue_many([{"a": 1}])),  # type: ignore[list-item]
@@ -116,21 +116,19 @@ async def profile() -> dict[str, Any]:
         "result_timeout": lambda: offline.result(uuid.uuid4(), timeout=-1),
         "result_timeout_sync": lambda: _sync(lambda: offline.sync.result(uuid.uuid4(), timeout=math.nan)),
         # The deadlines option (contract section 5), validated as the engine validates it.
-        "deadline_negative": lambda: task.enqueue({"a": 1}, deadlines=ripresa.Deadlines(start=-1)),
-        "deadline_nan": lambda: task.enqueue({"a": 1}, deadlines=ripresa.Deadlines(run=math.nan)),
-        "deadline_text": lambda: task.enqueue({"a": 1}, deadlines=ripresa.Deadlines(total="1")),  # type: ignore[arg-type]
-        "deadline_century": lambda: task.enqueue(
-            {"a": 1}, deadlines=ripresa.Deadlines(progress=timedelta(days=36_501))
-        ),
+        "deadline_negative": lambda: task.enqueue({"a": 1}, deadlines=durabo.Deadlines(start=-1)),
+        "deadline_nan": lambda: task.enqueue({"a": 1}, deadlines=durabo.Deadlines(run=math.nan)),
+        "deadline_text": lambda: task.enqueue({"a": 1}, deadlines=durabo.Deadlines(total="1")),  # type: ignore[arg-type]
+        "deadline_century": lambda: task.enqueue({"a": 1}, deadlines=durabo.Deadlines(progress=timedelta(days=36_501))),
         "deadlines_mapping": lambda: task.enqueue({"a": 1}, deadlines={"start_ms": 1}),  # type: ignore[typeddict-item]
-        "deadline_sync": lambda: _sync(lambda: task.sync.enqueue({"a": 1}, deadlines=ripresa.Deadlines(start=-1))),
+        "deadline_sync": lambda: _sync(lambda: task.sync.enqueue({"a": 1}, deadlines=durabo.Deadlines(start=-1))),
     }
     out: dict[str, Any] = {}
     for name, make in cases.items():
         try:
             await asyncio.wait_for(make(), 5)
             out[name] = {"error": None}
-        except ripresa.ValueProfileError as exc:
+        except durabo.ValueProfileError as exc:
             out[name] = {"error": "ValueProfileError", "field": exc.field}
         except BaseException as exc:  # noqa: BLE001 - reported to the test
             out[name] = {"error": type(exc).__name__, "message": str(exc)[:200]}
@@ -143,7 +141,7 @@ async def _sync(call: Callable[[], Any]) -> Any:
 
 
 def _refusal(state: str, exc: BaseException | None) -> Any:
-    if isinstance(exc, ripresa.ValueProfileError):
+    if isinstance(exc, durabo.ValueProfileError):
         return {"field": exc.field, "sqlstate": str(exc).endswith(f"(SQLSTATE {state})")}
     return None if exc is None else type(exc).__name__
 
@@ -176,7 +174,7 @@ async def refused_by_trigger(dsn: str, out: dict[str, Any]) -> None:
                 f" raise exception using errcode = '{state}', message = 'injected refusal'; end $$"
             )
             await admin.execute(
-                "create or replace trigger refuse before insert on ripresa.tasks execute function public.refuse()"
+                "create or replace trigger refuse before insert on durabo.tasks execute function public.refuse()"
             )
             out[f"{state}/trigger/pool"] = await _refused(state, add_async.enqueue(payload, queue="nobody"))
             async with await psycopg.AsyncConnection.connect(dsn) as conn:
@@ -186,21 +184,21 @@ async def refused_by_trigger(dsn: str, out: dict[str, Any]) -> None:
             with psycopg.connect(dsn) as sconn:
                 sync_caller = functools.partial(add_sync.sync.enqueue, payload, queue="nobody", conn=sconn)
                 out[f"{state}/trigger/sync-caller"] = _refused_sync(state, sync_caller)
-        await admin.execute("drop trigger refuse on ripresa.tasks")
+        await admin.execute("drop trigger refuse on durabo.tasks")
 
 
 async def mapping() -> dict[str, Any]:
     """What the engine and PostgreSQL refuse, sent past the SDK's own checks (as a value the SDK
     misjudged would be): ValueProfileError on the SDK's pool and on the caller's connection. Then
     a timestamp with an offset in seconds, sent in UTC, and injected serialization failures."""
-    dsn = os.environ["RIPRESA_DSN"]
+    dsn = os.environ["DURABO_DSN"]
     refused = {
-        "22P05": ("select * from ripresa_v1.enqueue('basic', 'add_async', %s::jsonb, null)", ('{"a": "x\\u0000y"}',)),
+        "22P05": ("select * from durabo_v1.enqueue('basic', 'add_async', %s::jsonb, null)", ('{"a": "x\\u0000y"}',)),
         "22023": (
-            "select * from ripresa_v1.enqueue('basic', 'add_async', %s::jsonb, null)",
+            "select * from durabo_v1.enqueue('basic', 'add_async', %s::jsonb, null)",
             (json.dumps([1e-300] * 4000),),
         ),
-        "22P02": ("select * from ripresa_v1.task(%s::uuid)", ("not-a-uuid",)),
+        "22P02": ("select * from durabo_v1.task(%s::uuid)", ("not-a-uuid",)),
         "22021": ("select convert_from(%s::bytea, 'UTF8')", (b"\xff",)),
         "22003": ("select %s::int", ("99999999999",)),
         "22007": ("select %s::timestamptz", ("not a time",)),
@@ -213,7 +211,7 @@ async def mapping() -> dict[str, Any]:
                 try:
                     await app._rows(sql, params, on)
                     out[f"{state}/{where}"] = None
-                except ripresa.ValueProfileError as exc:
+                except durabo.ValueProfileError as exc:
                     out[f"{state}/{where}"] = {"field": exc.field, "sqlstate": str(exc).endswith(f"(SQLSTATE {state})")}
                 if on is not None:
                     await conn.rollback()
@@ -223,7 +221,7 @@ async def mapping() -> dict[str, Any]:
     fits = await add_async.enqueue([-0.0] * (MAX_JSON_BYTES // 5), queue="nobody")  # type: ignore[arg-type]
     async with await psycopg.AsyncConnection.connect(dsn) as conn:
         cur = await conn.execute(
-            "select octet_length(payload::text) from ripresa_test.tasks where id = %s", (fits.task_id,)
+            "select octet_length(payload::text) from durabo_test.tasks where id = %s", (fits.task_id,)
         )
         out["minus_zeros"] = {"bytes": (await cur.fetchone() or [None])[0], "limit": MAX_JSON_BYTES}
     seconds = timezone(timedelta(hours=1, seconds=30))
@@ -239,7 +237,7 @@ async def mapping() -> dict[str, Any]:
             " raise exception using errcode = '40001', message = 'injected serialization failure'; end if;"
             " return new; end $$"
         )
-        await admin.execute("create trigger flaky before insert on ripresa.tasks execute function public.flaky()")
+        await admin.execute("create trigger flaky before insert on durabo.tasks execute function public.flaky()")
         ref = await add_async.enqueue({"a": 2, "b": 2}, queue="nobody")
         out["retried"] = await (await admin.execute("select last_value from public.flaky_seq")).fetchone()
         await admin.execute("alter sequence public.flaky_seq restart")
@@ -249,7 +247,7 @@ async def mapping() -> dict[str, Any]:
                 out["caller"] = None
             except psycopg.errors.SerializationFailure:
                 out["caller"] = "SerializationFailure"
-        await admin.execute("drop trigger flaky on ripresa.tasks")
+        await admin.execute("drop trigger flaky on durabo.tasks")
     await app.close()
     return out
 
@@ -271,12 +269,12 @@ async def decoding(debug: bool = False) -> dict[str, Any]:
     enqueue with a trigger refusing the row the way PostgreSQL would. Each ValueProfileError is
     logged with its traceback as an application would; everything logs at DEBUG. ``debug`` sets
     debug_values: PostgreSQL's messages then."""
-    dsn = os.environ["RIPRESA_DSN"]
+    dsn = os.environ["DURABO_DSN"]
     logging.basicConfig(level=logging.DEBUG, format="%(levelname)s %(name)s: %(message)s")
     debug_values.set(debug)
     out: dict[str, Any] = {}
 
-    def note(case: str, exc: ripresa.ValueProfileError, quoted: bool | None = None) -> None:
+    def note(case: str, exc: durabo.ValueProfileError, quoted: bool | None = None) -> None:
         logging.getLogger("app").error("%s: refused", case, exc_info=exc)
         context = exc.__context__
         out[case] = {"field": exc.field, "message": str(exc), "context": type(context).__name__ if context else None}
@@ -293,14 +291,14 @@ async def decoding(debug: bool = False) -> dict[str, Any]:
             await conn.rollback()
             try:
                 await app._rows(sql, params, conn)
-            except ripresa.ValueProfileError as exc:
+            except durabo.ValueProfileError as exc:
                 note(f"{state}/async", exc, quoted)
             await conn.rollback()
     with psycopg.connect(dsn) as sconn:
         for state, (sql, params) in _DECODING.items():
             try:
                 app.sync._rows(sql, params, sconn)
-            except ripresa.ValueProfileError as exc:
+            except durabo.ValueProfileError as exc:
                 note(f"{state}/sync", exc)
             sconn.rollback()
     async with await psycopg.AsyncConnection.connect(dsn, autocommit=True) as admin:
@@ -309,21 +307,21 @@ async def decoding(debug: bool = False) -> dict[str, Any]:
             " using errcode = '22P02', message = 'invalid input syntax for type uuid: \"RV_SECRET_ROW\"'; end $$"
         )
         await admin.execute(
-            "create trigger refuse_quoting before insert on ripresa.tasks execute function public.refuse_quoting()"
+            "create trigger refuse_quoting before insert on durabo.tasks execute function public.refuse_quoting()"
         )
         try:
             async with await psycopg.AsyncConnection.connect(dsn) as conn:
                 try:
                     await add_async.enqueue({"a": 1, "b": 1}, queue="nobody", conn=conn)
-                except ripresa.ValueProfileError as exc:
+                except durabo.ValueProfileError as exc:
                     note("trigger/async", exc)
             with psycopg.connect(dsn) as sconn:
                 try:
                     add_sync.sync.enqueue({"a": 1, "b": 1}, queue="nobody", conn=sconn)
-                except ripresa.ValueProfileError as exc:
+                except durabo.ValueProfileError as exc:
                     note("trigger/sync", exc)
         finally:
-            await admin.execute("drop trigger refuse_quoting on ripresa.tasks")
+            await admin.execute("drop trigger refuse_quoting on durabo.tasks")
             await admin.execute("drop function public.refuse_quoting()")
     await app.close()
     return out
@@ -378,17 +376,17 @@ async def versions() -> dict[str, Any]:
 async def deadlines() -> dict[str, Any]:
     """The deadlines enqueue option (contract section 5), on a queue no worker serves: through
     enqueue, enqueue_many and the sync facade, and a task without it. The test reads the rows."""
-    every = ripresa.Deadlines(start=1.5, run=2.0005, total=timedelta(minutes=1), progress=0.25)
+    every = durabo.Deadlines(start=1.5, run=2.0005, total=timedelta(minutes=1), progress=0.25)
     out: dict[str, Any] = {}
     out["every"] = str((await add_async.enqueue({"a": 1, "b": 1}, queue="deadlines_nobody", deadlines=every)).task_id)
     many = await app.enqueue_many(
-        [add_async.item({"a": 2, "b": 2}, queue="deadlines_nobody", deadlines=ripresa.Deadlines(total=10))]
+        [add_async.item({"a": 2, "b": 2}, queue="deadlines_nobody", deadlines=durabo.Deadlines(total=10))]
     )
     out["total"] = str(many[0].task_id)
-    start = ripresa.Deadlines(start=timedelta(seconds=3))
+    start = durabo.Deadlines(start=timedelta(seconds=3))
     out["start_sync"] = str(add_sync.sync.enqueue({"a": 3, "b": 3}, queue="deadlines_nobody", deadlines=start).task_id)
     out["none"] = str(
-        (await add_async.enqueue({"a": 4, "b": 4}, queue="deadlines_nobody", deadlines=ripresa.Deadlines())).task_id
+        (await add_async.enqueue({"a": 4, "b": 4}, queue="deadlines_nobody", deadlines=durabo.Deadlines())).task_id
     )
     await app.close()
     app.sync.close()
@@ -407,12 +405,12 @@ async def api() -> dict[str, Any]:
     out["typed"] = {"class": type(receipt).__name__, "total": receipt.total, "lines": receipt.lines}
     try:
         await (await fails.enqueue({"non_retryable": True})).result(timeout=15)
-    except ripresa.TaskFailed as exc:
+    except durabo.TaskFailed as exc:
         out["failed"] = {"type": exc.error.get("type"), "message": exc.error.get("message")}
     parked = await add_async.enqueue({"a": 0, "b": 0}, queue="nobody")
     try:
         await parked.result(timeout=0.5)
-    except ripresa.ResultTimeout:
+    except durabo.ResultTimeout:
         out["timeout"] = True
     out["cancel"] = await parked.cancel()
     info = await parked.info()
@@ -423,7 +421,7 @@ async def api() -> dict[str, Any]:
     )
     try:
         await parked.result(timeout=5)
-    except ripresa.TaskCancelled:
+    except durabo.TaskCancelled:
         out["result_after_cancel"] = "TaskCancelled"
     await app.close()
     app.sync.close()
@@ -432,11 +430,11 @@ async def api() -> dict[str, Any]:
 
 def migrate(dsn: str) -> int:
     try:
-        installed = ripresa.App(dsn).sync.migrate().installed
-    except ripresa.ProtocolMismatch as exc:
+        installed = durabo.App(dsn).sync.migrate().installed
+    except durabo.ProtocolMismatch as exc:
         print(json.dumps({"error": "ProtocolMismatch", "message": str(exc)}))
         return 3
-    except ripresa.RipresaError as exc:
+    except durabo.DuraboError as exc:
         print(json.dumps({"error": type(exc).__name__, "message": str(exc)}))
         return 4
     print(json.dumps({"installed": installed}))
@@ -447,7 +445,7 @@ def migrate_retry(dsn: str, mode: str) -> int:
     """migrate() on a copy of the engine's files with a first file that raises 40001 twice, counted
     by a sequence outside the transaction, then a second one whose error carries a DETAIL: the whole
     migration runs again until it installs; then an error names the file, without the DETAIL."""
-    source = Path(__file__).resolve().parents[3] / "sql" / "ripresa"
+    source = Path(__file__).resolve().parents[3] / "sql" / "durabo"
     with tempfile.TemporaryDirectory() as tmp:
         for path in source.glob("*.sql"):
             shutil.copy(path, tmp)
@@ -458,11 +456,11 @@ def migrate_retry(dsn: str, mode: str) -> int:
         )
         with psycopg.connect(dsn, autocommit=True) as admin:
             admin.execute("create sequence public.migrate_probe")
-        app = ripresa.App(dsn, sql_dir=tmp)
+        app = durabo.App(dsn, sql_dir=tmp)
         installed = (asyncio.run(app.migrate()) if mode == "async" else app.sync.migrate()).installed
         with psycopg.connect(dsn, autocommit=True) as admin:
             row = admin.execute("select last_value from public.migrate_probe").fetchone()
-            admin.execute("drop schema ripresa cascade; drop schema ripresa_v1 cascade")
+            admin.execute("drop schema durabo cascade; drop schema durabo_v1 cascade")
         Path(tmp, "000_retry_probe.sql").write_text(
             "do $$ begin raise exception using errcode = 'P0001', message = 'injected failure',"
             " detail = 'RV_SECRET_DETAIL', hint = 'RV_SECRET_HINT'; end $$;\n",
@@ -471,7 +469,7 @@ def migrate_retry(dsn: str, mode: str) -> int:
         try:
             asyncio.run(app.migrate()) if mode == "async" else app.sync.migrate()
             failed: Any = None
-        except ripresa.RipresaError as exc:
+        except durabo.DuraboError as exc:
             failed = {"type": type(exc).__name__, "message": str(exc), "cause": repr(exc.__cause__)}
     print(json.dumps({"installed": installed, "attempts": row[0] if row else None, "failed": failed}))
     return 0
@@ -496,7 +494,7 @@ async def refused_protocol() -> dict[str, Any]:
         out["sync"] = "enqueued"
     except Exception as exc:  # noqa: BLE001 - reported to the test
         out["sync"] = name(exc)
-    async with await psycopg.AsyncConnection.connect(os.environ["RIPRESA_DSN"]) as conn:
+    async with await psycopg.AsyncConnection.connect(os.environ["DURABO_DSN"]) as conn:
         try:
             await add_async.enqueue({"a": 1, "b": 2}, conn=conn)
             out["caller"] = "enqueued"
@@ -514,7 +512,7 @@ async def refused_protocol() -> dict[str, Any]:
     return out
 
 
-def _send_result(sent: ripresa.SendResult) -> dict[str, Any]:
+def _send_result(sent: durabo.SendResult) -> dict[str, Any]:
     return {"task_id": None if sent.task_id is None else str(sent.task_id), "delivery": sent.delivery}
 
 
@@ -525,7 +523,7 @@ def _send_error(exc: Exception) -> dict[str, Any]:
 async def send(task: str, topic: str, payloads: list[str]) -> dict[str, Any]:
     """E06's producer send (rule 12): inside the caller's transaction, rolled back (the message is
     unsent), then each payload for real, the first with the async API, the others with app.sync."""
-    async with await psycopg.AsyncConnection.connect(os.environ["RIPRESA_DSN"]) as conn:
+    async with await psycopg.AsyncConnection.connect(os.environ["DURABO_DSN"]) as conn:
         rolled_back = _send_result(await app.send(task, topic, json.loads(payloads[0]), conn=conn))
         await conn.rollback()
     results: list[dict[str, Any]] = []
@@ -536,7 +534,7 @@ async def send(task: str, topic: str, payloads: list[str]) -> dict[str, Any]:
             else:
                 sent = await asyncio.to_thread(app.sync.send, task, topic, json.loads(payload))
             results.append(_send_result(sent))
-        except ripresa.RipresaError as exc:
+        except durabo.DuraboError as exc:
             results.append(_send_error(exc))
     await app.close()
     if len(payloads) > 1:

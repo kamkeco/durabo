@@ -1,4 +1,4 @@
-// ripresa_v1.explain(task) (E18 round 2, contract "Observability (E18)", design 2.5): one verdict on
+// durabo_v1.explain(task) (E18 round 2, contract "Observability (E18)", design 2.5): one verdict on
 // why a task is where it is and what happens next, chosen from the task's row and its current
 // attempt in the order the engine acts (what tick or the next claim does first, then entered_by,
 // then whether anything can take it now), never from a surviving checkpoint. One test per reason,
@@ -32,12 +32,12 @@ const HOUR = 3_600_000;
 const LEASE = 10_000;
 
 async function explain(e: Engine, id: string): Promise<Verdict> {
-  return (await e.one<{ v: Verdict }>('select ripresa_v1.explain($1) as v', [id])).v;
+  return (await e.one<{ v: Verdict }>('select durabo_v1.explain($1) as v', [id])).v;
 }
 
 /** Registers a live worker of `queues` serving `caps`. */
 async function register(e: Engine, id: string, caps: unknown = CAPS, queues = ['q']): Promise<void> {
-  await e.query('select ripresa_v1.register_worker($1, $2)', [id, JSON.stringify({ queues, capabilities: caps, sdk: 'test-sdk', host: 'host-1' })]);
+  await e.query('select durabo_v1.register_worker($1, $2)', [id, JSON.stringify({ queues, capabilities: caps, sdk: 'test-sdk', host: 'host-1' })]);
 }
 
 /** The lease runs out and tick reaps it. */
@@ -47,7 +47,7 @@ async function lose(e: Engine): Promise<void> {
 }
 
 async function enqueueAt(e: Engine, n: number, options: Record<string, unknown> = {}): Promise<void> {
-  await e.query("select ripresa_v1.enqueue('q', 'job', '{}', $2) from generate_series(1, $1)", [n, JSON.stringify(options)]);
+  await e.query("select durabo_v1.enqueue('q', 'job', '{}', $2) from generate_series(1, $1)", [n, JSON.stringify(options)]);
 }
 
 /** A held task: the queue's limit of one taken by a running task, then an enqueue the limit holds. */
@@ -151,7 +151,7 @@ const REASONS: Array<[string, Build, Check?]> = [
     // A row from before provenance: the column's default (create) on a task that has run.
     const id = await e.enqueue('q', 'job', {}, { max_attempts: 3, retry: { kind: 'fixed', delay_ms: HOUR } });
     await e.fail(await e.claimOne());
-    await e.query("update ripresa.tasks set entered_by = 'c' where id = $1", [id]);
+    await e.query("update durabo.tasks set entered_by = 'c' where id = $1", [id]);
     return id;
   }],
   ['ready.past_deadline', async (e) => {
@@ -171,7 +171,7 @@ const REASONS: Array<[string, Build, Check?]> = [
   ['ready.worker_unknown', async (e) => {
     await register(e, WORKER_A);
     await e.advance(1);
-    await e.query(`select ripresa_v1.register_worker(gen_random_uuid(), '{"queues": ["q"], "capabilities": [{"task": "other", "version": 1}]}') from generate_series(1, 1000)`);
+    await e.query(`select durabo_v1.register_worker(gen_random_uuid(), '{"queues": ["q"], "capabilities": [{"task": "other", "version": 1}]}') from generate_series(1, 1000)`);
     return e.enqueue('q', 'job', {});
   }, (v) => expect(v.facts).toEqual({ scanned: 1000, capped: true })],
   ['ready.behind', async (e) => {
@@ -274,7 +274,7 @@ const REASONS: Array<[string, Build, Check?]> = [
   ['waiting.unknown', async (e) => {
     const id = await e.enqueue('q', 'job', {});
     await receive(e, await e.claimOne(), 1, 'r', 'topic');
-    await e.query('delete from ripresa.waits where task_id = $1', [id]);
+    await e.query('delete from durabo.waits where task_id = $1', [id]);
     return id;
   }],
   ...['nondeterminism', 'undecodable_checkpoint', 'value_profile', 'unknown_task'].map((type): [string, Build, Check] => [`quarantined.${type}`, async (e) => {
@@ -284,7 +284,7 @@ const REASONS: Array<[string, Build, Check?]> = [
   }, (v) => expect(v.facts).toEqual({ seq: 3, kind: 'step', name: 'charge', error_message: 'diverged' })]),
   ['quarantined.maintenance_error', async (e) => {
     const id = await e.enqueue('q', 'job', {});
-    expect((await e.one<{ s: string }>("select ripresa.quarantine_row($1, 'waits', 'XX000', 'the job raised', ripresa.now()) as s", [id])).s).toBe('quarantined');
+    expect((await e.one<{ s: string }>("select durabo.quarantine_row($1, 'waits', 'XX000', 'the job raised', durabo.now()) as s", [id])).s).toBe('quarantined');
     return id;
   }, (v) => expect(v.facts).toEqual({ job: 'waits', sqlstate: 'XX000', error_message: 'the job raised' })],
   ['quarantined.recovery_budget_exhausted', async (e) => {
@@ -349,7 +349,7 @@ const REASONS: Array<[string, Build, Check?]> = [
     // A cancel that predates the audit.
     const id = await e.enqueue('q', 'job', {});
     await e.cancel(id);
-    await e.query('delete from ripresa.audit where task_id = $1', [id]);
+    await e.query('delete from durabo.audit where task_id = $1', [id]);
     return id;
   }],
 ];
@@ -378,7 +378,7 @@ test.describe('explain: one test per reason', () => {
     codes.delete('quarantined.');
     expect([...codes].sort()).toEqual(REASONS.map(([r]) => r).sort());
     const e = await Engine.open(db);
-    expect(await e.one('select ripresa_v1.explain($1) as v', ['00000000-0000-4000-8000-000000000999'])).toEqual({ v: null });
+    expect(await e.one('select durabo_v1.explain($1) as v', ['00000000-0000-4000-8000-000000000999'])).toEqual({ v: null });
   });
 });
 
@@ -481,13 +481,13 @@ const PAIRS: Array<[string, string, Build, Check?]> = [
   }, (v) => expect(v.facts).toMatchObject({ live_workers: 0, versions: [] })],
   ['only a draining worker registers its version', 'ready.no_worker', async (e) => {
     await register(e, WORKER_A);
-    await e.query('select ripresa_v1.heartbeat_worker($1, true)', [WORKER_A]);
+    await e.query('select durabo_v1.heartbeat_worker($1, true)', [WORKER_A]);
     return e.enqueue('q', 'job', {});
   }, (v) => expect(v.facts).toMatchObject({ live_workers: 0 })],
   ['1,000 live registrations of the queue before the one that serves it', 'ready.worker_unknown', async (e) => {
     await register(e, WORKER_A);
     await e.advance(1);
-    await e.query(`select ripresa_v1.register_worker(gen_random_uuid(), '{"queues": ["q"], "capabilities": [{"task": "job", "version": 9}]}') from generate_series(1, 1000)`);
+    await e.query(`select durabo_v1.register_worker(gen_random_uuid(), '{"queues": ["q"], "capabilities": [{"task": "job", "version": 9}]}') from generate_series(1, 1000)`);
     return e.enqueue('q', 'job', {});
   }],
   ['a serving worker and 1,001 tasks ahead', 'ready.behind', async (e) => {
@@ -637,18 +637,18 @@ test.describe('explain: review fixes (E18 round 2 review: B1, B2, S1)', () => {
     ids.push(cascade);
     expect((await e.fail(await e.claimOne(), { type: 'cancelled', message: 'handler failure', reason: { secret: SECRET } }, false)).status).toBe('failed');
     await e.advance(1);
-    expect((await e.one<{ s: string }>('select ripresa_v1.resume($1) as s', [cascade])).s).toBe('resumed');
+    expect((await e.one<{ s: string }>('select durabo_v1.resume($1) as s', [cascade])).s).toBe('resumed');
     await e.advance(1);
     expect(await e.cancel(cascade)).toBe('cancelled');
-    await e.query("delete from ripresa.audit where task_id = $1 and action = 'cancel'", [cascade]);
+    await e.query("delete from durabo.audit where task_id = $1 and action = 'cancel'", [cascade]);
 
     // Read as an administrator alone, the role that sees errors but no values.
     const verdicts = await withRoles(db, ['administrator'], async (roles) => {
-      await db.query('select * from ripresa_v1.configure_grants($1)', [JSON.stringify({ administrator: [roles.administrator] })]);
+      await db.query('select * from durabo_v1.configure_grants($1)', [JSON.stringify({ administrator: [roles.administrator] })]);
       const s = await db.session();
       await s.query(`set session authorization ${quoteIdent(roles.administrator ?? '')}`);
       const out: Verdict[] = [];
-      for (const id of ids) out.push((await s.query<{ v: Verdict }>('select ripresa_v1.explain($1) as v', [id])).rows[0]?.v as Verdict);
+      for (const id of ids) out.push((await s.query<{ v: Verdict }>('select durabo_v1.explain($1) as v', [id])).rows[0]?.v as Verdict);
       await s.query('reset session authorization');
       return out;
     });
@@ -666,8 +666,8 @@ test.describe('explain: review fixes (E18 round 2 review: B1, B2, S1)', () => {
   test('B2: 51 audit rows from 26 cancels and 25 resumes: the current event decides (the last cancel, no stale resume), read as one audit entry; task_detail still lists 50', async ({ db }) => {
     const e = await Engine.open(db);
     const id = await e.enqueue('q', 'job', {});
-    const cancel = async (who: string) => (await e.one<{ s: string }>('select ripresa_v1.cancel($1, $2) as s', [id, JSON.stringify({ on_behalf_of: who })])).s;
-    const resume = async () => (await e.one<{ s: string }>('select ripresa_v1.resume($1) as s', [id])).s;
+    const cancel = async (who: string) => (await e.one<{ s: string }>('select durabo_v1.cancel($1, $2) as s', [id, JSON.stringify({ on_behalf_of: who })])).s;
+    const resume = async () => (await e.one<{ s: string }>('select durabo_v1.resume($1) as s', [id])).s;
     expect(await cancel('first-actor')).toBe('cancelled');
     for (let i = 0; i < 25; i++) {
       await e.advance(1);
@@ -675,7 +675,7 @@ test.describe('explain: review fixes (E18 round 2 review: B1, B2, S1)', () => {
       await e.advance(1);
       expect(await cancel(`actor-${i}`)).toBe('cancelled');
     }
-    expect(await e.one('select count(*)::int as n from ripresa.audit where task_id = $1', [id])).toEqual({ n: 51 });
+    expect(await e.one('select count(*)::int as n from durabo.audit where task_id = $1', [id])).toEqual({ n: 51 });
     const v = await explain(e, id);
     expect(v, JSON.stringify(v)).toMatchObject({
       reason: 'cancelled.requested',
@@ -688,7 +688,7 @@ test.describe('explain: review fixes (E18 round 2 review: B1, B2, S1)', () => {
     // being marked dead, and every lookup of the row passes over them (contract "Operator reads
     // (E19)": uncounted until vacuum). So the bound is read against the row's own versions, V; then,
     // vacuumed, V is 1 and the original 10 holds as before. The held cases are measured below.
-    const sql = `select ripresa_v1.explain('${id}')`;
+    const sql = `select durabo_v1.explain('${id}')`;
     const asRun = await pointRead(e.client, id, sql);
     console.log(`explain: B2 reads as run ${JSON.stringify(asRun)}`);
     expectPointBound(asRun, 'as run');
@@ -698,7 +698,7 @@ test.describe('explain: review fixes (E18 round 2 review: B1, B2, S1)', () => {
     expectPointBound(vacuumed, 'vacuumed');
     expect(vacuumed.v, JSON.stringify(vacuumed)).toBe(1);
     expect(await entriesRead(e.client, sql)).toBeLessThanOrEqual(10);
-    expect((await e.one<{ d: { audit: unknown[] } }>('select ripresa_v1.task_detail($1) as d', [id])).d.audit).toHaveLength(50);
+    expect((await e.one<{ d: { audit: unknown[] } }>('select durabo_v1.task_detail($1) as d', [id])).d.audit).toHaveLength(50);
 
     // Resumed once more: the newest row is that resume.
     await e.advance(1);
@@ -731,7 +731,7 @@ test.describe('explain: review fixes (E18 round 2 review: B1, B2, S1)', () => {
       message: 'It sleeps until 2030-01-01T01:00:00.000000Z.',
     });
     // task_detail keeps its own sleep, the highest checkpoint.
-    expect((await e.one<{ d: { sleep: unknown } }>('select ripresa_v1.task_detail($1) as d', [id])).d.sleep).toMatchObject({ name: 'old-high-sequence', seq: 10 });
+    expect((await e.one<{ d: { sleep: unknown } }>('select durabo_v1.task_detail($1) as d', [id])).d.sleep).toMatchObject({ name: 'old-high-sequence', seq: 10 });
   });
 
   test("S1: a sleep replayed by a later attempt, and one below 1,000 of an earlier attempt's checkpoints: the step is unknown, the wake time still the task's, in a bounded read", { timeout: 120_000 }, async ({ db }) => {
@@ -744,7 +744,7 @@ test.describe('explain: review fixes (E18 round 2 review: B1, B2, S1)', () => {
     expect(await e.cancel(replayed)).toBe('cancel_requested');
     expect((await e.sleep(first, 2, 'nap', { delayMs: HOUR })).status).toBe('cancelled');
     await e.advance(1);
-    expect((await e.one<{ s: string }>('select ripresa_v1.resume($1) as s', [replayed])).s).toBe('resumed');
+    expect((await e.one<{ s: string }>('select durabo_v1.resume($1) as s', [replayed])).s).toBe('resumed');
     expect((await e.sleep(await e.claimOne(), 2, 'nap', { delayMs: HOUR })).status).toBe('suspended');
     const v = await explain(e, replayed);
     expect(v, JSON.stringify(v)).toMatchObject({
@@ -756,15 +756,15 @@ test.describe('explain: review fixes (E18 round 2 review: B1, B2, S1)', () => {
     // 1,001 checkpoints of an earlier attempt above the current sleep: the walk stops at 1,000.
     const deep = await e.enqueue('d', 'job', {});
     const l = await e.claimOne('d');
-    await e.query("select ripresa_v1.put_checkpoint($1, $2, $3, g, 'step', 's' || g, '{\"ok\": null}') from generate_series(2, 1002) as g", [deep, l.epoch, l.lease_token]);
+    await e.query("select durabo_v1.put_checkpoint($1, $2, $3, g, 'step', 's' || g, '{\"ok\": null}') from generate_series(2, 1002) as g", [deep, l.epoch, l.lease_token]);
     expect(await e.release(l)).toBe('ok');
     expect((await e.sleep(await e.claimOne('d'), 1, 'low', { delayMs: HOUR })).status).toBe('suspended');
     const capped = await explain(e, deep);
     expect(capped).toMatchObject({ reason: 'scheduled.sleep', facts: { step: null, seq: null, wake_at: expect.stringMatching(/^2030-01-01T01:00:00/) } });
-    const reads = await entriesRead(e.client, `select ripresa_v1.explain('${deep}')`);
+    const reads = await entriesRead(e.client, `select durabo_v1.explain('${deep}')`);
     expect(reads).toBeGreaterThanOrEqual(1_000);
     expect(reads).toBeLessThanOrEqual(1_100);
-    expect(planProblems(await statementPlans(e.client, `select ripresa_v1.explain('${deep}')`), 1_001)).toEqual([]);
+    expect(planProblems(await statementPlans(e.client, `select durabo_v1.explain('${deep}')`), 1_001)).toEqual([]);
   });
 
   test("B2 round 2: a cancel queued on the task's row lock behind a resume is the current event, though its audit row's time is the earlier", async ({ db }) => {
@@ -785,15 +785,15 @@ test.describe('explain: review fixes (E18 round 2 review: B1, B2, S1)', () => {
     await holder.query('begin isolation level read committed');
     let pending: Promise<{ s: string }> | undefined;
     try {
-      expect(await holder.one<{ status: string }>('select status from ripresa_v1.send($1::jsonb, $2, $3::jsonb)', [JSON.stringify({ task_id: id }), 'hold', '1'])).toEqual({ status: 'queued' });
+      expect(await holder.one<{ status: string }>('select status from durabo_v1.send($1::jsonb, $2, $3::jsonb)', [JSON.stringify({ task_id: id }), 'hold', '1'])).toEqual({ status: 'queued' });
       const pid = await waiter.pid();
-      pending = waiter.one<{ s: string }>('select ripresa_v1.cancel($1, $2) as s', [id, JSON.stringify({ on_behalf_of: 'queued-canceller' })]);
+      pending = waiter.one<{ s: string }>('select durabo_v1.cancel($1, $2) as s', [id, JSON.stringify({ on_behalf_of: 'queued-canceller' })]);
       let blocked = false;
       for (let i = 0; i < 2_000 && !blocked; i++) {
         blocked = (await watcher.one<{ b: boolean }>('select cardinality(pg_blocking_pids($1)) > 0 as b', [pid])).b;
       }
       expect(blocked, 'the cancel waits on the held row').toBe(true);
-      expect((await holder.one<{ s: string }>('select ripresa_v1.resume($1) as s', [id])).s).toBe('resumed');
+      expect((await holder.one<{ s: string }>('select durabo_v1.resume($1) as s', [id])).s).toBe('resumed');
       await holder.query('commit');
     } finally {
       await holder.query('rollback').catch(() => undefined);
@@ -801,7 +801,7 @@ test.describe('explain: review fixes (E18 round 2 review: B1, B2, S1)', () => {
     expect((await pending).s).toBe('cancelled');
     // The trap: by the audit's times the resume is the newer row.
     const audit = await watcher.query<{ action: string; on_behalf_of: string | null }>(
-      'select action, on_behalf_of from ripresa.audit where task_id = $1 order by at, id', [id]);
+      'select action, on_behalf_of from durabo.audit where task_id = $1 order by at, id', [id]);
     expect(audit.map((a) => a.action)).toEqual(['cancel', 'resume']);
     expect(audit[0]?.on_behalf_of).toBe('queued-canceller');
     const v = await explain(watcher, id);
@@ -811,12 +811,12 @@ test.describe('explain: review fixes (E18 round 2 review: B1, B2, S1)', () => {
     // answers a cancel of a finished task from its finished row without a lock, so a cancel returns
     // at once while a resume of it is in flight (any wait would last until the resume ends, past the
     // lock_timeout).
-    expect((await watcher.one<{ place: string }>('select place from ripresa_test.tasks where id = $1', [id])).place).not.toBe('active');
+    expect((await watcher.one<{ place: string }>('select place from durabo_test.tasks where id = $1', [id])).place).not.toBe('active');
     await holder.query('begin isolation level read committed');
     try {
-      expect((await holder.one<{ s: string }>('select ripresa_v1.resume($1) as s', [id])).s).toBe('resumed');
+      expect((await holder.one<{ s: string }>('select durabo_v1.resume($1) as s', [id])).s).toBe('resumed');
       await waiter.query("set lock_timeout = '2s'");
-      expect((await waiter.one<{ s: string }>('select ripresa_v1.cancel($1, $2) as s', [id, JSON.stringify({ on_behalf_of: 'late-canceller' })])).s).toBe('already_finished');
+      expect((await waiter.one<{ s: string }>('select durabo_v1.cancel($1, $2) as s', [id, JSON.stringify({ on_behalf_of: 'late-canceller' })])).s).toBe('already_finished');
     } finally {
       await holder.query('rollback').catch(() => undefined);
       await waiter.query('reset lock_timeout').catch(() => undefined);
@@ -830,17 +830,17 @@ test.describe('explain: review fixes (E18 round 2 review: B1, B2, S1)', () => {
       declare t uuid; i int; j int;
       begin
         for i in 1 .. 60 loop
-          select task_id into t from ripresa_v1.enqueue('ties', 'job', '{}');
-          perform ripresa_v1.cancel(t, '{"on_behalf_of": "initial"}');
+          select task_id into t from durabo_v1.enqueue('ties', 'job', '{}');
+          perform durabo_v1.cancel(t, '{"on_behalf_of": "initial"}');
           for j in 1 .. 8 loop
-            perform ripresa_v1.resume(t);
-            perform ripresa_v1.cancel(t, jsonb_build_object('on_behalf_of', 'last-' || j));
+            perform durabo_v1.resume(t);
+            perform durabo_v1.cancel(t, jsonb_build_object('on_behalf_of', 'last-' || j));
           end loop;
         end loop;
       end $$`);
-    const ids = (await e.query<{ id: string }>("select id from ripresa_test.tasks where queue = 'ties' order by id")).map((r) => r.id);
+    const ids = (await e.query<{ id: string }>("select id from durabo_test.tasks where queue = 'ties' order by id")).map((r) => r.id);
     expect(ids).toHaveLength(60);
-    const tied = await e.one<{ n: number }>("select count(distinct at)::int as n from ripresa.audit where task_id = any ($1::uuid[])", [ids]);
+    const tied = await e.one<{ n: number }>("select count(distinct at)::int as n from durabo.audit where task_id = any ($1::uuid[])", [ids]);
     expect(tied.n).toBe(1);
     const wrong: Verdict[] = [];
     for (const id of ids) {
@@ -852,35 +852,35 @@ test.describe('explain: review fixes (E18 round 2 review: B1, B2, S1)', () => {
     // The audit read is one primary-key entry of the 17 rows (the task's row, rewritten 17 times in
     // one transaction, has its own index entries to step over, which no audit read adds to).
     const audit = `select coalesce(sum(pg_stat_get_xact_tuples_returned(c.oid)), 0)::bigint as n from pg_class as c
-                   where c.oid in ('ripresa.audit_pkey'::regclass, 'ripresa.audit_task'::regclass)`;
+                   where c.oid in ('durabo.audit_pkey'::regclass, 'durabo.audit_task'::regclass)`;
     await e.query('begin');
     try {
       const before = Number((await e.one<{ n: string }>(audit)).n);
-      await e.query('select ripresa_v1.explain($1)', [first]);
+      await e.query('select durabo_v1.explain($1)', [first]);
       expect(Number((await e.one<{ n: string }>(audit)).n) - before).toBe(1);
     } finally {
       await e.query('rollback');
     }
-    expect(await entriesRead(e.client, `select ripresa_v1.explain('${first}')`)).toBeLessThanOrEqual(40);
+    expect(await entriesRead(e.client, `select durabo_v1.explain('${first}')`)).toBeLessThanOrEqual(40);
 
     // Rolled back, to a savepoint or whole, a resume or cancel changes nothing; a resume then a
     // cancel in one committed transaction leave the cancel; a call that changes nothing audits
     // nothing and leaves the event.
     await e.query('begin');
-    await e.query('select ripresa_v1.resume($1)', [first]);
+    await e.query('select durabo_v1.resume($1)', [first]);
     await e.query('savepoint s');
-    await e.query("select ripresa_v1.cancel($1, '{\"on_behalf_of\": \"rolled-back\"}')", [first]);
+    await e.query("select durabo_v1.cancel($1, '{\"on_behalf_of\": \"rolled-back\"}')", [first]);
     await e.query('rollback to savepoint s');
     expect(await explain(e, first)).toMatchObject({ state: 'ready', facts: { resumed: { actor: expect.any(String) } } });
     await e.query('rollback');
     expect(await explain(e, first)).toMatchObject({ reason: 'cancelled.requested', facts: { on_behalf_of: 'last-8' } });
     expect(await e.cancel(first)).toBe('already_finished');
-    expect(await e.one('select ripresa_v1.resume($1) as s', [first])).toEqual({ s: 'resumed' });
-    expect(await e.one('select ripresa_v1.resume($1) as s', [first])).toEqual({ s: 'not_resumable' });
+    expect(await e.one('select durabo_v1.resume($1) as s', [first])).toEqual({ s: 'resumed' });
+    expect(await e.one('select durabo_v1.resume($1) as s', [first])).toEqual({ s: 'not_resumable' });
     const resumed = await explain(e, first);
     expect(resumed.facts).toHaveProperty('resumed');
     await e.query('begin');
-    await e.query("select ripresa_v1.cancel($1, '{\"on_behalf_of\": \"after-resume\"}')", [first]);
+    await e.query("select durabo_v1.cancel($1, '{\"on_behalf_of\": \"after-resume\"}')", [first]);
     await e.query('commit');
     expect(await explain(e, first)).toMatchObject({ reason: 'cancelled.requested', facts: { on_behalf_of: 'after-resume' } });
   });
@@ -889,9 +889,9 @@ test.describe('explain: review fixes (E18 round 2 review: B1, B2, S1)', () => {
     const e = await Engine.open(db);
     const s = e.client;
     const hot = await e.enqueue('hot', 'job', {});
-    await e.query("select ripresa_v1.cancel($1, '{\"on_behalf_of\": \"initial\"}')", [hot]);
+    await e.query("select durabo_v1.cancel($1, '{\"on_behalf_of\": \"initial\"}')", [hot]);
     const AUDIT = `select coalesce(sum(pg_stat_get_xact_tuples_returned(c.oid)), 0)::bigint as n from pg_class as c
-                   where c.oid in ('ripresa.audit_pkey'::regclass, 'ripresa.audit_task'::regclass)`;
+                   where c.oid in ('durabo.audit_pkey'::regclass, 'durabo.audit_task'::regclass)`;
     const auditRead = async (sql: string, args: unknown[] = []): Promise<number> => {
       await s.query('begin');
       try {
@@ -907,43 +907,43 @@ test.describe('explain: review fixes (E18 round 2 review: B1, B2, S1)', () => {
       const v = await explain(e, hot);
       expect(v, `${stage}: ${JSON.stringify(v)}`).toMatchObject({ reason: 'cancelled.requested', facts: { on_behalf_of: actor } });
       expect(v.facts, stage).not.toHaveProperty('resumed');
-      const sql = `select ripresa_v1.explain('${hot}')`;
+      const sql = `select durabo_v1.explain('${hot}')`;
       reads.push({ stage, audit: await auditRead(sql), full: await entriesRead(s, sql) });
     };
     await measure('one row', 'initial');
     // 5,000 more of the task's own rows, all through the API: the hot task, stale statistics.
     await s.query(`do $$ declare i int; begin for i in 1 .. 2500 loop
-      perform ripresa_v1.resume('${hot}');
-      perform ripresa_v1.cancel('${hot}', jsonb_build_object('on_behalf_of', 'last-' || i));
+      perform durabo_v1.resume('${hot}');
+      perform durabo_v1.cancel('${hot}', jsonb_build_object('on_behalf_of', 'last-' || i));
     end loop; end $$`);
     await measure('5,001 hot rows, stale statistics', 'last-2500');
     // 15,000 other tasks' rows (each enqueued and cancelled), still stale.
     await s.query(`do $$ declare t uuid; i int; begin for i in 1 .. 15000 loop
-      select task_id into t from ripresa_v1.enqueue('other', 'job', '{}');
-      perform ripresa_v1.cancel(t);
+      select task_id into t from durabo_v1.enqueue('other', 'job', '{}');
+      perform durabo_v1.cancel(t);
     end loop; end $$`);
     // The template's install row (migrate_install) aside.
-    expect((await e.one<{ n: number }>("select count(*)::int as n from ripresa.audit where action <> 'migrate_install'")).n).toBe(20_001);
+    expect((await e.one<{ n: number }>("select count(*)::int as n from durabo.audit where action <> 'migrate_install'")).n).toBe(20_001);
     await measure('+15,000 unrelated rows, stale statistics', 'last-2500');
     // Fresh statistics see the skew: the hot task is a quarter of the audit, and a generic plan's
     // estimates for task_id and id tie, which is what once took the read down audit_task.
-    await s.query('analyze ripresa.audit, ripresa.tasks');
-    const skew = await e.one<{ f: number }>("select most_common_freqs[1]::float8 as f from pg_stats where schemaname = 'ripresa' and tablename = 'audit' and attname = 'task_id'");
+    await s.query('analyze durabo.audit, durabo.tasks');
+    const skew = await e.one<{ f: number }>("select most_common_freqs[1]::float8 as f from pg_stats where schemaname = 'durabo' and tablename = 'audit' and attname = 'task_id'");
     expect(skew.f).toBeGreaterThan(0.2);
     await measure('fresh statistics', 'last-2500');
     await measure('fresh statistics, repeated', 'last-2500');
-    const limit = (await e.one<{ n: number }>('select ripresa.cli_scan_rows() as n')).n;
+    const limit = (await e.one<{ n: number }>('select durabo.cli_scan_rows() as n')).n;
     console.log(`explain: hot audit reads ${JSON.stringify(reads)}`);
     expect(reads.filter((r) => r.audit !== 1 || r.full > 40 || r.full > limit), JSON.stringify(reads)).toEqual([]);
     // The ownership guard stays: another task's pointer read for the hot task is no event (still
     // one entry), and the hot task's own pointer is its last cancel.
     // Cancelled, both tasks are finished: their pointers moved with their rows (both places).
-    const own = (await e.one<{ a: string }>('select audit_id as a from ripresa_test.tasks where id = $1', [hot])).a;
-    const foreign = (await e.one<{ a: string }>("select audit_id as a from ripresa_test.tasks where queue = 'other' and audit_id is not null limit 1")).a;
-    expect(await e.one('select ripresa.explain_audit($1, $2) as v', [foreign, hot])).toEqual({ v: null });
-    expect(await e.one("select ripresa.explain_audit($1, $2) ->> 'on_behalf_of' as v", [own, hot])).toEqual({ v: 'last-2500' });
-    expect(await auditRead('select ripresa.explain_audit($1, $2)', [foreign, hot])).toBe(1);
-    expect(await auditRead('select ripresa.explain_audit($1, $2)', [own, hot])).toBe(1);
+    const own = (await e.one<{ a: string }>('select audit_id as a from durabo_test.tasks where id = $1', [hot])).a;
+    const foreign = (await e.one<{ a: string }>("select audit_id as a from durabo_test.tasks where queue = 'other' and audit_id is not null limit 1")).a;
+    expect(await e.one('select durabo.explain_audit($1, $2) as v', [foreign, hot])).toEqual({ v: null });
+    expect(await e.one("select durabo.explain_audit($1, $2) ->> 'on_behalf_of' as v", [own, hot])).toEqual({ v: 'last-2500' });
+    expect(await auditRead('select durabo.explain_audit($1, $2)', [foreign, hot])).toBe(1);
+    expect(await auditRead('select durabo.explain_audit($1, $2)', [own, hot])).toBe(1);
   });
 });
 
@@ -966,8 +966,8 @@ test.describe('explain: B2 under a held horizon (round 5)', () => {
     test(`${name}: one audit_pkey entry, no audit_task entry, the task row's own versions and at most 9 more; vacuumed, at most 10`, { timeout: 300_000 }, async ({ db }) => {
       const e = await Engine.open(db);
       const id = await e.enqueue('q', 'job', {});
-      const sql = `select ripresa_v1.explain('${id}')`;
-      const holder = kind === 'snapshot' ? await db.session() : new pg.Client({ connectionString: ADMIN_URL, application_name: 'ripresa-e2e-explain-horizon' });
+      const sql = `select durabo_v1.explain('${id}')`;
+      const holder = kind === 'snapshot' ? await db.session() : new pg.Client({ connectionString: ADMIN_URL, application_name: 'durabo-e2e-explain-horizon' });
       try {
         if (kind === 'xid') {
           await holder.connect();
@@ -977,10 +977,10 @@ test.describe('explain: B2 under a held horizon (round 5)', () => {
           await holder.query('begin isolation level repeatable read');
           await holder.query('select count(*) from pg_class');
         }
-        const cancel = async (who: string) => (await e.one<{ s: string }>('select ripresa_v1.cancel($1, $2) as s', [id, JSON.stringify({ on_behalf_of: who })])).s;
+        const cancel = async (who: string) => (await e.one<{ s: string }>('select durabo_v1.cancel($1, $2) as s', [id, JSON.stringify({ on_behalf_of: who })])).s;
         expect(await cancel('first-actor')).toBe('cancelled');
         for (let i = 0; i < cycles; i++) {
-          expect((await e.one<{ s: string }>('select ripresa_v1.resume($1) as s', [id])).s).toBe('resumed');
+          expect((await e.one<{ s: string }>('select durabo_v1.resume($1) as s', [id])).s).toBe('resumed');
           expect(await cancel(`actor-${i}`)).toBe('cancelled');
         }
         const v = await explain(e, id);
@@ -1014,7 +1014,7 @@ test.describe("explain: Astra's journal fixtures", () => {
     const id = await e.enqueue('q', 'job', {}, { max_attempts: 3, retry: { kind: 'fixed', delay_ms: HOUR } });
     await e.sleep(await e.claimOne(), 1, 'nap', { delayMs: 0 });
     await e.fail(await e.claimOne());
-    expect((await e.one<{ d: { sleep: unknown } }>('select ripresa_v1.task_detail($1) as d', [id])).d.sleep).toMatchObject({ name: 'nap' });
+    expect((await e.one<{ d: { sleep: unknown } }>('select durabo_v1.task_detail($1) as d', [id])).d.sleep).toMatchObject({ name: 'nap' });
     expect(await explain(e, id)).toMatchObject({ reason: 'scheduled.retry', next: { what: 'retry', at: '2030-01-01T01:00:00.000000Z' } });
   });
 
@@ -1036,7 +1036,7 @@ test.describe("explain: Astra's journal fixtures", () => {
     await e.advance(1);
     await enqueueAt(e, 100);
     await e.claimOne();
-    const ids = (await e.query<{ id: string }>("select id from ripresa.tasks where state = 'ready' order by id")).map((r) => r.id);
+    const ids = (await e.query<{ id: string }>("select id from durabo.tasks where state = 'ready' order by id")).map((r) => r.id);
     expect(ids).toHaveLength(100);
     const before = await Promise.all(ids.map((id) => explain(e, id)));
     expect(new Set(before.map((v) => v.reason))).toEqual(new Set(['ready.limit_full']));
@@ -1066,7 +1066,7 @@ test('resume then cancel: the enforced cancellation is read from the current att
   const id = l.task_id;
   expect(await explain(e, id)).toMatchObject({ reason: 'cancelled.enforced' });
   await e.advance(1);
-  expect((await e.one<{ s: string }>('select ripresa_v1.resume($1) as s', [id])).s).toBe('resumed');
+  expect((await e.one<{ s: string }>('select durabo_v1.resume($1) as s', [id])).s).toBe('resumed');
   expect((await e.task(id)).error).toMatchObject({ type: 'cancel_enforced' });
   await register(e, WORKER_A);
   const resumed = await explain(e, id);
@@ -1076,7 +1076,7 @@ test('resume then cancel: the enforced cancellation is read from the current att
   expect(await explain(e, id)).toMatchObject({ reason: 'cancelled.requested' });
   // Resumed again, claimed, and cancelled at the request: its worker acknowledged it.
   await e.advance(1);
-  await e.one('select ripresa_v1.resume($1)', [id]);
+  await e.one('select durabo_v1.resume($1)', [id]);
   const again = await e.claimOne();
   await e.cancel(id);
   await e.acknowledgeCancel(again);
@@ -1085,12 +1085,12 @@ test('resume then cancel: the enforced cancellation is read from the current att
 });
 
 /** Vacuums the task's row over both places: the live table, the finished table's partitions and the overflow table. */
-const VACUUM_BOTH = 'vacuum (index_cleanup on) ripresa.tasks, ripresa.finished, ripresa.finished_overflow';
+const VACUUM_BOTH = 'vacuum (index_cleanup on) durabo.tasks, durabo.finished, durabo.finished_overflow';
 
 const RETURNED = `select coalesce(sum(pg_stat_get_xact_tuples_returned(c.oid)), 0)::bigint as n
-                    from pg_class as c where c.relnamespace = 'ripresa'::regnamespace and c.relkind = 'i'`;
+                    from pg_class as c where c.relnamespace = 'durabo'::regnamespace and c.relkind = 'i'`;
 
-/** The index entries one call returns from ripresa's indexes, nested statements included (cli/budget.e2e.ts). */
+/** The index entries one call returns from durabo's indexes, nested statements included (cli/budget.e2e.ts). */
 async function entriesRead(s: pg.Client, sql: string): Promise<number> {
   await s.query('begin');
   try {
@@ -1102,18 +1102,18 @@ async function entriesRead(s: pg.Client, sql: string): Promise<number> {
   }
 }
 
-/** Each of ripresa's indexes: the entries this backend's scans returned from it, and the visible heap rows they fetched through it. */
+/** Each of durabo's indexes: the entries this backend's scans returned from it, and the visible heap rows they fetched through it. */
 const BY_INDEX = `select c.relname::text as index, pg_stat_get_xact_tuples_returned(c.oid)::bigint as returned,
                          pg_stat_get_xact_tuples_fetched(c.oid)::bigint as fetched
-                    from pg_class as c where c.relnamespace = 'ripresa'::regnamespace and c.relkind = 'i'`;
+                    from pg_class as c where c.relnamespace = 'durabo'::regnamespace and c.relkind = 'i'`;
 
 /**
  * The exact-id read of a task's row over both places (E17, P1, Read), under the operator reads'
- * planner settings (set by pointRead): ripresa_v1.task's own read path, a tasks_pkey probe, then on a
+ * planner settings (set by pointRead): durabo_v1.task's own read path, a tasks_pkey probe, then on a
  * miss the finished table's id probe through its partitions, then the overflow table's primary key
  * (contract "The history layout": a finished task's lookup follows the layout's read formula).
  */
-const OWN_ROW = 'select t.state from ripresa_v1.task($1) as t';
+const OWN_ROW = 'select t.state from durabo_v1.task($1) as t';
 
 /**
  * The indexes that lookup may read: tasks_pkey, and every index of the finished partitions and the
@@ -1122,10 +1122,10 @@ const OWN_ROW = 'select t.state from ripresa_v1.task($1) as t';
  * path reads the same entries).
  */
 const OWN_INDEXES = `select c.relname::text as index from pg_class as c
-                      where c.oid = 'ripresa.tasks_pkey'::regclass
-                         or c.oid in (select i.indexrelid from pg_index as i where i.indrelid = 'ripresa.finished_overflow'::regclass)
+                      where c.oid = 'durabo.tasks_pkey'::regclass
+                         or c.oid in (select i.indexrelid from pg_index as i where i.indrelid = 'durabo.finished_overflow'::regclass)
                          or c.oid in (select x.indexrelid from pg_index as x join pg_inherits as h on h.inhrelid = x.indrelid
-                                      where h.inhparent = 'ripresa.finished'::regclass)`;
+                                      where h.inhparent = 'durabo.finished'::regclass)`;
 
 interface PointRead {
   /** The entries the exact-id read of the task's row over both places returns from its id indexes in the call's snapshot, just before the call. */
@@ -1216,7 +1216,7 @@ test('the budget: every probe bounded, within cli_scan_rows() on a large databas
   const e = await Engine.open(db);
   const s = e.client;
   // 999 live registrations of the queue that don't serve it, then the one that does, seen last.
-  await s.query(`select ripresa_v1.register_worker(gen_random_uuid(), '{"queues": ["q"], "capabilities": [{"task": "job", "version": 9}]}') from generate_series(1, 999)`);
+  await s.query(`select durabo_v1.register_worker(gen_random_uuid(), '{"queues": ["q"], "capabilities": [{"task": "job", "version": 9}]}') from generate_series(1, 999)`);
   await e.advance(1);
   await register(e, WORKER_A, [...CAPS, { task: 'parent', version: 1 }], ['q', 'p', 'h', 'r']);
   // A ready task behind 1,001 others.
@@ -1226,27 +1226,27 @@ test('the budget: every probe bounded, within cli_scan_rows() on a large databas
   // A parent waiting for 1,000 of its 1,001 open children.
   await e.enqueue('p', 'parent', {});
   const p = await e.claimOne('p', { caps: [{ task: 'parent', version: 1 }], leaseMs: HOUR });
-  await s.query(`select ripresa_v1.spawn($1, $2, $3, g, 'c' || g, 'job', '{}', '{"queue": "c"}') from generate_series(1, 1001) as g`, [p.task_id, p.epoch, p.lease_token]);
-  const children = (await e.query<{ id: string }>('select id from ripresa.tasks where parent_id = $1 order by id limit 1000', [p.task_id])).map((r) => r.id);
+  await s.query(`select durabo_v1.spawn($1, $2, $3, g, 'c' || g, 'job', '{}', '{"queue": "c"}') from generate_series(1, 1001) as g`, [p.task_id, p.epoch, p.lease_token]);
+  const children = (await e.query<{ id: string }>('select id from durabo.tasks where parent_id = $1 order by id limit 1000', [p.task_id])).map((r) => r.id);
   expect((await waitTasks(e, p, 1002, 'w', children, 'all')).status).toBe('waiting');
   // 1,001 tasks held behind a queue's limit of one.
   await e.putQueue('h', { max_running: 1 });
   await e.enqueue('h', 'job', {});
   await e.claimOne('h');
-  await e.query("select ripresa_v1.enqueue('h', 'job', '{}') from generate_series(1, 1001)");
-  const [heldOne] = await e.query<{ id: string }>("select id from ripresa.tasks where state = 'held' limit 1");
+  await e.query("select durabo_v1.enqueue('h', 'job', '{}') from generate_series(1, 1001)");
+  const [heldOne] = await e.query<{ id: string }>("select id from durabo.tasks where state = 'held' limit 1");
   // 1,001 tasks held by a queue's rate of one a day: the claim parks the second, and every task
   // enqueued while the bucket holds tasks is held at once.
   await e.putQueue('b', { rate_limit: 1, rate_interval_ms: 86_400_000, rate_burst: 1 });
-  await e.query("select ripresa_v1.enqueue('b', 'job', '{}') from generate_series(1, 2)");
+  await e.query("select durabo_v1.enqueue('b', 'job', '{}') from generate_series(1, 2)");
   expect(await e.claim('b', { limit: 2 })).toHaveLength(1);
-  await e.query("select ripresa_v1.enqueue('b', 'job', '{}') from generate_series(1, 1000)");
-  const [rateOne] = await e.query<{ id: string }>("select id from ripresa.tasks where state = 'held' and queue = 'b' limit 1");
+  await e.query("select durabo_v1.enqueue('b', 'job', '{}') from generate_series(1, 1000)");
+  const [rateOne] = await e.query<{ id: string }>("select id from durabo.tasks where state = 'held' and queue = 'b' limit 1");
   // 1,001 running tasks past their run deadline, for the running job's probe.
-  await e.query(`select ripresa_v1.enqueue('r', 'job', '{}', '{"deadlines": {"run_ms": 1000}}') from generate_series(1, 1001)`);
+  await e.query(`select durabo_v1.enqueue('r', 'job', '{}', '{"deadlines": {"run_ms": 1000}}') from generate_series(1, 1001)`);
   await e.claim('r', { limit: 1000 });
   await e.claim('r', { limit: 1 });
-  const [running] = await e.query<{ id: string }>("select id from ripresa.tasks where state = 'running' and queue = 'r' limit 1");
+  const [running] = await e.query<{ id: string }>("select id from durabo.tasks where state = 'running' and queue = 'r' limit 1");
   await e.advance(1_001);
 
   const calls: Array<[string, string]> = [
@@ -1255,11 +1255,11 @@ test('the budget: every probe bounded, within cli_scan_rows() on a large databas
   ];
   const reads: Record<string, number[]> = {};
   for (const stats of ['stale', 'fresh']) {
-    if (stats === 'fresh') await s.query('analyze ripresa.tasks, ripresa.workers, ripresa.leases, ripresa.waits, ripresa.flow_slots, ripresa.flow_rates, ripresa.audit, ripresa.attempts');
+    if (stats === 'fresh') await s.query('analyze durabo.tasks, durabo.workers, durabo.leases, durabo.waits, durabo.flow_slots, durabo.flow_rates, durabo.audit, durabo.attempts');
     for (const [id, reason] of calls) {
       const v = await explain(e, id);
       expect(v.reason, JSON.stringify(v)).toBe(reason);
-      const sql = `select ripresa_v1.explain('${id}')`;
+      const sql = `select durabo_v1.explain('${id}')`;
       (reads[reason] ??= []).push(await entriesRead(s, sql));
       const plans = await statementPlans(s, sql);
       expect(planProblems(plans, 1_001).map((x) => `${reason}, ${stats} statistics: ${x}`)).toEqual([]);
@@ -1271,11 +1271,11 @@ test('the budget: every probe bounded, within cli_scan_rows() on a large databas
   expect((await explain(e, heldOne?.id ?? '')).facts).toMatchObject({ held: { count: 1000, capped: true } });
   expect((await explain(e, rateOne?.id ?? '')).facts).toMatchObject({ limit: 'queue', tokens: 0, held: { count: 1000, capped: true } });
   expect((await explain(e, running?.id ?? '')).facts).toMatchObject({ lag: { job: 'running', capped: true } });
-  const limit = (await e.one<{ n: number }>('select ripresa.cli_scan_rows() as n')).n;
+  const limit = (await e.one<{ n: number }>('select durabo.cli_scan_rows() as n')).n;
   for (const [reason, n] of Object.entries(reads)) for (const x of n) expect(x, reason).toBeLessThanOrEqual(limit);
   // The registration cap itself: 1,000 non-serving live registrations newer than the serving one.
   await e.advance(1);
-  await s.query(`select ripresa_v1.register_worker(gen_random_uuid(), '{"queues": ["q"], "capabilities": [{"task": "job", "version": 9}]}') from generate_series(1, 1000)`);
+  await s.query(`select durabo_v1.register_worker(gen_random_uuid(), '{"queues": ["q"], "capabilities": [{"task": "job", "version": 9}]}') from generate_series(1, 1000)`);
   expect((await explain(e, behind)).reason).toBe('ready.worker_unknown');
 });
 
@@ -1310,7 +1310,7 @@ test('the canary: no payload, header, result, checkpoint value or error field be
   await make();
   l = await e.claimOne();
   await receive(e, l, 1, 'r', 'topic');
-  await e.query("select ripresa_v1.send($1::jsonb, 'other', $2::jsonb)", [JSON.stringify({ task_id: l.task_id }), JSON.stringify({ v: CANARY })]);
+  await e.query("select durabo_v1.send($1::jsonb, 'other', $2::jsonb)", [JSON.stringify({ task_id: l.task_id }), JSON.stringify({ v: CANARY })]);
   await make();
   await e.fail(await e.claimOne(), { type: 'Boom', message: 'm', extra: CANARY }, false);
   for (const id of ids) {
@@ -1327,18 +1327,18 @@ test('access: an observer and an administrator may call explain, a producer and 
   const e = await Engine.open(db);
   const id = await e.enqueue('q', 'job', {});
   await withRoles(db, ['producer', 'worker', 'observer', 'administrator'], async (roles) => {
-    await db.query('select * from ripresa_v1.configure_grants($1)', [
+    await db.query('select * from durabo_v1.configure_grants($1)', [
       JSON.stringify({ producer: [roles.producer], worker: [roles.worker], observer: [roles.observer], administrator: [roles.administrator] }),
     ]);
     const s = await db.session();
     for (const role of ['producer', 'worker', 'observer', 'administrator'] as const) {
       await s.query(`set session authorization ${quoteIdent(roles[role] ?? '')}`);
-      const error = await sqlError(s.query('select ripresa_v1.explain($1) as v', [id]));
+      const error = await sqlError(s.query('select durabo_v1.explain($1) as v', [id]));
       expect({ role, code: error?.code ?? null }).toEqual({ role, code: role === 'producer' || role === 'worker' ? '42501' : null });
-      if (!error) expect((await s.query<{ v: Verdict }>('select ripresa_v1.explain($1) as v', [id])).rows[0]?.v.reason).toBe('ready.no_worker');
+      if (!error) expect((await s.query<{ v: Verdict }>('select durabo_v1.explain($1) as v', [id])).rows[0]?.v.reason).toBe('ready.no_worker');
       await s.query('reset session authorization');
     }
-    expect(await db.query("select role from ripresa.role_functions where signature = 'explain(uuid)' order by role")).toEqual([
+    expect(await db.query("select role from durabo.role_functions where signature = 'explain(uuid)' order by role")).toEqual([
       { role: 'administrator' }, { role: 'observer' },
     ]);
   });

@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
 # Lint every component that exists, and skip the ones that don't exist yet:
 #   shell scripts        ShellCheck; scripts with a shebang must be executable
-#   sql/ripresa          engine files are named NNN_area.sql
+#   sql/durabo           engine files are named NNN_area.sql
 #   .ael                 architecture and verifier bindings when ael is installed
 #   Python               Ruff (lint and format) on sdk/python, e2e/workers/python, bench and site, with the
 #                        version sdk/python/uv.lock pins; mypy --strict and pyright (strict) on the
 #                        SDK and its examples, from its locked dev group
 #   TypeScript           the package's lint and typecheck scripts, or tsc, in e2e and sdk/typescript
 #   .github/workflows    actionlint, installed or through Docker
+#   the old name         none outside scripts/old-name.allow
 # Every check runs even when an earlier one fails; the exit status says whether all of them passed.
 # scripts/check.sh runs this before the e2e suite, and so does CI.
 set -euo pipefail
@@ -16,8 +17,8 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
 
 # Used when sdk/python doesn't lock a Ruff version of its own.
-ruff_version=${RIPRESA_RUFF_VERSION:-0.17.3}
-actionlint_image=${RIPRESA_ACTIONLINT_IMAGE:-rhysd/actionlint:1.7.12}
+ruff_version=${DURABO_RUFF_VERSION:-0.17.3}
+actionlint_image=${DURABO_ACTIONLINT_IMAGE:-rhysd/actionlint:1.7.12}
 
 failures=0
 section() { printf '\n== %s\n' "$1"; }
@@ -88,9 +89,9 @@ else
 fi
 
 section 'Engine SQL'
-if [ -d sql/ripresa ]; then
+if [ -d sql/durabo ]; then
   misnamed=0
-  for f in sql/ripresa/*.sql; do
+  for f in sql/durabo/*.sql; do
     [ -e "$f" ] || continue
     case ${f##*/} in
       [0-9][0-9][0-9]_*.sql) ;;
@@ -100,9 +101,9 @@ if [ -d sql/ripresa ]; then
         ;;
     esac
   done
-  check 'sql/ripresa file names' test "$misnamed" -eq 0
+  check 'sql/durabo file names' test "$misnamed" -eq 0
 else
-  skip 'sql/ripresa (not present yet)'
+  skip 'sql/durabo (not present yet)'
 fi
 
 section 'Architecture'
@@ -185,6 +186,33 @@ elif command -v docker >/dev/null && docker info >/dev/null 2>&1; then
 else
   skip 'actionlint: install it, or Docker, to lint the workflows'
 fi
+
+section 'The old name'
+# Check tracked paths as well as text. Historical exceptions match a whole file,
+# a directory prefix or an exact line in a particular file.
+old_name=$(printf '%s' 'rip' 'resa')
+old_name_hits() {
+  {
+    git ls-files -- ":(icase)*$old_name*" | sed 's/$/:0:old name in path/' || return 1
+    git grep --no-color --no-column -nIi -e "$old_name" -- . ':!:scripts/old-name.allow' || test "$?" -eq 1
+  } | awk -F: '
+    FILENAME != "-" {
+      if (/^#/ || !NF) next
+      if (NF == 1 && /\/$/) dirs[$0] = 1
+      else allowed[$0] = 1
+      next
+    }
+    {
+      text = substr($0, length($1) + length($2) + 3)
+      if ($1 in allowed || ($1 ":" text) in allowed) next
+      for (d in dirs) if (index($1, d) == 1) next
+      print
+      bad = 1
+    }
+    END { exit bad }
+  ' scripts/old-name.allow -
+}
+check 'no old name outside scripts/old-name.allow' old_name_hits
 
 echo
 if [ "$failures" -gt 0 ]; then

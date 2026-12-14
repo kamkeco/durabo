@@ -3,7 +3,7 @@
 // enqueued through `app`, so its own tasks, which add connections and replace lost and expired ones,
 // were pieces of that attempt, cancelled when it ended: afterwards a lost connection was never
 // replaced, every enqueue waited 30 s for PoolTimeout, and app.close() raised CancelledError.
-// `ripresa.untracked()` gives an application's own objects the same way out. The scenarios run in
+// `durabo.untracked()` gives an application's own objects the same way out. The scenarios run in
 // e2e/workers/python/apppool.py, a worker in its own process; tasks there fail for good on a first
 // failure.
 
@@ -44,7 +44,7 @@ test.describe('python sdk: long-lived objects a handler starts', () => {
     expect(run.code).toBe(0);
   });
 
-  test("an application object a handler starts inside ripresa.untracked() isn't the attempt's: the outcome doesn't wait for its executor job, its background task runs on and serves later handlers", { timeout: 120_000 }, async ({ python }) => {
+  test("an application object a handler starts inside durabo.untracked() isn't the attempt's: the outcome doesn't wait for its executor job, its background task runs on and serves later handlers", { timeout: 120_000 }, async ({ python }) => {
     const run = await python.run('apppool.py', ['untracked'], { timeoutMs: 100_000 });
     const lines = report(run.stdout);
     const byKind = (kind: string) => lines.find((line) => line.kind === kind);

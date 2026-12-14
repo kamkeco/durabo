@@ -22,18 +22,18 @@ async function heldPutQueue(db: TestDb, options: Record<string, unknown>, queue 
 /** Rows of the slot tables that belong to limit `keyId`: tokens, holders and owed slots. */
 async function limitRows(e: Engine, keyId: number): Promise<{ free: number; held: number; owed: number }> {
   return e.one(`
-    select (select count(*)::int from ripresa.flow_free where key_id = $1) as free,
-           (select count(*)::int from ripresa.flow_slots where key_id = $1) as held,
-           (select count(*)::int from ripresa.flow_owed where key_id = $1) as owed`, [keyId]);
+    select (select count(*)::int from durabo.flow_free where key_id = $1) as free,
+           (select count(*)::int from durabo.flow_slots where key_id = $1) as held,
+           (select count(*)::int from durabo.flow_owed where key_id = $1) as owed`, [keyId]);
 }
 
 /** Whether limit `keyId` is still recorded as removed with rows left for the flow job. */
 async function removed(e: Engine, keyId: number): Promise<boolean> {
-  return (await e.query('select 1 from ripresa.flow_removed where key_id = $1', [keyId])).length > 0;
+  return (await e.query('select 1 from durabo.flow_removed where key_id = $1', [keyId])).length > 0;
 }
 
 async function keyId(e: Engine, key: string | null, queue = 'q'): Promise<number> {
-  const rows = await e.query<{ id: string }>('select id from ripresa.flow_keys where queue = $1 and key is not distinct from $2', [queue, key]);
+  const rows = await e.query<{ id: string }>('select id from durabo.flow_keys where queue = $1 and key is not distinct from $2', [queue, key]);
   if (rows[0] === undefined) throw new Error(`no limit for ${queue}/${key}`);
   return Number(rows[0].id);
 }
@@ -76,7 +76,7 @@ test.describe('limit changes', () => {
     expect(await removed(e, k)).toBe(true);
     const [again] = await e.claim('q', { limit: 1 });
     expect(again?.task_id).toBe(id);
-    expect(await e.query('select key_id from ripresa.flow_slots where task_id = $1', [id])).toEqual([]);
+    expect(await e.query('select key_id from durabo.flow_slots where task_id = $1', [id])).toEqual([]);
     await e.tick();
     expect(await limitRows(e, k)).toEqual({ free: 0, held: 0, owed: 0 });
     expect(await removed(e, k)).toBe(false);
@@ -94,11 +94,11 @@ test.describe('limit changes', () => {
     // Both expired attempts were reaped in this tick, none set aside as locked.
     expect(report.running).toMatchObject({ processed: 2, locked: 0 });
     expect(await states(e, ids)).not.toContain('running');
-    expect(await e.query('select 1 from ripresa.flow_slots where task_id = any ($1)', [ids])).toEqual([]);
+    expect(await e.query('select 1 from durabo.flow_slots where task_id = any ($1)', [ids])).toEqual([]);
     await removal.commit();
     await e.tick();
-    expect(await e.query('select count(*)::int as n from ripresa.flow_free')).toEqual([{ n: 0 }]);
-    expect(await e.query('select count(*)::int as n from ripresa.flow_removed')).toEqual([{ n: 0 }]);
+    expect(await e.query('select count(*)::int as n from durabo.flow_free')).toEqual([{ n: 0 }]);
+    expect(await e.query('select count(*)::int as n from durabo.flow_removed')).toEqual([{ n: 0 }]);
   });
 
   test('complete waits for no put_queue removing its limit, and the flow job sweeps the token the free returned', async ({ db }) => {
@@ -204,7 +204,7 @@ test.describe('limit changes', () => {
     expect(await states(e, ids.slice(3))).toEqual(['held', 'held']);
     // F rolls back: T1 runs again, with T3, at the limit; the token and the debt pay each other.
     await freer.client.query('rollback');
-    expect(await e.query("select count(*)::int as n from ripresa.tasks where queue = 'q' and state = 'running'")).toEqual([{ n: 2 }]);
+    expect(await e.query("select count(*)::int as n from durabo.tasks where queue = 'q' and state = 'running'")).toEqual([{ n: 2 }]);
     expect((await e.tick()).report.flow).toMatchObject({ paid: 1, admitted: 0 });
     expect(await keyUse(e, null)).toEqual({ inUse: 2, held: 2, owed: 0, max: 2 });
     expect(await i7Violations(e.client)).toEqual({});

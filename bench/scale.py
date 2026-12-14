@@ -1,7 +1,7 @@
 """Reference backlog shapes, idle maintenance and scrape latencies (E04/05/11/16/17/18).
 
 The large fixtures mirror e2e/tests/claims/helpers.ts. They are built directly in bounded
-transactions. The measured calls all use ripresa_v1. No mock clock and no sleeps in the samples.
+transactions. The measured calls all use durabo_v1. No mock clock and no sleeps in the samples.
 """
 
 from __future__ import annotations
@@ -25,8 +25,8 @@ from common import (
 )
 from gate import fold_all
 
-TICK = "select * from ripresa_v1.tick()"
-SCRAPE = "select * from ripresa_v1.metrics()"
+TICK = "select * from durabo_v1.tick()"
+SCRAPE = "select * from durabo_v1.metrics()"
 CAPS = [{"task": "job", "version": 2}]
 
 
@@ -37,20 +37,20 @@ def grow(conn, n, shape):
         if shape == "history":
             conn.execute(
                 """with moved as (
-                   insert into ripresa.finished_overflow
+                   insert into durabo.finished_overflow
                        (id,queue,task,state,run_at,payload,max_attempts,retry,enqueued_at,root_id,
                         epoch,finished_at,expire_at,result,bucket_at,row_delete)
                    select id,'bench','job','succeeded',now(),'{}',1,'{"kind":"none"}',now(),id,
                           1,now(),now()+interval '7 days','{}',now()+interval '7 days',true
                    from (select gen_random_uuid() as id from generate_series(1,%s::int)) as ids
                    returning id,expire_at)
-                   insert into ripresa.retention_due(expire_at,task_id) select expire_at,id from moved""",
+                   insert into durabo.retention_due(expire_at,task_id) select expire_at,id from moved""",
                 (count,),
             )
         else:
             future = shape == "tomorrow"
             conn.execute(
-                """insert into ripresa.tasks
+                """insert into durabo.tasks
                        (id,queue,task,state,handler_version,run_at,payload,max_attempts,retry,enqueued_at,root_id)
                    select id,'bench','job',%s,%s,now()+%s::interval,'{}',1,'{"kind":"none"}',now()-interval '1h',id
                    from (select gen_random_uuid() as id from generate_series(1,%s::int)) as ids""",
@@ -69,10 +69,10 @@ def claims(run, conn, args, shape):
     if n:
         opts = {"handler_version": 2, "priority": 10 if shape == "priority" else 0}
         target = conn.execute(
-            "select task_id from ripresa_v1.enqueue('bench','job','{}',%s)", (Jsonb(opts),)
+            "select task_id from durabo_v1.enqueue('bench','job','{}',%s)", (Jsonb(opts),)
         ).fetchone()[0]
     grow(conn, n, shape)
-    conn.execute("vacuum analyze ripresa.tasks")
+    conn.execute("vacuum analyze durabo.tasks")
     labels = {"shape": shape, "backlog": n, "limit": 1}
     params = (worker, "bench", Jsonb(CAPS), 1, 30000)
     with conn.transaction(force_rollback=True):
@@ -81,8 +81,8 @@ def claims(run, conn, args, shape):
             raise RuntimeError(f"{shape}: claim chose the wrong head")
     if shape == "stranded":
         registration = {"queues": ["bench"], "capabilities": CAPS}
-        conn.execute("select ripresa_v1.register_worker(%s,%s)", (worker, Jsonb(registration)))
-        versions = conn.execute("select ripresa_v1.version_inventory('bench')").fetchone()[0]["versions"]
+        conn.execute("select durabo_v1.register_worker(%s,%s)", (worker, Jsonb(registration)))
+        versions = conn.execute("select durabo_v1.version_inventory('bench')").fetchone()[0]["versions"]
         if {v["version"]: v["stranded"] for v in versions} != {1: True, 2: False}:
             raise RuntimeError(f"unexpected inventory {versions}")
     samples, _ = time_calls(conn, CLAIM, params, args.reps)
@@ -92,14 +92,14 @@ def claims(run, conn, args, shape):
 def history(run, conn, args):
     grow(conn, args.pending, "ready")
     grow(conn, args.pending, "history")
-    conn.execute("vacuum analyze ripresa.tasks")
+    conn.execute("vacuum analyze durabo.tasks")
     fold_all(conn)
     labels = {"pending": args.pending, "finished": args.pending}
     samples, _ = time_calls(conn, TICK, None, args.reps, rollback=False)
     run.record("idle_tick", labels, samples_ms=samples, buffers=call_buffers(conn, TICK, None, rollback=False))
     grow(conn, args.finished - args.pending, "history")
-    conn.execute("vacuum analyze ripresa.finished_overflow")
-    conn.execute("vacuum analyze ripresa.retention_due")
+    conn.execute("vacuum analyze durabo.finished_overflow")
+    conn.execute("vacuum analyze durabo.retention_due")
     labels = {"pending": args.pending, "finished": args.finished}
     durations = {"retention": [], "buckets": []}
     for _ in range(args.reps + 10):
@@ -122,12 +122,12 @@ def sensitivity(run, conn, args):
     """Payload and queue count sweeps, then equal drains under pinned and ordinary snapshots."""
     for size in (64, 4096, 65536):
         samples, _ = time_calls(
-            conn, "select * from ripresa_v1.enqueue('bench','job',%s)", (Jsonb("x" * size),), args.reps
+            conn, "select * from durabo_v1.enqueue('bench','job',%s)", (Jsonb("x" * size),), args.reps
         )
         run.record("enqueue_payload", {"bytes": size}, samples_ms=samples)
     for queues in (1, 100 if args.smoke else 1000):
         for i in range(1, queues):
-            conn.execute("select ripresa_v1.put_queue(%s,'{}')", (f"other{i}",))
+            conn.execute("select durabo_v1.put_queue(%s,'{}')", (f"other{i}",))
         fold_all(conn)
         samples, _ = time_calls(conn, SCRAPE, None, args.reps, rollback=False)
         run.record("scrape_queues", {"queues": queues}, samples_ms=samples)
@@ -136,19 +136,19 @@ def sensitivity(run, conn, args):
     for pinned in (False, True):
         with bench_database("snapshot") as target, connect(target) as db, connect(target) as reader:
             enqueue_backlog(target, "bench", n)
-            db.execute("vacuum analyze ripresa.tasks")
+            db.execute("vacuum analyze durabo.tasks")
             before = sizes_of(db)
             if pinned:
                 reader.execute("begin isolation level repeatable read")
-                reader.execute("select id from ripresa.tasks limit 1")
+                reader.execute("select id from durabo.tasks limit 1")
             started = time.monotonic()
             drain(db, n)
             seconds = time.monotonic() - started
-            db.execute("vacuum analyze ripresa.tasks")
+            db.execute("vacuum analyze durabo.tasks")
             after = sizes_of(db)
             if pinned:
                 reader.execute("commit")
-            db.execute("vacuum analyze ripresa.tasks")
+            db.execute("vacuum analyze durabo.tasks")
             run.record(
                 "snapshot_drain",
                 {"pinned": pinned, "tasks": n},
@@ -177,7 +177,7 @@ def main():
         for shape in ("empty", "tomorrow", "stranded", "priority", "history", "sensitivity"):
             with bench_database(shape) as url, connect(url) as conn:
                 run.server(conn)
-                conn.execute("select ripresa_v1.put_queue('bench','{}')")
+                conn.execute("select durabo_v1.put_queue('bench','{}')")
                 if shape == "history":
                     history(run, conn, args)
                 elif shape == "sensitivity":

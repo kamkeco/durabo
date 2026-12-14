@@ -3,13 +3,13 @@ it): the suite's commands mapped onto the SDK's public API. The producer side us
 (``Task.enqueue``, with a caller's own connection for a transaction; ``app.cancel``); the worker is
 ``app.worker()`` with the start command's options; each task's handler runs its instruction list
 through the Context (conformance_handlers.py). Kill points and handler_done come from the SDK's
-testing observer, ``ripresa.testing``'s ``boundary()``, when it has one (conformance_boundary.py),
+testing observer, ``durabo.testing``'s ``boundary()``, when it has one (conformance_boundary.py),
 and from the stand-in otherwise (conformance_observer.py).
 
     python e2e/workers/python/conformance.py            (the suite starts it, from the repository root)
     python e2e/workers/python/conformance.py <defect>   (broken-runners.e2e.ts: the SDK misconfigured, CONFIG_DEFECTS)
 
-``RIPRESA_CONFORMANCE_MUTANT`` patches one SDK guard in this process (conformance_mutants.py).
+``DURABO_CONFORMANCE_MUTANT`` patches one SDK guard in this process (conformance_mutants.py).
 """
 
 from __future__ import annotations
@@ -32,11 +32,11 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import conformance_mutants
 
-conformance_mutants.install(os.environ.get("RIPRESA_CONFORMANCE_MUTANT"))
+conformance_mutants.install(os.environ.get("DURABO_CONFORMANCE_MUTANT"))
 
+import durabo
 import psycopg
-import ripresa
-from ripresa import ValueProfileError
+from durabo import ValueProfileError
 
 import conformance_errors
 import conformance_handlers as handlers
@@ -44,7 +44,7 @@ from conformance_boundary import Boundary
 from conformance_observer import AttemptState, Observer
 
 try:  # the SDK's testing observer (Python round 12): the runner then needs no stand-in
-    import ripresa.testing
+    import durabo.testing
 
     HAS_BOUNDARY = True
 except ImportError:
@@ -61,7 +61,7 @@ SUPPORTS = [
     "keep_going",
     "transaction",
     *(handlers.E06 if handlers.HAS_E06 else ()),
-    *(("patch",) if hasattr(ripresa.Context, "patched") else ()),  # E11's ctx.patched
+    *(("patch",) if hasattr(durabo.Context, "patched") else ()),  # E11's ctx.patched
     "wake_ups",  # an API beyond the core (runners.json ships): E07's listener, the worker option wake_ups (T26)
 ]
 # The broken runners' controls that a Python application gets from the SDK's own options or its
@@ -161,7 +161,7 @@ payloads: dict[str, Any] = {}  # each started task's payload: only the leaky-log
 
 
 class Forward(logging.Handler):
-    """The SDK's logs: every record of the ``ripresa`` loggers as a ``log`` event, its message and
+    """The SDK's logs: every record of the ``durabo`` loggers as a ``log`` event, its message and
     every structured field (its args, its extra attributes, its exception and stack), for the suite's
     log audit (runner-protocol.md, "Events"; review B1), and on stderr for people."""
 
@@ -214,8 +214,8 @@ def runtime() -> handlers.Runtime:
 
 class Runner:
     def __init__(self) -> None:
-        self.app: ripresa.App | None = None
-        self.worker: ripresa.Worker | None = None
+        self.app: durabo.App | None = None
+        self.worker: durabo.Worker | None = None
         self.running: asyncio.Task[None] | None = None
         self.url = ""
         self.handles: dict[str, Any] = {}
@@ -224,15 +224,15 @@ class Runner:
         if command.get("protocol") != PROTOCOL:
             raise RuntimeError(f"runner protocol {PROTOCOL}, suite sent {command.get('protocol')}")
         self.url = command["database_url"]
-        log = logging.getLogger("ripresa")
+        log = logging.getLogger("durabo")
         log.setLevel(logging.DEBUG)
         log.propagate = False
         log.addHandler(Forward())
         if defect == "leaky-logger":
-            for name in ("ripresa", "ripresa.worker", "ripresa.client"):
+            for name in ("durabo", "durabo.worker", "durabo.client"):
                 logging.getLogger(name).addFilter(LeakyFilter())
         observer.install()
-        self.app = ripresa.App(self.url)
+        self.app = durabo.App(self.url)
         conformance_errors.register(command["handlers"])
         o = command["worker"]
         queue = o["queues"][0] if o["queues"] else "default"
@@ -289,13 +289,13 @@ class Runner:
             if defect == "leaky-worker-uuid" and isinstance(payload, dict) and "a" in payload:
                 # Include the rejected payload's first scalar next to the same ID in both channels.
                 value = payload["a"][0]
-                logging.getLogger("ripresa.client").warning(
+                logging.getLogger("durabo.client").warning(
                     "worker %s a=%s", LOG_WORKER, value, extra={"detail": f"worker {LOG_WORKER} a: {value}"}
                 )
             if defect == "leaky-uuid-key" and isinstance(payload, dict):
                 for name, value in payload.items():
                     if UUID.fullmatch(name):
-                        logging.getLogger("ripresa.client").warning(
+                        logging.getLogger("durabo.client").warning(
                             "%s=%s", name, value, extra={"detail": f"{name}: {value}", name: value}
                         )
             end = command.get("transaction")
@@ -334,7 +334,7 @@ class Runner:
         app: Any = self.app
         try:
             sent = await app.send(to, command["topic"], handlers.native(command.get("payload")))
-        except ripresa.TaskBound as exc:  # type: ignore[attr-defined]
+        except durabo.TaskBound as exc:  # type: ignore[attr-defined]
             protocol.emit(
                 {
                     "event": "rejected",

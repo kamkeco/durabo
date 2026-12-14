@@ -35,7 +35,7 @@ impl.Bind(ref.invariant("agent_members")) {
 
 ael.Invariant("audited_decision") {
     title = "Only an authenticated decision can answer approval"
-    statement = "Both send overloads reject ripresa: before lookup or durable numbering. decide delivers exactly to the matching open receive, never queues and audits the authenticated actor in the same transaction. A reused name cannot consume a late answer stored for an older wait."
+    statement = "Both send overloads reject durabo: before lookup or durable numbering. decide delivers exactly to the matching open receive, never queues and audits the authenticated actor in the same transaction. A reused name cannot consume a late answer stored for an older wait."
     category = "security"
     scope = [ref.component("agents")]
 }
@@ -70,7 +70,7 @@ ael.State(ref.component("agents"), "log") {
 }
 
 impl.Bind(ref.component("agents").state("log")) {
-    code = [impl.file("sql/ripresa/320_logs.sql")]
+    code = [impl.file("sql/durabo/320_logs.sql")]
 }
 
 ael.State(ref.component("agents"), "stream") {
@@ -83,7 +83,7 @@ ael.State(ref.component("agents"), "stream") {
 }
 
 impl.Bind(ref.component("agents").state("stream")) {
-    code = [impl.file("sql/ripresa/330_streams.sql")]
+    code = [impl.file("sql/durabo/330_streams.sql")]
 }
 
 ael.State(ref.component("agents"), "holds") {
@@ -103,7 +103,7 @@ ael.State(ref.component("agents"), "holds") {
 }
 
 impl.Bind(ref.component("agents").state("holds")) {
-    code = [impl.file("sql/ripresa/340_budgets.sql"), impl.file("sql/ripresa/110_enqueue.sql")]
+    code = [impl.file("sql/durabo/340_budgets.sql"), impl.file("sql/durabo/110_enqueue.sql")]
 }
 
 ael.Operation(ref.component("agents"), "append_log") {
@@ -123,7 +123,7 @@ ael.Operation(ref.component("agents"), "append_log") {
 }
 
 impl.Bind(ref.component("agents").operation("append_log")) {
-    code = [impl.file("sql/ripresa/320_logs.sql"), impl.file("sql/ripresa/310_checkpoints.sql")]
+    code = [impl.file("sql/durabo/320_logs.sql"), impl.file("sql/durabo/310_checkpoints.sql")]
     verified_by = [
         impl.file("e2e/tests/agents/log.e2e.ts")
         impl.file("e2e/tests/agents/log-plans.e2e.ts")
@@ -146,13 +146,13 @@ ael.Operation(ref.component("agents"), "append_stream") {
 }
 
 impl.Bind(ref.component("agents").operation("append_stream")) {
-    code = [impl.file("sql/ripresa/330_streams.sql")]
+    code = [impl.file("sql/durabo/330_streams.sql")]
     verified_by = [impl.file("e2e/tests/agents/streams.e2e.ts"), impl.file("e2e/tests/agents/streams-plans.e2e.ts")]
 }
 
 ael.Operation(ref.component("agents"), "follow") {
     title = "Read a window and surface trim gaps"
-    statement = "Commit LISTEN on ripresa_stream_<32 hex> before watch_stream. Extend the watch to the later deadline under FOR SHARE (1000–600000 ms), renew halfway, then stream_read after the cursor on every hint and poll. Return oldest retained position with the same snapshot."
+    statement = "Commit LISTEN on durabo_stream_<32 hex> before watch_stream. Extend the watch to the later deadline under FOR SHARE (1000–600000 ms), renew halfway, then stream_read after the cursor on every hint and poll. Return oldest retained position with the same snapshot."
     effects = ["io"]
     reads = [ref.component("agents").state("stream")]
     post = [
@@ -161,7 +161,7 @@ ael.Operation(ref.component("agents"), "follow") {
 }
 
 impl.Bind(ref.component("agents").operation("follow")) {
-    code = [impl.file("sql/ripresa/330_streams.sql"), impl.file("sql/ripresa/450_tick_agents.sql")]
+    code = [impl.file("sql/durabo/330_streams.sql"), impl.file("sql/durabo/450_tick_agents.sql")]
     verified_by = [
         impl.file("e2e/tests/agents/stream-watches.e2e.ts")
         impl.file("e2e/tests/agents/streams-plans.e2e.ts")
@@ -170,7 +170,7 @@ impl.Bind(ref.component("agents").operation("follow")) {
 
 ael.Operation(ref.component("agents"), "decide") {
     title = "Answer a pending human approval"
-    statement = "Validate approve or reject, name 1–238 bytes, reason ≤1000 bytes, data ≤64 KiB and depth ≤62 before task lookup. Lock then re-read ripresa:approval:<name>. A timeout wins only when resolved. Checkpoint decision, session_user, attribution, reason, data and fence time."
+    statement = "Validate approve or reject, name 1–239 bytes, reason ≤1000 bytes, data ≤64 KiB and depth ≤62 before task lookup. Lock then re-read durabo:approval:<name>. A timeout wins only when resolved. Checkpoint decision, session_user, attribution, reason, data and fence time."
     effects = ["io"]
     calls = [ref.component("signals").operation("resolve")]
     preserves = [ref.invariant("audited_decision")]
@@ -183,7 +183,7 @@ ael.Operation(ref.component("agents"), "decide") {
 }
 
 impl.Bind(ref.component("agents").operation("decide")) {
-    code = [impl.file("sql/ripresa/510_mailboxes.sql")]
+    code = [impl.file("sql/durabo/510_mailboxes.sql")]
     verified_by = [impl.file("e2e/tests/waits/approvals.e2e.ts")]
 }
 
@@ -207,7 +207,7 @@ ael.Operation(ref.component("agents"), "reserve") {
 }
 
 impl.Bind(ref.component("agents").operation("reserve")) {
-    code = [impl.file("sql/ripresa/340_budgets.sql")]
+    code = [impl.file("sql/durabo/340_budgets.sql")]
     verified_by = [impl.file("e2e/tests/agents/budgets.e2e.ts"), impl.file("e2e/tests/agents/stale-snapshots.e2e.ts")]
 }
 
@@ -223,7 +223,7 @@ ael.Operation(ref.component("agents"), "settle") {
 }
 
 impl.Bind(ref.component("agents").operation("settle")) {
-    code = [impl.file("sql/ripresa/340_budgets.sql")]
+    code = [impl.file("sql/durabo/340_budgets.sql")]
     verified_by = [impl.file("e2e/tests/agents/budgets.e2e.ts")]
 }
 
@@ -236,7 +236,7 @@ ael.Operation(ref.component("agents"), "charge") {
 }
 
 impl.Bind(ref.component("agents").operation("charge")) {
-    code = [impl.file("sql/ripresa/340_budgets.sql")]
+    code = [impl.file("sql/durabo/340_budgets.sql")]
     verified_by = [impl.file("specs/AgentBudget.tla"), impl.file("e2e/tests/agents/budgets.e2e.ts")]
 }
 
@@ -263,7 +263,7 @@ ael.Decision("turn_window") {
     title = "Keep conversation windows out of replay"
     statement = "Long conversations live in indexed logs. Only a compact append answer participates in replay. Stream attempts remain distinguishable."
     rationale = "A turn can read its recent context without loading the entire transcript. Commit order matters to a reconnecting reader."
-    description = "The deferred SDK design records the exact log window as a ripresa:log_read step with log, from and to. On exists use the committed entries for the cache. Stream readers restart display for (run,seq) on a later epoch or higher try in that epoch. A new run is a separate call. Appends use short transactions independent of provider work."
+    description = "The deferred SDK design records the exact log window as a durabo:log_read step with log, from and to. On exists use the committed entries for the cache. Stream readers restart display for (run,seq) on a later epoch or higher try in that epoch. A new run is a separate call. Appends use short transactions independent of provider work."
     governs = [
         ref.component("agents").operation("append_log")
         ref.component("agents").operation("append_stream")

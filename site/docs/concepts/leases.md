@@ -60,9 +60,9 @@ Three tools narrow or close the gap:
 import asyncio
 import sys
 
-import ripresa
+import durabo
 
-app = ripresa.App("postgresql://ripresa:ripresa@localhost:5432/ripresa")
+app = durabo.App("postgresql://durabo:durabo@localhost:5432/durabo")
 
 
 def charge_card(order_id: str, key: str, token: str) -> str:
@@ -73,7 +73,7 @@ def charge_card(order_id: str, key: str, token: str) -> str:
 
 
 @app.task("charge", queue="payments", max_attempts=5)
-async def charge(ctx: ripresa.Context, order_id: str) -> str:
+async def charge(ctx: durabo.Context, order_id: str) -> str:
     key = ctx.idempotency_key("charge")  # the same in every attempt
     token = str(ctx.fencing_token)  # "<task id>:<epoch>": this attempt's
     ctx.ensure_lease()  # raises LeaseLost if this attempt may no longer act

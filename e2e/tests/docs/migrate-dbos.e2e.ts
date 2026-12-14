@@ -1,7 +1,7 @@
-// The DBOS migration guide (site/docs/guides/from-dbos.md): DBOS's starter app, moved to Ripresa,
+// The DBOS migration guide (site/docs/guides/from-dbos.md): DBOS's starter app, moved to Durabo,
 // runs end to end as the page has it, and so does its queue example. The page's files are written
 // as the page has them and run on the SDK's own virtualenv against the test database, with
-// RIPRESA_DSN, as the page's programs read it.
+// DURABO_DSN, as the page's programs read it.
 //
 // The app's process (its routes and its worker) dies twice in the greeting's transactional step, at
 // the SDK's own fault points, through e2e/tests/docs/faulted.py: before the commit, so nothing is
@@ -31,23 +31,23 @@ function writeSample(dir: string, sample: Sample): string {
   return name;
 }
 
-/** Runs one of the page's programs on the SDK's virtualenv, with only the page's own settings (RIPRESA_DSN, PORT), and RIPRESA_FAULTS through the driver. */
+/** Runs one of the page's programs on the SDK's virtualenv, with only the page's own settings (DURABO_DSN, PORT), and DURABO_FAULTS through the driver. */
 function program(procs: Processes, dir: string, name: string, args: string[], env: Record<string, string>) {
   return procs.spawn(name, ['uv', 'run', '--project', join(REPO_ROOT, 'sdk', 'python'), '--frozen', '--quiet', 'python', ...args], {
     cwd: dir,
-    env: { PGOPTIONS: undefined, VIRTUAL_ENV: undefined, UV_PROJECT_ENVIRONMENT: undefined, PYTHONPATH: undefined, RIPRESA_FAULTS: undefined, PYTHONDONTWRITEBYTECODE: '1', ...env },
+    env: { PGOPTIONS: undefined, VIRTUAL_ENV: undefined, UV_PROJECT_ENVIRONMENT: undefined, PYTHONPATH: undefined, DURABO_FAULTS: undefined, PYTHONDONTWRITEBYTECODE: '1', ...env },
   });
 }
 
 test.describe('docs: moving from DBOS', () => {
   test("DBOS's starter app, moved: its process dies before and after the greeting's commit, and the greeting is counted once", { timeout: 240_000 }, async ({ clock, db, procs }) => {
     const page = docPage('guides/from-dbos.md');
-    const dir = mkdtempSync(join(tmpdir(), 'ripresa-from-dbos-'));
+    const dir = mkdtempSync(join(tmpdir(), 'durabo-from-dbos-'));
     try {
       expect([writeSample(dir, page.sample('main')), writeSample(dir, page.sample('migrate'))]).toEqual(['main.py', 'migrate.py']);
       await clock.set('2030-01-01T00:00:00.000Z');
       await clock.followDatabase();
-      const env = { RIPRESA_DSN: db.url, PORT: '0' };
+      const env = { DURABO_DSN: db.url, PORT: '0' };
 
       // dbos migrate's job: the engine is there already (a test install), and the table is made.
       const migrate = await program(procs, dir, 'dbos-migrate', ['migrate.py'], env);
@@ -57,9 +57,9 @@ test.describe('docs: moving from DBOS', () => {
 
       // The first process dies inside the transaction, before its commit: the visit gets no answer.
       const start = async (name: string, faults?: string) => {
-        const proc = await program(procs, dir, name, faults === undefined ? ['main.py'] : [FAULTED, 'main.py'], faults === undefined ? env : { ...env, RIPRESA_FAULTS: faults });
+        const proc = await program(procs, dir, name, faults === undefined ? ['main.py'] : [FAULTED, 'main.py'], faults === undefined ? env : { ...env, DURABO_FAULTS: faults });
         const serving = await proc.waitForLine(/^serving http:\/\/127\.0\.0\.1:(\d+)$/, { timeoutMs: 120_000 });
-        await proc.waitForLine(/ripresa\.worker: worker \S+ started/, { timeoutMs: 120_000 });
+        await proc.waitForLine(/durabo\.worker: worker \S+ started/, { timeoutMs: 120_000 });
         return { proc, url: `http://127.0.0.1:${serving.match[1]}` };
       };
       const first = await start('dbos-app-1', 'transaction.before_commit:kill');
@@ -69,8 +69,8 @@ test.describe('docs: moving from DBOS', () => {
       );
       expect(visit).toBe('no answer (TypeError)');
       expect((await first.proc.waitForExit({ timeoutMs: 60_000 })).code).toBe(137);
-      const task = await waitUntil(async () => (await db.query<{ id: string }>("select id from ripresa.tasks where task = 'greeting'"))[0], 'the greeting task', { timeoutMs: 10_000 });
-      expect((await db.one<{ state: string }>('select state from ripresa_v1.task($1)', [task.id])).state).toBe('running');
+      const task = await waitUntil(async () => (await db.query<{ id: string }>("select id from durabo.tasks where task = 'greeting'"))[0], 'the greeting task', { timeoutMs: 10_000 });
+      expect((await db.one<{ state: string }>('select state from durabo_v1.task($1)', [task.id])).state).toBe('running');
       expect(await rows(), 'rolled back with the step').toEqual([]);
 
       // Its lease runs out; the next process takes the task over and dies after the commit, before
@@ -92,15 +92,15 @@ test.describe('docs: moving from DBOS', () => {
       const session = new pg.Client({ connectionString: db.url });
       await session.connect();
       try {
-        await session.query('select ripresa_v1.tick()');
+        await session.query('select durabo_v1.tick()');
       } finally {
         await session.end();
       }
-      expect((await db.one<{ state: string }>('select state from ripresa_v1.task($1)', [task.id])).state).toBe('scheduled');
+      expect((await db.one<{ state: string }>('select state from durabo_v1.task($1)', [task.id])).state).toBe('scheduled');
       await clock.advance(2_000);
       const third = await start('dbos-app-3');
-      await expect.poll(async () => (await db.one<{ state: string }>('select state from ripresa_v1.task($1)', [task.id])).state, { timeout: 60_000 }).toBe('succeeded');
-      const done = await db.one<{ result: string; failures: number; losses: number }>('select result, failures, losses from ripresa_v1.task($1)', [task.id]);
+      await expect.poll(async () => (await db.one<{ state: string }>('select state from durabo_v1.task($1)', [task.id])).state, { timeout: 60_000 }).toBe('succeeded');
+      const done = await db.one<{ result: string; failures: number; losses: number }>('select result, failures, losses from durabo_v1.task($1)', [task.id]);
       expect(done.result).toBe(greeting);
       expect(done.losses, 'two lost leases, no failure').toBe(2);
       expect(done.failures).toBe(0);
@@ -121,15 +121,15 @@ test.describe('docs: moving from DBOS', () => {
 
   test("DBOS's queue example, moved: fanned out to child tasks and fanned in, its results in order", { timeout: 120_000 }, async ({ db, procs }) => {
     const page = docPage('guides/from-dbos.md');
-    const dir = mkdtempSync(join(tmpdir(), 'ripresa-from-dbos-'));
+    const dir = mkdtempSync(join(tmpdir(), 'durabo-from-dbos-'));
     try {
       expect(writeSample(dir, page.sample('fanout'))).toBe('fanout.py');
-      const run = await program(procs, dir, 'dbos-fanout', ['fanout.py', 'a', 'b', 'c'], { RIPRESA_DSN: db.url });
+      const run = await program(procs, dir, 'dbos-fanout', ['fanout.py', 'a', 'b', 'c'], { DURABO_DSN: db.url });
       const exit = await run.waitForExit({ timeoutMs: 90_000 });
       expect(exit.code, run.output()).toBe(0);
       expect(run.output('out').trim()).toBe("['A', 'B', 'C']");
       // One parent and its three children, each succeeded: finished tasks, read over both places.
-      const tasks = await db.query<{ task: string; state: string }>("select task, state from ripresa_test.tasks where task in ('process-tasks', 'process-task') order by task");
+      const tasks = await db.query<{ task: string; state: string }>("select task, state from durabo_test.tasks where task in ('process-tasks', 'process-task') order by task");
       expect(tasks).toEqual([
         { task: 'process-task', state: 'succeeded' },
         { task: 'process-task', state: 'succeeded' },

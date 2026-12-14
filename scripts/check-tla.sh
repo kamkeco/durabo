@@ -21,8 +21,8 @@
 #     PATH, whose `-version` succeeds);
 #   - otherwise in Docker, on a JRE image pinned by digest, in a container
 #     capped at --memory 1536m --cpus 2;
-#   - with the Java heap capped at RIPRESA_TLC_HEAP (default 1g) and
-#     RIPRESA_TLC_WORKERS workers (default 2) either way;
+#   - with the Java heap capped at DURABO_TLC_HEAP (default 1g) and
+#     DURABO_TLC_WORKERS workers (default 2) either way;
 #   - one check at a time: never two models at once.
 #
 # Usage:
@@ -37,10 +37,10 @@
 #                                         # job per model, in parallel
 #
 # Environment:
-#   RIPRESA_TLC_LOCAL    1: local Java only; 0: Docker only; unset: local if one works
-#   RIPRESA_TLC_HEAP     Java heap cap, as for -Xmx (default 1g)
-#   RIPRESA_TLC_WORKERS  TLC worker threads (default 2)
-#   RIPRESA_TLC_IMAGE    JRE image for Docker; must be pinned by digest (@sha256:)
+#   DURABO_TLC_LOCAL    1: local Java only; 0: Docker only; unset: local if one works
+#   DURABO_TLC_HEAP     Java heap cap, as for -Xmx (default 1g)
+#   DURABO_TLC_WORKERS  TLC worker threads (default 2)
+#   DURABO_TLC_IMAGE    JRE image for Docker; must be pinned by digest (@sha256:)
 #   TLA2TOOLS_URL        where to fetch tla2tools.jar when specs/.tools has none
 #                        (default: the pinned release's immutable URL; whatever
 #                        is downloaded must match the pinned SHA-256, and a
@@ -56,9 +56,9 @@ jar="$specs/.tools/tla2tools.jar"
 jar_sha256=936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88
 url=${TLA2TOOLS_URL:-https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar}
 # eclipse-temurin:21-jre, pinned to the multi-platform index digest.
-image=${RIPRESA_TLC_IMAGE:-eclipse-temurin:21-jre@sha256:f37956012e0cb88400e5b3689aeae2d2d735364c1922ae2225536163b5a99f56}
-heap=${RIPRESA_TLC_HEAP:-1g}
-workers=${RIPRESA_TLC_WORKERS:-2}
+image=${DURABO_TLC_IMAGE:-eclipse-temurin:21-jre@sha256:f37956012e0cb88400e5b3689aeae2d2d735364c1922ae2225536163b5a99f56}
+heap=${DURABO_TLC_HEAP:-1g}
+workers=${DURABO_TLC_WORKERS:-2}
 
 # config, module, expected outcome (see the header). Witness entries name the
 # correct config whose constants they use.
@@ -450,19 +450,19 @@ find_java() {
 }
 
 choose_runner() {
-  case "${RIPRESA_TLC_LOCAL:-}" in
-    1) java=$(find_java) || die "RIPRESA_TLC_LOCAL=1, but no working java (set JAVA_HOME or PATH)"
+  case "${DURABO_TLC_LOCAL:-}" in
+    1) java=$(find_java) || die "DURABO_TLC_LOCAL=1, but no working java (set JAVA_HOME or PATH)"
        runner=local ;;
     0) runner=docker ;;
     "") if java=$(find_java); then runner=local; else runner=docker; fi ;;
-    *) die "RIPRESA_TLC_LOCAL must be 0, 1 or unset" ;;
+    *) die "DURABO_TLC_LOCAL must be 0, 1 or unset" ;;
   esac
   if [[ $runner == docker ]]; then
     command -v docker >/dev/null 2>&1 || die "no working java and no docker (install a JDK 11+, or Docker)"
-    [[ $image == *@sha256:* ]] || die "RIPRESA_TLC_IMAGE must be pinned by digest (image@sha256:...)"
+    [[ $image == *@sha256:* ]] || die "DURABO_TLC_IMAGE must be pinned by digest (image@sha256:...)"
   fi
-  [[ $heap =~ ^[0-9]+[mMgG]$ ]] || die "RIPRESA_TLC_HEAP must look like 1g or 1536m"
-  [[ $workers =~ ^[1-9][0-9]*$ ]] || die "RIPRESA_TLC_WORKERS must be a positive integer"
+  [[ $heap =~ ^[0-9]+[mMgG]$ ]] || die "DURABO_TLC_HEAP must look like 1g or 1536m"
+  [[ $workers =~ ^[1-9][0-9]*$ ]] || die "DURABO_TLC_WORKERS must be a positive integer"
 }
 
 # Deadlock detection stays on (no -deadlock flag): see the header.

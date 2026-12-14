@@ -9,7 +9,7 @@ An open-source project that's ready for outside contributors and users from its 
 ## Why
 
 - The project exists because DBOS put cross-executor recovery, auto-upgrade and sharding behind a paid tier. The promise that correctness stays free has to be written down before anyone relies on it ([HANDOFF](../HANDOFF.md#licence-governance-and-money)).
-- Absurd's pull-request template gives its company the right to choose the licence terms of contributions ([Opus report](../research/opus-report.md), §b). Ripresa asks for a DCO sign-off and nothing more.
+- Absurd's pull-request template gives its company the right to choose the licence terms of contributions ([Opus report](../research/opus-report.md), §b). Durabo asks for a DCO sign-off and nothing more.
 - Maintainer concentration and AI-generated contribution noise are named risks: 285 of Absurd's 313 commits come from one person, and Absurd now requires contributors to disclose AI use ([Opus report](../research/opus-report.md), §b and §d).
 
 ## Scope
@@ -23,7 +23,7 @@ An open-source project that's ready for outside contributors and users from its 
 - A versioning policy:
   - what semantic versioning covers: the SQL API, the SDK APIs, the CLI, metric and span names, and configuration;
   - how long old minor versions get fixes, and how deprecations work;
-  - one version number shared by the engine, the SDKs and the tools, so "Ripresa 1.4" means one thing.
+  - one version number shared by the engine, the SDKs and the tools, so "Durabo 1.4" means one thing.
 - CI: lint and test the SQL, Python and TypeScript, against every PostgreSQL major version still supported upstream, and behind PgBouncer.
 - Release engineering: signed artifacts (Sigstore), SBOMs and build provenance for PyPI, npm and the tools' container image, plus a changelog.
 - A smoke test on managed PostgreSQL services (RDS, Cloud SQL, Neon and Supabase) before each release. The accounts cost money, so that part waits for Duy.

@@ -1,6 +1,17 @@
 version = 1
-revision = 3
+revision = 5
 requires-python = ">=3.11"
+
+[[package]]
+name = "durabo-bench"
+version = "0.0.0"
+source = { virtual = "." }
+dependencies = [
+    { name = "psycopg", extra = ["binary"] },
+]
+
+[package.metadata]
+requires-dist = [{ name = "psycopg", extras = ["binary"], specifier = ">=3.2,<4" }]
 
 [[package]]
 name = "psycopg"
@@ -81,17 +92,6 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/5d/d5/cf0cbd1ea5a7d8167fe2c6953efde19101f7b193bd61a23e6d622ad6854c/psycopg_binary-3.3.6-cp315-cp315-musllinux_1_2_x86_64.whl", hash = "sha256:303732e798fe6729f8e12021b9c96107df8e95ecec4dd487c67b98ec2a59435e", size = 4336388, upload-time = "2026-09-18T13:22:45.576Z" },
     { url = "https://files.pythonhosted.org/packages/98/33/e2a5b36edf8aa422f6fa4b894756eb33dc93b36df5f65121280bb8b929c4/psycopg_binary-3.3.6-cp315-cp315-win_amd64.whl", hash = "sha256:2f122603f36050937982abf9668d8bc4769a79f7c93a65013b1c49f1cab7b56b", size = 3756154, upload-time = "2026-09-18T13:22:51.283Z" },
 ]
-
-[[package]]
-name = "ripresa-bench"
-version = "0.0.0"
-source = { virtual = "." }
-dependencies = [
-    { name = "psycopg", extra = ["binary"] },
-]
-
-[package.metadata]
-requires-dist = [{ name = "psycopg", extras = ["binary"], specifier = ">=3.2,<4" }]
 
 [[package]]
 name = "typing-extensions"

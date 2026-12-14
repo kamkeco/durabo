@@ -34,7 +34,7 @@ the database's terminal counts. The smoke run uses 40 tasks, the full run 5,000.
 | 3 | 8, 32 | 1 |
 
 The checkpoint shapes use each engine's replay read before writing the same three values.
-Ripresa and Absurd read the task's checkpoint list once. The pgtask probe reads each
+Durabo and Absurd read the task's checkpoint list once. The pgtask probe reads each
 step individually. Each write and completion commits separately. No experimental indexes,
 claim rewrites, SDK workers or notification switches are applied. Compare only rows from
 the same run. The JSON includes the pins, server settings, hardware and engine hash.

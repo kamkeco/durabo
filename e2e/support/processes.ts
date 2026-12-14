@@ -51,7 +51,7 @@ export interface SpawnOptions {
 
 const MAX_LINES = 20_000;
 const MAX_LINE_CHARS = 16_384;
-const ECHO = process.env.RIPRESA_E2E_LOGS === '1';
+const ECHO = process.env.DURABO_E2E_LOGS === '1';
 
 function clock(at: number): string {
   return new Date(at).toTimeString().slice(0, 8) + '.' + String(at % 1000).padStart(3, '0');

@@ -10,7 +10,7 @@ holds beforehand only what the page leaves to its reader:
   saying it was called, so the test counts the calls, and the payment returns the order's cents.
   The synchronous facade's sample (sync) runs after the overview's code, in the same module: it
   uses the overview's ``app``, ``charge`` and ``Order``.
-- schedules, encryption: ``ripresa`` and ``dsn`` (the README's first sample imports one, and the
+- schedules, encryption: ``durabo`` and ``dsn`` (the README's first sample imports one, and the
   reader has the other), and for encryption a ``key``, 32 random bytes.
 
 What then runs is the page's, too: ``main()`` for overview-main; for overview-worker, the command
@@ -20,7 +20,7 @@ startup; encryption enqueues a task on the sample's App, with the argument in it
 prints its id.
 
 The testing kit's sample (testing) is a test module, run by pytest with the SDK's plugin, ``-p
-ripresa.testing.pytest``, as its section says, on ``RIPRESA_TEST_DSN``. The driver supplies only
+durabo.testing.pytest``, as its section says, on ``DURABO_TEST_DSN``. The driver supplies only
 ``myproject.tasks``, the reader's own module (``MYPROJECT_TASKS``), beside it; with the argument
 ``charges-twice`` its handler charges twice, a mistake the sample's assertions must catch. It prints
 each test's outcome and pytest's exit code as JSON lines.
@@ -51,9 +51,9 @@ def send_receipt(order: Any) -> None:
 MYPROJECT_TASKS = '''\
 from typing import Any
 
-import ripresa
+import durabo
 
-app = ripresa.App("postgresql://user:pass@host/db")  # production's: the plugin moves it to the test's
+app = durabo.App("postgresql://user:pass@host/db")  # production's: the plugin moves it to the test's
 
 
 def charge_card(order: dict[str, Any]) -> str:
@@ -61,7 +61,7 @@ def charge_card(order: dict[str, Any]) -> str:
 
 
 @app.task("place_order", queue="orders")
-async def place_order(ctx: ripresa.Context, order: dict[str, Any]) -> str:
+async def place_order(ctx: durabo.Context, order: dict[str, Any]) -> str:
     receipt = await ctx.step("charge", lambda: charge_card(order))
     await ctx.sleep(86_400)  # a day before shipping
     return receipt
@@ -98,7 +98,7 @@ def run_testing(sample: str, *, mistake: bool) -> int:
     sys.path.insert(0, here)
     outcomes = Outcomes()
     code = pytest.main(
-        ["-p", "ripresa.testing.pytest", "-q", "-o", "ripresa_app=myproject.tasks:app", "-o", "asyncio_mode=strict",
+        ["-p", "durabo.testing.pytest", "-q", "-o", "durabo_app=myproject.tasks:app", "-o", "asyncio_mode=strict",
          "--rootdir", here, "-p", "no:cacheprovider", sample],
         plugins=[outcomes],
     )  # fmt: skip
@@ -133,11 +133,11 @@ def main() -> None:
             exec(argument[0], readme.__dict__)  # noqa: S102 (the sample's own worker command)
         return
 
-    import ripresa
+    import durabo
 
     dsn = os.environ["README_DSN"]
     if what == "schedules":
-        readme = load(sample, {"ripresa": ripresa, "dsn": dsn})
+        readme = load(sample, {"durabo": durabo, "dsn": dsn})
 
         async def reconcile() -> None:
             async with readme.app:
@@ -146,10 +146,10 @@ def main() -> None:
 
         asyncio.run(reconcile())
     elif what == "encryption":
-        readme = load(sample, {"ripresa": ripresa, "dsn": dsn, "key": os.urandom(32)})
+        readme = load(sample, {"durabo": durabo, "dsn": dsn, "key": os.urandom(32)})
 
         @readme.app.task("readme_secret", queue="readme")
-        async def secret(ctx: ripresa.Context, payload: dict[str, str]) -> None: ...
+        async def secret(ctx: durabo.Context, payload: dict[str, str]) -> None: ...
 
         async def enqueue() -> None:
             async with readme.app:

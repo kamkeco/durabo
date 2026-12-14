@@ -20,7 +20,7 @@ const HISTORY = ['checkpoints', 'attempts', 'messages', 'wait_results'];
 // What the current transaction has written so far, per table, triggers included, less the metric
 // deltas, which rule (f) doesn't count (contract section 8; one append a transition, E18).
 const WRITES_SQL = `select relname as name, n_tup_ins::int as ins, n_tup_upd::int as upd, n_tup_del::int as del
-  from pg_stat_xact_user_tables where schemaname = 'ripresa' and relname <> 'metric_deltas'`;
+  from pg_stat_xact_user_tables where schemaname = 'durabo' and relname <> 'metric_deltas'`;
 type Writes = { name: string; ins: number; upd: number; del: number };
 
 /** One tick in its own transaction: its report, the rows it wrote, and its deletes per table. */
@@ -55,11 +55,11 @@ async function measuredTick(e: Engine) {
   };
 }
 
-const exists = async (e: Engine, id: string) => (await e.query('select 1 from ripresa_test.tasks where id = $1', [id])).length > 0;
+const exists = async (e: Engine, id: string) => (await e.query('select 1 from durabo_test.tasks where id = $1', [id])).length > 0;
 
 /** Completes the claimed leases in one statement. */
 async function completeAll(e: Engine, leases: Array<{ task_id: string; epoch: string | number; lease_token: string }>) {
-  await e.query(`select ripresa_v1.complete(c.t, c.e, c.l, '1') from unnest($1::uuid[], $2::bigint[], $3::uuid[]) as c(t, e, l)`, [
+  await e.query(`select durabo_v1.complete(c.t, c.e, c.l, '1') from unnest($1::uuid[], $2::bigint[], $3::uuid[]) as c(t, e, l)`, [
     leases.map((l) => l.task_id),
     leases.map((l) => l.epoch),
     leases.map((l) => l.lease_token),
@@ -110,7 +110,7 @@ test.describe('retention drains what names a task before the task, within its bo
     const kids = (
       await e.query<{ id: string }>(
         `select s.child_id as id from generate_series(0, 599) as g,
-           lateral ripresa_v1.spawn($1, $2, $3, g, 'spawn-' || g, 'child', '{}', '{"queue": "kids"}') as s`,
+           lateral durabo_v1.spawn($1, $2, $3, g, 'spawn-' || g, 'child', '{}', '{"queue": "kids"}') as s`,
         [p.task_id, p.epoch, p.lease_token],
       )
     ).map((r) => r.id);
@@ -118,8 +118,8 @@ test.describe('retention drains what names a task before the task, within its bo
     const claimed = await e.claim('kids', { caps: CAPS, limit: 600 });
     expect(claimed).toHaveLength(600);
     await completeAll(e, claimed);
-    expect((await e.one<{ n: number }>('select count(*)::int as n from ripresa.wait_results where task_id = $1', [parent])).n).toBe(600);
-    await e.query(`select ripresa_v1.send(jsonb_build_object('task_id', $1::text), 't', to_jsonb(g)) from generate_series(1, 600) as g`, [parent]);
+    expect((await e.one<{ n: number }>('select count(*)::int as n from durabo.wait_results where task_id = $1', [parent])).n).toBe(600);
+    await e.query(`select durabo_v1.send(jsonb_build_object('task_id', $1::text), 't', to_jsonb(g)) from generate_series(1, 600) as g`, [parent]);
     expect(await e.complete(await e.claimOne('q', { caps: CAPS }), null)).toBe('ok');
     const total = await drain(e, parent, 40);
     // The children's attempts, the parent's 601 checkpoints and 2 attempts, its 600 messages and 600
@@ -134,11 +134,11 @@ test.describe('retention drains what names a task before the task, within its bo
     await e.putQueue('q', { retention_ms: 0 });
     const id = await e.enqueue('q', 'job', {});
     await e.query(
-      `insert into ripresa.messages (task_id, topic, position, payload, sent_at)
-       select $1, 't', g, to_jsonb(g), ripresa.now() from generate_series(1, 10000) as g`,
+      `insert into durabo.messages (task_id, topic, position, payload, sent_at)
+       select $1, 't', g, to_jsonb(g), durabo.now() from generate_series(1, 10000) as g`,
       [id],
     );
-    await e.query('update ripresa.tasks set mailbox_seq = 10000 where id = $1', [id]);
+    await e.query('update durabo.tasks set mailbox_seq = 10000 where id = $1', [id]);
     expect(await e.complete(await e.claimOne('q', { caps: CAPS }), null)).toBe('ok');
     const total = await drain(e, id, 40);
     expect({ history: total.history, deleted: total.deleted }).toEqual({ history: 10_001, deleted: 1 });
@@ -166,12 +166,12 @@ test.describe('retention drains what names a task before the task, within its bo
     await e.advance(60_000);
     expect((await e.tick(60_000)).report.retention).toMatchObject({ fence_published: true, deleted: 0 });
     await settlePublished(db, e);
-    const holder = await sessions.holding('holder', 'select 1 from ripresa.wait_results where task_id = $1 for update', [parent]);
+    const holder = await sessions.holding('holder', 'select 1 from durabo.wait_results where task_id = $1 for update', [parent]);
     const watched = await tickWatched(db, e);
     expect(watched.blocked).toBeNull();
     expect(watched.report!.retention).toMatchObject({ deleted: 0, locked: 1, errors: 0 });
     expect(await exists(e, parent)).toBe(true);
-    expect(await e.query('select backoff_ms from ripresa.retention_deferred where task_id = $1', [parent])).toEqual([{ backoff_ms: 0 }]);
+    expect(await e.query('select backoff_ms from durabo.retention_deferred where task_id = $1', [parent])).toEqual([{ backoff_ms: 0 }]);
     await holder.rollback();
     await e.advance(1_000);
     expect((await e.tick(60_000)).report.retention).toMatchObject({ deleted: 1, locked: 0 });
@@ -185,37 +185,37 @@ test.describe('retention drains what names a task before the task, within its bo
     const e = await Engine.open(db);
     const id = await e.enqueue('q', 'job', {});
     expect((await send(e, id, 't', 1)).status).toBe('queued');
-    await e.query('delete from ripresa.tasks where id = $1', [id]);
+    await e.query('delete from durabo.tasks where id = $1', [id]);
     expect(await exists(e, id)).toBe(false);
-    expect(await e.query('select topic from ripresa.messages where task_id = $1', [id])).toEqual([{ topic: 't' }]);
+    expect(await e.query('select topic from durabo.messages where task_id = $1', [id])).toEqual([{ topic: 't' }]);
   });
 
   test('purge reads at most its 10,000 rows of history across 1,000 ids, and deletes a mailbox through retention', async ({ db }) => {
     const e = await Engine.open(db);
-    await e.query(`select ripresa_v1.enqueue('q', 'job', '{}', '{}') from generate_series(1, 1000)`);
+    await e.query(`select durabo_v1.enqueue('q', 'job', '{}', '{}') from generate_series(1, 1000)`);
     await completeAll(e, await e.claim('q', { caps: CAPS, limit: 1000 }));
-    const ids = (await e.query<{ id: string }>("select id from ripresa_test.tasks where queue = 'q' order by id")).map((r) => r.id);
+    const ids = (await e.query<{ id: string }>("select id from durabo_test.tasks where queue = 'q' order by id")).map((r) => r.id);
     expect(ids).toHaveLength(1000);
     // In id order: one attempt and 10,001 checkpoints, past the budget, then 999 of one attempt.
     await e.query(
-      `insert into ripresa.checkpoints (task_id, seq, kind, name, value, epoch, created_at)
-       select $1, g, 'step', 's', '{"ok": 1}', 1, ripresa.now() from generate_series(0, 10000) as g`,
+      `insert into durabo.checkpoints (task_id, seq, kind, name, value, epoch, created_at)
+       select $1, g, 'step', 's', '{"ok": 1}', 1, durabo.now() from generate_series(0, 10000) as g`,
       [ids[0]],
     );
     const s = await db.session();
-    const plans = await statementPlans(s, `select * from ripresa_v1.purge(array[${ids.map((i) => `'${i}'`).join(',')}]::uuid[], 'budget')`);
+    const plans = await statementPlans(s, `select * from durabo_v1.purge(array[${ids.map((i) => `'${i}'`).join(',')}]::uuid[], 'budget')`);
     expect(historyReads(plans.map((pl) => pl.plan))).toBeLessThanOrEqual(10_000);
     const statuses = await e.query<{ status: string; n: number }>(
-      "select status, count(*)::int as n from ripresa_v1.purge($1::uuid[], 'budget') group by status",
+      "select status, count(*)::int as n from durabo_v1.purge($1::uuid[], 'budget') group by status",
       [ids],
     );
     expect(statuses).toEqual([{ status: 'scheduled', n: 1000 }]);
 
     // A mailbox goes with its task, through retention's statement.
     const boxed = await e.enqueue('m', 'job', {});
-    await e.query(`select ripresa_v1.send(jsonb_build_object('task_id', $1::text), 't', to_jsonb(g)) from generate_series(1, 30) as g`, [boxed]);
+    await e.query(`select durabo_v1.send(jsonb_build_object('task_id', $1::text), 't', to_jsonb(g)) from generate_series(1, 30) as g`, [boxed]);
     expect(await e.complete(await e.claimOne('m', { caps: CAPS }), null)).toBe('ok');
-    expect(await e.query("select * from ripresa_v1.purge(array[$1::uuid], 'mailbox')", [boxed])).toEqual([{ task_id: boxed, status: 'purged' }]);
-    expect(await e.query('select 1 from ripresa.messages where task_id = $1', [boxed])).toEqual([]);
+    expect(await e.query("select * from durabo_v1.purge(array[$1::uuid], 'mailbox')", [boxed])).toEqual([{ task_id: boxed, status: 'purged' }]);
+    expect(await e.query('select 1 from durabo.messages where task_id = $1', [boxed])).toEqual([]);
   });
 });

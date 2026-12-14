@@ -3,10 +3,10 @@ import ael.ref
 import ael.impl
 
 ael.Interface("command_line") {
-    title = "ripresa command line"
+    title = "durabo command line"
     statement = "Expose help, status, queues, tasks, schedules, versions, workers, doctor, export and migrate with human and machine output. Keep diagnostic messages and warnings separate from successful data. Use actionable errors and documented exit codes."
     mechanism = "api"
-    compatibility = "1.x preserves stable commands, JSON shapes and exits. Runtime name ripresa."
+    compatibility = "1.x preserves stable commands, JSON shapes and exits. Runtime name durabo."
     description = "0 success, 1 doctor problems, 2 usage, 3 connection, 4 schema or protocol, 5 permission, 6 missing object or held migration lock, 7 refused or incomplete, 70 internal, 130 interrupted, 143 terminated."
 }
 
@@ -78,7 +78,7 @@ impl.Bind(ref.invariant("whole_task")) {
 
 ael.Operation(ref.component("cli"), "connect") {
     title = "Prepare one bounded database session"
-    statement = "Read --url, RIPRESA_URL or PG variables and password file settings. Apply TLS and channel binding policy, UTF-8, owned isolation and timeouts. Negotiate before ordinary calls. Keep login values out of diagnostics. Retry rolled back owned transactions on 40001 and 40P01."
+    statement = "Read --url, DURABO_URL or PG variables and password file settings. Apply TLS and channel binding policy, UTF-8, owned isolation and timeouts. Negotiate before ordinary calls. Keep login values out of diagnostics. Retry rolled back owned transactions on 40001 and 40P01."
     effects = ["io"]
     calls = [ref.component("admin").operation("prepare")]
     preserves = [ref.invariant("safe_output")]

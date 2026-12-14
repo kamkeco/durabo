@@ -33,10 +33,10 @@ function statements(sample: Sample): string[] {
 /**
  * Rows each statement of a sample returned. A statement the page labels planned (its comment starts
  * "-- Planned", I5's revised OI-14 form) reads columns today's engine doesn't have: it must fail on
- * exactly that (42703) while `ripresa.tasks` lacks `reset_epoch`, and find nothing once it has it.
+ * exactly that (42703) while `durabo.tasks` lacks `reset_epoch`, and find nothing once it has it.
  */
 async function run(client: pg.Client, sample: Sample): Promise<(number | 'planned')[]> {
-  const planned = (await client.query("select 1 from pg_attribute where attrelid = 'ripresa.tasks'::regclass and attname = 'reset_epoch'")).rows.length === 0;
+  const planned = (await client.query("select 1 from pg_attribute where attrelid = 'durabo.tasks'::regclass and attname = 'reset_epoch'")).rows.length === 0;
   const out: (number | 'planned')[] = [];
   for (const statement of statements(sample)) {
     if (/^-- Planned/m.test(statement) && planned) {
@@ -83,7 +83,7 @@ test.describe('docs: the invariants page', () => {
     const e = await Engine.open(db);
     // Buckets for the virtual clock's day, as tick keeps them on a live install, so the finished task
     // lands in a bucket's partition (E17).
-    await e.query('select ripresa.history_ensure_buckets(ripresa.now())');
+    await e.query('select durabo.history_ensure_buckets(durabo.now())');
     // Each task's part is the order it's claimed in: tasks enqueued in the same millisecond tie on
     // run_at, and their ids (UUIDv7) don't order them within it.
     const enqueued = new Set<string>();
@@ -119,7 +119,7 @@ test.describe('docs: the invariants page', () => {
     // The page's views, in this session; the finished task is read through them, from the finished
     // tables its final transition moved it to.
     expect(await run(e.client, views)).toEqual([0]);
-    expect((await e.client.query('select 1 from ripresa.finished where id = $1', [done])).rows, 'the succeeded task, in its bucket').toHaveLength(1);
+    expect((await e.client.query('select 1 from durabo.finished where id = $1', [done])).rows, 'the succeeded task, in its bucket').toHaveLength(1);
     expect((await e.client.query('select state from pg_temp.tasks where id = $1', [done])).rows).toEqual([{ state: 'succeeded' }]);
     await e.client.query('create schema wb');
     await e.client.query('create table wb.enqueues (task_id uuid, idempotency_key text, queue text, committed boolean)');
@@ -145,11 +145,11 @@ test.describe('docs: the invariants page', () => {
     // The finished task, where its final transition moved it (E17's history layout), which the
     // page's checks read through their views: its row in the finished table, its attempts wherever
     // they are (the twin, or the live table for what the move left pending).
-    expect(await broken(page.sample('s'), 'update ripresa.finished set finished_at = null where id = $1', [done]), 'S1: a final task without finished_at').toBeGreaterThan(0);
-    expect(await broken(page.sample('s'), 'update ripresa.tasks set deleting = true where id = $1', [ready]), 'S: a deletion mark on a task that is not final').toBeGreaterThan(0);
-    expect(await broken(page.sample('s'), 'update ripresa.finished set deleting = true where id = $1', [done]), 'S: a deletion mark on a final task is legal').toBe(0);
-    expect(await broken(page.sample('i1'), `with live as (update ripresa.attempts set outcome = 'running' where task_id = $1 returning 1)
-      update ripresa.finished_attempts set outcome = 'running' where task_id = $1`, [done]), 'I1: a running attempt of a finished task').toBeGreaterThan(0);
+    expect(await broken(page.sample('s'), 'update durabo.finished set finished_at = null where id = $1', [done]), 'S1: a final task without finished_at').toBeGreaterThan(0);
+    expect(await broken(page.sample('s'), 'update durabo.tasks set deleting = true where id = $1', [ready]), 'S: a deletion mark on a task that is not final').toBeGreaterThan(0);
+    expect(await broken(page.sample('s'), 'update durabo.finished set deleting = true where id = $1', [done]), 'S: a deletion mark on a final task is legal').toBe(0);
+    expect(await broken(page.sample('i1'), `with live as (update durabo.attempts set outcome = 'running' where task_id = $1 returning 1)
+      update durabo.finished_attempts set outcome = 'running' where task_id = $1`, [done]), 'I1: a running attempt of a finished task').toBeGreaterThan(0);
     expect(await broken(page.sample('i6'), "update wb.enqueues set committed = true where task_id = $1", [lost]), 'I6: a committed enqueue with no task').toBeGreaterThan(0);
   });
 });

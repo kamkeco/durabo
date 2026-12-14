@@ -19,7 +19,7 @@ const BIN = pgBin();
 
 interface Outcome { code: number | null; ssl: boolean | null; dn: string | null; message: string | null }
 
-/** `ripresa version --json` (whose stub hello records its session's pg_stat_ssl row): its exit, whether it was encrypted, and its error. */
+/** `durabo version --json` (whose stub hello records its session's pg_stat_ssl row): its exit, whether it was encrypted, and its error. */
 async function run(procs: Processes, server: TlsServer, home: string, url: string, env: Record<string, string> = {}): Promise<Outcome> {
   await server.sql('delete from public.seen');
   const r = await cli(procs, null, ['version', '--json'], { url, env: { HOME: home, ...env } });
@@ -31,9 +31,9 @@ const encrypted = (ssl: boolean) => ({ code: 0, ssl, message: null });
 
 test('TLS has libpq\'s meaning against a server with TLS on, then off: each mode, its fallback, the root certificate, the host name, client certificates and the PGSSL* variables, proven by pg_stat_ssl (CLI Astra review 1, S1)', { timeout: 180_000, skip: skipWithoutPg(BIN) }, async ({ procs }) => {
   const server = await startTlsServer(BIN);
-  const home = mkdtempSync('/tmp/ripresa-tls-home-');
+  const home = mkdtempSync('/tmp/durabo-tls-home-');
   const at = (url: string, env: Record<string, string> = {}) => run(procs, server, home, url, env);
-  const u = (params: Record<string, string> = {}, user = 'ripresa', host = 'localhost') => server.url(user, host, params);
+  const u = (params: Record<string, string> = {}, user = 'durabo', host = 'localhost') => server.url(user, host, params);
   try {
     // prefer, the default, encrypts when the server has TLS; disable never does.
     expect(await at(u())).toMatchObject(encrypted(true));
@@ -41,14 +41,14 @@ test('TLS has libpq\'s meaning against a server with TLS on, then off: each mode
     // require encrypts without checking a self-signed certificate, unless a root certificate is given: then it checks the CA.
     expect(await at(u({ sslmode: 'require' }))).toMatchObject(encrypted(true));
     expect(await at(u({ sslmode: 'require', sslrootcert: server.otherCert }))).toMatchObject({
-      code: 3, ssl: null, message: expect.stringMatching(new RegExp(`^the server's certificate at localhost:\\d+, database postgres, user ripresa failed the check against root certificate file ${server.otherCert}, which sslmode=require \\(sslmode in --url\\) makes: `)),
+      code: 3, ssl: null, message: expect.stringMatching(new RegExp(`^the server's certificate at localhost:\\d+, database postgres, user durabo failed the check against root certificate file ${server.otherCert}, which sslmode=require \\(sslmode in --url\\) makes: `)),
     });
     expect(await at(u({ sslmode: 'require', sslrootcert: server.serverCert }))).toMatchObject(encrypted(true));
     // verify-ca: the wrong CA is refused, the right one accepted, whatever the host name.
     expect(await at(u({ sslmode: 'verify-ca', sslrootcert: server.otherCert }))).toMatchObject({ code: 3, ssl: null, message: expect.stringContaining('failed the check against root certificate file') });
-    expect(await at(u({ sslmode: 'verify-ca', sslrootcert: server.serverCert }, 'ripresa', '127.0.0.1'))).toMatchObject(encrypted(true));
+    expect(await at(u({ sslmode: 'verify-ca', sslrootcert: server.serverCert }, 'durabo', '127.0.0.1'))).toMatchObject(encrypted(true));
     // verify-full: the certificate names localhost alone, so 127.0.0.1 is refused.
-    expect(await at(u({ sslmode: 'verify-full', sslrootcert: server.serverCert }, 'ripresa', '127.0.0.1'))).toMatchObject({
+    expect(await at(u({ sslmode: 'verify-full', sslrootcert: server.serverCert }, 'durabo', '127.0.0.1'))).toMatchObject({
       code: 3, ssl: null, message: expect.stringContaining("doesn't name the host 127.0.0.1, and sslmode=verify-full (sslmode in --url) checks that it does"),
     });
     expect(await at(u({ sslmode: 'verify-full', sslrootcert: server.serverCert }))).toMatchObject(encrypted(true));
@@ -82,7 +82,7 @@ test('TLS has libpq\'s meaning against a server with TLS on, then off: each mode
     expect(await at(u())).toMatchObject(encrypted(false));
     expect(await at(u({ sslmode: 'allow' }))).toMatchObject(encrypted(false));
     expect(await at(u({ sslmode: 'require' }))).toMatchObject({
-      code: 3, ssl: null, message: expect.stringMatching(/^the server at localhost:\d+, database postgres, user ripresa doesn't support TLS, and sslmode=require \(sslmode in --url\) needs it$/),
+      code: 3, ssl: null, message: expect.stringMatching(/^the server at localhost:\d+, database postgres, user durabo doesn't support TLS, and sslmode=require \(sslmode in --url\) needs it$/),
     });
     expect(await at(u(), { PGSSLMODE: 'verify-full', PGSSLROOTCERT: server.serverCert })).toMatchObject({ code: 3, message: expect.stringContaining("doesn't support TLS, and sslmode=verify-full (PGSSLMODE) needs it") });
   } finally {
@@ -93,10 +93,10 @@ test('TLS has libpq\'s meaning against a server with TLS on, then off: each mode
 
 test('CLI Astra review 2, B1: a repeated URL parameter takes its last value, as libpq\'s does, and the URL wins over the variables: Astra\'s three URLs never connect with less security than their last value asks for, the same parameters in the opposite order connect with what their last value asks for, and node-postgres gets each parameter once, decoded as libpq decodes it, proven by pg_stat_ssl', { timeout: 180_000, skip: skipWithoutPg(BIN) }, async ({ procs }) => {
   const server = await startTlsServer(BIN);
-  const home = mkdtempSync('/tmp/ripresa-tls-home-');
+  const home = mkdtempSync('/tmp/durabo-tls-home-');
   const at = (url: string, env: Record<string, string> = {}) => run(procs, server, home, url, env);
   // The query as written, repeats and all.
-  const raw = (query: string, path = 'postgres') => `postgresql://ripresa@localhost:${server.port}/${path}?${query}`;
+  const raw = (query: string, path = 'postgres') => `postgresql://durabo@localhost:${server.port}/${path}?${query}`;
   const right = encodeURIComponent(server.serverCert);
   const wrong = encodeURIComponent(server.otherCert);
   try {
@@ -129,12 +129,12 @@ test('CLI Astra review 2, B1: a repeated URL parameter takes its last value, as 
 });
 
 test('a TLS setting or value the CLI doesn\'t implement is refused before connecting, exit 2, and so is a weaker sslmode with sslrootcert=system, a missing root certificate and a private key others can read (CLI Astra review 1, S1)', async ({ procs }) => {
-  const dir = mkdtempSync('/tmp/ripresa-tls-refused-');
+  const dir = mkdtempSync('/tmp/durabo-tls-refused-');
   try {
     writeFileSync(join(dir, 'client.crt'), 'not read');
     writeFileSync(join(dir, 'client.key'), 'not read', { mode: 0o644 });
     // Nothing listens on port 1: a run that got as far as connecting exits 3.
-    const base = 'postgresql://ripresa@127.0.0.1:1/postgres';
+    const base = 'postgresql://durabo@127.0.0.1:1/postgres';
     const refused: Array<[string, Record<string, string>, string]> = [
       // Named, never shown: a value may be a secret (final review B3; secrets.e2e.ts).
       ['?sslmode=no-verify', {}, "sslmode in --url: the sslmode given isn't one of libpq's modes"],

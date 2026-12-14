@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """Wrap the CLI's single executable in a wheel for this platform, as ruff and uv ship theirs.
 
-    python3 cli/packaging/wheel.py --exe cli/dist/ripresa --out <dir> [--tag <platform tag>]
+    python3 cli/packaging/wheel.py --exe cli/dist/durabo --out <dir> [--tag <platform tag>]
 
 The executable goes in the wheel's .data/scripts, so pip and uv install it as the environment's
-`ripresa` script, byte for byte; the `ripresa_cli` module finds it (`python -m ripresa_cli ...`
-runs it, for an environment whose scripts aren't on PATH). The distribution is `ripresa-cli`, a
-placeholder until the project lead names it: the Python SDK is `ripresa`, with the import package
-`ripresa` and no scripts, so the two install side by side and `python -m ripresa migrate` stays the
+`durabo` script, byte for byte; the `durabo_cli` module finds it (`python -m durabo_cli ...`
+runs it, for an environment whose scripts aren't on PATH). The distribution is `durabo-cli`, a
+placeholder until the project lead names it: the Python SDK is `durabo`, with the import package
+`durabo` and no scripts, so the two install side by side and `python -m durabo migrate` stays the
 SDK's. Standard library only. Timestamps come from SOURCE_DATE_EPOCH and the entries are written in
 a fixed order with fixed modes, so two builds from one executable are identical.
 """
@@ -25,8 +25,8 @@ import time
 import zipfile
 from pathlib import Path
 
-DISTRIBUTION = "ripresa-cli"
-PACKAGE = "ripresa_cli"
+DISTRIBUTION = "durabo-cli"
+PACKAGE = "durabo_cli"
 CLI_DIR = Path(__file__).resolve().parent.parent
 
 # Each platform the single executable is built for, with the floor of the Node binary it is: Node
@@ -39,7 +39,7 @@ TAGS = {
     ("Darwin", "x86_64"): "macosx_13_0_x86_64",
 }
 
-INIT = '''"""The Ripresa command line, installed as the `ripresa` script by the ripresa-cli wheel."""
+INIT = '''"""The Durabo command line, installed as the `durabo` script by the durabo-cli wheel."""
 
 from __future__ import annotations
 
@@ -48,32 +48,32 @@ import sys
 import sysconfig
 
 
-def find_ripresa_bin() -> str:
-    """The path of the `ripresa` executable this wheel installed."""
+def find_durabo_bin() -> str:
+    """The path of the `durabo` executable this wheel installed."""
     dirs = [sysconfig.get_path("scripts")]
     if sys.version_info >= (3, 10):
         dirs.append(sysconfig.get_path("scripts", sysconfig.get_preferred_scheme("user")))
     # pip install --target puts the scripts in <target>/bin, beside this package.
     dirs.append(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "bin"))
     for directory in dirs:
-        path = os.path.join(directory, "ripresa")
+        path = os.path.join(directory, "durabo")
         if os.path.isfile(path) and os.access(path, os.X_OK):
             return path
-    raise FileNotFoundError("the ripresa executable isn't installed in any of " + ", ".join(dirs))
+    raise FileNotFoundError("the durabo executable isn't installed in any of " + ", ".join(dirs))
 '''
 
-MAIN = '''"""python -m ripresa_cli: runs the `ripresa` executable with these arguments."""
+MAIN = '''"""python -m durabo_cli: runs the `durabo` executable with these arguments."""
 
 from __future__ import annotations
 
 import os
 import sys
 
-from ripresa_cli import find_ripresa_bin
+from durabo_cli import find_durabo_bin
 
 
 def main() -> None:
-    path = find_ripresa_bin()
+    path = find_durabo_bin()
     os.execv(path, [path, *sys.argv[1:]])
 
 
@@ -96,7 +96,7 @@ def build(exe: Path, out: Path, tag: str) -> Path:
             "Metadata-Version: 2.4",
             f"Name: {DISTRIBUTION}",
             f"Version: {version}",
-            "Summary: The Ripresa command line: install, diagnose, inspect and administer Ripresa on PostgreSQL",
+            "Summary: The Durabo command line: install, diagnose, inspect and administer Durabo on PostgreSQL",
             "License-Expression: Apache-2.0",
             "License-File: LICENSE",
             "License-File: NOTICE",
@@ -111,7 +111,7 @@ def build(exe: Path, out: Path, tag: str) -> Path:
     wheel = "\n".join(
         [
             "Wheel-Version: 1.0",
-            "Generator: ripresa cli/packaging/wheel.py",
+            "Generator: durabo cli/packaging/wheel.py",
             "Root-Is-Purelib: false",
             f"Tag: py3-none-{tag}",
             "",
@@ -121,7 +121,7 @@ def build(exe: Path, out: Path, tag: str) -> Path:
     entries: list[tuple[str, bytes, bool]] = [
         (f"{PACKAGE}/__init__.py", INIT.encode(), False),
         (f"{PACKAGE}/__main__.py", MAIN.encode(), False),
-        (f"{PACKAGE}-{version}.data/scripts/ripresa", exe.read_bytes(), True),
+        (f"{PACKAGE}-{version}.data/scripts/durabo", exe.read_bytes(), True),
         (f"{dist_info}/METADATA", metadata.encode(), False),
         (f"{dist_info}/WHEEL", wheel.encode(), False),
         (f"{dist_info}/licenses/LICENSE", (CLI_DIR / "LICENSE").read_bytes(), False),

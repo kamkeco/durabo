@@ -4,7 +4,7 @@ import pg from 'pg';
 
 import { clientConfig, producerLimits, resolveUrl } from './conn.ts';
 import type { Context } from './context.ts';
-import { RipresaError, ResultTimeoutError, TaskCancelledError, TaskFailedError, ValueProfileError } from './errors.ts';
+import { DuraboError, ResultTimeoutError, TaskCancelledError, TaskFailedError, ValueProfileError } from './errors.ts';
 import { borrowed, owned } from './dberrors.ts';
 import { asUserCode, childLogger, ConsoleLogger, describe, type Logger, userLogger } from './log.ts';
 import { migrate, type MigrateOptions } from './migrate.ts';
@@ -122,7 +122,7 @@ const URL_SETTINGS = ['host', 'port', 'database', 'user', 'password'] as const;
 export type PgSettings = Omit<pg.ClientConfig, 'connectionString' | (typeof URL_SETTINGS)[number]>;
 
 export interface AppOptions {
-  /** PostgreSQL URL, with the server, database, user and password. Default: RIPRESA_DSN, then DATABASE_URL. */
+  /** PostgreSQL URL, with the server, database, user and password. Default: DURABO_DSN, then DATABASE_URL. */
   readonly url?: string;
   /** Where log records go. Default: a ConsoleLogger on stderr. */
   readonly logger?: Logger;
@@ -165,7 +165,7 @@ export class TaskHandle<P, R> {
       ? await owned(() => this.app.pool.query<{ task_id: string; created: boolean }>(ENQUEUE, params))
       : await borrowed(() => client.query<{ task_id: string; created: boolean }>(ENQUEUE, params));
     const row = rows[0];
-    if (row === undefined) throw new RipresaError('enqueue returned no row');
+    if (row === undefined) throw new DuraboError('enqueue returned no row');
     return new TaskRef<R>(this.app, row.task_id, row.created);
   }
 
@@ -243,7 +243,7 @@ export class App {
   get pool(): pg.Pool {
     if (this.#pool === undefined) {
       const log = this.#log;
-      const pool = new pg.Pool({ ...clientConfig(this.url, producerLimits(), 'ripresa-client'), ...this.pgConfig, max: this.#poolSize });
+      const pool = new pg.Pool({ ...clientConfig(this.url, producerLimits(), 'durabo-client'), ...this.pgConfig, max: this.#poolSize });
       pool.on('error', (err) => log.warn(`an idle producer connection failed; it will be replaced: ${describe(err)}`));
       this.#pool = pool;
     }
@@ -257,19 +257,19 @@ export class App {
     const handler = typeof a === 'function' ? a : b;
     if (handler === undefined) throw new TypeError(`task ${name}: no handler`);
     const handle = new TaskHandle<P, R>(this, name, typeof a === 'function' ? {} : a, handler);
-    if (this.tasks.has(handle.name)) throw new RipresaError(`task ${name} is already defined`);
+    if (this.tasks.has(handle.name)) throw new DuraboError(`task ${name} is already defined`);
     this.tasks.set(handle.name, handle as unknown as TaskHandle<never, unknown>);
     return handle;
   }
 
   /** Installs the engine if absent; refuses an incompatible one. True when it installed. */
   async migrate(options: MigrateOptions = {}): Promise<boolean> {
-    const client = new pg.Client({ ...clientConfig(this.url, { ...producerLimits(), statementMs: 0, queryMs: 0 }, 'ripresa-migrate'), ...this.pgConfig });
+    const client = new pg.Client({ ...clientConfig(this.url, { ...producerLimits(), statementMs: 0, queryMs: 0 }, 'durabo-migrate'), ...this.pgConfig });
     client.on('error', () => undefined);
     await client.connect();
     try {
       const installed = await owned(() => migrate(client, options)); // one transaction, rerun whole
-      this.#log.info(installed ? 'installed the Ripresa engine' : 'the Ripresa engine is installed and compatible');
+      this.#log.info(installed ? 'installed the Durabo engine' : 'the Durabo engine is installed and compatible');
       return installed;
     } finally {
       await client.end().catch(() => undefined);
@@ -308,7 +308,7 @@ export class App {
     let state: string | null = null;
     for (;;) {
       const info = await this.info(taskId);
-      if (info === null) throw new RipresaError(`task ${taskId} not found`);
+      if (info === null) throw new DuraboError(`task ${taskId} not found`);
       state = info.state;
       if (info.state === 'succeeded') return info.result as R;
       if (info.state === 'failed') throw new TaskFailedError(taskId, info.error);
@@ -332,7 +332,7 @@ export class App {
       ? await owned(() => this.pool.query<{ status: SendResult['delivery']; task_id: string | null }>(PRODUCER_SEND, params))
       : await borrowed(() => client.query<{ status: SendResult['delivery']; task_id: string | null }>(PRODUCER_SEND, params));
     const row = rows[0];
-    if (row === undefined) throw new RipresaError('send returned no row');
+    if (row === undefined) throw new DuraboError('send returned no row');
     return { taskId: row.task_id ?? null, delivery: row.status };
   }
 
@@ -342,7 +342,7 @@ export class App {
   /** Creates or changes a schedule: `created`, `updated`, `unchanged`, or `conflict` when another owner has it. */
   async putSchedule<P>(name: string, definition: ScheduleDefinition<P>, options: { readonly client?: Queryable } = {}): Promise<ScheduleChange> {
     const rows = await this.#query(PUT_SCHEDULE, [checkName('name', name), encodeJson('schedule', scheduleSpec(definition, true))], options.client);
-    if (rows[0] === undefined) throw new RipresaError('put_schedule returned no row');
+    if (rows[0] === undefined) throw new DuraboError('put_schedule returned no row');
     return scheduleChange(rows[0]);
   }
 

@@ -11,7 +11,7 @@ import { planProblems, statementPlans, type PlanNode, type StatementPlan } from 
 import { Engine } from '../engine/helpers.ts';
 
 const ISOLATIONS = ['read committed', 'repeatable read', 'serializable'] as const;
-const TICK = "select ripresa.tick_flow(ripresa.fence_now(), clock_timestamp() - interval '1 second', 48)";
+const TICK = "select durabo.tick_flow(durabo.fence_now(), clock_timestamp() - interval '1 second', 48)";
 type Db = Parameters<typeof Engine.open>[0];
 
 /** The most rows one scan node of `rel` read over the statements of a call, and those statements. */
@@ -45,14 +45,14 @@ async function tokensBesideDebts(db: Db): Promise<Engine> {
   const e = await Engine.open(db);
   await e.query("set lock_timeout = '5s'; set statement_timeout = '120s'");
   await e.putQueue('d', { max_running: 2001 });
-  await e.query("select ripresa_v1.enqueue('d', 'job', to_jsonb(g), '{}') from generate_series(1, 2001) as g");
+  await e.query("select durabo_v1.enqueue('d', 'job', to_jsonb(g), '{}') from generate_series(1, 2001) as g");
   let claimed = 0;
   for (let i = 0; i < 30 && claimed < 2001; i++) claimed += (await e.claim('d', { limit: 100, leaseMs: 3_600_000 })).length;
   expect(claimed).toBe(2001);
   await e.putQueue('d', { max_running: 1 });
   await e.putQueue('d', { max_running: 2001 });
-  expect(await n(e, 'select count(*) from ripresa.flow_free')).toBe(2000);
-  expect(await n(e, 'select count(*) from ripresa.flow_owed')).toBe(2000);
+  expect(await n(e, 'select count(*) from durabo.flow_free')).toBe(2000);
+  expect(await n(e, 'select count(*) from durabo.flow_owed')).toBe(2000);
   return e;
 }
 
@@ -60,8 +60,8 @@ async function tokensBesideDebts(db: Db): Promise<Engine> {
 async function lockPrefix(db: Db, table: string, order: string, free: number): Promise<Engine> {
   const locker = await Engine.open(db);
   await locker.query('begin');
-  const total = (await locker.one<{ n: number }>(`select count(*)::int as n from ripresa.${table}`)).n;
-  await locker.query(`select 1 from ripresa.${table} order by ${order} limit $1 for update`, [total - free]);
+  const total = (await locker.one<{ n: number }>(`select count(*)::int as n from durabo.${table}`)).n;
+  await locker.query(`select 1 from durabo.${table} order by ${order} limit $1 for update`, [total - free]);
   return locker;
 }
 
@@ -83,35 +83,35 @@ test.describe('R10: the flow job\'s scans of tokens, owed rows, count rows and e
       // Round 9 and before: `limit owed for update skip locked` read every locked token.
       guard(reads(await statementPlans(e.client, TICK), 'flow_free'), 500);
       let calls = 0;
-      while (calls < 10 && (await n(e, 'select count(*) from ripresa.flow_owed')) === 2000) {
+      while (calls < 10 && (await n(e, 'select count(*) from durabo.flow_owed')) === 2000) {
         await call(db, iso);
         calls++;
       }
-      expect(await n(e, 'select count(*) from ripresa.flow_owed'), `calls ${calls}`).toBe(1999);
+      expect(await n(e, 'select count(*) from durabo.flow_owed'), `calls ${calls}`).toBe(1999);
       await locker.query('rollback');
       // Free: the windows go on and pay the rest.
-      for (let i = 0; i < 40 && (await n(e, 'select count(*) from ripresa.flow_owed')) > 0; i++) await call(db, iso);
-      expect(await n(e, 'select count(*) from ripresa.flow_owed')).toBe(0);
-      expect(await n(e, 'select count(*) from ripresa.flow_windows')).toBe(0);
+      for (let i = 0; i < 40 && (await n(e, 'select count(*) from durabo.flow_owed')) > 0; i++) await call(db, iso);
+      expect(await n(e, 'select count(*) from durabo.flow_owed')).toBe(0);
+      expect(await n(e, 'select count(*) from durabo.flow_windows')).toBe(0);
     });
 
     test(`public: a removed limit's 2,000 owed rows, all but the last locked by another transaction, ${iso}: a call reads at most 500 of them, and the free one is deleted within 10 calls (a removed limit cut with nothing deleted is passed over, so with one it is visited every other call)`, { timeout: 300_000 }, async ({ db }) => {
       const e = await tokensBesideDebts(db);
       await e.putQueue('d', { max_running: null });
-      expect(await n(e, 'select count(*) from ripresa.flow_removed')).toBe(1);
-      const owed = await n(e, 'select count(*) from ripresa.flow_owed');
+      expect(await n(e, 'select count(*) from durabo.flow_removed')).toBe(1);
+      const owed = await n(e, 'select count(*) from durabo.flow_owed');
       expect(owed).toBe(2000);
       const locker = await lockPrefix(db, 'flow_owed', 'key_id, slot', 1);
       guard(reads(await statementPlans(e.client, TICK), 'flow_owed'), 500);
       let calls = 0;
-      while (calls < 10 && (await n(e, 'select count(*) from ripresa.flow_owed')) === 2000) {
+      while (calls < 10 && (await n(e, 'select count(*) from durabo.flow_owed')) === 2000) {
         await call(db, iso);
         calls++;
       }
-      expect(await n(e, 'select count(*) from ripresa.flow_owed'), `calls ${calls}`).toBe(1999);
+      expect(await n(e, 'select count(*) from durabo.flow_owed'), `calls ${calls}`).toBe(1999);
       await locker.query('rollback');
-      for (let i = 0; i < 20 && (await n(e, 'select count(*) from ripresa.flow_owed')) > 0; i++) await call(db, iso);
-      expect(await n(e, 'select count(*) from ripresa.flow_owed')).toBe(0);
+      for (let i = 0; i < 20 && (await n(e, 'select count(*) from durabo.flow_owed')) > 0; i++) await call(db, iso);
+      expect(await n(e, 'select count(*) from durabo.flow_owed')).toBe(0);
     });
 
     test(`public: a queue's 2,000 count rows, all but the last 2 locked by another transaction, ${iso}: a call reads at most 1,000 (and its look-ahead), and the 2 free ones are folded within 3 calls`, { timeout: 300_000 }, async ({ db }) => {
@@ -121,39 +121,39 @@ test.describe('R10: the flow job\'s scans of tokens, owed rows, count rows and e
       await e.tick();
       // A REPEATABLE READ producer adds a count row an enqueue.
       await e.query('begin isolation level repeatable read');
-      await e.query("select ripresa_v1.enqueue('f', 'job', to_jsonb(g), '{}') from generate_series(1, 2000) as g");
+      await e.query("select durabo_v1.enqueue('f', 'job', to_jsonb(g), '{}') from generate_series(1, 2000) as g");
       await e.query('commit');
-      expect(await n(e, "select count(*) from ripresa.flow_counts where queue = 'f'")).toBe(2000);
+      expect(await n(e, "select count(*) from durabo.flow_counts where queue = 'f'")).toBe(2000);
       const locker = await lockPrefix(db, 'flow_counts', 'queue, id', 2);
       guard(reads(await statementPlans(e.client, TICK), 'flow_counts'), 1001);
       let calls = 0;
-      while (calls < 3 && (await n(e, "select count(*) from ripresa.flow_counts where queue = 'f'")) === 2000) {
+      while (calls < 3 && (await n(e, "select count(*) from durabo.flow_counts where queue = 'f'")) === 2000) {
         await call(db, iso);
         calls++;
       }
-      expect(await n(e, "select count(*) from ripresa.flow_counts where queue = 'f'"), `calls ${calls}`).toBe(1999);
+      expect(await n(e, "select count(*) from durabo.flow_counts where queue = 'f'"), `calls ${calls}`).toBe(1999);
       await locker.query('rollback');
-      for (let i = 0; i < 10 && (await n(e, "select count(*) from ripresa.flow_counts where queue = 'f'")) > 1; i++) await call(db, iso);
-      expect(await n(e, "select count(*) from ripresa.flow_counts where queue = 'f'")).toBe(1);
-      expect(await n(e, "select sum(n) from ripresa.flow_counts where queue = 'f'")).toBe(2000);
+      for (let i = 0; i < 10 && (await n(e, "select count(*) from durabo.flow_counts where queue = 'f'")) > 1; i++) await call(db, iso);
+      expect(await n(e, "select count(*) from durabo.flow_counts where queue = 'f'")).toBe(1);
+      expect(await n(e, "select sum(n) from durabo.flow_counts where queue = 'f'")).toBe(2000);
     });
 
     test(`public: 600 queues establishing a count, the oldest 500 rows locked by another transaction, ${iso}: each statement reads at most one row, and the passes behind them progress within 7 calls`, { timeout: 300_000 }, async ({ db }) => {
       const e = await Engine.open(db);
       await e.query("set lock_timeout = '5s'; set statement_timeout = '120s'");
-      await e.query("select ripresa_v1.put_queue('e' || g, '{\"max_outstanding\": 10}') from generate_series(1, 600) as g");
-      expect(await n(e, 'select count(*) from ripresa.flow_establish')).toBe(600);
+      await e.query("select durabo_v1.put_queue('e' || g, '{\"max_outstanding\": 10}') from generate_series(1, 600) as g");
+      expect(await n(e, 'select count(*) from durabo.flow_establish')).toBe(600);
       const locker = await lockPrefix(db, 'flow_establish', 'started_at, queue', 100);
       guard(reads(await statementPlans(e.client, TICK), 'flow_establish'), 100);
       let calls = 0;
-      while (calls < 7 && (await n(e, 'select count(*) from ripresa.flow_establish')) === 600) {
+      while (calls < 7 && (await n(e, 'select count(*) from durabo.flow_establish')) === 600) {
         await call(db, iso);
         calls++;
       }
-      expect(await n(e, 'select count(*) from ripresa.flow_establish'), `calls ${calls}`).toBeLessThan(600);
+      expect(await n(e, 'select count(*) from durabo.flow_establish'), `calls ${calls}`).toBeLessThan(600);
       await locker.query('rollback');
-      for (let i = 0; i < 200 && (await n(e, 'select count(*) from ripresa.flow_establish')) > 0; i++) await call(db, iso);
-      expect(await n(e, 'select count(*) from ripresa.flow_establish')).toBe(0);
+      for (let i = 0; i < 200 && (await n(e, 'select count(*) from durabo.flow_establish')) > 0; i++) await call(db, iso);
+      expect(await n(e, 'select count(*) from durabo.flow_establish')).toBe(0);
     });
   }
 });

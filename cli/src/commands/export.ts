@@ -1,6 +1,6 @@
-// ripresa export (CLI slice 9; E11; contract "Changing workflow code (E11)", export_page; design
+// durabo export (CLI slice 9; E11; contract "Changing workflow code (E11)", export_page; design
 // .ael/versioning.k, interface.history_export): tasks' recorded histories as export format 1, which
-// `python -m ripresa replay` replays against new code.
+// `python -m durabo replay` replays against new code.
 //
 // The transaction protocol: pages are read in REPEATABLE READ READ ONLY transactions, which never
 // hold an xid (nothing here writes or locks a row). A transaction is committed whenever a page ends at
@@ -45,7 +45,7 @@ class Held {
     this.#lines.push(line);
     this.#bytes += Buffer.byteLength(line) + 1;
     if (this.#bytes > MEMORY) {
-      const dir = mkdtempSync(join(tmpdir(), 'ripresa-export-'));
+      const dir = mkdtempSync(join(tmpdir(), 'durabo-export-'));
       const fd = openSync(join(dir, 'task.jsonl'), 'w+');
       writeSync(fd, `${this.#lines.join('\n')}\n`);
       this.#lines = [];
@@ -131,7 +131,7 @@ function filterOf(ctx: Ctx): Record<string, unknown> {
 
 export const exportCommand: CommandSpec<Ctx> = {
   path: ['export'],
-  summary: 'write tasks\' recorded histories (export format 1) for `python -m ripresa replay`',
+  summary: 'write tasks\' recorded histories (export format 1) for `python -m durabo replay`',
   flags: [
     { name: 'queue', type: 'string', value: '<queue>', help: 'only this queue' },
     { name: 'task', type: 'string', value: '<name>', help: 'only tasks of this name (with --queue, live tasks come through the version inventory\'s index)' },
@@ -208,7 +208,7 @@ export const exportCommand: CommandSpec<Ctx> = {
         let rows: Array<Record<string, unknown>>;
         const want = Math.min(PAGE_TASKS, limit - tasks);
         try {
-          rows = await q('select line::text as line from ripresa_v1.export_page($1::jsonb, $2::jsonb, $3) as line', [
+          rows = await q('select line::text as line from durabo_v1.export_page($1::jsonb, $2::jsonb, $3) as line', [
             JSON.stringify(filter), cursor === null ? null : JSON.stringify(cursor), want,
           ]);
         } catch (err) {

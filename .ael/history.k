@@ -112,11 +112,11 @@ ael.State(ref.component("history"), "placement") {
 
 impl.Bind(ref.component("history").state("placement")) {
     code = [
-        impl.file("sql/ripresa/070_history.sql")
-        impl.file("sql/ripresa/320_logs.sql")
-        impl.file("sql/ripresa/330_streams.sql")
-        impl.file("sql/ripresa/500_waits.sql")
-        impl.file("sql/ripresa/510_mailboxes.sql")
+        impl.file("sql/durabo/070_history.sql")
+        impl.file("sql/durabo/320_logs.sql")
+        impl.file("sql/durabo/330_streams.sql")
+        impl.file("sql/durabo/500_waits.sql")
+        impl.file("sql/durabo/510_mailboxes.sql")
     ]
 }
 
@@ -141,9 +141,9 @@ ael.State(ref.component("history"), "buckets") {
 
 impl.Bind(ref.component("history").state("buckets")) {
     code = [
-        impl.file("sql/ripresa/070_history.sql")
-        impl.file("sql/ripresa/440_tick_buckets.sql")
-        impl.file("sql/ripresa/975_maintenance.sql")
+        impl.file("sql/durabo/070_history.sql")
+        impl.file("sql/durabo/440_tick_buckets.sql")
+        impl.file("sql/durabo/975_maintenance.sql")
     ]
 }
 
@@ -157,7 +157,7 @@ ael.State(ref.component("history"), "cursor") {
 }
 
 impl.Bind(ref.component("history").state("cursor")) {
-    code = [impl.file("sql/ripresa/070_history.sql"), impl.file("sql/ripresa/430_tick_retention.sql")]
+    code = [impl.file("sql/durabo/070_history.sql"), impl.file("sql/durabo/430_tick_retention.sql")]
 }
 
 ael.Operation(ref.component("history"), "finish") {
@@ -175,7 +175,7 @@ ael.Operation(ref.component("history"), "finish") {
 }
 
 impl.Bind(ref.component("history").operation("finish")) {
-    code = [impl.file("sql/ripresa/070_history.sql")]
+    code = [impl.file("sql/durabo/070_history.sql")]
     verified_by = [
         impl.file("e2e/tests/layout/cursor.e2e.ts")
         impl.file("e2e/tests/layout/statements.e2e.ts")
@@ -196,7 +196,7 @@ ael.Operation(ref.component("history"), "move") {
 }
 
 impl.Bind(ref.component("history").operation("move")) {
-    code = [impl.file("sql/ripresa/445_tick_history.sql"), impl.file("sql/ripresa/070_history.sql")]
+    code = [impl.file("sql/durabo/445_tick_history.sql"), impl.file("sql/durabo/070_history.sql")]
     verified_by = [
         impl.file("e2e/tests/layout/history-job.e2e.ts")
         impl.file("e2e/tests/layout/history-oversize.e2e.ts")
@@ -219,7 +219,7 @@ ael.Operation(ref.component("history"), "resume") {
 }
 
 impl.Bind(ref.component("history").operation("resume")) {
-    code = [impl.file("sql/ripresa/070_history.sql"), impl.file("sql/ripresa/950_admin.sql")]
+    code = [impl.file("sql/durabo/070_history.sql"), impl.file("sql/durabo/950_admin.sql")]
     verified_by = [
         impl.file("e2e/tests/layout/deletion-marks.e2e.ts")
         impl.file("e2e/tests/layout/keep-moves.e2e.ts")
@@ -244,7 +244,7 @@ ael.Operation(ref.component("history"), "expire") {
 }
 
 impl.Bind(ref.component("history").operation("expire")) {
-    code = [impl.file("sql/ripresa/430_tick_retention.sql"), impl.file("sql/ripresa/435_purge.sql")]
+    code = [impl.file("sql/durabo/430_tick_retention.sql"), impl.file("sql/durabo/435_purge.sql")]
     verified_by = [
         impl.file("e2e/tests/layout/retention-cost.e2e.ts")
         impl.file("e2e/tests/layout/cursor.e2e.ts")
@@ -274,7 +274,7 @@ ael.Operation(ref.component("history"), "retire") {
 }
 
 impl.Bind(ref.component("history").operation("retire")) {
-    code = [impl.file("sql/ripresa/440_tick_buckets.sql"), impl.file("sql/ripresa/490_tick_api.sql")]
+    code = [impl.file("sql/durabo/440_tick_buckets.sql"), impl.file("sql/durabo/490_tick_api.sql")]
     verified_by = [
         impl.file("e2e/tests/layout/retention-cost.e2e.ts")
         impl.file("e2e/tests/layout/buckets.e2e.ts")
@@ -301,7 +301,7 @@ ael.Operation(ref.component("history"), "detach") {
 }
 
 impl.Bind(ref.component("history").operation("detach")) {
-    code = [impl.file("sql/ripresa/975_maintenance.sql")]
+    code = [impl.file("sql/durabo/975_maintenance.sql")]
     verified_by = [impl.file("e2e/tests/layout/maintainer.e2e.ts"), impl.file("e2e/tests/layout/operator.e2e.ts")]
 }
 

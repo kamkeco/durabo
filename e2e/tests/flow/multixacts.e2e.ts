@@ -12,7 +12,7 @@ import { Engine, sqlError } from '../engine/helpers.ts';
 test.describe('fresh keys and MultiXacts', () => {
   test('flow_keys has no foreign key to the queue', async ({ db }) => {
     const e = await Engine.open(db);
-    expect(await e.query("select conname from pg_constraint where conrelid = 'ripresa.flow_keys'::regclass and contype = 'f'")).toEqual([]);
+    expect(await e.query("select conname from pg_constraint where conrelid = 'durabo.flow_keys'::regclass and contype = 'f'")).toEqual([]);
   });
 
   for (const level of ['read committed', 'repeatable read'] as const) {
@@ -23,8 +23,8 @@ test.describe('fresh keys and MultiXacts', () => {
       const w = await Engine.open(db);
       await w.client.query(`begin isolation level ${level}`);
       expect(await w.claim('q', { limit: 1 })).toHaveLength(1);
-      expect(await w.query("select 1 from ripresa.flow_keys where key = 'fresh'")).toHaveLength(1);
-      const err = await sqlError(e.query("select 1 from ripresa.queues where name = 'q' for update nowait"));
+      expect(await w.query("select 1 from durabo.flow_keys where key = 'fresh'")).toHaveLength(1);
+      const err = await sqlError(e.query("select 1 from durabo.queues where name = 'q' for update nowait"));
       expect(err?.code).toBe(level === 'read committed' ? undefined : '55P03');
       await w.client.query('commit');
     });

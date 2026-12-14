@@ -13,7 +13,7 @@ test.describe('docs: concepts, leases and fencing', () => {
     try {
       const { worker, printed } = await runBeside(procs, at);
       expect(printed.at(-1)).toBe('ch-o-1');
-      const { id } = await db.one<{ id: string }>("select id from ripresa_test.tasks where task = 'charge'");
+      const { id } = await db.one<{ id: string }>("select id from durabo_test.tasks where task = 'charge'");
       expect(lines(worker, 'charging ')).toEqual([expect.stringMatching(new RegExp(`^charging o-1 with key ${id}:\\d+:charge, token ${id}:1$`))]);
       await worker.kill();
     } finally {

@@ -10,7 +10,7 @@ const MINUTE = 60_000;
 /** 100 schedules firing every minute from T0, then the clock 10.5 minutes on: 10 fire times each, all missed. */
 async function hundredMissingTen(s: Scheduler, missed: Record<string, unknown>): Promise<void> {
   await s.e.query(
-    `select ripresa_v1.put_schedule(format('c%s', lpad(i::text, 3, '0')), $1)
+    `select durabo_v1.put_schedule(format('c%s', lpad(i::text, 3, '0')), $1)
        from generate_series(1, 100) as i`,
     [JSON.stringify({ every_ms: MINUTE, queue: 'q', task: 'job', grace_ms: 1000, ...missed })],
   );
@@ -51,8 +51,8 @@ test.describe('the schedules batch bound', () => {
     const { schedules, tasks, wrong } = await s.e.one<{ schedules: number; tasks: number; wrong: number }>(
       `select count(*)::int as schedules, sum(x.n)::int as tasks,
               count(*) filter (where x.at <> array(select $1::timestamptz + g * interval '1 minute' from generate_series(1, 10) as g))::int as wrong
-         from (select t.headers ->> 'ripresa-schedule' as name, count(*) as n, array_agg(t.run_at order by t.run_at) as at
-                 from ripresa.tasks as t where t.queue = 'q' group by 1) as x`,
+         from (select t.headers ->> 'durabo-schedule' as name, count(*) as n, array_agg(t.run_at order by t.run_at) as at
+                 from durabo.tasks as t where t.queue = 'q' group by 1) as x`,
       [T0],
     );
     expect({ schedules, tasks, wrong }).toEqual({ schedules: 100, tasks: 1000, wrong: 0 });
@@ -66,15 +66,15 @@ test.describe('the schedules batch bound', () => {
     // This transaction's own writes to the reservations, nothing else writes them here.
     const writes = await s.e.one<{ ins: number; upd: number; del: number }>(
       `select n_tup_ins::int as ins, n_tup_upd::int as upd, n_tup_del::int as del
-         from pg_stat_xact_all_tables where relid = 'ripresa.idempotency_keys'::regclass`,
+         from pg_stat_xact_all_tables where relid = 'durabo.idempotency_keys'::regclass`,
     );
     await s.e.query('commit');
     expect(report.fired).toBeGreaterThan(0);
     expect(writes).toEqual({ ins: report.fired, upd: 0, del: 0 });
     // Each reservation points to its occurrence.
     const stray = await s.e.one<{ n: number }>(
-      `select count(*)::int as n from ripresa.idempotency_keys as k
-        where k.key like 'ripresa:schedule:%' and not exists (select 1 from ripresa.tasks as t where t.id = k.task_id and t.idempotency_key = k.key)`,
+      `select count(*)::int as n from durabo.idempotency_keys as k
+        where k.key like 'durabo:schedule:%' and not exists (select 1 from durabo.tasks as t where t.id = k.task_id and t.idempotency_key = k.key)`,
     );
     expect(stray.n).toBe(0);
   });

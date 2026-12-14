@@ -1,5 +1,5 @@
 // Approvals (E22; contract section "Durable AI agents (E22)", agents.md 2.5): decide delivers only
-// to a task waiting now on ripresa:approval:<name>, exactly as send delivers to a waiting receiver,
+// to a task waiting now on durabo:approval:<name>, exactly as send delivers to a waiting receiver,
 // with the decision's message and an audit row; a duplicate, a late, a reused-name and an early
 // decision, and a decision racing tick's timeout, each deliver nothing to a wait they don't answer.
 
@@ -8,10 +8,10 @@ import { type Claimed, Engine, sqlError, waitUntilBlocked } from '../engine/help
 import { quoteIdent, withRoles } from '../security/helpers.ts';
 import { checkpointAt, mailbox, receive, tickWatched, waitRow } from './helpers.ts';
 
-const TOPIC = 'ripresa:approval:refund';
+const TOPIC = 'durabo:approval:refund';
 
 function decide(e: Engine, taskId: string, name: string, decision: string, options: Record<string, unknown> = {}): Promise<string> {
-  return e.one<{ s: string }>('select ripresa_v1.decide($1, $2, $3, $4) as s', [taskId, name, decision, JSON.stringify(options)]).then((r) => r.s);
+  return e.one<{ s: string }>('select durabo_v1.decide($1, $2, $3, $4) as s', [taskId, name, decision, JSON.stringify(options)]).then((r) => r.s);
 }
 
 /** A task that has begun waiting on the approval `name` as its operation `seq`. */
@@ -24,7 +24,7 @@ async function waiting(e: Engine, timeoutMs: number | null = 60_000, queue = 'q'
 
 async function audits(e: Engine, id: string) {
   return e.query<{ actor: string; on_behalf_of: string | null; action: string; details: unknown }>(
-    "select actor, on_behalf_of, action, details from ripresa.audit where task_id = $1 and action in ('approve', 'reject') order by seq",
+    "select actor, on_behalf_of, action, details from durabo.audit where task_id = $1 and action in ('approve', 'reject') order by seq",
     [id],
   );
 }
@@ -115,7 +115,7 @@ test.describe('approvals', () => {
     expect((await e.sleep(c3, 0, 'refund', { delayMs: 60_000 })).status).toBe('suspended');
     expect(await decide(e, napper, 'refund', 'approve')).toBe('not_waiting');
     for (const t of [id, other, napper]) expect(await mailbox(e, t)).toEqual([]);
-    expect(await e.query("select 1 from ripresa.audit where action in ('approve', 'reject')")).toEqual([]);
+    expect(await e.query("select 1 from durabo.audit where action in ('approve', 'reject')")).toEqual([]);
     expect(await decide(e, '00000000-0000-4000-8000-000000000009', 'refund', 'approve')).toBe('not_found');
   });
 
@@ -162,11 +162,11 @@ test.describe('approvals', () => {
   test("decide's arguments are checked with 22023 before the task is read", async ({ db }) => {
     const e = await Engine.open(db);
     const { id } = await waiting(e);
-    const name238 = 'n'.repeat(234) + '😀';
+    const name239 = 'n'.repeat(235) + '😀';
     const cases: Array<[string | null, string | null, string | null, unknown, RegExp]> = [
       [null, 'refund', 'approve', {}, /^task_id: /],
       [id, '', 'approve', {}, /^name: /],
-      [id, name238 + 'x', 'approve', {}, /^name: /],
+      [id, name239 + 'x', 'approve', {}, /^name: /],
       [id, 'refund', 'maybe', {}, /^decision: /],
       [id, 'refund', null, {}, /^decision: /],
       [id, 'refund', 'Approve', {}, /^decision: /],
@@ -178,17 +178,17 @@ test.describe('approvals', () => {
       [id, 'refund', 'approve', [], /^options: /],
     ];
     for (const [task, name, decision, options, message] of cases) {
-      const err = await sqlError(e.query('select ripresa_v1.decide($1, $2, $3, $4)', [task, name, decision, JSON.stringify(options)]));
+      const err = await sqlError(e.query('select durabo_v1.decide($1, $2, $3, $4)', [task, name, decision, JSON.stringify(options)]));
       expect(err, `${String(name).slice(0, 10)} ${decision} ${JSON.stringify(options).slice(0, 30)}`).toMatchObject({ code: '22023', message: expect.stringMatching(message) });
     }
     expect((await e.task(id)).state).toBe('waiting');
-    // At the bounds: a 238-byte name's topic is 255 bytes; 64 KiB of data.
+    // At the bounds: a 239-byte name's topic is 255 bytes; 64 KiB of data.
     const long = await e.enqueue('q', 'job', {});
     const c = await e.claimOne();
-    expect((await receive(e, c, 0, 'long', `ripresa:approval:${name238}`, null)).status).toBe('waiting');
-    expect(await decide(e, long, name238, 'reject', { data: 'd'.repeat(65_534) })).toBe('delivered');
-    // A session's ripresa.on_behalf_of attributes the decision when the option is absent.
-    await e.query("select set_config('ripresa.on_behalf_of', 'ops-console', false)");
+    expect((await receive(e, c, 0, 'long', `durabo:approval:${name239}`, null)).status).toBe('waiting');
+    expect(await decide(e, long, name239, 'reject', { data: 'd'.repeat(65_534) })).toBe('delivered');
+    // A session's durabo.on_behalf_of attributes the decision when the option is absent.
+    await e.query("select set_config('durabo.on_behalf_of', 'ops-console', false)");
     expect(await decide(e, id, 'refund', 'approve')).toBe('delivered');
     expect((await checkpointAt(e, id, 0))?.value).toMatchObject({ value: { on_behalf_of: 'ops-console', reason: null, data: null } });
     expect((await audits(e, id))[0]).toMatchObject({ on_behalf_of: 'ops-console', details: { name: 'refund', reason: null } });
@@ -211,7 +211,7 @@ test.describe('approvals', () => {
     expect(await decide(e, id, 'refund', 'approve', { data: fits })).toBe('delivered');
     // The receive's checkpoint is in the value profile (check_json raises otherwise).
     const stored = await e.one<{ ok: boolean }>(
-      "select ripresa.check_json('value', value) is not null as ok from ripresa_test.checkpoints where task_id = $1 and seq = 0",
+      "select durabo.check_json('value', value) is not null as ok from durabo_test.checkpoints where task_id = $1 and seq = 0",
       [id],
     );
     expect(stored.ok).toBe(true);
@@ -219,16 +219,16 @@ test.describe('approvals', () => {
 
   test("roles: a producer and an administrator decide, and by names the role that did; a worker or an observer can't", async ({ db }) => {
     await withRoles(db, ['producer', 'worker', 'observer', 'administrator'], async (roles) => {
-      await db.query('select * from ripresa_v1.configure_grants($1)', [
+      await db.query('select * from durabo_v1.configure_grants($1)', [
         JSON.stringify({ producer: [roles.producer], worker: [roles.worker], observer: [roles.observer], administrator: [roles.administrator] }),
       ]);
       const e = await Engine.open(db);
       const first = await waiting(e);
       const second = await waiting(e, 60_000, 'q2');
       const s = await db.session();
-      await s.query("select set_config('ripresa.fake_now', $1, false)", [e.now.toISOString()]);
+      await s.query("select set_config('durabo.fake_now', $1, false)", [e.now.toISOString()]);
       const as = (role: string) => s.query(`set session authorization ${quoteIdent(roles[role] ?? '')}`);
-      const call = (id: string) => s.query<{ s: string }>("select ripresa_v1.decide($1, 'refund', 'approve') as s", [id]);
+      const call = (id: string) => s.query<{ s: string }>("select durabo_v1.decide($1, 'refund', 'approve') as s", [id]);
       for (const role of ['worker', 'observer']) {
         await as(role);
         expect((await sqlError(call(first.id)))?.code, role).toBe('42501');

@@ -32,27 +32,27 @@ async function violations(e: Engine): Promise<Record<string, unknown[]>> {
   const checks: Record<string, string> = {
     // A take is allowed only with debt <= (share - 1)·T·S, so after it debt <= share·T·S.
     tokens_bounded: `
-      select r.key, r.shard, r.tat - ripresa.flow_rate_us(ripresa.fence_now()) as debt
-      from ripresa.flow_rates as r join ripresa.queues as q on q.name = r.queue
+      select r.key, r.shard, r.tat - durabo.flow_rate_us(durabo.fence_now()) as debt
+      from durabo.flow_rates as r join durabo.queues as q on q.name = r.queue
       cross join lateral (select case when r.key = '' then q.rate_limit else q.rate_limit_per_key end as l,
                                  coalesce(case when r.key = '' then q.rate_interval_ms else q.rate_interval_ms_per_key end, 1000) as i,
                                  coalesce(case when r.key = '' then q.rate_burst else q.rate_burst_per_key end,
                                           case when r.key = '' then q.rate_limit else q.rate_limit_per_key end) as b) as s
-      cross join lateral (select ripresa.flow_rate_shards(s.l, s.i, s.b) as n) as sh
+      cross join lateral (select durabo.flow_rate_shards(s.l, s.i, s.b) as n) as sh
       where s.l is not null and r.shard < sh.n
-        and r.tat - ripresa.flow_rate_us(ripresa.fence_now()) > ripresa.flow_rate_share(s.b, sh.n, r.shard) * ripresa.flow_rate_t(s.l, s.i) * sh.n`,
+        and r.tat - durabo.flow_rate_us(durabo.fence_now()) > durabo.flow_rate_share(s.b, sh.n, r.shard) * durabo.flow_rate_t(s.l, s.i) * sh.n`,
     admitted_within_burst: `
-      select coalesce(t.flow_key, '') as key, count(*) from ripresa.tasks as t
+      select coalesce(t.flow_key, '') as key, count(*) from durabo.tasks as t
       where t.queue = 'q' and t.rate_admitted and t.state in ('ready', 'held')
       group by grouping sets ((), (t.flow_key))
       having count(*) > case when grouping(t.flow_key) = 1 then ${SETTINGS.rate_burst} else ${SETTINGS.rate_burst_per_key} end
          and (grouping(t.flow_key) = 1 or t.flow_key is not null)`,
     held_by_nothing: `
-      select t.id from ripresa.tasks as t
-      where t.state = 'held' and not exists (select 1 from ripresa.flow_rates as r where r.id = t.held_by)
-        and not exists (select 1 from ripresa.flow_keys as k where k.id = t.held_by)`,
+      select t.id from durabo.tasks as t
+      where t.state = 'held' and not exists (select 1 from durabo.flow_rates as r where r.id = t.held_by)
+        and not exists (select 1 from durabo.flow_keys as k where k.id = t.held_by)`,
     admitted_rate_held: `
-      select t.id from ripresa.tasks as t join ripresa.flow_rates as r on r.id = t.held_by and r.shard = 0
+      select t.id from durabo.tasks as t join durabo.flow_rates as r on r.id = t.held_by and r.shard = 0
       where t.state = 'held' and t.rate_admitted`,
   };
   const out: Record<string, unknown[]> = {};
@@ -65,8 +65,8 @@ async function violations(e: Engine): Promise<Record<string, unknown[]>> {
 
 /** Buckets holding tasks without a due time: none right after a tick (the visit gives each one). */
 async function stranded(e: Engine): Promise<unknown[]> {
-  return e.query(`select r.key from ripresa.flow_rates as r
-    where r.shard = 0 and r.held_due is null and exists (select 1 from ripresa.tasks as t where t.state = 'held' and t.held_by = r.id)`);
+  return e.query(`select r.key from durabo.flow_rates as r
+    where r.shard = 0 and r.held_due is null and exists (select 1 from durabo.tasks as t where t.state = 'held' and t.held_by = r.id)`);
 }
 
 /** Windows of starts (µs, exact) that break m·I <= L·w + B·I, for the starts of one bucket. */
@@ -122,25 +122,25 @@ test.describe('rate limits: the models against the SQL', () => {
           // Enqueue's hold racing the job's clear (design section 3): a bucket holding tasks left
           // without a due time, for the visit (path 3) to find.
           action = 'strand';
-          await e.query(`update ripresa.flow_rates as r set held_due = null
-            where r.id = (select r2.id from ripresa.flow_rates as r2 where r2.shard = 0 and r2.held_due is not null
+          await e.query(`update durabo.flow_rates as r set held_due = null
+            where r.id = (select r2.id from durabo.flow_rates as r2 where r2.shard = 0 and r2.held_due is not null
                           order by r2.key limit 1) and r.shard = 0`);
         } else {
           action = 'cancel';
-          const row = await e.query<{ id: string }>("select id from ripresa.tasks where queue = 'q' and state in ('ready', 'held') order by id limit 1");
+          const row = await e.query<{ id: string }>("select id from durabo.tasks where queue = 'q' and state in ('ready', 'held') order by id limit 1");
           if (row[0] !== undefined) await e.cancel(row[0].id);
         }
         expect(await violations(e), `step ${step} (${action})`).toEqual({});
       }
       // The paths the walk took: parks, due times, admissions by the job and by claims.
       const entered = await e.one<{ park: number; admit: number }>(
-        `select count(*) filter (where entered_by = ripresa.entered_code('park'))::int as park,
-                count(*) filter (where entered_by = ripresa.entered_code('admit'))::int as admit
-         from ripresa_test.tasks where queue = 'q'`);
+        `select count(*) filter (where entered_by = durabo.entered_code('park'))::int as park,
+                count(*) filter (where entered_by = durabo.entered_code('admit'))::int as admit
+         from durabo_test.tasks where queue = 'q'`);
       expect(entered.park + entered.admit).toBeGreaterThan(0);
       // HeldEventuallyRuns: with the clock running and workers claiming, every task starts.
       for (let round = 0; round < 400; round++) {
-        const left = await e.one<{ n: number }>("select count(*)::int as n from ripresa.tasks where queue = 'q' and state in ('ready', 'held')");
+        const left = await e.one<{ n: number }>("select count(*)::int as n from durabo.tasks where queue = 'q' and state in ('ready', 'held')");
         if (left.n === 0) break;
         await e.advance(250);
         await e.tick();
@@ -148,11 +148,11 @@ test.describe('rate limits: the models against the SQL', () => {
         for (const c of running.splice(0)) await e.complete(lease(c));
         expect(await violations(e), `drain ${round}`).toEqual({});
       }
-      expect(await e.query("select id, state from ripresa.tasks where queue = 'q' and state in ('ready', 'held')")).toEqual([]);
+      expect(await e.query("select id, state from durabo.tasks where queue = 'q' and state in ('ready', 'held')")).toEqual([]);
       // StartsWithinRateQ and StartsWithinRateK, on every start's own time.
       const starts = await e.query<{ key: string | null; us: string }>(
-        `select t.flow_key as key, ripresa.flow_rate_us(a.started_at)::bigint::text as us
-         from ripresa_test.attempts as a join ripresa_test.tasks as t on t.id = a.task_id
+        `select t.flow_key as key, durabo.flow_rate_us(a.started_at)::bigint::text as us
+         from durabo_test.attempts as a join durabo_test.tasks as t on t.id = a.task_id
          where t.queue = 'q' order by a.started_at`);
       expect(starts.length).toBeGreaterThan(seen.size * 0.5);
       expect(overRate(starts.map((s) => BigInt(s.us)), SETTINGS.rate_limit, 1000, SETTINGS.rate_burst)).toEqual([]);
@@ -163,15 +163,15 @@ test.describe('rate limits: the models against the SQL', () => {
       // before the buckets go, and nothing is held by a missing bucket.
       for (const key of KEYS) for (let k = 0; k < 6; k++) await e.enqueue('q', 'job', 'r', key === null ? {} : { concurrency_key: key });
       await e.claim('q', { limit: 30, leaseMs: 600_000 });
-      expect((await e.one<{ n: number }>("select count(*)::int as n from ripresa.tasks where queue = 'q' and state = 'held'")).n).toBeGreaterThan(0);
+      expect((await e.one<{ n: number }>("select count(*)::int as n from durabo.tasks where queue = 'q' and state = 'held'")).n).toBeGreaterThan(0);
       await e.putQueue('q', { rate_limit: null, rate_limit_per_key: null });
       for (let k = 0; k < 5; k++) {
         await e.tick();
         expect(await violations(e)).toEqual({});
       }
-      expect(await e.query("select key from ripresa.flow_rates where queue = 'q'")).toEqual([]);
-      expect(await e.query("select id from ripresa.tasks where queue = 'q' and state = 'held'")).toEqual([]);
-      expect(await e.query('select queue from ripresa.flow_rates_retire')).toEqual([]);
+      expect(await e.query("select key from durabo.flow_rates where queue = 'q'")).toEqual([]);
+      expect(await e.query("select id from durabo.tasks where queue = 'q' and state = 'held'")).toEqual([]);
+      expect(await e.query('select queue from durabo.flow_rates_retire')).toEqual([]);
     });
   }
 });

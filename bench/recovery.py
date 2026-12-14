@@ -32,8 +32,8 @@ from common import connect, log, run_benchmark
 
 QUEUE = "rec"
 CAPS = json.dumps([{"task": "job", "version": 1}])
-CLAIM = "select task_id, now, lease_expires_at, epoch, lease_token from ripresa_v1.claim(%s, %s, %s::jsonb, 1, null)"
-TICK = "select report from ripresa_v1.tick(null, 100)"
+CLAIM = "select task_id, now, lease_expires_at, epoch, lease_token from durabo_v1.claim(%s, %s, %s::jsonb, 1, null)"
+TICK = "select report from durabo_v1.tick(null, 100)"
 
 
 def victim(url: str, pipe) -> None:
@@ -58,7 +58,7 @@ def trial(run, conn, url: str, lease_ms: int, poll_ms: int, tick_cap_ms: int) ->
     proc = ctx.Process(target=victim, args=(url, theirs), daemon=True)
     proc.start()
     assert ours.recv() == "ready"
-    task_id = str(conn.execute("select task_id from ripresa_v1.enqueue(%s, 'job', '{}')", (QUEUE,)).fetchone()[0])
+    task_id = str(conn.execute("select task_id from durabo_v1.enqueue(%s, 'job', '{}')", (QUEUE,)).fetchone()[0])
     claimed_id, claimed_at, expires_at, returned = ours.recv()
     os.kill(proc.pid, signal.SIGKILL)
     kill_delay_ms = (time.time() - returned) * 1000
@@ -89,7 +89,7 @@ def trial(run, conn, url: str, lease_ms: int, poll_ms: int, tick_cap_ms: int) ->
         time.sleep(max(0.0, min(next_tick, next_claim) - time.monotonic()))
     reclaimed_id, reclaimed_at, _, epoch, token = rows[0]
     assert str(reclaimed_id) == task_id
-    conn.execute("select ripresa_v1.complete(%s, %s, %s, '{}')", (task_id, epoch, token))
+    conn.execute("select durabo_v1.complete(%s, %s, %s, '{}')", (task_id, epoch, token))
     return {
         "recovery_ms": round((reclaimed_at - claimed_at).total_seconds() * 1000, 2),
         "overshoot_ms": round((reclaimed_at - expires_at).total_seconds() * 1000, 2),
@@ -107,7 +107,7 @@ def body(run, url: str, leases: list[int], trials: int, poll_ms: int, tick_cap_m
     conn = connect(url)
     for lease_ms in leases:
         conn.execute(
-            "select ripresa_v1.put_queue(%s, %s::jsonb)",
+            "select durabo_v1.put_queue(%s, %s::jsonb)",
             (QUEUE, json.dumps({"default_lease_ms": lease_ms, "default_retry": {"kind": "fixed", "delay_ms": 0}})),
         )
         results = [trial(run, conn, url, lease_ms, poll_ms, tick_cap_ms) for _ in range(trials)]

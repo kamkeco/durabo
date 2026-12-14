@@ -1,8 +1,8 @@
-// `ripresa migrate`'s retries (STATUS.md, "A migration client's retries"; contract, "The loop",
+// `durabo migrate`'s retries (STATUS.md, "A migration client's retries"; contract, "The loop",
 // call 6; CLI Astra review 1, S2): the count of failed attempts in a row and its back-off go back
 // to none after every committed report, a batch's `again` included, and a run stops once 20
 // attempts in a row have failed, saying how many. The faults are real: a statement trigger raises
-// 40001 and counts attempts in a sequence, which no rollback undoes. RIPRESA_MIGRATE_BACKOFF_MS
+// 40001 and counts attempts in a sequence, which no rollback undoes. DURABO_MIGRATE_BACKOFF_MS
 // shortens the back-off for tests.
 
 import { expect, test } from '../../fixtures/index.ts';
@@ -11,7 +11,7 @@ import { bundleFile, bundleWith, FINISH, steps } from '../migrations/helpers.ts'
 import type { Step } from '../migrations/helpers.ts';
 import { cli, json } from './helpers.ts';
 
-const FAST = { RIPRESA_MIGRATE_BACKOFF_MS: '1' };
+const FAST = { DURABO_MIGRATE_BACKOFF_MS: '1' };
 
 /** A batch step deleting one row of public.s2_rows a run. */
 const ONE_BY_ONE: Step = {
@@ -33,7 +33,7 @@ async function faultyTable(db: TestDb, rows: number, fails: string): Promise<voi
 async function withSteps<T>(db: TestDb, steps: readonly Step[], fn: (env: Record<string, string>) => Promise<T>): Promise<T> {
   const file = bundleFile(await bundleWith(db, [{ name: 'retries', steps }]));
   try {
-    return await fn({ ...FAST, RIPRESA_BUNDLE: file.path });
+    return await fn({ ...FAST, DURABO_BUNDLE: file.path });
   } finally {
     file.cleanup();
   }
@@ -53,7 +53,7 @@ test('migrate: a batch whose every second attempt fails with 40001 finishes, sin
     expect(run.stdout).toMatch(/migrated to schema version 2/);
   });
   expect(await db.query("select (select count(*)::int from public.s2_rows) as left, (select last_value::int from public.s2_attempts) as attempts")).toEqual([{ left: 0, attempts: 61 }]);
-  expect(await db.query('select applied_at is not null as applied from ripresa.migrations where version = 2')).toEqual([{ applied: true }]);
+  expect(await db.query('select applied_at is not null as applied from durabo.migrations where version = 2')).toEqual([{ applied: true }]);
 });
 
 test('migrate: a step that fails with 40001 on every attempt stops at the 20th, and says it failed 20 times in a row (CLI Astra review 1, S2)', { timeout: 300_000 }, async ({ db, procs }) => {
@@ -63,7 +63,7 @@ test('migrate: a step that fails with 40001 on every attempt stops at the 20th, 
     const error = (JSON.parse(run.stderr) as { error: { kind: string; message: string; fix: string } }).error;
     expect({ code: run.code, kind: error.kind }).toEqual({ code: 7, kind: 'refused' });
     expect(error.message).toMatch(/^migration 2 step 1 \(batch, run\) failed at .*: 40001: s2 fault at attempt 20, after 20 failed attempts in a row, so the run stops$/);
-    expect(error.fix).toMatch(/^it failed 20 times in a row on a lock, a serialization failure or a deadlock: .* run `ripresa migrate` again/);
+    expect(error.fix).toMatch(/^it failed 20 times in a row on a lock, a serialization failure or a deadlock: .* run `durabo migrate` again/);
   });
   // 20 attempts, no 21st; the step recorded each failure, and the rows are untouched.
   expect(await db.query("select (select count(*)::int from public.s2_rows) as left, (select last_value::int from public.s2_attempts) as attempts")).toEqual([{ left: 3, attempts: 20 }]);

@@ -17,7 +17,7 @@ the sizes, enqueued with enqueue_many, and at each size N every shape is measure
 Each measured claim runs in a transaction that's rolled back, so every repetition sees the same
 backlog (as research/pgtask/p1_claims.py and e2e/tests/claims do). Latency is client-side wall time
 over TCP after warm-up calls; buffers are the shared buffers (hit + read) the whole call touches,
-nested statements included. Autovacuum is off on ripresa.tasks for the run, which vacuums where a
+nested statements included. Autovacuum is off on durabo.tasks for the run, which vacuums where a
 shape says so, so a shape is what it says whatever autovacuum's timing.
 """
 
@@ -33,8 +33,8 @@ from common import call_buffers, connect, enqueue_backlog, log, run_benchmark, t
 QUEUE = "bench"
 CAPS = json.dumps([{"task": "job", "version": 1}])
 WORKER = str(uuid.uuid4())
-CLAIM = "select * from ripresa_v1.claim(%s, %s, %s::jsonb, %s, %s)"
-COMPLETE = "select ripresa_v1.complete(%s, %s, %s, '{}'::jsonb)"
+CLAIM = "select * from durabo_v1.claim(%s, %s, %s::jsonb, %s, %s)"
+COMPLETE = "select durabo_v1.complete(%s, %s, %s, '{}'::jsonb)"
 LOCK_DEPTHS = (1, 10, 50, 100)
 
 
@@ -67,8 +67,8 @@ def drain(conn, n: int) -> float:
 
 def sizes_of(conn) -> dict:
     row = conn.execute(
-        """select pg_relation_size('ripresa.tasks'), pg_total_relation_size('ripresa.tasks'),
-                  coalesce(pg_relation_size(to_regclass('ripresa.tasks_ready')), 0)"""
+        """select pg_relation_size('durabo.tasks'), pg_total_relation_size('durabo.tasks'),
+                  coalesce(pg_relation_size(to_regclass('durabo.tasks_ready')), 0)"""
     ).fetchone()
     return {
         "tasks_heap_mib": round(row[0] / 2**20, 1),
@@ -79,8 +79,8 @@ def sizes_of(conn) -> dict:
 
 def body(run, url: str, sizes: list[int], reps: int) -> None:
     conn = connect(url)
-    conn.execute("select ripresa_v1.put_queue(%s, '{}')", (QUEUE,))
-    conn.execute("alter table ripresa.tasks set (autovacuum_enabled = off)")
+    conn.execute("select durabo_v1.put_queue(%s, '{}')", (QUEUE,))
+    conn.execute("alter table durabo.tasks set (autovacuum_enabled = off)")
     pending = 0
     for n in sizes:
         added = n - pending
@@ -92,7 +92,7 @@ def body(run, url: str, sizes: list[int], reps: int) -> None:
             unit="tasks/s",
         )
         pending = n
-        conn.execute("vacuum (analyze) ripresa.tasks")
+        conn.execute("vacuum (analyze) durabo.tasks")
         run.record("table_size", {"pending": n}, **sizes_of(conn))
 
         measure(run, conn, {"shape": "fresh", "pending": n}, reps)
@@ -106,7 +106,7 @@ def body(run, url: str, sizes: list[int], reps: int) -> None:
 
         d = min(n // 10, 20_000)
         enqueue_backlog(url, QUEUE, d)
-        conn.execute("vacuum (analyze) ripresa.tasks")
+        conn.execute("vacuum (analyze) durabo.tasks")
         elapsed = drain(conn, d)
         run.record("drain_for_shape", {"pending": n, "drained": d}, value=d / elapsed, unit="tasks/s")
         first, rows = time_calls(conn, CLAIM, claim_params(1), 1, warmup=0)
@@ -118,7 +118,7 @@ def body(run, url: str, sizes: list[int], reps: int) -> None:
         )
         measure(run, conn, {"shape": "drained-unvacuumed", "pending": n, "dead": d}, reps)
         t = time.perf_counter()
-        conn.execute("vacuum ripresa.tasks")
+        conn.execute("vacuum durabo.tasks")
         run.record("vacuum_after_drain", {"pending": n, "dead": d}, value=(time.perf_counter() - t) * 1000, unit="ms")
         measure(run, conn, {"shape": "drained-vacuumed", "pending": n, "dead": d}, reps)
         log(f"done with {n} pending")

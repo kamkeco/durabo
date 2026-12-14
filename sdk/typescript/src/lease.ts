@@ -165,7 +165,7 @@ export class Leases {
       stuckHandler: this.#options.stuckHandler,
       inspectorOpen: inspectorUrl() !== undefined,
     };
-    const thread = new Thread(new URL(`./keeper-thread${ext}`, import.meta.url), { workerData: init, name: 'ripresa-leases' });
+    const thread = new Thread(new URL(`./keeper-thread${ext}`, import.meta.url), { workerData: init, name: 'durabo-leases' });
     this.#stopped = new Promise((resolve) => {
       this.#onStopped = resolve;
     });
@@ -270,7 +270,7 @@ export class Leases {
 /** Without the lease thread no lease is renewed or watched: the process must go, at once (status 71). */
 function fatal(what: string): void {
   try {
-    writeSync(2, `${new Date().toISOString()} ERROR ripresa.worker: ${what}; exiting the process with status ${EXIT_LEASE_THREAD_FAILED}: without it no lease is renewed or watched\n`);
+    writeSync(2, `${new Date().toISOString()} ERROR durabo.worker: ${what}; exiting the process with status ${EXIT_LEASE_THREAD_FAILED}: without it no lease is renewed or watched\n`);
   } catch {
     // stderr is gone: exit all the same
   }

@@ -12,7 +12,7 @@ for (const count of [99, 100, 101]) {
   test(`a pass over ${count} schedules with a backlog creates 10 occurrences of each`, async ({ db }) => {
     const s = await Scheduler.open(db, T0);
     await s.e.query(
-      `select ripresa_v1.put_schedule(format('s%s', lpad(i::text, 3, '0')), '{"every_ms": 1000, "queue": "q", "task": "job"}')
+      `select durabo_v1.put_schedule(format('s%s', lpad(i::text, 3, '0')), '{"every_ms": 1000, "queue": "q", "task": "job"}')
          from generate_series(1, $1::int) as i`,
       [count],
     );
@@ -24,7 +24,7 @@ for (const count of [99, 100, 101]) {
       expect(next_due_at).toEqual(s.now); // the rest are due now
       const per = await s.e.query<{ n: number; schedules: number }>(
         `select n, count(*)::int as schedules from (
-           select count(*)::int as n from ripresa.tasks group by headers ->> 'ripresa-schedule') as c group by n`,
+           select count(*)::int as n from durabo.tasks group by headers ->> 'durabo-schedule') as c group by n`,
       );
       expect([pass, per]).toEqual([pass, [{ n: 10 * pass, schedules: count }]]);
     }

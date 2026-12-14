@@ -46,7 +46,7 @@ export function duration(ms: number): string {
   return h % 24 ? `${d} d ${h % 24} h` : `${d} d`;
 }
 
-/** An ISO time from the engine (ripresa.iso: UTC, microseconds), to the second: "2030-01-01 00:00:05Z". */
+/** An ISO time from the engine (durabo.iso: UTC, microseconds), to the second: "2030-01-01 00:00:05Z". */
 export function time(iso: string | null | undefined): string {
   if (iso === null || iso === undefined) return '-';
   const m = /^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2}:\d{2})/.exec(iso);

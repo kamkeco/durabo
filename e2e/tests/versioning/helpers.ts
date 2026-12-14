@@ -12,8 +12,8 @@ export interface Patched {
   name: string | null;
 }
 
-export const PATCHED_SQL = 'select * from ripresa_v1.patched($1, $2, $3, $4, $5)';
-export const PUT_SQL = 'select * from ripresa_v1.put_checkpoint($1, $2, $3, $4, $5, $6, $7)';
+export const PATCHED_SQL = 'select * from durabo_v1.patched($1, $2, $3, $4, $5)';
+export const PUT_SQL = 'select * from durabo_v1.put_checkpoint($1, $2, $3, $4, $5, $6, $7)';
 
 export const patchedArgs = (l: Lease, seq: number, name: string): unknown[] => [l.task_id, l.epoch, l.lease_token, seq, name];
 export const stepArgs = (l: Lease, seq: number, name: string): unknown[] => [
@@ -31,7 +31,7 @@ export function patched(r: Runner, l: Lease, seq: number, name: string): Promise
 }
 
 export function outline(r: Runner, taskId: string): Promise<{ last_seq: number; patches: string[] }> {
-  return r.one('select * from ripresa_v1.replay_outline($1)', [taskId]);
+  return r.one('select * from durabo_v1.replay_outline($1)', [taskId]);
 }
 
 export interface Barrier {
@@ -40,10 +40,10 @@ export interface Barrier {
   waiting_for: Record<string, string | number | null> | null;
 }
 
-const BARRIER_SQL = 'select horizon::text as horizon, passed, waiting_for from ripresa.xact_barrier($1::xid8, $2::xid8, $3)';
+const BARRIER_SQL = 'select horizon::text as horizon, passed, waiting_for from durabo.xact_barrier($1::xid8, $2::xid8, $3)';
 
 /**
- * ripresa.xact_barrier, in a READ COMMITTED transaction of its own (`own`, whatever the database's
+ * durabo.xact_barrier, in a READ COMMITTED transaction of its own (`own`, whatever the database's
  * default level), or else as a statement of the caller's.
  */
 export async function barrier(r: Runner, mark: string, horizon: string | null = null, xids = true, own = true): Promise<Barrier> {
@@ -78,20 +78,20 @@ export const xid32 = (xid8: string): string => (BigInt(xid8) % 2n ** 32n).toStri
 /** Every row of the task's history, patches included, in seq order. */
 export function history(r: Runner, taskId: string) {
   return r.query<{ seq: number; kind: string; name: string; value: unknown }>(
-    'select seq, kind, name, value from ripresa.checkpoints where task_id = $1 order by seq',
+    'select seq, kind, name, value from durabo.checkpoints where task_id = $1 order by seq',
     [taskId],
   );
 }
 
 /** drain_version, as the runner's role. */
 export async function drain(r: Runner, queue: string, task: string, version: number, options: Record<string, unknown> = {}): Promise<string> {
-  const sql = 'select ripresa_v1.drain_version($1, $2, $3, $4) as s';
+  const sql = 'select durabo_v1.drain_version($1, $2, $3, $4) as s';
   return (await r.one<{ s: string }>(sql, [queue, task, version, JSON.stringify(options)])).s;
 }
 
 /** undrain_version, as the runner's role. */
 export async function undrain(r: Runner, queue: string, task: string, version: number, options: Record<string, unknown> = {}): Promise<string> {
-  const sql = 'select ripresa_v1.undrain_version($1, $2, $3, $4) as s';
+  const sql = 'select durabo_v1.undrain_version($1, $2, $3, $4) as s';
   return (await r.one<{ s: string }>(sql, [queue, task, version, JSON.stringify(options)])).s;
 }
 
@@ -107,7 +107,7 @@ export interface DrainStatus {
   settled_at: string | null;
 }
 
-export const DRAIN_STATUS_SQL = 'select ripresa_v1.drain_status($1, $2, $3) as s';
+export const DRAIN_STATUS_SQL = 'select durabo_v1.drain_status($1, $2, $3) as s';
 
 /**
  * drain_status, as the CLI calls it: at READ COMMITTED in a transaction of its own (whatever the
@@ -130,7 +130,7 @@ export async function drainStatus(r: Runner, queue: string, task: string, versio
 export async function drainRow(r: Runner, queue: string, task: string, version: number) {
   const rows = await r.query<{ mark: string; horizon: string | null; settled_at: Date | null; actor: string; on_behalf_of: string | null; reason: string | null }>(
     `select mark::text as mark, horizon::text as horizon, settled_at, actor, on_behalf_of, reason
-       from ripresa.version_drains where queue = $1 and task = $2 and version = $3`,
+       from durabo.version_drains where queue = $1 and task = $2 and version = $3`,
     [queue, task, version],
   );
   return rows[0] ?? null;
@@ -165,7 +165,7 @@ export interface Inventory {
   workers_exact: boolean;
 }
 
-export const INVENTORY_SQL = 'select ripresa_v1.version_inventory($1, $2, $3::jsonb, $4) as v';
+export const INVENTORY_SQL = 'select durabo_v1.version_inventory($1, $2, $3::jsonb, $4) as v';
 
 /** version_inventory, as the runner's role. */
 export async function inventory(r: Runner, queue: string | null = null, after: unknown = null, limit = 100, liveMs = 30_000): Promise<Inventory> {
@@ -196,7 +196,7 @@ export interface Grown {
 }
 
 /**
- * Tasks straight into ripresa.tasks, as the owner, without the attempts, leases and waits the engine
+ * Tasks straight into durabo.tasks, as the owner, without the attempts, leases and waits the engine
  * writes behind them; their queue must exist. Ready ones become ready in id order, a millisecond
  * apart, at T0 less an hour.
  */
@@ -206,7 +206,7 @@ export async function grow(r: Runner, b: Grown): Promise<void> {
   const started = running || b.started === true;
   for (let start = b.from ?? 0; start < b.to; start += 25_000) {
     await r.query(`
-      insert into ripresa.tasks (id, queue, task, state, priority, run_at, handler_version, payload, max_attempts, retry,
+      insert into durabo.tasks (id, queue, task, state, priority, run_at, handler_version, payload, max_attempts, retry,
         enqueued_at, root_id, epoch, started_at, worker_id, lease_token)
       select ${seriesId(b.series, 'g')}, $1, $2, $3, ${b.priority ?? '0'}, ${b.state === 'scheduled' ? `${at} + interval '1 day'` : at}, $4, '{}', 1,
         '{"kind": "none"}', ${at}, ${seriesId(b.series, 'g')}, ${started ? 1 : 0}, ${started ? at : 'null'},
@@ -229,7 +229,7 @@ export interface PageLine {
 
 /** export_page, as the runner's role: the lines and the page line apart. */
 export async function exportPage(r: Runner, filter: unknown, after: unknown = null, limit = 100): Promise<{ lines: Line[]; page: PageLine }> {
-  const rows = await r.query<{ l: Line }>('select l from ripresa_v1.export_page($1::jsonb, $2::jsonb, $3) as e (l)', [
+  const rows = await r.query<{ l: Line }>('select l from durabo_v1.export_page($1::jsonb, $2::jsonb, $3) as e (l)', [
     JSON.stringify(filter),
     after === null ? null : JSON.stringify(after),
     limit,
@@ -241,6 +241,6 @@ export async function exportPage(r: Runner, filter: unknown, after: unknown = nu
 
 /** The queue's drains counter. */
 export async function drainsOf(r: Runner, queue: string): Promise<number | null> {
-  const rows = await r.query<{ drains: number }>('select drains from ripresa.queues where name = $1', [queue]);
+  const rows = await r.query<{ drains: number }>('select drains from durabo.queues where name = $1', [queue]);
   return rows[0]?.drains ?? null;
 }

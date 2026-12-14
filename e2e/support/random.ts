@@ -2,10 +2,10 @@
 //
 // A scenario is a set of weighted operations over a state. The runner picks one per step from a
 // seeded generator, runs it, then runs `check` (compare with a reference model, evaluate the
-// invariants). The seed is printed at the start and in every failure; set RIPRESA_E2E_SEED to
-// replay the same choices, and RIPRESA_E2E_STEPS to run longer:
+// invariants). The seed is printed at the start and in every failure; set DURABO_E2E_SEED to
+// replay the same choices, and DURABO_E2E_STEPS to run longer:
 //
-//   RIPRESA_E2E_SEED=3405691582 scripts/e2e.sh --grep "bank transfers"
+//   DURABO_E2E_SEED=3405691582 scripts/e2e.sh --grep "bank transfers"
 //
 // The operation schedule comes from its own stream and each step draws from a stream of its own,
 // so the choices replay exactly even when an operation draws a different number of values
@@ -13,8 +13,8 @@
 
 import { randomInt } from 'node:crypto';
 
-export const SEED_ENV = 'RIPRESA_E2E_SEED';
-export const STEPS_ENV = 'RIPRESA_E2E_STEPS';
+export const SEED_ENV = 'DURABO_E2E_SEED';
+export const STEPS_ENV = 'DURABO_E2E_STEPS';
 
 const UINT32 = 2 ** 32;
 
@@ -28,7 +28,7 @@ export function parseSeed(text: string, where = SEED_ENV): number {
   return value;
 }
 
-/** The seed to use: RIPRESA_E2E_SEED when set, else a fresh random one. */
+/** The seed to use: DURABO_E2E_SEED when set, else a fresh random one. */
 export function resolveSeed(env: NodeJS.ProcessEnv = process.env): { seed: number; fromEnv: boolean } {
   const text = env[SEED_ENV];
   if (text !== undefined && text.trim() !== '') return { seed: parseSeed(text), fromEnv: true };
@@ -157,11 +157,11 @@ export interface ScenarioOptions<S> {
   readonly name: string;
   readonly state: S;
   readonly operations: readonly Operation<S>[];
-  /** Steps to run; RIPRESA_E2E_STEPS overrides it. */
+  /** Steps to run; DURABO_E2E_STEPS overrides it. */
   readonly steps: number;
   /** Stop early once this much time has passed (for soaks). */
   readonly maxDurationMs?: number;
-  /** A fixed seed; default RIPRESA_E2E_SEED, else random. */
+  /** A fixed seed; default DURABO_E2E_SEED, else random. */
   readonly seed?: number;
   /** Runs after every step: compare with a model, check invariants. Throw to fail. */
   check?(context: StepContext<S>): void | Promise<void>;

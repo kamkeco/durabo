@@ -9,9 +9,9 @@
 // With `signedByCa` (CLI slice 5, item 6) the server's certificate is signed by a test CA instead,
 // which issues two revocation lists: one revoking nothing, one revoking the server's certificate.
 //
-// ripresa_v1.hello is a stub that records pg_stat_ssl for the session calling it, so `ripresa
+// durabo_v1.hello is a stub that records pg_stat_ssl for the session calling it, so `durabo
 // version --url` proves which connections were encrypted, with no engine installed. The binaries:
-// RIPRESA_E2E_PG_BIN, else pg_config's bindir, else the usual Homebrew and Debian places.
+// DURABO_E2E_PG_BIN, else pg_config's bindir, else the usual Homebrew and Debian places.
 //
 // Its port is its own (CLI slice 8, item 5): the tests reach it as localhost, which is ::1 and
 // 127.0.0.1, and PostgreSQL starts when it binds either. A free port was picked, released, and
@@ -58,12 +58,12 @@ export interface TlsServer {
 const hasPg = (d: string | undefined): d is string => d !== undefined && d !== '' && existsSync(join(d, 'initdb')) && existsSync(join(d, 'pg_ctl'));
 
 /**
- * A directory with initdb and pg_ctl, or undefined: RIPRESA_E2E_PG_BIN when it is set (alone: a
+ * A directory with initdb and pg_ctl, or undefined: DURABO_E2E_PG_BIN when it is set (alone: a
  * directory without them isn't replaced by another), else pg_config's bindir, else the usual
  * Homebrew and Debian places.
  */
 export function pgBin(): string | undefined {
-  const given = process.env.RIPRESA_E2E_PG_BIN;
+  const given = process.env.DURABO_E2E_PG_BIN;
   if (given) return hasPg(given) ? given : undefined;
   const candidates: string[] = [];
   try {
@@ -78,10 +78,10 @@ export function pgBin(): string | undefined {
 /**
  * Why a test that needs initdb and pg_ctl skips, or false. Without them it skips, but not with CI
  * set: there it runs and fails, startTlsServer saying why, so CI never passes a TLS test it didn't
- * run (CLI slice 5, item 7; CI's CLI job provides them through RIPRESA_E2E_PG_BIN).
+ * run (CLI slice 5, item 7; CI's CLI job provides them through DURABO_E2E_PG_BIN).
  */
 export function skipWithoutPg(bin: string | undefined): string | false {
-  return bin === undefined && !process.env.CI ? 'no initdb and pg_ctl found: set RIPRESA_E2E_PG_BIN' : false;
+  return bin === undefined && !process.env.CI ? 'no initdb and pg_ctl found: set DURABO_E2E_PG_BIN' : false;
 }
 
 /** scramuser's and pwuser's password. */
@@ -130,7 +130,7 @@ async function portFree(port: number): Promise<boolean> {
  * anyone may bind it), or no address at all (an address family the machine lacks, or can't reach).
  */
 async function answers(host: string, port: number, name: string): Promise<'ours' | 'other' | 'none' | 'unsupported'> {
-  const client = new pg.Client({ host, port, user: 'ripresa', database: 'postgres', ssl: false, connectionTimeoutMillis: 10_000 });
+  const client = new pg.Client({ host, port, user: 'durabo', database: 'postgres', ssl: false, connectionTimeoutMillis: 10_000 });
   client.on('error', () => undefined);
   try {
     await client.connect();
@@ -170,7 +170,7 @@ function selfSigned(dir: string, name: string, cn: string, extra: string[] = [])
 
 /** The server's key and a certificate for localhost signed by a CA, and the CA's two revocation lists (`openssl ca`). */
 function signedByCa(dir: string): void {
-  selfSigned(dir, 'ca', 'ripresa-test-ca');
+  selfSigned(dir, 'ca', 'durabo-test-ca');
   openssl(dir, ['req', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1', '-nodes', '-keyout', 'server.key', '-out', 'server.csr', '-subj', '/CN=localhost']);
   chmodSync(join(dir, 'server.key'), 0o600);
   writeFileSync(join(dir, 'server.ext'), 'subjectAltName=DNS:localhost\n');
@@ -190,11 +190,11 @@ function signedByCa(dir: string): void {
  */
 export async function startTlsServer(bin: string | undefined, options: { signedByCa?: boolean; port?: number } = {}): Promise<TlsServer> {
   if (bin === undefined) {
-    const given = process.env.RIPRESA_E2E_PG_BIN;
-    throw new Error(`no initdb and pg_ctl ${given ? `in RIPRESA_E2E_PG_BIN (${given})` : 'found'}, and CI is set, so this TLS test must run, not skip: point RIPRESA_E2E_PG_BIN at the directory of a PostgreSQL server's binaries`);
+    const given = process.env.DURABO_E2E_PG_BIN;
+    throw new Error(`no initdb and pg_ctl ${given ? `in DURABO_E2E_PG_BIN (${given})` : 'found'}, and CI is set, so this TLS test must run, not skip: point DURABO_E2E_PG_BIN at the directory of a PostgreSQL server's binaries`);
   }
   // Under /tmp: the socket's path must stay short.
-  const dir = mkdtempSync('/tmp/ripresa-tls-');
+  const dir = mkdtempSync('/tmp/durabo-tls-');
   const data = join(dir, 'data');
   const name = basename(dir);
   let port = 0;
@@ -211,11 +211,11 @@ export async function startTlsServer(bin: string | undefined, options: { signedB
     rmSync(dir, { recursive: true, force: true });
   };
   try {
-    execFileSync(join(bin, 'initdb'), ['-D', data, '-U', 'ripresa', '-A', 'trust', '-E', 'UTF8', '--no-sync', '--no-instructions'], { stdio: 'pipe' });
+    execFileSync(join(bin, 'initdb'), ['-D', data, '-U', 'durabo', '-A', 'trust', '-E', 'UTF8', '--no-sync', '--no-instructions'], { stdio: 'pipe' });
     if (options.signedByCa) signedByCa(dir);
     else selfSigned(dir, 'server', 'localhost', ['-addext', 'subjectAltName=DNS:localhost']);
-    selfSigned(dir, 'other', 'ripresa-other-ca');
-    selfSigned(dir, 'clientca', 'ripresa-client-ca');
+    selfSigned(dir, 'other', 'durabo-other-ca');
+    selfSigned(dir, 'clientca', 'durabo-client-ca');
     openssl(dir, ['req', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1', '-nodes', '-keyout', 'client.key', '-out', 'client.csr', '-subj', '/CN=certuser']);
     openssl(dir, ['x509', '-req', '-in', 'client.csr', '-CA', 'clientca.crt', '-CAkey', 'clientca.key', '-CAcreateserial', '-out', 'client.crt', '-days', '2']);
     const passphrase = 'tls-e2e-passphrase';
@@ -261,7 +261,7 @@ export async function startTlsServer(bin: string | undefined, options: { signedB
       if (attempt >= 10) throw new Error(`no port of its own for the TLS test server after ${attempt} tries (last ${port})`);
     }
     const sql = async <R extends pg.QueryResultRow>(text: string, values: unknown[] = []): Promise<R[]> => {
-      const client = new pg.Client({ host: dir, port, user: 'ripresa', database: 'postgres' });
+      const client = new pg.Client({ host: dir, port, user: 'durabo', database: 'postgres' });
       await client.connect();
       try {
         return (await client.query<R>(text, values)).rows;
@@ -272,10 +272,10 @@ export async function startTlsServer(bin: string | undefined, options: { signedB
     await sql(`create role certuser login; create role sslonly login;
       create role scramuser login password '${PASSWORD}'; create role pwuser login password '${PASSWORD}';
       set password_encryption = 'md5'; create role md5user login password '${PASSWORD}'; reset password_encryption;
-      create schema ripresa_v1; grant usage on schema ripresa_v1 to public;
+      create schema durabo_v1; grant usage on schema durabo_v1 to public;
       create table public.seen (app text, ssl boolean, version text, client_dn text);
       grant insert on public.seen to public;
-      create function ripresa_v1.hello(p_protocol int, p_client jsonb default '{}')
+      create function durabo_v1.hello(p_protocol int, p_client jsonb default '{}')
         returns table (min int, max int, source_hash text, test_install boolean) language sql volatile
         as $$ insert into public.seen select current_setting('application_name'), s.ssl, s.version, s.client_dn from pg_stat_ssl as s where s.pid = pg_backend_pid();
               select 1, 1, null::text, false $$`);
@@ -284,7 +284,7 @@ export async function startTlsServer(bin: string | undefined, options: { signedB
       serverCert: join(dir, 'server.crt'), serverKey: join(dir, 'server.key'), otherCert: join(dir, 'other.crt'),
       clientCert: join(dir, 'client.crt'), clientKey: join(dir, 'client.key'), clientKeyEncrypted: join(dir, 'client-encrypted.key'),
       ca: options.signedByCa ? { cert: join(dir, 'ca.crt'), clean: join(dir, 'clean.crl'), revoked: join(dir, 'revoked.crl') } : undefined,
-      url: (user = 'ripresa', host = 'localhost', params = {}) => {
+      url: (user = 'durabo', host = 'localhost', params = {}) => {
         const query = new URLSearchParams(params).toString();
         return `postgresql://${user}@${host}:${port}/postgres${query ? `?${query}` : ''}`;
       },

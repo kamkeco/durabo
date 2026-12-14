@@ -1,6 +1,6 @@
 # Durabo protocol 1
 
-Durabo uses the runtime names `ripresa` and `ripresa_v1`. Start at `ael map --no-daemon`.
+Durabo uses the runtime names `durabo` and `durabo_v1`. Start at `ael map --no-daemon`.
 For a change, run `ael contract --no-daemon <file>` and expand the relevant operations with
 `ael inspect --no-daemon <id>`. The model covers the current engine and clients. The release
 constraint records which surfaces ship in 1.0.
@@ -31,7 +31,7 @@ link the exact files with `impl.file`. For a SQL edit, use the engine contract a
 the specific bindings by path. For example, run the following from the repository root.
 
 ```sh
-rg -n -F 'sql/ripresa/300_leases.sql' .ael -g '*.k'
+rg -n -F 'sql/durabo/300_leases.sql' .ael -g '*.k'
 ael inspect --no-daemon operation.engine::renew
 ```
 

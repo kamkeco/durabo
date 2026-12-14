@@ -34,14 +34,14 @@ test.describe('typescript sdk: stuck handlers and late replies', () => {
   for (const kind of ['ignores its signal', 'blocks the event loop'] as const) {
     test(`a handler that ${kind} past its lease gets the process killed before a takeover`, { timeout: 120_000 }, async ({ db, fx, network, typescript }) => {
       const proxy = await network.proxy();
-      const a = await typescript.worker(stuck(4000), { name: 'ts-stuck', env: { RIPRESA_DSN: proxy.url } });
+      const a = await typescript.worker(stuck(4000), { name: 'ts-stuck', env: { DURABO_DSN: proxy.url } });
       const id = await enqueue(db, 'stuck', 'stubborn', kind === 'blocks the event loop' ? { spinMs: 15_000 } : {});
       await waitForEffect(fx, id, 'start', { attempt: 1 });
       await sleep(1_600); // a renewal or more (lease / 3)
 
       proxy.blackhole(); // renewals hang; the handler goes on regardless
       await sleep(300);
-      const lease = await db.one<{ expires_at: Date }>('select expires_at from ripresa.leases where task_id = $1', [id]);
+      const lease = await db.one<{ expires_at: Date }>('select expires_at from durabo.leases where task_id = $1', [id]);
       await expectStuckExit(a, /lease not renewed for \S+ s and its handler still runs after the abort; exiting the process with status 70/); // the stuck-handler exit
       const last = (await taskEffects(fx, id)).filter((e) => e.pid === a.pid).at(-1);
       expect(last?.at.getTime()).toBeLessThan(lease.expires_at.getTime());
@@ -69,7 +69,7 @@ test.describe('typescript sdk: stuck handlers and late replies', () => {
   test('with the inspector listening (--inspect), a handler blocking past its lease is killed with SIGKILL', { timeout: 120_000 }, async ({ db, fx, network, typescript }) => {
     // STATUS, SDK round 3: a debugger may hold the main thread, so the exit doesn't go through it.
     const proxy = await network.proxy();
-    const a = await typescript.worker(stuck(4000), { name: 'ts-inspected', env: { RIPRESA_DSN: proxy.url, NODE_OPTIONS: '--inspect=127.0.0.1:0' } });
+    const a = await typescript.worker(stuck(4000), { name: 'ts-inspected', env: { DURABO_DSN: proxy.url, NODE_OPTIONS: '--inspect=127.0.0.1:0' } });
     const id = await enqueue(db, 'stuck', 'stubborn', { spinMs: 15_000 });
     await waitForEffect(fx, id, 'start', { attempt: 1 });
     proxy.blackhole();
@@ -126,7 +126,7 @@ test.describe('typescript sdk: stuck handlers and late replies', () => {
 
   test('a step function that ignores its signal after the handler unwound gets the process killed before a takeover', { timeout: 120_000 }, async ({ db, fx, network, typescript }) => {
     const proxy = await network.proxy();
-    const a = await typescript.worker(stuck(4000), { name: 'ts-escaped', env: { RIPRESA_DSN: proxy.url } });
+    const a = await typescript.worker(stuck(4000), { name: 'ts-escaped', env: { DURABO_DSN: proxy.url } });
     const id = await enqueue(db, 'stuck', 'escaped', { waitMs: 20_000 });
     await waitForEffect(fx, id, 'start', { attempt: 1 });
 
@@ -144,24 +144,24 @@ test.describe('typescript sdk: stuck handlers and late replies', () => {
   });
 
   test('a claim reply held past the lease: the late worker runs nothing, another takes over', { timeout: 120_000 }, async ({ db, fx, network, sessions, typescript }) => {
-    await db.query(`select ripresa_v1.put_queue('late', '{"paused": true}')`);
+    await db.query(`select durabo_v1.put_queue('late', '{"paused": true}')`);
     const id = await enqueue(db, 'late', 'record', {});
     const proxy = await network.proxy();
-    const a = await typescript.worker(late, { name: 'ts-late', env: { RIPRESA_DSN: proxy.url } });
+    const a = await typescript.worker(late, { name: 'ts-late', env: { DURABO_DSN: proxy.url } });
     const aId = await workerId(a);
 
     // A's claim stops at the lease row an open transaction already inserted, inside the engine.
     const holder = await sessions.open('holder');
     await holder.query('begin');
-    await holder.query("insert into ripresa.leases (task_id, expires_at) values ($1, now() + interval '1 hour')", [id]);
-    await db.query(`select ripresa_v1.put_queue('late', '{"paused": false}')`);
+    await holder.query("insert into durabo.leases (task_id, expires_at) values ($1, now() + interval '1 hour')", [id]);
+    await db.query(`select durabo_v1.put_queue('late', '{"paused": false}')`);
     await expect.poll(async () => (await db.query<{ pid: number }>(
-      "select pid from pg_stat_activity where datname = current_database() and application_name = 'ripresa-worker' and query like '%ripresa_v1.claim%' and wait_event_type = 'Lock'",
+      "select pid from pg_stat_activity where datname = current_database() and application_name = 'durabo-worker' and query like '%durabo_v1.claim%' and wait_event_type = 'Lock'",
     )).length, { timeout: 10_000 }).toBe(1);
     proxy.blackhole(); // the claim's reply can't get back...
     await holder.query('rollback'); // ...but the claim itself goes through
     await expect.poll(async () => (await attempts(db, id)).length, { timeout: 5_000 }).toBe(1);
-    expect((await db.one<{ worker_id: string }>('select worker_id from ripresa_test.attempts where task_id = $1', [id])).worker_id).toBe(aId);
+    expect((await db.one<{ worker_id: string }>('select worker_id from durabo_test.attempts where task_id = $1', [id])).worker_id).toBe(aId);
 
     const b = await typescript.worker(['--queues', 'late', '--lease', String(HEALTHY_LEASE), '--concurrency', '1', '--poll', '100'], { name: 'ts-other' });
     await expect.poll(() => taskState(db, id), { timeout: 30_000 }).toBe('succeeded');
@@ -179,14 +179,14 @@ test.describe('typescript sdk: stuck handlers and late replies', () => {
     // without a renewal.
     const reads = await sessions.open('reads');
     await reads.query('begin');
-    await reads.query('lock table ripresa.checkpoints in access exclusive mode');
+    await reads.query('lock table durabo.checkpoints in access exclusive mode');
     const a = await typescript.worker(late, { name: 'ts-late' });
     const id = await enqueue(db, 'late', 'record', {});
     await expect.poll(async () => (await attempts(db, id)).length, { timeout: 10_000 }).toBe(1);
     const renewals = await sessions.open('renewals');
     await renewals.query('begin');
-    await renewals.query('select 1 from ripresa.tasks where id = $1 for update', [id]);
-    const { started_at: startedAt } = await db.one<{ started_at: Date }>('select started_at from ripresa_test.attempts where task_id = $1', [id]);
+    await renewals.query('select 1 from durabo.tasks where id = $1 for update', [id]);
+    const { started_at: startedAt } = await db.one<{ started_at: Date }>('select started_at from durabo_test.attempts where task_id = $1', [id]);
 
     // Past half the lease (3 s of 6), before the local deadline (4 s): let the prefetch through.
     await sleep(Math.max(0, startedAt.getTime() + 3_400 - (await db.one<{ now: Date }>('select clock_timestamp() as now')).now.getTime()));

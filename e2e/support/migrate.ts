@@ -1,5 +1,5 @@
 // The reference migration client (E17): the loop of the contract's section "Upgrades and history
-// (E17)", as the SDKs and the CLI implement it. The engine (sql/ripresa/970 to 974) decides what
+// (E17)", as the SDKs and the CLI implement it. The engine (sql/durabo/970 to 974) decides what
 // runs next; this client runs the statement it is handed under the timeouts it is handed, reports
 // what happened, and decides nothing. It never parses the bundle or builds SQL from it: it passes
 // the bundle's text to the engine as is, and runs the statements migrate_next returns. It runs as
@@ -14,7 +14,7 @@ import { closeConnection } from './backends.ts';
 export type Kind = 'tx' | 'batch' | 'check' | 'nontx';
 export type Phase = 'run' | 'cleanup';
 
-/** A row of ripresa.migrate_next(). */
+/** A row of durabo.migrate_next(). */
 export interface NextRow {
   readonly version: number;
   readonly step: number;
@@ -25,14 +25,14 @@ export interface NextRow {
   readonly statement_timeout_ms: number;
 }
 
-/** A row of ripresa.migrate_load(): installed, adopted, applied, in progress, registered or newer. */
+/** A row of durabo.migrate_load(): installed, adopted, applied, in progress, registered or newer. */
 export interface LoadRow {
   readonly version: number;
   readonly name: string;
   readonly status: string;
 }
 
-/** A row of ripresa.migrate_lock(). */
+/** A row of durabo.migrate_lock(). */
 export interface LockRow {
   readonly status: 'acquired' | 'held' | 'takeover' | 'taken over' | 'held by your login role';
   readonly pid: number | null;
@@ -41,7 +41,7 @@ export interface LockRow {
   readonly advice: string | null;
 }
 
-/** A row of ripresa.migrate_plan(), the dry run. */
+/** A row of durabo.migrate_plan(), the dry run. */
 export interface PlanRow {
   readonly version: number;
   readonly step: number;
@@ -88,7 +88,7 @@ export interface MigrateOptions {
   /** Load the bundle and list the plan in a transaction that is rolled back. */
   readonly dryRun?: boolean;
   /**
-   * The install files this client carries, their texts in order (every file of sql/ripresa, by
+   * The install files this client carries, their texts in order (every file of sql/durabo, by
    * name): on `3F000` at call 1, nothing is installed, so the client installs them as the owner in
    * one transaction, which records the bundle's base migration, and starts again at call 1. A dry
    * run never installs. Without them, `3F000` stops the run.
@@ -188,16 +188,16 @@ async function status(client: pg.Client, sql: string, values: readonly unknown[]
 /** The machinery's version; explains a database that can't migrate. */
 async function machinery(client: pg.Client): Promise<number> {
   try {
-    return (await client.query<{ v: number }>('select ripresa.machinery_version() as v')).rows[0]!.v;
+    return (await client.query<{ v: number }>('select durabo.machinery_version() as v')).rows[0]!.v;
   } catch (error) {
     const code = sqlstate(error);
     const why =
       code === '3F000'
-        ? 'this database has no Ripresa install: install the engine first'
+        ? 'this database has no Durabo install: install the engine first'
         : code === '42883'
-          ? 'this install predates migrations (E17): run sql/ripresa/970 to 974 on it once, as the owner, in one transaction; the next run adopts it'
+          ? 'this install predates migrations (E17): run sql/durabo/970 to 974 on it once, as the owner, in one transaction; the next run adopts it'
           : code === '42501'
-            ? `only the owner of Ripresa's schemas migrates: ${(error as Error).message}`
+            ? `only the owner of Durabo's schemas migrates: ${(error as Error).message}`
             : undefined;
     if (why === undefined) throw error;
     throw new MigrationError(why, code);
@@ -276,7 +276,7 @@ async function bounded<T>(client: pg.Client, deadline: Deadline, run: () => Prom
  * without 71), then stops with 55P03.
  */
 async function lateStop(client: pg.Client, message: string): Promise<never> {
-  await client.query('select ripresa.migrate_unlock()');
+  await client.query('select durabo.migrate_unlock()');
   throw new MigrationError(message, '55P03');
 }
 
@@ -288,9 +288,9 @@ async function lateStop(client: pg.Client, message: string): Promise<never> {
  */
 async function endOwnSession(client: pg.Client, pid: number, before: string, deadline: Deadline, options: MigrateOptions): Promise<boolean> {
   const { role, space, key } = (await client.query<{ role: string; space: number; key: number }>(`
-    select current_user as role, ripresa.lock_space() as space,
-           case when ripresa.migration_locks_mine() = 0 then ripresa.migration_lock_key()
-                else ripresa.maintenance_lock_key() end as key`)).rows[0]!;
+    select current_user as role, durabo.lock_space() as space,
+           case when durabo.migration_locks_mine() = 0 then durabo.migration_lock_key()
+                else durabo.maintenance_lock_key() end as key`)).rows[0]!;
   const alive =
     options.sessionAlive ?? (async (c: pg.Client, p: number): Promise<boolean> => (await c.query('select 1 from pg_stat_activity where pid = $1', [p])).rows.length > 0);
   let sent = false;
@@ -332,7 +332,7 @@ async function endOwnSession(client: pg.Client, pid: number, before: string, dea
 async function takeLock(client: pg.Client, options: MigrateOptions, log: (line: string) => void): Promise<LockRow> {
   if (options.takeover) {
     await client.query(`set local role none;
-      select pg_catalog.set_config('ripresa.migrate_caller_start', backend_start::text, false)
+      select pg_catalog.set_config('durabo.migrate_caller_start', backend_start::text, false)
       from pg_catalog.pg_stat_activity where pid = pg_catalog.pg_backend_pid()`);
   }
   const at = monotonic() + (options.lockWaitMs ?? 60_000);
@@ -348,7 +348,7 @@ async function takeLock(client: pg.Client, options: MigrateOptions, log: (line: 
   let asked = '';
   for (;;) {
     const lock = await bounded(client, deadline, async () => {
-      const { asked: at, ...row } = (await client.query<LockRow & { asked: string }>('select *, statement_timestamp()::text as asked from ripresa.migrate_lock($1)', [options.takeover ?? false])).rows[0]!;
+      const { asked: at, ...row } = (await client.query<LockRow & { asked: string }>('select *, statement_timestamp()::text as asked from durabo.migrate_lock($1)', [options.takeover ?? false])).rows[0]!;
       asked = at;
       return row as LockRow;
     });
@@ -409,7 +409,7 @@ async function runStep(
     for (;;) {
       await client.query('begin');
       try {
-        await client.query('select ripresa.migrate_begin($1, $2)', [row.version, row.step]);
+        await client.query('select durabo.migrate_begin($1, $2)', [row.version, row.step]);
         await client.query(`set local lock_timeout = ${ms(row.lock_timeout_ms)}`);
         await client.query(`set local statement_timeout = ${ms(row.statement_timeout_ms)}`);
         await hook('statement', client, row);
@@ -419,14 +419,14 @@ async function runStep(
           // round trip. The newline ends a trailing line comment; version and step are integers.
           const t0 = performance.now();
           const results = (await client.query(
-            `${row.statement}\n;\nselect ripresa.migrate_done(${int(row.version)}, ${int(row.step)}) as status;\ncommit`,
+            `${row.statement}\n;\nselect durabo.migrate_done(${int(row.version)}, ${int(row.step)}) as status;\ncommit`,
           )) as unknown as pg.QueryResult<{ status: string }>[];
           committed();
           return { answer: results.at(-2)!.rows[0]!.status, messageMs: performance.now() - t0 };
         }
         const rows = rowCount((await client.query(row.statement)) as pg.QueryResult | pg.QueryResult[]);
         await hook('report', client, row);
-        const answer = await status(client, 'select ripresa.migrate_done($1, $2, $3) as status', [row.version, row.step, rows]);
+        const answer = await status(client, 'select durabo.migrate_done($1, $2, $3) as status', [row.version, row.step, rows]);
         await client.query('commit');
         // A committed report, a batch's again included: the errors in a row start again from none.
         committed();
@@ -441,7 +441,7 @@ async function runStep(
   // is reported once it has run to its end.
   if (row.phase === 'run') {
     await hook('started', client, row);
-    await status(client, 'select ripresa.migrate_started($1, $2) as status', [row.version, row.step]);
+    await status(client, 'select durabo.migrate_started($1, $2) as status', [row.version, row.step]);
   }
   await client.query(`set lock_timeout = ${ms(row.lock_timeout_ms)}`);
   await client.query(`set statement_timeout = ${ms(row.statement_timeout_ms)}`);
@@ -458,8 +458,8 @@ async function runStep(
   await hook('report', client, row);
   const answer =
     row.phase === 'run'
-      ? await status(client, 'select ripresa.migrate_done($1, $2) as status', [row.version, row.step])
-      : await status(client, 'select ripresa.migrate_cleaned($1, $2) as status', [row.version, row.step]);
+      ? await status(client, 'select durabo.migrate_done($1, $2) as status', [row.version, row.step])
+      : await status(client, 'select durabo.migrate_cleaned($1, $2) as status', [row.version, row.step]);
   committed();
   return { answer };
 }
@@ -492,10 +492,10 @@ function addCleanup(error: unknown, cleanup: unknown): void {
 async function finalize(client: pg.Client, saved: Saved | undefined, asked: boolean): Promise<unknown> {
   try {
     await client.query('rollback');
-    if (asked) await client.query('select ripresa.migrate_unlock()');
+    if (asked) await client.query('select durabo.migrate_unlock()');
     if (saved !== undefined) {
       await client.query(
-        "select set_config('lock_timeout', $1, false), set_config('statement_timeout', $2, false), set_config('client_connection_check_interval', $3, false), set_config('default_transaction_isolation', $4, false), set_config('ripresa.migrate_caller_start', $5, false)",
+        "select set_config('lock_timeout', $1, false), set_config('statement_timeout', $2, false), set_config('client_connection_check_interval', $3, false), set_config('default_transaction_isolation', $4, false), set_config('durabo.migrate_caller_start', $5, false)",
         [saved.lock_timeout, saved.statement_timeout, saved.check_interval, saved.isolation, saved.caller_start],
       );
       await client.query("select set_config('role', $1, false)", [saved.role]);
@@ -519,7 +519,7 @@ export async function migrate(options: MigrateOptions): Promise<MigrateResult> {
   // A dry run changes nothing and ends no session: a takeover with it is refused before connecting.
   if (options.dryRun === true && options.takeover === true) throw new Error('a dry run changes nothing and ends no session: takeover is refused with dryRun');
   const owned = options.session === undefined;
-  const client = options.session ?? new pg.Client({ connectionString: options.url, application_name: options.applicationName ?? 'ripresa-migrate' });
+  const client = options.session ?? new pg.Client({ connectionString: options.url, application_name: options.applicationName ?? 'durabo-migrate' });
   const state: { saved?: Saved; asked: boolean } = { asked: false };
   let result: MigrateResult;
   try {
@@ -557,7 +557,7 @@ async function run(client: pg.Client, options: MigrateOptions, owned: boolean, s
   if (!owned) {
     state.saved = (
       await client.query<Saved>(
-        "select current_setting('role') as role, current_setting('lock_timeout') as lock_timeout, current_setting('statement_timeout') as statement_timeout, current_setting('client_connection_check_interval') as check_interval, current_setting('default_transaction_isolation') as isolation, current_setting('ripresa.migrate_caller_start', true) as caller_start",
+        "select current_setting('role') as role, current_setting('lock_timeout') as lock_timeout, current_setting('statement_timeout') as statement_timeout, current_setting('client_connection_check_interval') as check_interval, current_setting('default_transaction_isolation') as isolation, current_setting('durabo.migrate_caller_start', true) as caller_start",
       )
     ).rows[0]!;
   }
@@ -573,20 +573,20 @@ async function run(client: pg.Client, options: MigrateOptions, owned: boolean, s
   if (options.dryRun) {
     await client.query('begin');
     // A dry run's transaction, which the engine audits nothing in (contract, "The loop").
-    await client.query("select set_config('ripresa.migrate_dry_run', 'on', true)");
+    await client.query("select set_config('durabo.migrate_dry_run', 'on', true)");
   }
   await hook('adopt', client);
-  const adopt = await call('migrate_adopt', () => status(client, 'select ripresa.migrate_adopt($1::jsonb) as status', [options.bundle]));
+  const adopt = await call('migrate_adopt', () => status(client, 'select durabo.migrate_adopt($1::jsonb) as status', [options.bundle]));
   if (adopt === 'adopted') log('adopted the install as the bundle\'s base migration');
   await hook('load', client);
-  const loaded = await call('migrate_load', async () => (await client.query<LoadRow>('select * from ripresa.migrate_load($1::jsonb)', [options.bundle])).rows);
+  const loaded = await call('migrate_load', async () => (await client.query<LoadRow>('select * from durabo.migrate_load($1::jsonb)', [options.bundle])).rows);
   log(`bundle: ${loaded.map((m) => `${m.version} ${m.status}`).join(', ')}`);
   if (options.dryRun) {
-    const plan = await call('migrate_plan', async () => (await client.query<PlanRow>('select * from ripresa.migrate_plan()')).rows);
-    const version = await call('schema_version', async () => (await client.query<{ v: number }>('select ripresa.schema_version() as v')).rows[0]!.v);
+    const plan = await call('migrate_plan', async () => (await client.query<PlanRow>('select * from durabo.migrate_plan()')).rows);
+    const version = await call('schema_version', async () => (await client.query<{ v: number }>('select durabo.schema_version() as v')).rows[0]!.v);
     await client.query('rollback');
     // A ROLLBACK leaves session-level locks held: the lock goes now, not when the session ends.
-    await call('migrate_unlock', () => client.query('select ripresa.migrate_unlock()'));
+    await call('migrate_unlock', () => client.query('select durabo.migrate_unlock()'));
     return { adopt, loaded, plan, events, schemaVersion: version };
   }
   // Failed attempts in a row: every committed report sets it back to none, and the back-off with it.
@@ -597,7 +597,7 @@ async function run(client: pg.Client, options: MigrateOptions, owned: boolean, s
   const maxFailures = Math.max(1, options.maxRetries ?? 20);
   for (;;) {
     await hook('next', client);
-    const row = await call('migrate_next', async () => (await client.query<NextRow>('select * from ripresa.migrate_next()')).rows[0]);
+    const row = await call('migrate_next', async () => (await client.query<NextRow>('select * from durabo.migrate_next()')).rows[0]);
     if (row === undefined) break;
     const label = `${row.version}.${row.step} ${row.kind} ${row.phase}`;
     const t0 = performance.now();
@@ -612,7 +612,7 @@ async function run(client: pg.Client, options: MigrateOptions, owned: boolean, s
       events.push({ ...pick(row), status: code, ms: performance.now() - t0 });
       try {
         await hook('failed', client, row);
-        await status(client, 'select ripresa.migrate_failed($1, $2, $3) as status', [row.version, row.step, message]);
+        await status(client, 'select durabo.migrate_failed($1, $2, $3) as status', [row.version, row.step, message]);
       } catch (failure) {
         // migrate_failed itself failed: stop, naming it; the connection gone: nothing to report.
         const failed = sqlstate(failure);
@@ -632,8 +632,8 @@ async function run(client: pg.Client, options: MigrateOptions, owned: boolean, s
       await sleep(pause);
     }
   }
-  const version = await call('schema_version', async () => (await client.query<{ v: number }>('select ripresa.schema_version() as v')).rows[0]!.v);
-  await call('migrate_unlock', () => client.query('select ripresa.migrate_unlock()'));
+  const version = await call('schema_version', async () => (await client.query<{ v: number }>('select durabo.schema_version() as v')).rows[0]!.v);
+  await call('migrate_unlock', () => client.query('select durabo.migrate_unlock()'));
   return { adopt, loaded, plan: [], events, schemaVersion: version };
 }
 

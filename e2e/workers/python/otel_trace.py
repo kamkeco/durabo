@@ -8,12 +8,12 @@ otel_trace.py work QUEUE[,QUEUE...]       a worker until SIGTERM ($DEBUG_VALUES=
 otel_trace.py headers QUEUE               S3's near-limit headers, each case enqueued on QUEUE: prints
                                           {"cases": {case: task id or the refusal}, "warnings",
                                           "dropped" (the counter's points), "sizes"}
-otel_trace.py noext QUEUE                 with OpenTelemetry's import blocked before ripresa's: one task
+otel_trace.py noext QUEUE                 with OpenTelemetry's import blocked before durabo's: one task
                                           enqueued and run in-process; prints {"enabled", "tries"
-                                          (blocked imports at ripresa's import, then after the run),
+                                          (blocked imports at durabo's import, then after the run),
                                           "loaded" (opentelemetry modules), "result"}
 
-RIPRESA_DSN names the database.
+DURABO_DSN names the database.
 """
 
 from __future__ import annotations
@@ -28,7 +28,7 @@ from typing import Any
 
 MODE = sys.argv[1]
 ARGS = sys.argv[2:]
-DSN = os.environ["RIPRESA_DSN"]
+DSN = os.environ["DURABO_DSN"]
 
 
 class _Blocked(importlib.abc.MetaPathFinder):
@@ -53,14 +53,14 @@ else:
 
     otel_export.install()
 
+import durabo
 import psycopg
 import pydantic
-import ripresa
-from ripresa import Context, RetryPolicy
+from durabo import Context, RetryPolicy
 
 AT_IMPORT = _Blocked.tries
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
-app = ripresa.App(DSN)
+app = durabo.App(DSN)
 
 
 # -- one connected trace ---------------------------------------------------------------------------
@@ -178,9 +178,9 @@ async def headers(queue: str) -> dict[str, Any]:
     """S3: the trace context never fails an enqueue and is never cut. The producer's span carries a
     tracestate of 200 bytes; fillers make the caller's headers leave room for both W3C headers
     (exactly), for traceparent only, or for neither."""
+    from durabo._profile import MAX_HEADERS_BYTES, json_size
     from opentelemetry import trace
     from opentelemetry.trace import NonRecordingSpan, SpanContext, TraceFlags, TraceState
-    from ripresa._profile import MAX_HEADERS_BYTES, json_size
 
     import otel_export
 
@@ -191,7 +191,7 @@ async def headers(queue: str) -> dict[str, Any]:
             if record.levelno >= logging.WARNING:
                 warnings.append(record.getMessage())
 
-    logging.getLogger("ripresa.client").addHandler(Collect())
+    logging.getLogger("durabo.client").addHandler(Collect())
     tracer = trace.get_tracer("otel-e2e-producer")
     upstream = SpanContext(
         0x0AF7651916CD43DD8448EB211C80319C, 0xB7AD6B7169203331, is_remote=True,
@@ -226,20 +226,20 @@ async def headers(queue: str) -> dict[str, Any]:
         try:
             await app.enqueue(otel_plain, {}, queue=queue, headers=filler(MAX_HEADERS_BYTES + 1, {}))
             out["over"] = "accepted"
-        except ripresa.ValueProfileError as exc:
+        except durabo.ValueProfileError as exc:
             out["over"] = {"field": exc.field}
         batch = [otel_plain.item({}, queue=queue), otel_plain.item({}, queue=queue + "_other")]
         out["batch"] = [str(r.task_id) for r in await app.enqueue_many(batch)]
     # No current span: the send span is a root of its own, and its context is carried. With the API's
     # no-op tracer (no SDK) the current context is invalid there, and nothing is.
     out["outside"] = str((await app.enqueue(otel_plain, {}, queue=queue)).task_id)
-    noop = ripresa.App(DSN, tracer_provider=trace.NoOpTracerProvider())
+    noop = durabo.App(DSN, tracer_provider=trace.NoOpTracerProvider())
     try:
         plain = noop.task("otel_plain", queue=queue)(_plain)
         out["noop"] = str((await plain.enqueue({})).task_id)
     finally:
         await noop.close()
-    return {"cases": out, "warnings": warnings, "dropped": otel_export.metric_points().get("ripresa.client.trace_context.dropped", []), "sizes": sizes}  # fmt: skip
+    return {"cases": out, "warnings": warnings, "dropped": otel_export.metric_points().get("durabo.client.trace_context.dropped", []), "sizes": sizes}  # fmt: skip
 
 
 async def noext(queue: str) -> dict[str, Any]:
@@ -249,7 +249,7 @@ async def noext(queue: str) -> dict[str, Any]:
     result = await ref.result(timeout=60)
     worker.stop()
     await running
-    from ripresa import _otel
+    from durabo import _otel
 
     loaded = sorted(m for m in sys.modules if m == "opentelemetry" or m.startswith("opentelemetry."))
     return {"enabled": _otel.ENABLED, "tries": [AT_IMPORT, _Blocked.tries], "loaded": loaded, "result": result}

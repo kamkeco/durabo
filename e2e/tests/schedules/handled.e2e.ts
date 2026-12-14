@@ -10,7 +10,7 @@ const T0 = '2030-01-01T00:00:00.000Z';
 const at = (ms: number) => new Date(Date.parse(T0) + ms).toISOString();
 
 async function watermark(s: Scheduler, name: string): Promise<Date | null> {
-  return (await s.e.one<{ h: Date | null }>('select handled_through as h from ripresa.schedules where name = $1', [name])).h;
+  return (await s.e.one<{ h: Date | null }>('select handled_through as h from durabo.schedules where name = $1', [name])).h;
 }
 
 /** Cancels the schedule's occurrences and ticks, so retention (retention_ms 0) deletes them and their keys. */
@@ -22,7 +22,7 @@ async function forget(s: Scheduler, name: string): Promise<void> {
   if ((report.retention as Record<string, unknown>).fence_published === true) ({ report } = await s.e.tick());
   expect(report.retention).toMatchObject({ keys_expired: expect.any(Number) });
   expect(await s.occurrences(name)).toEqual([]);
-  expect(await s.e.query('select key from ripresa.idempotency_keys')).toEqual([]);
+  expect(await s.e.query('select key from durabo.idempotency_keys')).toEqual([]);
 }
 
 test.describe('the handled-through watermark', () => {

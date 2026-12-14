@@ -1,7 +1,7 @@
 # Workflows and steps
 
 A process that runs your code can die at any line: `SIGKILL`, an out-of-memory kill, a lost host.
-Whatever it did in memory is gone. A Ripresa workflow is code written so that this doesn't matter:
+Whatever it did in memory is gone. A Durabo workflow is code written so that this doesn't matter:
 what it has done is recorded in PostgreSQL as it goes, and another worker carries on from there.
 
 ## What a crash costs
@@ -30,9 +30,9 @@ transactional step (`ctx.transaction`), whose SQL commits together with its chec
 import asyncio
 import sys
 
-import ripresa
+import durabo
 
-app = ripresa.App("postgresql://ripresa:ripresa@localhost:5432/ripresa")
+app = durabo.App("postgresql://durabo:durabo@localhost:5432/durabo")
 
 
 def reserve_stock(order_id: str) -> str:
@@ -46,7 +46,7 @@ def ship(reservation: str) -> str:
 
 
 @app.task("fulfil", queue="orders", max_attempts=5)
-async def fulfil(ctx: ripresa.Context, order_id: str) -> str:
+async def fulfil(ctx: durabo.Context, order_id: str) -> str:
     reservation = await ctx.step("reserve", lambda: reserve_stock(order_id))
     return await ctx.step("ship", lambda: ship(reservation))
 
@@ -86,10 +86,10 @@ engine's value profile ([the Python SDK's durable API](../reference/python-sdk.m
   recovery budget (`max_losses`) instead, and sleeping, waiting and a graceful release cost nothing
   ([a lost lease charges losses, never failures: max_attempts 1 with retry none runs again](../../../e2e/tests/engine/recovery.e2e.ts),
   [release and sleep use up no attempts](../../../e2e/tests/engine/retries.e2e.ts)). Raise
-  `ripresa.NonRetryable` to fail a task at once.
+  `durabo.NonRetryable` to fail a task at once.
 - **Names.** A step is identified by its place in the workflow, not only its name: a name may repeat
   ([repeated step names get distinct identities, across a replay](../../../e2e/tests/sdk-python/flow.e2e.ts)).
-  Names starting with `ripresa:` are the SDK's own.
+  Names starting with `durabo:` are the SDK's own.
 
 What makes the replay safe is the subject of [replay and determinism](replay.md); who may write a
 checkpoint at all, of [leases and fencing](leases.md).

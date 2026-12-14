@@ -52,7 +52,7 @@ function freeSocketPort(): number {
 test('the password file matches libpq: localhost only for no host or a default socket directory, a literal \\*, the password up to its first unescaped colon, an empty PGPASSWORD unset (CLI review 2, N7)', async ({ db, procs }) => {
   // Under /tmp, not os.tmpdir(): a socket's path must stay under 104 bytes. The directory itself
   // is no default socket directory.
-  const dir = mkdtempSync('/tmp/ripresa-cli-n7-');
+  const dir = mkdtempSync('/tmp/durabo-cli-n7-');
   const closers: Array<() => Promise<void>> = [];
   try {
     await withLoginRoles(db, { n7: ['observer'] }, async (urls, roles) => {

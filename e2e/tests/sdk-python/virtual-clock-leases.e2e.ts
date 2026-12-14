@@ -1,7 +1,7 @@
 // A virtual clock's leases are real time (Python round 18; e2e/workers/python/virtual_clock_leases.py).
 // The coordinator's decision after PY17-B1 and PY17-B2: the SDK's lease timers (renewal cadence,
 // local lease deadline, watchdog) always run on real monotonic time, and a VirtualClock moves only the
-// engine's time (ripresa.fake_now), never while an attempt holds a lease.
+// engine's time (durabo.fake_now), never while an attempt holds a lease.
 
 import { expect, test } from '../../fixtures/index.ts';
 

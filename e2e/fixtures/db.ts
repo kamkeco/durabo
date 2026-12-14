@@ -1,47 +1,47 @@
 // A fresh database per test, cloned from a template that has the engine installed.
 //
-// The template is keyed by a hash of every file in sql/ripresa, so each branch and each edit gets
+// The template is keyed by a hash of every file in sql/durabo, so each branch and each edit gets
 // its own, and parallel runs from different worktrees never share one by accident. Cloning a
 // template takes tens of milliseconds, so every test can afford a clean database.
 //
-// RIPRESA_E2E_KEEP_DB=1 keeps each test's database after the test, for inspection; the stale
+// DURABO_E2E_KEEP_DB=1 keeps each test's database after the test, for inspection; the stale
 // cleanup drops it after STALE_AFTER_MS.
 //
 
-// Test-only views over both places of the history layout (E17, L2): ripresa_test.tasks (every task,
+// Test-only views over both places of the history layout (E17, L2): durabo_test.tasks (every task,
 // live or finished, with its place: active, bucket or overflow) and one view per history member
-// (ripresa_test.checkpoints, ...: live and finished rows), so tests and the invariant catalog read a
-// finished task as before. Never read by the engine. Nothing on an engine without ripresa.finished.
+// (durabo_test.checkpoints, ...: live and finished rows), so tests and the invariant catalog read a
+// finished task as before. Never read by the engine. Nothing on an engine without durabo.finished.
 export const TEST_VIEWS = `do $test_views$
 declare
   v_cols text;
   v_m record;
 begin
-  if to_regclass('ripresa.finished') is null then
+  if to_regclass('durabo.finished') is null then
     return;
   end if;
-  create schema if not exists ripresa_test;
+  create schema if not exists durabo_test;
   v_cols := (select string_agg(format('%I', a.attname), ', ' order by a.attnum) from pg_catalog.pg_attribute as a
-             where a.attrelid = 'ripresa.tasks'::regclass and a.attnum > 0 and not a.attisdropped);
-  execute format('create or replace view ripresa_test.tasks as select %1$s, ''active''::text as place from ripresa.tasks '
-    || 'union all select %1$s, ''bucket'' from ripresa.finished union all select %1$s, ''overflow'' from ripresa.finished_overflow', v_cols);
-  for v_m in select h.live, h.twin, c.relname from ripresa.history_tables as h join pg_catalog.pg_class as c on c.oid = h.live loop
+             where a.attrelid = 'durabo.tasks'::regclass and a.attnum > 0 and not a.attisdropped);
+  execute format('create or replace view durabo_test.tasks as select %1$s, ''active''::text as place from durabo.tasks '
+    || 'union all select %1$s, ''bucket'' from durabo.finished union all select %1$s, ''overflow'' from durabo.finished_overflow', v_cols);
+  for v_m in select h.live, h.twin, c.relname from durabo.history_tables as h join pg_catalog.pg_class as c on c.oid = h.live loop
     v_cols := (select string_agg(format('%I', a.attname), ', ' order by a.attnum) from pg_catalog.pg_attribute as a
                where a.attrelid = v_m.live and a.attnum > 0 and not a.attisdropped);
-    execute format('create or replace view ripresa_test.%1$I as select %2$s, false as finished from %3$s union all select %2$s, true from %4$s',
+    execute format('create or replace view durabo_test.%1$I as select %2$s, false as finished from %3$s union all select %2$s, true from %4$s',
       v_m.relname, v_cols, v_m.live, v_m.twin);
   end loop;
 end $test_views$`;
 
-// RIPRESA_E2E_ISOLATION='repeatable read' or 'serializable' sets each test database's
+// DURABO_E2E_ISOLATION='repeatable read' or 'serializable' sets each test database's
 // default_transaction_isolation, so every connection to it, SDK workers' and the test's own, runs
 // its transactions at that level unless it chooses one (contract section 3, "Snapshots": the
 // engine is right at every level). Unset, or 'read committed': the server's default.
 //
-// RIPRESA_TEST_POOLER_URL, when set, points `db.url` (the URL handed to workers and other
+// DURABO_TEST_POOLER_URL, when set, points `db.url` (the URL handed to workers and other
 // processes under test) at the test database through a connection pooler such as PgBouncer.
 // Everything else connects directly: administration (template build and its locks, CREATE and
-// DROP DATABASE) through RIPRESA_TEST_ADMIN_URL, and the test's own connections (db.query,
+// DROP DATABASE) through DURABO_TEST_ADMIN_URL, and the test's own connections (db.query,
 // db.one, db.session() and the fixtures built on them) through `db.directUrl`, so session
 // semantics such as advisory locks keep working.
 
@@ -58,21 +58,21 @@ import { backendPidOf, closeConnection, destroySocket, signalBackend } from '../
 import { settlesWithin, sleep, within } from '../support/wait.ts';
 
 export const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
-export const SQL_DIR = join(REPO_ROOT, 'sql', 'ripresa');
-/** RIPRESA_TEST_ADMIN_URL, or the server scripts/dev-postgres.sh looks for: 127.0.0.1:55440 (RIPRESA_DEV_PG_PORT). */
+export const SQL_DIR = join(REPO_ROOT, 'sql', 'durabo');
+/** DURABO_TEST_ADMIN_URL, or the server scripts/dev-postgres.sh looks for: 127.0.0.1:55440 (DURABO_DEV_PG_PORT). */
 export const ADMIN_URL =
-  process.env.RIPRESA_TEST_ADMIN_URL ?? `postgresql://ripresa:ripresa@127.0.0.1:${process.env.RIPRESA_DEV_PG_PORT || '55440'}/postgres`;
+  process.env.DURABO_TEST_ADMIN_URL ?? `postgresql://durabo:durabo@127.0.0.1:${process.env.DURABO_DEV_PG_PORT || '55440'}/postgres`;
 /** A pooler in front of the server, for the processes under test; undefined when they connect directly. */
-export const POOLER_URL = process.env.RIPRESA_TEST_POOLER_URL || undefined;
+export const POOLER_URL = process.env.DURABO_TEST_POOLER_URL || undefined;
 
-const KEEP = process.env.RIPRESA_E2E_KEEP_DB === '1';
+const KEEP = process.env.DURABO_E2E_KEEP_DB === '1';
 const ISOLATIONS = ['read committed', 'repeatable read', 'serializable'];
-/** RIPRESA_E2E_ISOLATION, checked: the isolation level test databases default to, or undefined. */
+/** DURABO_E2E_ISOLATION, checked: the isolation level test databases default to, or undefined. */
 export const ISOLATION = ((): string | undefined => {
-  const level = process.env.RIPRESA_E2E_ISOLATION?.trim().toLowerCase();
+  const level = process.env.DURABO_E2E_ISOLATION?.trim().toLowerCase();
   if (!level) return undefined;
   if (!ISOLATIONS.includes(level)) {
-    throw new Error(`RIPRESA_E2E_ISOLATION must be one of ${ISOLATIONS.join(', ')}, not ${JSON.stringify(level)}`);
+    throw new Error(`DURABO_E2E_ISOLATION must be one of ${ISOLATIONS.join(', ')}, not ${JSON.stringify(level)}`);
   }
   return level;
 })();
@@ -95,7 +95,7 @@ export interface EngineSql {
   readonly hash: string;
 }
 
-/** The engine's install script: every file in sql/ripresa, in lexical order. */
+/** The engine's install script: every file in sql/durabo, in lexical order. */
 export function engineSql(): EngineSql {
   const names = existsSync(SQL_DIR)
     ? readdirSync(SQL_DIR)
@@ -108,7 +108,7 @@ export function engineSql(): EngineSql {
   return { files, hash: digest.digest('hex').slice(0, 16) };
 }
 
-/** A direct URL for `database`, from RIPRESA_TEST_ADMIN_URL. */
+/** A direct URL for `database`, from DURABO_TEST_ADMIN_URL. */
 export function urlFor(database: string): string {
   const url = new URL(ADMIN_URL);
   url.pathname = `/${database}`;
@@ -116,7 +116,7 @@ export function urlFor(database: string): string {
 }
 
 /**
- * The URL processes under test use for `database`: through RIPRESA_TEST_POOLER_URL when it's set
+ * The URL processes under test use for `database`: through DURABO_TEST_POOLER_URL when it's set
  * (the pooler must route any database name to the server, as PgBouncer's `* = host=...` does),
  * else the direct one.
  */
@@ -161,7 +161,7 @@ function isPermanent(error: unknown): boolean {
   return /^E[A-Z]+$/.test(code) || /timeout/i.test(err.message ?? '') || ['28P01', '28000', '3D000'].includes(code);
 }
 
-async function connectAdmin(applicationName = 'ripresa-e2e'): Promise<pg.Client> {
+async function connectAdmin(applicationName = 'durabo-e2e'): Promise<pg.Client> {
   if (unreachable !== undefined) throw unreachable;
   const admin = new pg.Client({
     connectionString: ADMIN_URL,
@@ -174,10 +174,10 @@ async function connectAdmin(applicationName = 'ripresa-e2e'): Promise<pg.Client>
     return admin;
   } catch (error) {
     const hint =
-      process.env.RIPRESA_TEST_ADMIN_URL === undefined
-        ? 'scripts/e2e.sh uses whatever answers there, and starts the ripresa-dev-pg container only when nothing ' +
-          'does and Docker is available; or point RIPRESA_TEST_ADMIN_URL at another PostgreSQL 16+ server'
-        : 'check RIPRESA_TEST_ADMIN_URL';
+      process.env.DURABO_TEST_ADMIN_URL === undefined
+        ? 'scripts/e2e.sh uses whatever answers there, and starts the durabo-dev-pg container only when nothing ' +
+          'does and Docker is available; or point DURABO_TEST_ADMIN_URL at another PostgreSQL 16+ server'
+        : 'check DURABO_TEST_ADMIN_URL';
     const failure = new Error(`cannot reach the test PostgreSQL at ${redactUrl(ADMIN_URL)}: ${reasonOf(error)}. ${hint}.`);
     if (isPermanent(error)) unreachable = failure;
     throw failure;
@@ -209,7 +209,7 @@ export async function checkServer(): Promise<{ version: string; url: string; poo
     await client.connect();
     await client.query('select 1');
   } catch (error) {
-    throw new Error(`cannot reach the pooler at ${redactUrl(POOLER_URL)}: ${reasonOf(error)}. Check RIPRESA_TEST_POOLER_URL.`);
+    throw new Error(`cannot reach the pooler at ${redactUrl(POOLER_URL)}: ${reasonOf(error)}. Check DURABO_TEST_POOLER_URL.`);
   } finally {
     await client.end().catch(() => {});
   }
@@ -223,15 +223,15 @@ export async function installEngine(url: string, sql: EngineSql = engineSql()): 
   await client.connect();
   try {
     await client.query('begin');
-    // A test install (ripresa.fake_now moves its clock), recording the source hash: contract §1.
-    await client.query("select set_config('ripresa.install_test', 'on', true), set_config('ripresa.install_source_hash', $1, true)", [sql.hash]);
+    // A test install (durabo.fake_now moves its clock), recording the source hash: contract §1.
+    await client.query("select set_config('durabo.install_test', 'on', true), set_config('durabo.install_source_hash', $1, true)", [sql.hash]);
     for (const file of sql.files) {
       try {
         await client.query(file.text);
       } catch (error) {
         const err = error as Error & { position?: string };
         const at = err.position ? ` at character ${err.position}` : '';
-        throw new Error(`sql/ripresa/${file.name}${at}: ${err.message}`);
+        throw new Error(`sql/durabo/${file.name}${at}: ${err.message}`);
       }
     }
     await client.query(TEST_VIEWS);
@@ -293,7 +293,7 @@ const leaseConnectionEnded = new WeakMap<pg.Client, Promise<void>>();
 
 function leaseConnection(): Promise<pg.Client> {
   if (leaseClient !== undefined) return leaseClient;
-  const connecting: Promise<pg.Client> = connectAdmin('ripresa-e2e:leases').then((client) => {
+  const connecting: Promise<pg.Client> = connectAdmin('durabo-e2e:leases').then((client) => {
     client.on('end', () => {
       if (leaseClient !== connecting) return; // closed on purpose
       leaseClient = undefined;
@@ -508,7 +508,7 @@ async function dropLeased(lease: Lease): Promise<void> {
 
 /** What a test database's comment says about who owns it. */
 function ownerNote(): string {
-  return `ripresa e2e test database; owner pid ${process.pid} on ${hostname().replace(/[^\w.-]/g, '_')}`;
+  return `durabo e2e test database; owner pid ${process.pid} on ${hostname().replace(/[^\w.-]/g, '_')}`;
 }
 
 /** True when `note` names an owner that is a live process on this host. */
@@ -544,16 +544,16 @@ async function unholdLease(admin: pg.Client, name: string): Promise<void> {
 // template's database comment.
 
 const TEST_DB = /^t_(\d{13})_[0-9a-f]+$/;
-const TEMPLATE_DB = /^ripresa_tpl_[0-9a-f]+$/;
-const CLEANUP_LOCK = 'ripresa-e2e-cleanup';
+const TEMPLATE_DB = /^durabo_tpl_[0-9a-f]+$/;
+const CLEANUP_LOCK = 'durabo-e2e-cleanup';
 
 /**
- * The template's name: the engine's source hash (sql/ripresa) together with the test views' SQL
+ * The template's name: the engine's source hash (sql/durabo) together with the test views' SQL
  * (TEST_VIEWS, installed into every template), so a change to the views alone builds new templates.
  */
 export function templateName(sql: EngineSql = engineSql(), views: string = TEST_VIEWS): string {
   const digest = createHash('sha256').update(`${sql.hash}\0${views}\0`).digest('hex').slice(0, 16);
-  return `ripresa_tpl_${digest}`;
+  return `durabo_tpl_${digest}`;
 }
 
 function lastUsed(note: string | null): number | undefined {
@@ -563,7 +563,7 @@ function lastUsed(note: string | null): number | undefined {
 }
 
 async function touchTemplate(admin: pg.Client, name: string, at = new Date()): Promise<void> {
-  await admin.query(`comment on database ${quoteIdent(name)} is 'ripresa e2e template; last used ${at.toISOString()}'`);
+  await admin.query(`comment on database ${quoteIdent(name)} is 'durabo e2e template; last used ${at.toISOString()}'`);
 }
 
 async function dropTemplate(admin: pg.Client, name: string, olderThanMs: number): Promise<boolean> {
@@ -639,7 +639,7 @@ export async function cleanupStaleDatabases(options: CleanupOptions = {}): Promi
         `select d.datname, shobj_description(d.oid, 'pg_database') as note,
                 exists (select 1 from pg_stat_activity a where a.datid = d.oid) as busy
            from pg_database d
-          where d.datname ~ '^(t_[0-9]{13}_[0-9a-f]+|ripresa_tpl_[0-9a-f]+)$'
+          where d.datname ~ '^(t_[0-9]{13}_[0-9a-f]+|durabo_tpl_[0-9a-f]+)$'
           order by d.datname`,
       );
       const dropped: string[] = [];
@@ -763,7 +763,7 @@ export class OutcomeUnknownError extends Error {
 async function stopFromAdmin(database: string, pid: number, done: Promise<unknown>, cut: () => void): Promise<string | undefined> {
   const deadline = Date.now() + STOP_TIMEOUT_MS;
   const left = (): number => Math.max(1, deadline - Date.now());
-  const connecting = connectAdmin('ripresa-e2e:stop');
+  const connecting = connectAdmin('durabo-e2e:stop');
   let admin: pg.Client | undefined;
   try {
     admin = await within(connecting, Math.min(CANCEL_TIMEOUT_MS, left()), 'connecting to the admin database');
@@ -835,7 +835,7 @@ export interface TestDb {
   readonly name: string;
   /**
    * A connection URL for this database, to hand to SDK workers and other processes under test:
-   * through RIPRESA_TEST_POOLER_URL when it's set.
+   * through DURABO_TEST_POOLER_URL when it's set.
    */
   readonly url: string;
   /** A direct connection URL for this database, never through the pooler: what the test's own connections use. */
@@ -882,7 +882,7 @@ export async function createTestDb(): Promise<TestDb & { drop(): Promise<void> }
       lease.oid = await oidOf(admin, name);
       try {
         if (lease.oid === undefined) throw new Error(`test database ${name} vanished as soon as it was created`);
-        // The test role is named ripresa, so the default search path ("$user", public) would resolve
+        // The test role is named durabo, so the default search path ("$user", public) would resolve
         // unqualified names to the engine's schema. A database's settings aren't copied from its
         // template, so each test database gets this one here, before anyone connects to it.
         await admin.query(`alter database ${quoteIdent(name)} set search_path = public`);
@@ -1071,7 +1071,7 @@ export async function createTestDb(): Promise<TestDb & { drop(): Promise<void> }
         // somebody else's database by now.
         await ensureLeased(lease);
         if (KEEP) {
-          console.log(`kept test database ${name} (RIPRESA_E2E_KEEP_DB=1): ${redactUrl(directUrl)}`);
+          console.log(`kept test database ${name} (DURABO_E2E_KEEP_DB=1): ${redactUrl(directUrl)}`);
         } else if (keepAs !== undefined) {
           await keepRenamed(name, keepAs);
         } else {

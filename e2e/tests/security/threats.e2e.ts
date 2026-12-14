@@ -42,7 +42,7 @@ test('positive control: renewals keep extending a lease after a cancellation req
 test("a notification's sender PID resolves to its login role through pg_stat_activity, as T27 states", async ({ db }) => {
   const channel = (await wakeChannels(db, ['q'])).get('q') ?? '';
   const sender = await db.session();
-  await sender.query("set application_name = 'ripresa_t27_sender'");
+  await sender.query("set application_name = 'durabo_t27_sender'");
   const login = (await sender.query<{ login: string }>('select session_user as login')).rows[0]?.login;
 
   await withRoles(db, ['t27'], async (roles) => {
@@ -56,7 +56,7 @@ test("a notification's sender PID resolves to its login role through pg_stat_act
     await listener.query(`listen ${channel}`);
     // Producers notify only while a worker of the shard is armed (wake arming): one is.
     expect(await armShards(await db.session(), [channel])).toBe(true);
-    await sender.query("select * from ripresa_v1.enqueue('q', 'job', '{}')");
+    await sender.query("select * from durabo_v1.enqueue('q', 'job', '{}')");
     const pid = await waitUntil(() => pids[0], 'the wake-up', { timeoutMs: 15_000, intervalMs: 10 });
     const { rows } = await listener.query<Record<string, string | null>>(
       'select usename, datname, application_name, client_addr::text, state, query from pg_stat_activity where pid = $1',
@@ -68,7 +68,7 @@ test("a notification's sender PID resolves to its login role through pg_stat_act
       visible: ['usename', 'datname', 'application_name'],
       usename: login,
       datname: db.name,
-      application: 'ripresa_t27_sender',
+      application: 'durabo_t27_sender',
     });
     await listener.query('reset role');
 

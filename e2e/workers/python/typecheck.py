@@ -18,9 +18,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-import ripresa
+import durabo
 
-app = ripresa.App("postgresql://127.0.0.1:1/unused")
+app = durabo.App("postgresql://127.0.0.1:1/unused")
 
 
 @dataclass
@@ -30,12 +30,12 @@ class Charge:
 
 
 @app.task("charge", queue="orders")
-async def charge(ctx: ripresa.Context, payload: Charge) -> int:
+async def charge(ctx: durabo.Context, payload: Charge) -> int:
     return payload.cents
 
 
 @app.task("report", queue="orders")
-def report(ctx: ripresa.SyncContext, day: str) -> int:
+def report(ctx: durabo.SyncContext, day: str) -> int:
     return len(day)
 
 

@@ -1,6 +1,6 @@
 // A task's deletion is one-way once it starts (B4-R3; contract section 8, "Retention", **A deletion
 // is one-way once it starts**). Retention deletes a task's history in bounded chunks and the task row
-// only once nothing names it, so a task whose history spans batches stays in ripresa.tasks with part
+// only once nothing names it, so a task whose history spans batches stays in durabo.tasks with part
 // of its history between ticks. At 742c615 resume answered `resumed` for it, and its handler would
 // replay without the deleted checkpoints, repeating their effects (GPT-6 Astra's
 // partial_history_then_resume_existing_engine: 501 checkpoints, a batch deletes 496, 5 left). Now
@@ -19,17 +19,17 @@ const CAPS = [
   { task: 'child', version: 1 },
   { task: 'job', version: 1 },
 ];
-const TICK_SQL = 'select * from ripresa_v1.tick(null, 60000)';
+const TICK_SQL = 'select * from durabo_v1.tick(null, 60000)';
 const ACTIONS = {
-  resume: 'select ripresa_v1.resume($1) as s',
-  rerun: 'select status as s from ripresa_v1.rerun($1)',
+  resume: 'select durabo_v1.resume($1) as s',
+  rerun: 'select status as s from durabo_v1.rerun($1)',
 } as const;
 
 /** Writes n checkpoints for a claimed task, as its handler would have. */
 async function checkpoints(e: Engine, id: string, n: number): Promise<void> {
   await e.query(
-    `insert into ripresa.checkpoints (task_id, seq, kind, name, value, epoch, created_at)
-     select $1, g, 'step', 's', '{"outcome": "value", "value": 1}', 1, ripresa.now() from generate_series(0, $2::int - 1) as g`,
+    `insert into durabo.checkpoints (task_id, seq, kind, name, value, epoch, created_at)
+     select $1, g, 'step', 's', '{"outcome": "value", "value": 1}', 1, durabo.now() from generate_series(0, $2::int - 1) as g`,
     [id, n],
   );
 }
@@ -45,7 +45,7 @@ async function failedWith(e: Engine, n: number, queue = 'q', task = 'job'): Prom
 }
 
 async function history(e: Engine, id: string): Promise<number> {
-  return (await e.one<{ n: number }>('select count(*)::int as n from ripresa.checkpoints where task_id = $1', [id])).n;
+  return (await e.one<{ n: number }>('select count(*)::int as n from durabo.checkpoints where task_id = $1', [id])).n;
 }
 
 /** Records every write of the mark in the test database, so a test can count them. */
@@ -53,9 +53,9 @@ async function recordMarks(db: TestDb): Promise<void> {
   await db.query(`create table public.marks (task_id uuid);
     create function public.record_mark() returns trigger language plpgsql as $$
       begin insert into public.marks values (new.id); return null; end $$;
-    create trigger record_mark after update of deleting on ripresa.finished
+    create trigger record_mark after update of deleting on durabo.finished
       for each row when (new.deleting and not old.deleting) execute function public.record_mark();
-    create trigger record_mark after update of deleting on ripresa.finished_overflow
+    create trigger record_mark after update of deleting on durabo.finished_overflow
       for each row when (new.deleting and not old.deleting) execute function public.record_mark();`);
 }
 
@@ -78,7 +78,7 @@ test.describe('a deletion is one-way once it starts', () => {
         // and holds its row while the admin's call waits on it.
         const admin = await sessionAt(sessions, 'admin', level);
         await admin.begin();
-        expect(await admin.query('select state from ripresa_test.tasks where id = $1', [id])).toEqual([{ state: 'failed' }]);
+        expect(await admin.query('select state from durabo_test.tasks where id = $1', [id])).toEqual([{ state: 'failed' }]);
         const ticker = await sessionAt(sessions, 'ticker', 'read committed');
         await ticker.begin();
         const [tick] = await ticker.query<{ report: Record<string, Record<string, unknown>> }>(TICK_SQL);
@@ -89,13 +89,13 @@ test.describe('a deletion is one-way once it starts', () => {
         expect(await settle(level, admin, pending, sql, [id])).toEqual([{ s: 'not_found' }]);
 
         // Nothing revived it: still failed, its checkpoints still 6, no new task.
-        expect(await e.query("select id, state from ripresa_test.tasks where queue = 'q'")).toEqual([{ id, state: 'failed' }]);
+        expect(await e.query("select id, state from durabo_test.tasks where queue = 'q'")).toEqual([{ id, state: 'failed' }]);
         expect(await history(e, id)).toBe(6);
-        expect(await e.query('select action from ripresa.audit where task_id = $1', [id])).toEqual([]);
+        expect(await e.query('select action from durabo.audit where task_id = $1', [id])).toEqual([]);
 
         // The next tick deletes the rest, and the task.
         expect((await e.tick(60_000)).report.retention).toMatchObject({ deleted: 1, history: 7, errors: 0 });
-        expect(await e.query('select id from ripresa_test.tasks where id = $1', [id])).toEqual([]);
+        expect(await e.query('select id from durabo_test.tasks where id = $1', [id])).toEqual([]);
         expect(await e.query(sql, [id])).toEqual([{ s: 'not_found' }]);
       });
     }
@@ -107,7 +107,7 @@ test.describe('a deletion is one-way once it starts', () => {
     await e.putQueue('q', { retention_ms: 0 });
     const small = await failedWith(e, 10);
     expect((await e.tick(60_000)).report.retention).toMatchObject({ fence_published: true, deleted: 0 });
-    expect((await e.one<{ t: { deleting: boolean } }>('select ripresa_v1.task_detail($1) as t', [small])).t.deleting).toBe(false);
+    expect((await e.one<{ t: { deleting: boolean } }>('select durabo_v1.task_detail($1) as t', [small])).t.deleting).toBe(false);
     expect((await e.tick(60_000)).report.retention).toMatchObject({ deleted: 1, history: 11, errors: 0 });
     expect(await e.query('select task_id from public.marks')).toEqual([]);
 
@@ -115,7 +115,7 @@ test.describe('a deletion is one-way once it starts', () => {
     // deferrals take it, a batch of one candidate (496 rows) each time.
     const big = await failedWith(e, 1200);
     expect((await e.tick(60_000)).report.retention).toMatchObject({ deleted: 0, history: 496 });
-    expect((await e.one<{ t: { state: string; deleting: boolean } }>('select ripresa_v1.task_detail($1) as t', [big])).t).toMatchObject({
+    expect((await e.one<{ t: { state: string; deleting: boolean } }>('select durabo_v1.task_detail($1) as t', [big])).t).toMatchObject({
       state: 'failed',
       deleting: true,
     });
@@ -130,15 +130,15 @@ test.describe('a deletion is one-way once it starts', () => {
     await e.putQueue('q', { retention_ms: 86_400_000 });
     const id = await failedWith(e, 5);
     // Another session holds one checkpoint: purge deletes the rest and leaves the task to retention.
-    const holder = await sessions.holding('holder', 'select 1 from ripresa.checkpoints where task_id = $1 and seq = 0 for update', [id]);
-    expect(await e.query('select * from ripresa_v1.purge($1::uuid[], $2)', [[id], 'asked'])).toEqual([{ task_id: id, status: 'scheduled' }]);
+    const holder = await sessions.holding('holder', 'select 1 from durabo.checkpoints where task_id = $1 and seq = 0 for update', [id]);
+    expect(await e.query('select * from durabo_v1.purge($1::uuid[], $2)', [[id], 'asked'])).toEqual([{ task_id: id, status: 'scheduled' }]);
     expect(await history(e, id)).toBe(1);
-    expect(await e.query('select ripresa_v1.resume($1) as s', [id])).toEqual([{ s: 'not_found' }]);
-    expect(await e.query('select status as s from ripresa_v1.rerun($1)', [id])).toEqual([{ s: 'not_found' }]);
+    expect(await e.query('select durabo_v1.resume($1) as s', [id])).toEqual([{ s: 'not_found' }]);
+    expect(await e.query('select status as s from durabo_v1.rerun($1)', [id])).toEqual([{ s: 'not_found' }]);
     await holder.rollback();
     expect((await e.tick(60_000)).report.retention).toMatchObject({ fence_published: true, deleted: 0 });
     expect((await e.tick(60_000)).report.retention).toMatchObject({ deleted: 1, history: 1, errors: 0 });
-    expect(await e.query('select id from ripresa_test.tasks where id = $1', [id])).toEqual([]);
+    expect(await e.query('select id from durabo_test.tasks where id = $1', [id])).toEqual([]);
   });
 
   test('a marked child is never kept again: its parent, final when the deletion began and resumed since, never recorded it', async ({ db }) => {
@@ -159,9 +159,9 @@ test.describe('a deletion is one-way once it starts', () => {
     expect((await e.tick(60_000)).report.retention).toMatchObject({ deleted: 0, kept: 1, history: 491 });
     expect(await history(e, child)).toBe(10);
     // The parent is resumed: running again, it hasn't recorded the child, which would keep it.
-    expect(await e.query('select ripresa_v1.resume($1) as s', [p.task_id])).toEqual([{ s: 'resumed' }]);
-    expect(await e.query('select ripresa_v1.resume($1) as s', [child])).toEqual([{ s: 'not_found' }]);
+    expect(await e.query('select durabo_v1.resume($1) as s', [p.task_id])).toEqual([{ s: 'resumed' }]);
+    expect(await e.query('select durabo_v1.resume($1) as s', [child])).toEqual([{ s: 'not_found' }]);
     expect((await e.tick(60_000)).report.retention).toMatchObject({ deleted: 1, history: 11 });
-    expect(await e.query('select id from ripresa_test.tasks where id = $1', [child])).toEqual([]);
+    expect(await e.query('select id from durabo_test.tasks where id = $1', [child])).toEqual([]);
   });
 });

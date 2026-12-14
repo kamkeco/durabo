@@ -10,7 +10,7 @@ test.describe('python sdk: no silent failure', () => {
   test('a retry, a quarantine, a lost lease and a reconnection are each logged with nothing configured, at its level', { timeout: 120_000 }, async ({ db, fx, network, python }) => {
     const proxy = await network.proxy({ name: 'worker' });
     const args = ['--queues', 'basic,slots', '--lease', '3', '--concurrency', '4', '--poll', '0.2', '--default-logging'];
-    const worker = await python.spawn('worker.py', args, { name: 'worker', env: { RIPRESA_DSN: proxy.url } });
+    const worker = await python.spawn('worker.py', args, { name: 'worker', env: { DURABO_DSN: proxy.url } });
 
     // A retry: 'fails' raises RuntimeError, retried at once, twice in all.
     const retried = await enqueue(db, 'basic', 'fails', {}, { max_attempts: 2, retry: { kind: 'fixed', delay_ms: 0 } });
@@ -24,18 +24,18 @@ test.describe('python sdk: no silent failure', () => {
     const held = await enqueue(db, 'slots', 'hold', { name: 'L', secs: 30 });
     await waitForEffect(fx, held, 'L', { phase: 'start' });
     proxy.reset();
-    await worker.waitForLine(`WARNING ripresa.worker: task ${held}: attempt 1 abandoned after losing its lease`, { timeoutMs: 20_000 });
+    await worker.waitForLine(`WARNING durabo.worker: task ${held}: attempt 1 abandoned after losing its lease`, { timeoutMs: 20_000 });
     // A reconnection: once PostgreSQL answers again, the next lease's renewal connects again.
     proxy.pass();
     await enqueue(db, 'slots', 'hold', { name: 'N', secs: 5 });
-    await worker.waitForLine(/WARNING ripresa\.worker: renewal connection re-established \(backend pid \d+\)/, { timeoutMs: 60_000 });
+    await worker.waitForLine(/WARNING durabo\.worker: renewal connection re-established \(backend pid \d+\)/, { timeoutMs: 60_000 });
 
     const out = worker.output();
-    expect(out).toMatch(new RegExp(`WARNING ripresa\\.worker: task ${retried} failed on attempt 1; retry at `));
-    expect(out).toMatch(new RegExp(`ERROR ripresa\\.worker: task ${quarantined} quarantined: `));
-    expect(out).toMatch(/WARNING ripresa\.worker: lease renewal failed \(attempt 1\): .+; reconnecting/);
+    expect(out).toMatch(new RegExp(`WARNING durabo\\.worker: task ${retried} failed on attempt 1; retry at `));
+    expect(out).toMatch(new RegExp(`ERROR durabo\\.worker: task ${quarantined} quarantined: `));
+    expect(out).toMatch(/WARNING durabo\.worker: lease renewal failed \(attempt 1\): .+; reconnecting/);
     // Nothing below WARNING shows: nothing was configured.
-    expect(out).not.toMatch(/\bINFO ripresa\./);
+    expect(out).not.toMatch(/\bINFO durabo\./);
     await worker.kill();
   });
 });

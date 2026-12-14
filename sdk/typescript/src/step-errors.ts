@@ -6,7 +6,7 @@
 // - An instance of a registered class keeps its class, name, message, own enumerable properties
 //   (as [key, JSON text] pairs: jsonb would reorder object keys), cause and (AggregateError)
 //   errors, the last two recorded the same way. The built-in errors and
-//   Ripresa's are registered; registerError() adds yours. The first run throws the original, a
+//   Durabo's are registered; registerError() adds yours. The first run throws the original, a
 //   replay a rebuilt one (made from the class's prototype, without running its constructor).
 // - Anything else (an unregistered class, a symbol, a function, a plain object, a property JSON
 //   can't carry exactly such as a Date, a getter anywhere (a name, a message, an entry of errors),
@@ -22,7 +22,7 @@
 import { types } from 'node:util';
 
 import {
-  NonRetryableError, ProtocolMismatchError, ResultTimeoutError, RipresaError, SDK_TYPES, StepError, StepTimeoutError, TaskCancelledError,
+  NonRetryableError, ProtocolMismatchError, ResultTimeoutError, DuraboError, SDK_TYPES, StepError, StepTimeoutError, TaskCancelledError,
   TaskFailedError, ValueProfileError,
 } from './errors.ts';
 import { checkText, encodeJson, type JsonValue, MAX_DEPTH, MAX_ERROR_BYTES } from './profile.ts';
@@ -38,22 +38,22 @@ const keyOf = new Map<object, string>();
  * Lets a step failure of class `cls` replay as itself: same class (`instanceof` works), name,
  * message, own enumerable properties, cause and errors. `name` is the key stored in checkpoints
  * (default: the class name): keep it stable, a checkpoint whose class isn't registered quarantines
- * its task. Built-in errors and Ripresa's are registered already.
+ * its task. Built-in errors and Durabo's are registered already.
  */
 export function registerError(cls: ErrorClass, name: string = cls.name): void {
-  if (typeof cls !== 'function' || !(cls === Error || cls.prototype instanceof Error)) throw new RipresaError('registerError takes a class that extends Error');
+  if (typeof cls !== 'function' || !(cls === Error || cls.prototype instanceof Error)) throw new DuraboError('registerError takes a class that extends Error');
   checkText('registerError name', name, 200);
   const known = classes.get(name);
-  if (known !== undefined && known !== cls) throw new RipresaError(`registerError: another class is registered as ${JSON.stringify(name)}`);
+  if (known !== undefined && known !== cls) throw new DuraboError(`registerError: another class is registered as ${JSON.stringify(name)}`);
   const key = keyOf.get(cls.prototype);
-  if (key !== undefined && key !== name) throw new RipresaError(`registerError: this class is registered as ${JSON.stringify(key)} already`);
+  if (key !== undefined && key !== name) throw new DuraboError(`registerError: this class is registered as ${JSON.stringify(key)} already`);
   classes.set(name, cls);
   keyOf.set(cls.prototype, name);
 }
 
 for (const cls of [Error, TypeError, RangeError, SyntaxError, ReferenceError, EvalError, URIError, AggregateError]) registerError(cls);
 for (const cls of [
-  RipresaError, NonRetryableError, StepTimeoutError, ValueProfileError, ProtocolMismatchError, StepError, TaskFailedError,
+  DuraboError, NonRetryableError, StepTimeoutError, ValueProfileError, ProtocolMismatchError, StepError, TaskFailedError,
   TaskCancelledError, ResultTimeoutError,
 ]) {
   registerError(cls);

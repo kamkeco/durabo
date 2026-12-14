@@ -1,5 +1,5 @@
 // Import `test` and `expect` from here in every test file, not from 'e2e' directly, so every test
-// gets the Ripresa fixtures. e2e/README.md shows how to use each one.
+// gets the Durabo fixtures. e2e/README.md shows how to use each one.
 //
 // Every fixture is set up for every test (the framework's fixtures aren't lazy), so each one is
 // cheap until used. A fixture sees only the fixtures above it; teardown runs bottom-up, so
@@ -34,14 +34,14 @@ const fixtures = base
   // runs once every fixture below is torn down: processes stopped, sessions closed
   .extend<InvariantFixture>(invariantFixture)
   .extend<NetworkFixture>(networkFixture) // network: fault proxies in front of PostgreSQL
-  .extend<ClockFixture>(clockFixture) // clock: virtual time through ripresa.fake_now
+  .extend<ClockFixture>(clockFixture) // clock: virtual time through durabo.fake_now
   .extend<SessionsFixture>(sessionsFixture) // sessions: step-by-step sessions, lock waits, gates
   .extend<LedgerFixture>(ledgerFixture) // fx: the side-effect ledger
   .extend<ProcessFixture>(processFixture) // procs: managed process groups
   .extend<PythonFixture>(pythonFixture) // python: Python SDK workers and scripts, run through procs
   .extend<TypeScriptFixture>(typescriptFixture); // typescript: TypeScript SDK workers and scripts
 
-export type RipresaFixtures = DbFixture &
+export type DuraboFixtures = DbFixture &
   NetworkFixture &
   ClockFixture &
   SessionsFixture &

@@ -1,5 +1,5 @@
 // Creates and "drops" one test database the way the db fixture does, so the harness test can check
-// what RIPRESA_E2E_KEEP_DB=1 does, and, given a name, what db.keep(name) does: with a table to know
+// what DURABO_E2E_KEEP_DB=1 does, and, given a name, what db.keep(name) does: with a table to know
 // it by and a connection of its own still open, which the rename must end.
 
 import pg from 'pg';

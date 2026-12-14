@@ -66,14 +66,14 @@ from common import connect, log, parallel, pct, run_benchmark
 
 CAPS = [{"task": "job", "version": 1}]
 RC = "-c default_transaction_isolation=read\\ committed"
-CLAIM = "select task_id, epoch, lease_token from ripresa_v1.claim(%s, %s, %s::jsonb, 1, null)"
-COMPLETE = "select ripresa_v1.complete(%s, %s, %s, 'null'::jsonb)"
-ENQUEUE = "select task_id from ripresa_v1.enqueue(%s, 'job', '{}', '{}')"
+CLAIM = "select task_id, epoch, lease_token from durabo_v1.claim(%s, %s, %s::jsonb, 1, null)"
+COMPLETE = "select durabo_v1.complete(%s, %s, %s, 'null'::jsonb)"
+ENQUEUE = "select task_id from durabo_v1.enqueue(%s, 'job', '{}', '{}')"
 
 
 def channel(conn, queue: str) -> tuple[str, int]:
-    ch = conn.execute("select channel from ripresa_v1.queue_channels(%s)", ([queue],)).fetchone()[0]
-    return ch, int(ch.removeprefix("ripresa_wake_"))
+    ch = conn.execute("select channel from durabo_v1.queue_channels(%s)", ([queue],)).fetchone()[0]
+    return ch, int(ch.removeprefix("durabo_wake_"))
 
 
 def queues_on_shards(conn, n: int, same: bool) -> list[str]:
@@ -118,8 +118,8 @@ def listener(url: str, queue: str, mode: str, stop_at: float, barrier, out) -> N
     releases; 'parallel' sends the release and the claim at once, on the listener and the pool.
     Records when each claimed task's handler could start (its claim has returned it and no release
     is pending), and the mode of the wake-up that claimed it."""
-    lconn = connect(url, options=RC, application_name="ripresa-bench-listener")
-    pool = connect(url, application_name="ripresa-bench-worker")
+    lconn = connect(url, options=RC, application_name="durabo-bench-listener")
+    pool = connect(url, application_name="durabo-bench-worker")
     me = lconn.info.backend_pid
     ch, _ = channel(pool, queue)
     work = json.dumps([{"queue": queue, "capabilities": CAPS}])
@@ -153,7 +153,7 @@ def listener(url: str, queue: str, mode: str, stop_at: float, barrier, out) -> N
         nonlocal key
         if key is not None:
             lconn.execute(
-                "select * from ripresa_v1.wake_release(%s, %s)",
+                "select * from durabo_v1.wake_release(%s, %s)",
                 ([ch] if key == "arm" else [], [ch] if key == "cover" else []),
             ).fetchall()
             key = None
@@ -194,12 +194,12 @@ def listener(url: str, queue: str, mode: str, stop_at: float, barrier, out) -> N
         if after_work:
             state = "locked"
         elif key is None:
-            k, state = lconn.execute("select key, state from ripresa_v1.wake_arm(%s, %s)", ([ch], work)).fetchone()
+            k, state = lconn.execute("select key, state from durabo_v1.wake_arm(%s, %s)", ([ch], work)).fetchone()
             key = k
             if k == "arm":
                 flags["handover"] = False
         else:
-            state = lconn.execute("select state from ripresa_v1.wake_check(%s, %s)", ([ch], work)).fetchone()[0]
+            state = lconn.execute("select state from durabo_v1.wake_check(%s, %s)", ([ch], work)).fetchone()[0]
         after_work = state == "work"
         if state == "work":
             continue
@@ -225,7 +225,7 @@ def listener(url: str, queue: str, mode: str, stop_at: float, barrier, out) -> N
 
 def producer(url: str, queue: str, n: int, max_gap: float, barrier, out) -> None:
     """Enqueues n tasks one at a time, 0 to max_gap s apart; records each commit's time."""
-    conn = connect(url, application_name="ripresa-bench-producer")
+    conn = connect(url, application_name="durabo-bench-producer")
     barrier.wait()
     time.sleep(3)  # the listeners connect, claim and arm first: no sample pays for their start
     commits: list[tuple[str, float]] = []
@@ -268,8 +268,8 @@ def wake_latency(url: str, queue: str, workers: int, mode: str, n: int, max_gap:
 
 def hold_arms(url: str, shards: list[int]):
     """A session holding the arm keys of `shards`: every producer of them notifies (today's always)."""
-    conn = connect(url, application_name="ripresa-bench-arm-holder")
-    conn.execute("select pg_try_advisory_lock(ripresa.lock_space(), 1000 + s) from unnest(%s::int[]) as s", (shards,))
+    conn = connect(url, application_name="durabo-bench-arm-holder")
+    conn.execute("select pg_try_advisory_lock(durabo.lock_space(), 1000 + s) from unnest(%s::int[]) as s", (shards,))
     return conn
 
 
@@ -285,14 +285,14 @@ def summary(samples: list[float]) -> dict:
 
 def enqueuer(url: str, queue: str, batch: int, seconds: float, barrier, out) -> None:
     """Enqueues as fast as it can for `seconds` after the start signal: enqueue, or enqueue_many."""
-    conn = connect(url, application_name="ripresa-bench-producer")
+    conn = connect(url, application_name="durabo-bench-producer")
     items = json.dumps([{"queue": queue, "task": "job", "payload": {"i": i}} for i in range(batch)])
 
     def call() -> None:
         if batch == 1:
             conn.execute(ENQUEUE, (queue,)).fetchall()
         else:
-            conn.execute("select count(*) from ripresa_v1.enqueue_many(%s::jsonb)", (items,)).fetchall()
+            conn.execute("select count(*) from durabo_v1.enqueue_many(%s::jsonb)", (items,)).fetchall()
 
     for _ in range(5 if batch == 1 else 1):
         call()
@@ -311,7 +311,7 @@ def _dispatch(kind: str, args: tuple, barrier, out) -> None:
 
 def set_wake(url: str, on: bool) -> None:
     with connect(url) as conn:
-        conn.execute("select * from ripresa_v1.configure_notifications(null, %s)", (json.dumps({"wake": on}),))
+        conn.execute("select * from durabo_v1.configure_notifications(null, %s)", (json.dumps({"wake": on}),))
 
 
 class Sampler:
@@ -322,11 +322,11 @@ class Sampler:
 
     def __enter__(self):
         def run() -> None:
-            with connect(self.url, application_name="ripresa-bench-sampler") as conn:
+            with connect(self.url, application_name="durabo-bench-sampler") as conn:
                 while not self._stop.wait(0.02):
                     for (event,) in conn.execute(
                         "select coalesce(wait_event_type || ':' || wait_event, 'cpu') from pg_stat_activity"
-                        " where application_name = 'ripresa-bench-producer' and state = 'active'"
+                        " where application_name = 'durabo-bench-producer' and state = 'active'"
                     ):
                         self.counts[event] = self.counts.get(event, 0) + 1
                         self.samples += 1
@@ -424,33 +424,33 @@ def mixed(run, url: str, same: bool, n: int) -> None:
 def locked(run, url: str, trials: int) -> None:
     """N3: wake_check over locked rows, and the rollback-to-claim latency behind the back-off."""
     with connect(url) as conn:
-        conn.execute("select ripresa_v1.put_queue('lk', '{}')")
+        conn.execute("select durabo_v1.put_queue('lk', '{}')")
         ch, _ = channel(conn, "lk")
         work = json.dumps([{"queue": "lk", "capabilities": CAPS}])
         for rows in (1, 1000):
             conn.execute(
-                "select count(*) from ripresa_v1.enqueue_many((select jsonb_agg(jsonb_build_object("
+                "select count(*) from durabo_v1.enqueue_many((select jsonb_agg(jsonb_build_object("
                 "'queue', 'lk', 'task', 'job', 'payload', '{}'::jsonb)) from generate_series(1, %s)))",
                 (rows,),
             )
             lockr = connect(url)
             lockr.execute("begin")
             lockr.execute(
-                "select count(*) from (select 1 from ripresa.tasks"
+                "select count(*) from (select 1 from durabo.tasks"
                 " where queue = 'lk' and state = 'ready' for no key update) as x"
             )
             w = connect(url, options=RC)
-            assert w.execute("select state from ripresa_v1.wake_arm(%s, %s)", ([ch], work)).fetchone()[0] == "locked"
+            assert w.execute("select state from durabo_v1.wake_arm(%s, %s)", ([ch], work)).fetchone()[0] == "locked"
             samples = []
             for _ in range(50):
                 t = time.perf_counter()
-                w.execute("select state from ripresa_v1.wake_check(%s, %s)", ([ch], work)).fetchall()
+                w.execute("select state from durabo_v1.wake_check(%s, %s)", ([ch], work)).fetchall()
                 samples.append((time.perf_counter() - t) * 1000)
             run.record("locked_check", {"locked_rows": rows}, samples_ms=samples)
             lockr.execute("rollback")
             lockr.close()
             w.close()
-            conn.execute("delete from ripresa.tasks where queue = 'lk'")
+            conn.execute("delete from durabo.tasks where queue = 'lk'")
     # Rollback to claim: the queue is paused while the row is enqueued and locked, then unpaused, so
     # the armed worker wakes, finds the row locked and backs off until the rollback.
     stop_at = time.time() + 20 + trials * 3 * 5
@@ -462,12 +462,12 @@ def locked(run, url: str, trials: int) -> None:
             time.sleep(3)
             for i in range(trials * len(holds)):
                 hold = holds[i % len(holds)]
-                admin.execute("select ripresa_v1.put_queue('lr', '{\"paused\": true}')")
+                admin.execute("select durabo_v1.put_queue('lr', '{\"paused\": true}')")
                 task = admin.execute(ENQUEUE, ("lr",)).fetchone()[0]
                 lockr = connect(url)
                 lockr.execute("begin")
-                lockr.execute("select 1 from ripresa.tasks where id = %s for no key update", (task,))
-                admin.execute("select ripresa_v1.put_queue('lr', '{\"paused\": false}')")
+                lockr.execute("select 1 from durabo.tasks where id = %s for no key update", (task,))
+                admin.execute("select durabo_v1.put_queue('lr', '{\"paused\": false}')")
                 time.sleep(hold)
                 lockr.execute("rollback")
                 rollbacks.append((str(task), hold, time.time()))
@@ -475,7 +475,7 @@ def locked(run, url: str, trials: int) -> None:
                 time.sleep(1.5)
 
     with connect(url) as conn:
-        conn.execute("select ripresa_v1.put_queue('lr', '{}')")
+        conn.execute("select durabo_v1.put_queue('lr', '{}')")
     driver = threading.Thread(target=drive)
     driver.start()
     _, results = parallel(_dispatch, [("listener", (url, "lr", "arm", stop_at))])
@@ -497,7 +497,7 @@ LABELS = {
 def body(run, url: str, scale: float, only: set[str], cases: list[str]) -> None:
     with connect(url) as conn:
         for q in ("wq", "enq"):
-            conn.execute("select ripresa_v1.put_queue(%s, '{}')", (q,))
+            conn.execute("select durabo_v1.put_queue(%s, '{}')", (q,))
         wq_shard = channel(conn, "wq")[1]
         enq_shard = channel(conn, "enq")[1]
         one = ["wone"]  # 8 producers on one queue: one shard, one advisory key
@@ -561,7 +561,7 @@ def body(run, url: str, scale: float, only: set[str], cases: list[str]) -> None:
                     set_wake(url, mode != "off")
                     holder = hold_arms(url, [enq_shard]) if mode == "always" else None
                     t = time.perf_counter()
-                    conn.execute("select count(*) from ripresa_v1.enqueue_many(%s::jsonb)", (items,)).fetchall()
+                    conn.execute("select count(*) from durabo_v1.enqueue_many(%s::jsonb)", (items,)).fetchall()
                     per[mode].append((time.perf_counter() - t) * 1000)
                     if holder is not None:
                         holder.close()

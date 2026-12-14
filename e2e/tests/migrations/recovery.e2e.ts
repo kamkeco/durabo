@@ -14,17 +14,17 @@ import { sqlError } from '../security/helpers.ts';
 import { FINISH, MIGRATE_SCRIPT, bundleFile, bundleWith, gone, indexState, steps, waitingOn } from './helpers.ts';
 import type { Step } from './helpers.ts';
 
-const PARTITIONS = `create table ripresa.e17_fin (k int not null) partition by range (k);
-  create table ripresa.e17_fin_b1 partition of ripresa.e17_fin for values from (0) to (10);
-  create table ripresa.e17_fin_b2 partition of ripresa.e17_fin for values from (10) to (20)`;
+const PARTITIONS = `create table durabo.e17_fin (k int not null) partition by range (k);
+  create table durabo.e17_fin_b1 partition of durabo.e17_fin for values from (0) to (10);
+  create table durabo.e17_fin_b2 partition of durabo.e17_fin for values from (10) to (20)`;
 
 const DETACH: Step = {
   kind: 'nontx',
-  statement: 'alter table ripresa.e17_fin detach partition ripresa.e17_fin_b1 concurrently',
-  verify: { detached: ['ripresa.e17_fin', 'ripresa.e17_fin_b1'] },
-  cleanup: 'alter table ripresa.e17_fin detach partition ripresa.e17_fin_b1 finalize',
+  statement: 'alter table durabo.e17_fin detach partition durabo.e17_fin_b1 concurrently',
+  verify: { detached: ['durabo.e17_fin', 'durabo.e17_fin_b1'] },
+  cleanup: 'alter table durabo.e17_fin detach partition durabo.e17_fin_b1 finalize',
   cleanup_effect: 'completes',
-  cleanup_if: { detach_pending: ['ripresa.e17_fin', 'ripresa.e17_fin_b1'] },
+  cleanup_if: { detach_pending: ['durabo.e17_fin', 'durabo.e17_fin_b1'] },
   locks: 'ShareUpdateExclusiveLock',
   lock_budget_ms: 0,
   timeout_ms: 1_500,
@@ -32,9 +32,9 @@ const DETACH: Step = {
 
 const BUILD: Step = {
   kind: 'nontx',
-  statement: 'create index concurrently e17_tasks_probe on ripresa.tasks (queue, id)',
-  verify: { index_valid: 'ripresa.e17_tasks_probe' },
-  cleanup: 'drop index concurrently if exists ripresa.e17_tasks_probe',
+  statement: 'create index concurrently e17_tasks_probe on durabo.tasks (queue, id)',
+  verify: { index_valid: 'durabo.e17_tasks_probe' },
+  cleanup: 'drop index concurrently if exists durabo.e17_tasks_probe',
   cleanup_effect: 'undoes',
   locks: 'ShareUpdateExclusiveLock',
   lock_budget_ms: 0,
@@ -43,7 +43,7 @@ const BUILD: Step = {
 
 async function partition(db: TestDb): Promise<'attached' | 'pending' | 'detached'> {
   const rows = await db.query<{ pending: boolean }>(
-    "select inhdetachpending as pending from pg_inherits where inhrelid = 'ripresa.e17_fin_b1'::regclass",
+    "select inhdetachpending as pending from pg_inherits where inhrelid = 'durabo.e17_fin_b1'::regclass",
   );
   return rows[0] === undefined ? 'detached' : rows[0].pending ? 'pending' : 'attached';
 }
@@ -58,7 +58,7 @@ test('a DETACH CONCURRENTLY interrupted in its second transaction is finished by
   // for the reader, and the step's statement timeout interrupts it.
   const reader = await db.session();
   await reader.query('begin');
-  await reader.query('select count(*) from ripresa.e17_fin');
+  await reader.query('select count(*) from durabo.e17_fin');
   const first = await migrate({ url: db.directUrl, bundle }).then(
     () => null,
     (error: unknown) => error,
@@ -86,8 +86,8 @@ test('a DETACH CONCURRENTLY interrupted in its second transaction is finished by
 });
 
 test('a client killed while its cleanup\'s DROP INDEX CONCURRENTLY waits leaves the step started, and the next run cleans up again before it builds (review F3)', async ({ db, procs }) => {
-  await db.query("select ripresa_v1.put_queue('e17')");
-  await db.query("select ripresa_v1.enqueue('e17', 'job', '{}') from generate_series(1, 200)");
+  await db.query("select durabo_v1.put_queue('e17')");
+  await db.query("select durabo_v1.enqueue('e17', 'job', '{}') from generate_series(1, 200)");
   const bundle = await bundleWith(db, [{ name: 'probe index', steps: [BUILD, FINISH] }]);
   const file = bundleFile(bundle);
   try {
@@ -105,21 +105,21 @@ test('a client killed while its cleanup\'s DROP INDEX CONCURRENTLY waits leaves 
     await db.query('select pg_terminate_backend($1)', [build]);
     expect((await run) instanceof Error).toBe(true);
     await old.query('rollback');
-    expect(await indexState(db, 'ripresa.e17_tasks_probe')).toBe('invalid');
+    expect(await indexState(db, 'durabo.e17_tasks_probe')).toBe('invalid');
 
     // 2. The next run hands the cleanup out; a reader holds the table, so DROP INDEX CONCURRENTLY
     // waits, and the client is killed. The server ends the statement within
     // client_connection_check_interval.
     const holder = await db.session();
     await holder.query('begin');
-    await holder.query('select count(*) from ripresa.tasks');
+    await holder.query('select count(*) from durabo.tasks');
     const client = await procs.node('migrate', MIGRATE_SCRIPT, [file.path], { env: { DATABASE_URL: db.directUrl } });
-    const drop = await waitingOn(db, 'ripresa-migrate', 'drop index concurrently');
+    const drop = await waitingOn(db, 'durabo-migrate', 'drop index concurrently');
     client.signal('SIGKILL');
     await client.waitForExit();
     await gone(db, drop);
     await holder.query('rollback');
-    expect(await indexState(db, 'ripresa.e17_tasks_probe')).toBe('invalid');
+    expect(await indexState(db, 'durabo.e17_tasks_probe')).toBe('invalid');
     // Still started: the prototype cleared started_at when it handed the cleanup out, so its next
     // run built the index again without a cleanup and failed with "relation already exists".
     expect(await steps(db, 2)).toEqual([
@@ -130,7 +130,7 @@ test('a client killed while its cleanup\'s DROP INDEX CONCURRENTLY waits leaves 
     // 3. One run: the cleanup again, reported, then the build, then the end of the migration.
     const third = await migrate({ url: db.directUrl, bundle: JSON.stringify(bundle) });
     expect(outcome(third.events)).toEqual(['1 cleanup undone', '1 run done', '2 run applied']);
-    expect(await indexState(db, 'ripresa.e17_tasks_probe')).toBe('valid');
+    expect(await indexState(db, 'durabo.e17_tasks_probe')).toBe('valid');
     expect(await steps(db, 2)).toEqual([
       { step: 1, started: true, done: true, attempts: 2, cleanups: 1 },
       { step: 2, started: false, done: true, attempts: 1, cleanups: 0 },
@@ -144,7 +144,7 @@ test('the dry run reads only the first step not done from the catalogs, and deta
   const create: Step = { kind: 'tx', statement: PARTITIONS, locks: 'RowExclusiveLock', lock_budget_ms: 0, timeout_ms: 5_000 };
   const bundle = JSON.stringify(await bundleWith(db, [{ name: 'partitions, then detach b1', steps: [create, DETACH, FINISH] }]));
   // Neither table exists yet: nothing is detached.
-  expect((await db.one<{ v: boolean }>('select ripresa.migration_condition_holds($1::jsonb) as v', [JSON.stringify(DETACH.verify)])).v).toBe(false);
+  expect((await db.one<{ v: boolean }>('select durabo.migration_condition_holds($1::jsonb) as v', [JSON.stringify(DETACH.verify)])).v).toBe(false);
   const dry = await migrate({ url: db.directUrl, bundle, dryRun: true });
   expect(dry.plan.map((s) => `${s.step} ${s.next}`)).toEqual(['1 run', '2 run', '3 run']);
   const run = await migrate({ url: db.directUrl, bundle });
@@ -153,15 +153,15 @@ test('the dry run reads only the first step not done from the catalogs, and deta
 });
 
 test('an undoing cleanup that leaves its cleanup_if true is refused, so the statement never runs again over what the interrupted run left (review N3)', async ({ db }) => {
-  await db.query('create table ripresa.e17_dups (k int); insert into ripresa.e17_dups values (1), (1)');
+  await db.query('create table durabo.e17_dups (k int); insert into durabo.e17_dups values (1), (1)');
   const unique: Step = {
     kind: 'nontx',
-    statement: 'create unique index concurrently e17_dups_k on ripresa.e17_dups (k)',
-    verify: { index_valid: 'ripresa.e17_dups_k' },
+    statement: 'create unique index concurrently e17_dups_k on durabo.e17_dups (k)',
+    verify: { index_valid: 'durabo.e17_dups_k' },
     // A typo: the cleanup drops nothing.
-    cleanup: 'drop index concurrently if exists ripresa.e17_dups_kk',
+    cleanup: 'drop index concurrently if exists durabo.e17_dups_kk',
     cleanup_effect: 'undoes',
-    cleanup_if: { relation: 'ripresa.e17_dups_k' },
+    cleanup_if: { relation: 'durabo.e17_dups_k' },
     locks: 'ShareUpdateExclusiveLock',
     lock_budget_ms: 0,
     timeout_ms: 60_000,
@@ -169,14 +169,14 @@ test('an undoing cleanup that leaves its cleanup_if true is refused, so the stat
   const bundle = JSON.stringify(await bundleWith(db, [{ name: 'unique k', steps: [unique, FINISH] }]));
   // The build meets duplicates and fails, leaving an invalid index; the step stays started.
   expect((await sqlError(migrate({ url: db.directUrl, bundle })))?.code).toBe('23505');
-  expect(await indexState(db, 'ripresa.e17_dups_k')).toBe('invalid');
+  expect(await indexState(db, 'durabo.e17_dups_k')).toBe('invalid');
   // The cleanup runs to its end and leaves the invalid index: refused, and the step still started,
   // where the first build ran CREATE INDEX again over it ("already exists").
   const second = await sqlError(migrate({ url: db.directUrl, bundle }));
   expect([second?.code, second?.message]).toEqual([
     '55000',
     'migration 2 step 1 (nontx, cleanup) failed: 55000: migration 2 step 1: its cleanup undoes it, but its cleanup_if ' +
-      '{"relation": "ripresa.e17_dups_k"} still holds after it: the cleanup didn\'t remove what the interrupted run left',
+      '{"relation": "durabo.e17_dups_k"} still holds after it: the cleanup didn\'t remove what the interrupted run left',
   ]);
   expect(await steps(db, 2)).toEqual([
     { step: 1, started: true, done: false, attempts: 1, cleanups: 0 },
@@ -191,7 +191,7 @@ test('a DETACH CONCURRENTLY interrupted before its first transaction committed r
   // lock until its statement timeout, and nothing of it commits.
   const blocker = await db.session();
   await blocker.query('begin');
-  await blocker.query('lock table ripresa.e17_fin in share update exclusive mode');
+  await blocker.query('lock table durabo.e17_fin in share update exclusive mode');
   const first = await migrate({ url: db.directUrl, bundle }).then(
     () => null,
     (error: unknown) => error,

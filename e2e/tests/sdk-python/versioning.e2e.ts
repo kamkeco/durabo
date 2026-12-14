@@ -13,11 +13,11 @@ const Q = 'versioning';
 const ONCE = { max_attempts: 1 };
 
 function go(db: TestDb, id: string): Promise<unknown> {
-  return db.query(`select ripresa_v1.send($1::jsonb, 'go', '{}'::jsonb)`, [JSON.stringify({ task_id: id })]);
+  return db.query(`select durabo_v1.send($1::jsonb, 'go', '{}'::jsonb)`, [JSON.stringify({ task_id: id })]);
 }
 
 function patches(db: TestDb, id: string): Promise<Array<{ seq: number; name: string; value: unknown }>> {
-  return db.query(`select seq, name, value from ripresa_test.checkpoints where task_id = $1 and kind = 'patch' order by seq desc`, [id]);
+  return db.query(`select seq, name, value from durabo_test.checkpoints where task_id = $1 and kind = 'patch' order by seq desc`, [id]);
 }
 
 async function waiting(db: TestDb, ...ids: string[]): Promise<void> {
@@ -31,7 +31,7 @@ async function finished(db: TestDb, state: string, ...ids: string[]): Promise<vo
 test.describe('python sdk: changing workflow code (E11)', () => {
   test('ctx.patched against real histories: each deploy replays what the one before recorded', { timeout: 180_000 }, async ({ db, fx, python }) => {
     const deploy = (code: string): Promise<ManagedProcess> =>
-      python.spawn('versioning.py', ['worker', code], { name: `deploy-${code}`, ready: /ripresa\.worker: worker \S+ started/ });
+      python.spawn('versioning.py', ['worker', code], { name: `deploy-${code}`, ready: /durabo\.worker: worker \S+ started/ });
     const stop = async (w: ManagedProcess): Promise<void> => {
       expect((await w.terminate({ timeoutMs: 30_000 })).forced).toBe(false);
     };
@@ -119,7 +119,7 @@ test.describe('python sdk: changing workflow code (E11)', () => {
   });
 
   test('a patch recorded after the next operation is caught by the engine\'s conflict, naming the operation recorded', { timeout: 60_000 }, async ({ db, python }) => {
-    await python.spawn('versioning.py', ['worker', 'late'], { name: 'deploy-late', ready: /ripresa\.worker: worker \S+ started/ });
+    await python.spawn('versioning.py', ['worker', 'late'], { name: 'deploy-late', ready: /durabo\.worker: worker \S+ started/ });
     const id = await enqueue(db, Q, 'checkout', {});
     await finished(db, 'quarantined', id);
     expect((await taskRow(db, id)).error).toEqual({
@@ -130,23 +130,23 @@ test.describe('python sdk: changing workflow code (E11)', () => {
   });
 
   test('a patch id is checked first (the name rule, the SDK\'s prefix), and refused inside a step\'s function', { timeout: 60_000 }, async ({ db, python }) => {
-    await python.spawn('versioning.py', ['worker', 'new'], { name: 'deploy-new', ready: /ripresa\.worker: worker \S+ started/ });
+    await python.spawn('versioning.py', ['worker', 'new'], { name: 'deploy-new', ready: /durabo\.worker: worker \S+ started/ });
     const id = await enqueue(db, Q, 'bad_patch', {});
     await finished(db, 'succeeded', id);
     const result = (await taskRow(db, id)).result as Record<string, unknown>;
-    expect(Object.keys(result).sort()).toEqual(['', 'has space', 'inside_step', 'ripresa:mi', 'xxxxxxxxxx']);
-    expect(result['ripresa:mi']).toBe("patch id: ids starting with 'ripresa:' are reserved for the SDK");
+    expect(Object.keys(result).sort()).toEqual(['', 'durabo:min', 'has space', 'inside_step', 'xxxxxxxxxx']);
+    expect(result['durabo:min']).toBe("patch id: ids starting with 'durabo:' are reserved for the SDK");
     expect(result['has space']).toMatch(/^patch id: is not a valid name/);
-    expect(result.inside_step).toEqual(['RipresaError']);
+    expect(result.inside_step).toEqual(['DuraboError']);
     expect(await patches(db, id)).toEqual([]);
   });
 
   test('an engine conflict, which names nothing, is reported with the checkpoint the history holds', { timeout: 60_000 }, async ({ db, fx, python }) => {
-    await python.spawn('versioning.py', ['worker', 'new'], { name: 'deploy-new', ready: /ripresa\.worker: worker \S+ started/ });
+    await python.spawn('versioning.py', ['worker', 'new'], { name: 'deploy-new', ready: /durabo\.worker: worker \S+ started/ });
     const id = await enqueue(db, Q, 'intruder', { secs: 2 }, ONCE);
     await waitForEffect(fx, id, 'slow', { phase: 'start' });
     // Behind the worker's back, while the step's function runs: another operation at its seq.
-    await db.query(`insert into ripresa.checkpoints (task_id, seq, kind, name, value, epoch, created_at) values ($1, 0, 'step', 'intruder', '{"ok": 1}', 1, now())`, [id]);
+    await db.query(`insert into durabo.checkpoints (task_id, seq, kind, name, value, epoch, created_at) values ($1, 0, 'step', 'intruder', '{"ok": 1}', 1, now())`, [id]);
     await finished(db, 'quarantined', id);
     expect((await taskRow(db, id)).error).toEqual({
       type: 'nondeterminism', seq: 0, replayed: { kind: 'step', name: 'slow' }, recorded: { kind: 'step', name: 'intruder' },
@@ -155,20 +155,20 @@ test.describe('python sdk: changing workflow code (E11)', () => {
   });
 
   test('one worker serves two versions of a task, each claim running its version\'s handler', { timeout: 60_000 }, async ({ db, python }) => {
-    await python.spawn('versioning.py', ['worker', 'new'], { name: 'deploy-new', ready: /ripresa\.worker: worker \S+ started/ });
+    await python.spawn('versioning.py', ['worker', 'new'], { name: 'deploy-new', ready: /durabo\.worker: worker \S+ started/ });
     const v1 = await enqueue(db, Q, 'job', {}, { handler_version: 1 });
     const v2 = await enqueue(db, Q, 'job', {}, { handler_version: 2 });
     await finished(db, 'succeeded', v1, v2);
     expect((await taskRow(db, v1)).result).toEqual({ version: 1 });
     expect((await taskRow(db, v2)).result).toEqual({ version: 2 });
-    const caps = await db.query<{ capabilities: Array<{ task: string; version: number }> }>('select capabilities from ripresa.workers');
+    const caps = await db.query<{ capabilities: Array<{ task: string; version: number }> }>('select capabilities from durabo.workers');
     expect(caps).toHaveLength(1);
     expect(caps[0]?.capabilities).toEqual(expect.arrayContaining([{ task: 'job', version: 1 }, { task: 'job', version: 2 }, { task: 'cont', version: 1 }, { task: 'cont', version: 2 }]));
   });
 
   test('a drained version raises VersionDrained from enqueue, enqueue_many and the sync facade; a repeated key still returns its task', { timeout: 60_000 }, async ({ db, python }) => {
     const kept = await enqueue(db, Q, 'job', {}, { handler_version: 1, idempotency_key: 'k1' });
-    expect(await db.one<{ s: string }>(`select ripresa_v1.drain_version($1, 'job', 1) as s`, [Q])).toEqual({ s: 'draining' });
+    expect(await db.one<{ s: string }>(`select durabo_v1.drain_version($1, 'job', 1) as s`, [Q])).toEqual({ s: 'draining' });
     const done = await python.run('versioning.py', ['drained'], { name: 'drained' });
     expect(done.code, done.process.output()).toBe(0);
     const out = JSON.parse(done.stdout.trim().split('\n').at(-1) ?? '{}') as Record<string, unknown>;
@@ -184,14 +184,14 @@ test.describe('python sdk: changing workflow code (E11)', () => {
       repeat: { task_id: kept, created: false },
     });
     const made = await db.query<{ handler_version: number; n: number }>(
-      `select handler_version, count(*)::int as n from ripresa_test.tasks where queue = $1 and task = 'job' group by 1 order by 1`, [Q]);
+      `select handler_version, count(*)::int as n from durabo_test.tasks where queue = $1 and task = 'job' group by 1 order by 1`, [Q]);
     expect(made).toEqual([{ handler_version: 1, n: 1 }, { handler_version: 2, n: 1 }]);
   });
 
   test('a spawn of a drained version spends the attempt; continue_as_new into one is refused and goes on into another', { timeout: 60_000 }, async ({ db, fx, python }) => {
     const cont = await enqueue(db, Q, 'cont', {}, { handler_version: 1 });
-    for (const task of ['job', 'cont']) await db.query(`select ripresa_v1.drain_version($1, $2, 1)`, [Q, task]);
-    await python.spawn('versioning.py', ['worker', 'new'], { name: 'deploy-new', ready: /ripresa\.worker: worker \S+ started/ });
+    for (const task of ['job', 'cont']) await db.query(`select durabo_v1.drain_version($1, $2, 1)`, [Q, task]);
+    await python.spawn('versioning.py', ['worker', 'new'], { name: 'deploy-new', ready: /durabo\.worker: worker \S+ started/ });
     const caught = await enqueue(db, Q, 'parent', {});
     const uncaught = await enqueue(db, Q, 'parent_uncaught', {});
     await finished(db, 'succeeded', caught, cont);

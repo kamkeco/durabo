@@ -24,7 +24,7 @@ export interface Script {
 export function script(sample: Sample, url: string): Script {
   const code = withDatabaseUrl(sample.code, url);
   expect(code, 'the page has a DSN the test replaces').not.toBe(sample.code);
-  const dir = mkdtempSync(join(tmpdir(), 'ripresa-concepts-'));
+  const dir = mkdtempSync(join(tmpdir(), 'durabo-concepts-'));
   const file = join(dir, sample.attrs.title as string);
   writeFileSync(file, code);
   return { dir, file };
@@ -34,7 +34,7 @@ export function script(sample: Sample, url: string): Script {
 export function python(procs: Processes, name: string, at: Script, args: string[] = []): Promise<ManagedProcess> {
   return procs.spawn(name, ['uv', 'run', '--project', join(REPO_ROOT, 'sdk', 'python'), '--frozen', '--quiet', 'python', at.file, ...args], {
     cwd: at.dir,
-    env: { RIPRESA_DSN: undefined, PGOPTIONS: undefined, VIRTUAL_ENV: undefined, UV_PROJECT_ENVIRONMENT: undefined, PYTHONPATH: undefined, PYTHONDONTWRITEBYTECODE: '1' },
+    env: { DURABO_DSN: undefined, PGOPTIONS: undefined, VIRTUAL_ENV: undefined, UV_PROJECT_ENVIRONMENT: undefined, PYTHONPATH: undefined, PYTHONDONTWRITEBYTECODE: '1' },
   });
 }
 

@@ -4,7 +4,7 @@
 
 ## Goal
 
-Know what Ripresa can do, keep it there with gates in CI, publish it, and compare it fairly with Absurd, DBOS and pgtask on the same hardware.
+Know what Durabo can do, keep it there with gates in CI, publish it, and compare it fairly with Absurd, DBOS and pgtask on the same hardware.
 
 ## Why
 

@@ -1,4 +1,4 @@
-# Ripresa 1.0.0 epics
+# Durabo 1.0.0 epics
 
 Draft for Duy's review, 2026-10-28.
 
@@ -11,7 +11,7 @@ Draft for Duy's review, 2026-10-28.
 ## What 1.0.0 promises
 
 - **Correct recovery, for free.** Any worker recovers a dead worker's workflows, with no coordinator, and a worker that has lost its lease can't change anything. None of it is ever behind a paid tier.
-- **Stable interfaces.** The SQL API (`ripresa_v1`), the Python SDK, the CLI, and metric and span names follow semantic versioning. The TypeScript SDK joins them in 1.1. Releases in 1.x only add.
+- **Stable interfaces.** The SQL API (`durabo_v1`), the Python SDK, the CLI, and metric and span names follow semantic versioning. The TypeScript SDK joins them in 1.1. Releases in 1.x only add.
 - **Online upgrades.** Every 1.x release upgrades from any earlier 1.x while workers keep running, and workers on different 1.x versions run side by side.
 - **Proven guarantees.** Each guarantee in the failure model names the spec, the fault-injection test and the conformance scenario that prove it, and all of them run before every release.
 - **A published performance envelope**, enforced in CI.
@@ -89,7 +89,7 @@ Every P0 and P1 recommendation in HANDOFF maps to an epic.
 | Roles (P2) | E20 |
 | A published scaling envelope (P2) | E16 |
 
-The [pgtask report](../research/pgtask-report.md#what-it-means-for-ripresa) names where Ripresa has to beat pgtask: workers in any language (E12–E14), constant-cost claims with versioned routing (E04), transactional steps (E08), flow control (E09), a governance pledge (E01) and a fault kit users can run (E15).
+The [pgtask report](../research/pgtask-report.md#what-it-means-for-durabo) names where Durabo has to beat pgtask: workers in any language (E12–E14), constant-cost claims with versioned routing (E04), transactional steps (E08), flow control (E09), a governance pledge (E01) and a fault kit users can run (E15).
 
 ## Not in 1.0.0
 
@@ -106,7 +106,7 @@ The [pgtask report](../research/pgtask-report.md#what-it-means-for-ripresa) name
 ## Release gate for 1.0.0
 
 1. Every epic's "Done when" list is complete.
-2. The interfaces are reviewed and marked stable: `ripresa_v1`, the Python SDK's API, the CLI, and metric and span names.
+2. The interfaces are reviewed and marked stable: `durabo_v1`, the Python SDK's API, the CLI, and metric and span names.
 3. The TLA+ models check clean, and a 24-hour randomised soak finds no invariant violations (E02, E15).
 4. The Python SDK passes the full conformance suite (E14).
 5. The performance envelope is met and published (E16).

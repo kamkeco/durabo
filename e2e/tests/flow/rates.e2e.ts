@@ -1,8 +1,8 @@
 // Rate limits in the claim (E09, contract: "Flow control (E09)", "Rate limits"; docs/design/rate-limits.md
-// sections 2, 3a and 5; sql/ripresa/780_flow_rates.sql): every start spends a token of each bucket the
+// sections 2, 3a and 5; sql/durabo/780_flow_rates.sql): every start spends a token of each bucket the
 // task is under, after its slots; a task without a token is held by the bucket; joint admission; only
 // a live task holds a bucket's room. The flow job's admission paths are round 2's: these tests admit
-// with ripresa.flow_rate_admit, the joint admission they will call.
+// with durabo.flow_rate_admit, the joint admission they will call.
 
 import { expect, test } from '../../fixtures/index.ts';
 import { callBuffers, claimSql, lit, planProblems, statementPlans, T0 } from '../claims/helpers.ts';
@@ -11,19 +11,19 @@ import { enqueueKeyed, lease, states } from './helpers.ts';
 
 /** Bucket (queue, key)'s id ('' for the queue's own), or null before its first take. */
 async function bucketId(e: Engine, key = '', queue = 'q'): Promise<string | null> {
-  const rows = await e.query<{ id: string }>('select id::text from ripresa.flow_rates where queue = $1 and key = $2 and shard = 0', [queue, key]);
+  const rows = await e.query<{ id: string }>('select id::text from durabo.flow_rates where queue = $1 and key = $2 and shard = 0', [queue, key]);
   return rows[0]?.id ?? null;
 }
 
 /** The bucket's available tokens now, with the queue's settings. */
 async function tokens(e: Engine, key: string | null = null, queue = 'q'): Promise<number> {
   return (await e.one<{ n: number }>(
-    `select (ripresa.flow_rate_state(q.name, coalesce($2, ''),
+    `select (durabo.flow_rate_state(q.name, coalesce($2, ''),
               case when $2::text is null then q.rate_limit else q.rate_limit_per_key end,
               case when $2::text is null then q.rate_interval_ms else q.rate_interval_ms_per_key end,
               case when $2::text is null then q.rate_burst else q.rate_burst_per_key end,
-              ripresa.fence_now())).tokens as n
-     from ripresa.queues as q where q.name = $1`,
+              durabo.fence_now())).tokens as n
+     from durabo.queues as q where q.name = $1`,
     [queue, key],
   )).n;
 }
@@ -31,30 +31,30 @@ async function tokens(e: Engine, key: string | null = null, queue = 'q'): Promis
 /** The bucket's room now: its tokens less the rate-admitted tasks under it. */
 async function room(e: Engine, key: string | null = null, queue = 'q'): Promise<number | null> {
   return (await e.one<{ n: number | null }>(
-    `select (ripresa.flow_rate_room(q.name, coalesce($2, ''),
+    `select (durabo.flow_rate_room(q.name, coalesce($2, ''),
               case when $2::text is null then q.rate_limit else q.rate_limit_per_key end,
               case when $2::text is null then q.rate_interval_ms else q.rate_interval_ms_per_key end,
               case when $2::text is null then q.rate_burst else q.rate_burst_per_key end,
-              ripresa.fence_now())).o_room as n
-     from ripresa.queues as q where q.name = $1`,
+              durabo.fence_now())).o_room as n
+     from durabo.queues as q where q.name = $1`,
     [queue, key],
   )).n;
 }
 
 /** Joint admission of bucket (queue, key)'s held tasks, as round 2's flow job will call it. */
 async function admit(e: Engine, key = '', max = 100, queue = 'q'): Promise<number> {
-  return (await e.one<{ n: number }>('select ripresa.flow_rate_admit($1, $2, ripresa.fence_now(), $3) as n', [queue, key, max])).n;
+  return (await e.one<{ n: number }>('select durabo.flow_rate_admit($1, $2, durabo.fence_now(), $3) as n', [queue, key, max])).n;
 }
 
 async function row(e: Engine, id: string): Promise<{ state: string; held_by: string | null; rate_admitted: boolean; flow_held: boolean }> {
-  return e.one('select state, held_by::text, rate_admitted, flow_held from ripresa_test.tasks where id = $1', [id]);
+  return e.one('select state, held_by::text, rate_admitted, flow_held from durabo_test.tasks where id = $1', [id]);
 }
 
 /** Starts by attempts.started_at, in ms after the first. */
 async function startTimes(e: Engine): Promise<number[]> {
   const rows = await e.query<{ ms: number }>(
     `select (extract(epoch from a.started_at - min(a.started_at) over ()) * 1000)::int as ms
-     from ripresa.attempts as a order by a.started_at`,
+     from durabo.attempts as a order by a.started_at`,
   );
   return rows.map((r) => r.ms);
 }
@@ -79,7 +79,7 @@ test.describe('rate limits in the claim', () => {
     expect(first.map((c) => c.task_id)).toEqual(ids.slice(0, 5));
     // Held, not retried: out of the ready structure, held by the bucket, and claims don't see them.
     const id = await bucketId(e);
-    expect(await e.one("select count(*)::int as n from ripresa.tasks where state = 'held' and held_by = $1", [id])).toEqual({ n: 15 });
+    expect(await e.one("select count(*)::int as n from durabo.tasks where state = 'held' and held_by = $1", [id])).toEqual({ n: 15 });
     expect(await e.claim('q', { limit: 20 })).toEqual([]);
     expect(await admit(e)).toBe(0);
     await e.advance(99);
@@ -108,11 +108,11 @@ test.describe('rate limits in the claim', () => {
     expect(await tokens(e)).toBe(7);
     await e.fail(lease(c));
     await e.tick();
-    const tat = await e.query('select tat::text from ripresa.flow_rates order by shard');
+    const tat = await e.query('select tat::text from durabo.flow_rates order by shard');
     await e.query('begin');
     c = await e.claimOne();
     await e.query('rollback');
-    expect(await e.query('select tat::text from ripresa.flow_rates order by shard')).toEqual(tat);
+    expect(await e.query('select tat::text from durabo.flow_rates order by shard')).toEqual(tat);
     expect(await tokens(e)).toBe(7);
     c = await e.claimOne();
     expect(await tokens(e)).toBe(6);
@@ -144,11 +144,11 @@ test.describe('rate limits in the claim', () => {
     const claimed = await e.claim('q', { limit: 2 });
     expect(claimed.map((c) => c.task_id)).toEqual([ids[0]]);
     expect(await states(e, ids)).toEqual(['running', 'held']);
-    expect(await e.one("select count(*)::int as n from ripresa.flow_rates where queue = 'q'")).toEqual({ n: 1 });
+    expect(await e.one("select count(*)::int as n from durabo.flow_rates where queue = 'q'")).toEqual({ n: 1 });
     // A rate-only task holds no slot: its claim marks no flow_held, and its end frees nothing.
     expect((await row(e, ids[0] as string)).flow_held).toBe(false);
     expect(await e.complete(lease(claimed[0] as Claimed))).toBe('ok');
-    expect(await e.one('select count(*)::int as n from ripresa.flow_keys')).toEqual({ n: 0 });
+    expect(await e.one('select count(*)::int as n from durabo.flow_keys')).toEqual({ n: 0 });
 
     await e.putQueue('p', { rate_limit_per_key: 1, rate_burst_per_key: 1 });
     const a = await enqueueKeyed(e, 2, 'a', 'p');
@@ -158,7 +158,7 @@ test.describe('rate limits in the claim', () => {
     expect(got.map((c) => c.task_id).sort()).toEqual([a[0], b, ...none].sort());
     expect(await states(e, a)).toEqual(['running', 'held']);
     // Two buckets, a's and b's; none for the keyless tasks, which no limit applies to.
-    expect(await e.query("select key from ripresa.flow_rates where queue = 'p' order by key")).toEqual([{ key: 'a' }, { key: 'b' }]);
+    expect(await e.query("select key from durabo.flow_rates where queue = 'p' order by key")).toEqual([{ key: 'a' }, { key: 'b' }]);
   });
 
   test("joint admission (Astra's B1): queue 2 a second, key 1 a second, burst 1, five tasks of one key all start, about one a second, within both bounds", async ({ db }) => {
@@ -170,14 +170,14 @@ test.describe('rate limits in the claim', () => {
     expect(await e.claim('q', { limit: 1 })).toEqual([]);
     const own = await bucketId(e);
     const key = await bucketId(e, 'k');
-    expect(await e.query("select held_by::text from ripresa.tasks where state = 'held' group by held_by")).toEqual([{ held_by: own }]);
+    expect(await e.query("select held_by::text from durabo.tasks where state = 'held' group by held_by")).toEqual([{ held_by: own }]);
     const startsAt: number[] = [0];
     for (let step = 1; step <= 24; step++) {
       await e.advance(250);
       await admit(e, '');
       if (step === 2) {
         // The queue's bucket has a token, the key's none: its held tasks move to the key's list.
-        expect(await e.query("select held_by::text from ripresa.tasks where state = 'held' group by held_by")).toEqual([{ held_by: key }]);
+        expect(await e.query("select held_by::text from durabo.tasks where state = 'held' group by held_by")).toEqual([{ held_by: key }]);
       }
       await admit(e, 'k');
       const got = await e.claim('q', { limit: 1 });
@@ -198,7 +198,7 @@ test.describe('rate limits in the claim', () => {
     const [c0] = await e.claim('q', { limit: 10 });
     expect(c0?.task_id).toBe(ids[0]);
     // Make ids[1] rate-admitted while the slot holds it, as an admission before the slot park would.
-    await e.query('update ripresa.tasks set rate_admitted = true where id = $1', [ids[1]]);
+    await e.query('update durabo.tasks set rate_admitted = true where id = $1', [ids[1]]);
     expect(await room(e)).toBe(0);
     expect(await e.complete(lease(c0 as Claimed))).toBe('ok');
     // The free admitted ids[1] to the slot: still rate-admitted, and the claim starts it.
@@ -236,7 +236,7 @@ test.describe('rate limits in the claim', () => {
       await e.cancel(a);
       await bRuns(e, a, b);
       // Resumed after its cancellation: ready, unmarked, and parked again like any new task.
-      expect((await e.one<{ s: string }>('select ripresa_v1.resume($1) as s', [a])).s).toBe('resumed');
+      expect((await e.one<{ s: string }>('select durabo_v1.resume($1) as s', [a])).s).toBe('resumed');
       expect(await row(e, a)).toMatchObject({ state: 'ready', rate_admitted: false });
       expect(await e.claim('q', { limit: 10 })).toEqual([]);
       expect((await row(e, a)).state).toBe('held');
@@ -268,8 +268,8 @@ test.describe('rate limits in the claim', () => {
       const e = await Engine.open(db);
       const { a, b } = await setup(e);
       await e.query('begin');
-      await e.query('select 1 from ripresa.tasks where id = $1 for no key update', [a]);
-      expect((await e.one<{ s: string }>("select ripresa.quarantine_row($1, 'flow', 'XX000', 'forced', ripresa.fence_now()) as s", [a])).s).toBe('quarantined');
+      await e.query('select 1 from durabo.tasks where id = $1 for no key update', [a]);
+      expect((await e.one<{ s: string }>("select durabo.quarantine_row($1, 'flow', 'XX000', 'forced', durabo.fence_now()) as s", [a])).s).toBe('quarantined');
       await e.query('commit');
       expect((await row(e, a)).state).toBe('quarantined');
       await bRuns(e, a, b);
@@ -283,8 +283,8 @@ test.describe('rate limits in the claim', () => {
       const [cx] = await e.claim('q', { limit: 10 });
       expect(cx?.task_id).toBe(x);
       // A admitted by the bucket, then parked by the slot limit with its marker kept.
-      await e.query("update ripresa.tasks set state = 'ready', held_by = null, rate_admitted = true where id = $1", [a]);
-      await e.query("update ripresa.tasks set held_by = (select id from ripresa.flow_rates where queue = 'q' and shard = 0) where id = $1", [b]);
+      await e.query("update durabo.tasks set state = 'ready', held_by = null, rate_admitted = true where id = $1", [a]);
+      await e.query("update durabo.tasks set held_by = (select id from durabo.flow_rates where queue = 'q' and shard = 0) where id = $1", [b]);
       await e.advance(1000);
       expect(await e.claim('q', { limit: 10 })).toEqual([]);
       expect(await row(e, a as string)).toMatchObject({ state: 'held', rate_admitted: true });
@@ -299,12 +299,12 @@ test.describe('rate limits in the claim', () => {
     test("the count reads the index's live rows: 1,001 finished tasks that once carried the marker beside one live admitted", async ({ db }) => {
       const e = await Engine.open(db);
       await e.putQueue('q', { rate_limit: 1000, rate_interval_ms: 1000, rate_burst: 1000 });
-      await e.query("select ripresa_v1.enqueue('q', 'job', to_jsonb(g), '{}') from generate_series(1, 1002) as g");
-      await e.query("update ripresa.tasks set rate_admitted = true where queue = 'q'");
-      const ids = (await e.query<{ id: string }>("select id from ripresa.tasks where queue = 'q' order by id limit 1001")).map((r) => r.id);
+      await e.query("select durabo_v1.enqueue('q', 'job', to_jsonb(g), '{}') from generate_series(1, 1002) as g");
+      await e.query("update durabo.tasks set rate_admitted = true where queue = 'q'");
+      const ids = (await e.query<{ id: string }>("select id from durabo.tasks where queue = 'q' order by id limit 1001")).map((r) => r.id);
       // Through an exit: the cascade's cancellation clears each marker in its own update.
-      await e.query("select ripresa.cancel_tasks($1, array_fill('parent_finished'::text, array[1001]), ripresa.fence_now())", [ids]);
-      expect(await e.one("select count(*)::int as n from ripresa.tasks where queue = 'q' and rate_admitted")).toEqual({ n: 1 });
+      await e.query("select durabo.cancel_tasks($1, array_fill('parent_finished'::text, array[1001]), durabo.fence_now())", [ids]);
+      expect(await e.one("select count(*)::int as n from durabo.tasks where queue = 'q' and rate_admitted")).toEqual({ n: 1 });
       expect(await room(e)).toBe(999);
     });
 
@@ -312,8 +312,8 @@ test.describe('rate limits in the claim', () => {
       const e = await Engine.open(db);
       await e.putQueue('q', { rate_limit: 1 });
       const [a] = await enqueueKeyed(e, 1, null);
-      await e.query('update ripresa.tasks set rate_admitted = true where id = $1', [a]);
-      const err = await sqlError(e.query("update ripresa.tasks set state = 'cancelled', finished_at = ripresa.fence_now() where id = $1", [a]));
+      await e.query('update durabo.tasks set rate_admitted = true where id = $1', [a]);
+      const err = await sqlError(e.query("update durabo.tasks set state = 'cancelled', finished_at = durabo.fence_now() where id = $1", [a]));
       expect(err?.code).toBe('23514');
       expect(await e.cancel(a as string)).toBeTruthy();
       expect(await row(e, a as string)).toMatchObject({ state: 'cancelled', rate_admitted: false });
@@ -325,7 +325,7 @@ test.describe('rate limits in the claim', () => {
     // 1,000 a second, burst 1,000: S = 8 shards of 125.
     await e.putQueue('q', { rate_limit: 1000 });
     await e.query(
-      `select ripresa_v1.enqueue('q', 'job', to_jsonb(g), '{"concurrency_key": "hot"}') from generate_series(1, 1400) as g`,
+      `select durabo_v1.enqueue('q', 'job', to_jsonb(g), '{"concurrency_key": "hot"}') from generate_series(1, 1400) as g`,
     );
     const claimers = await Promise.all(Array.from({ length: 8 }, () => Engine.open(db)));
     let started = 0;
@@ -343,19 +343,19 @@ test.describe('rate limits in the claim', () => {
         return n;
       }));
       started += counts.reduce((x, y) => x + y, 0);
-      expect((await e.one<{ n: number }>('select count(*)::int as n from ripresa.attempts')).n).toBe(started);
+      expect((await e.one<{ n: number }>('select count(*)::int as n from durabo.attempts')).n).toBe(started);
       // The bound at the window's end: (b − a)/T + burst.
       expect(started, `round ${round}`).toBeLessThanOrEqual(round === 0 ? 1000 : 1100);
     }
     expect(withinBound(await startTimes(e), 1000, 1000, 1000)).toBe(true);
-    expect(await e.one("select count(*)::int as n from ripresa.flow_rates where queue = 'q'")).toEqual({ n: 8 });
+    expect(await e.one("select count(*)::int as n from durabo.flow_rates where queue = 'q'")).toEqual({ n: 8 });
   });
 
   test('costs: a rate-limited claim that takes, parks and makes a bucket plans index probes over grown tables, and the room count reads only live admitted rows', { timeout: 180_000 }, async ({ db }) => {
     const e = await Engine.open(db);
     await e.putQueue('q', { rate_limit: 1000, rate_limit_per_key: 1, rate_burst_per_key: 1 });
     // 10,000 other keys' buckets.
-    await e.query(`insert into ripresa.flow_rates (id, shard, queue, key, tat, created_at)
+    await e.query(`insert into durabo.flow_rates (id, shard, queue, key, tat, created_at)
       select -g, s, 'q', 'other' || g, 0, ${lit(T0)} from generate_series(1, 10000) as g, generate_series(0, 7) as s`);
     // Key full's token spent by a running task, 10,000 held behind it; a ready head of full that
     // parks; the first task of key new, whose bucket the claim makes; a keyless task.
@@ -363,7 +363,7 @@ test.describe('rate limits in the claim', () => {
     await e.claimOne('q');
     const fullId = await bucketId(e, 'full');
     await e.query(`
-      insert into ripresa.tasks (id, queue, task, state, run_at, payload, max_attempts, retry, enqueued_at, root_id, flow_key, held_by)
+      insert into durabo.tasks (id, queue, task, state, run_at, payload, max_attempts, retry, enqueued_at, root_id, flow_key, held_by)
       select x.id, 'q', 'job', 'held', ${lit(T0)}::timestamptz - interval '1 hour' + g * interval '1 ms', '{}', 1,
         '{"kind": "none"}', ${lit(T0)}::timestamptz - interval '1 hour', x.id, 'full', ${fullId}
       from generate_series(1, 10000) as g
@@ -371,26 +371,26 @@ test.describe('rate limits in the claim', () => {
     await e.enqueue('q', 'job', 'parks', { concurrency_key: 'full' });
     await e.enqueue('q', 'job', 'new', { concurrency_key: 'new' });
     await e.enqueue('q', 'job', 'keyless');
-    await e.query('vacuum analyze ripresa.tasks, ripresa.flow_rates');
+    await e.query('vacuum analyze durabo.tasks, durabo.flow_rates');
     const plans = await statementPlans(e.client, claimSql('q', [{ task: 'job', version: 1 }], 3));
     expect(planProblems(plans)).toEqual([]);
     const ran = (pattern: RegExp) => plans.some((p) => pattern.test(p.query.replace(/\s+/g, ' ')));
     expect({
-      lock: ran(/from ripresa\.flow_rates as r where r\.queue = .* for no key update skip locked/),
-      make: ran(/insert into ripresa\.flow_rates/),
-      spend: ran(/update ripresa\.flow_rates as r set tat = /),
+      lock: ran(/from durabo\.flow_rates as r where r\.queue = .* for no key update skip locked/),
+      make: ran(/insert into durabo\.flow_rates/),
+      spend: ran(/update durabo\.flow_rates as r set tat = /),
       park: ran(/set state = 'held'/),
     }).toEqual({ lock: true, make: true, spend: true, park: true });
 
     // The room count: 1,001 finished rows that once carried the marker, beside one live admitted
     // task, are never in its bounded scan.
-    await e.query(`update ripresa.tasks set rate_admitted = true
-      where id in (select id from ripresa.tasks where state = 'held' order by id limit 1002)`);
-    const finished = (await e.query<{ id: string }>("select id from ripresa.tasks where rate_admitted order by id limit 1001")).map((r) => r.id);
-    await e.query("select ripresa.cancel_tasks($1, array_fill('parent_finished'::text, array[1001]), ripresa.fence_now())", [finished]);
-    await e.query('vacuum analyze ripresa.tasks');
+    await e.query(`update durabo.tasks set rate_admitted = true
+      where id in (select id from durabo.tasks where state = 'held' order by id limit 1002)`);
+    const finished = (await e.query<{ id: string }>("select id from durabo.tasks where rate_admitted order by id limit 1001")).map((r) => r.id);
+    await e.query("select durabo.cancel_tasks($1, array_fill('parent_finished'::text, array[1001]), durabo.fence_now())", [finished]);
+    await e.query('vacuum analyze durabo.tasks');
     const roomPlans = await statementPlans(e.client,
-      `select * from ripresa.flow_rate_room('q', '', 1000, null, null, ${lit(T0)}::timestamptz)`);
+      `select * from durabo.flow_rate_room('q', '', 1000, null, null, ${lit(T0)}::timestamptz)`);
     expect(planProblems(roomPlans, 10)).toEqual([]);
     const count = roomPlans.find((p) => /count\(\*\)/.test(p.query) && /p_key = ''|t\.queue = p_queue and t\.rate_admitted/.test(p.query.replace(/\s+/g, ' ')));
     expect(JSON.stringify(count?.plan)).toContain('tasks_rate_admitted');
@@ -407,7 +407,7 @@ test.describe('rate limits in the claim', () => {
     await callBuffers(e.client, sql);
     const before = await callBuffers(e.client, sql);
     await e.putQueue('q', { rate_limit: 5, rate_limit_per_key: 1 });
-    await e.query(`insert into ripresa.flow_rates (id, shard, queue, key, tat, created_at)
+    await e.query(`insert into durabo.flow_rates (id, shard, queue, key, tat, created_at)
       select -g, 0, 'q', 'k', 0, ${lit(T0)} from generate_series(1, 1) as g`);
     const after = await callBuffers(e.client, sql);
     // Within the noise of pruning between rolled-back calls; the plans below show nothing was read.
@@ -427,11 +427,11 @@ test.describe("rate limits: round 2's item 0 (Astra's S1)", () => {
     expect((await e.claim('q', { limit: 2 })).map((c) => c.task_id)).toEqual([ids[0]]);
     expect((await row(e, ids[1] as string)).state).toBe('held');
     await e.putQueue('q', { rate_limit: 1_000_000, rate_interval_ms: 1, rate_burst: 1_000_000 });
-    expect(await e.one("select count(*)::int as n from ripresa.tasks where queue = 'q' and state = 'ready'")).toEqual({ n: 0 });
+    expect(await e.one("select count(*)::int as n from durabo.tasks where queue = 'q' and state = 'ready'")).toEqual({ n: 0 });
     // Shard 0's debt of a day leaves it no token; the seven new shards are full.
     expect(await tokens(e)).toBe(875_000);
     expect(await room(e)).toBe(875_000);
-    expect(await e.one("select count(*)::int as n from ripresa.flow_rates where queue = 'q'")).toEqual({ n: 8 });
+    expect(await e.one("select count(*)::int as n from durabo.flow_rates where queue = 'q'")).toEqual({ n: 8 });
     expect(await admit(e)).toBe(1);
     expect(await row(e, ids[1] as string)).toMatchObject({ state: 'ready', held_by: null, rate_admitted: true });
     expect((await e.claim('q', { limit: 2 })).map((c) => c.task_id)).toEqual([ids[1]]);

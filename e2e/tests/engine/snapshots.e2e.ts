@@ -41,7 +41,7 @@ const CALLS: [string, (e: Engine, l: Lease) => Promise<Call>][] = [
     async () => async (e, l) =>
       (
         await e.one<{ status: string }>(
-          'select * from ripresa_v1.transaction_checkpoint($1, $2, $3, 0, $4, $5, pg_current_xact_id())',
+          'select * from durabo_v1.transaction_checkpoint($1, $2, $3, 0, $4, $5, pg_current_xact_id())',
           [l.task_id, l.epoch, l.lease_token, 'tx', JSON.stringify({ ok: 'stale' })],
         )
       ).status,
@@ -172,7 +172,7 @@ test.describe('snapshots: the lease length a cancellation request records', () =
           }
           const row = await a.one(
             `select t.cancel_requested as requested, t.cancel_lease_ms as recorded, l.lease_ms as current
-             from ripresa.tasks as t join ripresa.leases as l on l.task_id = t.id where t.id = $1`,
+             from durabo.tasks as t join durabo.leases as l on l.task_id = t.id where t.id = $1`,
             [lease.task_id],
           );
           const pair = `${levelA} against ${levelB}`;
@@ -195,16 +195,16 @@ test.describe('snapshots: the lease length a cancellation request records', () =
 
     // No engine call holds a lease row without its task's row; this session stands in for one.
     await holder.query('begin');
-    await holder.query('select 1 from ripresa.leases where task_id = $1 for update', [kid]);
+    await holder.query('select 1 from durabo.leases where task_id = $1 for update', [kid]);
     await a.tick(60_000);
-    const deferred = await a.query('select reason, sqlstate from ripresa.tick_deferrals where task_id = $1', [kid]);
+    const deferred = await a.query('select reason, sqlstate from durabo.tick_deferrals where task_id = $1', [kid]);
     expect(deferred).toEqual([{ reason: 'locked', sqlstate: '55P03' }]);
     expect((await a.task(kid)).cancel_requested).toBe(false);
     await holder.query('commit');
 
     await a.advance(1000);
     await a.tick(60_000);
-    expect(await a.one('select cancel_requested, cancel_lease_ms from ripresa.tasks where id = $1', [kid])).toEqual({
+    expect(await a.one('select cancel_requested, cancel_lease_ms from durabo.tasks where id = $1', [kid])).toEqual({
       cancel_requested: true,
       cancel_lease_ms: 60_000,
     });

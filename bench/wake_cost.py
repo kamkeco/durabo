@@ -49,8 +49,8 @@ def cpu(postmaster, processes):
 
 def worker(url, queue, push, ready, stop, out):
     """Instrument the unmodified SDK in this worker process only. Keep IPC out of the hot path."""
-    import ripresa
-    from ripresa import _lease, _listener, _worker
+    import durabo
+    from durabo import _lease, _listener, _worker
 
     events = defaultdict(list)
     starts, lost, renewals = {}, [], Counter()
@@ -93,10 +93,10 @@ def worker(url, queue, push, ready, stop, out):
     logging.getLogger().addHandler(Lost())
     _worker.Worker._claim, _worker.Worker._reported = counted_claim, counted_report
     _listener.Listener._call, _lease.Keeper._renew = counted_call, counted_renew
-    app = ripresa.App(url)
+    app = durabo.App(url)
 
     @app.task("job", queue=queue)
-    async def job(ctx: ripresa.Context, payload: dict) -> None:
+    async def job(ctx: durabo.Context, payload: dict) -> None:
         starts.setdefault((payload["p"], payload["n"]), now())
 
     async def main():
@@ -132,7 +132,7 @@ def producer(url, queues, p, control, ready, stop, out):
                 continue  # re-read target even at slow rates
             n = len(calls)
             t = now()
-            conn.execute("select ripresa_v1.enqueue(%s, 'job', %s)", (queues[int(target)], Jsonb({"p": p, "n": n})))
+            conn.execute("select durabo_v1.enqueue(%s, 'job', %s)", (queues[int(target)], Jsonb({"p": p, "n": n})))
             calls.append((t, now(), p, n, int(target)))
             due += PRODUCERS / total
     out.put(calls)
@@ -179,8 +179,8 @@ def channels_for(conn, queues):
     channels = []
     for i, queue in enumerate(queues):
         while True:
-            conn.execute("select ripresa_v1.put_queue(%s, '{}')", (queue,))
-            ch = conn.execute("select channel from ripresa_v1.queue_channels(array[%s])", (queue,)).fetchone()[0]
+            conn.execute("select durabo_v1.put_queue(%s, '{}')", (queue,))
+            ch = conn.execute("select channel from durabo_v1.queue_channels(array[%s])", (queue,)).fetchone()[0]
             if ch not in channels:
                 break
             queue += "x"
@@ -204,7 +204,7 @@ def measure(conn, url, k, rates, args, procs):
         # No more producers target this queue. Let in-flight tasks finish before stopping.
         deadline = now() + 60
         while conn.execute(
-            "select exists(select from ripresa.tasks where queue=%s and state in ('ready','running'))",
+            "select exists(select from durabo.tasks where queue=%s and state in ('ready','running'))",
             (queues[index],),
         ).fetchone()[0]:
             if now() > deadline:
@@ -214,7 +214,7 @@ def measure(conn, url, k, rates, args, procs):
 
     def switch(spec, total):
         index = int(spec == "C")
-        conn.execute("select ripresa_v1.configure_notifications(null, %s)", (Jsonb({"wake": spec != "B"}),))
+        conn.execute("select durabo_v1.configure_notifications(null, %s)", (Jsonb({"wake": spec != "B"}),))
         # Where both fleets fit, leave producers on A/B until the poll-only workers are ready.
         if index and k < 16 and index not in fleets:
             fleets[index] = Group(worker, [(url, queues[index], False)] * k, procs)
@@ -282,7 +282,7 @@ def analyse(run, conn, k, paired, windows, reports, calls, notifications):
             starts.update(tasks)
             renewals.update(statuses)
             for t, task in warnings:
-                state = conn.execute("select state from ripresa_v1.task(%s)", (task,)).fetchone()
+                state = conn.execute("select state from durabo_v1.task(%s)", (task,)).fetchone()
                 lost.append({"time": t, "task": task, "state": state[0] if state else None})
             for key, ts in times.items():
                 events[index][key].extend(ts)

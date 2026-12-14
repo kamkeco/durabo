@@ -25,7 +25,7 @@ test.describe('python sdk: durable calls after a caught suspension (PY11-S2)', (
       expect(Object.keys(out)).toEqual(CALLS);
       for (const call of CALLS) {
         expect(out[call], call).toMatchObject({ raised: 'Suspended', statements: [], effects: [], state: 'succeeded' });
-        expect(out[call]?.control.some((sent) => sent.includes('ripresa_v1.sleep(')), `${call}: the trace sees the task's own calls`).toBe(true);
+        expect(out[call]?.control.some((sent) => sent.includes('durabo_v1.sleep(')), `${call}: the trace sees the task's own calls`).toBe(true);
       }
     });
   }

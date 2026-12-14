@@ -1,7 +1,7 @@
 // The row-delete cursor (E17, B3; .ael/history.k, invariant.retention_fence and
 // operation.history::expire; 430_tick_retention.sql): a finished task
 // whose bucket ends more than its queue's own width after its expiry is in the due list
-// (ripresa.retention_due). The retention job seeks it from the cursor, but deletes nothing past the
+// (durabo.retention_due). The retention job seeks it from the cursor, but deletes nothing past the
 // settled fence: finding a due row past it, the job publishes the next fence (its xid the mark), and
 // the seal, first in the next autocommit tick, settles it once xact_barrier passes. A history that
 // doesn't fit one batch is deleted over several, the task marked deleting from the first (B4-R3);
@@ -17,7 +17,7 @@ import { buckets, history, place, running } from './helpers.ts';
 type Report = Record<string, Record<string, unknown>>;
 
 async function tick(e: Engine): Promise<Report> {
-  return (await e.one<{ report: Report }>('select report from ripresa_v1.tick(null, 5000)')).report;
+  return (await e.one<{ report: Report }>('select report from durabo_v1.tick(null, 5000)')).report;
 }
 
 /**
@@ -28,9 +28,9 @@ async function tick(e: Engine): Promise<Report> {
 async function earlyInBucket(e: Engine): Promise<void> {
   await buckets(e);
   const { ms } = await e.one<{ ms: number }>(
-    `select ceil(extract(epoch from (b.hi - ripresa.now())) * 1000)::bigint + 60000 as ms
-       from ripresa.history_buckets as b
-      where b.state = 'open' and b.lo <= ripresa.now() + interval '1 hour' and b.hi > ripresa.now() + interval '1 hour'`,
+    `select ceil(extract(epoch from (b.hi - durabo.now())) * 1000)::bigint + 60000 as ms
+       from durabo.history_buckets as b
+      where b.state = 'open' and b.lo <= durabo.now() + interval '1 hour' and b.hi > durabo.now() + interval '1 hour'`,
   );
   await e.advance(Number(ms));
   await buckets(e);
@@ -40,9 +40,9 @@ async function earlyInBucket(e: Engine): Promise<void> {
 /** A task of queue q (1 h) with n checkpoints, completed, its pending history moved by job 72. */
 async function finished(e: Engine, n: number, parent: string | null = null): Promise<string> {
   const { id, lease } = await running(e, n);
-  if (parent) await e.query('update ripresa.tasks set parent_id = $2 where id = $1', [id, parent]);
+  if (parent) await e.query('update durabo.tasks set parent_id = $2 where id = $1', [id, parent]);
   expect(await e.complete(lease, null)).toBe('ok');
-  for (let i = 0; i < 4 && (await e.query('select 1 from ripresa.history_moves where task_id = $1', [id])).length > 0; i++) await tick(e);
+  for (let i = 0; i < 4 && (await e.query('select 1 from durabo.history_moves where task_id = $1', [id])).length > 0; i++) await tick(e);
   return id;
 }
 
@@ -54,23 +54,23 @@ test.describe('the row-delete cursor (B3, 430)', () => {
     await e.putQueue('q', { retention_ms: 3_600_000 });
     await earlyInBucket(e);
     const id = await finished(e, 3);
-    expect(await e.one('select row_delete from ripresa.finished where id = $1', [id])).toEqual({ row_delete: true });
-    expect(await e.query('select 1 as one from ripresa.retention_due where task_id = $1', [id])).toEqual([{ one: 1 }]);
+    expect(await e.one('select row_delete from durabo.finished where id = $1', [id])).toEqual({ row_delete: true });
+    expect(await e.query('select 1 as one from durabo.retention_due where task_id = $1', [id])).toEqual([{ one: 1 }]);
     await e.advance(3_600_000 + 1000);
     // Due, past the settled fence (none yet): the pass publishes a fence and deletes nothing.
     let r = await tick(e);
     expect(r.retention).toMatchObject({ fence_published: true, deleted: 0, errors: 0 });
-    const pub = await e.one<{ mark: string | null; settled: string | null }>('select mark::text, settled_fence::text as settled from ripresa.retention_cursor');
+    const pub = await e.one<{ mark: string | null; settled: string | null }>('select mark::text, settled_fence::text as settled from durabo.retention_cursor');
     expect(pub.mark).not.toBeNull();
     expect(pub.settled).toBeNull();
     // The next tick's seal settles it (no snapshot older than the mark), and its pass deletes the task.
     r = await tick(e);
     expect(r.seal!.fence).toMatchObject({ settled: true });
     expect(r.retention).toMatchObject({ deleted: 1, errors: 0, fence_published: false });
-    expect(await e.query('select 1 from ripresa_test.tasks where id = $1', [id])).toEqual([]);
+    expect(await e.query('select 1 from durabo_test.tasks where id = $1', [id])).toEqual([]);
     expect(await history(e, id)).toEqual({ attempts: NONE, checkpoints: NONE, messages: NONE, wait_results: NONE });
-    expect(await e.query('select 1 from ripresa.retention_due where task_id = $1', [id])).toEqual([]);
-    expect(await e.one('select cursor_id::text as id from ripresa.retention_cursor')).toEqual({ id });
+    expect(await e.query('select 1 from durabo.retention_due where task_id = $1', [id])).toEqual([]);
+    expect(await e.one('select cursor_id::text as id from durabo.retention_cursor')).toEqual({ id });
     // Nothing due: the pass neither publishes nor deletes.
     r = await tick(e);
     expect(r.retention).toMatchObject({ fence_published: false, deleted: 0 });
@@ -92,7 +92,7 @@ test.describe('the row-delete cursor (B3, 430)', () => {
       expect(r.seal!.fence).toMatchObject({ settled: false });
       expect(JSON.stringify(r.seal!.fence)).toContain(String(pid));
       expect(r.retention).toMatchObject({ deleted: 0 });
-      expect(await e.query('select 1 as one from ripresa.finished where id = $1', [id])).toEqual([{ one: 1 }]);
+      expect(await e.query('select 1 as one from durabo.finished where id = $1', [id])).toEqual([{ one: 1 }]);
     } finally {
       await holder.query('commit');
     }
@@ -104,7 +104,7 @@ test.describe('the row-delete cursor (B3, 430)', () => {
   // T35, RetentionFence's idle_no_xid_late_commit case. Two virtual clocks force a late
   // cancellation behind the cursor. In production cancel samples the fence clock after locking
   // the task (950_admin.sql) and computes expire_at from that sample. The idle transaction has
-  // no xid, so the seal's barrier can pass it. Only ripresa.retention_deferred finds the late row.
+  // no xid, so the seal's barrier can pass it. Only durabo.retention_deferred finds the late row.
   test('a final transition that commits after the cursor passed its expiry registers a deferral, and the pass deletes the task through it, whole', async ({ db }) => {
     const e = await Engine.open(db);
     await e.putQueue('q', { retention_ms: 3_600_000 });
@@ -123,27 +123,27 @@ test.describe('the row-delete cursor (B3, 430)', () => {
       // Another task finishes a second later, so its expiry lies after the late one's.
       await e.advance(1000);
       early = await finished(e, 1);
-      expect(await e.one('select row_delete from ripresa.finished where id = $1', [early])).toEqual({ row_delete: true });
+      expect(await e.one('select row_delete from durabo.finished where id = $1', [early])).toEqual({ row_delete: true });
       await e.advance(3_600_000 + 1000);
       // The pass publishes a fence, the seal settles it (the barrier passes the idle transaction) and
       // the pass deletes the early task: the cursor is past both expiries. Another snapshot older than
       // the publication (an autovacuum worker's) can hold the barrier a moment: tick again for up to 5 s.
-      for (let i = 0; i < 50 && (await e.query('select 1 from ripresa_test.tasks where id = $1', [early])).length > 0; i++) {
+      for (let i = 0; i < 50 && (await e.query('select 1 from durabo_test.tasks where id = $1', [early])).length > 0; i++) {
         await tick(e);
         await new Promise((resolve) => setTimeout(resolve, 100));
       }
       expect(await place(e, early)).toMatchObject({ place: 'gone' });
       const cursor = await e.one<{ at: Date; id: string; fence: Date }>(
-        'select cursor_expire_at as at, cursor_id::text as id, settled_fence as fence from ripresa.retention_cursor');
+        'select cursor_expire_at as at, cursor_id::text as id, settled_fence as fence from durabo.retention_cursor');
       expect(cursor.id).toBe(early);
       // Now cancel on the frozen clock. The task expires an hour after that clock's reading,
       // behind the cursor and at or before the published fence, so it registers a deferral with its row.
       expect(await s.cancel(late)).toBe('cancelled');
-      const row = await s.one<{ expire_at: Date; row_delete: boolean }>('select expire_at, row_delete from ripresa.finished where id = $1', [late]);
+      const row = await s.one<{ expire_at: Date; row_delete: boolean }>('select expire_at, row_delete from durabo.finished where id = $1', [late]);
       expect(row.row_delete).toBe(true);
       expect(row.expire_at.getTime()).toBeLessThan(cursor.at.getTime());
       expect(row.expire_at.getTime()).toBeLessThanOrEqual(cursor.fence.getTime());
-      expect(await s.query('select 1 as one from ripresa.retention_deferred where task_id = $1', [late])).toEqual([{ one: 1 }]);
+      expect(await s.query('select 1 as one from durabo.retention_deferred where task_id = $1', [late])).toEqual([{ one: 1 }]);
       await s.query('commit');
       open = false;
     } finally {
@@ -157,10 +157,10 @@ test.describe('the row-delete cursor (B3, 430)', () => {
     expect(r.retention).toMatchObject({ deleted: 1, errors: 0 });
     expect(await place(e, late)).toMatchObject({ place: 'gone' });
     expect(await history(e, late)).toEqual({ attempts: NONE, checkpoints: NONE, messages: NONE, wait_results: NONE });
-    expect(await e.query('select 1 from ripresa.retention_deferred where task_id = $1', [late])).toEqual([]);
-    expect(await e.query('select 1 from ripresa.retention_due where task_id = $1', [late])).toEqual([]);
+    expect(await e.query('select 1 from durabo.retention_deferred where task_id = $1', [late])).toEqual([]);
+    expect(await e.query('select 1 from durabo.retention_due where task_id = $1', [late])).toEqual([]);
     // The cursor didn't go back for it.
-    expect(await e.one('select cursor_id::text as id from ripresa.retention_cursor')).toEqual({ id: early });
+    expect(await e.one('select cursor_id::text as id from durabo.retention_cursor')).toEqual({ id: early });
   });
 
   test("a held fence, for operators: maintenance_lag's retention item and doctor name the fence's age and the backend it waits for", async ({ db, procs }) => {
@@ -169,7 +169,7 @@ test.describe('the row-delete cursor (B3, 430)', () => {
     await earlyInBucket(e);
     await finished(e, 1);
     await e.advance(3_600_000 + 1000);
-    const lag = async () => (await e.query<{ item: string }>("select item from ripresa_v1.maintenance_lag() where job = 'retention'"))[0]?.item;
+    const lag = async () => (await e.query<{ item: string }>("select item from durabo_v1.maintenance_lag() where job = 'retention'"))[0]?.item;
     // Due, nothing published yet: the item names the task alone.
     expect(await lag()).toMatch(/^task \S+ of queue q$/);
     const holder = await db.session();
@@ -181,7 +181,7 @@ test.describe('the row-delete cursor (B3, 430)', () => {
       // Two hours on (past doctor's hour of lag), the snapshot still open: the seal waits for it.
       await e.advance(2 * 3_600_000);
       expect((await tick(e)).seal!.fence).toMatchObject({ settled: false });
-      const { h } = await e.one<{ h: Record<string, unknown> }>('select ripresa.retention_fence_holder(ripresa.now()) as h');
+      const { h } = await e.one<{ h: Record<string, unknown> }>('select durabo.retention_fence_holder(durabo.now()) as h');
       // The same role as the holder's: its backend type and transaction start are visible.
       expect(h).toMatchObject({ step: 'snapshots', age_ms: 2 * 3_600_000, pid, backend_type: 'client backend' });
       expect(h.xact_age_ms).toEqual(expect.any(Number));
@@ -189,8 +189,8 @@ test.describe('the row-delete cursor (B3, 430)', () => {
       const item = await lag();
       expect(item).toContain(`; held by the retention fence published at ${String(h.published_at)} (7200000 ms ago), which waits for backend pid ${pid} (client backend, transaction `);
       expect(item).toMatch(/ ms old, its snapshot \d+ xids old\)$/);
-      const now = (await e.one<{ now: string }>("select current_setting('ripresa.fake_now') as now")).now;
-      const run = await cli(procs, null, ['doctor', '--json'], { url: db.directUrl, env: { PGOPTIONS: `-c ripresa.fake_now=${now}` } });
+      const now = (await e.one<{ now: string }>("select current_setting('durabo.fake_now') as now")).now;
+      const run = await cli(procs, null, ['doctor', '--json'], { url: db.directUrl, env: { PGOPTIONS: `-c durabo.fake_now=${now}` } });
       const check = json<{ checks: Array<{ check: string; status: string; details: string[]; fix?: string }> }>(run).checks.find((c) => c.check === 'retention');
       expect(check).toMatchObject({ status: 'problem', fix: expect.stringContaining('the retention fence deletes nothing until') });
       expect(check?.details[0]).toContain(`which waits for backend pid ${pid} (client backend`);
@@ -199,7 +199,7 @@ test.describe('the row-delete cursor (B3, 430)', () => {
     }
     // Ended: the next seal settles it, and the item no longer mentions a fence.
     expect((await tick(e)).seal!.fence).toMatchObject({ settled: true });
-    expect(await e.one('select ripresa.retention_fence_holder(ripresa.now()) as h')).toEqual({ h: null });
+    expect(await e.one('select durabo.retention_fence_holder(durabo.now()) as h')).toEqual({ h: null });
   });
 
   test('a history longer than a batch goes over several, the task marked deleting from the first, so Resume answers not_found', async ({ db }) => {
@@ -213,18 +213,18 @@ test.describe('the row-delete cursor (B3, 430)', () => {
     expect(r.retention).toMatchObject({ deleted: 0, errors: 0 });
     expect(r.retention!.history as number).toBeGreaterThan(0);
     expect(r.retention!.history as number).toBeLessThanOrEqual(500);
-    expect(await e.one('select deleting from ripresa.finished where id = $1', [id])).toEqual({ deleting: true });
-    expect(await e.one<{ s: string }>('select ripresa_v1.resume($1) as s', [id])).toEqual({ s: 'not_found' });
+    expect(await e.one('select deleting from durabo.finished where id = $1', [id])).toEqual({ deleting: true });
+    expect(await e.one<{ s: string }>('select durabo_v1.resume($1) as s', [id])).toEqual({ s: 'not_found' });
     let gone = false;
     for (let i = 0; i < 8 && !gone; i++) {
       const t = await tick(e);
       expect(t.retention).toMatchObject({ errors: 0 });
       expect(t.retention!.history as number).toBeLessThanOrEqual(500);
-      gone = (await e.query('select 1 from ripresa_test.tasks where id = $1', [id])).length === 0;
+      gone = (await e.query('select 1 from durabo_test.tasks where id = $1', [id])).length === 0;
     }
     expect(gone).toBe(true);
     expect(await history(e, id)).toEqual({ attempts: NONE, checkpoints: NONE, messages: NONE, wait_results: NONE });
-    expect(await e.query('select 1 from ripresa.history_moves where task_id = $1', [id])).toEqual([]);
+    expect(await e.query('select 1 from durabo.history_moves where task_id = $1', [id])).toEqual([]);
   });
 
   test('a task the keep rule keeps waits a minute, then two, and goes once its parent is final', async ({ db }) => {
@@ -238,17 +238,17 @@ test.describe('the row-delete cursor (B3, 430)', () => {
     await tick(e);
     let r = await tick(e);
     expect(r.retention).toMatchObject({ deleted: 0, kept: 1 });
-    expect(await e.one('select backoff_ms from ripresa.retention_deferred where task_id = $1', [id])).toEqual({ backoff_ms: 60_000 });
+    expect(await e.one('select backoff_ms from durabo.retention_deferred where task_id = $1', [id])).toEqual({ backoff_ms: 60_000 });
     await e.advance(61_000);
     r = await tick(e);
     expect(r.retention).toMatchObject({ deleted: 0, kept: 1 });
-    expect(await e.one('select backoff_ms from ripresa.retention_deferred where task_id = $1', [id])).toEqual({ backoff_ms: 120_000 });
+    expect(await e.one('select backoff_ms from durabo.retention_deferred where task_id = $1', [id])).toEqual({ backoff_ms: 120_000 });
     // The parent goes: nothing keeps the child.
-    await e.query('select ripresa_v1.cancel($1)', [parent]);
+    await e.query('select durabo_v1.cancel($1)', [parent]);
     await e.advance(121_000);
     r = await tick(e);
     expect(r.retention).toMatchObject({ deleted: 1, kept: 0 });
-    expect(await e.query('select 1 from ripresa.retention_deferred where task_id = $1', [id])).toEqual([]);
+    expect(await e.query('select 1 from durabo.retention_deferred where task_id = $1', [id])).toEqual([]);
   });
 
   test('without a maintainer, a retiring bucket is emptied row by row, then marked emptied and never read again', async ({ db }) => {
@@ -257,34 +257,34 @@ test.describe('the row-delete cursor (B3, 430)', () => {
     await e.putQueue('q', { retention_ms: 3_600_000 });
     const id = await finished(e, 2);
     const b = await e.one<{ id: string; hi: string }>(
-      'select b.id::text, b.hi::text from ripresa.finished as f join ripresa.history_buckets as b on b.id = f.bucket where f.id = $1', [id]);
-    const ms = (await e.one<{ ms: number }>('select ceil(extract(epoch from ($1::timestamptz - ripresa.now())) * 1000)::bigint + 1000 as ms', [b.hi])).ms;
+      'select b.id::text, b.hi::text from durabo.finished as f join durabo.history_buckets as b on b.id = f.bucket where f.id = $1', [id]);
+    const ms = (await e.one<{ ms: number }>('select ceil(extract(epoch from ($1::timestamptz - durabo.now())) * 1000)::bigint + 1000 as ms', [b.hi])).ms;
     await e.advance(Number(ms));
-    const state = async () => (await e.one<{ state: string }>('select state from ripresa.history_buckets where id = $1', [b.id])).state;
+    const state = async () => (await e.one<{ state: string }>('select state from durabo.history_buckets where id = $1', [b.id])).state;
     for (let i = 0; i < 8 && (await state()) !== 'emptied'; i++) {
       const r = await tick(e);
       expect(r.retention).toMatchObject({ errors: 0 });
     }
     expect(await state()).toBe('emptied');
-    expect(await e.query('select 1 from ripresa_test.tasks where id = $1', [id])).toEqual([]);
+    expect(await e.query('select 1 from durabo_test.tasks where id = $1', [id])).toEqual([]);
     expect(await history(e, id)).toEqual({ attempts: NONE, checkpoints: NONE, messages: NONE, wait_results: NONE });
     // A maintainer that ran within a bucket's width turns the fallback off.
-    await e.query('update ripresa.history_buckets set maintained_at = ripresa.now() where id = 0');
-    expect(await e.one('select ripresa.retention_fallback(ripresa.now()) as f')).toEqual({ f: false });
+    await e.query('update durabo.history_buckets set maintained_at = durabo.now() where id = 0');
+    expect(await e.one('select durabo.retention_fallback(durabo.now()) as f')).toEqual({ f: false });
   });
 
   test("after a batch of deletes the idle pass reads no dead entry: it costs what an empty due list does, without VACUUM (B, round 3)", async ({ db }) => {
     const e = await Engine.open(db);
     await e.putQueue('q', { retention_ms: 3_600_000 });
     await earlyInBucket(e);
-    const pass = "select ripresa.tick_retention(ripresa.now(), clock_timestamp() + interval '100 milliseconds', 4)";
+    const pass = "select durabo.tick_retention(durabo.now(), clock_timestamp() + interval '100 milliseconds', 4)";
     for (let i = 0; i < 4; i++) await e.query(pass);
     const idle = async () => Math.min(await callBuffers(e.client, pass), await callBuffers(e.client, pass));
     const empty = await idle();
     // 1,000 tasks cancelled ready: final, row_delete, in the due list.
-    await e.query("select ripresa_v1.enqueue('q', 'job', '{}') from generate_series(1, 1000)");
-    await e.query("select ripresa_v1.cancel(t.id) from ripresa.tasks as t where t.queue = 'q'");
-    const due = async () => (await e.one<{ n: number }>('select count(*)::int as n from ripresa.retention_due')).n;
+    await e.query("select durabo_v1.enqueue('q', 'job', '{}') from generate_series(1, 1000)");
+    await e.query("select durabo_v1.cancel(t.id) from durabo.tasks as t where t.queue = 'q'");
+    const due = async () => (await e.one<{ n: number }>('select count(*)::int as n from durabo.retention_due')).n;
     expect(await due()).toBe(1000);
     await e.advance(3_600_000 + 1000);
     for (let i = 0; i < 60 && (await due()) > 0; i++) {

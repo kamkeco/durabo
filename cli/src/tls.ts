@@ -57,12 +57,12 @@ export interface Tls {
 }
 
 /** An error's code when channel_binding=require refused the server's authentication (db.ts). */
-export const BINDING_REFUSED = 'RIPRESA_CHANNEL_BINDING';
+export const BINDING_REFUSED = 'DURABO_CHANNEL_BINDING';
 /**
  * An error's code when channel_binding=require couldn't be enforced: a node-postgres handler it
  * replaces is missing, or isn't what the connection calls (db.ts; CLI Astra review 3, S13).
  */
-export const BINDING_UNENFORCEABLE = 'RIPRESA_CHANNEL_BINDING_HOOKS';
+export const BINDING_UNENFORCEABLE = 'DURABO_CHANNEL_BINDING_HOOKS';
 
 function read(path: string, what: string, from: string): string {
   try {

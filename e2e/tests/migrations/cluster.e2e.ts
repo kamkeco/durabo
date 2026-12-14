@@ -113,13 +113,13 @@ test("a batch run that changes its own role's settings fails its again report wi
     const admin = await scratch.session();
     const settings = 'select count(*)::int as n from pg_db_role_setting as s join pg_roles as r on r.oid = s.setrole where r.rolname = current_user';
     await owner.query(
-      `create function ripresa.e17_setting() returns setof int language plpgsql as $$ begin if (${settings}) = 0 then ` +
+      `create function durabo.e17_setting() returns setof int language plpgsql as $$ begin if (${settings}) = 0 then ` +
         "alter role current_user set work_mem = '1MB'; return next 1; end if; end $$",
     );
-    const bundle = JSON.stringify(await bundleWith(db, [{ name: "a batch that sets its role's work_mem", steps: [batch('select * from ripresa.e17_setting()'), FINISH] }]));
+    const bundle = JSON.stringify(await bundleWith(db, [{ name: "a batch that sets its role's work_mem", steps: [batch('select * from durabo.e17_setting()'), FINISH] }]));
     const error = await sqlError(migrate({ url: scratch.directUrl, role: scratch.owner, bundle }));
     expect([error?.code, error?.message]).toEqual(['42501', `migration 2 step 1 (batch, run) failed: 42501: ${clusterRefusal('pg_db_role_setting')}`]);
-    const state = await admin.query('select step, done_at is not null as done, attempts from ripresa.migration_steps where version = 2 order by step');
+    const state = await admin.query('select step, done_at is not null as done, attempts from durabo.migration_steps where version = 2 order by step');
     expect(state.rows.map((s) => `${s.step} ${s.done ? 'done' : 'not done'} ${s.attempts}`)).toEqual(['1 not done 1', '2 not done 0']);
     expect((await owner.query(settings)).rows).toEqual([{ n: 0 }]);
   });

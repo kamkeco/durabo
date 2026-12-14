@@ -20,7 +20,7 @@ const POISON = `
     end if;
     return new;
   end $$;
-  create trigger poison before update on ripresa.tasks for each row execute function public.poison();`;
+  create trigger poison before update on durabo.tasks for each row execute function public.poison();`;
 
 /** The subtransactions PostgreSQL caches for this backend (16+), or null on older servers. */
 async function cachedSubxacts(c: pg.Client): Promise<{ subxact_count: number; subxact_overflowed: boolean } | null> {
@@ -50,7 +50,7 @@ test.describe('tick rules', () => {
     await e.query(`create table public.gate (n int); insert into public.gate values (0);
       create function public.touch() returns trigger language plpgsql as $$
       begin update public.gate set n = n + 1; return new; end $$;
-      create trigger touch before update on ripresa.tasks for each row
+      create trigger touch before update on durabo.tasks for each row
         when (old.id = '${id}') execute function public.touch();`);
     await e.advance(2000);
     await e.query('begin isolation level repeatable read');
@@ -81,7 +81,7 @@ test.describe('tick rules', () => {
     await e.query(`create table public.gate (n int); insert into public.gate values (0);
       create function public.touch() returns trigger language plpgsql as $$
       begin update public.gate set n = n + 1; return old; end $$;
-      create trigger touch before delete on ripresa.finished_overflow for each row execute function public.touch();`);
+      create trigger touch before delete on durabo.finished_overflow for each row execute function public.touch();`);
     for (const level of ['repeatable read', 'serializable']) {
       await e.query(`begin isolation level ${level}`);
       await e.query('select n from public.gate');
@@ -90,9 +90,9 @@ test.describe('tick rules', () => {
       expect({ level, code: err?.code }).toEqual({ level, code: '40001' });
       await e.query('rollback');
     }
-    expect(await e.query('select * from ripresa.maintenance_errors')).toEqual([]);
+    expect(await e.query('select * from durabo.maintenance_errors')).toEqual([]);
     expect((await e.tick()).report.retention).toMatchObject({ deleted: 1, errors: 0 });
-    expect(await e.query('select id from ripresa_test.tasks where id = $1', [id])).toEqual([]);
+    expect(await e.query('select id from durabo_test.tasks where id = $1', [id])).toEqual([]);
   });
 
   test('a deadlock reported inside a job aborts the tick', async ({ db }) => {
@@ -100,10 +100,10 @@ test.describe('tick rules', () => {
     await e.enqueue('q', 'job', {}, { delay_ms: 1000 });
     await e.query(`create function public.deadlock() returns trigger language plpgsql as $$
       begin raise exception using errcode = '40P01', message = 'deadlock detected'; end $$;
-      create trigger deadlock before update on ripresa.tasks for each row execute function public.deadlock();`);
+      create trigger deadlock before update on durabo.tasks for each row execute function public.deadlock();`);
     await e.advance(2000);
     expect(((await sqlError(e.tick())) as PgError)?.code).toBe('40P01');
-    expect(await e.query("select state from ripresa.tasks where state = 'quarantined'")).toEqual([]);
+    expect(await e.query("select state from durabo.tasks where state = 'quarantined'")).toEqual([]);
   });
 
   test('16 rows that fail both processing and quarantine are deferred and logged, and the healthy row behind them is promoted', async ({
@@ -131,7 +131,7 @@ test.describe('tick rules', () => {
     }
     expect(promoted).toBe(true);
     const logged = await e.query<{ task_id: string; job: string; sqlstate: string }>(
-      'select distinct task_id, job, sqlstate from ripresa.maintenance_errors order by task_id',
+      'select distinct task_id, job, sqlstate from durabo.maintenance_errors order by task_id',
     );
     expect(logged).toEqual([...poison].sort().map((task_id) => ({ task_id, job: 'promote', sqlstate: '23514' })));
     // The poisoned rows back off instead of costing every tick: the next tick touches none of them.
@@ -163,8 +163,8 @@ test.describe('tick rules', () => {
         end if;
         return new;
       end $$;
-      create trigger gated before update on ripresa.tasks for each row execute function public.gated();`);
-    await e.query(`select ripresa_v1.enqueue_many(jsonb_agg(jsonb_build_object('queue', 'q', 'task', 'job',
+      create trigger gated before update on durabo.tasks for each row execute function public.gated();`);
+    await e.query(`select durabo_v1.enqueue_many(jsonb_agg(jsonb_build_object('queue', 'q', 'task', 'job',
                      'payload', i, 'options', '{"delay_ms": 1000}'::jsonb))) from generate_series(1, 100) as i`);
     const holder = await db.session();
     await holder.query('begin');
@@ -196,10 +196,10 @@ test.describe('tick rules', () => {
     expect((await e.tick()).report.retention).toMatchObject({ fence_published: true, deleted: 0 });
     const late = await e.enqueue('late', 'job', {}, { deadlines: { start_ms: 500 } });
     // 40 running and 40 scheduled rows that fail processing and quarantine alike.
-    await e.query(`select ripresa_v1.enqueue_many(jsonb_agg(jsonb_build_object('queue', 'q', 'task', 'job',
+    await e.query(`select durabo_v1.enqueue_many(jsonb_agg(jsonb_build_object('queue', 'q', 'task', 'job',
                      'payload', jsonb_build_object('poison', i)))) from generate_series(1, 40) as i`);
     await e.claim('q', { limit: 40, leaseMs: 1000 });
-    await e.query(`select ripresa_v1.enqueue_many(jsonb_agg(jsonb_build_object('queue', 'q', 'task', 'job',
+    await e.query(`select durabo_v1.enqueue_many(jsonb_agg(jsonb_build_object('queue', 'q', 'task', 'job',
                      'payload', jsonb_build_object('poison', i), 'options', '{"delay_ms": 500}'::jsonb))) from generate_series(1, 40) as i`);
     await e.query(POISON);
     await e.advance(2000);
@@ -219,7 +219,7 @@ test.describe('tick rules', () => {
     await e.claimOne('q', { leaseMs: 1000 });
     const holder = await db.session();
     await holder.query('begin');
-    await holder.query('select 1 from ripresa.leases where task_id = $1 for update', [id]);
+    await holder.query('select 1 from durabo.leases where task_id = $1 for update', [id]);
     await e.advance(2000);
     await e.query("set statement_timeout = '5s'");
     const blocked = await e.tick();
@@ -236,7 +236,7 @@ test.describe('tick rules', () => {
     await e.claimOne('q', { leaseMs: 1000 });
     const holder = await db.session();
     await holder.query('begin');
-    await holder.query('select 1 from ripresa.attempts where task_id = $1 for update', [id]);
+    await holder.query('select 1 from durabo.attempts where task_id = $1 for update', [id]);
     await e.advance(2000);
     await e.query("set statement_timeout = '5s'");
     expect((await e.tick()).report.running).toMatchObject({ locked: 1, errors: 0 });
@@ -251,11 +251,11 @@ test.describe('tick rules', () => {
     begin
       if new.parent_id is not null and new.state in ('succeeded', 'failed', 'cancelled')
          and old.state is distinct from new.state then
-        update ripresa.tasks set headers = headers where id = new.parent_id;
+        update durabo.tasks set headers = headers where id = new.parent_id;
       end if;
       return new;
     end $$;
-    create trigger child_finished after update on ripresa.tasks for each row
+    create trigger child_finished after update on durabo.tasks for each row
       execute function public.child_finished();`;
 
   test("a child past its deadline whose parent another transaction holds is skipped by tick and claim, never waited for", async ({
@@ -264,12 +264,12 @@ test.describe('tick rules', () => {
     const e = await Engine.open(db);
     const parent = await e.enqueue('parents', 'job', {});
     const child = await e.enqueue('q', 'job', {}, { deadlines: { total_ms: 1000 } });
-    await e.query('update ripresa.tasks set parent_id = $1, root_id = $1 where id = $2', [parent, child]);
+    await e.query('update durabo.tasks set parent_id = $1, root_id = $1 where id = $2', [parent, child]);
     await e.query(PARENT_TRIGGER);
     await e.advance(2000);
     const holder = await db.session();
     await holder.query('begin');
-    await holder.query('select 1 from ripresa.tasks where id = $1 for update', [parent]);
+    await holder.query('select 1 from durabo.tasks where id = $1 for update', [parent]);
     await e.query("set statement_timeout = '5s'");
     expect(await e.claim('q')).toEqual([]);
     expect((await e.task(child)).state).toBe('ready');

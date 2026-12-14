@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import { ADMIN_URL, REPO_ROOT, SQL_DIR } from '../../fixtures/db.ts';
 import { expect, test } from '../../fixtures/index.ts';
 
-const heavy = { timeout: 180_000, skip: process.env.RIPRESA_E2E_HEAVY === '1' ? false : 'needs durable bench server' };
+const heavy = { timeout: 180_000, skip: process.env.DURABO_E2E_HEAVY === '1' ? false : 'needs durable bench server' };
 
 // The rates CLI owns a scratch database. Fail just the participant's SQL there,
 // leaving the setup claims, backlog and final tick intact. This needs no timing server.
@@ -18,14 +18,14 @@ for (const [participant, fn, condition] of [
   ['worker', 'claim', 'p_limit = 100'],
 ]) {
   test(`flow_rates fails without publishing measurements when its ${participant} fails`, { timeout: 60_000 }, () => {
-    const dir = mkdtempSync(join(tmpdir(), 'ripresa-rates-'));
+    const dir = mkdtempSync(join(tmpdir(), 'durabo-rates-'));
     try {
       const sql = join(dir, 'sql');
       cpSync(SQL_DIR, sql, { recursive: true });
       writeFileSync(join(sql, '999_failure.sql'), `
         do $fault$
         begin
-          execute replace(pg_get_functiondef('ripresa_v1.${fn}'::regproc), E'\\nbegin\\n',
+          execute replace(pg_get_functiondef('durabo_v1.${fn}'::regproc), E'\\nbegin\\n',
             $body$
 begin
   if ${condition} then raise exception 'injected ${participant} failure'; end if;
@@ -34,7 +34,7 @@ $body$);
       const result = spawnSync('uv', ['run', '--frozen', '--project', 'sdk/python', 'python', 'bench/flow_rates.py',
         '--seconds', '2', '--rate', '20', '--burst', '20', '--workers', '1', '--backlog', 'held'], {
         cwd: REPO_ROOT, encoding: 'utf8', timeout: 30_000,
-        env: { ...process.env, RIPRESA_BENCH_ADMIN_URL: ADMIN_URL, RIPRESA_BENCH_SQL_DIR: sql, RIPRESA_BENCH_OUT: dir },
+        env: { ...process.env, DURABO_BENCH_ADMIN_URL: ADMIN_URL, DURABO_BENCH_SQL_DIR: sql, DURABO_BENCH_OUT: dir },
       });
       expect(result.stderr).toContain(`injected ${participant} failure`);
       expect(result.status, result.stderr).toBe(1);
@@ -57,10 +57,10 @@ interface Measurement {
 }
 
 function smoke(script: string, ...args: string[]): Measurement[] {
-  const dir = mkdtempSync(join(tmpdir(), 'ripresa-bench-'));
+  const dir = mkdtempSync(join(tmpdir(), 'durabo-bench-'));
   try {
     execFileSync('uv', ['run', '--frozen', '--project', 'sdk/python', 'python', 'bench/' + script, '--smoke', ...args], {
-      cwd: REPO_ROOT, env: { ...process.env, RIPRESA_BENCH_OUT: dir }, stdio: 'inherit',
+      cwd: REPO_ROOT, env: { ...process.env, DURABO_BENCH_OUT: dir }, stdio: 'inherit',
     });
     const files = readdirSync(dir);
     expect(files).toHaveLength(1);
@@ -120,7 +120,7 @@ test('scale times idle work over history, a scrape and each adversarial claim ba
 test('compare drains the six research shapes on each installed engine with no missing completions', heavy, () => {
   const rows = smoke('compare/drain.py');
   const shapes = [[0, 1, 1], [0, 8, 1], [0, 32, 1], [0, 8, 10], [3, 8, 1], [3, 32, 1]];
-  for (const engine of ['ripresa', 'pgtask', 'absurd']) {
+  for (const engine of ['durabo', 'pgtask', 'absurd']) {
     const mine = rows.filter((r) => r.labels.engine === engine);
     if (engine === 'absurd' && mine[0]?.name === 'unavailable') {
       expect(mine).toHaveLength(1);

@@ -1,5 +1,5 @@
 // Random cron expressions for the fire-time tests, and an independent classification of them,
-// without Ripresa or croner: an expression fires; never fires (no month of it has one of its days,
+// without Durabo or croner: an expression fires; never fires (no month of it has one of its days,
 // which the engine refuses); or is ambiguous (a day field using '*' in more than a lone '*' while
 // the other day field is restricted: cron implementations read it differently, and the engine
 // refuses it). Only expressions that fire are compared with croner; the others must be refused.

@@ -21,7 +21,7 @@ ael.Component("engine") {
     ]
 }
 impl.Bind(ref.component("engine")) {
-    owns = [impl.glob("{sql/ripresa/*.sql,sql/migrations/bundle.json,cli/build.mjs}")]
+    owns = [impl.glob("{sql/durabo/*.sql,sql/migrations/bundle.json,cli/build.mjs}")]
 }
 
 ael.Component("maintenance") {
@@ -126,11 +126,11 @@ ael.Component("python") {
 }
 impl.Bind(ref.component("python")) {
     owns = [
-        impl.glob("sdk/python/src/ripresa/{__init__,__main__,_app,_task,_schedules,_migrate}.py")
-        impl.glob("sdk/python/src/ripresa/{_conn,_dberrors,_hello,_sql,_clock,_otel,_health}.py")
-        impl.glob("sdk/python/src/ripresa/{_context,_run,_waits,_transaction,_stepfail,_failure,_replay,_encryption,encryption}.py")
-        impl.glob("sdk/python/src/ripresa/{_worker,_work,_hold,_lease,_listener,_faults,_test_install,_testing_worker,_testing_faults}.py")
-        impl.glob("sdk/python/src/ripresa/{testing/**,adapters/**,py.typed}")
+        impl.glob("sdk/python/src/durabo/{__init__,__main__,_app,_task,_schedules,_migrate}.py")
+        impl.glob("sdk/python/src/durabo/{_conn,_dberrors,_hello,_sql,_clock,_otel,_health}.py")
+        impl.glob("sdk/python/src/durabo/{_context,_run,_waits,_transaction,_stepfail,_failure,_replay,_encryption,encryption}.py")
+        impl.glob("sdk/python/src/durabo/{_worker,_work,_hold,_lease,_listener,_faults,_test_install,_testing_worker,_testing_faults}.py")
+        impl.glob("sdk/python/src/durabo/{testing/**,adapters/**,py.typed}")
     ]
 }
 
@@ -142,7 +142,7 @@ ael.Component("values") {
     forbids = [ael.Forbid(ref.component("python")) { reason = "The profile and codecs must work offline with no worker, connection or app configuration." }]
 }
 impl.Bind(ref.component("values")) {
-    owns = [impl.glob("sdk/python/src/ripresa/{_profile,_codec,_errors}.py")]
+    owns = [impl.glob("sdk/python/src/durabo/{_profile,_codec,_errors}.py")]
 }
 
 ael.Component("typescript") {
@@ -164,11 +164,11 @@ impl.Bind(ref.component("typescript")) {
 
 ael.Component("admin") {
     title = "Node protocol client"
-    statement = "Share protocol checks, SQL, driver configuration and value validation with the CLI via ripresa/admin."
+    statement = "Share protocol checks, SQL, driver configuration and value validation with the CLI via durabo/admin."
     runtime = "Node.js"
     implements = [ref.interface("node_admin")]
     consumes = [ref.interface("protocol")]
-    forbids = [ael.Forbid(ref.component("typescript")) { reason = "ripresa/admin is safe to bundle without loading the application worker, its pool or keeper thread." }]
+    forbids = [ael.Forbid(ref.component("typescript")) { reason = "durabo/admin is safe to bundle without loading the application worker, its pool or keeper thread." }]
 }
 impl.Bind(ref.component("admin")) {
     owns = [impl.glob("sdk/typescript/src/{admin,conn,dberrors,errors,migrate,profile,safe,sql}.ts")]
@@ -177,7 +177,7 @@ impl.Bind(ref.component("admin")) {
 ael.Component("cli") {
     title = "Operator CLI"
     statement = "Inspect and administer databases, install the SQL image and execute migration instructions."
-    runtime = "Node.js executable, ripresa"
+    runtime = "Node.js executable, durabo"
     implements = [ref.interface("command_line")]
     consumes = [ref.interface("protocol"), ref.interface("node_admin"), ref.interface("history_export")]
     uses = [

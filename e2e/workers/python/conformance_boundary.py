@@ -1,5 +1,5 @@
 """Kill points and handler_done from the Python SDK's own testing observer, ``boundary(point, info,
-signal)`` (``ripresa.testing``; conformance/runner-protocol.md, "The SDK testing observer"), when the
+signal)`` (``durabo.testing``; conformance/runner-protocol.md, "The SDK testing observer"), when the
 SDK has it: conformance.py then passes ``Boundary`` to ``app.worker(boundary=...)`` and installs no
 stand-in. Without it, conformance_observer.py stands in from outside the SDK. The stand-in goes once
 ``boundary()`` is in ``main``.

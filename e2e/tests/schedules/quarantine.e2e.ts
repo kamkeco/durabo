@@ -18,19 +18,19 @@ test.describe('a schedule that cannot be fired', () => {
     }
     // Faults the validation would have refused, as if written by an older engine or by hand.
     const deep = JSON.parse(nested(200)) as unknown;
-    await s.e.query("update ripresa.schedules set payload = $1 where name = 'every-second-03'", [JSON.stringify(deep)]);
-    await s.e.query("update ripresa.schedules set time_zone = 'Mars/Olympus_Mons' where name = 'every-second-11'");
-    await s.e.query("update ripresa.schedules set queue = 'no spaces allowed' where name = 'every-second-17'");
+    await s.e.query("update durabo.schedules set payload = $1 where name = 'every-second-03'", [JSON.stringify(deep)]);
+    await s.e.query("update durabo.schedules set time_zone = 'Mars/Olympus_Mons' where name = 'every-second-11'");
+    await s.e.query("update durabo.schedules set queue = 'no spaces allowed' where name = 'every-second-17'");
     // And one the database refuses at insert time.
     await s.e.query(`
       create function public.refuse_occurrence() returns trigger language plpgsql as $$
       begin
-        if new.headers ->> 'ripresa-schedule' = 'every-second-29' then
+        if new.headers ->> 'durabo-schedule' = 'every-second-29' then
           raise exception 'injected fault';
         end if;
         return new;
       end $$`);
-    await s.e.query('create trigger refuse_occurrence before insert on ripresa.tasks for each row execute function public.refuse_occurrence()');
+    await s.e.query('create trigger refuse_occurrence before insert on durabo.tasks for each row execute function public.refuse_occurrence()');
     const bad = ['every-second-03', 'every-second-11', 'every-second-17', 'every-second-29'];
 
     // Each second's work may take more than one tick: the job's share of the budget shrinks as jobs
@@ -60,7 +60,7 @@ test.describe('a schedule that cannot be fired', () => {
     expect((await s.get('every-second-11')).error).toMatchObject({ sqlstate: '22023', message: expect.stringContaining('Mars/Olympus_Mons') });
     expect((await s.get('every-second-29')).error).toMatchObject({ sqlstate: 'P0001', message: 'injected fault' });
     const counts = await s.e.query<{ n: string }>(
-      "select count(*) as n from ripresa.tasks where headers ->> 'ripresa-schedule' like 'every-second-%' group by headers ->> 'ripresa-schedule'",
+      "select count(*) as n from durabo.tasks where headers ->> 'durabo-schedule' like 'every-second-%' group by headers ->> 'durabo-schedule'",
     );
     expect(counts).toHaveLength(26);
     expect(counts.every((row) => row.n === '8')).toBe(true);
@@ -68,7 +68,7 @@ test.describe('a schedule that cannot be fired', () => {
     // An operator fixes the cause and resumes it, or new code redefines it: it fires again.
     // Quarantine was downtime for those two: the nine seconds since are within the missed-run
     // policy's grace (60 s by default), so all nine occurrences fire.
-    await s.e.query('drop trigger refuse_occurrence on ripresa.tasks');
+    await s.e.query('drop trigger refuse_occurrence on durabo.tasks');
     expect(await s.resume('every-second-29', { on_behalf_of: 'ops', reason: 'trigger removed' })).toBe('resumed');
     expect(await s.put('every-second-03', { cron: '* * * * * *', queue: 'q', task: 'job', payload: { fixed: true } })).toMatchObject({
       status: 'updated',
@@ -78,7 +78,7 @@ test.describe('a schedule that cannot be fired', () => {
     expect(await s.get('every-second-29')).toMatchObject({ state: 'active', error: null, fired: '9' });
     expect(await s.get('every-second-03')).toMatchObject({ state: 'active', error: null, fired: '9' });
     const audit = await s.e.query<{ action: string; on_behalf_of: string | null }>(
-      "select action, on_behalf_of from ripresa.audit where details ->> 'schedule' = 'every-second-29' order by seq",
+      "select action, on_behalf_of from durabo.audit where details ->> 'schedule' = 'every-second-29' order by seq",
     );
     expect(audit.map((a) => a.action)).toEqual(['put_schedule', 'resume_schedule']);
     expect(audit[1]?.on_behalf_of).toBe('ops');
@@ -87,15 +87,15 @@ test.describe('a schedule that cannot be fired', () => {
   test('a bad schedule fails only its batch, which is redone one schedule at a time', async ({ db }) => {
     const s = await Scheduler.open(db, T0);
     await s.e.query(
-      `select ripresa_v1.put_schedule(format('s%s', lpad(i::text, 3, '0')), '{"cron": "* * * * *", "queue": "q", "task": "job"}')
+      `select durabo_v1.put_schedule(format('s%s', lpad(i::text, 3, '0')), '{"cron": "* * * * *", "queue": "q", "task": "job"}')
          from generate_series(1, 250) as i`,
     );
-    await s.e.query("update ripresa.schedules set time_zone = 'Nowhere/Land' where name = 's042'");
+    await s.e.query("update durabo.schedules set time_zone = 'Nowhere/Land' where name = 's042'");
     await s.advance(60_000);
     const { report } = await s.tick();
     expect(report).toMatchObject({ fired: 249, quarantined: 1, errors: 0, more: false });
     expect(await s.get('s042')).toMatchObject({ state: 'quarantined' });
-    const { n } = await s.e.one<{ n: string }>('select count(*) as n from ripresa.tasks');
+    const { n } = await s.e.one<{ n: string }>('select count(*) as n from durabo.tasks');
     expect(n).toBe('249');
   });
 
@@ -110,31 +110,31 @@ test.describe('a schedule that cannot be fired', () => {
         end if;
         return new;
       end $$`);
-    await s.e.query('create trigger curse before update on ripresa.schedules for each row execute function public.curse()');
+    await s.e.query('create trigger curse before update on durabo.schedules for each row execute function public.curse()');
     // Parked for 1 s, then tried again and parked for 2 s: passed over at the third second.
     for (const [second, errors] of [[1, 1], [2, 1], [3, 0]] as const) {
       await s.setNow(new Date(Date.parse(T0) + second * 1000));
       expect([second, (await s.tick()).report]).toMatchObject([second, { fired: 3, quarantined: 0, errors, parked: errors }]);
     }
-    const errors = await s.e.query<{ job: string; message: string }>('select job, message from ripresa.maintenance_errors order by at');
+    const errors = await s.e.query<{ job: string; message: string }>('select job, message from durabo.maintenance_errors order by at');
     expect(errors).toHaveLength(2);
     expect(errors[0]).toMatchObject({ job: 'schedules', message: 'schedule cursed: cursed row' });
-    expect(await s.e.query('select name, failures, until from ripresa.schedule_parked')).toEqual([
+    expect(await s.e.query('select name, failures, until from durabo.schedule_parked')).toEqual([
       { name: 'cursed', failures: 2, until: new Date(Date.parse(T0) + 4000) },
     ]);
     expect((await s.list()).map((x) => [x.name, x.fired])).toEqual([['a', '3'], ['b', '3'], ['cursed', '0'], ['d', '3']]);
 
     // Once its row can be written again, it fires when its parking ends, and is no longer parked.
-    await s.e.query('drop trigger curse on ripresa.schedules');
+    await s.e.query('drop trigger curse on durabo.schedules');
     await s.setNow(new Date(Date.parse(T0) + 4000));
     expect((await s.tick()).report).toMatchObject({ fired: 3 + 4, errors: 0 });
-    expect(await s.e.query('select name from ripresa.schedule_parked')).toEqual([]);
+    expect(await s.e.query('select name from durabo.schedule_parked')).toEqual([]);
   });
 
   test('more unquarantinable schedules than a call\'s budget are parked over a few calls, and the healthy ones after them fire', async ({ db }) => {
     const s = await Scheduler.open(db, T0);
     await s.e.query(
-      `select ripresa_v1.put_schedule(format('s%s', lpad(i::text, 3, '0')), '{"every_ms": 1000, "queue": "q", "task": "job"}')
+      `select durabo_v1.put_schedule(format('s%s', lpad(i::text, 3, '0')), '{"every_ms": 1000, "queue": "q", "task": "job"}')
          from generate_series(1, 100) as i`,
     );
     // s001 to s060 head the due order and can't be updated at all, not even to quarantine them.
@@ -146,7 +146,7 @@ test.describe('a schedule that cannot be fired', () => {
         end if;
         return new;
       end $$`);
-    await s.e.query('create trigger curse before update on ripresa.schedules for each row execute function public.curse()');
+    await s.e.query('create trigger curse before update on durabo.schedules for each row execute function public.curse()');
     await s.advance(1000);
 
     // PostgreSQL 15 has no pg_stat_get_backend_subxact: there the report's own count is checked.
@@ -176,9 +176,9 @@ test.describe('a schedule that cannot be fired', () => {
       console.log(`call ${call}: parked ${r.parked}, fired ${r.fired}, subxacts ${r.subxacts}`);
     }
     expect([fired, parked]).toEqual([40, 60]);
-    const counts = await s.e.query<{ n: string }>("select count(*) as n from ripresa.tasks group by headers ->> 'ripresa-schedule'");
+    const counts = await s.e.query<{ n: string }>("select count(*) as n from durabo.tasks group by headers ->> 'durabo-schedule'");
     expect(counts).toHaveLength(40);
-    expect(await s.e.one('select count(*)::int as n from ripresa.schedule_parked')).toEqual({ n: 60 });
+    expect(await s.e.one('select count(*)::int as n from durabo.schedule_parked')).toEqual({ n: 60 });
   });
 
   // The tick runner promises a job only four exception scopes whatever the jobs before it used.
@@ -188,7 +188,7 @@ test.describe('a schedule that cannot be fired', () => {
     test(`with only ${budget} exception scopes a call, each call parks a row of a poisoned head or fires, and the healthy schedules fire`, async ({ db }) => {
       const s = await Scheduler.open(db, T0);
       await s.e.query(
-        `select ripresa_v1.put_schedule(format('s%s', lpad(i::text, 3, '0')), '{"every_ms": 1000, "queue": "q", "task": "job"}')
+        `select durabo_v1.put_schedule(format('s%s', lpad(i::text, 3, '0')), '{"every_ms": 1000, "queue": "q", "task": "job"}')
            from generate_series(1, 100) as i`,
       );
       // s001 to s030 head the due order and can't be updated at all, not even to quarantine them.
@@ -200,7 +200,7 @@ test.describe('a schedule that cannot be fired', () => {
           end if;
           return new;
         end $$`);
-      await s.e.query('create trigger curse before update on ripresa.schedules for each row execute function public.curse()');
+      await s.e.query('create trigger curse before update on durabo.schedules for each row execute function public.curse()');
       await s.advance(1000);
 
       let fired = 0;
@@ -208,7 +208,7 @@ test.describe('a schedule that cannot be fired', () => {
       for (let call = 1; call <= 40 && fired < 70; call += 1) {
         // The job on its own, as the runner calls it with what the earlier jobs left.
         const { r } = await s.e.one<{ r: { fired: number; parked: number; quarantined: number; errors: number; subxacts: number } }>(
-          "select ripresa.tick_schedules(ripresa.now(), clock_timestamp() + interval '60 s', $1) as r",
+          "select durabo.tick_schedules(durabo.now(), clock_timestamp() + interval '60 s', $1) as r",
           [budget],
         );
         expect([call, r.subxacts <= budget, r.quarantined, r.errors - r.parked]).toEqual([call, true, 0, 0]);
@@ -218,7 +218,7 @@ test.describe('a schedule that cannot be fired', () => {
         parked += r.parked;
       }
       expect([fired, parked]).toEqual([70, 30]);
-      expect(await s.e.one('select count(*)::int as n from ripresa.schedule_parked')).toEqual({ n: 30 });
+      expect(await s.e.one('select count(*)::int as n from durabo.schedule_parked')).toEqual({ n: 30 });
     });
   }
 
@@ -231,7 +231,7 @@ test.describe('a schedule that cannot be fired', () => {
     test(`a schedule whose parking record another transaction holds is passed over at no scope (${variant}), and the others fire`, async ({ db, sessions }) => {
       const s = await Scheduler.open(db, T0);
       await s.e.query(
-        `select ripresa_v1.put_schedule(format('s%s', lpad(i::text, 3, '0')), '{"every_ms": 1000, "queue": "q", "task": "job"}')
+        `select durabo_v1.put_schedule(format('s%s', lpad(i::text, 3, '0')), '{"every_ms": 1000, "queue": "q", "task": "job"}')
            from generate_series(1, 100) as i`,
       );
       await s.e.query(`
@@ -242,19 +242,19 @@ test.describe('a schedule that cannot be fired', () => {
           end if;
           return new;
         end $$`);
-      await s.e.query('create trigger curse before update on ripresa.schedules for each row execute function public.curse()');
+      await s.e.query('create trigger curse before update on durabo.schedules for each row execute function public.curse()');
       type Report = { fired: number; parked: number; errors: number; locked: number; subxacts: number; next_due_at: string };
       // The job on its own, with the four scopes the runner promises it.
       const job = async () =>
-        (await s.e.one<{ r: Report }>("select ripresa.tick_schedules(ripresa.now(), clock_timestamp() + interval '60 s', 4) as r")).r;
+        (await s.e.one<{ r: Report }>("select durabo.tick_schedules(durabo.now(), clock_timestamp() + interval '60 s', 4) as r")).r;
       await s.advance(1000);
       expect(await job()).toMatchObject({ parked: 1, fired: 0 });
-      if (!poisoned) await s.e.query('drop trigger curse on ripresa.schedules');
+      if (!poisoned) await s.e.query('drop trigger curse on durabo.schedules');
 
       // Its parking has run out, and an operator deleting run-out parking records leaves the
       // transaction open.
       await s.advance(1000);
-      const cleanup = await sessions.holding('cleanup', 'delete from ripresa.schedule_parked where until <= $1', [s.now.toISOString()]);
+      const cleanup = await sessions.holding('cleanup', 'delete from durabo.schedule_parked where until <= $1', [s.now.toISOString()]);
       await s.e.query(`set lock_timeout = '${lockTimeout}'`);
       await s.e.query("set statement_timeout = '10s'"); // a wait would fail the call, not hang the test
       for (const call of [1, 2, 3]) {
@@ -265,12 +265,12 @@ test.describe('a schedule that cannot be fired', () => {
           next_due_at: '2030-01-01T00:00:01.000000Z',
         }]);
       }
-      expect(await s.e.one('select count(*)::int as n from ripresa.schedules where fired = 2')).toEqual({ n: 99 });
+      expect(await s.e.one('select count(*)::int as n from durabo.schedules where fired = 2')).toEqual({ n: 99 });
 
       // Free again: s001 fires, or, still cursed, is parked again with its backoff doubled.
       await cleanup.rollback();
       expect(await job()).toMatchObject(poisoned ? { fired: 0, parked: 1, locked: 0 } : { fired: 2, errors: 0, locked: 0 });
-      expect(await s.e.query('select name, failures from ripresa.schedule_parked')).toEqual(poisoned ? [{ name: 's001', failures: 2 }] : []);
+      expect(await s.e.query('select name, failures from durabo.schedule_parked')).toEqual(poisoned ? [{ name: 's001', failures: 2 }] : []);
     });
   }
 
@@ -288,10 +288,10 @@ test.describe('a schedule that cannot be fired', () => {
         end if;
         return new;
       end $$`);
-    await s.e.query('create trigger curse before update on ripresa.schedules for each row execute function public.curse()');
+    await s.e.query('create trigger curse before update on durabo.schedules for each row execute function public.curse()');
     const writer = await sessions.holding(
       'writer',
-      "insert into ripresa.schedule_parked (name, until, failures) values ('cursed', $1, 1)",
+      "insert into durabo.schedule_parked (name, until, failures) values ('cursed', $1, 1)",
       [new Date(Date.parse(T0) + 60_000).toISOString()],
     );
     await s.e.query("set statement_timeout = '10s'"); // a wait would fail the tick, not hang the test
@@ -316,12 +316,12 @@ test.describe('a schedule that cannot be fired', () => {
       await s.e.query(`
         create function public.system_fault() returns trigger language plpgsql as $$
         begin
-          if new.headers ->> 'ripresa-schedule' = 'b' then
+          if new.headers ->> 'durabo-schedule' = 'b' then
             raise exception 'injected system error' using errcode = '${code}';
           end if;
           return new;
         end $$`);
-      await s.e.query('create trigger system_fault before insert on ripresa.tasks for each row execute function public.system_fault()');
+      await s.e.query('create trigger system_fault before insert on durabo.tasks for each row execute function public.system_fault()');
       await s.advance(1000);
 
       expect((await rejection(s.tick(), 'the tick')).code).toBe(code);
@@ -331,10 +331,10 @@ test.describe('a schedule that cannot be fired', () => {
         ['b', 'active', '0', null],
         ['c', 'active', '0', null],
       ]);
-      expect(await s.e.query('select name from ripresa.schedule_parked')).toEqual([]);
-      expect(await s.e.query("select message from ripresa.maintenance_errors where job = 'schedules'")).toEqual([]);
+      expect(await s.e.query('select name from durabo.schedule_parked')).toEqual([]);
+      expect(await s.e.query("select message from durabo.maintenance_errors where job = 'schedules'")).toEqual([]);
 
-      await s.e.query('drop trigger system_fault on ripresa.tasks');
+      await s.e.query('drop trigger system_fault on durabo.tasks');
       expect((await s.tick()).report).toMatchObject({ fired: 3, quarantined: 0, parked: 0, errors: 0 });
     });
   }

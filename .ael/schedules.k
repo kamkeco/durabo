@@ -66,7 +66,7 @@ ael.State(ref.component("schedules"), "ledger") {
 }
 
 impl.Bind(ref.component("schedules").state("ledger")) {
-    code = [impl.file("sql/ripresa/810_schedules.sql")]
+    code = [impl.file("sql/durabo/810_schedules.sql")]
 }
 
 ael.Operation(ref.component("schedules"), "calendar") {
@@ -78,9 +78,9 @@ ael.Operation(ref.component("schedules"), "calendar") {
 
 impl.Bind(ref.component("schedules").operation("calendar")) {
     code = [
-        impl.file("sql/ripresa/800_schedule_times.sql")
-        impl.file("sql/ripresa/805_schedule_fire_times.sql")
-        impl.file("sql/ripresa/840_schedule_read.sql")
+        impl.file("sql/durabo/800_schedule_times.sql")
+        impl.file("sql/durabo/805_schedule_fire_times.sql")
+        impl.file("sql/durabo/840_schedule_read.sql")
     ]
     verified_by = [
         impl.file("e2e/tests/schedules/fire-times.e2e.ts")
@@ -101,7 +101,7 @@ ael.Operation(ref.component("schedules"), "declare") {
 }
 
 impl.Bind(ref.component("schedules").operation("declare")) {
-    code = [impl.file("sql/ripresa/810_schedules.sql"), impl.file("sql/ripresa/830_schedule_api.sql")]
+    code = [impl.file("sql/durabo/810_schedules.sql"), impl.file("sql/durabo/830_schedule_api.sql")]
     verified_by = [
         impl.file("e2e/tests/schedules/owners.e2e.ts")
         impl.file("e2e/tests/schedules/declare.e2e.ts")
@@ -120,7 +120,7 @@ ael.Operation(ref.component("schedules"), "control") {
 }
 
 impl.Bind(ref.component("schedules").operation("control")) {
-    code = [impl.file("sql/ripresa/830_schedule_api.sql")]
+    code = [impl.file("sql/durabo/830_schedule_api.sql")]
     verified_by = [
         impl.file("e2e/tests/schedules/audit.e2e.ts")
         impl.file("e2e/tests/schedules/handled.e2e.ts")
@@ -135,7 +135,7 @@ ael.Operation(ref.component("schedules"), "fire") {
     writes = [ref.component("schedules").state("ledger")]
     preserves = [ref.invariant("once_per_fire"), ref.invariant("calendar_cost")]
     post = [
-        "Set run_at to fire time, ripresa-schedule and ripresa-fire-at headers, and reserved key ripresa:schedule:<name>@<UTC fire time>. Count a matching key as existed and a foreign holder as dropped."
+        "Set run_at to fire time, durabo-schedule and durabo-fire-at headers, and reserved key durabo:schedule:<name>@<UTC fire time>. Count a matching key as existed and a foreign holder as dropped."
     ]
     errors = {
         "RP001" = "Full queue leaves the occurrence due."
@@ -145,7 +145,7 @@ ael.Operation(ref.component("schedules"), "fire") {
 }
 
 impl.Bind(ref.component("schedules").operation("fire")) {
-    code = [impl.file("sql/ripresa/820_schedule_tick.sql")]
+    code = [impl.file("sql/durabo/820_schedule_tick.sql")]
     verified_by = [
         impl.file("e2e/tests/schedules/tick.e2e.ts")
         impl.file("e2e/tests/schedules/policies.e2e.ts")

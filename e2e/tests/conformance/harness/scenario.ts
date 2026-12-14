@@ -86,7 +86,7 @@ export interface RunnerSpec {
   /** Scenarios the SDK can't run yet, each with the reason (an API it doesn't have): not run. */
   pending?: Record<string, string>;
   /**
-   * Why the runner doesn't run behind a transaction pooler (RIPRESA_TEST_POOLER_URL), when it
+   * Why the runner doesn't run behind a transaction pooler (DURABO_TEST_POOLER_URL), when it
    * doesn't: then such a run leaves it out, as `available` says.
    */
   transaction_pooler?: string;
@@ -117,12 +117,12 @@ export function plays(runner: RunnerSpec, scenario: Scenario, route: Route = cur
 
 /**
  * How the processes under test reach the server in this run: `direct`, or through a transaction
- * pooler (RIPRESA_TEST_POOLER_URL; CI's `pgbouncer` job, e2e/README.md).
+ * pooler (DURABO_TEST_POOLER_URL; CI's `pgbouncer` job, e2e/README.md).
  */
 export type Route = 'direct' | 'transaction_pooler';
 
 export function currentRoute(): Route {
-  return process.env.RIPRESA_TEST_POOLER_URL ? 'transaction_pooler' : 'direct';
+  return process.env.DURABO_TEST_POOLER_URL ? 'transaction_pooler' : 'direct';
 }
 
 /**
@@ -353,7 +353,7 @@ export function loadRunners(): RunnerSpec[] {
 }
 /**
  * Why `runner` can't run here, or undefined when it can: its SDK isn't installed (`requires`), or the
- * run goes through a transaction pooler (RIPRESA_TEST_POOLER_URL) and the runner doesn't
+ * run goes through a transaction pooler (DURABO_TEST_POOLER_URL) and the runner doesn't
  * (`transaction_pooler`: the TypeScript SDK's route through one is 1.1).
  */
 export function unavailable(runner: RunnerSpec): string | undefined {

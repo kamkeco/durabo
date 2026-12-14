@@ -15,7 +15,7 @@ deadlines and its retry policy, a fixed retry policy, a worker's lease and a rea
 converted under those contexts and under each rounding mode at the default precision. Prints, by
 context name, what each sent.
 
-RIPRESA_DSN names the database.
+DURABO_DSN names the database.
 """
 
 from __future__ import annotations
@@ -27,14 +27,14 @@ import os
 import sys
 from typing import Any
 
+import durabo
 import psycopg
-import ripresa
+from durabo import Context
 from psycopg.types.json import Jsonb
-from ripresa import Context
 
 SEEN: dict[str, Any] = {"lease_ms": set(), "sleeps": {}, "receive_ms": None, "spawn": None, "enqueue": []}
 BY_TASK: dict[str, dict[str, Any]] = {}  # contexts: what each dur_probe task sent, by its id
-app = ripresa.App(os.environ["RIPRESA_DSN"])
+app = durabo.App(os.environ["DURABO_DSN"])
 _execute = psycopg.AsyncCursor.execute
 ROUNDINGS = [
     decimal.ROUND_CEILING,
@@ -67,15 +67,15 @@ def _seen(values: list[Any]) -> dict[str, Any]:
 async def _traced(self: Any, query: Any, params: Any = None, **kwargs: Any) -> Any:
     text = str(query)
     values = list(params) if isinstance(params, (tuple, list)) else []
-    if "ripresa_v1.claim(" in text:
+    if "durabo_v1.claim(" in text:
         SEEN["lease_ms"].add(values[-1])
-    elif "ripresa_v1.sleep(" in text:
+    elif "durabo_v1.sleep(" in text:
         _seen(values)["sleeps"][values[4]] = values[-1]
-    elif "ripresa_v1.receive(" in text:
+    elif "durabo_v1.receive(" in text:
         _seen(values)["receive_ms"] = values[-1]
-    elif "ripresa_v1.spawn(" in text:
+    elif "durabo_v1.spawn(" in text:
         _seen(values)["spawn"] = next(v.obj for v in reversed(values) if isinstance(v, Jsonb))
-    elif "ripresa_v1.enqueue_many(" in text:
+    elif "durabo_v1.enqueue_many(" in text:
         SEEN["enqueue"].extend(item["options"].get("delay_ms") for item in values[0].obj)
     return await _execute(self, query, params, **kwargs)
 
@@ -96,14 +96,14 @@ async def dur_probe(ctx: Context, p: dict[str, Any]) -> str:
     await ctx.sleep(0.0015, name="tiny")
     await ctx.sleep(2.007, name="odd")
     await ctx.receive("nothing", timeout=2.011)
-    await ctx.spawn(dur_child, {}, delay=16.1, retry=ripresa.RetryPolicy.fixed(32.2))
+    await ctx.spawn(dur_child, {}, delay=16.1, retry=durabo.RetryPolicy.fixed(32.2))
 
     async def slow() -> None:
         await asyncio.sleep(1)
 
     try:
         await ctx.step("slow", slow, timeout=0.0123 if "context" in p else 0.0015)
-    except ripresa.StepTimeout as exc:
+    except durabo.StepTimeout as exc:
         return str(exc)
     return "no timeout"
 
@@ -125,13 +125,13 @@ async def main() -> dict[str, Any]:
 
 async def local(name: str) -> dict[str, Any]:
     """The producer's and the worker's own durations, converted under the current context."""
-    deadlines = ripresa.Deadlines(start=2.007, run=2.011, total=16.1, progress=32.2)
-    retry = ripresa.RetryPolicy.exponential(2.007, max_delay=16.1)
+    deadlines = durabo.Deadlines(start=2.007, run=2.011, total=16.1, progress=32.2)
+    retry = durabo.RetryPolicy.exponential(2.007, max_delay=16.1)
     before = len(SEEN["enqueue"])
     await dur_child.enqueue({}, delay=16.1, deadlines=deadlines)
     return {
         "item": dur_child.item({}, delay=16.1, deadlines=deadlines, retry=retry).options,
-        "fixed": ripresa.RetryPolicy.fixed(32.2).to_json(),
+        "fixed": durabo.RetryPolicy.fixed(32.2).to_json(),
         "lease_ms": app.worker(queues=["dur"], lease=2.007, handle_signals=False).lease_ms,
         "enqueued": SEEN["enqueue"][before:],
     }

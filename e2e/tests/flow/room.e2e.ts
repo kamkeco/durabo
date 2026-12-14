@@ -13,7 +13,7 @@ test.describe('admission room', () => {
     await e.putQueue('q', { max_running_per_key: 2 });
     // 100 keys with 2 tasks running each, then key b with 2 running: b's limit is the newest.
     const items = Array.from({ length: 200 }, (_, i) => ({ queue: 'q', task: 'job', payload: i, options: { concurrency_key: `k${String(i % 100).padStart(3, '0')}` } }));
-    await e.query('select * from ripresa_v1.enqueue_many($1)', [JSON.stringify(items)]);
+    await e.query('select * from durabo_v1.enqueue_many($1)', [JSON.stringify(items)]);
     expect(await e.claim('q', { limit: 200, leaseMs: 3_600_000 })).toHaveLength(200);
     await e.enqueue('q', 'job', 'b1', { concurrency_key: 'b' });
     await e.enqueue('q', 'job', 'b2', { concurrency_key: 'b' });
@@ -54,7 +54,7 @@ test.describe('admission room', () => {
     await e.putQueue('q', { max_running_per_key: 1 });
     const other = await Engine.open(db);
     await other.client.query('begin');
-    await other.query('select 1 from ripresa.flow_owed for update');
+    await other.query('select 1 from durabo.flow_owed for update');
     expect(await e.complete(lease(running[0] as never))).toBe('ok');
     // Tokens 1, owed 1: no room, so nothing is admitted for a claim to park again.
     expect(await states(e, [held])).toEqual(['held']);
@@ -76,7 +76,7 @@ test.describe('admission room', () => {
     const enqueue = async (n: number) => {
       for (let i = 0; i < n; i += 500) {
         const items = Array.from({ length: Math.min(500, n - i) }, () => ({ queue: 'q', task: 'job', payload: null }));
-        await e.query('select * from ripresa_v1.enqueue_many($1)', [JSON.stringify(items)]);
+        await e.query('select * from durabo_v1.enqueue_many($1)', [JSON.stringify(items)]);
       }
     };
     const claimAll = async (n: number) => {
@@ -89,11 +89,11 @@ test.describe('admission room', () => {
       return out;
     };
     const inspect = () => e.one<{ free: number; admitted: number; held: number; running: number; room: number }>(`
-      select (select count(*)::int from ripresa.flow_free) as free,
-             (select count(*)::int from ripresa.tasks where state = 'ready' and held_by is not null) as admitted,
-             (select count(*)::int from ripresa.tasks where state = 'held') as held,
-             (select count(*)::int from ripresa.tasks where state = 'running') as running,
-             ripresa.flow_room((select id from ripresa.flow_keys where queue = 'q'), 500) as room`);
+      select (select count(*)::int from durabo.flow_free) as free,
+             (select count(*)::int from durabo.tasks where state = 'ready' and held_by is not null) as admitted,
+             (select count(*)::int from durabo.tasks where state = 'held') as held,
+             (select count(*)::int from durabo.tasks where state = 'running') as running,
+             durabo.flow_room((select id from durabo.flow_keys where queue = 'q'), 500) as room`);
     await enqueue(1500);
     const holders = await claimAll(1500);
     await enqueue(3000);

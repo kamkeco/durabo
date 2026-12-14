@@ -1,7 +1,7 @@
-// The reads of what other sessions run (E11's allocation barrier, ripresa.xact_barrier, which
-// drain_status and E17's sealing call, and the metrics fold's seal, ripresa.metric_running_xids,
+// The reads of what other sessions run (E11's allocation barrier, durabo.xact_barrier, which
+// drain_status and E17's sealing call, and the metrics fold's seal, durabo.metric_running_xids,
 // which tick's metrics job calls): each statement reads the backends and the prepared transactions
-// of this database by its oid (ripresa.database_oid()), never through pg_stat_activity's datname or
+// of this database by its oid (durabo.database_oid()), never through pg_stat_activity's datname or
 // pg_prepared_xacts' database, which join the catalog pg_database. A planner may read that catalog
 // whole: on PostgreSQL 18 a full index scan of pg_database showed up in tick's plans (claims/helpers.ts,
 // planProblems). Asserted on the actual nested plans (auto_explain), each in a new session so no
@@ -28,10 +28,10 @@ const VARIANTS: string[][] = [
 // every step. The first call takes steps 2 to 4 (its horizon a new xid of the rolled-back
 // transaction), the second step 4 alone from a given horizon, the third step 2 alone.
 const CALLS = [
-  "select * from ripresa.xact_barrier('3'::xid8, null, true)",
-  "select * from ripresa.xact_barrier('3'::xid8, '3'::xid8, true)",
-  "select * from ripresa.xact_barrier('3'::xid8, null, false)",
-  'select ripresa.metric_running_xids()',
+  "select * from durabo.xact_barrier('3'::xid8, null, true)",
+  "select * from durabo.xact_barrier('3'::xid8, '3'::xid8, true)",
+  "select * from durabo.xact_barrier('3'::xid8, null, false)",
+  'select durabo.metric_running_xids()',
 ];
 
 function relations(node: PlanNode, out: string[] = []): string[] {
@@ -61,7 +61,7 @@ test('the barrier and the seal read the backends and prepared transactions of th
 test("the database oid the reads filter by is this database's, from the caller's own backend entry", async ({ db }) => {
   const e = await Engine.open(db);
   const r = await e.client.query<{ same: boolean }>(
-    'select ripresa.database_oid() = (select d.oid from pg_database as d where d.datname = current_database()) as same',
+    'select durabo.database_oid() = (select d.oid from pg_database as d where d.datname = current_database()) as same',
   );
   expect(r.rows[0]?.same).toBe(true);
 });

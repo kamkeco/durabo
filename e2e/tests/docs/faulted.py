@@ -1,4 +1,4 @@
-"""Runs a page's program as ``__main__`` with the SDK's fault points armed from ``RIPRESA_FAULTS``
+"""Runs a page's program as ``__main__`` with the SDK's fault points armed from ``DURABO_FAULTS``
 (``testing.arm_from_env()``, as E15's runner scripts call it), for the migration guides' tests:
 
     python faulted.py <program> [argument...]
@@ -15,7 +15,7 @@ import os
 import runpy
 import sys
 
-from ripresa import testing
+from durabo import testing
 
 if __name__ == "__main__":
     testing.arm_from_env()

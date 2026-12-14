@@ -1,8 +1,8 @@
-// Fire times: Ripresa computes them in SQL with PostgreSQL's time-zone database. These tests compare
+// Fire times: Durabo computes them in SQL with PostgreSQL's time-zone database. These tests compare
 // every fire time in 24 time zones with croner, an independent cron implementation on Node's
-// time-zone data, reconciled with Ripresa's daylight-saving rules (oracle.ts explains how): over
-// 2024–2025 by default, and over ten years (2016–2025) with RIPRESA_E2E_HEAVY=1, which takes a few
-// minutes. Random expressions are seeded: RIPRESA_E2E_SEED replays them. Only expressions that fire
+// time-zone data, reconciled with Durabo's daylight-saving rules (oracle.ts explains how): over
+// 2024–2025 by default, and over ten years (2016–2025) with DURABO_E2E_HEAVY=1, which takes a few
+// minutes. Random expressions are seeded: DURABO_E2E_SEED replays them. Only expressions that fire
 // and mean the same in every cron implementation are compared (cron-gen.ts); cron-days.e2e.ts checks
 // that the others are refused.
 
@@ -15,7 +15,7 @@ import { cronerFires, isFixedTime, localTime, offsetMs, reconcile, type Transiti
 
 const START = Date.parse('2016-01-01T00:00:00Z');
 const END = Date.parse('2026-01-01T00:00:00Z');
-const HEAVY = process.env.RIPRESA_E2E_HEAVY === '1';
+const HEAVY = process.env.DURABO_E2E_HEAVY === '1';
 
 /** A stretch of time to compare: [from, to). */
 interface Range {
@@ -43,14 +43,14 @@ function changesOf(zone: string): Transition[] {
 
 const iso = (t: number) => new Date(t).toISOString();
 
-/** Ripresa's fire times of `expr` in `zone`, after `from` and before `to`: preview_schedule, in pages. */
+/** Durabo's fire times of `expr` in `zone`, after `from` and before `to`: preview_schedule, in pages. */
 async function sqlFires(db: TestDb, expr: string, zone: string, from: number, to: number): Promise<number[]> {
   const spec = JSON.stringify({ cron: expr, time_zone: zone });
   const fires: number[] = [];
   let after = iso(from);
   for (;;) {
     const rows = await db
-      .query<{ fire_at: Date }>('select fire_at from ripresa_v1.preview_schedule($1, 1000, $2)', [spec, after])
+      .query<{ fire_at: Date }>('select fire_at from durabo_v1.preview_schedule($1, 1000, $2)', [spec, after])
       .catch((error: Error) => {
         throw new Error(`${zone} "${expr}": ${error.message}`);
       });
@@ -71,7 +71,7 @@ function difference(zone: string, expr: string, ours: number[], theirs: number[]
     if (ours[i] === theirs[i]) continue;
     const show = (list: number[]) =>
       list.slice(Math.max(0, i - 2), i + 3).map((t) => `${iso(t)} (${localTime(zone, t)})`).join(', ') || 'none';
-    return `${zone} "${expr}": fire #${i} differs (${ours.length} vs ${theirs.length} fires)\n    ripresa: ${show(ours)}\n    croner:  ${show(theirs)}`;
+    return `${zone} "${expr}": fire #${i} differs (${ours.length} vs ${theirs.length} fires)\n    durabo: ${show(ours)}\n    croner:  ${show(theirs)}`;
   }
   return null;
 }
@@ -123,7 +123,7 @@ async function compareRange(
       const expected = reconcile(expr, raw, zoneTransitions, range.from, range.to);
       if (isFixedTime(expr)) {
         const changed = difference(zone, expr, expected, raw);
-        if (changed !== null) failures.push(`croner's fixed-time rules no longer match Ripresa's: ${changed}`);
+        if (changed !== null) failures.push(`croner's fixed-time rules no longer match Durabo's: ${changed}`);
       }
       return expected;
     });
@@ -166,7 +166,7 @@ async function compareChanges(db: TestDb, range: Range): Promise<{ failures: str
     const query = db.query<{ i: number; fire_at: Date }>(
       `select w.i::int as i, p.fire_at
          from unnest($1::jsonb[], $2::timestamptz[], $3::int[]) with ordinality as w (spec, after, n, i)
-         cross join lateral ripresa_v1.preview_schedule(w.spec, w.n, w.after) as p
+         cross join lateral durabo_v1.preview_schedule(w.spec, w.n, w.after) as p
         order by w.i, p.fire_at`,
       [cases.map((c) => JSON.stringify({ cron: c.expr, time_zone: zone })), cases.map((c) => iso(c.from)), cases.map((c) => c.count)],
     );
@@ -185,7 +185,7 @@ async function compareChanges(db: TestDb, range: Range): Promise<{ failures: str
   return { failures, windows };
 }
 
-const heavy = HEAVY ? false : 'heavy: set RIPRESA_E2E_HEAVY=1 to run it';
+const heavy = HEAVY ? false : 'heavy: set DURABO_E2E_HEAVY=1 to run it';
 
 test.describe('fire times', () => {
   test('agree with croner on every fire time of 2024 and 2025 in 24 time zones', { timeout: 120_000 }, async ({ db }) => {

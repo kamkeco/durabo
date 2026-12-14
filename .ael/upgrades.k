@@ -4,7 +4,7 @@ import ael.impl
 
 ael.Interface("bundle") {
     title = "Format 1 migration bundle"
-    statement = "Send original JSON text as a jsonb parameter. The engine validates the closed vocabulary, consecutive versions starting at 1 and mandatory lowercase SHA-256 over UTF-8 jsonb text with only checksum removed. The base has adoption requirements and no steps. Each later migration has 1–1000 steps ending in select ripresa.migration_finish()."
+    statement = "Send original JSON text as a jsonb parameter. The engine validates the closed vocabulary, consecutive versions starting at 1 and mandatory lowercase SHA-256 over UTF-8 jsonb text with only checksum removed. The base has adoption requirements and no steps. Each later migration has 1–1000 steps ending in select durabo.migration_finish()."
     mechanism = "format"
     compatibility = "Machinery version 1 remains callable while later migrations upgrade it. Never edit applied migration bytes. Only expand protocol_range.max atomically with the implementing step. Keep min=1 through 1.x."
     description = "Each step declares kind, statement, strongest locks, lock_budget_ms and timeout_ms. A write-blocking lock requires catalog-only tx work with a positive lock budget. Condition names are schema-qualified and catalog checks require owner-owned objects."
@@ -12,9 +12,9 @@ ael.Interface("bundle") {
 
 impl.Bind(ref.interface("bundle")) {
     code = [
-        impl.file("sql/ripresa/970_migrations.sql")
-        impl.file("sql/ripresa/971_migrate_lock.sql")
-        impl.file("sql/ripresa/972_migrate_load.sql")
+        impl.file("sql/durabo/970_migrations.sql")
+        impl.file("sql/durabo/971_migrate_lock.sql")
+        impl.file("sql/durabo/972_migrate_load.sql")
         impl.file("sql/migrations/bundle.json")
     ]
     verified_by = [
@@ -26,7 +26,7 @@ impl.Bind(ref.interface("bundle")) {
 
 ael.Invariant("owner_session") {
     title = "One authorized migration session"
-    statement = "Before mutation verify current owner, safe schema CREATE grants, READ COMMITTED and both session keys (1380536402,70) and (1380536402,71). No concurrent maintainer. Advisory ownership alone is insufficient. Recheck ownership and converge grants on reports."
+    statement = "Before mutation verify current owner, safe schema CREATE grants, READ COMMITTED and both session keys (1146442305,70) and (1146442305,71). No concurrent maintainer. Advisory ownership alone is insufficient. Recheck ownership and converge grants on reports."
     category = "security"
     scope = [ref.component("upgrades")]
 }
@@ -100,10 +100,10 @@ ael.State(ref.component("upgrades"), "ledger") {
 
 impl.Bind(ref.component("upgrades").state("ledger")) {
     code = [
-        impl.file("sql/ripresa/970_migrations.sql")
-        impl.file("sql/ripresa/972_migrate_load.sql")
-        impl.file("sql/ripresa/973_migrate_steps.sql")
-        impl.file("sql/ripresa/974_migration_finish.sql")
+        impl.file("sql/durabo/970_migrations.sql")
+        impl.file("sql/durabo/972_migrate_load.sql")
+        impl.file("sql/durabo/973_migrate_steps.sql")
+        impl.file("sql/durabo/974_migration_finish.sql")
     ]
 }
 
@@ -113,6 +113,7 @@ ael.Operation(ref.component("upgrades"), "lock") {
     effects = ["io"]
     pre = [
         "Never use transaction pooling. Inspect machinery_version first. Install absent databases atomically, or bootstrap only 970–974 for a qualifying legacy install."
+        "Before requesting takeover, record backend_start as the login role in durabo.migrate_caller_start. The engine uses this value if SET ROLE hides the caller's start."
     ]
     preserves = [ref.invariant("owner_session")]
     post = [
@@ -120,12 +121,13 @@ ael.Operation(ref.component("upgrades"), "lock") {
     ]
     errors = {
         "42501" = "Owner or schema privilege checks failed."
+        "55000" = "Refuse takeover if the caller's backend start is unavailable."
         "held" = "Return the lock holder and wait or stop within the caller deadline."
     }
 }
 
 impl.Bind(ref.component("upgrades").operation("lock")) {
-    code = [impl.file("sql/ripresa/050_tables.sql"), impl.file("sql/ripresa/971_migrate_lock.sql")]
+    code = [impl.file("sql/durabo/050_tables.sql"), impl.file("sql/durabo/971_migrate_lock.sql")]
     verified_by = [
         impl.file("e2e/tests/cli/migrate-deadline.e2e.ts")
         impl.file("e2e/tests/migrations/owner.e2e.ts")
@@ -150,10 +152,10 @@ ael.Operation(ref.component("upgrades"), "load") {
 
 impl.Bind(ref.component("upgrades").operation("load")) {
     code = [
-        impl.file("sql/ripresa/970_migrations.sql")
-        impl.file("sql/ripresa/972_migrate_load.sql")
-        impl.file("sql/ripresa/974_migration_finish.sql")
-        impl.file("sql/ripresa/990_finish.sql")
+        impl.file("sql/durabo/970_migrations.sql")
+        impl.file("sql/durabo/972_migrate_load.sql")
+        impl.file("sql/durabo/974_migration_finish.sql")
+        impl.file("sql/durabo/990_finish.sql")
     ]
     verified_by = [
         impl.file("e2e/tests/migrations/adopt.e2e.ts")
@@ -179,7 +181,7 @@ ael.Operation(ref.component("upgrades"), "execute") {
 }
 
 impl.Bind(ref.component("upgrades").operation("execute")) {
-    code = [impl.file("sql/ripresa/973_migrate_steps.sql"), impl.file("sql/ripresa/974_migration_finish.sql")]
+    code = [impl.file("sql/durabo/973_migrate_steps.sql"), impl.file("sql/durabo/974_migration_finish.sql")]
     verified_by = [
         impl.file("e2e/tests/migrations/grants.e2e.ts")
         impl.file("e2e/tests/migrations/txcontrol.e2e.ts")
@@ -200,13 +202,13 @@ ael.Operation(ref.component("upgrades"), "outside") {
 }
 
 impl.Bind(ref.component("upgrades").operation("outside")) {
-    code = [impl.file("sql/ripresa/971_migrate_lock.sql"), impl.file("sql/ripresa/973_migrate_steps.sql")]
+    code = [impl.file("sql/durabo/971_migrate_lock.sql"), impl.file("sql/durabo/973_migrate_steps.sql")]
     verified_by = [impl.file("e2e/tests/migrations/recovery.e2e.ts"), impl.file("e2e/tests/cli/migrate-online.e2e.ts")]
 }
 
 ael.Config(ref.component("upgrades"), "dry_run") {
     title = "Rollback-only planning"
-    statement = "After acquisition run adopt, load and migrate_plan inside BEGIN with a transaction-local ripresa.migrate_dry_run=on, then roll back. Do not bootstrap or execute steps."
+    statement = "After acquisition run adopt, load and migrate_plan inside BEGIN with a transaction-local durabo.migrate_dry_run=on, then roll back. Do not bootstrap or execute steps."
     values = ["off", "on"]
     default = "off"
     set_at = "dynamic"
@@ -214,9 +216,9 @@ ael.Config(ref.component("upgrades"), "dry_run") {
 
 impl.Bind(ref.component("upgrades").config("dry_run")) {
     code = [
-        impl.file("sql/ripresa/971_migrate_lock.sql")
-        impl.file("sql/ripresa/972_migrate_load.sql")
-        impl.file("sql/ripresa/973_migrate_steps.sql")
+        impl.file("sql/durabo/971_migrate_lock.sql")
+        impl.file("sql/durabo/972_migrate_load.sql")
+        impl.file("sql/durabo/973_migrate_steps.sql")
     ]
     verified_by = [impl.file("e2e/tests/cli/migrate-audit.e2e.ts"), impl.file("e2e/tests/cli/migrate.e2e.ts")]
 }
@@ -251,7 +253,7 @@ ael.Flow("upgrade_gate") {
         ael.Step(ref.component("engine").operation("claim")) { action = "Confirm work completes on the mixed fleet. Compare upgraded catalogs with a fresh install and check compatibility." }
     ]
     satisfies = [ref.requirement("online_upgrade")]
-    description = "Keep step timings on success and terminal errors. Match the leading /* ripresa-migrate <version>.<step>#<attempt> <run_id> */ comment with the JSON event. Subtract only eligible waits for the same invocation and attempt sampled during the measured command. Attribute waits behind it by backend PID. The heavy job warms for 30 seconds and overlaps for 60. The short e2e path runs one worker of each SDK."
+    description = "Keep step timings on success and terminal errors. Match the leading /* durabo-migrate <version>.<step>#<attempt> <run_id> */ comment with the JSON event. Subtract only eligible waits for the same invocation and attempt sampled during the measured command. Attribute waits behind it by backend PID. The heavy job warms for 30 seconds and overlaps for 60. The short e2e path runs one worker of each SDK."
 }
 
 impl.Bind(ref.flow("upgrade_gate")) {

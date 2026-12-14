@@ -1,5 +1,5 @@
 // Helpers for the TypeScript SDK tests: reading the e2e ledger the way e2e/workers/typescript/tasks.ts
-// records into it (effect `<task_id>/<step>`, attempt = epoch), and enqueueing through ripresa_v1
+// records into it (effect `<task_id>/<step>`, attempt = epoch), and enqueueing through durabo_v1
 // the way any producer would, SQL included. The SDK's tests take `test` from here.
 
 import { appendFileSync, mkdirSync } from 'node:fs';
@@ -55,19 +55,19 @@ export const test = Object.assign(
 );
 
 /**
- * Replaces ripresa_v1.claim with a wrapper around the original (renamed claim_unwrapped): `now`, an
+ * Replaces durabo_v1.claim with a wrapper around the original (renamed claim_unwrapped): `now`, an
  * SQL expression, replaces the claimed rows' `now` (the engine's claim reports it since the hot
  * path), and `log`, a table this creates, gets a row per call with the number of rows it returned.
  * With `giveUp`, the first `giveUp` calls take nothing and return what a claim that stopped at its
  * bound of heads not taken does (STATUS, a claim reports work it couldn't take): one row whose
- * task_id is null, with `more` true and `now` (ripresa.now()), logged with `gave_up`. The calls are
+ * task_id is null, with `more` true and `now` (durabo.now()), logged with `gave_up`. The calls are
  * counted in the log (public.claim_calls unless `log` names another): emptying it gives up again.
  * With `failAt`, call number `failAt` raises an error instead, once (calls are counted by the
  * sequence public.claim_seq, which a failure doesn't roll back), and logs nothing.
  */
 export async function wrapClaim(db: TestDb, options: { now?: string; log?: string; giveUp?: number; failAt?: number }): Promise<void> {
   const sig = await db.one<{ args: string; result: string }>(
-    "select pg_get_function_identity_arguments(p.oid) as args, pg_get_function_result(p.oid) as result from pg_proc p where p.oid = 'ripresa_v1.claim'::regproc",
+    "select pg_get_function_identity_arguments(p.oid) as args, pg_get_function_result(p.oid) as result from pg_proc p where p.oid = 'durabo_v1.claim'::regproc",
   );
   const names = sig.args.split(',').map((a) => a.trim().split(' ')[0]).join(', ');
   const typed = (/^TABLE\((.*)\)$/s.exec(sig.result)?.[1] ?? '').split(',').map((c) => {
@@ -78,9 +78,9 @@ export async function wrapClaim(db: TestDb, options: { now?: string; log?: strin
   if ((options.now !== undefined || options.giveUp !== undefined) && !columns.includes('now')) throw new Error(`claim reports no now: ${sig.result}`);
   if (options.giveUp !== undefined && !columns.includes('more')) throw new Error(`claim reports no more: ${sig.result}`);
   const select = columns.map((c) => (c === 'now' && options.now !== undefined ? options.now : `c.${c}`)).join(', ');
-  await db.query(`alter function ripresa_v1.claim(${sig.args}) rename to claim_unwrapped`);
-  const settings = 'security definer set search_path = pg_catalog, ripresa, pg_temp';
-  let body = `language sql ${settings} as $$ select ${select} from ripresa_v1.claim_unwrapped(${names}) c $$`;
+  await db.query(`alter function durabo_v1.claim(${sig.args}) rename to claim_unwrapped`);
+  const settings = 'security definer set search_path = pg_catalog, durabo, pg_temp';
+  let body = `language sql ${settings} as $$ select ${select} from durabo_v1.claim_unwrapped(${names}) c $$`;
   const log = options.log ?? (options.giveUp === undefined && options.failAt === undefined ? undefined : 'public.claim_calls');
   if (log !== undefined) {
     let fail = '';
@@ -89,13 +89,13 @@ export async function wrapClaim(db: TestDb, options: { now?: string; log?: strin
       fail = `if nextval('public.claim_seq') = ${options.failAt} then raise exception 'claim failed for the test'; end if; `;
     }
     await db.query(`create table ${log} (at timestamptz not null default clock_timestamp(), n int not null, gave_up boolean not null default false)`);
-    const gaveUpRow = typed.map((c) => (c.name === 'more' ? 'true' : c.name === 'now' ? (options.now ?? 'ripresa.now()') : `null::${c.type}`)).join(', ');
+    const gaveUpRow = typed.map((c) => (c.name === 'more' ? 'true' : c.name === 'now' ? (options.now ?? 'durabo.now()') : `null::${c.type}`)).join(', ');
     const giveUp = options.giveUp === undefined ? '' :
       `if (select count(*) from ${log}) < ${options.giveUp} then insert into ${log} (n, gave_up) values (1, true); return query select ${gaveUpRow}; return; end if; `;
-    body = `language plpgsql ${settings} as $$ declare k int; begin ${fail}${giveUp}return query select ${select} from ripresa_v1.claim_unwrapped(${names}) c; ` +
+    body = `language plpgsql ${settings} as $$ declare k int; begin ${fail}${giveUp}return query select ${select} from durabo_v1.claim_unwrapped(${names}) c; ` +
       `get diagnostics k = row_count; insert into ${log} (n) values (k); end $$`;
   }
-  await db.query(`create function ripresa_v1.claim(${sig.args}) returns ${sig.result} ${body}`);
+  await db.query(`create function durabo_v1.claim(${sig.args}) returns ${sig.result} ${body}`);
 }
 
 /** Where expectStuckExit records every SIGKILL fallback it tolerated, one line each, across runs. */
@@ -197,14 +197,14 @@ export async function enqueue(
   options: Record<string, unknown> = RETRY_AT_ONCE,
 ): Promise<string> {
   const row = await db.one<{ task_id: string }>(
-    'select task_id from ripresa_v1.enqueue($1, $2, $3::jsonb, $4::jsonb)',
+    'select task_id from durabo_v1.enqueue($1, $2, $3::jsonb, $4::jsonb)',
     [queue, task, JSON.stringify(payload), JSON.stringify(options)],
   );
   return row.task_id;
 }
 
 export function taskRow(db: TestDb, taskId: string): Promise<TaskRow> {
-  return db.one<TaskRow>('select * from ripresa_v1.task($1)', [taskId]);
+  return db.one<TaskRow>('select * from durabo_v1.task($1)', [taskId]);
 }
 
 export async function taskState(db: TestDb, taskId: string): Promise<string> {
@@ -214,7 +214,7 @@ export async function taskState(db: TestDb, taskId: string): Promise<string> {
 /** Attempts of a task in epoch order: outcome and epoch. */
 export async function attempts(db: TestDb, taskId: string): Promise<Array<{ epoch: number; outcome: string }>> {
   return db.query<{ epoch: number; outcome: string }>(
-    'select epoch::int as epoch, outcome from ripresa_test.attempts where task_id = $1 order by epoch',
+    'select epoch::int as epoch, outcome from durabo_test.attempts where task_id = $1 order by epoch',
     [taskId],
   );
 }

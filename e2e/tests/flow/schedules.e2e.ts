@@ -31,5 +31,5 @@ test("a schedule on a full queue gets RP001 as backpressure, and fires once a ta
   expect((await s.tick()).report).toMatchObject({ fired: 1, backpressure: 0, quarantined: 0 });
   expect(await s.fired('tick-tock')).toEqual([at(60_000)]);
   expect(await s.get('tick-tock')).toMatchObject({ state: 'active', error: null });
-  expect(await s.e.query('select count(*)::int as n from ripresa.maintenance_errors')).toEqual([{ n: 0 }]);
+  expect(await s.e.query('select count(*)::int as n from durabo.maintenance_errors')).toEqual([{ n: 0 }]);
 });

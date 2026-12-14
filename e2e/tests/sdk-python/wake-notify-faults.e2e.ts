@@ -3,7 +3,7 @@
 // listener goes through a proxy that reads the protocol and shapes every notification it carries
 // (e2e/support/notify-faults.ts): work wake-ups, handovers and the health pings alike. Tasks are
 // enqueued at random moments on random shards; each must run exactly once, and be claimed within
-// the safety poll's bound whether its wake-up arrived or not. RIPRESA_E2E_SEED replays the faults
+// the safety poll's bound whether its wake-up arrived or not. DURABO_E2E_SEED replays the faults
 // and the schedule (the timing is the machine's).
 //
 // With a task every 100 to 800 ms, a later wake-up, a freed slot or a reconnect claims what a
@@ -23,8 +23,8 @@ const POLL_S = 2;
 const SLACK_MS = 3_000;
 /** The longest an isolated task may wait: the poll's interval jittered up to 1.2 times (_worker.py, _idle_tick), and the slack. */
 const CLAIM_BOUND_MS = POLL_S * 1.2 * 1_000 + SLACK_MS;
-/** The work channels (wake-ups and handovers); the health pings go on ripresa_ping_<worker>. */
-const WORK = /^ripresa_wake_/;
+/** The work channels (wake-ups and handovers); the health pings go on durabo_ping_<worker>. */
+const WORK = /^durabo_wake_/;
 /** How long the next health ping may take to come through: its interval (_listener.py, PING_INTERVAL), and slack. */
 const PING_WAIT_MS = 10_000 + 2 * SLACK_MS;
 const TASKS = 40;
@@ -33,7 +33,7 @@ const FAULTS = { drop: 0.5, duplicate: 0.2, reorder: 0.2, holdMs: 300 };
 test.describe('python sdk: notification faults', () => {
   test('notifications dropped, duplicated and reordered on the way to the listeners: no task is missed or run twice, and every one is claimed within the safety poll', { timeout: 180_000 }, async ({ db, fx, network, python }) => {
     const { seed } = resolveSeed();
-    console.log(`notification faults: seed ${seed} (RIPRESA_E2E_SEED=${seed} replays it)`);
+    console.log(`notification faults: seed ${seed} (DURABO_E2E_SEED=${seed} replays it)`);
     const rng = new Rng(seed);
     const shards = await onShards(db, 3);
     const queues = shards.map((s) => s.queue).join(',');
@@ -90,7 +90,7 @@ test.describe('python sdk: notification faults', () => {
     const workers = [];
     for (const name of names) {
       // Every notification on a work channel (wake-ups and handovers) dropped; the health pings, on the
-      // listener's own ripresa_ping_<worker> channel, pass untouched.
+      // listener's own durabo_ping_<worker> channel, pass untouched.
       const proxy = await network.proxy({ name: `listener-${name}`, notifications: { drop: 1, channels: WORK } });
       const dsn = new URL(proxy.url);
       dsn.searchParams.set('sslmode', 'disable'); // the proxy reads the protocol: no TLS

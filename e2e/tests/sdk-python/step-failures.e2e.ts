@@ -19,7 +19,7 @@ interface CheckpointRow {
 }
 
 function checkpoints(db: TestDb, id: string): Promise<CheckpointRow[]> {
-  return db.query<CheckpointRow>('select seq, kind, name, value from ripresa_v1.checkpoints($1) order by seq', [id]);
+  return db.query<CheckpointRow>('select seq, kind, name, value from durabo_v1.checkpoints($1) order by seq', [id]);
 }
 
 test.describe('python sdk: step failures', () => {
@@ -87,9 +87,9 @@ test.describe('python sdk: step failures', () => {
     expect(await fxSummary(fx, id)).toEqual({ 'fails/done@1': 1 });
     const rows = await checkpoints(db, id);
     expect(rows[0]?.value).toMatchObject({
-      error: { type: 'StepError', module: 'ripresa._errors', args: ['tasks.caught_local.<locals>.LocalError', 'defined inside the handler'] },
+      error: { type: 'StepError', module: 'durabo._errors', args: ['tasks.caught_local.<locals>.LocalError', 'defined inside the handler'] },
     });
-    await worker.waitForLine(/WARNING ripresa\.worker: task \S+: step 'fails' failed with tasks\.caught_local\.<locals>\.LocalError, which a replay couldn't raise again/);
+    await worker.waitForLine(/WARNING durabo\.worker: task \S+: step 'fails' failed with tasks\.caught_local\.<locals>\.LocalError, which a replay couldn't raise again/);
   });
 
   test('a recorded failure whose class is gone since quarantines the replay as nondeterministic', { timeout: 60_000 }, async ({ db, fx, python }) => {
@@ -97,7 +97,7 @@ test.describe('python sdk: step failures', () => {
     const id = await enqueue(db, 'flow', 'caught', { secs: 3 });
     await expect.poll(async () => (await checkpoints(db, id)).map((c) => c.kind).at(-1), { timeout: 15_000 }).toBe('sleep');
     // While it sleeps, the class recorded for seq 0 disappears, as a class removed or renamed would.
-    await db.query(`update ripresa.checkpoints set value = jsonb_set(value, '{error,type}', '"GoneError"') where task_id = $1 and seq = 0`, [id]);
+    await db.query(`update durabo.checkpoints set value = jsonb_set(value, '{error,type}', '"GoneError"') where task_id = $1 and seq = 0`, [id]);
     await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('quarantined');
     const row = await taskRow(db, id);
     // The exact reason (core contract, "Changing workflow code (E11)"): a divergence within one kind and

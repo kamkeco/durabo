@@ -1,7 +1,7 @@
 // The upgrade CI job (E17 Done-when 1, release gate 6; design E, "The fleet run"): upgrade.ts runs it,
 // these tests run it from ci/upgrade-from's version and show that it fails when it should. The
 // default suite runs the short job (one worker of each SDK at the old version, a few seconds either
-// side of the migration); RIPRESA_E2E_HEAVY=1 (CI's `upgrade` job) runs the long one: two of each,
+// side of the migration); DURABO_E2E_HEAVY=1 (CI's `upgrade` job) runs the long one: two of each,
 // 30 s before and 60 s after, 200,000 tasks the migration's steps meet, and an upgrade from a real
 // commit's archive (its engine and both its SDKs).
 
@@ -19,7 +19,7 @@ import { finished, startCli } from '../cli/helpers.ts';
 import { DEMO, FINISH, bundleFile, bundleWith } from './helpers.ts';
 import { engineChanged, ENGINE_PATHS, runUpgradeJob, upgradeFrom, upgradeRefusal } from './upgrade.ts';
 
-const HEAVY = process.env.RIPRESA_E2E_HEAVY === '1';
+const HEAVY = process.env.DURABO_E2E_HEAVY === '1';
 const LONG = HEAVY ? { workers: 2, warmMs: 30_000, mixedMs: 60_000, seed: 200_000 } : {};
 
 const git = (...args: string[]): string => execFileSync('git', args, { cwd: REPO_ROOT, encoding: 'utf8' }).trim();
@@ -28,7 +28,7 @@ test.describe('E17: the upgrade CI job', () => {
   test(`from ci/upgrade-from's version to this tree across DEMO, with a mixed fleet running: every task final as planned, no effect twice, no wait past the lock budget, the schema a fresh install's`, { timeout: HEAVY ? 1_800_000 : 300_000 }, async ({ procs }) => {
     const from = upgradeFrom();
     expect(from, 'ci/upgrade-from holds HEAD until the first release candidate, then a commit or tag; UNSET is no version').not.toBe('UNSET');
-    const dir = mkdtempSync(join(tmpdir(), 'ripresa-upgrade-'));
+    const dir = mkdtempSync(join(tmpdir(), 'durabo-upgrade-'));
     try {
       const dryRunFile = join(dir, 'dry-run.json');
       const { failures, stats } = await runUpgradeJob({ procs, from, dryRunFile, ...LONG });
@@ -43,10 +43,14 @@ test.describe('E17: the upgrade CI job', () => {
   });
 
   test('a from-commit whose engine SQL this tree changed without a bundle step fails the job with what changed, before anything runs; HEAD and a commit with the same engine SQL pass the check', async ({ procs }) => {
-    // The commit before the last change to sql/ripresa: its engine differs from this tree's, and
+    // The commit before the last change to sql/durabo: its engine differs from this tree's, and
     // (before the first release candidate) no bundle step covers the difference.
-    const last = git('log', '-1', '--format=%H', '--', 'sql/ripresa');
+    const last = git('log', '-1', '--format=%H', '--', 'sql/durabo');
     const before = `${last}^`;
+    test.skip(
+      !last || git('ls-tree', '--name-only', before, '--', 'sql/durabo') === '',
+      'the engine has no earlier revision under sql/durabo to compare after the rename',
+    );
     const versions = (spec: string): number[] => (JSON.parse(spec) as { migrations: { version: number }[] }).migrations.map((m) => m.version);
     test.skip(
       JSON.stringify(versions(git('show', `${before}:sql/migrations/bundle.json`))) !== JSON.stringify(versions(readFileSync(join(REPO_ROOT, 'sql/migrations/bundle.json'), 'utf8'))),
@@ -58,8 +62,8 @@ test.describe('E17: the upgrade CI job', () => {
     expect(refused.failures).toHaveLength(3);
     expect(refused.failures[0]).toBe(engineChanged(before));
     expect(refused.failures[0]).toBe(`the base was edited since ${before}; before the first release candidate the base bundle is edited in place, set ci/upgrade-from to HEAD`);
-    expect(refused.failures[1]).toMatch(/^objects that differ between an install of the two engines \(\d+\): (relation|column|index|constraint|trigger|policy|sequence|type|function|view|event trigger|role function|schema) ripresa/);
-    expect(refused.failures[2]).toMatch(/^changed: .*sql\/ripresa\//);
+    expect(refused.failures[1]).toMatch(/^objects that differ between an install of the two engines \(\d+\): (relation|column|index|constraint|trigger|policy|sequence|type|function|view|event trigger|role function|schema) durabo/);
+    expect(refused.failures[2]).toMatch(/^changed: .*sql\/durabo\//);
     expect(procs.list()).toEqual([]);
     expect(upgradeRefusal('HEAD')).toBeUndefined();
     // The last commit that changed the engine has this tree's engine SQL (unless the tree is edited).
@@ -70,7 +74,7 @@ test.describe('E17: the upgrade CI job', () => {
     const { failures } = await runUpgradeJob({
       procs,
       from: 'HEAD',
-      extra: [{ kind: 'tx', statement: 'alter table ripresa.tasks add column e17_slow int; select pg_sleep(1.5)', verify: { column: ['ripresa.tasks', 'e17_slow'] }, locks: 'AccessExclusiveLock', lock_budget_ms: 300, timeout_ms: 10_000 }],
+      extra: [{ kind: 'tx', statement: 'alter table durabo.tasks add column e17_slow int; select pg_sleep(1.5)', verify: { column: ['durabo.tasks', 'e17_slow'] }, locks: 'AccessExclusiveLock', lock_budget_ms: 300, timeout_ms: 10_000 }],
       warmMs: 2_000,
       mixedMs: 1_000,
     });
@@ -81,7 +85,7 @@ test.describe('E17: the upgrade CI job', () => {
     const { failures } = await runUpgradeJob({
       procs,
       from: 'HEAD',
-      extra: [{ kind: 'tx', statement: 'alter table ripresa.leases drop column lease_ms', locks: 'AccessExclusiveLock', lock_budget_ms: 300, timeout_ms: 5_000 }],
+      extra: [{ kind: 'tx', statement: 'alter table durabo.leases drop column lease_ms', locks: 'AccessExclusiveLock', lock_budget_ms: 300, timeout_ms: 5_000 }],
       warmMs: 2_000,
       mixedMs: 1_000,
       drainMs: 20_000,
@@ -100,8 +104,8 @@ test.describe('E17: the upgrade CI job', () => {
       procs,
       from: 'HEAD',
       extra: [
-        { kind: 'tx', statement: 'create table ripresa.e17_side (id int)', locks: 'RowExclusiveLock', lock_budget_ms: 0, timeout_ms: 5_000 },
-        { kind: 'tx', statement: `select pg_advisory_xact_lock(${key}); alter table ripresa.e17_side add column late int; select pg_sleep(0.15)`, locks: 'AccessExclusiveLock', lock_budget_ms: 300, timeout_ms: 10_000 },
+        { kind: 'tx', statement: 'create table durabo.e17_side (id int)', locks: 'RowExclusiveLock', lock_budget_ms: 0, timeout_ms: 5_000 },
+        { kind: 'tx', statement: `select pg_advisory_xact_lock(${key}); alter table durabo.e17_side add column late int; select pg_sleep(0.15)`, locks: 'AccessExclusiveLock', lock_budget_ms: 300, timeout_ms: 10_000 },
       ],
       warmMs: 1_000,
       mixedMs: 1_000,
@@ -141,7 +145,7 @@ test.describe('E17: the upgrade CI job', () => {
   });
 
   test('a step that holds its lock past its budget fails the job while another database\'s migrator waits at the same step: the sampler counts only this run\'s session', { timeout: 300_000 }, async ({ db, procs }) => {
-    // Final review D2-2: the sampler took every session named ripresa-migrate in the cluster, so
+    // Final review D2-2: the sampler took every session named durabo-migrate in the cluster, so
     // another database's migrator, waiting 2.4 s at its own step 2.6, made this run's 2.6 (an
     // AccessExclusiveLock held 1.2 s, budget 300 ms) a hold of 0, and the job passed.
     const key = 774401;
@@ -158,13 +162,13 @@ test.describe('E17: the upgrade CI job', () => {
       const result = await runUpgradeJob({
         procs, from: 'HEAD', warmMs: 1_000, mixedMs: 1_000,
         extra: [
-          { kind: 'tx', statement: 'create table ripresa.rv_side (id int)', locks: 'RowExclusiveLock', lock_budget_ms: 0, timeout_ms: 5_000 },
-          { kind: 'tx', statement: 'alter table ripresa.rv_side add column late int; select pg_sleep(1.2)', locks: 'AccessExclusiveLock', lock_budget_ms: 300, timeout_ms: 10_000 },
+          { kind: 'tx', statement: 'create table durabo.rv_side (id int)', locks: 'RowExclusiveLock', lock_budget_ms: 0, timeout_ms: 5_000 },
+          { kind: 'tx', statement: 'alter table durabo.rv_side add column late int; select pg_sleep(1.2)', locks: 'AccessExclusiveLock', lock_budget_ms: 300, timeout_ms: 10_000 },
         ],
         alongside: async () => {
-          competitor = await startCli(procs, db, ['migrate', '--json'], { env: { RIPRESA_BUNDLE: file.path } });
+          competitor = await startCli(procs, db, ['migrate', '--json'], { env: { DURABO_BUNDLE: file.path } });
           await waitUntil(async () => ((await db.query(`select 1 from pg_stat_activity where datname = current_database()
-            and application_name = 'ripresa-migrate' and wait_event_type = 'Lock' and query like '%migrate_done(2, 6)%'`)).length > 0 ? true : undefined),
+            and application_name = 'durabo-migrate' and wait_event_type = 'Lock' and query like '%migrate_done(2, 6)%'`)).length > 0 ? true : undefined),
           'the other database\'s migrator never reached step 2.6', { timeoutMs: 30_000 });
           return async () => {
             await holder.query('select pg_advisory_unlock($1)', [key]);
@@ -194,11 +198,11 @@ test.describe('E17: the upgrade CI job', () => {
     const result = await runUpgradeJob({
       procs, from: 'HEAD', warmMs: 1_000, mixedMs: 1_000,
       extra: [
-        { kind: 'tx', statement: 'create table ripresa.e17_side (id int); create sequence ripresa.e17_retry', locks: 'RowExclusiveLock', lock_budget_ms: 0, timeout_ms: 5_000 },
+        { kind: 'tx', statement: 'create table durabo.e17_side (id int); create sequence durabo.e17_retry', locks: 'RowExclusiveLock', lock_budget_ms: 0, timeout_ms: 5_000 },
         {
           kind: 'tx',
-          statement: `do $$ begin if nextval('ripresa.e17_retry') = 1 then perform pg_advisory_xact_lock(${key}); raise exception 'e17 forced retry' using errcode = '40001'; end if; end $$; ` +
-            'alter table ripresa.e17_side add column late int; select pg_sleep(0.4)',
+          statement: `do $$ begin if nextval('durabo.e17_retry') = 1 then perform pg_advisory_xact_lock(${key}); raise exception 'e17 forced retry' using errcode = '40001'; end if; end $$; ` +
+            'alter table durabo.e17_side add column late int; select pg_sleep(0.4)',
           locks: 'AccessExclusiveLock',
           lock_budget_ms: 300,
           timeout_ms: 10_000,
@@ -248,11 +252,11 @@ test.describe('E17: the upgrade CI job', () => {
       const result = await runUpgradeJob({
         procs, from: 'HEAD', warmMs: 1_000, mixedMs: 1_000,
         extra: [
-          { kind: 'tx', statement: 'create table ripresa.fd2d_failed_hold (id int); create sequence ripresa.fd2d_failed_try', locks: 'RowExclusiveLock', lock_budget_ms: 0, timeout_ms: 5_000 },
+          { kind: 'tx', statement: 'create table durabo.fd2d_failed_hold (id int); create sequence durabo.fd2d_failed_try', locks: 'RowExclusiveLock', lock_budget_ms: 0, timeout_ms: 5_000 },
           {
             kind: 'tx',
-            statement: 'alter table ripresa.fd2d_failed_hold add column late int; ' +
-              `do $$ begin if nextval('ripresa.fd2d_failed_try') = 1 then perform pg_sleep(0.6); raise exception 'fd2d failed long hold' using errcode = '${code}'; end if; end $$`,
+            statement: 'alter table durabo.fd2d_failed_hold add column late int; ' +
+              `do $$ begin if nextval('durabo.fd2d_failed_try') = 1 then perform pg_sleep(0.6); raise exception 'fd2d failed long hold' using errcode = '${code}'; end if; end $$`,
             locks: 'AccessExclusiveLock',
             lock_budget_ms: 300,
             timeout_ms: 10_000,
@@ -273,11 +277,11 @@ test.describe('E17: the upgrade CI job', () => {
     const result = await runUpgradeJob({
       procs, from: 'HEAD', warmMs: 1_000, mixedMs: 1_000,
       extra: [
-        { kind: 'tx', statement: 'create table ripresa.fd2d_short_hold (id int); create sequence ripresa.fd2d_short_try', locks: 'RowExclusiveLock', lock_budget_ms: 0, timeout_ms: 5_000 },
+        { kind: 'tx', statement: 'create table durabo.fd2d_short_hold (id int); create sequence durabo.fd2d_short_try', locks: 'RowExclusiveLock', lock_budget_ms: 0, timeout_ms: 5_000 },
         {
           kind: 'tx',
-          statement: `do $$ declare n bigint := nextval('ripresa.fd2d_short_try'); begin if n <= 3 then raise exception 'fd2d short retry' using errcode = (array['40001', '40P01', '55P03'])[n]; end if; end $$; ` +
-            `select pg_advisory_xact_lock(${key}); alter table ripresa.fd2d_short_hold add column late int; select pg_sleep(0.15)`,
+          statement: `do $$ declare n bigint := nextval('durabo.fd2d_short_try'); begin if n <= 3 then raise exception 'fd2d short retry' using errcode = (array['40001', '40P01', '55P03'])[n]; end if; end $$; ` +
+            `select pg_advisory_xact_lock(${key}); alter table durabo.fd2d_short_hold add column late int; select pg_sleep(0.15)`,
           locks: 'AccessExclusiveLock',
           lock_budget_ms: 300,
           timeout_ms: 10_000,
@@ -320,12 +324,12 @@ test.describe('E17: the upgrade CI job', () => {
     // Both CLIs execute 2.6#1. The first waits, then fails. Only the measured one holds the table.
     const key = 818945;
     const extra = [
-      { kind: 'tx', statement: 'create table ripresa.run_side (id int)', locks: 'RowExclusiveLock', lock_budget_ms: 0, timeout_ms: 5_000 },
+      { kind: 'tx', statement: 'create table durabo.run_side (id int)', locks: 'RowExclusiveLock', lock_budget_ms: 0, timeout_ms: 5_000 },
       {
         kind: 'tx',
-        statement: `do $$ begin if current_setting('ripresa.first_run', true) = 'on' then
+        statement: `do $$ begin if current_setting('durabo.first_run', true) = 'on' then
                       perform pg_advisory_xact_lock(${key}); raise exception 'interrupted first run'; end if; end $$;
-                    alter table ripresa.run_side add column late int; select pg_sleep(1.5)`,
+                    alter table durabo.run_side add column late int; select pg_sleep(1.5)`,
         locks: 'AccessExclusiveLock', lock_budget_ms: 1_200, timeout_ms: 10_000,
       },
     ];
@@ -341,7 +345,7 @@ test.describe('E17: the upgrade CI job', () => {
           try {
             await c.query('select pg_advisory_lock($1)', [key]);
             const other = await startCli(procs, null, ['migrate', '--json'], {
-              url, env: { PGAPPNAME: migrator, RIPRESA_BUNDLE: file.path, PGOPTIONS: '-c ripresa.first_run=on' },
+              url, env: { PGAPPNAME: migrator, DURABO_BUNDLE: file.path, PGOPTIONS: '-c durabo.first_run=on' },
             });
             await waitUntil(async () => (await c.query(`
               select 1 from pg_locks l join pg_stat_activity a on a.pid = l.pid
@@ -376,7 +380,7 @@ test.describe('E17: the upgrade CI job', () => {
     const { failures, stats } = await runUpgradeJob({
       procs, from: 'HEAD', warmMs: 1_000, mixedMs: 1_000,
       extra: [{
-        kind: 'tx', statement: "create table ripresa.terminal (id int); select pg_sleep(0.4); do $$ begin raise exception 'terminal'; end $$",
+        kind: 'tx', statement: "create table durabo.terminal (id int); select pg_sleep(0.4); do $$ begin raise exception 'terminal'; end $$",
         locks: 'AccessExclusiveLock', lock_budget_ms: 200, timeout_ms: 10_000,
       }],
     });
@@ -389,16 +393,16 @@ test.describe('E17: the upgrade CI job', () => {
     const { failures } = await runUpgradeJob({
       procs,
       from: 'HEAD',
-      extra: [{ kind: 'tx', statement: 'do $$ begin if exists (select 1 from ripresa.tasks) then create table ripresa.e17_only_with_tasks (id int); end if; end $$', locks: 'RowExclusiveLock', lock_budget_ms: 0, timeout_ms: 5_000 }],
+      extra: [{ kind: 'tx', statement: 'do $$ begin if exists (select 1 from durabo.tasks) then create table durabo.e17_only_with_tasks (id int); end if; end $$', locks: 'RowExclusiveLock', lock_budget_ms: 0, timeout_ms: 5_000 }],
       warmMs: 1_000,
       mixedMs: 1_000,
     });
     expect(failures).toHaveLength(1);
-    expect(failures[0]).toMatch(/^the upgraded schema differs from a fresh install of HEAD plus the same migration: 2 line\(s\) only after the upgrade, 0 only in the fresh install: \+ column ripresa\.e17_only_with_tasks #1 id integer/);
+    expect(failures[0]).toMatch(/^the upgraded schema differs from a fresh install of HEAD plus the same migration: 2 line\(s\) only after the upgrade, 0 only in the fresh install: \+ column durabo\.e17_only_with_tasks #1 id integer/);
   });
 
   test('heavy: from the last commit that changed the engine, its own engine and both its SDKs from git archive', { timeout: 1_800_000 }, async ({ procs }) => {
-    test.skip(!HEAVY, 'RIPRESA_E2E_HEAVY=1 (the CI job): an archive, its virtualenv and the long run');
+    test.skip(!HEAVY, 'DURABO_E2E_HEAVY=1 (the CI job): an archive, its virtualenv and the long run');
     const from = git('log', '-1', '--format=%H', '--', ...ENGINE_PATHS);
     const { failures, stats } = await runUpgradeJob({ procs, from, ...LONG });
     console.log(`upgrade job from ${from}: ${JSON.stringify(stats)}`);

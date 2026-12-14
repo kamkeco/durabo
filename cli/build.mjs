@@ -1,5 +1,5 @@
-// Bundles the CLI into one CommonJS file, dist/ripresa.cjs: the CLI, the parts of the TypeScript
-// SDK it uses (ripresa/admin, through tsconfig.json's paths), node-postgres, the engine's SQL
+// Bundles the CLI into one CommonJS file, dist/durabo.cjs: the CLI, the parts of the TypeScript
+// SDK it uses (durabo/admin, through tsconfig.json's paths), node-postgres, the engine's SQL
 // files and the migration bundle, so `migrate` needs nothing from the repository. scripts/build-cli.sh turns the file into a
 // single executable (Node's single executable applications want one CommonJS script).
 //
@@ -12,7 +12,7 @@ import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
 
 const here = dirname(fileURLToPath(import.meta.url));
-const sqlDir = join(here, '..', 'sql', 'ripresa');
+const sqlDir = join(here, '..', 'sql', 'durabo');
 const files = readdirSync(sqlDir)
   .filter((name) => name.endsWith('.sql'))
   .sort()
@@ -23,7 +23,7 @@ const bundle = readFileSync(join(here, '..', 'sql', 'migrations', 'bundle.json')
 const { version } = JSON.parse(readFileSync(join(here, 'package.json'), 'utf8'));
 
 mkdirSync(join(here, 'dist'), { recursive: true });
-const outfile = join(here, 'dist', 'ripresa.cjs');
+const outfile = join(here, 'dist', 'durabo.cjs');
 // Written beside it and renamed over it, so a process starting the CLI never reads half a file.
 const partial = `${outfile}.${process.pid}.tmp`;
 await build({
@@ -38,9 +38,9 @@ await build({
   // node-postgres's optional native binding and its Cloudflare socket: never used here.
   external: ['pg-native', 'pg-cloudflare'],
   define: {
-    __RIPRESA_ENGINE_SQL__: JSON.stringify(files),
-    __RIPRESA_BUNDLE__: JSON.stringify(bundle),
-    __RIPRESA_CLI_VERSION__: JSON.stringify(version),
+    __DURABO_ENGINE_SQL__: JSON.stringify(files),
+    __DURABO_BUNDLE__: JSON.stringify(bundle),
+    __DURABO_CLI_VERSION__: JSON.stringify(version),
   },
   // The SDK's sqlDir() reads import.meta.url only when no directory is given; the CLI always
   // gives one.

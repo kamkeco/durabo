@@ -1,7 +1,7 @@
 """A minimal exporter for the replay's tests: ``export_histories.py OUT FILTER``, the engine's
-``ripresa_v1.export_page`` paged in one REPEATABLE READ READ ONLY transaction (``--snapshot whole``'s
+``durabo_v1.export_page`` paged in one REPEATABLE READ READ ONLY transaction (``--snapshot whole``'s
 protocol, .ael/versioning.k, interface.history_export), written as export format 1: the header line, then
-the pages' lines without their ``page`` lines. ``ripresa export`` (the CLI) is the real one. Prints
+the pages' lines without their ``page`` lines. ``durabo export`` (the CLI) is the real one. Prints
 {"lines", "pages"}.
 """
 
@@ -24,12 +24,12 @@ def main() -> None:
         "snapshot": "whole", "filter": given,
     }  # fmt: skip
     lines, pages = [header], 0
-    with psycopg.connect(os.environ["RIPRESA_DSN"], autocommit=True) as conn, conn.transaction():
+    with psycopg.connect(os.environ["DURABO_DSN"], autocommit=True) as conn, conn.transaction():
         conn.execute("set transaction isolation level repeatable read read only")
         after = None
         while True:
             rows = conn.execute(
-                "select line from ripresa_v1.export_page(%s, %s, 100) as line",
+                "select line from durabo_v1.export_page(%s, %s, 100) as line",
                 (Jsonb(given), None if after is None else Jsonb(after)),
             ).fetchall()
             pages += 1

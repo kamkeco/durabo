@@ -3,7 +3,7 @@
 soak.py worker [--lease S] [--concurrency N] [--poll S]
     A worker of the soak's Python queues (soak_py, soak_py_keyed, soak_py_kids) until SIGTERM.
     SOAK_DEPLOY=k is the deploy: its code has the patches soak-1 to soak-k (a roll forward starts the
-    next deploy's workers once the last one's are gone). RIPRESA_FAULTS arms the SDK's fault points
+    next deploy's workers once the last one's are gone). DURABO_FAULTS arms the SDK's fault points
     (testing.arm_from_env), the kill points of E15. Prints "soak worker ready" before it starts.
 soak.py produce
     A producer: one JSON request a line on stdin, one JSON answer a line on stdout, each with the
@@ -32,16 +32,16 @@ import threading
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+import durabo
 import psycopg
-import ripresa
-from ripresa import Context, NonRetryable, VersionDrained
+from durabo import Context, NonRetryable, VersionDrained
 
-FX_URL = os.environ.get("FX_URL") or os.environ["RIPRESA_DSN"]
+FX_URL = os.environ.get("FX_URL") or os.environ["DURABO_DSN"]
 DEPLOY = int(os.environ.get("SOAK_DEPLOY", "1"))
 Q, KEYED, KIDS = "soak_py", "soak_py_keyed", "soak_py_kids"
 SCHEDULE_EVERY = float(os.environ.get("SOAK_SCHEDULE_EVERY", "10"))
 
-app = ripresa.App(owner="soak-py")
+app = durabo.App(owner="soak-py")
 
 # -- the ledger: one direct connection, never through the worker's fault proxy -----------------------
 
@@ -186,14 +186,14 @@ flow2.schedule(
 
 
 def worker(args: argparse.Namespace) -> None:
-    ripresa.enable_logging(logging.WARNING, json=True)
+    durabo.enable_logging(logging.WARNING, json=True)
     settings: dict[str, Any] = {}
-    if os.environ.get("RIPRESA_FAULTS"):
-        from ripresa import testing
+    if os.environ.get("DURABO_FAULTS"):
+        from durabo import testing
 
         armed = testing.arm_from_env()
         settings["boundary"] = testing.fault_boundary
-        print(f"soak faults armed: {os.environ['RIPRESA_FAULTS']} ({len(armed)})", flush=True)
+        print(f"soak faults armed: {os.environ['DURABO_FAULTS']} ({len(armed)})", flush=True)
     w = app.worker(
         queues=[Q, KEYED, KIDS],
         concurrency=args.concurrency,
@@ -212,7 +212,7 @@ def answer(out: dict[str, Any]) -> None:
 
 
 def produce() -> None:
-    ripresa.enable_logging(logging.WARNING, json=True)
+    durabo.enable_logging(logging.WARNING, json=True)
     print("soak producer ready", flush=True)
     with app.sync:
         for line in sys.stdin:

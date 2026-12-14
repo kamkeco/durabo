@@ -14,13 +14,13 @@ On PostgreSQL 17, reads of finished tasks must reach at least half of L1 through
 - **Benchmark:** [`bench/reads.py`](../../bench/reads.py) with its defaults: 200,000 succeeded tasks
   (claimed and completed through the API) and 20,000 pending ones beside them; pgbench
   `-M prepared` for 20 s a shape, each transaction reading one random finished task through
-  `ripresa_v1.task(id)`, the SDKs' read; `pg_stat_activity` sampled every 10 ms. Relation locks a
+  `durabo_v1.task(id)`, the SDKs' read; `pg_stat_activity` sampled every 10 ms. Relation locks a
   read takes are counted in one session on its first read and on its eleventh.
 - **L2:** ws/e17-upgrade at 5e0b109a, engine SQL hash `9a9036c011a26106`: every finished task moved
-  to `ripresa.finished`, 6 partitions (the cap at the default `max_locks_per_transaction = 64`).
-- **L1:** main's last pre-layout engine, ca4dd108 (`git archive`'s `sql/ripresa` through
-  `RIPRESA_BENCH_SQL_DIR`), hash `ef2458f2437285c2`: finished tasks stay in `ripresa.tasks`, and
-  `ripresa_v1.task` is a `language sql` function, which PostgreSQL 15 to 17 plan afresh on every
+  to `durabo.finished`, 6 partitions (the cap at the default `max_locks_per_transaction = 64`).
+- **L1:** main's last pre-layout engine, ca4dd108 (`git archive`'s `sql/durabo` through
+  `DURABO_BENCH_SQL_DIR`), hash `ef2458f2437285c2`: finished tasks stay in `durabo.tasks`, and
+  `durabo_v1.task` is a `language sql` function, which PostgreSQL 15 to 17 plan afresh on every
   call (18 keeps its plan).
 - **Servers:** PostgreSQL 17.11 and 18.6, native builds, `shared_buffers` 256MB, `max_connections`
   200. Runs went L1, L2, L1, L2 on each version, one at a time under the bench lock and
@@ -59,9 +59,9 @@ brackets):
 - **On 17 the read rate passes:** L2 reads finished tasks at 1.50 of L1's rate at 16 clients and
   1.48 at 32 (lowest round 1.31; the criterion: not under 0.5).
 - **L2's steady read takes every lock on the fast path,** 16 relation locks after ten reads (the
-  live table and its key, `ripresa.finished`, its 6 partitions and the key of each; the benchmark's
+  live table and its key, `durabo.finished`, its 6 partitions and the key of each; the benchmark's
   count has one more than `e2e/tests/layout/reads.e2e.ts`'s 3 + 2P = 15), none past 15 to 17's 16
-  slots. L1's read is re-planned on every call and locks `ripresa.tasks` with all its indexes: 18,
+  slots. L1's read is re-planned on every call and locks `durabo.tasks` with all its indexes: 18,
   2 past the fast path.
 - **L2's lock-manager share is at or below L1's own on 17:** 13% against 17% at 16 clients, 53%
   against 55% at 32, and 11% against 17%, 48% against 55% in the scratch run. One round at 32
@@ -90,11 +90,11 @@ both counts:
 | 18.6 | 16 | 167k (159k, 176k) | 123k (120k, 127k) | 0.74 | 0% | 0% |
 | 18.6 | 32 | 161k (142k, 181k) | 119k (122k, 117k) | 0.74 | 0% | 0% |
 
-L2's `ripresa_v1.task` was then `language sql` too, re-planned on every call before 18: each read
+L2's `durabo_v1.task` was then `language sql` too, re-planned on every call before 18: each read
 locked every relation of the statement and every index on each, 42 locks at 6 partitions, 26 past
 15 to 17's 16 fast-path slots, on the tenth read as on the first. The design's steady state (5 + 2P
 locks, a cached generic plan) assumed a plan kept across calls, which 15 to 17 keep only for
-PL/pgSQL. So 1eea17cf made `ripresa_v1.task()` and `ripresa.history_place()` PL/pgSQL with
+PL/pgSQL. So 1eea17cf made `durabo_v1.task()` and `durabo.history_place()` PL/pgSQL with
 `plan_cache_mode = force_generic_plan`. Its own run showed a warm read of 12 locks only because
 the cached plan scanned the five empty partitions sequentially, a plan a session keeps once they
 fill; f3349620 gave both functions the operator reads' settings (`jit`, `enable_seqscan` and
@@ -121,5 +121,5 @@ partitions are analyzed, and that at the cap the tenth read's locks fit the 16 f
 don't).
 
 To run it again: `uv run --project bench python bench/reads.py` for L2, and the same with
-`RIPRESA_BENCH_SQL_DIR` at a `git archive` of ca4dd108's `sql/ripresa` for L1; `RIPRESA_BENCH_ADMIN_URL`
-names the server and `pgbench` must be on PATH (or `RIPRESA_BENCH_PGBENCH`).
+`DURABO_BENCH_SQL_DIR` at a `git archive` of ca4dd108's `sql/durabo` for L1; `DURABO_BENCH_ADMIN_URL`
+names the server and `pgbench` must be on PATH (or `DURABO_BENCH_PGBENCH`).

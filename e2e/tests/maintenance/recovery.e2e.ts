@@ -18,17 +18,17 @@ test.describe('recovery', () => {
     const ticker = await procs.node(
       'ticker',
       'support/scripts/pg-ticker.ts',
-      ['--interval', '900', '--sql', "select report ->> 'now' as started, clock_timestamp() as ended from ripresa_v1.tick()"],
+      ['--interval', '900', '--sql', "select report ->> 'now' as started, clock_timestamp() as ended from durabo_v1.tick()"],
       { env: { DATABASE_URL: db.url }, ready: /^connected/ },
     );
     await ticker.waitForLine(/^tick 2 /);
-    await db.query(`select ripresa_v1.put_queue('q', '{"default_retry": {"kind": "fixed", "delay_ms": 0}}')`);
+    await db.query(`select durabo_v1.put_queue('q', '{"default_retry": {"kind": "fixed", "delay_ms": 0}}')`);
     const leases: { task_id: string; lease_expires_at: Date }[] = [];
     for (const phase of [0, 300, 300]) {
       await new Promise((r) => setTimeout(r, phase));
-      await db.query("select ripresa_v1.enqueue('q', 'job', '{}')");
+      await db.query("select durabo_v1.enqueue('q', 'job', '{}')");
       const [c] = await db.query<{ task_id: string; lease_expires_at: Date }>(
-        `select task_id, lease_expires_at from ripresa_v1.claim($1, 'q', '[{"task": "job", "version": 1}]', 1, 2000)`,
+        `select task_id, lease_expires_at from durabo_v1.claim($1, 'q', '[{"task": "job", "version": 1}]', 1, 2000)`,
         [WORKER_A],
       );
       if (c !== undefined) leases.push(c);
@@ -37,12 +37,12 @@ test.describe('recovery', () => {
     // The workers die: nobody renews.
     const lost = async () =>
       (await db.query<{ n: string }>(
-        "select count(*) as n from ripresa.attempts where task_id = any ($1) and epoch = 1 and outcome = 'lost'",
+        "select count(*) as n from durabo.attempts where task_id = any ($1) and epoch = 1 and outcome = 'lost'",
         [leases.map((l) => l.task_id)],
       ))[0]?.n;
     await expect.poll(lost, { timeout: 30_000 }).toBe('3');
     const attempts = await db.query<{ task_id: string; started: Date; ended: Date }>(
-      'select task_id, started_at as started, ended_at as ended from ripresa.attempts where task_id = any ($1) and epoch = 1',
+      'select task_id, started_at as started, ended_at as ended from durabo.attempts where task_id = any ($1) and epoch = 1',
       [leases.map((l) => l.task_id)],
     );
     const parsed = () =>
@@ -103,7 +103,7 @@ test.describe('recovery', () => {
     await e.claimOne('q', { leaseMs: 10_000 });
     const holder = await db.session();
     await holder.query('begin');
-    await holder.query('select 1 from ripresa.tasks where id = $1 for update', [id]);
+    await holder.query('select 1 from durabo.tasks where id = $1 for update', [id]);
     const pid = await e.pid();
     const pending = e.cancel(id);
     await waitUntilBlocked(db, pid);
@@ -112,26 +112,26 @@ test.describe('recovery', () => {
     await holder.query('commit');
     expect(await pending).toBe('cancel_requested');
     const req = await e.one<{ at: Date; lease_ms: number }>(
-      'select cancel_requested_at as at, cancel_lease_ms as lease_ms from ripresa.tasks where id = $1',
+      'select cancel_requested_at as at, cancel_lease_ms as lease_ms from durabo.tasks where id = $1',
       [id],
     );
     expect(req.at.getTime()).toBeGreaterThanOrEqual(rows[0]?.released.getTime() ?? Number.POSITIVE_INFINITY);
     expect(req.lease_ms).toBe(10_000);
   });
 
-  // The coordinator's decision on the engine re-review's I11: ripresa.request_cancel is the one way
+  // The coordinator's decision on the engine re-review's I11: durabo.request_cancel is the one way
   // to request a cancellation (E06's cascade calls it too), and a writer that sets the flag without
   // the request's time and lease fails instead of having a live lease cancelled at once.
   test('a cancellation requested through request_cancel waits one lease, and a bare flag is refused', async ({ db }) => {
     const e = await Engine.open(db);
     const id = await e.enqueue('q', 'job', {});
     const lease = await e.claimOne('q', { leaseMs: 10_000 });
-    const bare = await sqlError(e.query('update ripresa.tasks set cancel_requested = true where id = $1', [id]));
+    const bare = await sqlError(e.query('update durabo.tasks set cancel_requested = true where id = $1', [id]));
     expect(bare?.code).toBe('23514');
     const request = async () => {
       await e.query('begin');
-      await e.query('select 1 from ripresa.tasks where id = $1 for no key update', [id]);
-      await e.query('select ripresa.request_cancel($1, ripresa.fence_now())', [id]);
+      await e.query('select 1 from durabo.tasks where id = $1 for no key update', [id]);
+      await e.query('select durabo.request_cancel($1, durabo.fence_now())', [id]);
       await e.query('commit');
     };
     await request();
@@ -163,7 +163,7 @@ test.describe('recovery', () => {
     const e = await Engine.open(db);
     await e.enqueue('q', 'job', {}, { delay_ms: 30_000 });
     const holder = await db.session();
-    await holder.query('select pg_advisory_lock(1380536402, 1)');
+    await holder.query('select pg_advisory_lock(1146442305, 1)');
     // Hot-path review, F1: a skipped job still reports when its work falls due, and tick folds it.
     const first = await e.tick();
     const skipped = first.report as Record<string, unknown>;
@@ -179,7 +179,7 @@ test.describe('recovery', () => {
     expect(overdue.next_due_at?.getTime()).toBe(e.now.getTime());
     expect((overdue.report as Record<string, unknown>).due_in_ms).toBe(0);
     await e.setNow('2030-01-01T00:00:00.000Z');
-    await holder.query('select pg_advisory_unlock(1380536402, 1)');
+    await holder.query('select pg_advisory_unlock(1146442305, 1)');
 
     const { next_due_at, report } = await e.tick();
     expect((report as Record<string, unknown>).skipped).toEqual([]);

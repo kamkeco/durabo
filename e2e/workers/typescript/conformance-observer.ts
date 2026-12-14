@@ -2,7 +2,7 @@
 // from outside the SDK. The protocol wants them from an observer the SDK offers for testing
 // (conformance/runner-protocol.md, "The SDK testing observer"), which the TypeScript SDK doesn't have
 // yet. Until it does, this stands in for it at the one place every engine call passes: the query
-// method of the SDK's own node-postgres Client, in this process. It sees each ripresa_v1 call the
+// method of the SDK's own node-postgres Client, in this process. It sees each durabo_v1 call the
 // SDK makes on its main thread (not the lease thread's renewals, which no kill point needs) with its
 // arguments and its answer, and can hold a call before it is sent (before_*) or its answer before
 // the SDK reads it (after_*):
@@ -68,7 +68,7 @@ const WATCHED = new Set([
   'register_worker', 'claim', 'checkpoints', 'put_checkpoint', 'sleep', 'complete', 'fail', 'quarantine', 'release', 'acknowledge_cancel',
   'receive', 'wait_tasks', 'wait_results', 'continue_as_new', 'spawn', 'send',
 ]);
-const CALL = /ripresa_v1\s*\.\s*"?([a-z_]+)"?\s*\(/;
+const CALL = /durabo_v1\s*\.\s*"?([a-z_]+)"?\s*\(/;
 
 type Row = Record<string, unknown>;
 

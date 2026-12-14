@@ -14,9 +14,9 @@ test.describe('docs: concepts, waits and child workflows', () => {
       const { worker, printed } = await runBeside(procs, at);
       expect(printed.at(-1)).toBe("['cat-128.png', 'cat-512.png']");
       expect(lines(worker, 'resized to ').sort()).toEqual(['resized to 128', 'resized to 512']);
-      const parent = await db.one<{ id: string; state: string }>("select id, state from ripresa_test.tasks where task = 'publish'");
+      const parent = await db.one<{ id: string; state: string }>("select id, state from durabo_test.tasks where task = 'publish'");
       expect(parent.state).toBe('succeeded');
-      expect((await db.one<{ n: number }>('select count(*)::int as n from ripresa_test.tasks where parent_id = $1', [parent.id])).n).toBe(2);
+      expect((await db.one<{ n: number }>('select count(*)::int as n from durabo_test.tasks where parent_id = $1', [parent.id])).n).toBe(2);
       await worker.kill();
     } finally {
       rmSync(at.dir, { recursive: true, force: true });

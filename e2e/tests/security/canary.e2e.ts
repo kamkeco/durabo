@@ -34,7 +34,7 @@ test('a canary in every payload never reaches a notification, an engine error, a
   const options = { headers: { trace: CANARY }, idempotency_key: `key-${CANARY}`, notify_result: true };
   const ids = [await e.enqueue('q', 'job', value(), options)];
   const many = Array.from({ length: 10 }, (_, i) => ({ queue: 'q', task: 'job', payload: value({ i }), options: { headers: { trace: CANARY }, notify_result: true } }));
-  for (const row of await e.query<{ task_id: string }>('select task_id from ripresa_v1.enqueue_many($1)', [JSON.stringify(many)])) {
+  for (const row of await e.query<{ task_id: string }>('select task_id from durabo_v1.enqueue_many($1)', [JSON.stringify(many)])) {
     ids.push(row.task_id);
   }
   ids.push(await e.enqueue('q', 'job', value(), { delay_ms: 5_000, notify_result: true }));
@@ -56,9 +56,9 @@ test('a canary in every payload never reaches a notification, an engine error, a
   expect(await e.acknowledgeCancel(g)).toBe('cancelled');
   expect(await e.release(h)).toBe('ok');
   expect(await e.cancel(h.task_id)).toBe('cancelled');
-  expect(await e.one('select ripresa_v1.resume($1, $2) as s', [c.task_id, '{"reason": "operator retry"}'])).toEqual({ s: 'resumed' });
-  expect(await e.one('select ripresa_v1.resume($1) as s', [f.task_id])).toEqual({ s: 'resumed' });
-  expect(await e.one('select ripresa_v1.cancel($1, $2) as s', [ids[1], '{"on_behalf_of": "ops"}'])).toBeTruthy();
+  expect(await e.one('select durabo_v1.resume($1, $2) as s', [c.task_id, '{"reason": "operator retry"}'])).toEqual({ s: 'resumed' });
+  expect(await e.one('select durabo_v1.resume($1) as s', [f.task_id])).toEqual({ s: 'resumed' });
+  expect(await e.one('select durabo_v1.cancel($1, $2) as s', [ids[1], '{"on_behalf_of": "ops"}'])).toBeTruthy();
   await e.putQueue('q', { paused: true });
   await e.putQueue('q', { paused: false });
 
@@ -68,12 +68,12 @@ test('a canary in every payload never reaches a notification, an engine error, a
   const refused: PgError[] = [];
   await withRoles(db, ['producer', 'worker', 'observer', 'administrator'], async (roles) => {
     const role = (r: string) => roles[r] ?? '';
-    await e.query('select * from ripresa_v1.configure_grants($1)', [
+    await e.query('select * from durabo_v1.configure_grants($1)', [
       JSON.stringify({ producer: [role('producer')], worker: [role('worker')], observer: [role('observer')], administrator: [role('administrator')] }),
     ]);
     const s = await db.session();
     s.on('notice', (n) => notices.push(JSON.stringify(n)));
-    await s.query("select set_config('ripresa.fake_now', $1, false)", [e.now.toISOString()]);
+    await s.query("select set_config('durabo.fake_now', $1, false)", [e.now.toISOString()]);
     const as = async (r: string, sql: string, params: unknown[]) => {
       await s.query(`set session authorization ${quoteIdent(role(r))}`);
       try {
@@ -90,11 +90,11 @@ test('a canary in every payload never reaches a notification, an engine error, a
     const definition = (extra: Record<string, unknown> = {}) => ({
       every_ms: 60_000, queue: 'q', task: 'job', payload: value(extra), options: { headers: { trace: CANARY } },
     });
-    const put = 'select status from ripresa_v1.put_schedule($1, $2)';
-    const reconcile = 'select name, status from ripresa_v1.reconcile_schedules($1, $2) order by name';
-    const pause = 'select ripresa_v1.pause_schedule($1, $2) as s';
-    const resume = 'select ripresa_v1.resume_schedule($1, $2) as s';
-    const remove = 'select ripresa_v1.delete_schedule($1, $2) as s';
+    const put = 'select status from durabo_v1.put_schedule($1, $2)';
+    const reconcile = 'select name, status from durabo_v1.reconcile_schedules($1, $2) order by name';
+    const pause = 'select durabo_v1.pause_schedule($1, $2) as s';
+    const resume = 'select durabo_v1.resume_schedule($1, $2) as s';
+    const remove = 'select durabo_v1.delete_schedule($1, $2) as s';
     const items = JSON.stringify(['app-a', 'app-b'].map((name) => ({ name, ...definition({ name }) })));
     const ops = '{"on_behalf_of": "ops", "reason": "maintenance window"}';
 
@@ -122,7 +122,7 @@ test('a canary in every payload never reaches a notification, an engine error, a
   await e.tick();
   const again = await e.claim('q', { limit: 20 });
   for (const t of again) expect(await e.complete(t, value())).toBe('ok');
-  await e.query("select * from ripresa_v1.configure_notifications('q', '{\"wake\": false, \"reason\": \"quiet\"}')");
+  await e.query("select * from durabo_v1.configure_notifications('q', '{\"wake\": false, \"reason\": \"quiet\"}')");
 
   // Invalid input that carries the canary: the errors name the field, never the value.
   const deep = { secret: CANARY, deep: JSON.parse(nested(70)) as unknown };
@@ -130,33 +130,33 @@ test('a canary in every payload never reaches a notification, an engine error, a
     await e.enqueue('q', 'job', value());
     return e.claimOne('q');
   });
-  await expectError("select * from ripresa_v1.enqueue('q', 'job', $1)", [JSON.stringify(deep)]);
-  await expectError("select * from ripresa_v1.enqueue('q', 'job', $1)", [`{"secret": "${CANARY}", "n": 18014398509481984}`]);
-  await expectError("select * from ripresa_v1.enqueue('q', 'job', $1)", [JSON.stringify({ secret: CANARY, pad: 'x'.repeat(1_100_000) })]);
-  await expectError("select * from ripresa_v1.enqueue('q', 'job', '{}', $1)", [JSON.stringify({ headers: { trace: [CANARY] } })]);
-  await expectError('select * from ripresa_v1.enqueue_many($1)', [
+  await expectError("select * from durabo_v1.enqueue('q', 'job', $1)", [JSON.stringify(deep)]);
+  await expectError("select * from durabo_v1.enqueue('q', 'job', $1)", [`{"secret": "${CANARY}", "n": 18014398509481984}`]);
+  await expectError("select * from durabo_v1.enqueue('q', 'job', $1)", [JSON.stringify({ secret: CANARY, pad: 'x'.repeat(1_100_000) })]);
+  await expectError("select * from durabo_v1.enqueue('q', 'job', '{}', $1)", [JSON.stringify({ headers: { trace: [CANARY] } })]);
+  await expectError('select * from durabo_v1.enqueue_many($1)', [
     JSON.stringify([{ queue: 'q', task: 'job', payload: value() }, { queue: 'q', task: 'job', payload: deep }]),
   ]);
-  await expectError('select ripresa_v1.complete($1, $2, $3, $4)', [lease.task_id, lease.epoch, lease.lease_token, JSON.stringify(deep)]);
-  await expectError('select * from ripresa_v1.fail($1, $2, $3, $4)', [lease.task_id, lease.epoch, lease.lease_token, JSON.stringify({ message: CANARY })]);
-  await expectError('select * from ripresa_v1.fail($1, $2, $3, $4)', [lease.task_id, lease.epoch, lease.lease_token, JSON.stringify(CANARY)]);
-  await expectError('select * from ripresa_v1.put_checkpoint($1, $2, $3, 0, $4, $5, $6)', [
+  await expectError('select durabo_v1.complete($1, $2, $3, $4)', [lease.task_id, lease.epoch, lease.lease_token, JSON.stringify(deep)]);
+  await expectError('select * from durabo_v1.fail($1, $2, $3, $4)', [lease.task_id, lease.epoch, lease.lease_token, JSON.stringify({ message: CANARY })]);
+  await expectError('select * from durabo_v1.fail($1, $2, $3, $4)', [lease.task_id, lease.epoch, lease.lease_token, JSON.stringify(CANARY)]);
+  await expectError('select * from durabo_v1.put_checkpoint($1, $2, $3, 0, $4, $5, $6)', [
     lease.task_id, lease.epoch, lease.lease_token, 'step', 's', JSON.stringify({ ok: deep }),
   ]);
-  await expectError('select ripresa_v1.quarantine($1, $2, $3, $4)', [lease.task_id, lease.epoch, lease.lease_token, JSON.stringify({ type: CANARY })]);
-  await expectError('select ripresa_v1.cancel($1, $2)', [lease.task_id, JSON.stringify({ reason: { why: CANARY } })]);
-  await expectError('select * from ripresa_v1.hello(1, $1)', [JSON.stringify({ sdk: { name: CANARY } })]);
-  await expectError('select * from ripresa_v1.put_schedule($1, $2)', ['bad', JSON.stringify({ every_ms: 60_000, queue: 'q', task: 'job', payload: deep })]);
-  await expectError('select * from ripresa_v1.reconcile_schedules($1, $2)', [
+  await expectError('select durabo_v1.quarantine($1, $2, $3, $4)', [lease.task_id, lease.epoch, lease.lease_token, JSON.stringify({ type: CANARY })]);
+  await expectError('select durabo_v1.cancel($1, $2)', [lease.task_id, JSON.stringify({ reason: { why: CANARY } })]);
+  await expectError('select * from durabo_v1.hello(1, $1)', [JSON.stringify({ sdk: { name: CANARY } })]);
+  await expectError('select * from durabo_v1.put_schedule($1, $2)', ['bad', JSON.stringify({ every_ms: 60_000, queue: 'q', task: 'job', payload: deep })]);
+  await expectError('select * from durabo_v1.reconcile_schedules($1, $2)', [
     'app',
     JSON.stringify([{ name: 'app-c', every_ms: 60_000, queue: 'q', task: 'job', options: { headers: { trace: [CANARY] } } }]),
   ]);
 
   const notes = await listener.drain(e.client);
-  const audit = await db.query<{ row: string }>('select row_to_json(a)::text as row from ripresa.audit a order by seq');
-  const maintenance = await db.query<{ row: string }>('select row_to_json(m)::text as row from ripresa.maintenance_errors m');
+  const audit = await db.query<{ row: string }>('select row_to_json(a)::text as row from durabo.audit a order by seq');
+  const maintenance = await db.query<{ row: string }>('select row_to_json(m)::text as row from durabo.maintenance_errors m');
   const occurrences = await db.query<{ row: string }>(
-    "select row_to_json(t)::text as row from ripresa_test.tasks t where t.idempotency_key like 'ripresa:schedule:%'",
+    "select row_to_json(t)::text as row from durabo_test.tasks t where t.idempotency_key like 'durabo:schedule:%'",
   );
   console.log(
     `canary workload: ${ids.length + again.length} tasks, ${occurrences.length} occurrences, ${notes.length} notifications, ` +
@@ -183,6 +183,6 @@ test('a canary in every payload never reaches a notification, an engine error, a
   ].filter((text) => text.includes(CANARY) || text.includes(CANARY.slice(7)));
   expect(leaks).toEqual([]);
   // The values themselves were stored: the canary is in the data, just nowhere else.
-  const stored = await db.one<{ n: number }>("select count(*)::int as n from ripresa_test.tasks where payload::text like '%' || $1 || '%'", [CANARY]);
+  const stored = await db.one<{ n: number }>("select count(*)::int as n from durabo_test.tasks where payload::text like '%' || $1 || '%'", [CANARY]);
   expect(stored.n).toBeGreaterThan(10);
 });

@@ -38,21 +38,21 @@ export const tasksFind: CommandSpec<Ctx> = {
   ].join('\n'),
   async run(ctx) {
     const key = ctx.str('key');
-    if (key === undefined) throw usage('`ripresa tasks find` needs --key <key>', 'ripresa tasks find --key <idempotency key> [--queue <queue>]');
+    if (key === undefined) throw usage('`durabo tasks find` needs --key <key>', 'durabo tasks find --key <idempotency key> [--queue <queue>]');
     if (key === '' || Buffer.byteLength(key) > 512) throw usage('--key must be 1 to 512 bytes, as idempotency keys are');
     const queue = ctx.str('queue');
     const after = ctx.cursor('tasks find');
-    if (after !== null && typeof after !== 'string') throw usage('--after is not a cursor from `ripresa tasks find`', 'pass the cursor the previous run printed, unchanged');
+    if (after !== null && typeof after !== 'string') throw usage('--after is not a cursor from `durabo tasks find`', 'pass the cursor the previous run printed, unchanged');
     if (after !== null && queue !== undefined) throw usage('--after goes on probing queues, and --queue names one: give one of them');
     const db = await ctx.db();
     let page: { tasks: Found[]; probed: number; next: string | null };
     try {
-      page = (await db.one<{ page: typeof page }>('select ripresa_v1.find_tasks_by_key($1, $2, $3) as page', [key, queue ?? null, after])).page;
+      page = (await db.one<{ page: typeof page }>('select durabo_v1.find_tasks_by_key($1, $2, $3) as page', [key, queue ?? null, after])).page;
     } catch (err) {
       // 42501, the same for any key (CLI Astra review 3, B5): the lookup is the producer's alone.
       if (err instanceof CliError && err.kind === 'permission') {
         throw new CliError('permission', `tasks find needs a login with the producer role, which ${db.target.role} doesn't have: ${err.message}`,
-          `log in as a role mapped to the producer role (as the engine's owner: select * from ripresa_v1.configure_grants('{"producer": ["${db.target.role}"]}')): ` +
+          `log in as a role mapped to the producer role (as the engine's owner: select * from durabo_v1.configure_grants('{"producer": ["${db.target.role}"]}')): ` +
           'a key is the application\'s, and confirming a guessed one names its task, which only an enqueue already allows; operators look tasks up by id (tasks show) or list them (tasks list)');
       }
       throw err;
@@ -106,7 +106,7 @@ interface TaskPage {
 
 const ADMIN_FLAGS: readonly FlagSpec[] = [
   { name: 'reason', type: 'string', value: '<text>', help: 'why, for the audit log (1 to 1,000 bytes)' },
-  { name: 'on-behalf-of', type: 'string', value: '<who>', help: 'who asked, for the audit log (default: RIPRESA_ON_BEHALF_OF, else the OS user)' },
+  { name: 'on-behalf-of', type: 'string', value: '<who>', help: 'who asked, for the audit log (default: DURABO_ON_BEHALF_OF, else the OS user)' },
 ];
 
 /** The filters of list_tasks' p_filters (CLI slice 6, item 11), shared with the bulk actions. */
@@ -182,7 +182,7 @@ export const tasksList: CommandSpec<Ctx> = {
     if (state !== undefined && !STATES.includes(state)) throw usage(`--state ${JSON.stringify(state)} is not a task state`, `states: ${STATES.join(', ')}`);
     const filters = listFilters(ctx, state);
     const db = await ctx.db();
-    const page = (await db.one<{ page: TaskPage }>('select ripresa_v1.list_tasks($1, $2, $3, $4::jsonb, $5, $6::jsonb) as page', [
+    const page = (await db.one<{ page: TaskPage }>('select durabo_v1.list_tasks($1, $2, $3, $4::jsonb, $5, $6::jsonb) as page', [
       ctx.str('queue') ?? null, state ?? null, ctx.str('task') ?? null, ctx.cursorJson('tasks list'), ctx.int('limit', 1, 1000, 50), JSON.stringify(filters),
     ])).page;
     const next = page.next === null ? null : encodeCursor(page.next);
@@ -203,7 +203,7 @@ export const tasksList: CommandSpec<Ctx> = {
     }
     if (next !== null) {
       if (page.capped) ctx.out(`(this page read ${int(page.scanned)} index entries, its bound, and stopped early)`);
-      ctx.out(`more: ripresa tasks list ${[...givenFlags(ctx, ['queue', 'state', 'task', ...FILTER_FLAGS.map((f) => f.name), 'limit']), `--after ${next}`].join(' ')}`);
+      ctx.out(`more: durabo tasks list ${[...givenFlags(ctx, ['queue', 'state', 'task', ...FILTER_FLAGS.map((f) => f.name), 'limit']), `--after ${next}`].join(' ')}`);
     }
   },
 };
@@ -233,7 +233,7 @@ interface Flow {
 /** What holds a held task and what an operator can do: the lines of `tasks show`'s "held by". */
 export function holdingLimit(id: string, state: string, flow: Flow | null): string[] {
   if (state !== 'held') return [];
-  if (flow === null) return ['a concurrency limit since removed: tick\'s flow job admits it at its next run (`ripresa doctor` checks that tick runs)'];
+  if (flow === null) return ['a concurrency limit since removed: tick\'s flow job admits it at its next run (`durabo doctor` checks that tick runs)'];
   const which = flow.limit === 'key' ? `the limit of concurrency key ${JSON.stringify(flow.key)} in queue ${flow.queue}` : `queue ${flow.queue}'s own limit`;
   const setting = flow.limit === 'key' ? 'max_running_per_key' : 'max_running';
   const n = (c: { count: number; capped: boolean }) => `${int(c.count)}${c.capped ? '+' : ''}`;
@@ -241,7 +241,7 @@ export function holdingLimit(id: string, state: string, flow: Flow | null): stri
     `${which}: at most ${int(flow.max_running)} running, ${n(flow.in_use)} in use, ${n(flow.owed)} owed, ${n(flow.held)} held for it`,
     ...(flow.owed.count > 0 ? [`the limit was lowered: tasks that finish pay back the ${n(flow.owed)} owed slot(s) before any held task starts`] : []),
     ...(flow.keep_slots ? ['suspended tasks keep their slots in it (keep_slots): a sleeping or waiting holder still counts'] : []),
-    `it starts once a slot frees: when a task holding one finishes (\`ripresa tasks list --state running --queue ${flow.queue}\`), or once an administrator raises the limit (\`ripresa queues set ${flow.queue} ${setting}=${flow.max_running + 1}\`); or cancel it: \`ripresa tasks cancel ${id}\``,
+    `it starts once a slot frees: when a task holding one finishes (\`durabo tasks list --state running --queue ${flow.queue}\`), or once an administrator raises the limit (\`durabo queues set ${flow.queue} ${setting}=${flow.max_running + 1}\`); or cancel it: \`durabo tasks cancel ${id}\``,
   ];
 }
 
@@ -309,7 +309,7 @@ export function diverged(id: string, d: Divergence): string[] {
     what,
     'The deployed code doesn\'t replay this task\'s history. Deploy code that does',
     '(ctx.patched around the change, or the old version\'s handler), then',
-    `\`ripresa tasks resume ${id}\`, or cancel it with \`ripresa tasks cancel ${id}\`.`,
+    `\`durabo tasks resume ${id}\`, or cancel it with \`durabo tasks cancel ${id}\`.`,
   ];
 }
 
@@ -325,7 +325,7 @@ export const tasksShow: CommandSpec<Ctx> = {
   async run(ctx) {
     const id = ctx.uuid(0);
     const db = await ctx.db();
-    const { task } = await db.one<{ task: TaskDetail | null }>('select ripresa_v1.task_detail($1) as task', [id]);
+    const { task } = await db.one<{ task: TaskDetail | null }>('select durabo_v1.task_detail($1) as task', [id]);
     if (task === null) throw new CliError('not_found', `no task ${id}`, 'check the id; retention deletes finished tasks after their queue\'s retention period');
     // The audit entries come in the audit's order (contract, "Roles, privileges and audit (E20)"):
     // `at` is a statement's start, which orders neither one statement's actions nor a statement
@@ -350,19 +350,19 @@ export const tasksShow: CommandSpec<Ctx> = {
     if (task.concurrency_key !== null) lines.push(['concurrency key', task.concurrency_key]);
     holdingLimit(task.task_id, task.state, task.flow).forEach((line, i) => lines.push([i === 0 ? 'held by' : '', line]));
     if (task.worker_id !== null) {
-      lines.push(['worker', `${task.worker_id}, lease until ${time(task.lease_expires_at)}${task.lease_expired ? ' (expired: its worker stopped renewing it; tick takes the task back, and `ripresa doctor` says whether tick runs)' : ''}`]);
+      lines.push(['worker', `${task.worker_id}, lease until ${time(task.lease_expires_at)}${task.lease_expired ? ' (expired: its worker stopped renewing it; tick takes the task back, and `durabo doctor` says whether tick runs)' : ''}`]);
     }
     if (task.queue_paused && !['succeeded', 'failed', 'cancelled'].includes(task.state)) {
-      lines.push(['queue', `${task.queue} is paused: nothing in it is claimed until an administrator resumes it (\`ripresa queues resume ${task.queue}\`), or \`ripresa tasks cancel ${task.task_id}\``]);
+      lines.push(['queue', `${task.queue} is paused: nothing in it is claimed until an administrator resumes it (\`durabo queues resume ${task.queue}\`), or \`durabo tasks cancel ${task.task_id}\``]);
     }
-    if (task.sleep !== null) lines.push(['sleeping', `until ${time(task.sleep.wake_at)} (${task.sleep.name}): it runs again then, or \`ripresa tasks cancel ${task.task_id}\` ends it`]);
+    if (task.sleep !== null) lines.push(['sleeping', `until ${time(task.sleep.wake_at)} (${task.sleep.name}): it runs again then, or \`durabo tasks cancel ${task.task_id}\` ends it`]);
     if (task.start_deadline_at !== null || task.total_deadline_at !== null) lines.push(['deadlines', `start ${time(task.start_deadline_at)}, total ${time(task.total_deadline_at)}`]);
     if (task.wait !== null) {
       const w = task.wait;
       const what = w.kind === 'receive' ? `a message on ${w.topic ?? '?'}` : `${w.mode === 'first' ? 'the first' : 'all'} of ${w.children ?? '?'} children`;
       lines.push(['waiting', `for ${what} (${w.name}) since ${time(w.since)}${w.deadline_at ? `, until ${time(w.deadline_at)}` : ''}`]);
       if (w.child_ids !== null && w.child_ids.length > 0) {
-        lines.push(['children', `${w.child_ids.join(', ')}${(w.children ?? 0) > w.child_ids.length ? `, and ${int((w.children ?? 0) - w.child_ids.length)} more` : ''} (\`ripresa tasks show <id>\`; a child cancelled or finished counts as done)`]);
+        lines.push(['children', `${w.child_ids.join(', ')}${(w.children ?? 0) > w.child_ids.length ? `, and ${int((w.children ?? 0) - w.child_ids.length)} more` : ''} (\`durabo tasks show <id>\`; a child cancelled or finished counts as done)`]);
       }
     }
     if (task.parent_id !== null) lines.push(['parent', `${task.parent_id} (root ${task.root_id ?? '-'})`]);
@@ -413,7 +413,7 @@ const BULK_FLAGS: readonly FlagSpec[] = [
 ];
 
 const BULK_DETAILS = [
-  `Without a task id, the filters of \`ripresa tasks list\` select the tasks: it lists them as tasks list does, up to ${int(BULK_TASKS)} tasks`,
+  `Without a task id, the filters of \`durabo tasks list\` select the tasks: it lists them as tasks list does, up to ${int(BULK_TASKS)} tasks`,
   `(and ${BULK_PAGES} pages) a run, then calls the engine once per task, each call audited with --on-behalf-of and --reason, and`,
   'prints the cursor to go on from. --dry-run lists them and acts on none; more than one task needs --yes (exit 2 otherwise,',
   'before anything is done). Exit 0 once each was called (each task\'s outcome is shown), 6 when none matches.',
@@ -422,7 +422,7 @@ const BULK_DETAILS = [
 /** A task id names the task alone: the filters select tasks only without one. */
 function noFilters(ctx: Ctx, action: string): void {
   const given = [...SELECT, 'after', 'dry-run', 'yes'].filter((f) => ctx.invocation.flags.has(f));
-  if (given.length > 0) throw usage(`\`ripresa tasks ${action} <task-id>\` acts on that task alone, so --${given[0]} has nothing to select`, `drop the task id to act on the tasks the filters select: ripresa tasks ${action} --state ... --yes`);
+  if (given.length > 0) throw usage(`\`durabo tasks ${action} <task-id>\` acts on that task alone, so --${given[0]} has nothing to select`, `drop the task id to act on the tasks the filters select: durabo tasks ${action} --state ... --yes`);
 }
 
 /**
@@ -433,7 +433,7 @@ function noFilters(ctx: Ctx, action: string): void {
  */
 async function bulk(ctx: Ctx, action: 'cancel' | 'resume'): Promise<number> {
   if (!SELECT.some((f) => ctx.invocation.flags.has(f))) {
-    throw usage(`\`ripresa tasks ${action}\` needs a task id, or filters to select tasks (--queue, --state, --task, --parent, ...)`, `ripresa tasks ${action} <task-id>, or ripresa tasks ${action} --state <state> [filters] --dry-run`);
+    throw usage(`\`durabo tasks ${action}\` needs a task id, or filters to select tasks (--queue, --state, --task, --parent, ...)`, `durabo tasks ${action} <task-id>, or durabo tasks ${action} --state <state> [filters] --dry-run`);
   }
   const state = ctx.str('state');
   if (state !== undefined && !STATES.includes(state)) throw usage(`--state ${JSON.stringify(state)} is not a task state`, `states: ${STATES.join(', ')}`);
@@ -443,7 +443,7 @@ async function bulk(ctx: Ctx, action: 'cancel' | 'resume'): Promise<number> {
   let after: string | null = ctx.cursorJson(`tasks ${action}`);
   let next: unknown = null;
   for (let page = 0; page < BULK_PAGES && tasks.length < BULK_TASKS; page++) {
-    const p = (await db.one<{ page: TaskPage }>('select ripresa_v1.list_tasks($1, $2, $3, $4::jsonb, $5, $6::jsonb) as page', [
+    const p = (await db.one<{ page: TaskPage }>('select durabo_v1.list_tasks($1, $2, $3, $4::jsonb, $5, $6::jsonb) as page', [
       ctx.str('queue') ?? null, state ?? null, ctx.str('task') ?? null, after, BULK_TASKS - tasks.length, filters,
     ])).page;
     tasks.push(...p.tasks);
@@ -452,18 +452,18 @@ async function bulk(ctx: Ctx, action: 'cancel' | 'resume'): Promise<number> {
     after = JSON.stringify(next);
   }
   const cursor = next === null ? null : encodeCursor(next);
-  const more = cursor === null ? null : `ripresa tasks ${action} ${[...givenFlags(ctx, [...SELECT, 'reason', 'on-behalf-of']), ...(ctx.bool('dry-run') ? ['--dry-run'] : []), ...(ctx.bool('yes') ? ['--yes'] : []), `--after ${cursor}`].join(' ')}`;
-  if (tasks.length === 0 && cursor === null) throw new CliError('not_found', 'no tasks match', 'check the filters with `ripresa tasks list`, which takes the same ones');
+  const more = cursor === null ? null : `durabo tasks ${action} ${[...givenFlags(ctx, [...SELECT, 'reason', 'on-behalf-of']), ...(ctx.bool('dry-run') ? ['--dry-run'] : []), ...(ctx.bool('yes') ? ['--yes'] : []), `--after ${cursor}`].join(' ')}`;
+  if (tasks.length === 0 && cursor === null) throw new CliError('not_found', 'no tasks match', 'check the filters with `durabo tasks list`, which takes the same ones');
   const dryRun = ctx.bool('dry-run');
   if (!dryRun && !ctx.bool('yes') && (tasks.length > 1 || (tasks.length === 1 && cursor !== null))) {
-    throw usage(`${int(tasks.length)}${cursor === null ? '' : '+'} tasks match, and \`ripresa tasks ${action}\` acts on more than one only with --yes: nothing was done`,
+    throw usage(`${int(tasks.length)}${cursor === null ? '' : '+'} tasks match, and \`durabo tasks ${action}\` acts on more than one only with --yes: nothing was done`,
       `list them with --dry-run, then run it again with --yes (each call is audited${ctx.str('reason') === undefined ? '; --reason says why' : ''})`);
   }
   const outcomes: Array<{ task_id: string; state: string; status: string }> = [];
   if (!dryRun) {
     const options = JSON.stringify(ctx.adminOptions());
     for (const t of tasks) {
-      const { status } = await db.one<{ status: string }>(`select ripresa_v1.${action}($1, $2::jsonb) as status`, [t.task_id, options]);
+      const { status } = await db.one<{ status: string }>(`select durabo_v1.${action}($1, $2::jsonb) as status`, [t.task_id, options]);
       outcomes.push({ task_id: t.task_id, state: t.state, status });
     }
   }
@@ -504,7 +504,7 @@ export const tasksCancel: CommandSpec<Ctx> = {
     noFilters(ctx, 'cancel');
     const id = ctx.uuid(0);
     const db = await ctx.db();
-    const { status } = await db.one<{ status: string }>('select ripresa_v1.cancel($1, $2::jsonb) as status', [id, JSON.stringify(ctx.adminOptions())]);
+    const { status } = await db.one<{ status: string }>('select durabo_v1.cancel($1, $2::jsonb) as status', [id, JSON.stringify(ctx.adminOptions())]);
     return report(ctx, id, status, CANCEL);
   },
 };
@@ -528,21 +528,21 @@ export const tasksResume: CommandSpec<Ctx> = {
     noFilters(ctx, 'resume');
     const id = ctx.uuid(0);
     const db = await ctx.db();
-    const { status } = await db.one<{ status: string }>('select ripresa_v1.resume($1, $2::jsonb) as status', [id, JSON.stringify(ctx.adminOptions())]);
+    const { status } = await db.one<{ status: string }>('select durabo_v1.resume($1, $2::jsonb) as status', [id, JSON.stringify(ctx.adminOptions())]);
     if (status === 'resumed') {
       // E11: resuming a task of a drained version is allowed (it creates no task), but only a worker of
       // that version can run it, and its drain reports draining again until it is gone.
       const key = await db.one<{ queue: string | null; task: string | null; version: number | null }>(
-        "select d ->> 'queue' as queue, d ->> 'task' as task, (d ->> 'version')::int as version from ripresa_v1.task_detail($1) as d", [id]);
+        "select d ->> 'queue' as queue, d ->> 'task' as task, (d ->> 'version')::int as version from durabo_v1.task_detail($1) as d", [id]);
       if (key.queue !== null && key.task !== null && key.version !== null) {
         const drain = await drainOf(db, key.queue, key.task, key.version);
         if (drain !== null) {
-          warn(`task ${id} is of version ${key.version} of ${key.task} in queue ${key.queue}, which is ${drain.state} (since ${drain.since}): it runs only on a worker that still registers that version, and the drain reports draining until it is gone (\`ripresa versions status ${key.queue} ${key.task} ${key.version}\`)`);
+          warn(`task ${id} is of version ${key.version} of ${key.task} in queue ${key.queue}, which is ${drain.state} (since ${drain.since}): it runs only on a worker that still registers that version, and the drain reports draining until it is gone (\`durabo versions status ${key.queue} ${key.task} ${key.version}\`)`);
         }
       }
     }
     if (status !== 'not_resumable') return report(ctx, id, status, RESUME);
-    const { state } = await db.one<{ state: string | null }>("select ripresa_v1.task_detail($1) ->> 'state' as state", [id]);
+    const { state } = await db.one<{ state: string | null }>("select durabo_v1.task_detail($1) ->> 'state' as state", [id]);
     return report(ctx, id, status, { not_resumable: { message: `not resumable: it is ${state ?? 'gone'}; only quarantined, failed and cancelled tasks resume`, exit: EXIT.refused } }, { state });
   },
 };
@@ -565,15 +565,15 @@ export const tasksRerun: CommandSpec<Ctx> = {
   async run(ctx) {
     const id = ctx.uuid(0);
     const db = await ctx.db();
-    const row = await db.one<{ status: string; task_id: string | null }>('select status, task_id from ripresa_v1.rerun($1, $2::jsonb)', [id, JSON.stringify(ctx.adminOptions())]);
+    const row = await db.one<{ status: string; task_id: string | null }>('select status, task_id from durabo_v1.rerun($1, $2::jsonb)', [id, JSON.stringify(ctx.adminOptions())]);
     if (row.status === 'rerun') {
       if (ctx.json) ctx.emit({ task_id: id, status: row.status, new_task_id: row.task_id });
-      else ctx.out(`task ${id}: rerun as task ${row.task_id} (ripresa tasks show ${row.task_id})`);
+      else ctx.out(`task ${id}: rerun as task ${row.task_id} (durabo tasks show ${row.task_id})`);
       return EXIT.ok;
     }
     if (row.status !== 'not_finished') return report(ctx, id, row.status, {});
-    const { state } = await db.one<{ state: string | null }>("select ripresa_v1.task_detail($1) ->> 'state' as state", [id]);
-    const resume = state === 'quarantined' ? ' (`ripresa tasks resume` resumes a quarantined one)' : '';
+    const { state } = await db.one<{ state: string | null }>("select durabo_v1.task_detail($1) ->> 'state' as state", [id]);
+    const resume = state === 'quarantined' ? ' (`durabo tasks resume` resumes a quarantined one)' : '';
     return report(ctx, id, row.status, { not_finished: { message: `not finished: it is ${state ?? 'gone'}; only succeeded, failed and cancelled tasks rerun${resume}`, exit: EXIT.refused } }, { state });
   },
 };

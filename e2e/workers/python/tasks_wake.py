@@ -8,7 +8,7 @@ import asyncio
 import time
 from typing import Any
 
-from ripresa import Context
+from durabo import Context
 
 from tasks import app, fx
 

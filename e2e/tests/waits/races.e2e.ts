@@ -27,7 +27,7 @@ async function enqueueMany(e: Engine, task: string, n: number): Promise<string[]
   const ids: string[] = [];
   for (let i = 0; i < n; i += 500) {
     const items = Array.from({ length: Math.min(500, n - i) }, (_, k) => ({ queue: 'q', task, payload: { i: i + k } }));
-    const rows = await e.query<{ task_id: string }>('select task_id from ripresa_v1.enqueue_many($1) order by idx', [
+    const rows = await e.query<{ task_id: string }>('select task_id from durabo_v1.enqueue_many($1) order by idx', [
       JSON.stringify(items),
     ]);
     ids.push(...rows.map((r) => r.task_id));
@@ -38,17 +38,17 @@ async function enqueueMany(e: Engine, task: string, n: number): Promise<string[]
 /** Every task succeeded with its own message as its result, and no message is left over. */
 async function expectEachGotItsOwn(db: TestDb, ids: string[]): Promise<void> {
   const rows = await db.query<{ state: string; n: number }>(
-    'select state, count(*)::int as n from ripresa_test.tasks where id = any($1::uuid[]) group by state',
+    'select state, count(*)::int as n from durabo_test.tasks where id = any($1::uuid[]) group by state',
     [ids],
   );
   expect(rows).toEqual([{ state: 'succeeded', n: ids.length }]);
-  const wrong = await db.query('select id, result from ripresa_test.tasks where id = any($1::uuid[]) and result is distinct from jsonb_build_object($2::text, id)', [
+  const wrong = await db.query('select id, result from durabo_test.tasks where id = any($1::uuid[]) and result is distinct from jsonb_build_object($2::text, id)', [
     ids,
     'v',
   ]);
   expect(wrong).toEqual([]);
-  expect(await db.query('select task_id from ripresa_test.messages')).toEqual([]);
-  expect(await db.query('select task_id from ripresa.waits')).toEqual([]);
+  expect(await db.query('select task_id from durabo_test.messages')).toEqual([]);
+  expect(await db.query('select task_id from durabo.waits')).toEqual([]);
 }
 
 test.describe('no lost wake-ups', () => {
@@ -99,7 +99,7 @@ test.describe('no lost wake-ups', () => {
     );
     await sendAll(middle, true);
     await expect
-      .poll(async () => (await db.one<{ n: number }>('select count(*)::int as n from ripresa.waits where task_id = any($1::uuid[])', [late])).n, {
+      .poll(async () => (await db.one<{ n: number }>('select count(*)::int as n from durabo.waits where task_id = any($1::uuid[])', [late])).n, {
         timeout: 60_000,
       })
       .toBe(late.length);

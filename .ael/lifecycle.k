@@ -167,11 +167,11 @@ ael.State(ref.component("engine"), "task") {
 
 impl.Bind(ref.component("engine").state("task")) {
     code = [
-        impl.file("sql/ripresa/050_tables.sql")
-        impl.file("sql/ripresa/060_constraints.sql")
-        impl.file("sql/ripresa/100_queues.sql")
-        impl.file("sql/ripresa/110_enqueue.sql")
-        impl.file("sql/ripresa/950_admin.sql")
+        impl.file("sql/durabo/050_tables.sql")
+        impl.file("sql/durabo/060_constraints.sql")
+        impl.file("sql/durabo/100_queues.sql")
+        impl.file("sql/durabo/110_enqueue.sql")
+        impl.file("sql/durabo/950_admin.sql")
     ]
 }
 
@@ -217,10 +217,10 @@ ael.State(ref.component("engine"), "attempt") {
 
 impl.Bind(ref.component("engine").state("attempt")) {
     code = [
-        impl.file("sql/ripresa/050_tables.sql")
-        impl.file("sql/ripresa/055_attempt_responses.sql")
-        impl.file("sql/ripresa/300_leases.sql")
-        impl.file("sql/ripresa/410_tick_running.sql")
+        impl.file("sql/durabo/050_tables.sql")
+        impl.file("sql/durabo/055_attempt_responses.sql")
+        impl.file("sql/durabo/300_leases.sql")
+        impl.file("sql/durabo/410_tick_running.sql")
     ]
 }
 
@@ -235,9 +235,9 @@ ael.State(ref.component("engine"), "lease") {
 
 impl.Bind(ref.component("engine").state("lease")) {
     code = [
-        impl.file("sql/ripresa/050_tables.sql")
-        impl.file("sql/ripresa/200_claim.sql")
-        impl.file("sql/ripresa/300_leases.sql")
+        impl.file("sql/durabo/050_tables.sql")
+        impl.file("sql/durabo/200_claim.sql")
+        impl.file("sql/durabo/300_leases.sql")
     ]
 }
 
@@ -251,7 +251,7 @@ ael.State(ref.component("engine"), "records") {
 }
 
 impl.Bind(ref.component("engine").state("records")) {
-    code = [impl.file("sql/ripresa/050_tables.sql"), impl.file("sql/ripresa/310_checkpoints.sql")]
+    code = [impl.file("sql/durabo/050_tables.sql"), impl.file("sql/durabo/310_checkpoints.sql")]
 }
 
 ael.Operation(ref.component("engine"), "enqueue") {
@@ -273,7 +273,7 @@ ael.Operation(ref.component("engine"), "enqueue") {
 }
 
 impl.Bind(ref.component("engine").operation("enqueue")) {
-    code = [impl.file("sql/ripresa/100_queues.sql"), impl.file("sql/ripresa/110_enqueue.sql")]
+    code = [impl.file("sql/durabo/100_queues.sql"), impl.file("sql/durabo/110_enqueue.sql")]
     verified_by = [
         impl.file("e2e/tests/engine/lifecycle.e2e.ts")
         impl.file("e2e/tests/flow/admission.e2e.ts")
@@ -301,7 +301,7 @@ ael.Operation(ref.component("engine"), "claim") {
 }
 
 impl.Bind(ref.component("engine").operation("claim")) {
-    code = [impl.file("sql/ripresa/050_tables.sql"), impl.file("sql/ripresa/200_claim.sql")]
+    code = [impl.file("sql/durabo/050_tables.sql"), impl.file("sql/durabo/200_claim.sql")]
     verified_by = [
         impl.file("e2e/tests/claims/backlogs-unserved.e2e.ts")
         impl.file("e2e/tests/claims/backlogs-history.e2e.ts")
@@ -326,7 +326,7 @@ ael.Operation(ref.component("engine"), "renew") {
 }
 
 impl.Bind(ref.component("engine").operation("renew")) {
-    code = [impl.file("sql/ripresa/300_leases.sql"), impl.file("sql/ripresa/005_clock.sql")]
+    code = [impl.file("sql/durabo/300_leases.sql"), impl.file("sql/durabo/005_clock.sql")]
     verified_by = [impl.file("e2e/tests/engine/hot.e2e.ts"), impl.file("e2e/tests/engine/fence-clock.e2e.ts")]
 }
 
@@ -351,7 +351,7 @@ ael.Operation(ref.component("engine"), "checkpoint") {
 }
 
 impl.Bind(ref.component("engine").operation("checkpoint")) {
-    code = [impl.file("sql/ripresa/310_checkpoints.sql")]
+    code = [impl.file("sql/durabo/310_checkpoints.sql")]
     verified_by = [impl.file("e2e/tests/engine/checkpoints.e2e.ts"), impl.file("e2e/tests/sdk-python/sleep.e2e.ts")]
 }
 
@@ -375,7 +375,7 @@ ael.Operation(ref.component("engine"), "finish") {
 }
 
 impl.Bind(ref.component("engine").operation("finish")) {
-    code = [impl.file("sql/ripresa/300_leases.sql"), impl.file("sql/ripresa/055_attempt_responses.sql")]
+    code = [impl.file("sql/durabo/300_leases.sql"), impl.file("sql/durabo/055_attempt_responses.sql")]
     verified_by = [impl.file("e2e/tests/engine/replies.e2e.ts"), impl.file("e2e/tests/engine/retries.e2e.ts")]
 }
 
@@ -393,7 +393,7 @@ ael.Operation(ref.component("engine"), "control") {
 }
 
 impl.Bind(ref.component("engine").operation("control")) {
-    code = [impl.file("sql/ripresa/950_admin.sql"), impl.file("sql/ripresa/410_tick_running.sql")]
+    code = [impl.file("sql/durabo/950_admin.sql"), impl.file("sql/durabo/410_tick_running.sql")]
     verified_by = [
         impl.file("e2e/tests/engine/admin.e2e.ts")
         impl.file("e2e/tests/engine/runs.e2e.ts")

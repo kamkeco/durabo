@@ -35,7 +35,7 @@ test.describe('python sdk: error reports', () => {
     const row = await taskRow(db, id);
     expect(row).toMatchObject({ failures: 1, epoch: '1', error: { type: 'NonRetryable' } });
     expect(row.error?.message).toMatch(/^(😀)+…$/u);
-    const { bytes } = await db.one<{ bytes: number }>('select octet_length(error::text) as bytes from ripresa_test.tasks where id = $1', [id]);
+    const { bytes } = await db.one<{ bytes: number }>('select octet_length(error::text) as bytes from durabo_test.tasks where id = $1', [id]);
     expect(bytes).toBeGreaterThan(60_000);
     expect(bytes).toBeLessThanOrEqual(65_536);
     expect(await fxSummary(fx, id)).toEqual({ 'bad_error/done@1': 1 });

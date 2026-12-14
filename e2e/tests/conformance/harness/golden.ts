@@ -1,5 +1,5 @@
 // Golden files: conformance/goldens/<scenario id>.json, one per scenario, shared by every runner.
-// They are written only with RIPRESA_CONFORMANCE_UPDATE=1, only from the reference runner, and
+// They are written only with DURABO_CONFORMANCE_UPDATE=1, only from the reference runner, and
 // only when the run met the scenario's own expectations; a reviewer reads the diff (one line per
 // transition, attempt, checkpoint, effect or call) before it is committed.
 
@@ -9,7 +9,7 @@ import { dirname, join } from 'node:path';
 import { formatGolden, type JsonObject, parseJson } from './json.ts';
 import { CONFORMANCE } from './scenario.ts';
 
-export const UPDATE = process.env.RIPRESA_CONFORMANCE_UPDATE === '1';
+export const UPDATE = process.env.DURABO_CONFORMANCE_UPDATE === '1';
 
 export function goldenPath(id: string): string {
   return join(CONFORMANCE, 'goldens', `${id}.json`);
@@ -52,7 +52,7 @@ export function compareGolden(id: string, actual: JsonObject, options: { update:
     return [];
   }
   if (!existsSync(path)) {
-    return [`no golden conformance/goldens/${id}.json: generate it with RIPRESA_CONFORMANCE_UPDATE=1 scripts/e2e.sh --grep "${id}" and review it. This run:\n${text}`];
+    return [`no golden conformance/goldens/${id}.json: generate it with DURABO_CONFORMANCE_UPDATE=1 scripts/e2e.sh --grep "${id}" and review it. This run:\n${text}`];
   }
   const expected = `${formatGolden(parseJson(readFileSync(path, 'utf8'), path) as JsonObject)}\n`;
   if (expected === text) return [];

@@ -1,6 +1,6 @@
 // The Absurd migration guide (site/docs/guides/from-absurd.md): Absurd's Python quickstart, moved to
-// Ripresa, runs end to end as the page has it. Its three files are written as the page has them and
-// run on the SDK's own virtualenv against the test database, with RIPRESA_DSN, as the page's
+// Durabo, runs end to end as the page has it. Its three files are written as the page has them and
+// run on the SDK's own virtualenv against the test database, with DURABO_DSN, as the page's
 // programs read it. The first attempt records the user and fails on purpose; the retry, a second
 // later on the real clock, replays the record and sends the email; while the task waits for the
 // activation, its worker is SIGKILLed; the activation is sent with no worker running; a second worker
@@ -24,11 +24,11 @@ function writeSample(dir: string, sample: Sample): string {
   return name;
 }
 
-/** Runs one of the page's programs on the SDK's virtualenv, with only the page's own setting: RIPRESA_DSN. */
+/** Runs one of the page's programs on the SDK's virtualenv, with only the page's own setting: DURABO_DSN. */
 function program(procs: Processes, dir: string, name: string, file: string, args: string[], dsn: string) {
   return procs.spawn(name, ['uv', 'run', '--project', join(REPO_ROOT, 'sdk', 'python'), '--frozen', '--quiet', 'python', file, ...args], {
     cwd: dir,
-    env: { RIPRESA_DSN: dsn, PGOPTIONS: undefined, VIRTUAL_ENV: undefined, UV_PROJECT_ENVIRONMENT: undefined, PYTHONPATH: undefined, PYTHONDONTWRITEBYTECODE: '1' },
+    env: { DURABO_DSN: dsn, PGOPTIONS: undefined, VIRTUAL_ENV: undefined, UV_PROJECT_ENVIRONMENT: undefined, PYTHONPATH: undefined, PYTHONDONTWRITEBYTECODE: '1' },
   });
 }
 
@@ -39,7 +39,7 @@ function count(text: string, pattern: RegExp): number {
 test.describe('docs: moving from Absurd', () => {
   test("Absurd's quickstart, moved: retried once, its worker SIGKILLed while it waits, activated with no worker, finished by another worker with each step once", { timeout: 240_000 }, async ({ db, procs }) => {
     const page = docPage('guides/from-absurd.md');
-    const dir = mkdtempSync(join(tmpdir(), 'ripresa-from-absurd-'));
+    const dir = mkdtempSync(join(tmpdir(), 'durabo-from-absurd-'));
     try {
       const worker = writeSample(dir, page.sample('worker'));
       const client = writeSample(dir, page.sample('client'));
@@ -48,7 +48,7 @@ test.describe('docs: moving from Absurd', () => {
 
       const first = await program(procs, dir, 'absurd-worker-1', worker, [], db.url);
       await first.waitForLine(/^worker listening on queue default$/, { timeoutMs: 120_000 });
-      await first.waitForLine(/ripresa\.worker: worker \S+ started/, { timeoutMs: 120_000 });
+      await first.waitForLine(/durabo\.worker: worker \S+ started/, { timeoutMs: 120_000 });
 
       const waiting = await program(procs, dir, 'absurd-client', client, ['alice', 'alice@example.com', '--await'], db.url);
       const spawned = await waiting.waitForLine(/^spawned: ([0-9a-f-]{36})$/, { timeoutMs: 60_000 });
@@ -58,12 +58,12 @@ test.describe('docs: moving from Absurd', () => {
       // The first attempt records the user and fails; the retry sends the email, then the task waits
       // for the activation, held by no worker.
       await first.waitForLine(new RegExp(`^\\[${taskId}\\] sending activation email to alice@example\\.com$`), { timeoutMs: 60_000 });
-      await expect.poll(async () => (await db.one<{ state: string }>('select state from ripresa_v1.task($1)', [taskId])).state, { timeout: 30_000 }).toBe('waiting');
+      await expect.poll(async () => (await db.one<{ state: string }>('select state from durabo_v1.task($1)', [taskId])).state, { timeout: 30_000 }).toBe('waiting');
       const before = first.output('out');
       expect(count(before, /creating user record for alice$/)).toBe(1);
       expect(count(before, /simulating a temporary email provider outage$/)).toBe(1);
       expect(count(before, /sending activation email to alice@example\.com$/)).toBe(1);
-      expect((await db.one<{ failures: number }>('select failures from ripresa_v1.task($1)', [taskId])).failures).toBe(1);
+      expect((await db.one<{ failures: number }>('select failures from durabo_v1.task($1)', [taskId])).failures).toBe(1);
 
       // SIGKILL, no cleanup.
       await first.kill();
@@ -73,7 +73,7 @@ test.describe('docs: moving from Absurd', () => {
       const exit = await sent.waitForExit({ timeoutMs: 60_000 });
       expect(exit.code, sent.output()).toBe(0);
       expect(sent.output('out').trim()).toBe('user-activated for alice: delivered');
-      await expect.poll(async () => (await db.one<{ state: string }>('select state from ripresa_v1.task($1)', [taskId])).state, { timeout: 30_000 }).toBe('ready');
+      await expect.poll(async () => (await db.one<{ state: string }>('select state from durabo_v1.task($1)', [taskId])).state, { timeout: 30_000 }).toBe('ready');
 
       // Another worker takes it over: every step replays from its checkpoint.
       const second = await program(procs, dir, 'absurd-worker-2', worker, [], db.url);
@@ -85,7 +85,7 @@ test.describe('docs: moving from Absurd', () => {
       for (const part of ["'user_id': 'alice'", "'email': 'alice@example.com'", "'status': 'active'", "'sent': True", "'provider': 'demo-mail'", "'to': 'alice@example.com'", "'activated_at': '"]) expect(final).toContain(part);
 
       const task = await db.one<{ state: string; result: { status: string; activated_at: string; email: string }; failures: number; losses: number }>(
-        'select state, result, failures, losses from ripresa_v1.task($1)',
+        'select state, result, failures, losses from durabo_v1.task($1)',
         [taskId],
       );
       expect(task.state).toBe('succeeded');

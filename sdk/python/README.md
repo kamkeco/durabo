@@ -1,28 +1,28 @@
-# ripresa (Python SDK)
+# durabo (Python SDK)
 
-Durable execution on plain PostgreSQL: producers and workers for the Ripresa engine, in plain
-Python on psycopg 3. Async first, with a synchronous facade. CPython 3.11 or later: Ripresa 1.0
+Durable execution on plain PostgreSQL: producers and workers for the Durabo engine, in plain
+Python on psycopg 3. Async first, with a synchronous facade. CPython 3.11 or later: Durabo 1.0
 supports the versions still supported upstream at its release (3.10's support ended in October
 2026). CI requires the SDK tests to pass on every CPython version from 3.11 through 3.15.
 The engine contract is
 [`docs/design/core-contract.md`](../../docs/design/core-contract.md); the plan is
 [E12](../../epics/E12-python-sdk.md).
 
-Stable for 1.x ([versioning](../../docs/versioning.md), release gate 2): every name `ripresa`,
-`ripresa.encryption`, `ripresa.testing`, `ripresa.adapters.*` and the pytest plugin export, their
-signatures and the behaviour this page documents, with `python -m ripresa`'s commands and flags, as
+Stable for 1.x ([versioning](../../docs/versioning.md), release gate 2): every name `durabo`,
+`durabo.encryption`, `durabo.testing`, `durabo.adapters.*` and the pytest plugin export, their
+signatures and the behaviour this page documents, with `python -m durabo`'s commands and flags, as
 [docs/stable/python.md](../../docs/stable/python.md) lists them. Names and modules starting with
 `_` are internal, and so are the few members whose docstring starts "Internal" (the SDK's own,
-called across its modules). Experimental: `ripresa.testing`'s fault points (`arm` and the rest of the fault
+called across its modules). Experimental: `durabo.testing`'s fault points (`arm` and the rest of the fault
 injection), which name points inside the SDK's own steps.
 
 ```python {data-test="overview"}
 import asyncio
 from dataclasses import dataclass
 
-import ripresa
+import durabo
 
-app = ripresa.App("postgresql://user:pass@host/db")  # or RIPRESA_DSN
+app = durabo.App("postgresql://user:pass@host/db")  # or DURABO_DSN
 
 
 @dataclass
@@ -32,7 +32,7 @@ class Order:
 
 
 @app.task("charge", queue="orders", max_attempts=5)
-async def charge(ctx: ripresa.Context, order: Order) -> int:
+async def charge(ctx: durabo.Context, order: Order) -> int:
     key = ctx.idempotency_key("charge")  # stable across retries
     charged = await ctx.step("charge", lambda: call_payment_api(order, key))
     await ctx.sleep(60)  # durable: the worker lets go of the task
@@ -50,7 +50,7 @@ async def main() -> None:
 # In a worker process:  asyncio.run(app.worker(concurrency=16).run())
 ```
 
-Synchronous handlers take a `ripresa.SyncContext` and run in the worker's thread pool; the
+Synchronous handlers take a `durabo.SyncContext` and run in the worker's thread pool; the
 producer API has a synchronous facade: `charge.sync.enqueue(...)`, `app.sync.result(...)`, on a
 pool of its own, which `with app.sync:` closes on the way out:
 
@@ -65,10 +65,10 @@ interpreter exit.
 
 ## Migrations
 
-`await app.migrate()` (or `app.sync.migrate()`, or `python -m ripresa migrate [DSN]` from the
+`await app.migrate()` (or `app.sync.migrate()`, or `python -m durabo migrate [DSN]` from the
 command line) runs the migration loop of the core contract's "Upgrades and history (E17)" as the
-owner of Ripresa's schemas: the engine plans and records every step, and the SDK runs what it hands
-out. A database without Ripresa gets the install first, in one transaction under a lock, so of two
+owner of Durabo's schemas: the engine plans and records every step, and the SDK runs what it hands
+out. A database without Durabo gets the install first, in one transaction under a lock, so of two
 `migrate()` calls racing on an empty database one installs and the other only runs the loop. The
 bundle (`sql/migrations/bundle.json`)
 and the install files ship inside the package, byte for byte. It returns a `MigrateResult`:
@@ -97,7 +97,7 @@ the engine's answer) and `schema_version`.
   tried again after a back-off, up to 20 in a row. Anything else raises `MigrationError`, naming
   the call or the step, its SQLSTATE and message; the next run resumes where this one stopped.
 - The engine's refusals each add their own fix after its message: a step's report refused (`42501`)
-  for an object in Ripresa's schemas another role owns (give it to the owner, and keep steps from
+  for an object in Durabo's schemas another role owns (give it to the owner, and keep steps from
   giving objects away) or for a step that changed role memberships (the operator's: a release
   reaches roles through the role map); `track_counts` off at `migrate_begin` (turn it on for the
   session) or turned off by a step (`55000`: take that out of the statement); a nontx `REINDEX ...
@@ -175,11 +175,11 @@ the engine's answer) and `schema_version`.
   `ctx.sleep` and `ctx.race` check their arguments, take the number and return a coroutine, which
   runs the call when awaited or scheduled (`asyncio.gather`, `create_task`, `TaskGroup`). A call
   its checks refuse takes no number. Durable calls belong to the handler: one made inside a step's
-  function raises `RipresaError` (a replay returns the step's checkpoint without running it). Step
-  names starting with `ripresa:` are reserved for the SDK's own checkpoints and refused.
+  function raises `DuraboError` (a replay returns the step's checkpoint without running it). Step
+  names starting with `durabo:` are reserved for the SDK's own checkpoints and refused.
 - `await ctx.race(call, ...)`: settles like the first of these durable calls to settle (what
   `ctx.step` or `ctx.race` of the same context returned, not started yet, or a task running it),
-  and records the winner's index as a step checkpoint named `ripresa:race`,
+  and records the winner's index as a step checkpoint named `durabo:race`,
   `{"ok": index}`, at its own number, taken at the call after its calls' numbers. A replay waits for
   the recorded winner, whatever settles first then; code that passes fewer calls than the recorded
   index is nondeterministic. A failed winner raises its exception. The race runs coroutines as
@@ -206,7 +206,7 @@ the engine's answer) and `schema_version`.
   anything differs (args holding a tuple, bytes or a `-0.0`; an exception shared within the chain; an
   attribute holding an object; a class defined inside a function; a message too big to record), or
   the exception can't even be read (a `__str__` or an `args` getter that raises), the handler gets a
-  `ripresa.StepError` (`type_name`, `message`, cut at 2,000 characters) instead, on the first run
+  `durabo.StepError` (`type_name`, `message`, cut at 2,000 characters) instead, on the first run
   already and on every replay, with a warning in the log, so both runs take the same branch. A
   recorded class that is gone since (removed or renamed) quarantines the task as nondeterministic. A
   failure that ends the handler isn't checkpointed: a retry runs the step again. A `StepError`
@@ -292,7 +292,7 @@ the engine's answer) and `schema_version`.
   an external side effect: after a long pause it fails *before* the effect. It narrows the window
   but can't close it (the effect can still be in flight when the lease runs out), so external
   effects need an idempotency key, or the fencing token, to be safe.
-- Raise `ripresa.NonRetryable` to fail a task without retrying.
+- Raise `durabo.NonRetryable` to fail a task without retrying.
 - Durable operations are numbered in program order. A replay that meets a different operation at
   a number quarantines the task, with the difference in its error. So does a payload or a
   checkpoint the handler's types can't decode: only that task, the rest of a claimed batch runs.
@@ -312,7 +312,7 @@ the engine's answer) and `schema_version`.
   have written the record. A page of history that fails ends the attempt the same way, whatever its
   error: it didn't return what the history holds, which may be the call's outcome. A write refused
   with an SQLSTATE wrote nothing: the error reaches the handler, and every later durable call of
-  that attempt raises `RipresaError` at once (a call that has already begun looking its `seq` up
+  that attempt raises `DuraboError` at once (a call that has already begun looking its `seq` up
   runs to its end), so the handler can only return or raise, and the task's retry makes the call
   again. A cancellation of the handler's own (`asyncio.timeout` or `wait_for` around any durable
   call, `ctx.step`, `ctx.transaction`, `ctx.sleep`, `ctx.sleep_until` or `ctx.race`, or a cancelled
@@ -330,11 +330,11 @@ engine computes every fire time, with PostgreSQL's time-zone database, and `tick
 occurrence once, as an ordinary task.
 
 ```python {data-test="schedules"}
-app = ripresa.App(dsn, owner="billing")  # the application's name for its schedules
+app = durabo.App(dsn, owner="billing")  # the application's name for its schedules
 
 
 @app.task("report", queue="reports")
-async def report(ctx: ripresa.Context, payload: dict) -> None: ...
+async def report(ctx: durabo.Context, payload: dict) -> None: ...
 
 
 report.schedule("nightly-report", cron="0 3 * * *", time_zone="Europe/Paris", payload={"kind": "daily"})
@@ -359,7 +359,7 @@ report.schedule("hourly-sync", every=3600, overlap="skip", missed="latest")
 - Workers starting at once reconcile one after the other (the engine serializes on the owner's row):
   the first creates, the others find the schedules unchanged, and nothing is created twice.
 - A reconcile with nothing changed (every schedule `unchanged`) changes no schedule, task or audit
-  row. It writes one row only: the owner's row in `ripresa.schedule_owners`, which every reconcile
+  row. It writes one row only: the owner's row in `durabo.schedule_owners`, which every reconcile
   locks and writes before it reads the set, so concurrent reconciles queue up and a REPEATABLE READ
   transaction whose snapshot predates another's change fails with `40001` rather than act on it.
 
@@ -458,7 +458,7 @@ worker first holds a lease. Once the call that ends the attempt is sent (its `co
   the handler's exception (`__str__`). An outcome that ends the attempt (complete, fail, release,
   the cancellation's acknowledgement, a quarantine, a sleep) first aborts all of it but the code
   that ends the attempt and the code waiting for that: its tasks are cancelled (again every 100 ms),
-  its durable calls raise `ripresa.Abandoned`, and the lease is no longer renewed for it. Only steps
+  its durable calls raise `durabo.Abandoned`, and the lease is no longer renewed for it. Only steps
   whose function still runs are aborted: one whose function has returned still has its checkpoint
   written (the engine's fenced write, while the lease is held), so a replay doesn't run its effect
   again, and the next durable call of that code raises `Abandoned`. The
@@ -468,11 +468,11 @@ worker first holds a lease. Once the call that ends the attempt is sent (its `co
   and executors the application starts itself, and tasks created while the application had
   replaced the loop's task factory (the worker installs its own again, with a warning, at the next
   claim).
-- **Long-lived objects: `with ripresa.untracked(): ...`.** Since the worker adopts every task a
+- **Long-lived objects: `with durabo.untracked(): ...`.** Since the worker adopts every task a
   handler's code creates, an object that a handler creates lazily and the process keeps (a
   connection pool of your own, a client with background tasks) would belong to the first attempt
   that used it, and its tasks would be cancelled when that attempt ends. Create it inside
-  `ripresa.untracked()`: the tasks created on the worker's loop and the jobs handed to its default
+  `durabo.untracked()`: the tasks created on the worker's loop and the jobs handed to its default
   executor inside the block, or by the tasks started there, however deep, aren't the attempt's.
   The SDK opens its own producer pool that way. **For long-lived infrastructure only, never for the
   attempt's own work:** what starts inside isn't tracked, so it isn't aborted when the attempt ends,
@@ -487,7 +487,7 @@ worker first holds a lease. Once the call that ends the attempt is sent (its `co
   its *local lease deadline* (the lease, measured from before the last successful claim or renew
   was sent, less 5 % of it, 0.1 s to 1 s), or a second after the engine let go of the attempt (it
   suspended, or was cancelled or quarantined, and the handler caught that and ran on), the watchdog
-  ends the process at once with `os._exit(70)` (`ripresa.EXIT_STUCK_HANDLER`): no `finally` blocks,
+  ends the process at once with `os._exit(70)` (`durabo.EXIT_STUCK_HANDLER`): no `finally` blocks,
   no atexit handlers. The database can't let another worker take the task over before that
   deadline, so no code of the old attempt runs once another worker can, except in that second
   after a suspension: unguarded external effects made in it may overlap the next attempt. The cost:
@@ -503,9 +503,9 @@ worker first holds a lease. Once the call that ends the attempt is sent (its `co
   and functions, no values) and ends the process with status 1 if the watchdog couldn't. That uses
   the process's one faulthandler timer; after SIGSTOP and SIGCONT past the deadline it may beat the
   watchdog.
-- **Exit statuses**, shared with the TypeScript SDK: **70** (`ripresa.EXIT_STUCK_HANDLER`) when user
+- **Exit statuses**, shared with the TypeScript SDK: **70** (`durabo.EXIT_STUCK_HANDLER`) when user
   code of an attempt is still running at its local lease deadline or a second after the engine let
-  go of it; **71** (`ripresa.EXIT_KEEPER_FAILED`) when the lease keeper fails: if its renewal or
+  go of it; **71** (`durabo.EXIT_KEEPER_FAILED`) when the lease keeper fails: if its renewal or
   watchdog thread dies, whatever the reason (a log handler that raises, say), the process exits at
   once, since nothing would renew or fence its leases any more; **1** when the faulthandler backstop
   ended it (C code held the GIL past the deadline). The watchdog itself never logs: its
@@ -560,7 +560,7 @@ worker first holds a lease. Once the call that ends the attempt is sent (its `co
 
 ### Health
 
-`worker.health()` returns a `ripresa.Health`: `live` and `ready`, with `live_reasons` and
+`worker.health()` returns a `durabo.Health`: `live` and `ready`, with `live_reasons` and
 `ready_reasons` saying why not (empty when all is well). It reads the worker's state and asks the
 database nothing, so it is cheap and thread-safe.
 
@@ -583,17 +583,17 @@ database nothing, so it is cheap and thread-safe.
 
 ## Logging
 
-Through the standard `logging` module, under `ripresa` (`ripresa.worker`, `ripresa.client`,
-`ripresa.listener`). Lost
+Through the standard `logging` module, under `durabo` (`durabo.worker`, `durabo.client`,
+`durabo.listener`). Lost
 leases, retries, permanent failures, quarantines and renewal reconnections are warnings or errors,
-so they reach stderr even when the application configures nothing. `ripresa.enable_logging()` adds
-a stderr handler at INFO; `ripresa.enable_logging(json=True)` writes one JSON object a line instead.
+so they reach stderr even when the application configures nothing. `durabo.enable_logging()` adds
+a stderr handler at INFO; `durabo.enable_logging(json=True)` writes one JSON object a line instead.
 The connection pools log reconnections under `psycopg.pool`.
 
 Every record carries attributes a formatter or a collector can index (identifiers only, never
-values): an attempt's records `ripresa_task_id`, `ripresa_epoch`, `ripresa_queue`, `ripresa_task`
-and `ripresa_version`; a worker's records, its attempts' included, `ripresa_worker_id`; and every
-record of a Ripresa logger `otelTraceID`, `otelSpanID` and `otelTraceSampled`, the current span's,
+values): an attempt's records `durabo_task_id`, `durabo_epoch`, `durabo_queue`, `durabo_task`
+and `durabo_version`; a worker's records, its attempts' included, `durabo_worker_id`; and every
+record of a Durabo logger `otelTraceID`, `otelSpanID` and `otelTraceSampled`, the current span's,
 named as OpenTelemetry's logging instrumentation names them (`"0"`, `"0"`, `False` outside a span),
 unless the record has them already.
 
@@ -620,13 +620,13 @@ What the logs say, by default:
 
 ## OpenTelemetry
 
-`pip install ripresa[otel]` adds `opentelemetry-api`, and the SDK then makes spans through it.
+`pip install durabo[otel]` adds `opentelemetry-api`, and the SDK then makes spans through it.
 Without it nothing changes: no code path imports or calls OpenTelemetry. With it and no
-OpenTelemetry SDK configured, the API's tracer is a no-op, and Ripresa computes attributes only for
+OpenTelemetry SDK configured, the API's tracer is a no-op, and Durabo computes attributes only for
 spans that record. `App(..., tracer_provider=, meter_provider=)` and `app.worker(...,
-tracer_provider=, meter_provider=)` override the global providers. The tracer (scope `ripresa`)
-carries the schema URL of the semantic-conventions release Ripresa follows,
-`https://opentelemetry.io/schemas/1.45.0` (`ripresa._otel.SEMCONV_VERSION`).
+tracer_provider=, meter_provider=)` override the global providers. The tracer (scope `durabo`)
+carries the schema URL of the semantic-conventions release Durabo follows,
+`https://opentelemetry.io/schemas/1.45.0` (`durabo._otel.SEMCONV_VERSION`).
 
 | Operation | Span | Kind | Parent |
 |---|---|---|---|
@@ -639,23 +639,23 @@ carries the schema URL of the semantic-conventions release Ripresa follows,
 | `ctx.send` | `message {name}` | INTERNAL | the attempt |
 
 A receive or a durable send named by its topic (the default) is `receive` or `message` alone: a topic
-can carry business identifiers, so it is an attribute, `ripresa.wait.topic`. Every span carries
-`messaging.system = "ripresa"`, `messaging.destination.name` (the queue), `ripresa.task.id`,
-`ripresa.task.name` and `ripresa.task.version`; the full list of attributes is in
+can carry business identifiers, so it is an attribute, `durabo.wait.topic`. Every span carries
+`messaging.system = "durabo"`, `messaging.destination.name` (the queue), `durabo.task.id`,
+`durabo.task.name` and `durabo.task.version`; the full list of attributes is in
 the [observability catalog](../../.ael/catalog.k), and [versioning](../../docs/versioning.md)
 covers them. A replayed step, sleep, wait or transaction is still a span, with
-`ripresa.step.replayed = true`. One task's attempts are siblings under its producer's `send` span, and
+`durabo.step.replayed = true`. One task's attempts are siblings under its producer's `send` span, and
 a child's attempts are under its parent's spawn: a workflow and its children are one trace.
 
 The trace context crosses processes in the task's headers, W3C's `traceparent` and `tracestate`,
 written with W3C's own propagator (never `baggage`). A producer that sets either header itself keeps
 its own. The context never fails an enqueue and is never cut: when it would take the headers over the
 engine's 16,384 bytes, `tracestate` is left out whole, then `traceparent`, with a warning on
-`ripresa.client` and a count in the metric `ripresa.client.trace_context.dropped`.
+`durabo.client` and a count in the metric `durabo.client.trace_context.dropped`.
 
 No span holds a value: no payload, header value, result, checkpoint, message, error message or
 traceback, whatever `debug_values` says. A failed span has the status error with no description,
-`error.type` (the exception's class), `ripresa.error.code` for Ripresa's own errors (`lease_lost`,
+`error.type` (the exception's class), `durabo.error.code` for Durabo's own errors (`lease_lost`,
 `nondeterminism`, `undecodable_checkpoint`, `value_profile`, `step_timeout`, `unknown_task`, a
 database error's SQLSTATE), and one `exception` event with `exception.type` alone.
 
@@ -666,15 +666,15 @@ has encoded it, and decrypts it before decoding it, so the database, its backups
 hold ciphertext only.
 
 ```python {data-test="encryption"}
-from ripresa.encryption import AesGcmSiv  # pip install 'ripresa[encryption]'
+from durabo.encryption import AesGcmSiv  # pip install 'durabo[encryption]'
 
 keys = {"2026-11": key}  # 32 bytes each (os.urandom(32)), from your secret store
-app = ripresa.App(dsn, encryption=AesGcmSiv(keys, current="2026-11"))
+app = durabo.App(dsn, encryption=AesGcmSiv(keys, current="2026-11"))
 ```
 
 - **Encrypted:** every payload (enqueued, sent as a message, spawned, continued as new, a
   schedule's), every result and every step's and transactional step's value. Each is stored as
-  `{"encrypted": "ripresa/1", "key": "<key id>", "data": "<base64>"}`, one JSON value like any
+  `{"encrypted": "durabo/1", "key": "<key id>", "data": "<base64>"}`, one JSON value like any
   other, so the engine's limits apply to it: with base64, a nonce and a tag, about three quarters of
   the 1 MiB is left for the value's JSON (a message's and a step's a little less, inside their
   envelopes). A value whose envelope doesn't fit is refused before the round trip, naming it.
@@ -688,7 +688,7 @@ app = ripresa.App(dsn, encryption=AesGcmSiv(keys, current="2026-11"))
   exception's message is your code's text: keep secrets out of it), each value's size, the timing of
   everything, which schedules' payloads are equal (they're encrypted deterministically, below), and
   the SDK's control metadata, the records the engine and replays read: `ctx.race`'s winner index (its
-  `ripresa:race` step), the started marker of a step with a reconcile function (`ripresa:started`:
+  `durabo:race` step), the started marker of a step with a reconcile function (`durabo:started`:
   the step's name and the attempt's epoch), sleep records (when the task wakes), wait records (a
   receive's or a child wait's outcome kind, value, timeout or cancelled, and a child wait's mode,
   count and children: their ids and states), spawn and send records (the task reached, and whether
@@ -708,10 +708,10 @@ app = ripresa.App(dsn, encryption=AesGcmSiv(keys, current="2026-11"))
   once nothing it encrypted is still to be read (a task still to run, a result still to be
   fetched). Schedules' payloads are encrypted deterministically, so that a reconcile finds an
   unchanged schedule unchanged; under a new current key each declared schedule is `updated` once.
-- **Your own keys** (a key management service): implement `ripresa.Encryption`,
+- **Your own keys** (a key management service): implement `durabo.Encryption`,
   `encrypt(plaintext, *, deterministic=False) -> (key_id, ciphertext)` and
   `decrypt(key_id, ciphertext) -> plaintext`. With `deterministic` (schedules' payloads only), equal
-  plaintexts under one key must give equal ciphertexts. `decrypt` raises `ripresa.CodecError` when
+  plaintexts under one key must give equal ciphertexts. `decrypt` raises `durabo.CodecError` when
   its keys can't decrypt the value (its task is then quarantined); anything else it raises (a key
   service out of reach) goes to the call that read the value, like an exception of your own code's,
   and fails the attempt, which is retried.
@@ -739,7 +739,7 @@ returned with recorded operations left), never running it down another path.
   before its next durable call, so its replays answer `True` too. A patch takes no sequence number,
   so patches can be added, nested and retired freely: retire one by deleting the call and the old
   branch once no live task can still need the old path, and never reuse an id. The id follows the
-  queue-name rule (ids starting `ripresa:` are the SDK's); like every durable call it is refused inside
+  queue-name rule (ids starting `durabo:` are the SDK's); like every durable call it is refused inside
   a step's function. A run holds at most 1,000 patches (`TaskBound`, bound `patches`).
 - **Versions.** `@app.task("checkout", version=2)` beside version 1's handler: one worker serves both,
   each claim running the handler of the claimed task's version. A handle enqueues and spawns its own
@@ -748,7 +748,7 @@ returned with recorded operations left), never running it down another path.
   ...)`) sends version 1 unless `handler_version=` says otherwise, never the highest registered (the
   contract's E06 SDK rule 4): a replay of the spawn then sends what the first run sent, whatever a
   later deploy registers.
-- **Drains.** Once an administrator drains a version (`ripresa versions drain`), every enqueue,
+- **Drains.** Once an administrator drains a version (`durabo versions drain`), every enqueue,
   `enqueue_many` (the whole batch), spawn and `continue_as_new` into it raises **`VersionDrained`**
   (RP004), never retried; a repeated idempotency key still returns its task. A handler may catch it and
   continue as new into another version. A spawn that raises it leaves its sequence number without a
@@ -763,8 +763,8 @@ returned with recorded operations left), never running it down another path.
   encryption envelope is read next, and its decrypted plaintext is returned exactly, never read for
   a codec envelope (the vectors' `layers` section).
 - **The offline replay.** Before a deploy, replay production's histories against the new code, with
-  no database: `ripresa export --live --out histories.jsonl` (the CLI), then
-  `python -m ripresa replay --app myproject.tasks:app --histories histories.jsonl`. Each task is
+  no database: `durabo export --live --out histories.jsonl` (the CLI), then
+  `python -m durabo replay --app myproject.tasks:app --histories histories.jsonl`. Each task is
   `compatible`, `diverged` (the seq, and what the code did there against what the history has),
   `undecodable`, `raised` (the handler raised before the end of its history), `unserved` (no handler
   for its version) or `skipped` (its lines are cut or don't match their `end` line's counts). Exit 0
@@ -774,22 +774,22 @@ returned with recorded operations left), never running it down another path.
 
 ## Testing
 
-`ripresa.testing` is the testing kit: virtual time, an in-process worker, named fault points, a
+`durabo.testing` is the testing kit: virtual time, an in-process worker, named fault points, a
 pytest plugin and history helpers. Everything in it is for tests; none of it costs a production
 process more than a `None` check.
 
 ```python {data-test="testing"}
 import pytest
-from ripresa import testing
+from durabo import testing
 from myproject.tasks import app, place_order
 
 
 @pytest.mark.asyncio
-async def test_an_order_ships_a_day_later(ripresa_app, ripresa_worker):
+async def test_an_order_ships_a_day_later(durabo_app, durabo_worker):
     ref = await place_order.enqueue({"id": "A1"})
-    await ripresa_worker.drain(auto_advance=True)  # a day of ctx.sleep in milliseconds
-    await ripresa_worker.until(ref, "succeeded")
-    await testing.assert_once(ripresa_app, ref, "charge")
+    await durabo_worker.drain(auto_advance=True)  # a day of ctx.sleep in milliseconds
+    await durabo_worker.until(ref, "succeeded")
+    await testing.assert_once(durabo_app, ref, "charge")
 ```
 
 ### Virtual time
@@ -801,7 +801,7 @@ the process (two apps can differ), before the app opens a connection.
 
 What moves with it, on a test install: before an engine call, each of the app's own connections
 (its producer pools, the worker's pool and transaction pools, the renewal connection and the
-listener's session) sets `ripresa.fake_now` to the clock's instant if the clock moved since that
+listener's session) sets `durabo.fake_now` to the clock's instant if the clock moved since that
 connection last set it, so durable sleeps, receive and wait timeouts, start and total deadlines,
 schedules and `tick` see the clock's time. A connection you pass as `conn=` is yours: set it there
 yourself.
@@ -833,13 +833,13 @@ The contract, plainly:
   against an engine whose time stands still, so its leases never expire. Test lease expiry and
   renewal with a short real lease on the real clock (`app.worker(lease=2.0)`), or with the fault
   points (`renew.answer_lost` to lose every renewal, `claim.sent` to hold a claim).
-- **A test install only:** the engine ignores `ripresa.fake_now` anywhere else. An app on a virtual
-  clock asks on every connection of its own, in the same statement that sets `ripresa.fake_now` (so
+- **A test install only:** the engine ignores `durabo.fake_now` anywhere else. An app on a virtual
+  clock asks on every connection of its own, in the same statement that sets `durabo.fake_now` (so
   a pooler can't route the two apart, and a reinstall is seen at that connection's next sync), and
   once more before each worker start's first claim, before `migrate` and before a call on a
   connection you pass as `conn=`; the answer is never cached. On a database that isn't a test
-  install (one installed with `ripresa.install_test=on`, as the pytest plugin's template is) it
-  raises `NotATestInstall` (a `RipresaError`) naming the reason, and a worker stops. This tells you
+  install (one installed with `durabo.install_test=on`, as the pytest plugin's template is) it
+  raises `NotATestInstall` (a `DuraboError`) naming the reason, and a worker stops. This tells you
   that a test points at a production database; it isn't what keeps a lease safe (the real-time
   lease timers are). An app on the real clock never asks: no check, no setting, no cost per
   statement.
@@ -860,7 +860,7 @@ on the test's own event loop.
   a suspension's grace) doesn't end the process with 70; the worker stops and the test gets
   `testing.StuckHandler` from its next `drain`/`until` or at the block's exit.
 
-The helpers read as the test install's owner: `drain` reads `ripresa.tasks`, and
+The helpers read as the test install's owner: `drain` reads `durabo.tasks`, and
 `testing.history(app, ref)` returns a task's records (`Record(seq, kind, name, value)`, the `ok`
 value opened through the app's codec, decryption included); `testing.assert_once(app, ref, name)`
 asserts exactly one record of that name. Replaying a finished task's handler against its history
@@ -880,26 +880,26 @@ act at a boundary point), `raise` (`error`, by default a lost connection), `drop
 connection after the server did the work: the in-doubt paths), `delay` (real seconds) and `kill`
 (`os._exit(137)`, as a SIGKILL).
 
-Only `ripresa.testing` arms faults: the SDK never reads an environment variable for them, so a
-production process with a stray `RIPRESA_FAULTS` arms nothing. A runner script that wants it (E15's
+Only `durabo.testing` arms faults: the SDK never reads an environment variable for them, so a
+production process with a stray `DURABO_FAULTS` arms nothing. A runner script that wants it (E15's
 workbench) calls `testing.arm_from_env()` itself, which reads `point:action[@at][*times][=seconds]`
 entries separated by commas, `transaction.commit_unanswered:drop_answer@3` say.
 
 ### The pytest plugin
 
-Opt-in, never a `pytest11` entry point, so installing ripresa changes no project's pytest run:
-`pip install 'ripresa[testing]'` (pytest, pytest-asyncio), then `pytest_plugins =
-["ripresa.testing.pytest"]` in a conftest or `pytest -p ripresa.testing.pytest`. Settings: ini
-`ripresa_app = myproject.tasks:app` (or `RIPRESA_APP`) and `ripresa_dsn` (or `RIPRESA_TEST_DSN`): a
+Opt-in, never a `pytest11` entry point, so installing durabo changes no project's pytest run:
+`pip install 'durabo[testing]'` (pytest, pytest-asyncio), then `pytest_plugins =
+["durabo.testing.pytest"]` in a conftest or `pytest -p durabo.testing.pytest`. Settings: ini
+`durabo_app = myproject.tasks:app` (or `DURABO_APP`) and `durabo_dsn` (or `DURABO_TEST_DSN`): a
 server and a login that may create databases. Fixtures:
 
-- `ripresa_template` (session): a template database installed by this SDK's own `migrate()` as a
+- `durabo_template` (session): a template database installed by this SDK's own `migrate()` as a
   test install, named by a hash of the engine it ships, made once and kept.
-- `ripresa_db`: a database copied from it for the test, dropped at teardown; its DSN.
-- `ripresa_app`: the app under test, on `ripresa_db`.
-- `ripresa_clock`: a `VirtualClock` installed on it.
-- `ripresa_worker`: `testing.worker(ripresa_app, clock=ripresa_clock)`.
-- `ripresa_faults`: `ripresa.testing`, every fault disarmed at teardown.
+- `durabo_db`: a database copied from it for the test, dropped at teardown; its DSN.
+- `durabo_app`: the app under test, on `durabo_db`.
+- `durabo_clock`: a `VirtualClock` installed on it.
+- `durabo_worker`: `testing.worker(durabo_app, clock=durabo_clock)`.
+- `durabo_faults`: `durabo.testing`, every fault disarmed at teardown.
 
 The plugin never creates a role: roles are cluster-wide.
 
@@ -908,7 +908,7 @@ The plugin never creates a role: roles are cluster-wide.
 `app.worker(..., boundary=observer)` awaits `observer(point, info, signal)` at fixed points of
 each attempt, on that attempt's own path, so a test can hold an attempt at a point (and let its
 lease run out, say). It's for tests only; without it the worker awaits and allocates nothing.
-`ripresa.testing` types it (`Boundary`, `BoundaryPoint`, `BoundaryInfo`, `BoundarySignal`) and
+`durabo.testing` types it (`Boundary`, `BoundaryPoint`, `BoundaryInfo`, `BoundarySignal`) and
 lists the points in order: `worker_ready`, `after_claim`, `after_checkpoint`, `before_sleep`,
 `after_sleep`, `before_complete`, `after_complete`, `before_fail`, `after_fail` and
 `attempt_ended`.
@@ -938,7 +938,7 @@ lists the points in order: `worker_ready`, `after_claim`, `after_checkpoint`, `b
   watchdog doesn't fence them.
 - A worker runs at most 1,000 handlers at once and 1,000 task types: the engine's batch limits.
 - Not yet: the listener's state and last ping in `health()` and the health endpoint. Patches
-  ("Changing workflow code"), OpenTelemetry, replaying exported histories (`python -m ripresa
+  ("Changing workflow code"), OpenTelemetry, replaying exported histories (`python -m durabo
   replay`) and the install files packaged with the SDK ("Migrations") are described above.
 
 ## Development
@@ -948,5 +948,5 @@ uv sync                      # Python 3.13
 uv run mypy && uv run pyright   # strict, on src/ and examples/
 uv run ruff check && uv run ruff format --check
 scripts/e2e.sh tests/sdk-python  # from the repository root: the SDK's end-to-end tests, 3.11 included
-RIPRESA_PYTHON=3.14 scripts/e2e.sh tests/sdk-python  # the same on another CPython, as CI runs 3.11 to 3.15
+DURABO_PYTHON=3.14 scripts/e2e.sh tests/sdk-python  # the same on another CPython, as CI runs 3.11 to 3.15
 ```

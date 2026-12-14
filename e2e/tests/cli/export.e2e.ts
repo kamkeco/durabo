@@ -1,4 +1,4 @@
-// `ripresa export` (CLI slice 9; E11; contract "Changing workflow code (E11)", export_page; design
+// `durabo export` (CLI slice 9; E11; contract "Changing workflow code (E11)", export_page; design
 // docs/design/versioning.md, section 2.4): export format 1, each task's lines under one snapshot.
 // A task read across two calls (33 values of 1 MiB) is held at its continuation by an advisory lock a
 // wrapper of export_page takes there, so a test acts between the pages: a patch inserted, the run
@@ -43,13 +43,13 @@ function of(lines: Line[], id: string): Line[] {
 /** A running task whose history doesn't fit one call: 33 step values of about 1 MiB (versioning.md 2.9, row 3). */
 async function bigTask(db: TestDb, queue = 'q'): Promise<{ id: string; epoch: string; token: string }> {
   const [id] = await enqueue(db, queue, 'big', 1);
-  const [lease] = await db.query<{ task_id: string; epoch: string; lease_token: string }>('select task_id, epoch, lease_token from ripresa_v1.claim($1, $2, $3::jsonb, 1, 600000)', [
+  const [lease] = await db.query<{ task_id: string; epoch: string; lease_token: string }>('select task_id, epoch, lease_token from durabo_v1.claim($1, $2, $3::jsonb, 1, 600000)', [
     WORKER_ID, queue, JSON.stringify([{ task: 'big', version: 1 }]),
   ]);
   expect(lease?.task_id).toBe(id);
   // Each value 1,048,010 bytes as jsonb text, within the profile's 1 MiB; 33 of them, about 34.6 MB, more
   // than one call's 32 MiB.
-  await db.query(`select ripresa_v1.put_checkpoint($1, $2, $3, s, 'step', 'v' || s, jsonb_build_object('ok', repeat('x', 1048000))) from generate_series(0, 32) as s`, [
+  await db.query(`select durabo_v1.put_checkpoint($1, $2, $3, s, 'step', 'v' || s, jsonb_build_object('ok', repeat('x', 1048000))) from generate_series(0, 32) as s`, [
     id, lease?.epoch, lease?.lease_token,
   ]);
   return { id: id as string, epoch: lease?.epoch as string, token: lease?.lease_token as string };
@@ -57,14 +57,14 @@ async function bigTask(db: TestDb, queue = 'q'): Promise<{ id: string; epoch: st
 
 /** export_page wrapped: a continuation (a cursor inside a task) first waits for HOLD, or raises 25000 with `refuse`. */
 async function holdContinuations(db: TestDb, refuse = false): Promise<void> {
-  await db.query('alter function ripresa_v1.export_page(jsonb, jsonb, integer) rename to export_page_e2e');
-  await db.query(`create function ripresa_v1.export_page(p_filter jsonb, p_after jsonb default null, p_limit int default 100)
+  await db.query('alter function durabo_v1.export_page(jsonb, jsonb, integer) rename to export_page_e2e');
+  await db.query(`create function durabo_v1.export_page(p_filter jsonb, p_after jsonb default null, p_limit int default 100)
     returns setof jsonb language plpgsql as $$
     begin
       if p_after is not null and p_after -> 'task' <> 'null'::jsonb then
         ${refuse ? "raise exception 'export continues a task only in the transaction that began it' using errcode = 'invalid_transaction_state';" : `perform pg_advisory_lock_shared(${HOLD}); perform pg_advisory_unlock_shared(${HOLD});`}
       end if;
-      return query select * from ripresa_v1.export_page_e2e(p_filter, p_after, p_limit);
+      return query select * from durabo_v1.export_page_e2e(p_filter, p_after, p_limit);
     end $$`);
 }
 
@@ -93,7 +93,7 @@ async function withHold<T>(db: TestDb, fn: (holder: pg.Client) => Promise<T>): P
 test.describe('cli: export (E11)', () => {
   let dir: string;
   test.beforeEach(() => {
-    dir = mkdtempSync(join(tmpdir(), 'ripresa-export-'));
+    dir = mkdtempSync(join(tmpdir(), 'durabo-export-'));
   });
   test.afterEach(() => {
     rmSync(dir, { recursive: true, force: true });
@@ -102,11 +102,11 @@ test.describe('cli: export (E11)', () => {
   test('format 1: the header, each task\'s lines together ending with its end line, and the filters', { timeout: 120_000 }, async ({ db, procs }) => {
     const [a, b] = await enqueue(db, 'q', 'job', 2);
     const [other] = await enqueue(db, 'q', 'job', 1, { handler_version: 2 });
-    const [lease] = await db.query<{ task_id: string; epoch: string; lease_token: string }>('select task_id, epoch, lease_token from ripresa_v1.claim($1, $2, $3::jsonb, 1, 600000)', [
+    const [lease] = await db.query<{ task_id: string; epoch: string; lease_token: string }>('select task_id, epoch, lease_token from durabo_v1.claim($1, $2, $3::jsonb, 1, 600000)', [
       WORKER_ID, 'q', JSON.stringify([{ task: 'job', version: 1 }]),
     ]);
-    await db.query(`select ripresa_v1.put_checkpoint($1, $2, $3, 0, 'step', 'one', '{"ok": 1}')`, [lease?.task_id, lease?.epoch, lease?.lease_token]);
-    await db.query(`select ripresa_v1.complete($1, $2, $3, '{"done": true}')`, [lease?.task_id, lease?.epoch, lease?.lease_token]);
+    await db.query(`select durabo_v1.put_checkpoint($1, $2, $3, 0, 'step', 'one', '{"ok": 1}')`, [lease?.task_id, lease?.epoch, lease?.lease_token]);
+    await db.query(`select durabo_v1.complete($1, $2, $3, '{"done": true}')`, [lease?.task_id, lease?.epoch, lease?.lease_token]);
     const finishedId = lease?.task_id as string;
 
     const file = join(dir, 'all.jsonl');
@@ -154,15 +154,15 @@ test.describe('cli: export (E11)', () => {
         cliRun = await startCli(procs, db, ['export', '--queue', 'q', '--task', 'big', '--out', file]);
         await heldBackend(db);
         if (between === 'a patch') {
-          await db.query(`select * from ripresa_v1.patched($1, $2, $3, 33, 'late-patch')`, [big.id, big.epoch, big.token]);
+          await db.query(`select * from durabo_v1.patched($1, $2, $3, 33, 'late-patch')`, [big.id, big.epoch, big.token]);
         } else if (between === 'continue_as_new') {
-          await db.query(`select * from ripresa_v1.continue_as_new($1, $2, $3, '{"n": 2}'::jsonb, '{}'::jsonb)`, [big.id, big.epoch, big.token]);
+          await db.query(`select * from durabo_v1.continue_as_new($1, $2, $3, '{"n": 2}'::jsonb, '{}'::jsonb)`, [big.id, big.epoch, big.token]);
         } else {
           // The task finishes and is deleted, as retention (or purge) deletes a finished task.
-          await db.query(`select ripresa_v1.complete($1, $2, $3, '{}'::jsonb)`, [big.id, big.epoch, big.token]);
-          const purged = await db.one<{ status: string }>(`select status from ripresa_v1.purge(array[$1::uuid], 'e2e')`, [big.id]);
+          await db.query(`select durabo_v1.complete($1, $2, $3, '{}'::jsonb)`, [big.id, big.epoch, big.token]);
+          const purged = await db.one<{ status: string }>(`select status from durabo_v1.purge(array[$1::uuid], 'e2e')`, [big.id]);
           expect(purged.status).toBe('purged');
-          expect(await db.query('select 1 from ripresa_test.tasks where id = $1', [big.id])).toEqual([]);
+          expect(await db.query('select 1 from durabo_test.tasks where id = $1', [big.id])).toEqual([]);
         }
         await holder.query('select pg_advisory_unlock($1)', [HOLD]);
       });
@@ -180,7 +180,7 @@ test.describe('cli: export (E11)', () => {
     const big = await bigTask(db);
     const filter = JSON.stringify({ task_ids: [big.id] });
     const page = async (s: pg.Client, after: unknown): Promise<{ lines: Line[]; next: { task: unknown; txn: string | null } | null }> => {
-      const rows = (await s.query<{ line: Line }>('select line from ripresa_v1.export_page($1::jsonb, $2::jsonb, 100) as line', [filter, after === null ? null : JSON.stringify(after)])).rows.map((r) => r.line);
+      const rows = (await s.query<{ line: Line }>('select line from durabo_v1.export_page($1::jsonb, $2::jsonb, 100) as line', [filter, after === null ? null : JSON.stringify(after)])).rows.map((r) => r.line);
       return { lines: rows.filter((l) => l.type !== 'page'), next: (rows.find((l) => l.type === 'page')?.next ?? null) as { task: unknown; txn: string | null } | null };
     };
     const s = await db.session();
@@ -225,8 +225,8 @@ test.describe('cli: export (E11)', () => {
     expect(of(lines, big.id)).toHaveLength(36);
 
     // Every continuation refused: three restarts, then the task is left out, named, and the rest exported.
-    await db.query('drop function ripresa_v1.export_page(jsonb, jsonb, integer)');
-    await db.query('alter function ripresa_v1.export_page_e2e(jsonb, jsonb, integer) rename to export_page');
+    await db.query('drop function durabo_v1.export_page(jsonb, jsonb, integer)');
+    await db.query('alter function durabo_v1.export_page_e2e(jsonb, jsonb, integer) rename to export_page');
     await holdContinuations(db, true);
     const out = join(dir, 'left-out.jsonl');
     const left = await cli(procs, db, ['export', '--queue', 'q', '--task', 'big', '--out', out], { timeoutMs: 120_000 });

@@ -37,7 +37,7 @@ test.describe('fencing', () => {
 
       // While A's lease is still valid, another session holds the task row.
       await holder.query('begin');
-      await holder.query('select 1 from ripresa.tasks where id = $1 for update', [id]);
+      await holder.query('select 1 from durabo.tasks where id = $1 for update', [id]);
       const pidA = await e.pid();
       const pending = call(e, a);
       await waitUntilBlocked(db, pidA);
@@ -81,7 +81,7 @@ test.describe('fencing', () => {
     expect(await pending).toEqual({ status: 'lease_lost', value: null });
     expect(await owner.checkpoints(id)).toEqual([{ seq: 0, kind: 'step', name: 's', value: { ok: 'from-b' } }]);
     const { epoch } = await owner.one<{ epoch: string }>(
-      'select epoch from ripresa.checkpoints where task_id = $1 and seq = 0',
+      'select epoch from durabo.checkpoints where task_id = $1 and seq = 0',
       [id],
     );
     expect(epoch).toBe('2');
@@ -98,7 +98,7 @@ test.describe('fencing', () => {
     // A racing writer's uncommitted insert of the same checkpoint (it holds only a key-share lock).
     await raw.query('begin');
     await raw.query(
-      `insert into ripresa.checkpoints (task_id, seq, kind, name, value, epoch, created_at)
+      `insert into durabo.checkpoints (task_id, seq, kind, name, value, epoch, created_at)
        values ($1, 0, 'step', 's', '{"ok": "raw"}', 1, now())`,
       [id],
     );
@@ -151,13 +151,13 @@ test.describe('fencing', () => {
     // UUIDv7 ids sort by creation time: the lower stands for a parent, the higher for its child.
     const [low, high] = [...claimed].sort((x, y) => (x.task_id < y.task_id ? -1 : 1)) as [Claimed, Claimed];
     const expiry = async (id: string) =>
-      (await other.query<{ at: Date }>('select expires_at as at from ripresa.leases where task_id = $1', [id]))[0]?.at.getTime();
+      (await other.query<{ at: Date }>('select expires_at as at from durabo.leases where task_id = $1', [id]))[0]?.at.getTime();
     const before = await expiry(high.task_id);
 
     // Another transaction holds the child, as E06's final transition of a child does before it
     // locks the parent. A renew that waited for it would fail on the lock timeout (55P03).
     await other.query('begin');
-    await other.query('select 1 from ripresa.tasks where id = $1 for no key update', [high.task_id]);
+    await other.query('select 1 from durabo.tasks where id = $1 for no key update', [high.task_id]);
     await e.query("set lock_timeout = '3s'");
     const renewed = await e.renew([low, high], 30_000);
     await e.query('reset lock_timeout');
@@ -166,7 +166,7 @@ test.describe('fencing', () => {
       [low.task_id, 'ok', false],
     ]);
     // The parent's row is free, so the other transaction goes on to lock it, and nothing deadlocks.
-    await other.query('select 1 from ripresa.tasks where id = $1 for no key update', [low.task_id]);
+    await other.query('select 1 from durabo.tasks where id = $1 for no key update', [low.task_id]);
     expect(await expiry(high.task_id)).toBe(before);
     await other.query('rollback');
 

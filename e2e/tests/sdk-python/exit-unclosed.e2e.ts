@@ -17,7 +17,7 @@ test.describe('python sdk: a producer script that never closes its App', () => {
       const out = JSON.parse(run.stdout.trim().split('\n').at(-1) ?? '{}') as { task_id: string; done_at: number };
       expect(run.process.output()).not.toContain("couldn't stop");
       expect(exitedAt - out.done_at, 'seconds from the last line to the exit').toBeLessThan(2);
-      expect(await db.one('select state from ripresa.tasks where id = $1', [out.task_id])).toEqual({ state: 'ready' });
+      expect(await db.one('select state from durabo.tasks where id = $1', [out.task_id])).toEqual({ state: 'ready' });
     });
   }
 });

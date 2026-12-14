@@ -16,11 +16,11 @@ import { JOB, WakeListener } from './wake.ts';
 async function canArm(client: pg.Client, channel: string): Promise<boolean> {
   const row = (
     await client.query<{ got: boolean }>(
-      'select pg_try_advisory_lock(ripresa.lock_space(), 1000 + $1) as got',
+      'select pg_try_advisory_lock(durabo.lock_space(), 1000 + $1) as got',
       [shardOf(channel)],
     )
   ).rows[0];
-  if (row?.got) await client.query('select pg_advisory_unlock(ripresa.lock_space(), 1000 + $1)', [shardOf(channel)]);
+  if (row?.got) await client.query('select pg_advisory_unlock(durabo.lock_space(), 1000 + $1)', [shardOf(channel)]);
   return row?.got ?? false;
 }
 
@@ -33,7 +33,7 @@ test('a busy system sends nothing: with no worker armed, no transition into read
   // promotes), a release, an immediate retry, a resume, an unpause.
   await e.enqueue('q', 'job', { n: 1 });
   const batch = Array.from({ length: 120 }, (_, i) => ({ queue: `q${i % 40}`, task: 'job', payload: { i } }));
-  await e.query('select * from ripresa_v1.enqueue_many($1)', [JSON.stringify(batch)]);
+  await e.query('select * from durabo_v1.enqueue_many($1)', [JSON.stringify(batch)]);
   await e.enqueue('q', 'job', {}, { delay_ms: 1_000 });
   await e.advance(1_000);
   await e.tick();
@@ -42,7 +42,7 @@ test('a busy system sends nothing: with no worker armed, no transition into read
   expect((await e.fail(await e.claimOne('now'))).status).toBe('retry_scheduled');
   const doomed = await e.claimOne('q');
   expect((await e.fail(doomed, undefined, false)).status).toBe('failed');
-  expect(await e.one('select ripresa_v1.resume($1) as s', [doomed.task_id])).toEqual({ s: 'resumed' });
+  expect(await e.one('select durabo_v1.resume($1) as s', [doomed.task_id])).toEqual({ s: 'resumed' });
   await e.putQueue('q', { paused: true });
   await e.putQueue('q', { paused: false });
 
@@ -72,7 +72,7 @@ test('an armed shard is notified at the commit, once per transaction, and no oth
   expect(await listener.drain(worker)).toEqual([{ channel, payload: '' }]);
 
   // Once the worker gives the arm up, the shard is silent again.
-  await worker.query('select pg_advisory_unlock(ripresa.lock_space(), 1000 + $1)', [shardOf(channel)]);
+  await worker.query('select pg_advisory_unlock(durabo.lock_space(), 1000 + $1)', [shardOf(channel)]);
   await e.enqueue(armed, 'job', { n: 4 });
   expect(await listener.drain(worker)).toEqual([]);
 
@@ -83,7 +83,7 @@ test('an armed shard is notified at the commit, once per transaction, and no oth
   const covered = await WakeListener.open(db, [{ queue: armed, capabilities: [{ task: 'mail', version: 1 }] }], [channel]);
   expect(await armShards(worker, [channel])).toBe(true);
   expect(await covered.arm([channel])).toEqual([{ channel, key: 'cover', state: 'covered' }]);
-  await worker.query('select pg_advisory_unlock(ripresa.lock_space(), 1000 + $1)', [shardOf(channel)]);
+  await worker.query('select pg_advisory_unlock(durabo.lock_space(), 1000 + $1)', [shardOf(channel)]);
   await e.enqueue(armed, 'mail', {});
   await covered.settle(e.client);
   expect(covered.take(channel)).toEqual({ work: false, handover: false });
@@ -93,7 +93,7 @@ test('an armed shard is notified at the commit, once per transaction, and no oth
   expect(await covered.release()).toEqual([]);
 });
 
-test("N-1: marks of another transaction, or a session's leftover, skip none of its decisions: ripresa.wake_marks counts only after its transaction's id", async ({ db }) => {
+test("N-1: marks of another transaction, or a session's leftover, skip none of its decisions: durabo.wake_marks counts only after its transaction's id", async ({ db }) => {
   const e = await Engine.open(db);
   await e.putQueue('q7', {});
   const channel = (await wakeChannels(db, ['q7'])).get('q7') ?? '';
@@ -103,17 +103,17 @@ test("N-1: marks of another transaction, or a session's leftover, skip none of i
   // and another transaction's id before it), set at session level.
   const earlier = (await e.one<{ x: string }>('select pg_current_xact_id()::text as x')).x;
   for (const marks of [`,${s},`, `,q7=${s},`, `${earlier},q7=${s},`]) {
-    await e.query("select set_config('ripresa.wake_marks', $1, false)", [marks]);
+    await e.query("select set_config('durabo.wake_marks', $1, false)", [marks]);
     await e.enqueue('q7', 'job', { marks });
     expect(await listener.drain(e.client), marks).toEqual([{ channel, payload: '' }]);
   }
   // Set in the transaction before its first row, with another transaction's id, too.
   await e.query('begin');
-  await e.query("select set_config('ripresa.wake_marks', $1, true)", [`${earlier},q7=${s},`]);
+  await e.query("select set_config('durabo.wake_marks', $1, true)", [`${earlier},q7=${s},`]);
   await e.enqueue('q7', 'job', {});
   await e.query('commit');
   expect(await listener.drain(e.client)).toEqual([{ channel, payload: '' }]);
-  await e.query('reset ripresa.wake_marks');
+  await e.query('reset durabo.wake_marks');
 });
 
 test('F2: a transaction that writes marks with its own id skips its own decision, deliberately, and only the poll recovers it', async ({ db }) => {
@@ -125,7 +125,7 @@ test('F2: a transaction that writes marks with its own id skips its own decision
   expect(await w.arm([channel])).toEqual([{ channel, key: 'arm', state: 'armed' }]);
   await e.query('begin');
   const own = (await e.one<{ x: string }>('select pg_current_xact_id()::text as x')).x;
-  await e.query("select set_config('ripresa.wake_marks', $1, true)", [`${own},q7=${s},`]);
+  await e.query("select set_config('durabo.wake_marks', $1, true)", [`${own},q7=${s},`]);
   await e.enqueue('q7', 'job', {});
   await e.query('commit');
   // The armed sentinel hears nothing, and its safety poll's check finds the work.
@@ -151,7 +151,7 @@ test('a producer holds its shard key from its decision to its end, and a rollbac
   expect(await canArm(worker, channel)).toBe(false);
   await e.query('rollback');
   expect(await canArm(worker, channel)).toBe(true);
-  expect(await e.query("select id from ripresa.tasks where state = 'ready'")).toEqual([]);
+  expect(await e.query("select id from durabo.tasks where state = 'ready'")).toEqual([]);
 
   // A worker armed: the decision notifies, and the rollback drops the notification with the rows.
   expect(await armShards(worker, [channel])).toBe(true);
@@ -172,17 +172,17 @@ test('enqueue_many decides once per shard: one deferred trigger and one key per 
   // The backend's pending call count isn't reset per transaction (PostgreSQL 15 and later count
   // until a flush, which never happens inside a transaction block): hence the difference.
   const calls = async () =>
-    (await e.one<{ n: number }>("select coalesce(pg_stat_get_xact_function_calls('ripresa.notify_ready()'::regprocedure), 0)::int as n")).n;
+    (await e.one<{ n: number }>("select coalesce(pg_stat_get_xact_function_calls('durabo.notify_ready()'::regprocedure), 0)::int as n")).n;
   const decide = async (items: unknown[]) => {
     await e.query('begin');
     const before = await calls();
-    await e.query('select * from ripresa_v1.enqueue_many($1)', [JSON.stringify(items)]);
+    await e.query('select * from durabo_v1.enqueue_many($1)', [JSON.stringify(items)]);
     // The deferred decisions run now instead of at the commit, so this transaction sees them.
     await e.query('set constraints all immediate');
     const decisions = (await calls()) - before;
     const keys = await e.query<{ shard: number }>(
       `select (objid::bigint - 1000)::int as shard from pg_locks
-        where pid = pg_backend_pid() and locktype = 'advisory' and classid = ripresa.lock_space()::oid and mode = 'ShareLock'
+        where pid = pg_backend_pid() and locktype = 'advisory' and classid = durabo.lock_space()::oid and mode = 'ShareLock'
         order by 1`,
     );
     await e.query('commit');
@@ -209,25 +209,25 @@ test('the decision runs at commit under the role that made the work ready: a pro
   const channel = (await wakeChannels(db, ['q'])).get('q') ?? '';
   const listener = await Listener.open(db, [channel]);
   await withRoles(db, ['producer', 'worker', 'administrator'], async (roles) => {
-    await db.query('select * from ripresa_v1.configure_grants($1)', [
+    await db.query('select * from durabo_v1.configure_grants($1)', [
       JSON.stringify({ producer: [roles.producer], worker: [roles.worker], administrator: [roles.administrator] }),
     ]);
     const s = await db.session();
     const as = async (role: string) => s.query(`set session authorization ${quoteIdent(roles[role] ?? '')}`);
     // Each transaction makes work ready, so its decision runs at its commit, outside the
-    // ripresa_v1 function, as the session's role, which can't use the ripresa schema.
+    // durabo_v1 function, as the session's role, which can't use the durabo schema.
     await as('producer');
-    await s.query("select task_id from ripresa_v1.enqueue('q', 'job', '{}')");
+    await s.query("select task_id from durabo_v1.enqueue('q', 'job', '{}')");
     await as('worker');
     const lease = (await s.query<{ task_id: string; epoch: string; lease_token: string }>(
-      "select * from ripresa_v1.claim(gen_random_uuid(), 'q', '[{\"task\": \"job\", \"version\": 1}]', 1, null)",
+      "select * from durabo_v1.claim(gen_random_uuid(), 'q', '[{\"task\": \"job\", \"version\": 1}]', 1, null)",
     )).rows[0];
-    expect((await s.query('select ripresa_v1.release($1, $2, $3) as status', [lease?.task_id, lease?.epoch, lease?.lease_token])).rows).toEqual([
+    expect((await s.query('select durabo_v1.release($1, $2, $3) as status', [lease?.task_id, lease?.epoch, lease?.lease_token])).rows).toEqual([
       { status: 'ok' },
     ]);
     await as('administrator');
-    await s.query(`select * from ripresa_v1.put_queue('q', '{"paused": true}')`);
-    await s.query(`select * from ripresa_v1.put_queue('q', '{"paused": false}')`);
+    await s.query(`select * from durabo_v1.put_queue('q', '{"paused": true}')`);
+    await s.query(`select * from durabo_v1.put_queue('q', '{"paused": false}')`);
     await s.query('reset session authorization');
   });
   expect(await listener.drain(db.pool)).toEqual([0, 1, 2].map(() => ({ channel, payload: '' })));

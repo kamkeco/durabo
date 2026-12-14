@@ -10,17 +10,17 @@ const TOKEN = '00000000-0000-4000-8000-0000000000bb';
 const LEASE = { task_id: ID, epoch: 1, lease_token: TOKEN };
 const BOOM = { type: 'E', message: 'm' };
 
-const ENQ = 'select * from ripresa_v1.enqueue($1, $2, $3, $4)';
-const MANY = 'select * from ripresa_v1.enqueue_many($1)';
-const QUEUE = 'select * from ripresa_v1.put_queue($1, $2)';
-const CLAIM = 'select * from ripresa_v1.claim($1, $2, $3, $4, $5)';
-const RENEW = 'select * from ripresa_v1.renew($1, $2, $3)';
-const COMPLETE = 'select ripresa_v1.complete($1, $2, $3, $4)';
-const FAIL = 'select * from ripresa_v1.fail($1, $2, $3, $4, $5)';
-const PUT = 'select * from ripresa_v1.put_checkpoint($1, $2, $3, $4, $5, $6, $7)';
-const SLEEP = 'select * from ripresa_v1.sleep($1, $2, $3, $4, $5, $6, $7)';
-const READ = 'select * from ripresa_v1.checkpoints($1, $2, $3)';
-const WORKER = 'select ripresa_v1.register_worker($1, $2)';
+const ENQ = 'select * from durabo_v1.enqueue($1, $2, $3, $4)';
+const MANY = 'select * from durabo_v1.enqueue_many($1)';
+const QUEUE = 'select * from durabo_v1.put_queue($1, $2)';
+const CLAIM = 'select * from durabo_v1.claim($1, $2, $3, $4, $5)';
+const RENEW = 'select * from durabo_v1.renew($1, $2, $3)';
+const COMPLETE = 'select durabo_v1.complete($1, $2, $3, $4)';
+const FAIL = 'select * from durabo_v1.fail($1, $2, $3, $4, $5)';
+const PUT = 'select * from durabo_v1.put_checkpoint($1, $2, $3, $4, $5, $6, $7)';
+const SLEEP = 'select * from durabo_v1.sleep($1, $2, $3, $4, $5, $6, $7)';
+const READ = 'select * from durabo_v1.checkpoints($1, $2, $3)';
+const WORKER = 'select durabo_v1.register_worker($1, $2)';
 
 const enq = (options: unknown, payload = '{}', queue = 'q', task = 'job') => [queue, task, payload, j(options)];
 const many = (n: number) => Array.from({ length: n }, () => ({ queue: 'q', task: 'job', payload: 1 }));
@@ -135,9 +135,9 @@ const INVALID: [string, string, unknown[]][] = [
   ['fail error over 64 KiB', FAIL, [ID, 1, TOKEN, j({ ...BOOM, stack: 'x'.repeat(65_536) }), true]],
   ['fail error nested too deep', FAIL, [ID, 1, TOKEN, `{"type": "E", "message": "m", "d": ${nested(70)}}`, true]],
   ['fail retryable null', FAIL, [ID, 1, TOKEN, j(BOOM), null]],
-  ['release without a token', 'select ripresa_v1.release($1, $2, $3)', [ID, 1, null]],
-  ['acknowledge_cancel epoch 0', 'select ripresa_v1.acknowledge_cancel($1, $2, $3)', [ID, 0, TOKEN]],
-  ['quarantine reason without a message', 'select ripresa_v1.quarantine($1, $2, $3, $4)', [ID, 1, TOKEN, j({ type: 'E' })]],
+  ['release without a token', 'select durabo_v1.release($1, $2, $3)', [ID, 1, null]],
+  ['acknowledge_cancel epoch 0', 'select durabo_v1.acknowledge_cancel($1, $2, $3)', [ID, 0, TOKEN]],
+  ['quarantine reason without a message', 'select durabo_v1.quarantine($1, $2, $3, $4)', [ID, 1, TOKEN, j({ type: 'E' })]],
   ['put_checkpoint seq -1', PUT, [ID, 1, TOKEN, -1, 'step', 's', '{"ok": 1}']],
   ['put_checkpoint seq null', PUT, [ID, 1, TOKEN, null, 'step', 's', '{"ok": 1}']],
   ['put_checkpoint unknown kind', PUT, [ID, 1, TOKEN, 0, 'teleport', 's', '{"ok": 1}']],
@@ -161,11 +161,11 @@ const INVALID: [string, string, unknown[]][] = [
   ['checkpoints limit 1001', READ, [ID, -1, 1001]],
   ['checkpoints after_seq -2', READ, [ID, -2, 10]],
   ['checkpoints without a task', READ, [null, -1, 10]],
-  ['tick max_ms 0', 'select * from ripresa_v1.tick(null, 0)', []],
-  ['tick max_ms 60001', 'select * from ripresa_v1.tick(null, 60001)', []],
-  ['cancel without a task', 'select ripresa_v1.cancel(null)', []],
-  ['resume unknown option', 'select ripresa_v1.resume($1, $2)', [ID, j({ force: true })]],
-  ['resume empty on_behalf_of', 'select ripresa_v1.resume($1, $2)', [ID, j({ on_behalf_of: '' })]],
+  ['tick max_ms 0', 'select * from durabo_v1.tick(null, 0)', []],
+  ['tick max_ms 60001', 'select * from durabo_v1.tick(null, 60001)', []],
+  ['cancel without a task', 'select durabo_v1.cancel(null)', []],
+  ['resume unknown option', 'select durabo_v1.resume($1, $2)', [ID, j({ force: true })]],
+  ['resume empty on_behalf_of', 'select durabo_v1.resume($1, $2)', [ID, j({ on_behalf_of: '' })]],
   ['register_worker unknown info', WORKER, [WORKER_A, j({ hostname: 'h' })]],
   ['register_worker queues not an array', WORKER, [WORKER_A, j({ queues: 'q' })]],
   ['register_worker bad queue name', WORKER, [WORKER_A, j({ queues: ['bad name'] })]],
@@ -173,8 +173,8 @@ const INVALID: [string, string, unknown[]][] = [
   ['register_worker negative pid', WORKER, [WORKER_A, j({ pid: -1 })]],
   ['register_worker empty sdk', WORKER, [WORKER_A, j({ sdk: '' })]],
   ['register_worker without a worker', WORKER, [null, '{}']],
-  ['heartbeat_worker without a worker', 'select ripresa_v1.heartbeat_worker(null)', []],
-  ['heartbeat_worker draining null', 'select ripresa_v1.heartbeat_worker($1, null)', [WORKER_A]],
+  ['heartbeat_worker without a worker', 'select durabo_v1.heartbeat_worker(null)', []],
+  ['heartbeat_worker draining null', 'select durabo_v1.heartbeat_worker($1, null)', [WORKER_A]],
 ];
 
 test.describe('value profile', () => {
@@ -188,9 +188,9 @@ test.describe('value profile', () => {
       expect({ label, message: err?.message }).toEqual({ label, message: expect.stringMatching(/^[a-z_.[\]0-9]+: /) });
     }
     const counts = await e.one<{ tasks: string; queues: string[]; workers: string }>(
-      `select (select count(*) from ripresa_test.tasks) as tasks,
-              (select array_agg(name order by name) from ripresa.queues) as queues,
-              (select count(*) from ripresa.workers) as workers`,
+      `select (select count(*) from durabo_test.tasks) as tasks,
+              (select array_agg(name order by name) from durabo.queues) as queues,
+              (select count(*) from durabo.workers) as workers`,
     );
     expect(counts).toEqual({ tasks: '1', queues: ['q'], workers: '0' });
   });
@@ -214,7 +214,7 @@ test.describe('value profile', () => {
       const err = await sqlError(e.query(sql, params));
       expect({ label, code: err?.code }).toEqual({ label, code });
     }
-    const { tasks } = await e.one<{ tasks: string }>('select count(*) as tasks from ripresa_test.tasks');
+    const { tasks } = await e.one<{ tasks: string }>('select count(*) as tasks from durabo_test.tasks');
     expect(tasks).toBe('0');
   });
 
@@ -238,7 +238,7 @@ test.describe('value profile', () => {
     ];
     const outside = ['infinity', '-infinity', '294276-12-31 00:00:00+00', '1969-12-31 23:59:59.999999+00', '9999-12-31 00:00:00.000001+00'];
     for (const [table, column, taskId] of columns) {
-      const update = `update ripresa.${table} set ${column} = $1 where ${table === 'tasks' ? 'id' : 'task_id'} = $2`;
+      const update = `update durabo.${table} set ${column} = $1 where ${table === 'tasks' ? 'id' : 'task_id'} = $2`;
       for (const value of outside) {
         const err = await sqlError(e.query(update, [value, taskId]));
         expect({ table, column, value, code: err?.code }).toEqual({ table, column, value, code: '23514' });
@@ -255,8 +255,8 @@ test.describe('value profile', () => {
   test('a fake clock outside the profile is rejected', async ({ db }) => {
     const e = await Engine.open(db);
     for (const value of ['infinity', 'not a time', '10000-01-01T00:00:00Z', '1969-12-31T00:00:00Z']) {
-      await e.query("select set_config('ripresa.fake_now', $1, false)", [value]);
-      const err = await sqlError(e.query('select * from ripresa_v1.tick()'));
+      await e.query("select set_config('durabo.fake_now', $1, false)", [value]);
+      const err = await sqlError(e.query('select * from durabo_v1.tick()'));
       expect({ value, code: err?.code }).toEqual({ value, code: '22023' });
     }
   });
@@ -339,7 +339,7 @@ test.describe('value profile', () => {
       const { errors, quarantined = 0 } = end.report[job] ?? {};
       expect({ job, errors, quarantined }).toEqual({ job, errors: 0, quarantined: 0 });
     }
-    const states = await e.query<{ state: string; n: string }>('select state, count(*) as n from ripresa_test.tasks group by state order by state');
+    const states = await e.query<{ state: string; n: string }>('select state, count(*) as n from durabo_test.tasks group by state order by state');
     expect(states).toEqual([
       { state: 'failed', n: '1' },
       { state: 'ready', n: '5' },

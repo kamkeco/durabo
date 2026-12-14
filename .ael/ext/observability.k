@@ -8,7 +8,7 @@ schema EngineMetric:
     meaning: str
     values?: [str]
     check:
-        name.startswith("ripresa_") and len(meaning) > 0
+        name.startswith("durabo_") and len(meaning) > 0
         isunique(labels)
         all l in labels {l in ["queue", "state", "cause", "outcome", "job"]}
         "queue" not in labels if "job" in labels
@@ -21,7 +21,7 @@ schema Instrument:
     unit: str
     attrs: [str]
     check:
-        name.startswith("ripresa.") and len(unit) > 0
+        name.startswith("durabo.") and len(unit) > 0
         isunique(attrs)
 
 schema Span:

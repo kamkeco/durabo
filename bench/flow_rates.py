@@ -43,11 +43,11 @@ BATCH = 100
 ENQUEUED_PER_S = 50
 QUEUES = {"own": None, "key": "k"}
 CLAIM = (
-    "select task_id, epoch, lease_token, lease_expires_at from ripresa_v1.claim(%s, %s, %s::jsonb, %s, %s)"
+    "select task_id, epoch, lease_token, lease_expires_at from durabo_v1.claim(%s, %s, %s::jsonb, %s, %s)"
     " where task_id is not null"
 )
 COMPLETE = """select count(*) from unnest(%s::uuid[], %s::bigint[], %s::uuid[]) as c (id, epoch, token),
-  lateral ripresa_v1.complete(c.id, c.epoch, c.token, 'null'::jsonb) as s"""
+  lateral durabo_v1.complete(c.id, c.epoch, c.token, 'null'::jsonb) as s"""
 
 
 def options(queue: str) -> dict:
@@ -85,7 +85,7 @@ def hold_from_the_start(url: str, queue: str, burst: int) -> None:
             claimed.extend(conn.execute(CLAIM, (worker, queue, CAPS, setup_batch, LEASE_MS)).fetchall())
             held, ready = conn.execute(
                 """select count(*) filter (where state = 'held'), count(*) filter (where state = 'ready')
-                   from ripresa.tasks where queue = %s and state in ('held', 'ready')""",
+                   from durabo.tasks where queue = %s and state in ('held', 'ready')""",
                 (queue,),
             ).fetchone()
             if held > 0:
@@ -100,7 +100,7 @@ def hold_from_the_start(url: str, queue: str, burst: int) -> None:
 
 
 def worker_main(url: str, stop, out) -> None:
-    with connect(url, application_name="ripresa-bench-rates-worker") as conn:
+    with connect(url, application_name="durabo-bench-rates-worker") as conn:
         conn.execute("set default_transaction_isolation = 'read committed'")
         me = str(uuid.uuid4())
         starts: dict[str, list[float]] = {q: [] for q in QUEUES}
@@ -138,7 +138,7 @@ def measure(url, args, admin):
     def ticker() -> None:
         with connect(url, connect_timeout=10, options="-c statement_timeout=30000") as c:
             while not stop.is_set():
-                c.execute("select ripresa_v1.tick(null, 250)")
+                c.execute("select durabo_v1.tick(null, 250)")
                 stop.wait(0.02)
 
     def producer() -> None:
@@ -227,26 +227,26 @@ def measure(url, args, admin):
 def shape(run, url: str, args, admin) -> None:
     backlog = int(1.5 * args.seconds * args.rate)
     for q in QUEUES:
-        admin.execute("select ripresa_v1.put_queue(%s, %s::jsonb)", (q, json.dumps(settings(q, args.rate, args.burst))))
+        admin.execute("select durabo_v1.put_queue(%s, %s::jsonb)", (q, json.dumps(settings(q, args.rate, args.burst))))
         if args.backlog == "held":
             hold_from_the_start(url, q, args.burst)
         took = enqueue_backlog(url, q, backlog, options=options(q))
         log(f"{q}: {backlog} tasks enqueued ({args.backlog}) in {took:.1f} s")
-    admin.execute("vacuum (analyze) ripresa.tasks")
+    admin.execute("vacuum (analyze) durabo.tasks")
     after = admin.execute("select extract(epoch from clock_timestamp())::float8 * 1e6").fetchone()[0]
 
     starts = measure(url, args, admin)
-    admin.execute("select ripresa_v1.tick(null, 1000)")
+    admin.execute("select durabo_v1.tick(null, 1000)")
 
     for q in QUEUES:
         mine = sorted(s for s in starts[q] if s > after)
         t0 = mine[0]
         n = bisect.bisect_left(mine, t0 + args.seconds * 1e6)
         held_without_due, left = admin.execute(
-            """select (select count(*) from ripresa.tasks as h
-                       left join ripresa.flow_rates as b on b.id = h.held_by and b.shard = 0
+            """select (select count(*) from durabo.tasks as h
+                       left join durabo.flow_rates as b on b.id = h.held_by and b.shard = 0
                        where h.queue = %(q)s and h.state = 'held' and b.held_due is null),
-                      (select count(*) from ripresa.tasks as h
+                      (select count(*) from durabo.tasks as h
                        where h.queue = %(q)s and h.state in ('ready', 'held'))""",
             {"q": q},
         ).fetchone()

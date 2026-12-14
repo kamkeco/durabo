@@ -9,6 +9,6 @@
 !sdk/typescript/package-lock.json
 !sdk/typescript/tsconfig.json
 !sdk/typescript/src
-!sql/ripresa
+!sql/durabo
 !sql/migrations
 !scripts/build-cli.sh

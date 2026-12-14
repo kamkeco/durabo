@@ -115,9 +115,9 @@ test('the pgbouncer job blocks merges: required by CI passed, never allowed to f
   const text = job.lines.join('\n');
   // PgBouncer drops the SDK's startup options, so the pooled role carries the settings (core
   // contract, section 6, item 2), set for the scenarios' shortest lease, and processes connect as it.
-  expect(text).toMatch(/\.github\/scripts\/pgbouncer-role\.sh "\$RIPRESA_TEST_ADMIN_URL" ripresa_pooled \S+ 3000/);
-  expect(text).toMatch(/\.github\/scripts\/start-pgbouncer\.sh 5432 ripresa_pooled /);
-  expect(text).toMatch(/RIPRESA_TEST_POOLER_URL: postgres:\/\/ripresa_pooled:[^@]+@127\.0\.0\.1:6432\/postgres/);
+  expect(text).toMatch(/\.github\/scripts\/pgbouncer-role\.sh "\$DURABO_TEST_ADMIN_URL" durabo_pooled \S+ 3000/);
+  expect(text).toMatch(/\.github\/scripts\/start-pgbouncer\.sh 5432 durabo_pooled /);
+  expect(text).toMatch(/DURABO_TEST_POOLER_URL: postgres:\/\/durabo_pooled:[^@]+@127\.0\.0\.1:6432\/postgres/);
   expect(text).toMatch(/run: scripts\/e2e\.sh tests\/conformance\b/);
 });
 
@@ -130,7 +130,7 @@ test('reference.yml measures S9 only on the reference host and uploads the engin
   expect(job.keys.get('runs-on')).toBe('[self-hosted, reference]');
   expect(job.keys.has('continue-on-error')).toBe(false);
   const steps = job.lines.join('\n');
-  expect(steps).toContain('RIPRESA_BENCH_ENV: reference');
+  expect(steps).toContain('DURABO_BENCH_ENV: reference');
   expect(steps).toContain('run: sdk/python/.venv/bin/python bench/reference.py --run');
   expect(steps).toMatch(/actions\/upload-artifact@[0-9a-f]{40}/);
   expect(steps).toContain('docs/performance/results/${{ steps.measure.outputs.engine }}.json');
@@ -142,7 +142,7 @@ test('release checks the committed reference measurement before signing or attes
   const steps = sign.lines.join('\n');
   const check = steps.indexOf('run: python3 bench/reference.py --check');
   expect(check).toBeGreaterThan(steps.indexOf('actions/checkout@'));
-  expect(steps.slice(0, check)).toContain('sql/ripresa');
+  expect(steps.slice(0, check)).toContain('sql/durabo');
   expect(steps.slice(0, check)).toContain('docs/performance/results');
   expect(steps.slice(0, check)).not.toMatch(/continue-on-error: true|^ {8}if:/m);
   for (const action of ['sigstore/gh-action-sigstore-python@', 'actions/attest-build-provenance@']) {
@@ -339,7 +339,7 @@ test('the offline signing check recomputes thresholds and rejects incomplete or 
     add('drain', 'drain_complete_latency', labels, timing(5000));
     if (checkpoints) add('drain', 'drain_put_latency', labels, timing(5000 * checkpoints));
     if (comparisons.includes(shape)) {
-      for (const engine of ['ripresa', 'absurd', 'pgtask']) add('compare', 'drain', { engine, checkpoints, workers, batch }, done);
+      for (const engine of ['durabo', 'absurd', 'pgtask']) add('compare', 'drain', { engine, checkpoints, workers, batch }, done);
     }
   }
 

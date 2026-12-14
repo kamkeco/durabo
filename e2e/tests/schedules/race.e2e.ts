@@ -17,7 +17,7 @@ async function sessionsAt(db: TestDb, clocks: string[]): Promise<pg.Client[]> {
   return Promise.all(
     clocks.map(async (clock) => {
       const client = await db.session();
-      await client.query("select set_config('ripresa.fake_now', $1, false)", [clock]);
+      await client.query("select set_config('durabo.fake_now', $1, false)", [clock]);
       return client;
     }),
   );
@@ -28,7 +28,7 @@ async function raceTicks(clients: pg.Client[], gate: Gate): Promise<ScheduleRepo
   const runs = clients.map(async (client) => {
     await client.query('begin');
     await client.query(gate.sql);
-    const { rows } = await client.query<{ report: { schedules: ScheduleReport } }>('select report from ripresa_v1.tick(null, 10000)');
+    const { rows } = await client.query<{ report: { schedules: ScheduleReport } }>('select report from durabo_v1.tick(null, 10000)');
     await client.query('commit');
     return (rows[0] as { report: { schedules: ScheduleReport } }).report.schedules;
   });
@@ -73,10 +73,10 @@ test.describe('racing tick callers', () => {
     const s = await Scheduler.open(db, T0);
     await s.put('race', { cron: '* * * * *', queue: 'q', task: 'job' });
     const stalled = await db.session();
-    await stalled.query("select set_config('ripresa.fake_now', $1, false)", [at(60_000)]);
+    await stalled.query("select set_config('durabo.fake_now', $1, false)", [at(60_000)]);
     const beforeCommit = await sessions.gate('before-commit');
     await stalled.query('begin');
-    const first = await stalled.query<{ report: { schedules: ScheduleReport } }>('select report from ripresa_v1.tick()');
+    const first = await stalled.query<{ report: { schedules: ScheduleReport } }>('select report from durabo_v1.tick()');
     expect(first.rows[0]?.report.schedules.fired).toBe(1);
     const commit = stalled.query(`${beforeCommit.sql}; commit`);
     await beforeCommit.waitForWaiters(1);
@@ -90,7 +90,7 @@ test.describe('racing tick callers', () => {
     await commit;
     // Once it commits, the schedule has moved on: ticking again fires nothing.
     const after = await Promise.all(
-      others.map(async (client) => (await client.query<{ fired: number }>("select (report -> 'schedules' ->> 'fired')::int as fired from ripresa_v1.tick()")).rows[0]?.fired ?? 0),
+      others.map(async (client) => (await client.query<{ fired: number }>("select (report -> 'schedules' ->> 'fired')::int as fired from durabo_v1.tick()")).rows[0]?.fired ?? 0),
     );
     expect(after.reduce((n, fired) => n + fired, 0)).toBe(0);
     expect(await s.fired('race')).toEqual([at(60_000)]);
@@ -102,7 +102,7 @@ test.describe('racing tick callers', () => {
     await s.put('free', { cron: '* * * * *', queue: 'q', task: 'job' });
     const editor = await db.session();
     await editor.query('begin');
-    await editor.query('select * from ripresa_v1.put_schedule($1, $2)', ['busy', JSON.stringify({ cron: '* * * * *', queue: 'q', task: 'job', payload: { v: 2 } })]);
+    await editor.query('select * from durabo_v1.put_schedule($1, $2)', ['busy', JSON.stringify({ cron: '* * * * *', queue: 'q', task: 'job', payload: { v: 2 } })]);
 
     await s.setNow(at(60_000));
     const { report, next_due_at } = await s.tick();
@@ -120,7 +120,7 @@ test.describe('racing tick callers', () => {
     await s.setNow(at(60_000));
     expect((await s.tick()).report).toMatchObject({ fired: 1 });
     // As after restoring an old copy of the schedule: the same fire time is due again.
-    await s.e.query("update ripresa.schedules set next_fire_at = $1, due_at = $1 where name = 'race'", [at(60_000)]);
+    await s.e.query("update durabo.schedules set next_fire_at = $1, due_at = $1 where name = 'race'", [at(60_000)]);
     expect((await s.tick()).report).toMatchObject({ fired: 0, existed: 1 });
     expect(await s.fired('race')).toEqual([at(60_000)]);
     // Deleted and declared again, it can't fire the same occurrence twice either.

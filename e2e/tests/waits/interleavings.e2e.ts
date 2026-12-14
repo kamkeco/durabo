@@ -58,14 +58,14 @@ test.describe('forced interleavings of the wait lock protocol', () => {
         };
         // Every session on the database clock: the worker's at T0, tick 5 s later.
         for (const op of ['send', 'cancel'] as const) {
-          await s[op].query("select set_config('ripresa.fake_now', $1, false)", [T0]);
+          await s[op].query("select set_config('durabo.fake_now', $1, false)", [T0]);
         }
-        await s.timeout.query("select set_config('ripresa.fake_now', $1, false)", [LATER]);
+        await s.timeout.query("select set_config('durabo.fake_now', $1, false)", [LATER]);
         const sql: Record<Op, [string, unknown[]]> = {
           register: [RECEIVE_SQL, [id, lease.epoch, lease.lease_token, 0, 'w', 'topic', 1_000]],
           send: [SEND_SQL, [JSON.stringify({ task_id: id }), 'topic', JSON.stringify(MSG)]],
-          timeout: ["select report -> 'waits' as waits from ripresa_v1.tick(null, 60000)", []],
-          cancel: ['select ripresa_v1.cancel($1) as status', [id]],
+          timeout: ["select report -> 'waits' as waits from durabo_v1.tick(null, 60000)", []],
+          cancel: ['select durabo_v1.cancel($1) as status', [id]],
         };
 
         await s[first].begin();
@@ -75,12 +75,12 @@ test.describe('forced interleavings of the wait lock protocol', () => {
         await s[first].commit();
         const [secondRow] = await pending;
         // Whatever a skipped tick left due is resolved by the next one.
-        await s.timeout.query('select ripresa_v1.tick(null, 60000)');
+        await s.timeout.query('select durabo_v1.tick(null, 60000)');
 
         const want = EXPECTED[`${first}>${second}`]!;
         const t = await e.task(id);
         expect({ first: firstRow, second: secondRow, state: t.state }).toMatchObject({ state: want.state });
-        expect(await e.query('select seq, kind, value from ripresa.checkpoints where task_id = $1', [id])).toEqual([
+        expect(await e.query('select seq, kind, value from durabo.checkpoints where task_id = $1', [id])).toEqual([
           { seq: 0, kind: 'receive', value: want.outcome },
         ]);
         expect(await waitRow(e, id)).toBeUndefined();

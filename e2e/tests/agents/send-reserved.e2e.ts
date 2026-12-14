@@ -1,5 +1,5 @@
-// Topics starting `ripresa:` are reserved (contract "Durable AI agents (E22)", agents.md 2.5):
-// approvals receive on `ripresa:approval:<name>` and only `decide` may send there, so both forms of
+// Topics starting `durabo:` are reserved (contract "Durable AI agents (E22)", agents.md 2.5):
+// approvals receive on `durabo:approval:<name>` and only `decide` may send there, so both forms of
 // `send` refuse such a topic with 22023 before writing anything, and the durable form before
 // taking its seq. A receive on such a topic stays allowed.
 
@@ -7,28 +7,28 @@ import { expect, test } from '../../fixtures/index.ts';
 import { Engine, sqlError } from '../engine/helpers.ts';
 import { checkpointAt, mailbox, receive, send, sendDurable, waitRow } from '../waits/helpers.ts';
 
-const RESERVED = ['ripresa:approval:refund', 'ripresa:', 'ripresa:x'];
+const RESERVED = ['durabo:approval:refund', 'durabo:', 'durabo:x'];
 
-test.describe('send refuses ripresa: topics', () => {
-  test("the producer's send refuses a ripresa: topic with 22023 and stores nothing", async ({ db }) => {
+test.describe('send refuses durabo: topics', () => {
+  test("the producer's send refuses a durabo: topic with 22023 and stores nothing", async ({ db }) => {
     const e = await Engine.open(db);
     const id = await e.enqueue('q', 'job', {});
     for (const topic of RESERVED) {
       const err = await sqlError(send(e, id, topic, { forged: true }));
-      expect(err, topic).toMatchObject({ code: '22023', message: expect.stringMatching(/^topic: .*ripresa:/) });
+      expect(err, topic).toMatchObject({ code: '22023', message: expect.stringMatching(/^topic: .*durabo:/) });
     }
     // Refused before the target is resolved: a missing target gets the same error, not not_found.
     const missing = '00000000-0000-4000-8000-000000000000';
-    expect(await sqlError(send(e, missing, 'ripresa:approval:refund', 1))).toMatchObject({ code: '22023' });
+    expect(await sqlError(send(e, missing, 'durabo:approval:refund', 1))).toMatchObject({ code: '22023' });
     expect(await mailbox(e, id)).toEqual([]);
     // Close relatives of the prefix are ordinary topics.
-    for (const topic of ['ripresa', 'Ripresa:x', 'ripresa-x', ' ripresa:x', 'my:ripresa:x']) {
+    for (const topic of ['durabo', 'Durabo:x', 'durabo-x', ' durabo:x', 'my:durabo:x']) {
       expect(await send(e, id, topic, topic), topic).toEqual({ status: 'queued', task_id: id });
     }
     expect((await mailbox(e, id)).length).toBe(5);
   });
 
-  test('the durable send refuses a ripresa: topic before taking its seq; the seq stays free', async ({ db }) => {
+  test('the durable send refuses a durabo: topic before taking its seq; the seq stays free', async ({ db }) => {
     const e = await Engine.open(db);
     const target = await e.enqueue('q', 'job', {});
     const sender = await e.enqueue('s', 'job', {});
@@ -39,7 +39,7 @@ test.describe('send refuses ripresa: topics', () => {
     }
     expect(await checkpointAt(e, sender, 0)).toBeUndefined();
     expect(await mailbox(e, target)).toEqual([]);
-    expect(await e.query('select operation, response_status from ripresa.attempts where task_id = $1', [sender])).toEqual([
+    expect(await e.query('select operation, response_status from durabo.attempts where task_id = $1', [sender])).toEqual([
       { operation: null, response_status: null },
     ]);
     expect((await e.task(sender)).state).toBe('running');
@@ -52,15 +52,15 @@ test.describe('send refuses ripresa: topics', () => {
     expect(await mailbox(e, target)).toEqual([{ ok: 1 }]);
   });
 
-  test('a receive on a ripresa: topic still waits, and an ordinary topic is unchanged', async ({ db }) => {
+  test('a receive on a durabo: topic still waits, and an ordinary topic is unchanged', async ({ db }) => {
     const e = await Engine.open(db);
     const id = await e.enqueue('q', 'job', {});
     const c = await e.claimOne();
-    expect(await receive(e, c, 0, 'refund', 'ripresa:approval:refund', 60_000)).toMatchObject({ status: 'waiting', outcome: null });
-    expect(await waitRow(e, id)).toMatchObject({ seq: 0, kind: 'receive', topic: 'ripresa:approval:refund' });
+    expect(await receive(e, c, 0, 'refund', 'durabo:approval:refund', 60_000)).toMatchObject({ status: 'waiting', outcome: null });
+    expect(await waitRow(e, id)).toMatchObject({ seq: 0, kind: 'receive', topic: 'durabo:approval:refund' });
     expect((await e.task(id)).state).toBe('waiting');
     // No send can answer it.
-    expect(await sqlError(send(e, id, 'ripresa:approval:refund', { decision: 'approve' }))).toMatchObject({ code: '22023' });
+    expect(await sqlError(send(e, id, 'durabo:approval:refund', { decision: 'approve' }))).toMatchObject({ code: '22023' });
     expect((await e.task(id)).state).toBe('waiting');
 
     const other = await e.enqueue('q', 'job', {});

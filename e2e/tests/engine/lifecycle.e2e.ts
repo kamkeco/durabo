@@ -144,7 +144,7 @@ test.describe('task lifecycle', () => {
     // A later change doesn't touch the task's snapshot.
     await e.putQueue('q', { default_max_attempts: 2, default_retry: { kind: 'none' } });
     const claimed = await e.query<{ max_attempts: number; lease_expires_at: Date }>(
-      "select * from ripresa_v1.claim($1, 'q', '[{\"task\": \"job\", \"version\": 1}]', 1, null)",
+      "select * from durabo_v1.claim($1, 'q', '[{\"task\": \"job\", \"version\": 1}]', 1, null)",
       [WORKER_A],
     );
     expect(claimed[0]?.max_attempts).toBe(7);
@@ -158,7 +158,7 @@ test.describe('task lifecycle', () => {
   test('enqueue_many is all or nothing, in request order', async ({ db }) => {
     const e = await Engine.open(db);
     const rows = await e.query<{ idx: number; task_id: string; created: boolean }>(
-      'select * from ripresa_v1.enqueue_many($1)',
+      'select * from durabo_v1.enqueue_many($1)',
       [
         JSON.stringify([
           { queue: 'a', task: 'job', payload: 1 },
@@ -175,7 +175,7 @@ test.describe('task lifecycle', () => {
     expect(rows[2]?.task_id).toBe(rows[1]?.task_id);
 
     const err = await sqlError(
-      e.query('select * from ripresa_v1.enqueue_many($1)', [
+      e.query('select * from durabo_v1.enqueue_many($1)', [
         JSON.stringify([
           { queue: 'a', task: 'job', payload: 4 },
           { queue: 'a', task: 'job', payload: 5, options: { priority: 99999 } },
@@ -184,14 +184,14 @@ test.describe('task lifecycle', () => {
     );
     expect(err?.code).toBe('22023');
     expect(err?.message).toContain('items[1].options.priority');
-    const { count } = await e.one<{ count: string }>('select count(*) from ripresa.tasks');
+    const { count } = await e.one<{ count: string }>('select count(*) from durabo.tasks');
     expect(count).toBe('2');
   });
 
   test('enqueue_many rejects an invalid item before it locks or writes anything, even behind a held key', async ({ db }) => {
     const e = await Engine.open(db);
     const holder = await Engine.open(db);
-    const many = 'select * from ripresa_v1.enqueue_many($1)';
+    const many = 'select * from durabo_v1.enqueue_many($1)';
     const keyed = { queue: 'b', task: 'job', payload: 1, options: { idempotency_key: 'k' } };
     await e.query(many, [JSON.stringify([keyed])]);
     // Another producer's open transaction holds the key's reservation: it enqueued the same key.
@@ -215,7 +215,7 @@ test.describe('task lifecycle', () => {
 
     // Nothing was written, not even the queue the first item would have created.
     const state = await e.one<{ queues: string[]; tasks: string }>(
-      'select (select array_agg(name order by name) from ripresa.queues) as queues, (select count(*) from ripresa.tasks) as tasks',
+      'select (select array_agg(name order by name) from durabo.queues) as queues, (select count(*) from durabo.tasks) as tasks',
     );
     expect(state).toEqual({ queues: ['b'], tasks: '1' });
   });

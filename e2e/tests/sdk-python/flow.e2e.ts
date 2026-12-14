@@ -55,8 +55,8 @@ test.describe('python sdk: control flow', () => {
     expect((await taskRow(db, id)).error?.message).toBe("replay diverged at seq 0: the code ran step 'b', the history has step 'a' there");
     // Exactly the contract's members ("Changing workflow code (E11)", Nondeterminism's reason).
     expect(Object.keys((await taskRow(db, id)).error ?? {}).sort()).toEqual(['message', 'recorded', 'replayed', 'seq', 'type']);
-    await worker.waitForLine(/ERROR ripresa\.worker: task \S+ quarantined: replay diverged at seq 0/);
-    const attempts = await db.query<{ outcome: string }>('select outcome from ripresa_test.attempts where task_id = $1 order by epoch', [id]);
+    await worker.waitForLine(/ERROR durabo\.worker: task \S+ quarantined: replay diverged at seq 0/);
+    const attempts = await db.query<{ outcome: string }>('select outcome from durabo_test.attempts where task_id = $1 order by epoch', [id]);
     expect(attempts.map((a) => a.outcome)).toEqual(['suspended', 'quarantined']);
   });
 
@@ -73,7 +73,7 @@ test.describe('python sdk: control flow', () => {
         message: "replay diverged at seq 1: the handler returned, the history has step 'b' there",
       });
       expect((await taskRow(db, id)).result).toBeNull();
-      await worker.waitForLine(/ERROR ripresa\.worker: task \S+ quarantined: replay diverged at seq 1: the handler returned/);
+      await worker.waitForLine(/ERROR durabo\.worker: task \S+ quarantined: replay diverged at seq 1: the handler returned/);
     });
   }
 
@@ -87,7 +87,7 @@ test.describe('python sdk: control flow', () => {
     await expect.poll(() => taskState(db, good), { timeout: 15_000 }).toBe('succeeded');
     expect((await taskRow(db, bad)).error).toMatchObject({ type: 'undecodable_checkpoint', message: expect.stringMatching(/payload.*missing field 'cents'/) });
     expect((await taskRow(db, good)).result).toMatchObject({ sum: 5 });
-    await worker.waitForLine(/ERROR ripresa\.worker: task \S+ quarantined: can't decode the payload/);
+    await worker.waitForLine(/ERROR durabo\.worker: task \S+ quarantined: can't decode the payload/);
   });
 
   test('diagnostics name the field, never the value: no payload or checkpoint value in errors or logs', { timeout: 60_000 }, async ({ db, python }) => {
@@ -141,18 +141,18 @@ test.describe('python sdk: control flow', () => {
   });
 
   // Section 6 item 10: an SDK may skip loading for an attempt at epoch 1, since no checkpoint can
-  // exist before a task's first attempt (catalog I2 and I2r). ripresa_v1.checkpoints is wrapped by
+  // exist before a task's first attempt (catalog I2 and I2r). durabo_v1.checkpoints is wrapped by
   // one that logs each call with the task's epoch at the time.
   test('a first attempt makes no checkpoints call; the attempt after its sleep loads its history', { timeout: 60_000 }, async ({ db, fx, python }) => {
     await db.query('create table public.checkpoint_calls (task_id uuid, epoch bigint, after_seq int, at timestamptz not null default clock_timestamp())');
-    await db.query('alter function ripresa_v1.checkpoints(uuid, int, int) rename to checkpoints_real');
+    await db.query('alter function durabo_v1.checkpoints(uuid, int, int) rename to checkpoints_real');
     await db.query(
-      `create function ripresa_v1.checkpoints(p_task_id uuid, p_after_seq int default -1, p_limit int default 1000)
+      `create function durabo_v1.checkpoints(p_task_id uuid, p_after_seq int default -1, p_limit int default 1000)
        returns table (seq int, kind text, name text, value jsonb, created_at timestamptz) language plpgsql as $$
        begin
          insert into public.checkpoint_calls (task_id, epoch, after_seq)
-           values (p_task_id, (select t.epoch from ripresa.tasks as t where t.id = p_task_id), p_after_seq);
-         return query select * from ripresa_v1.checkpoints_real(p_task_id, p_after_seq, p_limit);
+           values (p_task_id, (select t.epoch from durabo.tasks as t where t.id = p_task_id), p_after_seq);
+         return query select * from durabo_v1.checkpoints_real(p_task_id, p_after_seq, p_limit);
        end $$`,
     );
     try {
@@ -163,8 +163,8 @@ test.describe('python sdk: control flow', () => {
       const calls = await db.query<{ epoch: string; after_seq: number }>('select epoch, after_seq from public.checkpoint_calls where task_id = $1 order by at', [id]);
       expect(calls.map((c) => `epoch ${c.epoch} after ${c.after_seq}`)).toEqual(['epoch 2 after -1']);
     } finally {
-      await db.query('drop function ripresa_v1.checkpoints(uuid, int, int)');
-      await db.query('alter function ripresa_v1.checkpoints_real(uuid, int, int) rename to checkpoints');
+      await db.query('drop function durabo_v1.checkpoints(uuid, int, int)');
+      await db.query('alter function durabo_v1.checkpoints_real(uuid, int, int) rename to checkpoints');
       await db.query('drop table public.checkpoint_calls');
     }
   });
@@ -180,7 +180,7 @@ test.describe('python sdk: control flow', () => {
     const keys = (await taskEffects(fx, id)).map((e) => e.detail);
     expect(keys).toEqual([`${id}:0:x`, `${id}:1:x`, `${id}:3:x`]);
     const checkpoints = await db.query<{ seq: number; kind: string; name: string }>(
-      'select seq, kind, name from ripresa_v1.checkpoints($1)',
+      'select seq, kind, name from durabo_v1.checkpoints($1)',
       [id],
     );
     expect(checkpoints.map((c) => `${c.seq}:${c.kind}:${c.name}`)).toEqual(['0:step:x', '1:step:x', '2:sleep:sleep', '3:step:x']);
@@ -201,7 +201,7 @@ test.describe('python sdk: control flow', () => {
     expect(keys).toEqual([`${id}:0:x`, `${id}:1:x`, `${id}:3:x#2`]);
     expect(new Set(keys).size).toBe(3);
     const checkpoints = await db.query<{ seq: number; kind: string; name: string; value: unknown }>(
-      'select seq, kind, name, value from ripresa_v1.checkpoints($1)',
+      'select seq, kind, name, value from durabo_v1.checkpoints($1)',
       [id],
     );
     expect(checkpoints.filter((c) => c.kind === 'step').map((c) => [c.seq, c.name, c.value])).toEqual([

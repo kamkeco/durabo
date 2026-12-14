@@ -1,5 +1,5 @@
-// Virtual time: the ripresa.fake_now plumbing, proven with current_setting() until the engine's
-// ripresa.now() is installed.
+// Virtual time: the durabo.fake_now plumbing, proven with current_setting() until the engine's
+// durabo.now() is installed.
 
 import { join } from 'node:path';
 
@@ -16,7 +16,7 @@ import { SCRIPTS_DIR } from '../../support/paths.ts';
 import { rejection } from '../../support/wait.ts';
 
 const PG_QUERY = join(SCRIPTS_DIR, 'pg-query.ts');
-const SHOW_FAKE_NOW = "select current_setting('ripresa.fake_now', true) as v";
+const SHOW_FAKE_NOW = "select current_setting('durabo.fake_now', true) as v";
 
 test("a session's fake clock can be set, moved, read and cleared", async ({ sessions }) => {
   const s = await sessions.open('s');
@@ -78,7 +78,7 @@ test('a process gets the virtual instant through PGOPTIONS or its connection URL
 
   // Existing options are kept.
   expect(fakeNowEnv('2030-01-01T00:00:00Z', '-c statement_timeout=5s')).toEqual({
-    PGOPTIONS: '-c statement_timeout=5s -c ripresa.fake_now=2030-01-01T00:00:00.000Z',
+    PGOPTIONS: '-c statement_timeout=5s -c durabo.fake_now=2030-01-01T00:00:00.000Z',
   });
   const both = fakeNowUrl(`${db.url}?options=${encodeURIComponent('-c statement_timeout=5s')}`, '2030-01-01T00:00:00Z');
   const withBoth = await procs.node('both', PG_QUERY, [`${SHOW_FAKE_NOW}, current_setting('statement_timeout') as timeout`], {
@@ -101,16 +101,16 @@ test('the database default reaches sessions opened later, and open ones keep the
   expect(await readFakeNow(late)).toBe('2033-01-01T00:00:00.000Z');
 });
 
-test('ripresa.now() follows the fake clock', async ({ sessions }) => {
+test('durabo.now() follows the fake clock', async ({ sessions }) => {
   const s = await sessions.open('s');
   const [{ installed }] = (await s.query<{ installed: boolean }>(
-    "select to_regprocedure('ripresa.now()') is not null as installed",
+    "select to_regprocedure('durabo.now()') is not null as installed",
   )) as [{ installed: boolean }];
-  test.skip(!installed, 'ripresa.now() is not installed: the engine is not on this branch yet');
+  test.skip(!installed, 'durabo.now() is not installed: the engine is not on this branch yet');
   await setFakeNow(s, '2034-05-06T07:08:09.010Z');
-  const [{ now }] = (await s.query<{ now: Date }>('select ripresa.now() as now')) as [{ now: Date }];
+  const [{ now }] = (await s.query<{ now: Date }>('select durabo.now() as now')) as [{ now: Date }];
   expect(now.toISOString()).toBe('2034-05-06T07:08:09.010Z');
   await clearFakeNow(s);
-  const [{ real }] = (await s.query<{ real: boolean }>('select ripresa.now() = statement_timestamp() as real')) as [{ real: boolean }];
+  const [{ real }] = (await s.query<{ real: boolean }>('select durabo.now() = statement_timestamp() as real')) as [{ real: boolean }];
   expect(real).toBe(true);
 });

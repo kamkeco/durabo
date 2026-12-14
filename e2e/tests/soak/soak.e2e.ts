@@ -1,9 +1,9 @@
 // The randomised soak (E15, Done-when line 2; release gate 3; soak.ts). The soak itself is heavy:
 //
-//   RIPRESA_E2E_HEAVY=1 RIPRESA_SOAK_SECONDS=86400 scripts/e2e.sh --workers 1 tests/soak/soak.e2e.ts
+//   DURABO_E2E_HEAVY=1 DURABO_SOAK_SECONDS=86400 scripts/e2e.sh --workers 1 tests/soak/soak.e2e.ts
 //
-// (RIPRESA_SOAK_SECONDS defaults to 300; the seed is printed and in the report, and
-// RIPRESA_E2E_SEED replays it). By default the runner's own tests run: a short soak writes its
+// (DURABO_SOAK_SECONDS defaults to 300; the seed is printed and in the report, and
+// DURABO_E2E_SEED replays it). By default the runner's own tests run: a short soak writes its
 // whole report, and a violation stops a soak at once and keeps its database.
 
 import { existsSync, readFileSync } from 'node:fs';
@@ -14,12 +14,12 @@ import { DEFAULT_CHECKS } from './checks.ts';
 import { runSoak, type SoakOptions, soakOptionsFromEnv } from './soak.ts';
 import { DEFAULT_WORKLOAD } from './workload.ts';
 
-const HEAVY = process.env.RIPRESA_E2E_HEAVY === '1';
+const HEAVY = process.env.DURABO_E2E_HEAVY === '1';
 const FROM_ENV = soakOptionsFromEnv();
 
 /** A soak short enough for the default suite: one worker of each SDK, quick cadences, retention of 3 s. */
 function shortSoak(seed: number, seconds: number, quietSeconds: number, outDir: string): SoakOptions {
-  const base = soakOptionsFromEnv({ RIPRESA_E2E_SEED: String(seed), RIPRESA_SOAK_OUT: outDir });
+  const base = soakOptionsFromEnv({ DURABO_E2E_SEED: String(seed), DURABO_SOAK_OUT: outDir });
   return {
     ...base,
     seconds,
@@ -52,14 +52,14 @@ function shortSoak(seed: number, seconds: number, quietSeconds: number, outDir: 
   };
 }
 
-test('the randomised soak: RIPRESA_SOAK_SECONDS of mixed workflows under random faults finds no invariant violation', { timeout: (FROM_ENV.seconds + FROM_ENV.quietSeconds + 600) * 1_000 }, async ({
+test('the randomised soak: DURABO_SOAK_SECONDS of mixed workflows under random faults finds no invariant violation', { timeout: (FROM_ENV.seconds + FROM_ENV.quietSeconds + 600) * 1_000 }, async ({
   db,
   invariants,
   network,
   python,
   typescript,
 }) => {
-  test.skip(!HEAVY, 'the soak is heavy: RIPRESA_E2E_HEAVY=1 runs it (RIPRESA_SOAK_SECONDS, default 300)');
+  test.skip(!HEAVY, 'the soak is heavy: DURABO_E2E_HEAVY=1 runs it (DURABO_SOAK_SECONDS, default 300)');
   const report = await runSoak({ db, invariants, network, python, typescript }, FROM_ENV);
   console.log(`soak report: ${join(FROM_ENV.outDir, 'report.md')}`);
   expect(report.violations, `seed ${report.seed}; ${report.replay}`).toEqual([]);
@@ -77,7 +77,7 @@ test('a short soak writes its report: the seed, counts by feature, fault and out
   const report = await runSoak({ db, invariants, network, python, typescript }, shortSoak(918273, 15, 40, outDir));
   expect(report.violations).toEqual([]);
   expect(report).toMatchObject({ ok: true, phase: 'done', seed: 918273, unfinished: 0 });
-  expect(report.replay).toContain('RIPRESA_E2E_SEED=918273');
+  expect(report.replay).toContain('DURABO_E2E_SEED=918273');
   expect(report.enqueued).toBeGreaterThan(30);
   expect(Object.keys(report.counts.features).length).toBeGreaterThan(15);
   expect(Object.values(report.counts.faults).reduce((a, b) => a + b, 0)).toBeGreaterThan(3);
@@ -135,7 +135,7 @@ test('a violation stops the soak at once, with its evidence and seed in the repo
   const md = readFileSync(join(outDir, 'report.md'), 'utf8');
   expect(md).toContain('# Soak FAILED: seed 5150');
   expect(md).toContain(`database kept for inspection: ${kept[0]}`);
-  expect(md).toContain('RIPRESA_E2E_SEED=5150');
+  expect(md).toContain('DURABO_E2E_SEED=5150');
   expect(existsSync(join(outDir, 'report.json'))).toBe(true);
   // A planted violation stays in this database: the teardown's catalog doesn't read the ledger.
 });

@@ -1,4 +1,4 @@
-// The SQL reference runner: a complete Ripresa worker that calls the ripresa_v1 functions
+// The SQL reference runner: a complete Durabo worker that calls the durabo_v1 functions
 // directly, with no SDK, following the SDK steps of docs/design/core-contract.md section 6. It is
 // the example SDK authors read (conformance/README.md walks through it), and the runner every
 // scenario's golden was first generated with. Comments cite the contract's step numbers.
@@ -224,7 +224,7 @@ function sqlstate(error: unknown): string | undefined {
 }
 
 /**
- * Microseconds since 1970 of an ISO 8601 time with Z or an offset, as ripresa.iso() and jsonb write
+ * Microseconds since 1970 of an ISO 8601 time with Z or an offset, as durabo.iso() and jsonb write
  * them. Exact: a stored wake time has microseconds, which a JavaScript Date would drop.
  */
 export function micros(text: string): bigint | undefined {
@@ -451,7 +451,7 @@ export class SqlRunner {
       case 'start': return this.start(command);
       case 'enqueue': return this.enqueue(command);
       case 'cancel': {
-        const { rows } = await this.pool.query<{ status: string }>('select ripresa_v1.cancel($1) as status', [command.task_id]);
+        const { rows } = await this.pool.query<{ status: string }>('select durabo_v1.cancel($1) as status', [command.task_id]);
         this.protocol.emit({ event: 'cancel_result', id: command.id, status: rows[0]!.status });
         return;
       }
@@ -477,10 +477,10 @@ export class SqlRunner {
     this.pool.on('error', (error) => process.stderr.write(`idle connection lost: ${error.message}\n`));
     this.config = config;
     this.renewer = await this.connectRenewer();
-    const range = await this.pool.query<{ min: number; max: number }>('select * from ripresa_v1.protocol_range()');
+    const range = await this.pool.query<{ min: number; max: number }>('select * from durabo_v1.protocol_range()');
     if (range.rows[0]!.min > 1 || range.rows[0]!.max < 1) throw new Error('the engine does not speak protocol 1');
-    await this.pool.query('select ripresa_v1.register_worker($1, $2)', [this.workerId, JSON.stringify({
-      queues: this.options.queues, capabilities: this.capabilities(), sdk: 'ripresa-sql-reference', pid: process.pid,
+    await this.pool.query('select durabo_v1.register_worker($1, $2)', [this.workerId, JSON.stringify({
+      queues: this.options.queues, capabilities: this.capabilities(), sdk: 'durabo-sql-reference', pid: process.pid,
     })]);
     if (this.options.wake_ups === true) await this.listen(command.database_url);
     this.#loops = [this.claimLoop(), this.tickLoop(), this.renewLoop()];
@@ -495,13 +495,13 @@ export class SqlRunner {
     });
   }
 
-  // The producer side: enqueue and cancel through ripresa_v1, as a client library would.
+  // The producer side: enqueue and cancel through durabo_v1, as a client library would.
   async enqueue(command: Extract<Command, { type: 'enqueue' }>): Promise<void> {
     try {
       const payload = escaped(encodeTagged(command.payload ?? null, 'payload') ?? 'null');
       const options = encodeTagged(optionsInUnit(command.options ?? {}), 'options') ?? '{}';
       const send = async (client: pg.Pool | pg.PoolClient): Promise<Array<{ task_id: string; created: boolean }>> => (await client.query<{ task_id: string; created: boolean }>(
-        'select task_id, created from ripresa_v1.enqueue($1, $2, $3::jsonb, $4::jsonb)', [command.queue, command.task, payload, options])).rows;
+        'select task_id, created from durabo_v1.enqueue($1, $2, $3::jsonb, $4::jsonb)', [command.queue, command.task, payload, options])).rows;
       const rows = command.transaction === undefined ? await send(this.pool) : await this.inCallerTransaction(command.transaction, send);
       this.protocol.emit({ event: 'enqueued', id: command.id, task_id: rows[0]!.task_id, created: rows[0]!.created });
     } catch (error) {
@@ -549,7 +549,7 @@ export class SqlRunner {
       const { rows } = await this.pool.query<Claimed>(
         `select c.task_id, c.epoch::text as epoch, c.lease_token, c.queue, c.task, c.handler_version::text as handler_version, c.payload, c.parent_id, j ->> 'now' as now,
                 j ->> 'lease_expires_at' as lease_expires_at, c.more, c.run::text as run
-           from ripresa_v1.claim($1, $2, $3, $4, $5) as c cross join lateral (select to_jsonb(c) - 'payload' as j) as x`,
+           from durabo_v1.claim($1, $2, $3, $4, $5) as c cross join lateral (select to_jsonb(c) - 'payload' as j) as x`,
         [this.workerId, queue, JSON.stringify(this.capabilities()), free, this.options.lease_ms]);
       // A claim reply that arrives with less than half the lease left, measured from when the claim
       // was sent, is dropped without running the task and without releasing it: its lease runs out
@@ -590,15 +590,15 @@ export class SqlRunner {
     const listener = new pg.Client({ connectionString: url, keepAlive: true });
     listener.on('error', (error) => process.stderr.write(`listener lost: ${error.message}\n`));
     listener.on('notification', (n) => {
-      if (!n.channel.startsWith('ripresa_wake_')) return;
+      if (!n.channel.startsWith('durabo_wake_')) return;
       this.#notified = true;
       this.#wake?.();
     });
     await listener.connect();
-    const { rows } = await listener.query<{ channel: string }>('select channel from ripresa_v1.queue_channels($1::text[])', [this.options.queues]);
+    const { rows } = await listener.query<{ channel: string }>('select channel from durabo_v1.queue_channels($1::text[])', [this.options.queues]);
     this.#channels = [...new Set(rows.map((r) => r.channel))];
     for (const channel of this.#channels) {
-      if (!/^ripresa_wake_[0-9]{1,2}$/.test(channel)) throw new Error(`queue_channels answered ${channel}, no wake channel`);
+      if (!/^durabo_wake_[0-9]{1,2}$/.test(channel)) throw new Error(`queue_channels answered ${channel}, no wake channel`);
       await listener.query(`listen ${channel}`); // lowercase: no quoting
     }
     this.#listener = listener;
@@ -615,7 +615,7 @@ export class SqlRunner {
     const work = JSON.stringify(this.options.queues.map((queue) => ({ queue, capabilities: this.capabilities() })));
     this.#notified = false;
     const { rows } = await listener.query<{ channel: string; key: string | null; state: string }>(
-      'select channel, key, state from ripresa_v1.wake_arm($1::text[], $2::jsonb)', [this.#channels, work]);
+      'select channel, key, state from durabo_v1.wake_arm($1::text[], $2::jsonb)', [this.#channels, work]);
     const armed = rows.filter((r) => r.key === 'arm').map((r) => r.channel);
     const covered = rows.filter((r) => r.key === 'cover').map((r) => r.channel);
     const asleep = rows.length > 0 && rows.every((r) => r.state === 'armed' || r.state === 'covered');
@@ -629,14 +629,14 @@ export class SqlRunner {
       });
     }
     this.#wake = undefined;
-    if (armed.length + covered.length > 0) await listener.query('select * from ripresa_v1.wake_release($1::text[], $2::text[])', [armed, covered]);
+    if (armed.length + covered.length > 0) await listener.query('select * from durabo_v1.wake_release($1::text[], $2::text[])', [armed, covered]);
     return asleep || rows.some((r) => r.state === 'work') ? 0 : 10;
   }
 
   // Step 3: tick at least once a second, busy or not, so expired leases get reaped.
   async tickLoop(): Promise<void> {
     await this.loop('tick', () => this.stopping, async () => {
-      await this.pool.query('select * from ripresa_v1.tick($1)', [this.workerId]);
+      await this.pool.query('select * from durabo_v1.tick($1)', [this.workerId]);
       return Math.min(1000, this.options.poll_ms * 10);
     });
   }
@@ -676,7 +676,7 @@ export class SqlRunner {
     const sentAt = Date.now();
     try {
       const { rows } = await this.renewer.query<{ task_id: string; status: string }>(
-        'select task_id, status from ripresa_v1.renew($1, $2, $3)', [this.workerId, JSON.stringify(leases), this.options.lease_ms]);
+        'select task_id, status from durabo_v1.renew($1, $2, $3)', [this.workerId, JSON.stringify(leases), this.options.lease_ms]);
       for (const row of rows) {
         const r = due.find((d) => d.lease.taskId === row.task_id);
         if (r !== undefined && this.running.get(row.task_id) === r) this.renewed(r, row.status, sentAt);
@@ -1004,7 +1004,7 @@ export class SqlRunner {
             const hole = refused(op);
             if (hole !== undefined) throw hole;
             const id = String(ins.id);
-            if (!/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(id) || id.startsWith('ripresa:')) {
+            if (!/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(id) || id.startsWith('durabo:')) {
               throw profileError(new ValueProfileError(`patch id ${JSON.stringify(id)}: not a name, or reserved for the SDK`), op);
             }
             let answer = answers.get(id);
@@ -1197,7 +1197,7 @@ export class SqlRunner {
   async transactionRecord(lease: Lease, seq: number, name: string, value: string, xact: string | null, signal: AbortSignal,
     client?: pg.PoolClient): Promise<{ status: string; ok: string | null }> {
     if (signal.aborted) throw signal.reason as Error;
-    const sql = "select status, value::text as value, value -> 'ok' as ok from ripresa_v1.transaction_checkpoint($1, $2, $3, $4, $5, $6::jsonb, $7::xid8)";
+    const sql = "select status, value::text as value, value -> 'ok' as ok from durabo_v1.transaction_checkpoint($1, $2, $3, $4, $5, $6::jsonb, $7::xid8)";
     const args = [...this.leaseArgs(lease), seq, name, value, xact];
     let row: { status: string; value: string | null; ok: string | null } | undefined;
     try {
@@ -1303,7 +1303,7 @@ export class SqlRunner {
     const out = new Map<number, StoredCheckpoint>();
     for (let after = -1; ;) {
       const rows = await this.call<StoredCheckpoint & { seq: number }>(
-        "select seq, kind, name, value, value -> 'ok' as ok from ripresa_v1.checkpoints($1, $2, 1000)", [taskId, after]);
+        "select seq, kind, name, value, value -> 'ok' as ok from durabo_v1.checkpoints($1, $2, 1000)", [taskId, after]);
       for (const row of rows) out.set(row.seq, row);
       if (rows.length < 1000) return out;
       after = rows.at(-1)!.seq;
@@ -1316,7 +1316,7 @@ export class SqlRunner {
 
   /** E11's SDK rule 2: the run's highest seq of 0 or more (-1 for none) and its patches in the order taken. */
   async replayOutline(taskId: string): Promise<{ lastSeq: number; patches: string[] }> {
-    const [row] = await this.call<{ last_seq: number | null; patches: string[] | null }>('select last_seq, patches from ripresa_v1.replay_outline($1)', [taskId]);
+    const [row] = await this.call<{ last_seq: number | null; patches: string[] | null }>('select last_seq, patches from durabo_v1.replay_outline($1)', [taskId]);
     return { lastSeq: row?.last_seq ?? -1, patches: row?.patches ?? [] };
   }
 
@@ -1352,7 +1352,7 @@ export class SqlRunner {
     let row: { status: string; seq: number | null; kind: string | null; name: string | null } | undefined;
     try {
       [row] = await this.call<{ status: string; seq: number | null; kind: string | null; name: string | null }>(
-        'select status, seq, kind, name from ripresa_v1.patched($1, $2, $3, $4, $5)', [...this.leaseArgs(lease), k, id]);
+        'select status, seq, kind, name from durabo_v1.patched($1, $2, $3, $4, $5)', [...this.leaseArgs(lease), k, id]);
     } catch (error) {
       if (sqlstate(error) !== 'RP003') throw error;
       throw new UserError({ type: 'task_bound', message: 'the run is at its bound of patches' }, false, op);
@@ -1452,7 +1452,7 @@ export class SqlRunner {
     let row: { status: string; value: string; ok: string | null } | undefined;
     try {
       [row] = await this.call<{ status: string; value: string; ok: string | null }>(
-        "select status, value, value -> 'ok' as ok from ripresa_v1.put_checkpoint($1, $2, $3, $4, $5, $6, $7::jsonb)", [taskId, epoch, token, seq, 'step', name, value]);
+        "select status, value, value -> 'ok' as ok from durabo_v1.put_checkpoint($1, $2, $3, $4, $5, $6, $7::jsonb)", [taskId, epoch, token, seq, 'step', name, value]);
     } catch (error) {
       if (sqlstate(error)?.startsWith('22')) throw profileError(error, op); // a step value or error the profile refuses
       throw error;
@@ -1473,7 +1473,7 @@ export class SqlRunner {
       type: 'nondeterminism', message: why !== undefined ? `operation ${seq} (${kind} "${name}"): ${why}` : `operation ${seq}: the handler ran ${kind} "${name}", the history has ${has}`,
       seq, replayed: { kind, name }, ...(recorded === undefined ? {} : { recorded }),
     };
-    const [row] = await this.call<{ status: string }>('select ripresa_v1.quarantine($1, $2, $3, $4) as status', [...this.leaseArgs(lease), JSON.stringify(reason)]);
+    const [row] = await this.call<{ status: string }>('select durabo_v1.quarantine($1, $2, $3, $4) as status', [...this.leaseArgs(lease), JSON.stringify(reason)]);
     return row!.status === 'quarantined' ? 'quarantined' : 'lease_lost';
   }
 
@@ -1500,7 +1500,7 @@ export class SqlRunner {
   async undecodable(lease: Lease, seq: number, stored: StoredCheckpoint): Promise<HandlerOutcome> {
     await this.settleEscaped(lease, true);
     const reason = { type: 'undecodable_checkpoint', message: `operation ${seq} (${stored.kind} "${stored.name}"): its stored value can't be decoded` };
-    const [row] = await this.call<{ status: string }>('select ripresa_v1.quarantine($1, $2, $3, $4) as status', [...this.leaseArgs(lease), JSON.stringify(reason)]);
+    const [row] = await this.call<{ status: string }>('select durabo_v1.quarantine($1, $2, $3, $4) as status', [...this.leaseArgs(lease), JSON.stringify(reason)]);
     return row!.status === 'quarantined' ? 'quarantined' : 'lease_lost';
   }
 
@@ -1515,14 +1515,14 @@ export class SqlRunner {
   /** A claimed task with no handler here: quarantined as unknown_task. */
   async unknownTask(lease: Lease, task: string): Promise<HandlerOutcome> {
     const reason = { type: 'unknown_task', message: `this worker has no handler for task ${JSON.stringify(task)}` };
-    const [row] = await this.call<{ status: string }>('select ripresa_v1.quarantine($1, $2, $3, $4) as status', [...this.leaseArgs(lease), JSON.stringify(reason)]);
+    const [row] = await this.call<{ status: string }>('select durabo_v1.quarantine($1, $2, $3, $4) as status', [...this.leaseArgs(lease), JSON.stringify(reason)]);
     return row!.status === 'quarantined' ? 'quarantined' : 'lease_lost';
   }
 
   /** Step 6: a payload the runner can't decode quarantines the task, naming no value. */
   async undecodablePayload(lease: Lease): Promise<HandlerOutcome> {
     const reason = { type: 'undecodable_checkpoint', message: "the task's payload can't be decoded" };
-    const [row] = await this.call<{ status: string }>('select ripresa_v1.quarantine($1, $2, $3, $4) as status', [...this.leaseArgs(lease), JSON.stringify(reason)]);
+    const [row] = await this.call<{ status: string }>('select durabo_v1.quarantine($1, $2, $3, $4) as status', [...this.leaseArgs(lease), JSON.stringify(reason)]);
     return row!.status === 'quarantined' ? 'quarantined' : 'lease_lost';
   }
 
@@ -1535,7 +1535,7 @@ export class SqlRunner {
       type: 'nondeterminism', message: `the handler returned before operation ${first} (${c.kind} "${c.name}"), which the history has`,
       seq: first, replayed: { kind: 'return' }, recorded: { kind: c.kind, name: c.name },
     };
-    const [row] = await this.call<{ status: string }>('select ripresa_v1.quarantine($1, $2, $3, $4) as status', [...this.leaseArgs(lease), JSON.stringify(reason)]);
+    const [row] = await this.call<{ status: string }>('select durabo_v1.quarantine($1, $2, $3, $4) as status', [...this.leaseArgs(lease), JSON.stringify(reason)]);
     return row!.status === 'quarantined' ? 'quarantined' : 'lease_lost';
   }
 
@@ -1565,7 +1565,7 @@ export class SqlRunner {
       await this.checkpointGate('before_sleep', lease, attempt, signal, op, name);
     }
     const [row] = (await this.call<{ status: string; wake_at: string | null }>(
-      'select status, wake_at from ripresa_v1.sleep($1, $2, $3, $4, $5, $6, $7)', [...this.leaseArgs(lease), seq, name, args.wakeAt, args.delay])) as [{ status: string; wake_at: string | null }];
+      'select status, wake_at from durabo_v1.sleep($1, $2, $3, $4, $5, $6, $7)', [...this.leaseArgs(lease), seq, name, args.wakeAt, args.delay])) as [{ status: string; wake_at: string | null }];
     if (ins.rejected !== undefined) this.protocol.emit({ event: 'op_accepted', task_id: lease.taskId, attempt, op });
     if (row.status === 'conflict') throw new Conflict(seq, 'sleep', name); // nothing changed; the lease is kept
     if (row.status === 'lease_lost') return 'lease_lost';
@@ -1612,17 +1612,17 @@ export class SqlRunner {
       let sql: string;
       let args: unknown[];
       if (kind === 'spawn') {
-        sql = 'select status, json_build_object(\'task_id\', child_id, \'created\', created)::text as value from ripresa_v1.spawn($1, $2, $3, $4, $5, $6, $7::jsonb, $8::jsonb)';
+        sql = 'select status, json_build_object(\'task_id\', child_id, \'created\', created)::text as value from durabo_v1.spawn($1, $2, $3, $4, $5, $6, $7::jsonb, $8::jsonb)';
         args = [seq, name, ins.task, escaped(encodeTagged(ins.payload ?? null, 'payload') ?? 'null'), encodeTagged(optionsInUnit((ins.options ?? {}) as Record<string, unknown>), 'options') ?? '{}'];
       } else if (kind === 'send') {
         const to = ins.to === 'parent' ? { task_id: o.parent } : isRecord(ins.to) && 'child' in ins.to ? { task_id: child(ins.to.child) } : ins.to;
-        sql = 'select status, value::text as value from ripresa_v1.send($1, $2, $3, $4, $5, $6::jsonb, $7, $8::jsonb)';
+        sql = 'select status, value::text as value from durabo_v1.send($1, $2, $3, $4, $5, $6::jsonb, $7, $8::jsonb)';
         args = [seq, name, JSON.stringify(to), ins.topic, escaped(encodeTagged(ins.payload ?? null, 'payload') ?? 'null')];
       } else if (kind === 'receive') {
-        sql = 'select status, outcome::text as value from ripresa_v1.receive($1, $2, $3, $4, $5, $6, $7)';
+        sql = 'select status, outcome::text as value from durabo_v1.receive($1, $2, $3, $4, $5, $6, $7)';
         args = [seq, name, ins.topic, ins.timeout_ms === undefined ? null : durationMs(ins.timeout_ms, 'timeout_ms')];
       } else {
-        sql = 'select status, outcome::text as value from ripresa_v1.wait_tasks($1, $2, $3, $4, $5, $6::uuid[], $7, $8, $9::jsonb)';
+        sql = 'select status, outcome::text as value from durabo_v1.wait_tasks($1, $2, $3, $4, $5, $6::uuid[], $7, $8, $9::jsonb)';
         args = [seq, name, ids, this.waitMode(ins), ins.timeout_ms === undefined ? null : durationMs(ins.timeout_ms, 'timeout_ms'),
           JSON.stringify(ins.cancel_on_timeout === false ? { cancel_on_timeout: false } : {})];
       }
@@ -1709,7 +1709,7 @@ export class SqlRunner {
     const rows: Row[] = [];
     for (let after = -1; ;) {
       const page = await this.call<Row>(
-        'select idx, task_id, state, result::text as result, error::text as error from ripresa_v1.wait_results($1, $2, $3, 1000)', [taskId, seq, after]);
+        'select idx, task_id, state, result::text as result, error::text as error from durabo_v1.wait_results($1, $2, $3, 1000)', [taskId, seq, after]);
       rows.push(...page);
       if (page.length < 1000) break;
       after = page.at(-1)!.idx;
@@ -1750,7 +1750,7 @@ export class SqlRunner {
     };
     let row: { status: string };
     try {
-      [row] = (await this.call<{ status: string }>('select status from ripresa_v1.continue_as_new($1, $2, $3, $4::jsonb, $5::jsonb)',
+      [row] = (await this.call<{ status: string }>('select status from durabo_v1.continue_as_new($1, $2, $3, $4::jsonb, $5::jsonb)',
         [...this.leaseArgs(lease), escaped(encodeTagged(ins.payload ?? null, 'payload') ?? 'null'), JSON.stringify(options)])) as [{ status: string }];
     } catch (error) {
       // E11: continuing into a drained version, given or kept, is refused (RP004) with nothing written:
@@ -1769,7 +1769,7 @@ export class SqlRunner {
   /** The producer's send (rule 12): the delivery and the task reached, or the bound it hit. */
   async produceSend(command: Extract<Command, { type: 'send' }>): Promise<void> {
     try {
-      const { rows } = await this.pool.query<{ status: string; task_id: string | null }>('select status, task_id from ripresa_v1.send($1::jsonb, $2, $3::jsonb)',
+      const { rows } = await this.pool.query<{ status: string; task_id: string | null }>('select status, task_id from durabo_v1.send($1::jsonb, $2, $3::jsonb)',
         [JSON.stringify(command.target), command.topic, escaped(encodeTagged(command.payload ?? null, 'payload') ?? 'null')]);
       this.protocol.emit({ event: 'sent', id: command.id, task_id: rows[0]!.task_id, delivery: rows[0]!.status });
     } catch (error) {
@@ -1793,7 +1793,7 @@ export class SqlRunner {
     let status: string;
     try {
       [{ status }] = (await this.call<{ status: string }>(
-        'select ripresa_v1.complete($1, $2, $3, $4::jsonb) as status', [...this.leaseArgs(lease), escaped(result)])) as [{ status: string }];
+        'select durabo_v1.complete($1, $2, $3, $4::jsonb) as status', [...this.leaseArgs(lease), escaped(result)])) as [{ status: string }];
     } catch (error) {
       if (!sqlstate(error)?.startsWith('22')) throw error;
       return this.fail(lease, attempt, profileError(error, op), signal);
@@ -1814,7 +1814,7 @@ export class SqlRunner {
       throw stop;
     }
     const send = (e: UserError): Promise<Array<{ status: string }>> => this.call<{ status: string }>(
-      'select status from ripresa_v1.fail($1, $2, $3, $4::jsonb, $5)', [...this.leaseArgs(lease), JSON.stringify(e.error), e.retryable]);
+      'select status from durabo_v1.fail($1, $2, $3, $4::jsonb, $5)', [...this.leaseArgs(lease), JSON.stringify(e.error), e.retryable]);
     let row: { status: string } | undefined;
     try {
       [row] = await send(error);
@@ -1834,11 +1834,11 @@ export class SqlRunner {
   async stopped(lease: Lease, outcome: HandlerOutcome): Promise<HandlerOutcome> {
     await this.settleEscaped(lease, true);
     if (outcome === 'cancelled') {
-      const [row] = await this.call<{ status: string }>('select ripresa_v1.acknowledge_cancel($1, $2, $3) as status', this.leaseArgs(lease));
+      const [row] = await this.call<{ status: string }>('select durabo_v1.acknowledge_cancel($1, $2, $3) as status', this.leaseArgs(lease));
       return row!.status === 'cancelled' ? 'cancelled' : 'lease_lost';
     }
     if (outcome === 'released') {
-      const [row] = await this.call<{ status: string }>('select ripresa_v1.release($1, $2, $3) as status', this.leaseArgs(lease));
+      const [row] = await this.call<{ status: string }>('select durabo_v1.release($1, $2, $3) as status', this.leaseArgs(lease));
       return row!.status === 'ok' ? 'released' : row!.status === 'cancelled' ? 'cancelled' : 'lease_lost';
     }
     return outcome; // a lost lease: do nothing (step 7)
@@ -1871,8 +1871,8 @@ export class SqlRunner {
     const keys = budget.keys ?? [];
     const amounts = encodeTagged(budget.reserve, 'budget.reserve') ?? '{}';
     const [row] = await this.call<{ status: string; unit: string | null; key: string | null }>(keys.length === 0
-      ? 'select status, unit, key from ripresa_v1.budget_reserve($1, $2, $3, $4, $5::jsonb)'
-      : 'select status, unit, key from ripresa_v1.budget_reserve($1, $2, $3, $4, $5::jsonb, $6::text[])',
+      ? 'select status, unit, key from durabo_v1.budget_reserve($1, $2, $3, $4, $5::jsonb)'
+      : 'select status, unit, key from durabo_v1.budget_reserve($1, $2, $3, $4, $5::jsonb, $6::text[])',
     keys.length === 0 ? [...this.leaseArgs(lease), seq, amounts] : [...this.leaseArgs(lease), seq, amounts, keys]);
         if (row!.status === 'lease_lost') throw new Stop('lease_lost');
         return row!;
@@ -1891,11 +1891,11 @@ export class SqlRunner {
           await client.query('begin');
           try {
             const usage = encodeTagged(budget.usage ?? budget.reserve, 'budget.usage') ?? '{}';
-            const settled = (await client.query<{ s: string }>('select ripresa_v1.budget_settle($1, $2, $3, $4, $5::jsonb) as s',
+            const settled = (await client.query<{ s: string }>('select durabo_v1.budget_settle($1, $2, $3, $4, $5::jsonb) as s',
               [...this.leaseArgs(lease), seq, usage])).rows[0]!.s;
             if (settled === 'lease_lost') throw new Stop('lease_lost');
             const row = (await client.query<{ status: string; value: string; ok: string | null }>(
-              "select status, value, value -> 'ok' as ok from ripresa_v1.put_checkpoint($1, $2, $3, $4, $5, $6, $7::jsonb)",
+              "select status, value, value -> 'ok' as ok from durabo_v1.put_checkpoint($1, $2, $3, $4, $5, $6, $7::jsonb)",
               [...this.leaseArgs(lease), seq, 'step', name, value])).rows[0]!;
             if (row.status === 'lease_lost') throw new Stop('lease_lost');
             if (row.status === 'conflict') throw new Conflict(seq, 'step', name);

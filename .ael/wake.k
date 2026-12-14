@@ -4,7 +4,7 @@ import ael.impl
 
 ael.Interface("wake_hints") {
     title = "Payload-free wake and result hints"
-    statement = "Use queue_channels for ripresa_wake_0 through ripresa_wake_63, result_channel for ripresa_result_<32 hex> and a private ripresa_ping_ suffix. A wake is empty or handover. Never include task data."
+    statement = "Use queue_channels for durabo_wake_0 through durabo_wake_63, result_channel for durabo_result_<32 hex> and a private durabo_ping_ suffix. A wake is empty or handover. Never include task data."
     mechanism = "stream"
     delivery = "Transactional NOTIFY is lossy and coalescible. Re-read committed state after every hint and on independent safety polls."
     compatibility = "Protocol 1 channels and wake_* statuses."
@@ -12,9 +12,9 @@ ael.Interface("wake_hints") {
 
 impl.Bind(ref.interface("wake_hints")) {
     code = [
-        impl.file("sql/ripresa/600_notify.sql")
-        impl.file("sql/ripresa/610_notify_api.sql")
-        impl.file("sql/ripresa/620_wake.sql")
+        impl.file("sql/durabo/600_notify.sql")
+        impl.file("sql/durabo/610_notify_api.sql")
+        impl.file("sql/durabo/620_wake.sql")
     ]
     verified_by = [
         impl.file("e2e/tests/notify/shards.e2e.ts")
@@ -32,7 +32,7 @@ ael.Config(ref.component("wake"), "notifications") {
 }
 
 impl.Bind(ref.component("wake").config("notifications")) {
-    code = [impl.file("sql/ripresa/600_notify.sql"), impl.file("sql/ripresa/610_notify_api.sql")]
+    code = [impl.file("sql/durabo/600_notify.sql"), impl.file("sql/durabo/610_notify_api.sql")]
     verified_by = [impl.file("e2e/tests/notify/switch.e2e.ts"), impl.file("e2e/tests/notify/flip.e2e.ts")]
 }
 
@@ -101,7 +101,7 @@ ael.State(ref.component("wake"), "keys") {
 }
 
 impl.Bind(ref.component("wake").state("keys")) {
-    code = [impl.file("sql/ripresa/620_wake.sql")]
+    code = [impl.file("sql/durabo/620_wake.sql")]
 }
 
 ael.State(ref.component("wake"), "assignment") {
@@ -113,7 +113,7 @@ ael.State(ref.component("wake"), "assignment") {
 }
 
 impl.Bind(ref.component("wake").state("assignment")) {
-    code = [impl.file("sql/ripresa/600_notify.sql"), impl.file("sql/ripresa/610_notify_api.sql")]
+    code = [impl.file("sql/durabo/600_notify.sql"), impl.file("sql/durabo/610_notify_api.sql")]
 }
 
 ael.Operation(ref.component("wake"), "arm") {
@@ -134,7 +134,7 @@ ael.Operation(ref.component("wake"), "arm") {
 }
 
 impl.Bind(ref.component("wake").operation("arm")) {
-    code = [impl.file("sql/ripresa/620_wake.sql")]
+    code = [impl.file("sql/durabo/620_wake.sql")]
     verified_by = [impl.file("e2e/tests/notify/listener.e2e.ts"), impl.file("e2e/tests/notify/waits.e2e.ts")]
 }
 
@@ -154,7 +154,7 @@ ael.Operation(ref.component("wake"), "signal") {
 }
 
 impl.Bind(ref.component("wake").operation("signal")) {
-    code = [impl.file("sql/ripresa/600_notify.sql")]
+    code = [impl.file("sql/durabo/600_notify.sql")]
     verified_by = [
         impl.file("e2e/tests/notify/producer.e2e.ts")
         impl.file("e2e/tests/notify/health.e2e.ts")
@@ -175,7 +175,7 @@ ael.Operation(ref.component("wake"), "release") {
 }
 
 impl.Bind(ref.component("wake").operation("release")) {
-    code = [impl.file("sql/ripresa/620_wake.sql")]
+    code = [impl.file("sql/durabo/620_wake.sql")]
     verified_by = [
         impl.file("e2e/tests/sdk-python/wake-notify-faults.e2e.ts")
         impl.file("e2e/tests/sdk-python/wake-faults.e2e.ts")
@@ -193,7 +193,7 @@ ael.Operation(ref.component("wake"), "result") {
 }
 
 impl.Bind(ref.component("wake").operation("result")) {
-    code = [impl.file("sql/ripresa/600_notify.sql"), impl.file("sql/ripresa/610_notify_api.sql")]
+    code = [impl.file("sql/durabo/600_notify.sql"), impl.file("sql/durabo/610_notify_api.sql")]
     verified_by = [impl.file("e2e/tests/notify/results.e2e.ts")]
 }
 

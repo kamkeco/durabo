@@ -2,7 +2,7 @@
 // fleet run"), with the scope epics/STATUS.md decided: it reads its from-version from ci/upgrade-from,
 // installs that version's engine into a database of its own, runs that version's Python and
 // TypeScript workers on a workload while a producer enqueues and an analytics reader holds the tasks
-// table, migrates with the current CLI (`ripresa migrate`, its dry run first) over the current bundle
+// table, migrates with the current CLI (`durabo migrate`, its dry run first) over the current bundle
 // plus the test-only DEMO migration, adds the current code's workers beside the old ones, drains, and
 // checks: every task final as planned, no effect twice in one epoch (the ledger, e2e.fx), no wait
 // behind the migration's locks past the declared budget (sampled), every hold within its step's
@@ -11,7 +11,7 @@
 //
 // Before the first release candidate ci/upgrade-from holds `HEAD`: the job installs the current
 // engine and runs the current workers as the "old" fleet, which is what a release-less tree can
-// check. Once it names a commit or tag, an engine whose SQL (sql/ripresa, sql/migrations) changed
+// check. Once it names a commit or tag, an engine whose SQL (sql/durabo, sql/migrations) changed
 // since then with no new bundle step fails the job at once: the base bundle may be edited in place
 // only before the first release candidate, and an upgrade from such a commit can't reach HEAD's
 // schema. Otherwise the job upgrades for real, from a `git archive` of that commit.
@@ -36,17 +36,17 @@ import { type Bundle, bundleFile, DEMO, FINISH, releaseBundle, type Step } from 
 
 export const UPGRADE_FROM_FILE = join(REPO_ROOT, 'ci', 'upgrade-from');
 /** What the job compares between the from-version and HEAD: the engine's SQL and its migrations. */
-export const ENGINE_PATHS = ['sql/ripresa', 'sql/migrations'] as const;
+export const ENGINE_PATHS = ['sql/durabo', 'sql/migrations'] as const;
 /** The workload's queues: parents on `waits`, children on `kids` (the e2e workers' E06 tasks). */
 export const QUEUES = ['waits', 'kids'] as const;
 /** Tasks enqueued before the fleet starts on a queue no worker serves: the active set a step meets. */
 const IDLE_QUEUE = 'up_idle';
 /**
  * The name every migrate CLI gives its sessions (its fallback application_name). The job's run names
- * its own after it and its database (`ripresa-migrate-<database>`, through PGAPPNAME), and the
+ * its own after it and its database (`durabo-migrate-<database>`, through PGAPPNAME), and the
  * sampler filters by database and name before matching the measured CLI's run ID and backend.
  */
-export const MIGRATOR = 'ripresa-migrate';
+export const MIGRATOR = 'durabo-migrate';
 /** lock_timeout's timer firing late, and the queued session waking, on a loaded machine (online.e2e.ts). */
 export const TIMER_SLACK_MS = 50;
 const FINAL = ['succeeded', 'failed', 'cancelled'];
@@ -55,9 +55,9 @@ function git(...args: string[]): string {
   return execFileSync('git', args, { cwd: REPO_ROOT, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'] }).trim();
 }
 
-/** ci/upgrade-from's one line (comments and blank lines aside), or RIPRESA_UPGRADE_FROM for a local run. */
+/** ci/upgrade-from's one line (comments and blank lines aside), or DURABO_UPGRADE_FROM for a local run. */
 export function upgradeFrom(): string {
-  const env = process.env.RIPRESA_UPGRADE_FROM?.trim();
+  const env = process.env.DURABO_UPGRADE_FROM?.trim();
   if (env) return env;
   const lines = readFileSync(UPGRADE_FROM_FILE, 'utf8')
     .split('\n')
@@ -128,10 +128,10 @@ export function fromTree(from: string): Tree {
   return { from, root };
 }
 
-/** The engine's install script in `tree`: every file of its sql/ripresa, in lexical order (fixtures/db.ts). */
+/** The engine's install script in `tree`: every file of its sql/durabo, in lexical order (fixtures/db.ts). */
 export function treeSql(tree: Tree): EngineSql {
   if (tree.root === REPO_ROOT) return engineSql();
-  const dir = join(tree.root, 'sql', 'ripresa');
+  const dir = join(tree.root, 'sql', 'durabo');
   const files = readdirSync(dir)
     .filter((n) => n.endsWith('.sql'))
     .sort()
@@ -149,7 +149,7 @@ function pythonOf(tree: Tree): string {
   if (known !== undefined) return known;
   const sdk = join(tree.root, 'sdk', 'python');
   const venv = join(sdk, '.venv');
-  execFileSync(process.env.RIPRESA_UV ?? 'uv', ['sync', '--frozen', '--quiet', '--python', '3.13'], { cwd: sdk, stdio: 'pipe', env: { ...process.env, UV_PROJECT_ENVIRONMENT: venv } });
+  execFileSync(process.env.DURABO_UV ?? 'uv', ['sync', '--frozen', '--quiet', '--python', '3.13'], { cwd: sdk, stdio: 'pipe', env: { ...process.env, UV_PROJECT_ENVIRONMENT: venv } });
   const python = join(venv, 'bin', 'python');
   pythons.set(tree.root, python);
   return python;
@@ -162,17 +162,17 @@ async function startWorker(procs: Processes, tree: Tree, sdk: 'python' | 'typesc
     sdk === 'python'
       ? [pythonOf(tree), join(dir, 'worker.py'), '--queues', QUEUES.join(','), '--concurrency', '4']
       : [process.execPath, join(dir, 'worker.ts'), '--queues', QUEUES.join(','), '--concurrency', '4'];
-  return procs.spawn(name, argv, { cwd: dir, env: { RIPRESA_DSN: url, FX_URL: url }, ready: /ripresa\.worker: worker \S+ started/, readyTimeoutMs: 120_000 });
+  return procs.spawn(name, argv, { cwd: dir, env: { DURABO_DSN: url, FX_URL: url }, ready: /durabo\.worker: worker \S+ started/, readyTimeoutMs: 120_000 });
 }
 
 /**
- * The schema of `ripresa` and `ripresa_v1` as sorted lines: relations other than partitions (a
+ * The schema of `durabo` and `durabo_v1` as sorted lines: relations other than partitions (a
  * bucket's partitions are data), their columns in order, indexes, constraints, triggers, policies,
  * sequences, types, functions with their definitions, views, event triggers, every ACL, and the
- * role map's rows (ripresa.role_functions, which migrations extend).
+ * role map's rows (durabo.role_functions, which migrations extend).
  */
 const CATALOG = `
-with s as (select oid, nspname, nspacl from pg_catalog.pg_namespace where nspname in ('ripresa', 'ripresa_v1')),
+with s as (select oid, nspname, nspacl from pg_catalog.pg_namespace where nspname in ('durabo', 'durabo_v1')),
 r as (
   select c.oid, c.oid::regclass::text as name, c.relkind, c.relpersistence, c.reloptions, c.relacl, c.relrowsecurity
     from pg_catalog.pg_class as c
@@ -217,7 +217,7 @@ select line from (
   select format('event trigger %s on %s %s enabled %s', e.evtname, e.evtevent, e.evtfoid::regprocedure, e.evtenabled) from pg_catalog.pg_event_trigger as e
    where e.evtfoid in (select p.oid from pg_catalog.pg_proc as p where p.pronamespace in (select oid from s))
   union all
-  select format('role function %s %s', rf.role, rf.signature) from ripresa.role_functions as rf
+  select format('role function %s %s', rf.role, rf.signature) from durabo.role_functions as rf
 ) as x order by line`;
 
 export async function catalog(url: string): Promise<string[]> {
@@ -252,18 +252,18 @@ export function objectOf(line: string): string {
 }
 
 /**
- * The objects of ripresa and ripresa_v1 in which an install of `from`'s engine SQL and one of this
+ * The objects of durabo and durabo_v1 in which an install of `from`'s engine SQL and one of this
  * tree's differ (CATALOG's lines, by kind and name), the refusal's second line: both installed into
  * scratch databases, before any fleet runs.
  */
 async function differingObjects(from: string): Promise<string> {
   const sha = git('rev-parse', '--verify', `${from}^{commit}`);
-  const names = git('ls-tree', '--name-only', `${sha}:sql/ripresa`)
+  const names = git('ls-tree', '--name-only', `${sha}:sql/durabo`)
     .split('\n')
     .filter((n) => n.endsWith('.sql'))
     .sort();
   // git() trims; each file ends in one newline, as in the tree.
-  const files = names.map((name) => ({ name, text: `${git('show', `${sha}:sql/ripresa/${name}`)}\n` }));
+  const files = names.map((name) => ({ name, text: `${git('show', `${sha}:sql/durabo/${name}`)}\n` }));
   const digest = createHash('sha256');
   for (const f of files) digest.update(`${f.name}\0${f.text}\0`);
   const old: EngineSql = { files, hash: digest.digest('hex').slice(0, 16) };
@@ -277,7 +277,7 @@ async function differingObjects(from: string): Promise<string> {
   const inBefore = new Set(before);
   const inNow = new Set(now);
   const objects = [...new Set([...before.filter((l) => !inNow.has(l)), ...now.filter((l) => !inBefore.has(l))].map(objectOf))].sort();
-  if (objects.length === 0) return 'no object of ripresa or ripresa_v1 differs between an install of the two engines: the edit is in data, comments or layout';
+  if (objects.length === 0) return 'no object of durabo or durabo_v1 differs between an install of the two engines: the edit is in data, comments or layout';
   const shown = objects.slice(0, 20).join(', ');
   return `objects that differ between an install of the two engines (${objects.length}): ${shown}${objects.length > 20 ? `, and ${objects.length - 20} more` : ''}`;
 }
@@ -299,7 +299,7 @@ export interface JobOptions {
   readonly seed?: number;
   /** The producer's pause between two enqueues (default 50 ms). */
   readonly everyMs?: number;
-  /** Where to write the dry run's JSON (`ripresa migrate --dry-run --json`), the upgrade guide's input. */
+  /** Where to write the dry run's JSON (`durabo migrate --dry-run --json`), the upgrade guide's input. */
   readonly dryRunFile?: string;
   /**
    * Started with the job's database URL and the application_name of the run's migrator sessions just
@@ -341,10 +341,10 @@ interface CliEvent {
 
 /**
  * The leading comment the CLI starts a message step's one message with (docs/cli.md, migrate):
- * `/* ripresa-migrate <version>.<step>#<attempt> <run_id> *\/`, which pg_stat_activity.query shows from its
+ * `/* durabo-migrate <version>.<step>#<attempt> <run_id> *\/`, which pg_stat_activity.query shows from its
  * first byte whatever the statement's length.
  */
-const ATTEMPT = String.raw`^/\* ripresa-migrate (\d+\.\d+#\d+) ([0-9a-f-]{36}) \*/`;
+const ATTEMPT = String.raw`^/\* durabo-migrate (\d+\.\d+#\d+) ([0-9a-f-]{36}) \*/`;
 
 interface CliMigrate {
   readonly result: { readonly plan: readonly CliPlanRow[]; readonly steps: readonly CliEvent[]; readonly schema_version: number } | null;
@@ -359,7 +359,7 @@ async function jobBundle(url: string, extra: readonly Step[]): Promise<Bundle> {
   c.on('error', () => {});
   await c.connect();
   try {
-    const sum = (await c.query<{ sum: string }>('select ripresa.migration_checksum($1::jsonb) as sum', [JSON.stringify(migration)])).rows[0]!.sum;
+    const sum = (await c.query<{ sum: string }>('select durabo.migration_checksum($1::jsonb) as sum', [JSON.stringify(migration)])).rows[0]!.sum;
     bundle.migrations.push({ ...migration, checksum: sum });
   } finally {
     await c.end().catch(() => {});
@@ -380,9 +380,9 @@ language plpgsql as $$
 declare t0 timestamptz := clock_timestamp(); t1 timestamptz;
 begin
   -- The lock the migration's ALTER takes, alone first, so its wait is timed apart from the work.
-  lock table ripresa.tasks in row exclusive mode;
+  lock table durabo.tasks in row exclusive mode;
   t1 := clock_timestamp();
-  select e.task_id into o_task_id from ripresa_v1.enqueue(p_queue, p_task, p_payload) as e;
+  select e.task_id into o_task_id from durabo_v1.enqueue(p_queue, p_task, p_payload) as e;
   lock_ms := 1000 * extract(epoch from t1 - t0);
   ms := 1000 * extract(epoch from clock_timestamp() - t0);
 end $$`;
@@ -403,7 +403,7 @@ export async function runUpgradeJob(o: JobOptions): Promise<JobResult> {
       await installEngine(job.directUrl, treeSql(tree));
       await installEngine(ref.directUrl, engineSql());
       const bundle = bundleFile(await jobBundle(ref.directUrl, o.extra ?? []));
-      const env = { RIPRESA_BUNDLE: bundle.path };
+      const env = { DURABO_BUNDLE: bundle.path };
       // This run's migrator: the migrate CLI below names its sessions so (PGAPPNAME), and the
       // sampler takes only this database's sessions of this name, within 63 bytes (NAMEDATALEN).
       const migrator = `${MIGRATOR}-${job.name}`.slice(0, 63);
@@ -428,14 +428,14 @@ export async function runUpgradeJob(o: JobOptions): Promise<JobResult> {
       try {
         await admin.query(FX_DDL);
         await admin.query(PROBE);
-        for (const q of [...QUEUES, IDLE_QUEUE]) await admin.query('select ripresa_v1.put_queue($1)', [q]);
+        for (const q of [...QUEUES, IDLE_QUEUE]) await admin.query('select durabo_v1.put_queue($1)', [q]);
         for (let left = o.seed ?? 2_000; left > 0; left -= 1_000) {
           await admin.query(
-            "select count(*) from ripresa_v1.enqueue_many((select jsonb_agg(jsonb_build_object('queue', $1::text, 'task', 'idle', 'payload', jsonb_build_object('i', g))) from generate_series(1, $2::int) as g))",
+            "select count(*) from durabo_v1.enqueue_many((select jsonb_agg(jsonb_build_object('queue', $1::text, 'task', 'idle', 'payload', jsonb_build_object('i', g))) from generate_series(1, $2::int) as g))",
             [IDLE_QUEUE, Math.min(left, 1_000)],
           );
         }
-        await admin.query('vacuum analyze ripresa.tasks');
+        await admin.query('vacuum analyze durabo.tasks');
 
         // The old fleet.
         for (let i = 0; i < (o.workers ?? 1); i += 1) {
@@ -526,7 +526,7 @@ export async function runUpgradeJob(o: JobOptions): Promise<JobResult> {
           try {
             while (reading) {
               await c.query('begin');
-              await c.query('select count(*) from ripresa.tasks');
+              await c.query('select count(*) from durabo.tasks');
               await sleep(1_000);
               await c.query('commit');
               await sleep(1_000);
@@ -571,7 +571,7 @@ export async function runUpgradeJob(o: JobOptions): Promise<JobResult> {
         const deadline = Date.now() + (o.drainMs ?? 90_000);
         let open = -1;
         while (Date.now() < deadline) {
-          open = (await admin.query<{ n: number }>('select count(*)::int as n from ripresa_test.tasks where queue = any ($1) and state <> all ($2)', [QUEUES, FINAL])).rows[0]!.n;
+          open = (await admin.query<{ n: number }>('select count(*)::int as n from durabo_test.tasks where queue = any ($1) and state <> all ($2)', [QUEUES, FINAL])).rows[0]!.n;
           if (open === 0) break;
           await sleep(250);
         }
@@ -585,7 +585,7 @@ export async function runUpgradeJob(o: JobOptions): Promise<JobResult> {
         failures.push(...errors);
 
         // Every task final as planned.
-        const tasks = (await admin.query<{ id: string; task: string; state: string }>('select id::text, task, state from ripresa_test.tasks where queue = any ($1)', [QUEUES])).rows;
+        const tasks = (await admin.query<{ id: string; task: string; state: string }>('select id::text, task, state from durabo_test.tasks where queue = any ($1)', [QUEUES])).rows;
         const byId = new Map(tasks.map((t) => [t.id, t]));
         const unplanned = tasks.filter((t) => FINAL.includes(t.state) && t.state !== 'succeeded' && !planned.has(t.id));
         if (unplanned.length > 0) failures.push(`${unplanned.length} task(s) ended other than succeeded without being planned to: ${unplanned.slice(0, 5).map((t) => `${t.task} ${t.id} ${t.state}`).join(', ')}`);
@@ -601,7 +601,7 @@ export async function runUpgradeJob(o: JobOptions): Promise<JobResult> {
         if (twice.length > 0) failures.push(`effects recorded twice in one epoch: ${twice.map((r) => `${r.effect} ${r.phase} epoch ${r.attempt} ×${r.n}`).join(', ')}`);
         const again = (await admin.query<{ effect: string; epochs: number }>(
           `select f.effect, count(distinct f.attempt)::int as epochs from e2e.fx as f
-            where f.phase = 'done' and not exists (select 1 from ripresa_test.attempts as a where a.task_id::text = f.task_id and a.outcome = 'lost')
+            where f.phase = 'done' and not exists (select 1 from durabo_test.attempts as a where a.task_id::text = f.task_id and a.outcome = 'lost')
             group by 1 having count(distinct f.attempt) > 1 order by 1 limit 5`,
         )).rows;
         if (again.length > 0) failures.push(`effects run again in a later epoch without a lost lease: ${again.map((r) => `${r.effect} in ${r.epochs} epochs`).join(', ')}`);
@@ -671,7 +671,7 @@ export async function runUpgradeJob(o: JobOptions): Promise<JobResult> {
             }
           }
           const open = (await admin.query<{ n: number }>(
-            `select count(*)::int as n from pg_catalog.pg_proc where pronamespace in ('ripresa'::regnamespace, 'ripresa_v1'::regnamespace) and has_function_privilege('public', oid, 'execute')`,
+            `select count(*)::int as n from pg_catalog.pg_proc where pronamespace in ('durabo'::regnamespace, 'durabo_v1'::regnamespace) and has_function_privilege('public', oid, 'execute')`,
           )).rows[0]!.n;
           if (open > 0) failures.push(`${open} engine function(s) PUBLIC may execute after the upgrade`);
         }

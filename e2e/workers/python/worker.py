@@ -18,8 +18,8 @@ import time
 from types import FrameType
 from typing import Any
 
+import durabo
 import psycopg
-import ripresa
 
 import tasks_diag  # noqa: F401 - registers its tasks on the app
 import tasks_faults
@@ -80,7 +80,7 @@ def _report_cpu(signum: int, frame: FrameType | None) -> None:
 def _slow_stop_lookup(secs: float) -> None:
     """Every lookup of an old listener backend from the pool fails, so it stays recorded, and once
     the worker is stopping each first takes ``secs``."""
-    from ripresa import _sql, _worker
+    from durabo import _sql, _worker
 
     fetch = _worker.Worker.fetch
 
@@ -95,12 +95,12 @@ def _slow_stop_lookup(secs: float) -> None:
 
 
 def _name_renewal(name: str) -> None:
-    """The keeper's renewal connection, opened in its ripresa-renewer thread, gets application_name
+    """The keeper's renewal connection, opened in its durabo-renewer thread, gets application_name
     ``name``: a test's database can then tell it from the pool's, which shares its DSN."""
     connect = psycopg.connect
 
     def named(*args: Any, **kwargs: Any) -> Any:
-        if threading.current_thread().name == "ripresa-renewer":
+        if threading.current_thread().name == "durabo-renewer":
             kwargs["application_name"] = name
         return connect(*args, **kwargs)
 
@@ -110,11 +110,11 @@ def _name_renewal(name: str) -> None:
 def _name_transactions(name: str) -> None:
     """The transaction pools' connections (transactional steps without a connection of their own,
     and every probe) get application_name ``name``."""
+    from durabo import _worker
     from psycopg_pool import AsyncConnectionPool, ConnectionPool
-    from ripresa import _worker
 
     def named(kwargs: dict[str, Any]) -> dict[str, Any]:
-        if str(kwargs.get("name", "")).startswith("ripresa-transactions"):
+        if str(kwargs.get("name", "")).startswith("durabo-transactions"):
             kwargs["kwargs"] = {**kwargs.get("kwargs", {}), "application_name": name}
         return kwargs
 
@@ -133,7 +133,7 @@ def _name_transactions(name: str) -> None:
 def _stuck_claims(after: int) -> None:
     """The claim loop's claims after the first ``after`` never answer, as a claim stuck for good
     would hang it: ``health()`` must then say the worker isn't live (Python round 12, item 9)."""
-    from ripresa import _worker
+    from durabo import _worker
 
     claim = _worker.Worker._claim
     made = 0
@@ -197,7 +197,7 @@ def main() -> None:
         resort.setFormatter(logging.Formatter("%(levelname)s %(name)s: %(message)s"))
         logging.lastResort = resort
     else:
-        ripresa.enable_logging(logging.DEBUG if args.debug else logging.INFO)
+        durabo.enable_logging(logging.DEBUG if args.debug else logging.INFO)
     if args.renewal_name is not None:
         _name_renewal(args.renewal_name)
     if args.transactions_name is not None:
@@ -214,9 +214,9 @@ def main() -> None:
     if args.faults:
         tasks_faults.install()
     if args.hostile_log:
-        logging.getLogger("ripresa").addHandler(_Hostile(args.hostile_log))
+        logging.getLogger("durabo").addHandler(_Hostile(args.hostile_log))
     if args.slow_log:
-        logging.getLogger("ripresa").addHandler(_Slow(args.slow_log, args.slow_log_secs))
+        logging.getLogger("durabo").addHandler(_Slow(args.slow_log, args.slow_log_secs))
     worker = app.worker(
         queues=args.queues.split(","),
         concurrency=args.concurrency,

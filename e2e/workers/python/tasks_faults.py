@@ -37,9 +37,9 @@ from typing import Any
 
 import psycopg
 import psycopg.errors
-from ripresa import Context, SyncContext
-from ripresa._sql import CHECKPOINTS, PUT_CHECKPOINT
-from ripresa._worker import Worker
+from durabo import Context, SyncContext
+from durabo._sql import CHECKPOINTS, PUT_CHECKPOINT
+from durabo._worker import Worker
 
 from tasks import app, fx
 from tasks_tx import LEDGER

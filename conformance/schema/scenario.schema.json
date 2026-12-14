@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://ripresa.dev/conformance/scenario.schema.json",
-  "title": "Ripresa conformance scenario, format 1",
+  "$id": "https://github.com/kamkeco/durabo/blob/main/conformance/schema/scenario.schema.json",
+  "title": "Durabo conformance scenario, format 1",
   "description": "A durable workflow described as data: what to enqueue, what the handlers do, which faults to inject, and what must happen. conformance/scenario-format.md explains every field.",
   "type": "object",
   "required": ["format", "id", "title", "guarantees", "handlers", "tasks", "script", "expect"],
@@ -61,7 +61,7 @@
       "$ref": "#/$defs/instant"
     },
     "queues": {
-      "description": "Queues the suite creates with ripresa_v1.put_queue before any runner starts, by name.",
+      "description": "Queues the suite creates with durabo_v1.put_queue before any runner starts, by name.",
       "type": "object",
       "propertyNames": { "$ref": "#/$defs/name" },
       "additionalProperties": { "type": "object" }
@@ -460,7 +460,7 @@
           "properties": { "seq": { "type": "integer", "minimum": 0 }, "kind": { "type": "string" }, "name": { "type": "string" }, "value": { "type": "string" } }
         },
         "delete_wait_result": {
-          "description": "corrupt: delete one of a resolved child wait's recorded rows (E06, ripresa.wait_results), the wait at seq and the child at its position idx: a set of rows the record doesn't fit.",
+          "description": "corrupt: delete one of a resolved child wait's recorded rows (E06, durabo.wait_results), the wait at seq and the child at its position idx: a set of rows the record doesn't fit.",
           "type": "object",
           "required": ["seq", "idx"],
           "additionalProperties": false,
@@ -471,7 +471,7 @@
           "anyOf": [{ "type": "object" }, { "type": "string" }]
         },
         "point": { "$ref": "#/$defs/matcher/properties/point" },
-        "call": { "description": "await_call, lose_reply, hold_call and release_call: a ripresa_v1 function name; lose_reply also COMMIT, a transactional step's own (E08). release_call: only the holds of that function (absent: all).", "type": "string", "pattern": "^([a-z_]+|COMMIT)$" },
+        "call": { "description": "await_call, lose_reply, hold_call and release_call: a durabo_v1 function name; lose_reply also COMMIT, a transactional step's own (E08). release_call: only the holds of that function (absent: all).", "type": "string", "pattern": "^([a-z_]+|COMMIT)$" },
         "op": { "type": "integer", "minimum": 0 },
         "name": { "description": "await_kill_point: the step's name, which tells a group's members apart (they share the group's op).", "type": "string" },
         "attempt": { "type": "integer", "minimum": 1 },

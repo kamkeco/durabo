@@ -13,14 +13,14 @@ const CAPS = [
   { task: 'parent', version: 1 },
   { task: 'child', version: 1 },
 ];
-const WAIT_SQL = 'select * from ripresa_v1.wait_tasks($1, $2, $3, $4, $5, $6::uuid[], $7, $8, $9)';
-const COMPLETE_SQL = 'select ripresa_v1.complete($1, $2, $3, $4) as s';
-const SPAWN_SQL = 'select * from ripresa_v1.spawn($1, $2, $3, $4, $5, $6, $7, $8)';
+const WAIT_SQL = 'select * from durabo_v1.wait_tasks($1, $2, $3, $4, $5, $6::uuid[], $7, $8, $9)';
+const COMPLETE_SQL = 'select durabo_v1.complete($1, $2, $3, $4) as s';
+const SPAWN_SQL = 'select * from durabo_v1.spawn($1, $2, $3, $4, $5, $6, $7, $8)';
 const spawnArgs = (l: Claimed, seq: number) => [l.task_id, l.epoch, l.lease_token, seq, `spawn-${seq}`, 'child', '{}', '{}'];
 const openChildren = async (e: Engine, parent: string) =>
   (
     await e.one<{ n: number }>(
-      "select count(*)::int as n from ripresa.tasks where parent_id = $1 and state not in ('succeeded', 'failed', 'cancelled')",
+      "select count(*)::int as n from durabo.tasks where parent_id = $1 and state not in ('succeeded', 'failed', 'cancelled')",
       [parent],
     )
   ).n;
@@ -115,7 +115,7 @@ test.describe('adding an open child writes the parent first, at each isolation l
     test(`${level}: two spawns racing at the bound on open children admit one, never one too many`, async ({ db, sessions }) => {
       const e = await Engine.open(db);
       const { parent, p } = await family(e, 1);
-      await e.query("update ripresa.queues set max_task_children = 2 where name = 'q'");
+      await e.query("update durabo.queues set max_task_children = 2 where name = 'q'");
       const a = await sessionAt(sessions, 'a', level);
       const b = await sessionAt(sessions, 'b', level);
       // b's snapshot predates a's commit; a's spawn takes the last place.
@@ -136,7 +136,7 @@ test.describe('adding an open child writes the parent first, at each isolation l
       }
       expect(err?.code).toBe('RP003');
       expect(await openChildren(e, parent)).toBe(2);
-      expect(await e.query('select seq from ripresa.checkpoints where task_id = $1 order by seq', [parent])).toEqual([
+      expect(await e.query('select seq from durabo.checkpoints where task_id = $1 order by seq', [parent])).toEqual([
         { seq: 0 },
         { seq: 1 },
       ]);
@@ -154,7 +154,7 @@ test.describe('adding an open child writes the parent first, at each isolation l
       // The worker's snapshot predates the resume's commit.
       await worker.begin();
       await worker.query('select 1');
-      expect(await e.one('select ripresa_v1.resume($1) as s', [kid])).toEqual({ s: 'resumed' });
+      expect(await e.one('select durabo_v1.resume($1) as s', [kid])).toEqual({ s: 'resumed' });
 
       const pending = worker.start(WAIT_SQL, waitArgs(p, 2, [kid]));
       expect(await settle(level, worker, pending, WAIT_SQL, waitArgs(p, 2, [kid]))).toEqual([
@@ -172,9 +172,9 @@ test.describe('adding an open child writes the parent first, at each isolation l
     const p = await e.claimOne('q', { caps: CAPS });
     const first = (await spawn(e, p, 0, 'spawn-0', 'child', {})).child_id as string;
     expect(await e.cancel(first)).toBe('cancelled');
-    await e.query("update ripresa.queues set max_task_children = 1 where name = 'q'");
+    await e.query("update durabo.queues set max_task_children = 1 where name = 'q'");
     expect((await spawn(e, p, 1, 'spawn-1', 'child', {})).status).toBe('stored');
-    expect(await e.one('select ripresa_v1.resume($1) as s', [first])).toEqual({ s: 'resumed' });
+    expect(await e.one('select durabo_v1.resume($1) as s', [first])).toEqual({ s: 'resumed' });
     expect(await openChildren(e, parent)).toBe(2);
     // The bound applies to spawn.
     expect((await sqlError(spawn(e, p, 2, 'spawn-2', 'child', {})))?.code).toBe('RP003');

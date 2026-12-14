@@ -19,9 +19,9 @@ With `conn=`, the enqueue runs in your own transaction, and a rollback leaves no
 import asyncio
 import sys
 
-import ripresa
+import durabo
 
-app = ripresa.App("postgresql://ripresa:ripresa@localhost:5432/ripresa")
+app = durabo.App("postgresql://durabo:durabo@localhost:5432/durabo")
 
 
 def send_welcome(address: str, key: str) -> None:
@@ -29,7 +29,7 @@ def send_welcome(address: str, key: str) -> None:
 
 
 @app.task("welcome", queue="emails", max_attempts=3)
-async def welcome(ctx: ripresa.Context, address: str) -> str:
+async def welcome(ctx: durabo.Context, address: str) -> str:
     await ctx.step("send", lambda: send_welcome(address, ctx.idempotency_key("send")))
     return address
 
@@ -64,7 +64,7 @@ worker of every SDK. Set them with `put_queue`:
 
 ```sql {data-test="limits"}
 select name, max_running, max_running_per_key, max_outstanding
-from ripresa_v1.put_queue('emails', '{"max_running": 5, "max_running_per_key": 1, "max_outstanding": 10000}');
+from durabo_v1.put_queue('emails', '{"max_running": 5, "max_running_per_key": 1, "max_outstanding": 10000}');
 ```
 
 - `max_running`: no slot of the queue's own limit is granted while this many of its tasks hold

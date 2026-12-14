@@ -28,7 +28,7 @@ test.describe('admission limits', () => {
     // A cancellation finishes a task too; a resume brings it back into the count.
     expect(await e.cancel(id)).toBe('cancelled');
     expect(await outstanding(e)).toBe(2);
-    await e.query("select * from ripresa_v1.resume($1, '{}')", [id]);
+    await e.query("select * from durabo_v1.resume($1, '{}')", [id]);
     expect(await outstanding(e)).toBe(3);
     // Other queues are unaffected.
     await e.enqueue('other', 'job', 0);
@@ -39,11 +39,11 @@ test.describe('admission limits', () => {
     await e.putQueue('q', { max_outstanding: 5 });
     await e.enqueue('q', 'job', 0);
     const items = (n: number, queue = 'q') => JSON.stringify(Array.from({ length: n }, (_, i) => ({ queue, task: 'job', payload: i })));
-    const err = await sqlError(e.query('select * from ripresa_v1.enqueue_many($1)', [items(5)]));
+    const err = await sqlError(e.query('select * from durabo_v1.enqueue_many($1)', [items(5)]));
     expect(err?.code).toBe('RP001');
-    expect(await e.query("select count(*)::int as n from ripresa.tasks where queue = 'q'")).toEqual([{ n: 1 }]);
+    expect(await e.query("select count(*)::int as n from durabo.tasks where queue = 'q'")).toEqual([{ n: 1 }]);
     expect(await outstanding(e)).toBe(1);
-    expect(await e.query('select * from ripresa_v1.enqueue_many($1)', [items(4)])).toHaveLength(4);
+    expect(await e.query('select * from durabo_v1.enqueue_many($1)', [items(4)])).toHaveLength(4);
     expect(await outstanding(e)).toBe(5);
   });
 
@@ -73,7 +73,7 @@ test.describe('admission limits', () => {
     for (const [i, p] of producers.entries()) await p.enqueue('q', 'job', i);
     for (const p of producers) await p.client.query('commit');
     expect(await outstanding(e)).toBe(3);
-    const rows = async () => (await e.query<{ n: number }>("select count(*)::int as n from ripresa.flow_counts where queue = 'q'"))[0]?.n;
+    const rows = async () => (await e.query<{ n: number }>("select count(*)::int as n from durabo.flow_counts where queue = 'q'"))[0]?.n;
     expect(await rows()).toBe(3);
     const { report } = await e.tick();
     expect(report.flow).toMatchObject({ counts_folded: 2 });

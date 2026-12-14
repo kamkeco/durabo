@@ -1,7 +1,7 @@
-// Virtual time. The engine reads the time only from ripresa.now(), which returns the session's
-// ripresa.fake_now setting when it holds a timestamp (docs/design/core-contract.md, section 1), so
+// Virtual time. The engine reads the time only from durabo.now(), which returns the session's
+// durabo.fake_now setting when it holds a timestamp (docs/design/core-contract.md, section 1), so
 // a test moves time by setting it: per session with SET, for a process with
-// PGOPTIONS='-c ripresa.fake_now=...' or a URL's `options`, and for every new session of the test
+// PGOPTIONS='-c durabo.fake_now=...' or a URL's `options`, and for every new session of the test
 // database with ALTER DATABASE ... SET.
 //
 // A process sees the value its connection started with. To move a running process's time, it has
@@ -12,7 +12,7 @@ import type pg from 'pg';
 import type { TestDb } from '../fixtures/db.ts';
 import { EVIDENCE, type EvidenceSource } from './evidence.ts';
 
-export const FAKE_NOW = 'ripresa.fake_now';
+export const FAKE_NOW = 'durabo.fake_now';
 
 /** A Date, or a timestamp string. The session helpers accept any PostgreSQL syntax; the rest want ISO 8601. */
 export type Instant = Date | string;
@@ -72,7 +72,7 @@ export async function readFakeNow(session: SqlSession): Promise<string | null> {
   return rows[0]?.value ?? null;
 }
 
-/** The startup option that sets the fake clock: `-c ripresa.fake_now=...`. */
+/** The startup option that sets the fake clock: `-c durabo.fake_now=...`. */
 export function fakeNowOption(at: Instant): string {
   return `-c ${FAKE_NOW}=${isoInstant(at)}`;
 }

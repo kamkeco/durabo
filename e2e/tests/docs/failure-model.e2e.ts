@@ -121,7 +121,7 @@ test.describe('docs: the failure model', () => {
     expect(g3).not.toMatch(/first maintenance pass after its lease expires, and/);
     expect(g3).toContain('[an expired lease on a locked task is skipped by every pass while the lock is held, and reaped by the first pass that can lock it](../../e2e/tests/docs/failure-model.e2e.ts)');
     // A6, the specification's progress conditions, are among the page's assumptions.
-    const assumptions = flat(page.slice(page.indexOf('## What Ripresa assumes'), page.indexOf('## The guarantees')));
+    const assumptions = flat(page.slice(page.indexOf('## What Durabo assumes'), page.indexOf('## The guarantees')));
     expect(assumptions).toContain('a transaction that holds a task\'s row lock ends eventually');
     expect(assumptions).toContain('after finitely many sleeps, waits, releases and renewals, unless it\'s cancelled');
   });
@@ -132,7 +132,7 @@ test.describe('docs: the failure model', () => {
     await e.claimOne('q', { leaseMs: 1000 });
     const holder = await db.session();
     await holder.query('begin');
-    await holder.query('select id from ripresa.tasks where id = $1 for update', [id]);
+    await holder.query('select id from durabo.tasks where id = $1 for update', [id]);
     try {
       // The lease is long expired, and pass after pass skips the task: the lock delays the recovery
       // for as long as it's held, though every assumption holds.

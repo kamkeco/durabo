@@ -19,7 +19,7 @@ import { buckets, history, place, running } from './helpers.ts';
 type Report = Record<string, Record<string, unknown>>;
 
 async function tick(e: Engine): Promise<Report> {
-  return (await e.one<{ report: Report }>('select report from ripresa_v1.tick(null, 5000)')).report;
+  return (await e.one<{ report: Report }>('select report from durabo_v1.tick(null, 5000)')).report;
 }
 
 test.describe('job 72 moves every row the value profile accepts (final review A1)', () => {
@@ -34,11 +34,11 @@ test.describe('job 72 moves every row the value profile accepts (final review A1
     expect((await e.fail(c, { type: 'retry', message: 'a previous error' }, true)).status).toBe('retry_scheduled');
     c = await e.claimOne('big', { caps: [{ task: 'child', version: 1 }], leaseMs: 3_600_000 });
     // The largest result the profile accepts: 1 MiB as JSON text.
-    expect(await e.one("select ripresa_v1.complete($1, $2, $3, to_jsonb(repeat('x', 1048574))) as s", [c.task_id, c.epoch, c.lease_token]))
+    expect(await e.one("select durabo_v1.complete($1, $2, $3, to_jsonb(repeat('x', 1048574))) as s", [c.task_id, c.epoch, c.lease_token]))
       .toEqual({ s: 'ok' });
     expect((await waitTasks(e, p, 1, 'join', [child])).status).toBe('resolved');
     expect(await e.complete(p, {})).toBe('ok');
-    const row = await e.one<{ size: number }>('select stored_size as size from ripresa.wait_results where task_id = $1', [parent]);
+    const row = await e.one<{ size: number }>('select stored_size as size from durabo.wait_results where task_id = $1', [parent]);
     expect(row.size).toBe(1_048_576 + 48);
     // The final transition's 1 MiB leaves it pending.
     expect(await place(e, parent)).toEqual({ place: 'bucket', state: 'succeeded', pending: true });
@@ -47,19 +47,19 @@ test.describe('job 72 moves every row the value profile accepts (final review A1
     expect(report.history).toMatchObject({ errors: 0, tasks_done: 1 });
     expect(await place(e, parent)).toEqual({ place: 'bucket', state: 'succeeded', pending: false });
     expect(await history(e, parent)).toMatchObject({ wait_results: { live: 0, finished: 1 }, attempts: { live: 0, finished: 1 } });
-    expect(await e.query('select 1 from ripresa.history_moves where task_id = $1', [parent])).toEqual([]);
+    expect(await e.query('select 1 from durabo.history_moves where task_id = $1', [parent])).toEqual([]);
     const { bucket, hi } = await e.one<{ bucket: string; hi: Date }>(
-      'select f.bucket::text as bucket, b.hi from ripresa.finished as f join ripresa.history_buckets as b on b.id = f.bucket where f.id = $1',
+      'select f.bucket::text as bucket, b.hi from durabo.finished as f join durabo.history_buckets as b on b.id = f.bucket where f.id = $1',
       [parent],
     );
-    expect(await e.one('select ripresa.history_bucket_pinned($1) as pinned', [bucket])).toEqual({ pinned: false });
+    expect(await e.one('select durabo.history_bucket_pinned($1) as pinned', [bucket])).toEqual({ pinned: false });
 
     // Past the bucket's end, which is past both tasks' expiry, the bucket retires.
     await e.setNow(hi);
     let state = '';
     for (let i = 0; i < 20; i++) {
       await tick(e);
-      state = (await e.one<{ state: string }>('select state from ripresa.history_buckets where id = $1', [bucket])).state;
+      state = (await e.one<{ state: string }>('select state from durabo.history_buckets where id = $1', [bucket])).state;
       if (['retiring', 'emptied', 'detached'].includes(state)) break;
       await new Promise((resolve) => setTimeout(resolve, 100));
     }
@@ -73,8 +73,8 @@ test.describe('job 72 moves every row the value profile accepts (final review A1
     await e.putQueue('q', {});
     // A fault the profile never lets in: a 9 MiB checkpoint, written into the live table by hand.
     const bad = await running(e, 0);
-    await e.query(`insert into ripresa.checkpoints (task_id, seq, kind, name, value, epoch, created_at)
-                   values ($1, 0, 'step', 's', jsonb_build_object('outcome', 'value', 'value', repeat('x', 9 * 1024 * 1024)), $2, ripresa.now())`,
+    await e.query(`insert into durabo.checkpoints (task_id, seq, kind, name, value, epoch, created_at)
+                   values ($1, 0, 'step', 's', jsonb_build_object('outcome', 'value', 'value', repeat('x', 9 * 1024 * 1024)), $2, durabo.now())`,
       [bad.id, bad.lease.epoch]);
     expect(await e.complete(bad.lease, null)).toBe('ok');
     const good = await running(e, 600);
@@ -86,10 +86,10 @@ test.describe('job 72 moves every row the value profile accepts (final review A1
     expect(report.history).toMatchObject({ errors: 1, deferred: 1, moved: 101, tasks_done: 1 });
     expect(await place(e, good.id)).toMatchObject({ pending: false });
     expect(await place(e, bad.id)).toMatchObject({ pending: true });
-    expect(await e.query(`select job, sqlstate from ripresa.maintenance_errors where task_id = $1`, [bad.id]))
+    expect(await e.query(`select job, sqlstate from durabo.maintenance_errors where task_id = $1`, [bad.id]))
       .toEqual([{ job: 'history', sqlstate: '54000' }]);
-    const message = (await e.one<{ message: string }>('select message from ripresa.maintenance_errors where task_id = $1', [bad.id])).message;
-    expect(message).toContain('ripresa.checkpoints');
-    expect(await e.query('select 1 from ripresa.tick_deferrals where job = 72 and task_id = $1', [bad.id])).toHaveLength(1);
+    const message = (await e.one<{ message: string }>('select message from durabo.maintenance_errors where task_id = $1', [bad.id])).message;
+    expect(message).toContain('durabo.checkpoints');
+    expect(await e.query('select 1 from durabo.tick_deferrals where job = 72 and task_id = $1', [bad.id])).toHaveLength(1);
   });
 });

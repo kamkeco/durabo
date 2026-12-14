@@ -44,7 +44,7 @@ export interface CommandSpec<C> {
 }
 
 export const GLOBAL_FLAGS: readonly FlagSpec[] = [
-  { name: 'url', type: 'string', value: '<url>', help: 'PostgreSQL URL (default: RIPRESA_URL, then the PG* variables)' },
+  { name: 'url', type: 'string', value: '<url>', help: 'PostgreSQL URL (default: DURABO_URL, then the PG* variables)' },
   { name: 'json', type: 'bool', help: 'machine output: one JSON document on stdout; errors as JSON on stderr' },
   { name: 'help', type: 'bool', help: 'show help' },
 ];
@@ -84,7 +84,7 @@ function tokenize(argv: readonly string[], valued: ReadonlySet<string>): { words
         }
       }
     } else if (token.startsWith('-') && token.length > 1 && !/^-\d/.test(token)) {
-      throw usage(`unknown option ${token}`, 'flags are written --name (or --name=value); run `ripresa help`');
+      throw usage(`unknown option ${token}`, 'flags are written --name (or --name=value); run `durabo help`');
     } else {
       words.push(token);
     }
@@ -112,7 +112,7 @@ export function resolve<C>(argv: readonly string[], commands: ReadonlyArray<Comm
   }
   const specs = new Map<string, FlagSpec>([...GLOBAL_FLAGS, ...(command?.flags ?? [])].map((f) => [f.name, f]));
   const flags = new Map<string, FlagValue>();
-  const where = command === undefined ? '' : ` for \`ripresa ${command.path.join(' ')}\``;
+  const where = command === undefined ? '' : ` for \`durabo ${command.path.join(' ')}\``;
   for (const r of raw) {
     const spec = specs.get(r.name);
     if (spec === undefined) {
@@ -151,7 +151,7 @@ export function resolve<C>(argv: readonly string[], commands: ReadonlyArray<Comm
 export function checkArgs<C>(command: CommandSpec<C>, args: readonly string[]): void {
   const specs = command.args ?? [];
   const required = specs.filter((a) => !a.optional).length;
-  const name = `ripresa ${command.path.join(' ')}`;
+  const name = `durabo ${command.path.join(' ')}`;
   if (args.length < required) {
     throw usage(`\`${name}\` needs ${specs.slice(args.length, required).map((a) => `<${a.name}>`).join(' ')}`, `usage: ${synopsis(command)}`);
   }
@@ -161,7 +161,7 @@ export function checkArgs<C>(command: CommandSpec<C>, args: readonly string[]): 
 export function synopsis<C>(command: CommandSpec<C>): string {
   const args = (command.args ?? []).map((a) => `${a.optional ? `[<${a.name}>]` : `<${a.name}>`}${a.repeats ? '...' : ''}`);
   const flags = (command.flags ?? []).map((f) => `[--${f.name}${f.type === 'bool' ? '' : ` ${f.value ?? '<value>'}`}]`);
-  return ['ripresa', ...command.path, ...args, ...flags].join(' ');
+  return ['durabo', ...command.path, ...args, ...flags].join(' ');
 }
 
 function flagLines(flags: readonly FlagSpec[]): string[] {
@@ -170,7 +170,7 @@ function flagLines(flags: readonly FlagSpec[]): string[] {
   return flags.map((f, i) => `${(left[i] as string).padEnd(width)}${f.help}`);
 }
 
-/** `ripresa <command> --help`. */
+/** `durabo <command> --help`. */
 export function commandHelp<C>(command: CommandSpec<C>): string {
   const lines = [`usage: ${synopsis(command)}`, '', command.summary];
   if (command.args?.length) {
@@ -186,7 +186,7 @@ function flagDoc(f: FlagSpec): Record<string, unknown> {
   return { name: f.name, type: f.type, value: f.value ?? null, help: f.help };
 }
 
-/** `ripresa <command> --help --json`: what commandHelp prints, as data. */
+/** `durabo <command> --help --json`: what commandHelp prints, as data. */
 export function commandDoc<C>(command: CommandSpec<C>): Record<string, unknown> {
   return {
     command: command.path.join(' '),
@@ -198,17 +198,17 @@ export function commandDoc<C>(command: CommandSpec<C>): Record<string, unknown> 
   };
 }
 
-/** `ripresa help --json`: the commands and the global flags, as data. */
+/** `durabo help --json`: the commands and the global flags, as data. */
 export function helpDoc<C>(commands: ReadonlyArray<CommandSpec<C>>): Record<string, unknown> {
   return { commands: commands.map(commandDoc), global_flags: GLOBAL_FLAGS.map(flagDoc) };
 }
 
-/** `ripresa help`. */
+/** `durabo help`. */
 export function overviewHelp<C>(commands: ReadonlyArray<CommandSpec<C>>, exits: string): string {
   const names = commands.map((c) => c.path.join(' '));
   const width = Math.max(...names.map((n) => n.length)) + 4;
   return [
-    'usage: ripresa <command> [arguments] [flags]',
+    'usage: durabo <command> [arguments] [flags]',
     '',
     'commands:',
     ...commands.map((c, i) => `  ${(names[i] as string).padEnd(width)}${c.summary}`),
@@ -216,11 +216,11 @@ export function overviewHelp<C>(commands: ReadonlyArray<CommandSpec<C>>, exits: 
     'global flags:',
     ...flagLines(GLOBAL_FLAGS),
     '',
-    'Connection settings: --url, else RIPRESA_URL, else the standard PG* variables (PGHOST, PGPORT,',
+    'Connection settings: --url, else DURABO_URL, else the standard PG* variables (PGHOST, PGPORT,',
     'PGDATABASE, PGUSER, PGPASSWORD, PGSSLMODE, PGOPTIONS) and ~/.pgpass.',
     '',
     exits,
     '',
-    'Run `ripresa <command> --help` for a command\'s flags and output.',
+    'Run `durabo <command> --help` for a command\'s flags and output.',
   ].join('\n');
 }

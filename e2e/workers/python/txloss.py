@@ -22,11 +22,11 @@ from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager, contextmanager
 from typing import Any
 
+import durabo
+import durabo._worker as worker_module
 import psycopg
-import ripresa
-import ripresa._worker as worker_module
+from durabo._sql import CURRENT_XACT
 from psycopg_pool import AsyncConnectionPool, ConnectionPool
-from ripresa._sql import CURRENT_XACT
 
 KIND, WHERE = sys.argv[1], sys.argv[2]
 CURRENT: dict[str, Any] = {}
@@ -59,7 +59,7 @@ class _SyncCursor(psycopg.Cursor):  # type: ignore[type-arg]
 
 
 def _ours(kwargs: dict[str, Any]) -> bool:
-    return str(kwargs.get("name", "")).startswith("ripresa-transactions")
+    return str(kwargs.get("name", "")).startswith("durabo-transactions")
 
 
 class _AsyncPool(AsyncConnectionPool):  # type: ignore[type-arg]
@@ -95,11 +95,11 @@ class _SyncPool(ConnectionPool):  # type: ignore[type-arg]
 worker_module.AsyncConnectionPool = _AsyncPool  # type: ignore[misc]
 worker_module.ConnectionPool = _SyncPool  # type: ignore[misc]
 
-app = ripresa.App()
+app = durabo.App()
 
 
 @app.task("txloss_async", queue="txloss")
-async def txloss_async(ctx: ripresa.Context, p: dict[str, Any]) -> int:
+async def txloss_async(ctx: durabo.Context, p: dict[str, Any]) -> int:
     CURRENT["ctx"] = ctx
 
     async def body(conn: psycopg.AsyncConnection[Any]) -> int:
@@ -111,7 +111,7 @@ async def txloss_async(ctx: ripresa.Context, p: dict[str, Any]) -> int:
 
 
 @app.task("txloss_sync", queue="txloss")
-def txloss_sync(ctx: ripresa.SyncContext, p: dict[str, Any]) -> int:
+def txloss_sync(ctx: durabo.SyncContext, p: dict[str, Any]) -> int:
     CURRENT["ctx"] = ctx
 
     def body(conn: psycopg.Connection[Any]) -> int:
@@ -126,12 +126,12 @@ async def main() -> None:
     worker = app.worker(queues=["txloss"], concurrency=1, lease=2.0, poll_interval=0.1, handle_signals=False)
     runner = asyncio.ensure_future(worker.run())
     async with await psycopg.AsyncConnection.connect(app.dsn, autocommit=True) as db:
-        cur = await db.execute("select task_id from ripresa_v1.enqueue('txloss', %s, '{}')", (f"txloss_{KIND}",))
+        cur = await db.execute("select task_id from durabo_v1.enqueue('txloss', %s, '{}')", (f"txloss_{KIND}",))
         row = await cur.fetchone()
         assert row is not None
         deadline = time.monotonic() + 40.0
         while True:
-            cur = await db.execute("select state, epoch, result from ripresa_test.tasks where id = %s", (row[0],))
+            cur = await db.execute("select state, epoch, result from durabo_test.tasks where id = %s", (row[0],))
             found = await cur.fetchone()
             assert found is not None
             if found[0] in ("succeeded", "failed", "quarantined", "cancelled") or time.monotonic() > deadline:
@@ -143,5 +143,5 @@ async def main() -> None:
 
 
 if __name__ == "__main__":
-    ripresa.enable_logging(logging.INFO)
+    durabo.enable_logging(logging.INFO)
     asyncio.run(main())

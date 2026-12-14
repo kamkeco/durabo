@@ -1,6 +1,6 @@
-# Contributing to Ripresa
+# Contributing to Durabo
 
-Thank you for helping. Ripresa is pre-alpha: the engine and the SDKs are being written now and every interface can still change, so please open an issue to discuss anything bigger than a small fix before you write the code.
+Thank you for helping. Durabo is pre-alpha: the engine and the SDKs are being written now and every interface can still change, so please open an issue to discuss anything bigger than a small fix before you write the code.
 
 By taking part you agree to follow the [code of conduct](CODE_OF_CONDUCT.md). Report security problems privately, as [SECURITY.md](SECURITY.md) describes, never in a public issue.
 
@@ -17,13 +17,13 @@ scripts/install-hooks.sh   # once: checks your commit messages locally
 scripts/check.sh           # lint and test everything, the same way CI does
 ```
 
-`scripts/e2e.sh` starts a disposable PostgreSQL 17 container, `ripresa-dev-pg` on 127.0.0.1:55440, the first time it runs. To use your own server instead, point `RIPRESA_TEST_ADMIN_URL` at a role that may create databases, for example `RIPRESA_TEST_ADMIN_URL=postgres://user:password@localhost:5432/postgres scripts/e2e.sh`.
+`scripts/e2e.sh` starts a disposable PostgreSQL 17 container, `durabo-dev-pg` on 127.0.0.1:55440, the first time it runs. To use your own server instead, point `DURABO_TEST_ADMIN_URL` at a role that may create databases, for example `DURABO_TEST_ADMIN_URL=postgres://user:password@localhost:5432/postgres scripts/e2e.sh`.
 
 ## Testing: end to end only
 
-Ripresa has **no unit tests**, on purpose. Every test is an end-to-end scenario on the [e2e framework](https://e2e.tester.army) (npm package `e2e`), in `e2e/tests/<area>/<name>.e2e.ts`.
+Durabo has **no unit tests**, on purpose. Every test is an end-to-end scenario on the [e2e framework](https://e2e.tester.army) (npm package `e2e`), in `e2e/tests/<area>/<name>.e2e.ts`.
 
-- Test the way users use Ripresa: through the `ripresa_v1` SQL functions or an SDK, with real worker processes against a real PostgreSQL. Reading internal tables to check the outcome is fine.
+- Test the way users use Durabo: through the `durabo_v1` SQL functions or an SDK, with real worker processes against a real PostgreSQL. Reading internal tables to check the outcome is fine.
 - Every behaviour that matters gets a scenario before it's called done, ideally with a fault injected: a killed or paused worker, a lost connection, a forced race.
 - A bug fix comes with a scenario that fails without the fix.
 - Don't add pytest, vitest, pgTAP or any other test runner, and don't write tests of internal functions. Type checkers and linters aren't tests, and they're welcome.
@@ -34,7 +34,7 @@ Run the suite with `scripts/e2e.sh` (everything), `scripts/e2e.sh tests/engine` 
 
 ### Sign off every commit (DCO, no CLA)
 
-Ripresa doesn't ask you to sign a contributor licence agreement, and nobody gets the right to relicense your work: you keep your copyright and license your contribution under [Apache-2.0](LICENSE). Instead, every commit carries a sign-off certifying the [Developer Certificate of Origin](https://developercertificate.org):
+Durabo doesn't ask you to sign a contributor licence agreement, and nobody gets the right to relicense your work: you keep your copyright and license your contribution under [Apache-2.0](LICENSE). Instead, every commit carries a sign-off certifying the [Developer Certificate of Origin](https://developercertificate.org):
 
 ```text
 Signed-off-by: Your Name <you@example.com>
@@ -115,9 +115,9 @@ The same rules apply to maintainers.
 - Keep a pull request focused on one change, and explain what it changes and why.
 - Include the e2e scenarios that cover it, and make sure `scripts/check.sh` passes.
 - If it changes anything the [versioning policy](docs/versioning.md) covers, describe the change under "Unreleased" in [CHANGELOG.md](CHANGELOG.md).
-- If it changes how the engine and the SDKs work together (task states, fencing, the value profile or a `ripresa_v1` function), update `docs/design/core-contract.md` in the same pull request.
+- If it changes how the engine and the SDKs work together (task states, fencing, the value profile or a `durabo_v1` function), update `docs/design/core-contract.md` in the same pull request.
 - CI must pass: lint, the sign-off check, and the e2e suite on every supported PostgreSQL version. A maintainer other than the author reviews and merges ([GOVERNANCE.md](GOVERNANCE.md)).
 
 ## Reporting bugs
 
-Open an issue with the Ripresa version or commit, the PostgreSQL version, what you did, what you expected and what happened instead. A failing e2e scenario is the best bug report there is.
+Open an issue with the Durabo version or commit, the PostgreSQL version, what you did, what you expected and what happened instead. A failing e2e scenario is the best bug report there is.

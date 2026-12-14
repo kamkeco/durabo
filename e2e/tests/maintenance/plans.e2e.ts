@@ -13,7 +13,7 @@ import { expect, test } from '../../fixtures/index.ts';
 import type { TestDb } from '../../fixtures/index.ts';
 import { growBacklog, lit, type PlanNode, planProblems, rolledBack, type StatementPlan, statementPlans, T0, WORKER } from '../claims/helpers.ts';
 
-const TICK = 'select * from ripresa_v1.tick(null, 60000)';
+const TICK = 'select * from durabo_v1.tick(null, 60000)';
 const AT = `${lit(T0)}::timestamptz`;
 
 type Report = Record<string, Record<string, number>>;
@@ -41,22 +41,22 @@ async function tasks(s: pg.Client, series: number, n: number, columns: Record<st
     ...columns,
   };
   if (!/^'(succeeded|failed|cancelled)'$/.test(all.state ?? '')) {
-    await s.query(`insert into ripresa.tasks (${Object.keys(all).join(', ')})
+    await s.query(`insert into durabo.tasks (${Object.keys(all).join(', ')})
                    select ${Object.values(all).join(', ')} from generate_series(1, ${n}) as g`);
     return;
   }
   // A finished task is in the finished tables (E17, L2): here the overflow table, where a final
   // transition puts it when no bucket is open for its expire_at, with its row-delete cursor entry.
   await s.query(`with f as (
-                   insert into ripresa.finished_overflow (${Object.keys(all).join(', ')}, bucket_at, row_delete)
+                   insert into durabo.finished_overflow (${Object.keys(all).join(', ')}, bucket_at, row_delete)
                    select ${Object.values(all).join(', ')}, ${all.expire_at ?? AT}, true from generate_series(1, ${n}) as g
                    returning id, expire_at)
-                 insert into ripresa.retention_due (expire_at, task_id) select f.expire_at, f.id from f`);
+                 insert into durabo.retention_due (expire_at, task_id) select f.expire_at, f.id from f`);
 }
 
 /** The row-delete cursor's retention deferrals (E17, 430): rows from to to of a series, due at `at` (SQL). */
 async function deferRetention(s: pg.Client, series: number, from: number, to: number, at: string): Promise<void> {
-  await s.query(`insert into ripresa.retention_deferred (task_id, recheck_at)
+  await s.query(`insert into durabo.retention_deferred (task_id, recheck_at)
                  select ${id(series, 'g')}, ${at} from generate_series(${from}, ${to}) as g`);
 }
 
@@ -71,38 +71,38 @@ const RUNNING = {
 
 /** The open attempt of rows from to to of a series of running tasks. */
 async function attempts(s: pg.Client, series: number, from: number, to: number): Promise<void> {
-  await s.query(`insert into ripresa.attempts (task_id, epoch, worker_id, started_at)
+  await s.query(`insert into durabo.attempts (task_id, epoch, worker_id, started_at)
                  select ${id(series, 'g')}, 1, ${lit(WORKER)}, ${AT} - interval '10 minutes' from generate_series(${from}, ${to}) as g`);
 }
 
 /** Leases of rows from to to of a series, running out at `expires` (SQL). */
 async function leases(s: pg.Client, series: number, from: number, to: number, expires: string): Promise<void> {
-  await s.query(`insert into ripresa.leases (task_id, expires_at)
+  await s.query(`insert into durabo.leases (task_id, expires_at)
                  select ${id(series, 'g')}, ${expires} from generate_series(${from}, ${to}) as g`);
 }
 
 /** Deferrals of job `job`: rows from to to of a series, due again at `until` (SQL). */
 async function defer(s: pg.Client, job: number, series: number, from: number, to: number, until: string): Promise<void> {
-  await s.query(`insert into ripresa.tick_deferrals (job, task_id, reason, until)
+  await s.query(`insert into durabo.tick_deferrals (job, task_id, reason, until)
                  select ${job}, ${id(series, 'g')}, 'locked', ${until} from generate_series(${from}, ${to}) as g`);
 }
 
 /** The tables every job reads, grown, with nothing due. */
 async function growBase(s: pg.Client): Promise<void> {
-  await s.query("select ripresa_v1.put_queue('q', '{}')");
+  await s.query("select durabo_v1.put_queue('q', '{}')");
   await growBacklog(s, { queue: 'q', series: 1, state: 'ready', version: 1, runAt: `${AT} - interval '1 hour'` }, 0, 10_000);
   await growBacklog(s, { queue: 'q', series: 2, state: 'succeeded', version: 1, runAt: `${AT} - interval '2 hours'` }, 0, 10_000);
-  await s.query(`insert into ripresa.attempts (task_id, epoch, worker_id, started_at, ended_at, outcome)
+  await s.query(`insert into durabo.attempts (task_id, epoch, worker_id, started_at, ended_at, outcome)
                  select ${id(2, 'g')}, 1, ${lit(WORKER)}, ${AT} - interval '2 hours', ${AT} - interval '1 hour', 'succeeded'
                  from generate_series(1, 10000) as g`);
-  await s.query(`insert into ripresa.checkpoints (task_id, seq, kind, name, value, epoch, created_at)
+  await s.query(`insert into durabo.checkpoints (task_id, seq, kind, name, value, epoch, created_at)
                  select ${id(2, 'g')}, 0, 'step', 's', '1', 1, ${AT} - interval '2 hours' from generate_series(1, 10000) as g`);
   await tasks(s, 3, 300, RUNNING);
   await attempts(s, 3, 1, 300);
   await leases(s, 3, 1, 300, `${AT} + interval '1 hour'`);
   await tasks(s, 10, 2000, { start_deadline_at: `${AT} + interval '1 day'` });
   await tasks(s, 11, 2000, { state: "'scheduled'", run_at: `${AT} + interval '1 day'` });
-  await s.query(`insert into ripresa.idempotency_keys (queue, key, task_id, created_at, expires_at)
+  await s.query(`insert into durabo.idempotency_keys (queue, key, task_id, created_at, expires_at)
                  select 'q', 'later-' || g, ${id(12, 'g')}, ${AT} - interval '1 day', ${AT} + interval '1 day'
                  from generate_series(1, 1000) as g`);
   // Every job has 1,500 rows set aside for an hour, so a statement that reads all of a job's
@@ -111,13 +111,13 @@ async function growBase(s: pg.Client): Promise<void> {
   await deferRetention(s, 1, 1, 1500, `${AT} + interval '1 hour'`);
   // A retention fence settled at the test's now (E17, 430: the publication and the seal's barrier
   // are layout/cursor.e2e.ts's), so the cursor reaches every finished task already due.
-  await s.query(`update ripresa.retention_cursor set published_fence = ${AT}, settled_fence = ${AT}`);
+  await s.query(`update durabo.retention_cursor set published_fence = ${AT}, settled_fence = ${AT}`);
 }
 
 /** Autovacuum off on every table of the engine, so their statistics stay as the test took them. */
 async function freezeStatistics(s: pg.Client): Promise<void> {
   const { rows } = await s.query<{ t: string }>(
-    "select format('%I.%I', n.nspname, c.relname) as t from pg_class c join pg_namespace n on n.oid = c.relnamespace where n.nspname = 'ripresa' and c.relkind = 'r'",
+    "select format('%I.%I', n.nspname, c.relname) as t from pg_class c join pg_namespace n on n.oid = c.relnamespace where n.nspname = 'durabo' and c.relkind = 'r'",
   );
   for (const { t } of rows) await s.query(`alter table ${t} set (autovacuum_enabled = off)`);
 }
@@ -188,21 +188,21 @@ async function growDue(s: pg.Client): Promise<void> {
   await tasks(s, 7, 50, { state: "'scheduled'", run_at: `${AT} - interval '1 minute'` });
   // Waits: 50 due, 2,000 due tomorrow.
   await tasks(s, 15, 2050, { state: "'waiting'", epoch: '1' });
-  await s.query(`insert into ripresa.waits (task_id, seq, kind, name, epoch, topic, deadline_at, created_at)
+  await s.query(`insert into durabo.waits (task_id, seq, kind, name, epoch, topic, deadline_at, created_at)
                  select ${id(15, 'g')}, 0, 'receive', 'r', 1, 't',
                         case when g <= 50 then ${AT} - interval '1 second' else ${AT} + interval '1 day' end, ${AT} - interval '1 hour'
                  from generate_series(1, 2050) as g`);
   // The cascade: a finished parent with 30 children, 20 queued cancellations, 10 abandoned rows.
   await tasks(s, 17, 1, { state: "'succeeded'", epoch: '1', finished_at: `${AT} - interval '1 minute'`, expire_at: `${AT} + interval '7 days'`, result: "'{}'", cascade_pending: 'true' });
   // A finished parent with its cascade pending has its side row (E17, 070: final_parents).
-  await s.query(`insert into ripresa.final_parents (task_id, finished_at) values (${id(17, '1')}, ${AT} - interval '1 minute')`);
+  await s.query(`insert into durabo.final_parents (task_id, finished_at) values (${id(17, '1')}, ${AT} - interval '1 minute')`);
   await tasks(s, 18, 30, { parent_id: id(17, '1'), root_id: id(17, '1') });
   await tasks(s, 19, 20);
-  await s.query(`insert into ripresa.cancel_queue (task_id, reason, owner_id, queued_at)
+  await s.query(`insert into durabo.cancel_queue (task_id, reason, owner_id, queued_at)
                  select ${id(19, 'g')}, 'abandoned', ${id(17, '1')}, ${AT} - interval '1 minute' from generate_series(1, 20) as g`);
   await tasks(s, 20, 10, { state: "'succeeded'", epoch: '1', finished_at: `${AT} - interval '1 minute'`, expire_at: `${AT} + interval '7 days'`, result: "'{}'" });
   await tasks(s, 21, 10);
-  await s.query(`insert into ripresa.abandoned (id, owner_id, children, queued_at)
+  await s.query(`insert into durabo.abandoned (id, owner_id, children, queued_at)
                  select ${id(22, 'g')}, ${id(20, 'g')}, array[${id(21, 'g')}], ${AT} - interval '1 minute' from generate_series(1, 10) as g`);
   // Retention: 50 finished tasks past their expire_at, two attempts and two checkpoints each, 25
   // with a key; 20 reservations of tasks gone, run out.
@@ -214,12 +214,12 @@ async function growDue(s: pg.Client): Promise<void> {
     result: "'{}'",
     idempotency_key: "case when g <= 25 then 'key-' || g end",
   });
-  await s.query(`insert into ripresa.attempts (task_id, epoch, worker_id, started_at, ended_at, outcome)
+  await s.query(`insert into durabo.attempts (task_id, epoch, worker_id, started_at, ended_at, outcome)
                  select ${id(8, 'g')}, e, ${lit(WORKER)}, ${AT} - interval '9 days', ${AT} - interval '8 days', 'failed'
                  from generate_series(1, 50) as g, generate_series(1, 2) as e`);
-  await s.query(`insert into ripresa.checkpoints (task_id, seq, kind, name, value, epoch, created_at)
+  await s.query(`insert into durabo.checkpoints (task_id, seq, kind, name, value, epoch, created_at)
                  select ${id(8, 'g')}, c, 'step', 's', '1', 2, ${AT} - interval '9 days' from generate_series(1, 50) as g, generate_series(0, 1) as c`);
-  await s.query(`insert into ripresa.idempotency_keys (queue, key, task_id, created_at, expires_at)
+  await s.query(`insert into durabo.idempotency_keys (queue, key, task_id, created_at, expires_at)
                  select 'q', 'key-' || g, ${id(8, 'g')}, ${AT} - interval '9 days', null from generate_series(1, 25) as g
                  union all
                  select 'q', 'gone-' || g, ${id(14, 'g')}, ${AT} - interval '9 days', ${AT} - interval '1 hour' from generate_series(1, 20) as g`);
@@ -231,25 +231,25 @@ async function growDue(s: pg.Client): Promise<void> {
   for (const job of [1, 2, 3, 10, 11]) await defer(s, job, 9, 1, 10, `${AT} - interval '1 second'`);
   await deferRetention(s, 9, 1, 10, `${AT} - interval '1 second'`);
   // Schedules: 1,000, of which 5 are due, and 995 of the others parked until later.
-  await s.query(`select * from ripresa_v1.put_schedule('template', '{"every_ms": 1000, "queue": "q", "task": "job"}')`);
+  await s.query(`select * from durabo_v1.put_schedule('template', '{"every_ms": 1000, "queue": "q", "task": "job"}')`);
   await s.query(
-    `insert into ripresa.schedules (name, owner, spec, cron, every_ms, anchor, time_zone, queue, task, payload, options,
+    `insert into durabo.schedules (name, owner, spec, cron, every_ms, anchor, time_zone, queue, task, payload, options,
                                     missed, catch_up_max, grace_ms, overlap, state, next_fire_at, due_at, created_at, updated_at)
      select format('s%s', lpad(i::text, 6, '0')), t.owner, t.spec, t.cron, t.every_ms, t.anchor, t.time_zone, t.queue,
             t.task, t.payload, t.options, t.missed, t.catch_up_max, t.grace_ms, t.overlap, 'active', f.at, f.at, t.created_at, t.updated_at
-     from ripresa.schedules as t, generate_series(1, 1000) as i,
+     from durabo.schedules as t, generate_series(1, 1000) as i,
           lateral (select case when i <= 5 then ${AT} - interval '1 second' else ${AT} + interval '1 day' end as at) as f
      where t.name = 'template'`,
   );
-  await s.query("delete from ripresa.schedules where name = 'template'");
-  await s.query(`insert into ripresa.schedule_parked (name, until, failures, sqlstate, message)
+  await s.query("delete from durabo.schedules where name = 'template'");
+  await s.query(`insert into durabo.schedule_parked (name, until, failures, sqlstate, message)
                  select format('s%s', lpad(i::text, 6, '0')), ${AT} + interval '1 hour', 1, 'P0001', 'parked by the test'
                  from generate_series(6, 1000) as i`);
 }
 
 async function vacuum(s: pg.Client): Promise<void> {
   await s.query(
-    'vacuum analyze ripresa.tasks, ripresa.leases, ripresa.attempts, ripresa.checkpoints, ripresa.idempotency_keys, ripresa.tick_deferrals, ripresa.finished_overflow, ripresa.retention_due, ripresa.retention_deferred',
+    'vacuum analyze durabo.tasks, durabo.leases, durabo.attempts, durabo.checkpoints, durabo.idempotency_keys, durabo.tick_deferrals, durabo.finished_overflow, durabo.retention_due, durabo.retention_deferred',
   );
 }
 
@@ -259,7 +259,7 @@ async function vacuum(s: pg.Client): Promise<void> {
  */
 async function tickPlans(db: TestDb): Promise<StatementPlan[]> {
   const p = await db.session();
-  await p.query(`set ripresa.fake_now = ${lit(T0)}`);
+  await p.query(`set durabo.fake_now = ${lit(T0)}`);
   const plans: StatementPlan[] = [];
   for (let i = 0; i < 3; i++) plans.push(...(await statementPlans(p, TICK)));
   return plans;
@@ -268,7 +268,7 @@ async function tickPlans(db: TestDb): Promise<StatementPlan[]> {
 /** The report of a tick on a fresh session, rolled back. */
 async function tickReport(db: TestDb): Promise<Report> {
   const r = await db.session();
-  await r.query(`set ripresa.fake_now = ${lit(T0)}`);
+  await r.query(`set durabo.fake_now = ${lit(T0)}`);
   const [tick] = await rolledBack<{ report: Report }>(r, TICK);
   return tick?.report ?? {};
 }
@@ -316,7 +316,7 @@ test.describe("tick's jobs plan every statement as index probes over grown table
     await vacuum(s);
     const holder = await db.session();
     await holder.query('begin');
-    await holder.query(`select 1 from ripresa.tasks where id = any (${ids(5, 1, 20)}) for no key update`);
+    await holder.query(`select 1 from durabo.tasks where id = any (${ids(5, 1, 20)}) for no key update`);
 
     const { running, deadlines } = await tickReport(db);
     const plans = await tickPlans(db);
@@ -325,7 +325,7 @@ test.describe("tick's jobs plan every statement as index probes over grown table
     // children whose parent another transaction holds.
     expect({ processed: running?.processed, locked: running?.locked }).toEqual({ processed: 82, locked: 28 });
     expect({ failed: deadlines?.failed, locked: deadlines?.locked }).toEqual({ failed: 82, locked: 28 });
-    const statements = ['with d as (', "state = 'failed', finished_at = p_now", 't.parent_id', 'from ripresa.leases as l'];
+    const statements = ['with d as (', "state = 'failed', finished_at = p_now", 't.parent_id', 'from durabo.leases as l'];
     expect(ran(plans, statements)).toEqual(Object.fromEntries(statements.map((f) => [f, true])));
     expect(planProblems(plans)).toEqual([]);
   });
@@ -337,7 +337,7 @@ test.describe("tick's jobs plan every statement as index probes over grown table
     invariants.optOut('grows its tables with generate_series inserts, whose attempts don\'t match the tasks\' counters', ['I5']);
     const s = await db.session();
     await growBase(s);
-    await s.query("select ripresa_v1.put_queue('r', '{}')");
+    await s.query("select durabo_v1.put_queue('r', '{}')");
     // 600 scheduled tasks due: two batches and a deferred one (591-600), 581-590 set aside.
     await tasks(s, 7, 600, { state: "'scheduled'", run_at: `${AT} - interval '1 minute'` });
     // 150 tasks of q and 50 of r finished 8 days ago (retention: 7), each with two attempts and two
@@ -346,18 +346,18 @@ test.describe("tick's jobs plan every statement as index probes over grown table
     await tasks(s, 8, 150, { ...old, idempotency_key: "case when g <= 75 then 'key-' || g end" });
     await tasks(s, 13, 50, { ...old, queue: "'r'" });
     for (const [series, n] of [[8, 150], [13, 50]] as const) {
-      await s.query(`insert into ripresa.attempts (task_id, epoch, worker_id, started_at, ended_at, outcome)
+      await s.query(`insert into durabo.attempts (task_id, epoch, worker_id, started_at, ended_at, outcome)
                      select ${id(series, 'g')}, e, ${lit(WORKER)}, ${AT} - interval '9 days', ${AT} - interval '8 days', 'failed'
                      from generate_series(1, ${n}) as g, generate_series(1, 2) as e`);
-      await s.query(`insert into ripresa.checkpoints (task_id, seq, kind, name, value, epoch, created_at)
+      await s.query(`insert into durabo.checkpoints (task_id, seq, kind, name, value, epoch, created_at)
                      select ${id(series, 'g')}, c, 'step', 's', '1', 2, ${AT} - interval '9 days'
                      from generate_series(1, ${n}) as g, generate_series(0, 1) as c`);
     }
-    await s.query(`insert into ripresa.idempotency_keys (queue, key, task_id, created_at)
+    await s.query(`insert into durabo.idempotency_keys (queue, key, task_id, created_at)
                    select 'q', 'key-' || g, ${id(8, 'g')}, ${AT} - interval '9 days' from generate_series(1, 75) as g
                    union all
                    select 'q', 'gone-' || g, ${id(14, 'g')}, ${AT} - interval '9 days' from generate_series(1, 50) as g`);
-    await s.query(`update ripresa.idempotency_keys set expires_at = ${AT} - interval '1 hour' where key like 'gone-%'`);
+    await s.query(`update durabo.idempotency_keys set expires_at = ${AT} - interval '1 hour' where key like 'gone-%'`);
     await defer(s, 1, 7, 591, 600, `${AT} - interval '1 second'`);
     await defer(s, 1, 7, 581, 590, `${AT} + interval '1 hour'`);
     await deferRetention(s, 8, 141, 150, `${AT} - interval '1 second'`);
@@ -378,7 +378,7 @@ test.describe("tick's jobs plan every statement as index probes over grown table
       history: 760,
       keys_expired: 50,
     });
-    const statements = ['update ripresa.tasks as t set state = \'ready\'', 'delete from ripresa.checkpoints', 'delete from ripresa.idempotency_keys', 'delete from ripresa.finished_overflow'];
+    const statements = ['update durabo.tasks as t set state = \'ready\'', 'delete from durabo.checkpoints', 'delete from durabo.idempotency_keys', 'delete from durabo.finished_overflow'];
     expect(ran(plans, statements)).toEqual(Object.fromEntries(statements.map((f) => [f, true])));
     expect(planProblems(plans)).toEqual([]);
   });
@@ -393,7 +393,7 @@ test.describe("tick's jobs plan every statement as index probes over grown table
       await freezeStatistics(s);
       if (skew === 'grown after statistics taken small') {
         // Statistics of a nearly empty install: a few rows of each kind, one job's deferrals.
-        await s.query("select ripresa_v1.put_queue('q', '{}')");
+        await s.query("select durabo_v1.put_queue('q', '{}')");
         await tasks(s, 30, 5);
         await defer(s, 1, 30, 1, 5, `${AT} + interval '1 hour'`);
         await s.query('analyze');
@@ -408,10 +408,10 @@ test.describe("tick's jobs plan every statement as index probes over grown table
         for (const job of [1, 2, 3, 10, 11]) await defer(s, job, 31, 1, 5000, `${AT} - interval '1 minute'`);
         await deferRetention(s, 31, 1, 5000, `${AT} - interval '1 minute'`);
         await s.query('analyze');
-        await s.query(`delete from ripresa.tick_deferrals where task_id = any (${ids(31, 1, 5000)})`);
-        await s.query(`delete from ripresa.retention_deferred where task_id = any (${ids(31, 1, 5000)})`);
-        await s.query(`delete from ripresa.retention_due where task_id = any (${ids(31, 1, 20_000)})`);
-        await s.query(`delete from ripresa.finished_overflow where id = any (${ids(31, 1, 20_000)})`);
+        await s.query(`delete from durabo.tick_deferrals where task_id = any (${ids(31, 1, 5000)})`);
+        await s.query(`delete from durabo.retention_deferred where task_id = any (${ids(31, 1, 5000)})`);
+        await s.query(`delete from durabo.retention_due where task_id = any (${ids(31, 1, 20_000)})`);
+        await s.query(`delete from durabo.finished_overflow where id = any (${ids(31, 1, 20_000)})`);
       }
       const report = await tickReport(db);
       const plans = await tickPlans(db);
@@ -436,7 +436,7 @@ test.describe("tick's jobs plan every statement as index probes over grown table
     await vacuum(s);
     const holder = await db.session();
     await holder.query('begin');
-    await holder.query('select pg_advisory_xact_lock(ripresa.lock_space(), j) from generate_series(1, 4) as j');
+    await holder.query('select pg_advisory_xact_lock(durabo.lock_space(), j) from generate_series(1, 4) as j');
 
     const report = await tickReport(db);
     const plans = await tickPlans(db);

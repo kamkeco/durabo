@@ -5,33 +5,33 @@
 This file lists the names and shapes this surface promises for 1.x ([versioning](../versioning.md), "What it covers"). A minor release may add lines; only a major release removes or changes one. e2e/tests/stable/inventory.e2e.ts fails when it and the code disagree.
 
 
-## Engine metrics (`ripresa_v1.metrics()`)
+## Engine metrics (`durabo_v1.metrics()`)
 
 The [observability catalog](../../.ael/catalog.k) lists all labels, including `queue`. A unit of `1` denotes a count or a boolean.
 
 | Name | Type | Unit | Labels | Meaning |
 |---|---|---|---|---|
-| `ripresa_tasks` | gauge | `tasks` | `queue`, `state` | Live tasks by state. Ready is backlog. |
-| `ripresa_tasks_enqueued_total` | counter | `1` | `queue` | Tasks created by enqueue, spawn or schedule. |
-| `ripresa_tasks_finished_total` | counter | `1` | `queue`, `state` | Transitions into final states, unaffected by retention. |
-| `ripresa_tasks_resumed_total` | counter | `1` | `queue` | Administrative resumes. |
-| `ripresa_attempts_total` | counter | `1` | `queue`, `outcome` | Ended attempts. Lost counts lease losses. |
-| `ripresa_task_retries_total` | counter | `1` | `queue`, `cause` | Handler retries and lease recoveries by bounded cause. |
-| `ripresa_quarantines_total` | counter | `1` | `queue`, `cause` | Quarantines by bounded cause. |
-| `ripresa_schedule_to_start_seconds` | histogram | `s` | `queue` | Claim time minus previous run_at, clamped at zero. Includes time held by a limit and time in a released attempt. |
-| `ripresa_attempt_duration_seconds` | histogram | `s` | `queue`, `outcome` | Attempt exit time minus claim time for the listed outcomes. |
-| `ripresa_ready_oldest_age_seconds` | gauge | `s` | `queue` | Lower bound from the run_at of each claim head across up to 1000 routing keys. Includes time held before admission. |
-| `ripresa_queue_paused` | gauge | `1` | `queue` | One while the queue is paused. |
-| `ripresa_flow_slots_in_use` | gauge | `slots` | `queue` | Holders of the queue-wide concurrency limit. |
-| `ripresa_flow_slots_limit` | gauge | `slots` | `queue` | Configured queue-wide slots. |
-| `ripresa_tick_lag_seconds` | gauge | `s` | `job` | Due head lag where maintenance_lag returns a known duration. |
-| `ripresa_maintenance_errors_total` | counter | `1` | `job` | Maintenance errors recorded when a job cannot process or quarantine an item. |
-| `ripresa_maintainer_missing` | gauge | `1` | none | One for overdue detach or a full cap with emptied buckets awaiting detach. |
-| `ripresa_workers_live` | gauge | `workers` | none | Workers seen within 30 seconds. |
-| `ripresa_notification_queue_usage_ratio` | gauge | `ratio` | none | Cluster notification queue fraction. Suppress hints above one half. |
-| `ripresa_metrics_age_seconds` | gauge | `s` | none | Seconds since the published seal, zero for fresh exact counts. |
-| `ripresa_metrics_exact` | gauge | `1` | none | One for exact snapshot counts, zero for the published cut. |
-| `ripresa_metrics_unfolded` | gauge | `deltas` | none | Allocated delta ID span since low water, an upper bound on pending deltas. |
+| `durabo_tasks` | gauge | `tasks` | `queue`, `state` | Live tasks by state. Ready is backlog. |
+| `durabo_tasks_enqueued_total` | counter | `1` | `queue` | Tasks created by enqueue, spawn or schedule. |
+| `durabo_tasks_finished_total` | counter | `1` | `queue`, `state` | Transitions into final states, unaffected by retention. |
+| `durabo_tasks_resumed_total` | counter | `1` | `queue` | Administrative resumes. |
+| `durabo_attempts_total` | counter | `1` | `queue`, `outcome` | Ended attempts. Lost counts lease losses. |
+| `durabo_task_retries_total` | counter | `1` | `queue`, `cause` | Handler retries and lease recoveries by bounded cause. |
+| `durabo_quarantines_total` | counter | `1` | `queue`, `cause` | Quarantines by bounded cause. |
+| `durabo_schedule_to_start_seconds` | histogram | `s` | `queue` | Claim time minus previous run_at, clamped at zero. Includes time held by a limit and time in a released attempt. |
+| `durabo_attempt_duration_seconds` | histogram | `s` | `queue`, `outcome` | Attempt exit time minus claim time for the listed outcomes. |
+| `durabo_ready_oldest_age_seconds` | gauge | `s` | `queue` | Lower bound from the run_at of each claim head across up to 1000 routing keys. Includes time held before admission. |
+| `durabo_queue_paused` | gauge | `1` | `queue` | One while the queue is paused. |
+| `durabo_flow_slots_in_use` | gauge | `slots` | `queue` | Holders of the queue-wide concurrency limit. |
+| `durabo_flow_slots_limit` | gauge | `slots` | `queue` | Configured queue-wide slots. |
+| `durabo_tick_lag_seconds` | gauge | `s` | `job` | Due head lag where maintenance_lag returns a known duration. |
+| `durabo_maintenance_errors_total` | counter | `1` | `job` | Maintenance errors recorded when a job cannot process or quarantine an item. |
+| `durabo_maintainer_missing` | gauge | `1` | none | One for overdue detach or a full cap with emptied buckets awaiting detach. |
+| `durabo_workers_live` | gauge | `workers` | none | Workers seen within 30 seconds. |
+| `durabo_notification_queue_usage_ratio` | gauge | `ratio` | none | Cluster notification queue fraction. Suppress hints above one half. |
+| `durabo_metrics_age_seconds` | gauge | `s` | none | Seconds since the published seal, zero for fresh exact counts. |
+| `durabo_metrics_exact` | gauge | `1` | none | One for exact snapshot counts, zero for the published cut. |
+| `durabo_metrics_unfolded` | gauge | `deltas` | none | Allocated delta ID span since low water, an upper bound on pending deltas. |
 
 Histograms emit `<name>_bucket` with the additional label `le`, then `<name>_sum` and `<name>_count`. The inclusive upper bounds in seconds are `0.005`, `0.01`, `0.025`, `0.05`, `0.1`, `0.25`, `0.5`, `1`, `2.5`, `5`, `10`, `30`, `60`, `300`, `900`, `3600`, `+Inf`.
 
@@ -39,25 +39,25 @@ Histograms emit `<name>_bucket` with the additional label `le`, then `<name>_sum
 
 | Metric | Label | Values |
 |---|---|---|
-| `ripresa_tasks` | `state` | `scheduled`, `ready`, `held`, `running`, `waiting`, `quarantined` |
-| `ripresa_tasks_finished_total` | `state` | `succeeded`, `failed`, `cancelled` |
-| `ripresa_attempts_total` | `outcome` | `succeeded`, `failed`, `lost`, `released`, `suspended`, `waiting`, `cancelled`, `quarantined` |
-| `ripresa_attempt_duration_seconds` | `outcome` | `succeeded`, `failed`, `suspended` |
-| `ripresa_task_retries_total`, `ripresa_quarantines_total` | `cause` | `lease_expired`, `deadline_exceeded`, `cancel_enforced`, `maintenance_error`, `missing_child`, `corrupt_checkpoint`, `cancelled`, `nondeterminism`, `undecodable_checkpoint`, `value_profile`, `step_timeout`, `unknown_task`, `recovery_budget_exhausted`, `error` |
-| `ripresa_tick_lag_seconds` | `job` | `promote`, `running`, `schedules`, `deadlines`, `waits`, `cascade`, `retention` |
-| `ripresa_maintenance_errors_total` | `job` | `promote`, `running`, `schedules`, `deadlines`, `waits`, `cascade`, `retention`, `flow`, `history`, `buckets` |
+| `durabo_tasks` | `state` | `scheduled`, `ready`, `held`, `running`, `waiting`, `quarantined` |
+| `durabo_tasks_finished_total` | `state` | `succeeded`, `failed`, `cancelled` |
+| `durabo_attempts_total` | `outcome` | `succeeded`, `failed`, `lost`, `released`, `suspended`, `waiting`, `cancelled`, `quarantined` |
+| `durabo_attempt_duration_seconds` | `outcome` | `succeeded`, `failed`, `suspended` |
+| `durabo_task_retries_total`, `durabo_quarantines_total` | `cause` | `lease_expired`, `deadline_exceeded`, `cancel_enforced`, `maintenance_error`, `missing_child`, `corrupt_checkpoint`, `cancelled`, `nondeterminism`, `undecodable_checkpoint`, `value_profile`, `step_timeout`, `unknown_task`, `recovery_budget_exhausted`, `error` |
+| `durabo_tick_lag_seconds` | `job` | `promote`, `running`, `schedules`, `deadlines`, `waits`, `cascade`, `retention` |
+| `durabo_maintenance_errors_total` | `job` | `promote`, `running`, `schedules`, `deadlines`, `waits`, `cascade`, `retention`, `flow`, `history`, `buckets` |
 
 ## SDK metrics (Python, OpenTelemetry)
 
 | Name | Instrument | Unit | Attributes |
 |---|---|---|---|
-| `ripresa.client.trace_context.dropped` | counter | `{header}` | `ripresa.header` |
-| `ripresa.client.operation.duration` | histogram | `s` | `ripresa.operation`, `error.type` |
-| `ripresa.step.duration` | histogram | `s` | `ripresa.task.name`, `ripresa.step.kind`, `ripresa.step.outcome` |
-| `ripresa.tick.duration` | histogram | `s` | `ripresa.worker.id` |
-| `ripresa.worker.slots.used` | up down counter | `{slot}` | `ripresa.worker.id` |
-| `ripresa.worker.slots.limit` | gauge | `{slot}` | `ripresa.worker.id` |
-| `ripresa.worker.ready` | observable gauge | `1` | `ripresa.worker.id` |
+| `durabo.client.trace_context.dropped` | counter | `{header}` | `durabo.header` |
+| `durabo.client.operation.duration` | histogram | `s` | `durabo.operation`, `error.type` |
+| `durabo.step.duration` | histogram | `s` | `durabo.task.name`, `durabo.step.kind`, `durabo.step.outcome` |
+| `durabo.tick.duration` | histogram | `s` | `durabo.worker.id` |
+| `durabo.worker.slots.used` | up down counter | `{slot}` | `durabo.worker.id` |
+| `durabo.worker.slots.limit` | gauge | `{slot}` | `durabo.worker.id` |
+| `durabo.worker.ready` | observable gauge | `1` | `durabo.worker.id` |
 
 ## Spans
 
@@ -65,42 +65,42 @@ Span names: `send {queue}`, `process {queue}`, `step {name}`, `sleep {name}`, `r
 
 A batch over several queues uses the bare producer name. A receive or a durable send uses its bare name when the topic would appear in the span name.
 
-Spans include `messaging.system`, `messaging.destination.name`, `ripresa.task.id`, `ripresa.task.name`, `ripresa.task.version` when known. On failure they can include `error.type`, `ripresa.error.code`, `exception.type`.
+Spans include `messaging.system`, `messaging.destination.name`, `durabo.task.id`, `durabo.task.name`, `durabo.task.version` when known. On failure they can include `error.type`, `durabo.error.code`, `exception.type`.
 
 | Operation | Span name | Bare name | Kind | Parent | Additional attributes |
 |---|---|---|---|---|---|
-| `enqueue`, `enqueue_many`, `ctx.spawn` | `send {queue}` | `send` | PRODUCER | Calling span. Inject context into each new task. Use counts for batches and omit unshared fields. | `messaging.operation.type`, `messaging.operation.name`, `messaging.message.id`, `messaging.batch.message_count`, `ripresa.enqueue.outcome`, `ripresa.enqueue.created`, `ripresa.enqueue.existing` |
-| `attempt` | `process {queue}` |  | CONSUMER | Extracted producer span, or root without one. Continued runs link the producer from a new root. | `messaging.operation.type`, `messaging.operation.name`, `messaging.message.id`, `ripresa.task.epoch`, `ripresa.task.run`, `ripresa.task.failures`, `ripresa.worker.id`, `ripresa.attempt.outcome` |
-| `step` | `step {name}` |  | INTERNAL | Current attempt or enclosing span. | `ripresa.step.seq`, `ripresa.step.replayed`, `ripresa.step.retry` |
-| `sleep`, `sleep_until` | `sleep {name}` |  | INTERNAL | Current attempt or enclosing span. | `ripresa.step.seq`, `ripresa.step.replayed`, `ripresa.sleep.wake_at` |
-| `receive` | `receive {name}` | `receive` | INTERNAL | Current attempt or enclosing span. | `ripresa.step.seq`, `ripresa.step.replayed`, `ripresa.wait.topic`, `ripresa.wait.deadline_at`, `ripresa.wait.outcome` |
-| `wait_tasks` | `wait {name}` |  | INTERNAL | Current attempt or enclosing span. | `ripresa.step.seq`, `ripresa.step.replayed`, `ripresa.wait.mode`, `ripresa.wait.children`, `ripresa.wait.deadline_at`, `ripresa.wait.outcome` |
-| `transaction` | `transaction {name}` |  | INTERNAL | Current attempt or enclosing span. | `ripresa.step.seq`, `ripresa.step.replayed`, `ripresa.transaction.isolation`, `ripresa.transaction.outcome`, `ripresa.step.retry` |
-| `send` | `message {name}` | `message` | INTERNAL | Current attempt or enclosing span. | `ripresa.step.seq`, `ripresa.step.replayed` |
+| `enqueue`, `enqueue_many`, `ctx.spawn` | `send {queue}` | `send` | PRODUCER | Calling span. Inject context into each new task. Use counts for batches and omit unshared fields. | `messaging.operation.type`, `messaging.operation.name`, `messaging.message.id`, `messaging.batch.message_count`, `durabo.enqueue.outcome`, `durabo.enqueue.created`, `durabo.enqueue.existing` |
+| `attempt` | `process {queue}` |  | CONSUMER | Extracted producer span, or root without one. Continued runs link the producer from a new root. | `messaging.operation.type`, `messaging.operation.name`, `messaging.message.id`, `durabo.task.epoch`, `durabo.task.run`, `durabo.task.failures`, `durabo.worker.id`, `durabo.attempt.outcome` |
+| `step` | `step {name}` |  | INTERNAL | Current attempt or enclosing span. | `durabo.step.seq`, `durabo.step.replayed`, `durabo.step.retry` |
+| `sleep`, `sleep_until` | `sleep {name}` |  | INTERNAL | Current attempt or enclosing span. | `durabo.step.seq`, `durabo.step.replayed`, `durabo.sleep.wake_at` |
+| `receive` | `receive {name}` | `receive` | INTERNAL | Current attempt or enclosing span. | `durabo.step.seq`, `durabo.step.replayed`, `durabo.wait.topic`, `durabo.wait.deadline_at`, `durabo.wait.outcome` |
+| `wait_tasks` | `wait {name}` |  | INTERNAL | Current attempt or enclosing span. | `durabo.step.seq`, `durabo.step.replayed`, `durabo.wait.mode`, `durabo.wait.children`, `durabo.wait.deadline_at`, `durabo.wait.outcome` |
+| `transaction` | `transaction {name}` |  | INTERNAL | Current attempt or enclosing span. | `durabo.step.seq`, `durabo.step.replayed`, `durabo.transaction.isolation`, `durabo.transaction.outcome`, `durabo.step.retry` |
+| `send` | `message {name}` | `message` | INTERNAL | Current attempt or enclosing span. | `durabo.step.seq`, `durabo.step.replayed` |
 
 ## SDK attribute keys and closed vocabularies
 
-Attribute keys: `error.type`, `exception.type`, `messaging.batch.message_count`, `messaging.destination.name`, `messaging.message.id`, `messaging.operation.name`, `messaging.operation.type`, `messaging.system`, `ripresa.attempt.outcome`, `ripresa.enqueue.created`, `ripresa.enqueue.existing`, `ripresa.enqueue.outcome`, `ripresa.error.code`, `ripresa.header`, `ripresa.operation`, `ripresa.sleep.wake_at`, `ripresa.step.kind`, `ripresa.step.outcome`, `ripresa.step.replayed`, `ripresa.step.retry`, `ripresa.step.seq`, `ripresa.task.epoch`, `ripresa.task.failures`, `ripresa.task.id`, `ripresa.task.name`, `ripresa.task.run`, `ripresa.task.version`, `ripresa.transaction.isolation`, `ripresa.transaction.outcome`, `ripresa.wait.children`, `ripresa.wait.deadline_at`, `ripresa.wait.mode`, `ripresa.wait.outcome`, `ripresa.wait.topic`, `ripresa.worker.id`.
+Attribute keys: `durabo.attempt.outcome`, `durabo.enqueue.created`, `durabo.enqueue.existing`, `durabo.enqueue.outcome`, `durabo.error.code`, `durabo.header`, `durabo.operation`, `durabo.sleep.wake_at`, `durabo.step.kind`, `durabo.step.outcome`, `durabo.step.replayed`, `durabo.step.retry`, `durabo.step.seq`, `durabo.task.epoch`, `durabo.task.failures`, `durabo.task.id`, `durabo.task.name`, `durabo.task.run`, `durabo.task.version`, `durabo.transaction.isolation`, `durabo.transaction.outcome`, `durabo.wait.children`, `durabo.wait.deadline_at`, `durabo.wait.mode`, `durabo.wait.outcome`, `durabo.wait.topic`, `durabo.worker.id`, `error.type`, `exception.type`, `messaging.batch.message_count`, `messaging.destination.name`, `messaging.message.id`, `messaging.operation.name`, `messaging.operation.type`, `messaging.system`.
 
 | Attribute | Values |
 |---|---|
-| `messaging.system` | `ripresa` |
+| `messaging.system` | `durabo` |
 | `messaging.operation.type` | `send`, `process` |
 | `messaging.operation.name` | `send`, `process` |
-| `ripresa.header` | `tracestate`, `traceparent` |
-| `ripresa.enqueue.outcome` | `created`, `exists` |
-| `ripresa.attempt.outcome` | `completed`, `failed`, `aborted`, `cancelled`, `released`, `lease_lost`, `quarantined`, `suspended` |
-| `ripresa.step.kind` | `step`, `sleep`, `receive`, `wait`, `transaction`, `message` |
-| `ripresa.step.outcome` | `succeeded`, `replayed`, `failed`, `suspended`, `aborted` |
-| `ripresa.wait.outcome` | `message`, `children`, `timeout`, `cancelled` |
-| `ripresa.transaction.outcome` | `committed`, `rolled_back` |
+| `durabo.header` | `tracestate`, `traceparent` |
+| `durabo.enqueue.outcome` | `created`, `exists` |
+| `durabo.attempt.outcome` | `completed`, `failed`, `aborted`, `cancelled`, `released`, `lease_lost`, `quarantined`, `suspended` |
+| `durabo.step.kind` | `step`, `sleep`, `receive`, `wait`, `transaction`, `message` |
+| `durabo.step.outcome` | `succeeded`, `replayed`, `failed`, `suspended`, `aborted` |
+| `durabo.wait.outcome` | `message`, `children`, `timeout`, `cancelled` |
+| `durabo.transaction.outcome` | `committed`, `rolled_back` |
 
 ## Log attributes
 
 | Context | Attributes |
 |---|---|
-| attempt | `ripresa_task_id`, `ripresa_epoch`, `ripresa_queue`, `ripresa_task`, `ripresa_version` |
-| worker | `ripresa_worker_id` |
+| attempt | `durabo_task_id`, `durabo_epoch`, `durabo_queue`, `durabo_task`, `durabo_version` |
+| worker | `durabo_worker_id` |
 | logger | `otelTraceID`, `otelSpanID`, `otelTraceSampled` |
 
 ## `explain`

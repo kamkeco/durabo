@@ -14,27 +14,27 @@ import json
 import time
 from typing import Any
 
+import durabo
 import psycopg
-import ripresa
 
-app = ripresa.App()
+app = durabo.App()
 release = asyncio.Event()
 BACKLOG = 30_000
 
 
 @app.task("dn_hold", queue="dn")
-async def dn_hold(ctx: ripresa.Context, p: dict[str, Any]) -> str:
+async def dn_hold(ctx: durabo.Context, p: dict[str, Any]) -> str:
     await release.wait()  # the only slot stays busy: no idle tick of the claim loop
     return "done"
 
 
 @app.task("dn_backlog", queue="dn-nobody")
-async def dn_backlog(ctx: ripresa.Context, p: dict[str, Any]) -> str:
+async def dn_backlog(ctx: durabo.Context, p: dict[str, Any]) -> str:
     return "never runs"
 
 
 async def scheduled(db: psycopg.AsyncConnection[Any]) -> int:
-    row = await (await db.execute("select count(*) from ripresa.tasks where state = 'scheduled'")).fetchone()
+    row = await (await db.execute("select count(*) from durabo.tasks where state = 'scheduled'")).fetchone()
     return int(row[0]) if row else 0
 
 
@@ -60,7 +60,7 @@ async def main() -> None:
             give_up = time.monotonic() + 30.0
             while (
                 await (
-                    await db.execute("select state from ripresa_test.tasks where id = %s", (hold.task_id,))
+                    await db.execute("select state from durabo_test.tasks where id = %s", (hold.task_id,))
                 ).fetchone()
             ) != ("running",) and time.monotonic() < give_up:
                 await asyncio.sleep(0.05)

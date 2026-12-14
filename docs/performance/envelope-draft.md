@@ -8,7 +8,9 @@
 ## Where the numbers come from
 
 - **Engine:** `main` at 4ae6d86 (engine SQL hash `4fbc499eb62c4d05`), driven through its SQL API
-  (`ripresa_v1.*`) by the benchmark suite in [`bench/`](../../bench/README.md). No SDK was involved.
+  by the benchmark suite in [`bench/`](../../bench/README.md). No SDK was involved.
+  This draft uses current names (`durabo_v1.*`, `DURABO_*`) even for runs that predate the
+  rename. The cited commits and engine hashes identify the code measured.
 - **Machine:** Apple M2 (8 cores), 16 GiB, macOS (Darwin 25.6).
 - **Server:** PostgreSQL 17.11 on 127.0.0.1:55442, the durable server: `fsync`,
   `synchronous_commit` and `full_page_writes` on, `shared_buffers` 512MB, `max_connections` 200,
@@ -34,7 +36,7 @@ HANDOFF's exit criteria for the SQL core, and the targets the epics add:
 | Wake-up p99 (HANDOFF, E07) | under 20 ms | unavailable on the original 4ae6d86 engine | pending on the reference host with [the SDK benchmark](../../bench/wake_sdk.py) |
 | Stale checkpoint commits under fault injection (HANDOFF) | none | a correctness property: the e2e fencing tests check it, not the benchmarks | outside this suite |
 | Idle `tick` with 1M pending and 1M finished (E05) | under 1 ms | p50 1.79 ms empty and 2.22 ms over 100k ready, 100k scheduled and 20k finished (load 15); 73 and 79 buffers [tick A] | not met here, and not yet at E05's sizes; the buffer count stays flat |
-| Every drain shape against Absurd and pgtask (E16) | at least as fast as the faster of the two, same hardware | the same-server run below covers Ripresa and pgtask | pending Absurd on the reference host |
+| Every drain shape against Absurd and pgtask (E16) | at least as fast as the faster of the two, same hardware | the same-server run below covers Durabo and pgtask | pending Absurd on the reference host |
 | A gated number regressing more than 10% fails CI (E16) | | the `bench-gate` job ([`bench/README.md`](../../bench/README.md#the-ci-regression-gate)) | in place; not yet run on GitHub |
 
 [claims] `20261029T145421-claims.json`; [gate] `20261029T153248-gate.json`;
@@ -112,7 +114,7 @@ The 1-minute load average went from 0.81 to 2.83. Each engine and shape used a f
 database under the same bench lock. The timer includes the empty polls at the end and
 excludes setup. The run took 572.4 s. All 60,000 completions matched the stored states.
 
-| checkpoints | workers | claim batch | Ripresa tasks/s | pgtask tasks/s |
+| checkpoints | workers | claim batch | Durabo tasks/s | pgtask tasks/s |
 |---:|---:|---:|---:|---:|
 | 0 | 1 | 1 | 83.1 | 78.1 |
 | 0 | 8 | 1 | 379.4 | 133.7 |
@@ -121,10 +123,10 @@ excludes setup. The run took 572.4 s. All 60,000 completions matched the stored 
 | 3 | 8 | 1 | 151.5 | 111.2 |
 | 3 | 32 | 1 | 567.3 | 117.6 |
 
-Ripresa was faster than pgtask on these six runs. The pgtask schema was present in
+Durabo was faster than pgtask on these six runs. The pgtask schema was present in
 the research archive at the `4de9289` pin. Absurd's `3cfc64f` SQL lives in a separate
 checkout (`research/src/absurd/sql/absurd.sql`) that was unavailable offline.
-The reference run requires that pin. For each shape, compare Ripresa with the faster
+The reference run requires that pin. For each shape, compare Durabo with the faster
 peer and explain any shortfall in the published envelope. These two-engine measurements
 leave that criterion open.
 
@@ -196,7 +198,7 @@ worst of three trials was 98 ms at a load of 30 [gate].
 > Commits flush for real here (`wal_sync_method` `fdatasync`; `pg_test_fsync`: one 8 kB write and
 > `fdatasync` 346 µs, two 491 µs), unlike the macOS numbers above. Branch `ws/engine-s5` at b89638f3.
 
-**A million waiting tasks (E06, Done-when 6).** `RIPRESA_E2E_HEAVY=1`
+**A million waiting tasks (E06, Done-when 6).** `DURABO_E2E_HEAVY=1`
 `tests/waits/scale.e2e.ts` on the test server (127.0.0.1:55455, `fsync` off), 1,000,000 tasks
 waiting on a message, shared buffers from `EXPLAIN (ANALYZE, BUFFERS)`:
 
@@ -210,7 +212,7 @@ Passed (1 test, 61 s; built in 55 s): waiting tasks hold no lease, and a claim o
 what the larger indexes' levels add and nothing per waiting task (the test's bounds: 10 buffers on
 the tick, the B-tree levels on a claim).
 
-**What wake-ups cost enqueue throughput (E07, Done-when 4).** `RIPRESA_E2E_HEAVY=1`
+**What wake-ups cost enqueue throughput (E07, Done-when 4).** `DURABO_E2E_HEAVY=1`
 `tests/notify/throughput.e2e.ts` on the durable server (127.0.0.1:55442, `fsync` and
 `synchronous_commit` on), holding the bench lock: one enqueue per transaction, an armed listener on
 the shard so that every commit notifies, wake-ups on against the switch off, six rounds in
@@ -489,7 +491,7 @@ subsequent implementation under binding rates.
 
 ### Rate limits (E09's third "done when", 2026-11-23, G1 and G1b)
 
-`e2e/tests/flow/rates-heavy.e2e.ts` under `RIPRESA_E2E_HEAVY=1` ([rate limits](../../.ael/limits.k)) runs
+`e2e/tests/flow/rates-heavy.e2e.ts` under `DURABO_E2E_HEAVY=1` ([rate limits](../../.ael/limits.k)) runs
 real worker processes that claim up to 100 at a time from two queues and complete at once, one queue
 at the rate on its own limit and one at the same on one key, demand above the rate throughout (a
 backlog of 1.5 · S · N held from the start, plus 50 a second), real clock, `tick` every 20 ms. The
@@ -542,7 +544,7 @@ In the order this machine hit them:
    call here under load). macOS doesn't flush the drive's cache on commit; on Linux with real
    flushes commit latency matters more, and claiming in batches and group commit are the levers.
 3. **Vacuum.** Each task leaves five dead row versions: three of its task row (two of them
-   non-HOT, so with entries in every index of `ripresa.tasks`), a lease row and an attempt version.
+   non-HOT, so with entries in every index of `durabo.tasks`), a lease row and an attempt version.
    At 2,000 tasks/s that's 10,000 dead tuples a second, and a claim stays constant only while
    vacuum keeps the ready index clean (20k dead entries: 6× the buffers until VACUUM). The
    aggressive per-table autovacuum settings run on a 1M-row table after about 11,000 dead rows,

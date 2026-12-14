@@ -23,9 +23,9 @@ test.describe('typescript sdk: aborted and abandoned work', () => {
 
     // The handler returned 1 while the step's function runs on: the lease isn't renewed any more.
     await sleep(300);
-    const first = await db.one<{ expires_at: Date }>('select expires_at from ripresa.leases where task_id = $1', [id]);
+    const first = await db.one<{ expires_at: Date }>('select expires_at from durabo.leases where task_id = $1', [id]);
     await sleep(1_600); // more than a renewal interval (lease / 3)
-    const second = (await db.query<{ expires_at: Date }>('select expires_at from ripresa.leases where task_id = $1', [id]))[0];
+    const second = (await db.query<{ expires_at: Date }>('select expires_at from durabo.leases where task_id = $1', [id]))[0];
     if (second !== undefined) expect(second.expires_at.getTime()).toBe(first.expires_at.getTime());
 
     // Whichever rule sees it first: the lease's own deadline, or the one the step's function had at its timeout.
@@ -46,9 +46,9 @@ test.describe('typescript sdk: aborted and abandoned work', () => {
 
     // The sleep waits only for the given-up function: the lease isn't renewed for it.
     await sleep(300);
-    const first = await db.one<{ expires_at: Date }>('select expires_at from ripresa.leases where task_id = $1', [id]);
+    const first = await db.one<{ expires_at: Date }>('select expires_at from durabo.leases where task_id = $1', [id]);
     await sleep(1_600); // more than a renewal interval (lease / 3)
-    const second = (await db.query<{ expires_at: Date }>('select expires_at from ripresa.leases where task_id = $1', [id]))[0];
+    const second = (await db.query<{ expires_at: Date }>('select expires_at from durabo.leases where task_id = $1', [id]))[0];
     if (second !== undefined) expect(second.expires_at.getTime()).toBe(first.expires_at.getTime());
 
     // The lease runs out and the task runs again; the timeout the handler survived was recorded.
@@ -96,8 +96,8 @@ test.describe('typescript sdk: aborted and abandoned work', () => {
 
   test("a payload codec's decode is user code too: spinning past the lease ends the process with status 70", { timeout: 120_000 }, async ({ db, fx, network, typescript }) => {
     const proxy = await network.proxy();
-    const a = await typescript.worker(stuck(4000), { name: 'ts-decoding', env: { RIPRESA_DSN: proxy.url } });
-    const marker = join(mkdtempSync(join(tmpdir(), 'ripresa-decode-')), 'started');
+    const a = await typescript.worker(stuck(4000), { name: 'ts-decoding', env: { DURABO_DSN: proxy.url } });
+    const marker = join(mkdtempSync(join(tmpdir(), 'durabo-decode-')), 'started');
     const id = await enqueue(db, 'stuck', 'slow_decode', { ms: 10_000, marker });
     await expect.poll(() => existsSync(marker), { timeout: 10_000, interval: 20 }).toBe(true);
     proxy.blackhole(); // renewals hang while decode spins
@@ -111,8 +111,8 @@ test.describe('typescript sdk: aborted and abandoned work', () => {
 
   test("a result's toJSON is user code too: spinning past the lease ends the process with status 70 before its late write", { timeout: 120_000 }, async ({ db, fx, network, typescript }) => {
     const proxy = await network.proxy();
-    const a = await typescript.worker(stuck(4000), { name: 'ts-encoding', env: { RIPRESA_DSN: proxy.url } });
-    const marker = join(mkdtempSync(join(tmpdir(), 'ripresa-encode-')), 'started');
+    const a = await typescript.worker(stuck(4000), { name: 'ts-encoding', env: { DURABO_DSN: proxy.url } });
+    const marker = join(mkdtempSync(join(tmpdir(), 'durabo-encode-')), 'started');
     const id = await enqueue(db, 'stuck', 'slow_result', { ms: 10_000, marker });
     await expect.poll(() => existsSync(marker), { timeout: 10_000, interval: 20 }).toBe(true);
     proxy.blackhole(); // renewals hang while toJSON spins
@@ -129,8 +129,8 @@ test.describe('typescript sdk: aborted and abandoned work', () => {
 
   test("what a payload decoder threw is user code too: its name getter spinning past the lease ends the process before a takeover", { timeout: 120_000 }, async ({ db, fx, network, typescript }) => {
     const proxy = await network.proxy();
-    const a = await typescript.worker(stuck(4000), { name: 'ts-decode-error', env: { RIPRESA_DSN: proxy.url } });
-    const marker = join(mkdtempSync(join(tmpdir(), 'ripresa-decode-error-')), 'started');
+    const a = await typescript.worker(stuck(4000), { name: 'ts-decode-error', env: { DURABO_DSN: proxy.url } });
+    const marker = join(mkdtempSync(join(tmpdir(), 'durabo-decode-error-')), 'started');
     const id = await enqueue(db, 'stuck', 'slow_decode_error', { ms: 10_000, marker });
     await expect.poll(() => existsSync(marker), { timeout: 10_000, interval: 20 }).toBe(true);
     proxy.blackhole(); // renewals hang while the getter spins
@@ -147,8 +147,8 @@ test.describe('typescript sdk: aborted and abandoned work', () => {
 
   test("a result's then getter is user code too: read only while tracked, spinning past the lease ends the process before its late write", { timeout: 120_000 }, async ({ db, fx, network, typescript }) => {
     const proxy = await network.proxy();
-    const a = await typescript.worker(stuck(4000), { name: 'ts-then', env: { RIPRESA_DSN: proxy.url } });
-    const marker = join(mkdtempSync(join(tmpdir(), 'ripresa-then-')), 'started');
+    const a = await typescript.worker(stuck(4000), { name: 'ts-then', env: { DURABO_DSN: proxy.url } });
+    const marker = join(mkdtempSync(join(tmpdir(), 'durabo-then-')), 'started');
     const id = await enqueue(db, 'stuck', 'slow_then', { ms: 10_000, marker });
     await expect.poll(() => existsSync(marker), { timeout: 10_000, interval: 20 }).toBe(true);
     proxy.blackhole(); // renewals hang while the getter spins
@@ -167,7 +167,7 @@ test.describe('typescript sdk: aborted and abandoned work', () => {
   // renewing the lease, and the callback ran to its late write. A 4 s lease, the callback 12 s.
   test("an abort listener on a step's signal is user code too: fired as the attempt ends after its handler returned, spinning past the lease ends the process", { timeout: 120_000 }, async ({ db, fx, typescript }) => {
     const a = await typescript.worker(stuck(4000), { name: 'ts-listener' });
-    const marker = join(mkdtempSync(join(tmpdir(), 'ripresa-listener-')), 'started');
+    const marker = join(mkdtempSync(join(tmpdir(), 'durabo-listener-')), 'started');
     const id = await enqueue(db, 'stuck', 'listener_late', { ms: 12_000, marker });
     await expect.poll(() => existsSync(marker), { timeout: 10_000, interval: 20 }).toBe(true);
 
@@ -181,8 +181,8 @@ test.describe('typescript sdk: aborted and abandoned work', () => {
 
   test("an abort listener on the handler's signal is user code too: fired when the lease goes after the handler returned, spinning past the lease ends the process", { timeout: 120_000 }, async ({ db, fx, network, typescript }) => {
     const proxy = await network.proxy();
-    const a = await typescript.worker(stuck(4000), { name: 'ts-signal', env: { RIPRESA_DSN: proxy.url } });
-    const dir = mkdtempSync(join(tmpdir(), 'ripresa-signal-'));
+    const a = await typescript.worker(stuck(4000), { name: 'ts-signal', env: { DURABO_DSN: proxy.url } });
+    const dir = mkdtempSync(join(tmpdir(), 'durabo-signal-'));
     const [marker, go] = [join(dir, 'started'), join(dir, 'go')];
     const id = await enqueue(db, 'stuck', 'signal_listener', { ms: 12_000, marker, go });
     await waitForEffect(fx, id, 'handler', { phase: 'start', attempt: 1 });
@@ -202,7 +202,7 @@ test.describe('typescript sdk: aborted and abandoned work', () => {
 
   test('a logger is user code too: one spinning past the lease on the record of a quarantine ends the process before a takeover', { timeout: 120_000 }, async ({ db, typescript }) => {
     const flow = ['--queues', 'flow', '--lease', '4000', '--concurrency', '1', '--poll', '100'];
-    const marker = join(mkdtempSync(join(tmpdir(), 'ripresa-logger-')), 'started');
+    const marker = join(mkdtempSync(join(tmpdir(), 'durabo-logger-')), 'started');
     const spin = JSON.stringify({ match: 'quarantined: replay diverged', ms: 12_000, marker });
     const a = await typescript.worker(flow, { name: 'ts-logger', env: { E2E_SPIN_LOG: spin } });
     // Epoch 1 runs two steps and sleeps; epoch 2 replays one and returns: nondeterminism, logged
@@ -222,11 +222,11 @@ test.describe('typescript sdk: aborted and abandoned work', () => {
     // Re-review 6, S1: the app's producer pool logged that failure untracked, so the lease thread
     // saw no user code: it kept the process up while the logger ran on past the lease.
     const proxy = await network.proxy();
-    const dir = mkdtempSync(join(tmpdir(), 'ripresa-app-logger-'));
+    const dir = mkdtempSync(join(tmpdir(), 'durabo-app-logger-'));
     const [marker, go] = [join(dir, 'started'), join(dir, 'go')];
     const spin = JSON.stringify({ match: 'an idle producer connection failed', ms: 12_000, marker });
     // The worker has no logger of its own: it uses the app's (connect's `logger`), as the producer pool does.
-    const a = await typescript.worker(stuck(4000), { name: 'ts-app-logger', env: { RIPRESA_DSN: proxy.url, E2E_APP_SPIN_LOG: spin } });
+    const a = await typescript.worker(stuck(4000), { name: 'ts-app-logger', env: { DURABO_DSN: proxy.url, E2E_APP_SPIN_LOG: spin } });
     const id = await enqueue(db, 'stuck', 'producer_then_wait', { go });
     await waitForEffect(fx, id, 'handler', { phase: 'start', attempt: 1 });
     // The handler returns once its outcome can't be written (blackholed), then every connection is

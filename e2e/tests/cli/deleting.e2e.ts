@@ -14,10 +14,10 @@ test('tasks show says a task retention has begun deleting is being deleted, and 
   const [lease] = await claim(db, 'retained', 'job');
   const gone = lease!.task_id;
   const kept = ids.find((id) => id !== gone)!;
-  await db.query("select ripresa_v1.complete($1, $2, $3, '{}')", [gone, lease!.epoch, lease!.lease_token]);
+  await db.query("select durabo_v1.complete($1, $2, $3, '{}')", [gone, lease!.epoch, lease!.lease_token]);
   const [marked] = await db.query<{ n: string }>(
-    `with b as (update ripresa.finished set deleting = true where id = $1 returning 1),
-          o as (update ripresa.finished_overflow set deleting = true where id = $1 returning 1)
+    `with b as (update durabo.finished set deleting = true where id = $1 returning 1),
+          o as (update durabo.finished_overflow set deleting = true where id = $1 returning 1)
      select ((select count(*) from b) + (select count(*) from o))::text as n`,
     [gone],
   );

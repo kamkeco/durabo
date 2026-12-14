@@ -106,10 +106,10 @@ test.describe('python sdk: producers', () => {
     expect(out.rolled_back).toHaveLength(4);
     expect(out.committed).toHaveLength(2);
     for (const id of out.rolled_back) {
-      expect(await db.query('select * from ripresa_v1.task($1)', [id])).toEqual([]);
+      expect(await db.query('select * from durabo_v1.task($1)', [id])).toEqual([]);
     }
     for (const id of out.committed) {
-      expect(await db.one('select state from ripresa_v1.task($1)', [id])).toEqual({ state: 'ready' });
+      expect(await db.one('select state from durabo_v1.task($1)', [id])).toEqual({ state: 'ready' });
     }
   });
 
@@ -185,7 +185,7 @@ test.describe('python sdk: producers', () => {
     const rows = await db.query<{ id: string; start_ms: number | null; total_ms: number | null; run_ms: string | null; progress_ms: string | null }>(
       `select id, (extract(epoch from start_deadline_at - run_at) * 1000)::int as start_ms,
               (extract(epoch from total_deadline_at - enqueued_at) * 1000)::int as total_ms, run_ms, progress_ms
-         from ripresa_test.tasks where id = any($1::uuid[])`,
+         from durabo_test.tasks where id = any($1::uuid[])`,
       [Object.values(ids)],
     );
     const by = Object.fromEntries(Object.entries(ids).map(([key, id]) => [key, rows.find((r) => r.id === id)]));
@@ -229,13 +229,13 @@ test.describe('python sdk: producers', () => {
       const url = urlFor(name);
       const first = await python.run('producer.py', ['migrate', url]);
       expect(parse(first.stdout)).toEqual({ installed: true });
-      const tables = await admin((c) => c.query("select count(*)::int as n from pg_namespace where nspname in ('ripresa', 'ripresa_v1')"), url);
+      const tables = await admin((c) => c.query("select count(*)::int as n from pg_namespace where nspname in ('durabo', 'durabo_v1')"), url);
       expect(tables.rows[0]).toEqual({ n: 2 });
       const second = await python.run('producer.py', ['migrate', url]);
       expect(parse(second.stdout)).toEqual({ installed: false });
 
       await admin(
-        (c) => c.query('create or replace function ripresa_v1.protocol_range() returns table (min int, max int) language sql as $$ select 2, 3 $$'),
+        (c) => c.query('create or replace function durabo_v1.protocol_range() returns table (min int, max int) language sql as $$ select 2, 3 $$'),
         url,
       );
       const third = await python.run('producer.py', ['migrate', url]);
@@ -256,7 +256,7 @@ test.describe('python sdk: producers', () => {
         expect(parse(run.stdout)).toEqual({
           installed: true,
           attempts: 3,
-          failed: { type: 'RipresaError', message: 'sql/ripresa/000_retry_probe.sql: injected failure (SQLSTATE P0001)', cause: 'None' },
+          failed: { type: 'DuraboError', message: 'sql/durabo/000_retry_probe.sql: injected failure (SQLSTATE P0001)', cause: 'None' },
         });
         expect(run.process.output()).not.toMatch(/RV_SECRET/);
       } finally {
@@ -266,9 +266,9 @@ test.describe('python sdk: producers', () => {
   }
 
   for (const [what, setup, message] of [
-    ['only protocol_range()', ['create schema ripresa_v1', 'create function ripresa_v1.protocol_range() returns table (min int, max int) language sql as $$ select 1, 1 $$'], 'no ripresa.installation table'],
-    ['no installation record', ['create schema ripresa', 'create table ripresa.installation (protocol int not null, source_hash text, installed_at timestamptz not null)', 'create schema ripresa_v1', 'create function ripresa_v1.protocol_range() returns table (min int, max int) language sql as $$ select 1, 1 $$'], 'no installation record: the install never finished'],
-    ['a record without protocol_range()', ['create schema ripresa', 'create table ripresa.installation (protocol int not null, source_hash text, installed_at timestamptz not null)', 'insert into ripresa.installation values (1, null, now())'], 'no ripresa_v1.protocol_range()'],
+    ['only protocol_range()', ['create schema durabo_v1', 'create function durabo_v1.protocol_range() returns table (min int, max int) language sql as $$ select 1, 1 $$'], 'no durabo.installation table'],
+    ['no installation record', ['create schema durabo', 'create table durabo.installation (protocol int not null, source_hash text, installed_at timestamptz not null)', 'create schema durabo_v1', 'create function durabo_v1.protocol_range() returns table (min int, max int) language sql as $$ select 1, 1 $$'], 'no installation record: the install never finished'],
+    ['a record without protocol_range()', ['create schema durabo', 'create table durabo.installation (protocol int not null, source_hash text, installed_at timestamptz not null)', 'insert into durabo.installation values (1, null, now())'], 'no durabo_v1.protocol_range()'],
   ] as const) {
     test(`migrate refuses a partial install (${what}) and changes nothing`, { timeout: 60_000 }, async ({ python }) => {
       const name = `t_${Date.now()}_pypart${randomBytes(3).toString('hex')}`;
@@ -281,10 +281,10 @@ test.describe('python sdk: producers', () => {
         const run = await python.run('producer.py', ['migrate', url]);
         expect(run.code).toBe(4);
         const out = parse(run.stdout) as { error: string; message: string };
-        expect(out.error).toBe('RipresaError');
-        expect(out.message).toContain(`partial or damaged Ripresa install (${message})`);
-        expect(out.message).toContain('drop the schemas ripresa and ripresa_v1');
-        const functions = await admin((c) => c.query("select count(*)::int as n from pg_proc p join pg_namespace n on n.oid = p.pronamespace where n.nspname = 'ripresa_v1'"), url);
+        expect(out.error).toBe('DuraboError');
+        expect(out.message).toContain(`partial or damaged Durabo install (${message})`);
+        expect(out.message).toContain('drop the schemas durabo and durabo_v1');
+        const functions = await admin((c) => c.query("select count(*)::int as n from pg_proc p join pg_namespace n on n.oid = p.pronamespace where n.nspname = 'durabo_v1'"), url);
         expect(functions.rows[0]).toEqual({ n: setup.some((sql) => sql.includes('protocol_range')) ? 1 : 0 });
       } finally {
         await admin((c) => c.query(`drop database if exists "${name}" with (force)`));

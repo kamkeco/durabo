@@ -10,10 +10,10 @@ import { planProblems, statementPlans, type PlanNode, type StatementPlan } from 
 import { Engine } from '../engine/helpers.ts';
 
 const ISOLATIONS = ['read committed', 'repeatable read', 'serializable'] as const;
-const TICK = "select ripresa.tick_flow(ripresa.fence_now(), clock_timestamp() - interval '1 second', 48)";
+const TICK = "select durabo.tick_flow(durabo.fence_now(), clock_timestamp() - interval '1 second', 48)";
 /** Rows the session's open transaction has written to every table the flow job's batches write. */
 const LEDGER = `select coalesce(sum(n_tup_ins + n_tup_upd + n_tup_del), 0)::int as n from pg_stat_xact_user_tables
-  where schemaname = 'ripresa' and relname in ('tasks', 'flow_sweep', 'flow_rates_release', 'flow_rates', 'flow_rates_retire',
+  where schemaname = 'durabo' and relname in ('tasks', 'flow_sweep', 'flow_rates_release', 'flow_rates', 'flow_rates_retire',
                                                'tick_deferrals', 'tick_bisections', 'maintenance_errors')`;
 
 /** The most rows one scan of tasks read in the statements that use tasks_held, and how many those are. */
@@ -41,23 +41,23 @@ async function lockedLimit(db: Parameters<typeof Engine.open>[0], n: number): Pr
   await e.putQueue('v', { max_running: 1 });
   await e.enqueue('v', 'job', 'run');
   const [run] = await e.claim('v', { limit: 1, leaseMs: 3_600_000 });
-  await e.query("select ripresa_v1.enqueue('v', 'job', to_jsonb(g), '{}') from generate_series(1, $1) as g", [n]);
+  await e.query("select durabo_v1.enqueue('v', 'job', to_jsonb(g), '{}') from generate_series(1, $1) as g", [n]);
   const order = (await e.query<{ id: string }>(
-    "select id::text from ripresa.tasks where queue = 'v' and state = 'held' order by claim_rank, run_at, id")).map((r) => r.id);
+    "select id::text from durabo.tasks where queue = 'v' and state = 'held' order by claim_rank, run_at, id")).map((r) => r.id);
   expect(order.length).toBe(n);
-  await e.query('vacuum analyze ripresa.tasks');
+  await e.query('vacuum analyze durabo.tasks');
   const locker = await Engine.open(db);
   await locker.query('begin');
-  await locker.query('select 1 from ripresa.tasks where id = any ($1::uuid[]) for no key update', [order]);
+  await locker.query('select 1 from durabo.tasks where id = any ($1::uuid[]) for no key update', [order]);
   await e.complete({ task_id: run!.task_id, epoch: run!.epoch, lease_token: run!.lease_token });
   expect(await ready(e, order)).toEqual([]);
-  expect((await e.one<{ n: number }>("select ripresa.flow_room((select id from ripresa.flow_keys where queue = 'v'), 500) as n")).n).toBe(1);
+  expect((await e.one<{ n: number }>("select durabo.flow_room((select id from durabo.flow_keys where queue = 'v'), 500) as n")).n).toBe(1);
   return { e, locker, order };
 }
 
 /** Claim-order indexes of the queue's ready tasks. */
 async function ready(e: Engine, order: string[]): Promise<number[]> {
-  const ids = (await e.query<{ id: string }>("select id::text from ripresa.tasks where queue = 'v' and state = 'ready'")).map((r) => r.id);
+  const ids = (await e.query<{ id: string }>("select id::text from durabo.tasks where queue = 'v' and state = 'ready'")).map((r) => r.id);
   return ids.map((id) => order.indexOf(id)).sort((a, b) => a - b);
 }
 
@@ -81,7 +81,7 @@ test.describe('R10: a live limit\'s visit takes its held tasks through a charged
       const rest = await Engine.open(db);
       await locker.query('rollback');
       await rest.query('begin');
-      await rest.query('select 1 from ripresa.tasks where id = any ($1::uuid[]) for no key update', [order.slice(0, 2000)]);
+      await rest.query('select 1 from durabo.tasks where id = any ($1::uuid[]) for no key update', [order.slice(0, 2000)]);
       // The first call's statements, measured and rolled back.
       const plans = await statementPlans(e.client, TICK);
       const reads = tasksHeldReads(plans);
@@ -111,7 +111,7 @@ test.describe('R10: a live limit\'s visit takes its held tasks through a charged
     const prefix = await Engine.open(db);
     await locker.query('rollback');
     await prefix.query('begin');
-    await prefix.query('select 1 from ripresa.tasks where id = any ($1::uuid[]) for no key update', [order.slice(0, 500)]);
+    await prefix.query('select 1 from durabo.tasks where id = any ($1::uuid[]) for no key update', [order.slice(0, 500)]);
     const reads = tasksHeldReads(await statementPlans(e.client, TICK));
     expect(reads.maxRead, JSON.stringify(reads.maxRead)).toBeLessThanOrEqual(500);
     let calls = 0;
@@ -129,7 +129,7 @@ test.describe('R10: a live limit\'s visit takes its held tasks through a charged
     expect(await ready(e, order)).toEqual([]);
     // The frontier is kept past the head.
     const { n } = await e.one<{ n: number }>(
-      "select count(*)::int as n from ripresa.flow_rates_release where held_by = (select id from ripresa.flow_keys where queue = 'v')");
+      "select count(*)::int as n from durabo.flow_rates_release where held_by = (select id from durabo.flow_keys where queue = 'v')");
     expect(n).toBe(1);
     await locker.query('rollback');
     for (let i = 0; i < 3 && (await ready(e, order)).length === 0; i++) await call(db, 'read committed');
@@ -143,7 +143,7 @@ test.describe('R10: a live limit\'s visit takes its held tasks through a charged
     const rest = await Engine.open(db);
     await locker.query('rollback');
     await rest.query('begin');
-    await rest.query('select 1 from ripresa.tasks where id = any ($1::uuid[]) for no key update', [order.filter((_, i) => i !== 100)]);
+    await rest.query('select 1 from durabo.tasks where id = any ($1::uuid[]) for no key update', [order.filter((_, i) => i !== 100)]);
     const seen: number[][] = [];
     for (let i = 0; i < 6 && (await ready(e, order)).length === 0; i++) {
       await call(db, 'read committed');
@@ -152,18 +152,18 @@ test.describe('R10: a live limit\'s visit takes its held tasks through a charged
     expect(await ready(e, order), JSON.stringify(seen)).toEqual([100]);
     // The round that reached the last task deleted the position; the one that took 100 wrote a new one.
     const { n } = await e.one<{ n: number }>(
-      "select count(*)::int as n from ripresa.flow_rates_release where held_by = (select id from ripresa.flow_keys where queue = 'v')");
+      "select count(*)::int as n from durabo.flow_rates_release where held_by = (select id from durabo.flow_keys where queue = 'v')");
     expect(n).toBe(1);
     await rest.query('rollback');
   });
 
   test('the window\'s mechanics: no room or 1 unit examines nothing; the head is the first 10, the frontier goes on from the position, every examined task charged 1 and the position 1, and reaching the last task deletes the position', async ({ db }) => {
     const { e, locker, order } = await lockedLimit(db, 40);
-    const key = (await e.one<{ id: string }>("select id::text from ripresa.flow_keys where queue = 'v'")).id;
+    const key = (await e.one<{ id: string }>("select id::text from durabo.flow_keys where queue = 'v'")).id;
     const win = async (room: number, work: number) => e.one<{ o_work: number; o_capped: boolean; n: number }>(
-      'select o_work, o_capped, cardinality(o_items)::int as n from ripresa.flow_limit_window($1, $2, $3, true)', [key, room, work]);
+      'select o_work, o_capped, cardinality(o_items)::int as n from durabo.flow_limit_window($1, $2, $3, true)', [key, room, work]);
     const pos = async () => (await e.one<{ id: string | null }>(
-      'select (select after_id::text from ripresa.flow_rates_release where held_by = $1) as id', [key])).id;
+      'select (select after_id::text from durabo.flow_rates_release where held_by = $1) as id', [key])).id;
     expect(await win(0, 500)).toEqual({ o_work: 0, o_capped: false, n: 0 });
     expect(await win(1, 1)).toEqual({ o_work: 0, o_capped: true, n: 0 });
     // 21 units: 20 examined (head 10, then 10 more), all locked, and the position: 21.
@@ -179,7 +179,7 @@ test.describe('R10: a live limit\'s visit takes its held tasks through a charged
     // Free: the head takes the oldest within the room.
     await e.query('begin');
     const taken = await e.one<{ ids: string[] }>(
-      'select array(select (i).id::text from unnest(o_items) as i) as ids from ripresa.flow_limit_window($1, 3, 500, true)', [key]);
+      'select array(select (i).id::text from unnest(o_items) as i) as ids from durabo.flow_limit_window($1, 3, 500, true)', [key]);
     await e.query('rollback');
     expect(taken.ids).toEqual(order.slice(0, 3));
   });

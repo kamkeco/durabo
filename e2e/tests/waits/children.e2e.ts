@@ -15,21 +15,21 @@ test.describe('child workflows', () => {
     expect(await spawn(e, p, 0, 'spawn-child', 'child', { n: 1 }, { priority: 5 })).toEqual({ status: 'exists', child_id: child, created: true });
     expect((await spawn(e, p, 0, 'another', 'child', {})).status).toBe('conflict');
     expect(await checkpointAt(e, root, 0)).toEqual({ kind: 'spawn', name: 'spawn-child', value: { task_id: child, created: true } });
-    expect(await e.query('select queue, priority, parent_id, root_id, state from ripresa.tasks where id = $1', [child])).toEqual([
+    expect(await e.query('select queue, priority, parent_id, root_id, state from durabo.tasks where id = $1', [child])).toEqual([
       { queue: 'q', priority: 5, parent_id: root, root_id: root, state: 'ready' },
     ]);
     // A grandchild keeps the root; options.queue places a child elsewhere.
     const c = await e.claimOne('q', { caps: CHILD_CAPS });
     expect(c).toMatchObject({ task_id: child, parent_id: root, root_id: root });
     const g = await spawn(e, c, 0, 'grandchild', 'child', {}, { queue: 'other' });
-    expect(await e.query('select queue, parent_id, root_id from ripresa.tasks where id = $1', [g.child_id])).toEqual([
+    expect(await e.query('select queue, parent_id, root_id from durabo.tasks where id = $1', [g.child_id])).toEqual([
       { queue: 'other', parent_id: child, root_id: root },
     ]);
     // Invalid options are refused and create nothing.
     const err = await sqlError(spawn(e, p, 1, 'bad', 'child', {}, { priority: 99999 }));
     expect(err).toMatchObject({ code: '22023', message: expect.stringMatching(/^options\.priority: /) });
     expect((await sqlError(spawn(e, p, 1, 'bad', 'child', {}, { nope: 1 })))?.message).toMatch(/^options\.nope: /);
-    expect((await db.one<{ n: number }>('select count(*)::int as n from ripresa.tasks')).n).toBe(3);
+    expect((await db.one<{ n: number }>('select count(*)::int as n from durabo.tasks')).n).toBe(3);
   });
 
   test('a parent waiting for all of its children suspends, and gets their results in spawn order', async ({ db }) => {
@@ -44,7 +44,7 @@ test.describe('child workflows', () => {
 
     expect(await waitTasks(e, p, 3, 'all', kids)).toEqual({ status: 'waiting', outcome: null, deadline_at: null });
     expect((await e.task(root)).state).toBe('waiting');
-    expect(await e.query('select * from ripresa.leases')).toEqual([]);
+    expect(await e.query('select * from durabo.leases')).toEqual([]);
 
     // Children finish out of order: the second fails, the third, then the first succeed.
     const claimed = await e.claim('q', { caps: CHILD_CAPS, limit: 3 });
@@ -102,7 +102,7 @@ test.describe('child workflows', () => {
         return outcome;
       },
       child: async (ctx) => {
-        leasesWhileWaiting = (await db.query('select * from ripresa.leases')).length;
+        leasesWhileWaiting = (await db.query('select * from durabo.leases')).length;
         return `child-done:${ctx.lease.task_id}`;
       },
     };

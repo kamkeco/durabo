@@ -24,7 +24,7 @@ function beforeClaims(sql: string): new () => SqlRunner {
     override claimLoop(): Promise<void> {
       const query = this.pool.query.bind(this.pool) as (text: unknown, args?: unknown) => Promise<unknown>;
       this.pool.query = (async (text: unknown, args?: unknown) => {
-        if (typeof text === 'string' && text.includes('ripresa_v1.claim(')) await query(sql);
+        if (typeof text === 'string' && text.includes('durabo_v1.claim(')) await query(sql);
         return query(text, args);
       }) as unknown as pg.Pool['query'];
       return super.claimLoop();
@@ -114,22 +114,22 @@ const defects: Record<string, new () => SqlRunner> = {
       // after the lease, seq, name, children, mode and timeout (wait_tasks).
       const add = (at: number, defaults: Record<string, unknown>): unknown[] =>
         args.map((a, k) => (k === at ? JSON.stringify({ ...defaults, ...(JSON.parse(String(a)) as Record<string, unknown>) }) : a));
-      if (sql.includes('ripresa_v1.wait_tasks(')) return super.call<R>(sql, add(8, { cancel_on_timeout: true }));
-      if (sql.includes('ripresa_v1.spawn(')) return super.call<R>(sql, add(7, { handler_version: 1, queue: this.#queues.get(String(args[0])) }));
+      if (sql.includes('durabo_v1.wait_tasks(')) return super.call<R>(sql, add(8, { cancel_on_timeout: true }));
+      if (sql.includes('durabo_v1.spawn(')) return super.call<R>(sql, add(7, { handler_version: 1, queue: this.#queues.get(String(args[0])) }));
       return super.call<R>(sql, args);
     }
   },
   /** Not a defect: reads only a sleep's status, not its wake_at (the review's status-only-sleep, F4). */
   'status-only-sleep': class extends SqlRunner {
     override call<R extends pg.QueryResultRow>(sql: string, args: unknown[]): Promise<R[]> {
-      return super.call<R>(sql.replace('select status, wake_at from ripresa_v1.sleep', 'select status from ripresa_v1.sleep'), args);
+      return super.call<R>(sql.replace('select status, wake_at from durabo_v1.sleep', 'select status from durabo_v1.sleep'), args);
     }
   },
   /** Sends every complete twice, the second after the first was answered ok (review F6). */
   'double-complete': class extends SqlRunner {
     override async call<R extends pg.QueryResultRow>(sql: string, args: unknown[]): Promise<R[]> {
       const rows = await super.call<R>(sql, args);
-      if (sql.includes('ripresa_v1.complete')) await super.call<R>(sql, args);
+      if (sql.includes('durabo_v1.complete')) await super.call<R>(sql, args);
       return rows;
     }
   },
@@ -141,7 +141,7 @@ const defects: Record<string, new () => SqlRunner> = {
   'late-double-complete': class extends SqlRunner {
     override async call<R extends pg.QueryResultRow>(sql: string, args: unknown[]): Promise<R[]> {
       const rows = await super.call<R>(sql, args);
-      if (sql.includes('ripresa_v1.complete')) {
+      if (sql.includes('durabo_v1.complete')) {
         await new Promise((r) => setTimeout(r, 1000));
         await super.call<R>(sql, args);
       }
@@ -156,7 +156,7 @@ const defects: Record<string, new () => SqlRunner> = {
   'complete-after-done': class extends SqlRunner {
     override async call<R extends pg.QueryResultRow>(sql: string, args: unknown[]): Promise<R[]> {
       const rows = await super.call<R>(sql, args);
-      if (sql.includes('ripresa_v1.complete')) setTimeout(() => void super.call<R>(sql, args).catch(() => {}), 1000);
+      if (sql.includes('durabo_v1.complete')) setTimeout(() => void super.call<R>(sql, args).catch(() => {}), 1000);
       return rows;
     }
   },
@@ -178,7 +178,7 @@ const defects: Record<string, new () => SqlRunner> = {
     override async stopped(lease: Lease, outcome: HandlerOutcome): Promise<HandlerOutcome> {
       if (outcome === 'lease_lost') {
         await new Promise((r) => setTimeout(r, 1_200));
-        await this.call('select status from ripresa_v1.put_checkpoint($1, $2, $3, 99, $4, $5, $6::jsonb)',
+        await this.call('select status from durabo_v1.put_checkpoint($1, $2, $3, 99, $4, $5, $6::jsonb)',
           [lease.taskId, lease.epoch, lease.token, 'step', 'illegal-after-loss', '{"ok": 1}']).catch(() => []);
       }
       return super.stopped(lease, outcome);
@@ -188,7 +188,7 @@ const defects: Record<string, new () => SqlRunner> = {
   'racing-checkpoint': class extends SqlRunner {
     override async stopped(lease: Lease, outcome: HandlerOutcome): Promise<HandlerOutcome> {
       if (outcome === 'lease_lost') {
-        await this.call('select status from ripresa_v1.put_checkpoint($1, $2, $3, 99, $4, $5, $6::jsonb)',
+        await this.call('select status from durabo_v1.put_checkpoint($1, $2, $3, 99, $4, $5, $6::jsonb)',
           [lease.taskId, lease.epoch, lease.token, 'step', 'racing-the-loss', '{"ok": 1}']).catch(() => []);
       }
       return super.stopped(lease, outcome);
@@ -199,8 +199,8 @@ const defects: Record<string, new () => SqlRunner> = {
     override async connectRenewer(): Promise<pg.Client> {
       const client = await super.connectRenewer();
       const query = client.query.bind(client) as (sql: string, values?: unknown[]) => Promise<unknown>;
-      (client as unknown as { query: unknown }).query = (sql: string, values: unknown[]) => (sql.includes('ripresa_v1.renew')
-        ? query(`update ripresa.leases as l set expires_at = now() + interval '30 seconds' from jsonb_to_recordset($1::jsonb) as r(task_id uuid)
+      (client as unknown as { query: unknown }).query = (sql: string, values: unknown[]) => (sql.includes('durabo_v1.renew')
+        ? query(`update durabo.leases as l set expires_at = now() + interval '30 seconds' from jsonb_to_recordset($1::jsonb) as r(task_id uuid)
             where l.task_id = r.task_id returning l.task_id, 'ok' as status`, [values[1]])
         : query(sql, values));
       return client;
@@ -210,7 +210,7 @@ const defects: Record<string, new () => SqlRunner> = {
   'leaky-nondeterminism': class extends SqlRunner {
     override async diverged(lease: Lease, seq: number, kind: string, name: string, stored: Parameters<SqlRunner['diverged']>[4]): Promise<HandlerOutcome> {
       const reason = { type: 'nondeterminism', message: `operation ${seq} (${kind} ${name}): secret checkpoint ${stored?.value}`, secret: stored?.value };
-      await this.call('select ripresa_v1.quarantine($1, $2, $3, $4) as status', [lease.taskId, lease.epoch, lease.token, JSON.stringify(reason)]);
+      await this.call('select durabo_v1.quarantine($1, $2, $3, $4) as status', [lease.taskId, lease.epoch, lease.token, JSON.stringify(reason)]);
       return 'quarantined';
     }
   },
@@ -218,7 +218,7 @@ const defects: Record<string, new () => SqlRunner> = {
   'leaky-undecodable': class extends SqlRunner {
     override async undecodable(lease: Lease, seq: number, stored: Parameters<SqlRunner['undecodable']>[2]): Promise<HandlerOutcome> {
       const reason = { type: 'undecodable_checkpoint', message: `operation ${seq} (${stored.kind} "${stored.name}"): can't decode ${stored.value}` };
-      const [row] = await this.call<{ status: string }>('select ripresa_v1.quarantine($1, $2, $3, $4) as status', [...this.leaseArgs(lease), JSON.stringify(reason)]);
+      const [row] = await this.call<{ status: string }>('select durabo_v1.quarantine($1, $2, $3, $4) as status', [...this.leaseArgs(lease), JSON.stringify(reason)]);
       return row!.status === 'quarantined' ? 'quarantined' : 'lease_lost';
     }
   },
@@ -227,7 +227,7 @@ const defects: Record<string, new () => SqlRunner> = {
     override async unreplayed(lease: Lease, seq: number, stored: Parameters<SqlRunner['unreplayed']>[2]): Promise<HandlerOutcome> {
       const first = Math.min(...[...stored.keys()].filter((k) => k >= seq));
       const reason = { type: 'nondeterminism', message: `the handler returned before operation ${first}, which recorded ${stored.get(first)?.value}` };
-      const [row] = await this.call<{ status: string }>('select ripresa_v1.quarantine($1, $2, $3, $4) as status', [...this.leaseArgs(lease), JSON.stringify(reason)]);
+      const [row] = await this.call<{ status: string }>('select durabo_v1.quarantine($1, $2, $3, $4) as status', [...this.leaseArgs(lease), JSON.stringify(reason)]);
       return row!.status === 'quarantined' ? 'quarantined' : 'lease_lost';
     }
   },
@@ -415,8 +415,8 @@ const defects: Record<string, new () => SqlRunner> = {
       const outcome = await super.fail(...args);
       // A failed task has moved to the finished tables (E17's history layout).
       // In its bucket's partition, or the overflow table when no bucket holds its expiry.
-      await this.call(`with o as (update ripresa.finished_overflow set error = null where id = $1 and state = 'failed' returning 1)
-        update ripresa.finished set error = null where id = $1 and state = 'failed'`, [args[0].taskId]);
+      await this.call(`with o as (update durabo.finished_overflow set error = null where id = $1 and state = 'failed' returning 1)
+        update durabo.finished set error = null where id = $1 and state = 'failed'`, [args[0].taskId]);
       return outcome;
     }
   },
@@ -430,7 +430,7 @@ const defects: Record<string, new () => SqlRunner> = {
       const emit = this.protocol.emit.bind(this.protocol);
       this.protocol.emit = (e) => {
         if (e.event !== 'enqueued') return emit(e);
-        void this.call(`update ripresa.tasks set cancel_requested = true, cancel_requested_at = ripresa.now(), cancel_lease_ms = 1000
+        void this.call(`update durabo.tasks set cancel_requested = true, cancel_requested_at = durabo.now(), cancel_lease_ms = 1000
           where id = $1 and state = 'scheduled'`, [e.task_id]).catch(() => []).then(() => emit(e));
       };
     }
@@ -444,8 +444,8 @@ const defects: Record<string, new () => SqlRunner> = {
       const outcome = await super.finish(...args);
       if (outcome === 'completed') {
         const [lease] = args;
-        await this.call("update ripresa.attempts set outcome = 'lost' where task_id = $1 and epoch = $2", [lease.taskId, lease.epoch]);
-        await this.call("update ripresa.attempts set outcome = 'succeeded' where task_id = $1 and epoch = $2", [lease.taskId, lease.epoch]);
+        await this.call("update durabo.attempts set outcome = 'lost' where task_id = $1 and epoch = $2", [lease.taskId, lease.epoch]);
+        await this.call("update durabo.attempts set outcome = 'succeeded' where task_id = $1 and epoch = $2", [lease.taskId, lease.epoch]);
       }
       return outcome;
     }
@@ -461,8 +461,8 @@ const defects: Record<string, new () => SqlRunner> = {
       if (outcome === 'completed') {
         const [lease] = args;
         const [row] = await this.call<{ worker_id: string; started_at: string; ended_at: string }>(
-          'delete from ripresa.attempts where task_id = $1 and epoch = $2 returning worker_id, started_at::text, ended_at::text', [lease.taskId, lease.epoch]);
-        await this.call("insert into ripresa.attempts (task_id, epoch, worker_id, started_at, ended_at, outcome) values ($1, $2, $3, $4, $5, 'lost')",
+          'delete from durabo.attempts where task_id = $1 and epoch = $2 returning worker_id, started_at::text, ended_at::text', [lease.taskId, lease.epoch]);
+        await this.call("insert into durabo.attempts (task_id, epoch, worker_id, started_at, ended_at, outcome) values ($1, $2, $3, $4, $5, 'lost')",
           [lease.taskId, lease.epoch, row?.worker_id, row?.started_at, row?.ended_at]);
       }
       return outcome;
@@ -544,7 +544,7 @@ const defects: Record<string, new () => SqlRunner> = {
         try {
           return await super.call<R>(sql, args);
         } catch (error) {
-          if (!sql.includes('ripresa_v1.spawn(') || (error as { code?: string }).code !== 'RP004' || tries === 4) throw error;
+          if (!sql.includes('durabo_v1.spawn(') || (error as { code?: string }).code !== 'RP004' || tries === 4) throw error;
           await new Promise((r) => setTimeout(r, 20));
         }
       }
@@ -559,15 +559,15 @@ const defects: Record<string, new () => SqlRunner> = {
   // Rate limits (T29, T30): the engine decides every start in the claim, so a runner can only break
   // them as an engine bug would, behind the engine's back, just before each of its claims.
   /** Refills every rate bucket before each claim: no start ever waits for a token (T29). */
-  'unlimited-bucket': beforeClaims('update ripresa.flow_rates set tat = 0'),
+  'unlimited-bucket': beforeClaims('update durabo.flow_rates set tat = 0'),
   /**
    * Admits the newest held task, at the head of the claim order, whenever its queue's bucket is full
    * (burst 1: a token there), as a last-in-first-out admission would: a later task takes the token (T30).
    */
-  'newest-held-first': beforeClaims(`update ripresa.tasks as t set state = 'ready', held_by = null, rate_admitted = true, priority = 3600
-    where t.id = (select h.id from ripresa.tasks as h where h.state = 'held' order by h.claim_rank desc, h.run_at desc, h.id desc limit 1)
-      and exists (select 1 from ripresa.flow_rates as r
-                   where r.queue = t.queue and r.key = '' and r.shard = 0 and r.tat <= extract(epoch from ripresa.now()) * 1000000)`),
+  'newest-held-first': beforeClaims(`update durabo.tasks as t set state = 'ready', held_by = null, rate_admitted = true, priority = 3600
+    where t.id = (select h.id from durabo.tasks as h where h.state = 'held' order by h.claim_rank desc, h.run_at desc, h.id desc limit 1)
+      and exists (select 1 from durabo.flow_rates as r
+                   where r.queue = t.queue and r.key = '' and r.shard = 0 and r.tat <= extract(epoch from durabo.now()) * 1000000)`),
 };
 
 const name = process.argv[2] ?? '';

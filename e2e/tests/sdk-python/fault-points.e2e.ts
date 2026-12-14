@@ -1,5 +1,5 @@
 // Named fault points (E12's testing kit, E15's kill points; Python round 15, item 3), armed only
-// through ripresa.testing (e2e/workers/python/faults.py, an in-process worker each):
+// through durabo.testing (e2e/workers/python/faults.py, an in-process worker each):
 // - drop_answer at checkpoint.committed_unanswered: put_checkpoint committed and its answer is lost;
 //   the retry answers exists (section 6, rule 5): the step's body ran once, one checkpoint;
 // - drop_answer at transaction.commit_unanswered: the step's COMMIT succeeded and its answer is lost;
@@ -41,9 +41,9 @@ test.describe('python sdk: named fault points', () => {
     expect(out).toMatchObject({ result: { debited: 1, epoch: 2 }, ledger: 1, debit_ran: 1 });
   });
 
-  // Decided: only ripresa.testing arms faults; the SDK never reads RIPRESA_FAULTS itself.
-  test('a stray RIPRESA_FAULTS in a process that never calls testing.arm_from_env() arms nothing', { timeout: 120_000 }, async ({ python }) => {
-    const out = (await faults(python, ['checkpoint'], 0, { RIPRESA_FAULTS: 'claim.sent:kill,complete.before_send:kill' })).lines.at(-1)!;
+  // Decided: only durabo.testing arms faults; the SDK never reads DURABO_FAULTS itself.
+  test('a stray DURABO_FAULTS in a process that never calls testing.arm_from_env() arms nothing', { timeout: 120_000 }, async ({ python }) => {
+    const out = (await faults(python, ['checkpoint'], 0, { DURABO_FAULTS: 'claim.sent:kill,complete.before_send:kill' })).lines.at(-1)!;
     expect(out).toMatchObject({ result: 42, charge_ran: 1 });
   });
 

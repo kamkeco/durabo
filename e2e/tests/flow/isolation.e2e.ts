@@ -16,12 +16,12 @@ const STRONG = ['repeatable read', 'serializable'];
 /** What put_queue may change for `queue`: its row, its limits, and its audit rows. */
 async function footprint(e: Engine, queue: string): Promise<unknown> {
   return e.one(
-    `select (select to_jsonb(q) from ripresa.queues as q where q.name = $1) as queue,
+    `select (select to_jsonb(q) from durabo.queues as q where q.name = $1) as queue,
             (select coalesce(jsonb_agg(jsonb_build_array(k.key, k.max_running, k.keep_slots) order by k.key), '[]')
-             from ripresa.flow_keys as k where k.queue = $1) as limits,
-            (select count(*)::int from ripresa.flow_free as f join ripresa.flow_keys as k on k.id = f.key_id
+             from durabo.flow_keys as k where k.queue = $1) as limits,
+            (select count(*)::int from durabo.flow_free as f join durabo.flow_keys as k on k.id = f.key_id
              where k.queue = $1) as tokens,
-            (select count(*)::int from ripresa.audit as a where a.action = 'put_queue' and a.details ->> 'queue' = $1) as audits`,
+            (select count(*)::int from durabo.audit as a where a.action = 'put_queue' and a.details ->> 'queue' = $1) as audits`,
     [queue],
   );
 }
@@ -97,11 +97,11 @@ test.describe('put_queue and isolation levels', () => {
       await keyed(e, queue);
       for (const [setting, value, stored] of allowed) {
         expect(await putAt(e, level, queue, { [setting]: value }), `${setting} at ${level}`).toBeNull();
-        const [row] = await e.query(`select q.${setting} as v from ripresa.queues as q where q.name = $1`, [queue]);
+        const [row] = await e.query(`select q.${setting} as v from durabo.queues as q where q.name = $1`, [queue]);
         expect(row?.v, `${setting} at ${level}`).toEqual(stored);
       }
       // The queue's own limit came and went; key k's is as it was.
-      expect(await e.query('select key, max_running from ripresa.flow_keys where queue = $1', [queue])).toEqual([{ key: 'k', max_running: 2 }]);
+      expect(await e.query('select key, max_running from durabo.flow_keys where queue = $1', [queue])).toEqual([{ key: 'k', max_running: 2 }]);
       // A new queue with no per-key setting.
       expect(await putAt(e, level, `new${n}`, { max_running: 2, max_running_per_key: null, keep_slots_per_key: false }), level).toBeNull();
       expect(await keyUse(e, null, `new${n}`)).toEqual({ inUse: 0, held: 0, owed: 0, max: 2 });

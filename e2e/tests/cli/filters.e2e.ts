@@ -1,4 +1,4 @@
-// `ripresa tasks list`'s filters of CLI slice 6, item 11, through list_tasks' p_filters: --parent (a
+// `durabo tasks list`'s filters of CLI slice 6, item 11, through list_tasks' p_filters: --parent (a
 // task's children, by id descending, over tasks_children (parent_id, id)), --worker (running tasks
 // only), --error-type, --version, and --enqueued-after/--enqueued-before (an id range on UUIDv7
 // ids; for finished tasks with a queue, enqueued_after also bounds finished_at). Each page's cursor
@@ -16,12 +16,12 @@ interface Lease { task_id: string; epoch: string; lease_token: string }
 interface Page { tasks: Array<{ task_id: string; queue: string; state: string; version: number; error_type: string | null }>; next: string | null; capped: boolean }
 
 async function enqueue(db: TestDb, queue: string, n: number, options: Record<string, unknown> = {}): Promise<string[]> {
-  return (await db.query<{ task_id: string }>("select (ripresa_v1.enqueue($1, 'job', '{}', $2::jsonb)).task_id from generate_series(1, $3::int)", [queue, JSON.stringify(options), n])).map((r) => r.task_id);
+  return (await db.query<{ task_id: string }>("select (durabo_v1.enqueue($1, 'job', '{}', $2::jsonb)).task_id from generate_series(1, $3::int)", [queue, JSON.stringify(options), n])).map((r) => r.task_id);
 }
 
 async function claim(db: TestDb, worker: string, queue: string, n: number, version = 1): Promise<Lease[]> {
-  await db.query('select ripresa_v1.register_worker($1, $2)', [worker, JSON.stringify({ queues: [queue], capabilities: [{ task: 'job', version }] })]);
-  return db.query<Lease>('select task_id, epoch, lease_token from ripresa_v1.claim($1, $2, $3::jsonb, $4, 3600000)', [worker, queue, JSON.stringify([{ task: 'job', version }]), n]);
+  await db.query('select durabo_v1.register_worker($1, $2)', [worker, JSON.stringify({ queues: [queue], capabilities: [{ task: 'job', version }] })]);
+  return db.query<Lease>('select task_id, epoch, lease_token from durabo_v1.claim($1, $2, $3::jsonb, $4, 3600000)', [worker, queue, JSON.stringify([{ task: 'job', version }]), n]);
 }
 
 /** The database's clock now, as ISO text: UUIDv7 ids take their milliseconds from it. */
@@ -44,7 +44,7 @@ test('tasks list filters by parent, worker, error type, version and enqueue time
   // One of W1's tasks spawns three children in queue kids.
   const parent = byW1[0] as Lease;
   const children = (await db.query<{ child_id: string }>(
-    "select s.child_id from generate_series(1, 3) as g, lateral ripresa_v1.spawn($1, $2, $3, g, 'kid-' || g, 'job', '{}', '{\"queue\": \"kids\"}') as s order by g",
+    "select s.child_id from generate_series(1, 3) as g, lateral durabo_v1.spawn($1, $2, $3, g, 'kid-' || g, 'job', '{}', '{\"queue\": \"kids\"}') as s order by g",
     [parent.task_id, parent.epoch, parent.lease_token])).map((r) => r.child_id);
   // Versions: two ready at 1 and three at 2 in qv.
   await enqueue(db, 'qv', 2);
@@ -56,7 +56,7 @@ test('tasks list filters by parent, worker, error type, version and enqueue time
   for (const [i, l] of leases.entries()) {
     const type = i < 2 ? 'Boom' : 'Other';
     if (type === 'Boom') boom.push(l.task_id);
-    await db.query(`select ripresa_v1.fail($1, $2, $3, $4::jsonb, false)`, [l.task_id, l.epoch, l.lease_token, JSON.stringify({ type, message: 'x' })]);
+    await db.query(`select durabo_v1.fail($1, $2, $3, $4::jsonb, false)`, [l.task_id, l.epoch, l.lease_token, JSON.stringify({ type, message: 'x' })]);
   }
   expect(failing).toHaveLength(3);
   // Enqueue times: two in qt before t0, two between t0 and t1, all completed later; one after t1.
@@ -64,7 +64,7 @@ test('tasks list filters by parent, worker, error type, version and enqueue time
   const t0 = await clock(db);
   const middle = await enqueue(db, 'qt', 2);
   const t1 = await clock(db);
-  for (const l of await claim(db, W1, 'qt', 4)) await db.query("select ripresa_v1.complete($1, $2, $3, '{}')", [l.task_id, l.epoch, l.lease_token]);
+  for (const l of await claim(db, W1, 'qt', 4)) await db.query("select durabo_v1.complete($1, $2, $3, '{}')", [l.task_id, l.epoch, l.lease_token]);
   const late = await enqueue(db, 'qt', 1);
 
   // --parent: the children, newest first, in pages whose cursor carries the parent.
@@ -83,7 +83,7 @@ test('tasks list filters by parent, worker, error type, version and enqueue time
   expect(ids(await list('--worker', W1))).toEqual(byW1.map((l) => l.task_id).sort());
   expect(ids(await list('--worker', W2, '--state', 'running'))).toEqual(byW2.map((l) => l.task_id));
   const notRunning = await cli(procs, db, ['tasks', 'list', '--worker', W1, '--state', 'ready']);
-  expect({ code: notRunning.code, error: notRunning.stderr.split('\n')[0] }).toEqual({ code: 2, error: 'ripresa: --worker lists running tasks only, and --state is ready' });
+  expect({ code: notRunning.code, error: notRunning.stderr.split('\n')[0] }).toEqual({ code: 2, error: 'durabo: --worker lists running tasks only, and --state is ready' });
 
   // --error-type: with --state, the failed listing; without, every task, checked row by row.
   expect(ids(await list('--error-type', 'Boom', '--state', 'failed')).sort()).toEqual([...boom].sort());
@@ -103,21 +103,21 @@ test('tasks list filters by parent, worker, error type, version and enqueue time
   expect(ids(await list('--queue', 'qt', '--state', 'succeeded', '--enqueued-before', t0)).sort()).toEqual([...early].sort());
   expect(ids(await list('--queue', 'qt', '--state', 'ready', '--enqueued-before', t1))).toEqual([]);
   const bad = await cli(procs, db, ['tasks', 'list', '--enqueued-after', 'yesterday']);
-  expect({ code: bad.code, error: bad.stderr.split('\n')[0] }).toEqual({ code: 2, error: 'ripresa: --enqueued-after "yesterday" is not an ISO 8601 time with Z or an offset' });
+  expect({ code: bad.code, error: bad.stderr.split('\n')[0] }).toEqual({ code: 2, error: 'durabo: --enqueued-after "yesterday" is not an ISO 8601 time with Z or an offset' });
 
   // In words, the next page's command line repeats the filters.
   const human = await cli(procs, db, ['tasks', 'list', '--parent', parent.task_id, '--limit', '1']);
-  expect(human.stdout).toMatch(new RegExp(`^more: ripresa tasks list --parent ${parent.task_id} --limit 1 --after \\S+$`, 'm'));
+  expect(human.stdout).toMatch(new RegExp(`^more: durabo tasks list --parent ${parent.task_id} --limit 1 --after \\S+$`, 'm'));
 });
 
 test('a task id\'s enqueue time is its UUIDv7 milliseconds: cli_uuid_at gives the lowest id of a millisecond, clamped to 1970 and to 48 bits (CLI slice 6, item 11)', async ({ db }) => {
-  const at = async (ts: string) => (await db.query<{ id: string }>('select ripresa.cli_uuid_at($1::timestamptz)::text as id', [ts]))[0]?.id;
+  const at = async (ts: string) => (await db.query<{ id: string }>('select durabo.cli_uuid_at($1::timestamptz)::text as id', [ts]))[0]?.id;
   expect(await at('1970-01-01T00:00:00.001Z')).toBe('00000000-0001-0000-0000-000000000000');
   expect(await at('1960-01-01T00:00:00Z')).toBe('00000000-0000-0000-0000-000000000000');
   expect(await at('infinity')).toBe('ffffffff-ffff-0000-0000-000000000000');
   // An id falls within the bounds of its own millisecond, read back from its first 48 bits.
-  const [row] = await db.query<{ ok: boolean }>(`select ripresa.cli_uuid_at(t) <= id and id < ripresa.cli_uuid_at(t + interval '1 ms') as ok
+  const [row] = await db.query<{ ok: boolean }>(`select durabo.cli_uuid_at(t) <= id and id < durabo.cli_uuid_at(t + interval '1 ms') as ok
     from (select id, to_timestamp(('x' || substr(replace(id::text, '-', ''), 1, 12))::bit(48)::bigint / 1000.0) as t
-            from (select ripresa.uuidv7() as id) as g) as s`);
+            from (select durabo.uuidv7() as id) as g) as s`);
   expect(row?.ok).toBe(true);
 });

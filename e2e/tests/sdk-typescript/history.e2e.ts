@@ -40,8 +40,8 @@ test.describe('typescript sdk: unexpected histories', () => {
     await expect.poll(async () => (await attempts(db, id))[0]?.outcome, { timeout: 10_000 }).toBe('suspended');
 
     // Cancelled while asleep and resumed: the replay finds the wake time before the claim's `now`.
-    expect((await db.one<{ s: string }>('select ripresa_v1.cancel($1) as s', [id])).s).toBe('cancelled');
-    expect((await db.one<{ s: string }>('select ripresa_v1.resume($1) as s', [id])).s).toBe('resumed');
+    expect((await db.one<{ s: string }>('select durabo_v1.cancel($1) as s', [id])).s).toBe('cancelled');
+    expect((await db.one<{ s: string }>('select durabo_v1.resume($1) as s', [id])).s).toBe('resumed');
     await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('succeeded');
     expect(await fxSummary(fx, id)).toEqual({ 'x/done@1': 2, 'x/done@2': 1 });
     expect((await attempts(db, id)).map((a) => a.outcome)).toEqual(['suspended', 'succeeded']);
@@ -69,7 +69,7 @@ test.describe('typescript sdk: unexpected histories', () => {
     const id = await enqueue(db, 'flow', 'slow_first_step', { ms: 1500 });
     await waitForEffect(fx, id, 's', { phase: 'start' });
     // Written behind the run's back while its step runs: the step's write meets it (`exists`).
-    await db.query("insert into ripresa.checkpoints (task_id, seq, kind, name, value, epoch, created_at) values ($1, 0, 'step', 's', '{\"bad\": 1}', 1, now())", [id]);
+    await db.query("insert into durabo.checkpoints (task_id, seq, kind, name, value, epoch, created_at) values ($1, 0, 'step', 's', '{\"bad\": 1}', 1, now())", [id]);
     await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('quarantined');
     expect((await taskRow(db, id)).error).toMatchObject({ type: 'corrupt_checkpoint', seq: 0, kind: 'step', name: 's' });
     await worker.waitForLine(/quarantined by the engine: the checkpoint at seq 0 is corrupt/);
@@ -90,7 +90,7 @@ test.describe('typescript sdk: unexpected histories', () => {
     await typescript.worker(WORKER);
     for (const id of ids) await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('scheduled');
     for (const [i, id] of ids.entries()) {
-      await db.query('update ripresa.checkpoints set value = $2::jsonb where task_id = $1 and seq = 0', [id, JSON.stringify(values[i])]);
+      await db.query('update durabo.checkpoints set value = $2::jsonb where task_id = $1 and seq = 0', [id, JSON.stringify(values[i])]);
     }
 
     for (const id of ids) {
@@ -102,12 +102,12 @@ test.describe('typescript sdk: unexpected histories', () => {
 
   test("a put_checkpoint that doesn't return the stored value: the first run reads it back, so it sees the replay's key order", { timeout: 60_000 }, async ({ db, fx, typescript }) => {
     // Rename the engine's function and wrap it, nulling the value it returns with `stored`.
-    await db.query('alter function ripresa_v1.put_checkpoint(uuid, bigint, uuid, int, text, text, jsonb) rename to put_checkpoint_unwrapped');
+    await db.query('alter function durabo_v1.put_checkpoint(uuid, bigint, uuid, int, text, text, jsonb) rename to put_checkpoint_unwrapped');
     await db.query(`
-      create function ripresa_v1.put_checkpoint(p_task_id uuid, p_epoch bigint, p_lease_token uuid, p_seq int, p_kind text, p_name text, p_value jsonb)
-      returns table (status text, value jsonb) language sql security definer set search_path = pg_catalog, ripresa, pg_temp as $$
+      create function durabo_v1.put_checkpoint(p_task_id uuid, p_epoch bigint, p_lease_token uuid, p_seq int, p_kind text, p_name text, p_value jsonb)
+      returns table (status text, value jsonb) language sql security definer set search_path = pg_catalog, durabo, pg_temp as $$
         select o.status, case when o.status = 'stored' then null else o.value end
-        from ripresa_v1.put_checkpoint_unwrapped(p_task_id, p_epoch, p_lease_token, p_seq, p_kind, p_name, p_value) o
+        from durabo_v1.put_checkpoint_unwrapped(p_task_id, p_epoch, p_lease_token, p_seq, p_kind, p_name, p_value) o
       $$`);
     await typescript.worker(WORKER);
     const id = await enqueue(db, 'flow', 'key_order', {});

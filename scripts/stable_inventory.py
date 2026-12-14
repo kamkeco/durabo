@@ -3,7 +3,7 @@ this with the SDK's interpreter and writes what it prints to docs/stable/python.
 
 Every public module's exported names (``__all__``, or every name without a leading underscore that
 the module itself defines when it has none), each with its kind and signature from ``inspect``; each
-public class's members, its own and those it inherits from Ripresa's classes; ``python -m ripresa``'s
+public class's members, its own and those it inherits from Durabo's classes; ``python -m durabo``'s
 commands and flags, read from its argparse parsers; the pytest plugin's fixtures and ini options; and
 the environment variables the package reads. Lines starting ``problem:`` are inconsistencies the
 generator reports and fails on.
@@ -23,18 +23,18 @@ import typing
 from typing import Any
 
 MODULES = [
-    "ripresa",
-    "ripresa.encryption",
-    "ripresa.testing",
-    "ripresa.testing.pytest",
-    "ripresa.adapters.sqlalchemy",
-    "ripresa.adapters.django",
+    "durabo",
+    "durabo.encryption",
+    "durabo.testing",
+    "durabo.testing.pytest",
+    "durabo.adapters.sqlalchemy",
+    "durabo.adapters.django",
 ]
 
 # Exported, documented as experimental (docs/versioning.md, "What 1.0 declares stable"): listed with
 # their kind marked, so a change shows, but a minor release may change them.
 EXPERIMENTAL = {
-    "ripresa.testing": {
+    "durabo.testing": {
         "arm", "arm_from_env", "disarm", "fired", "release", "fault_boundary", "Armed", "FAULT_POINTS", "KILL_STATUS",
     },
 }  # fmt: skip
@@ -69,7 +69,7 @@ def code(text: str) -> str:
 
 
 def ours(obj: Any) -> bool:
-    return (getattr(obj, "__module__", None) or "").split(".")[0] == "ripresa"
+    return (getattr(obj, "__module__", None) or "").split(".")[0] == "durabo"
 
 
 def kind_of(obj: Any) -> str:
@@ -125,7 +125,7 @@ def internal(value: Any) -> bool:
 
 
 def members(cls: type) -> list[tuple[str, str, str]]:
-    """A class's public members, own and inherited from Ripresa's classes: (name, kind, shape).
+    """A class's public members, own and inherited from Durabo's classes: (name, kind, shape).
     Members documented as internal are ("name", "internal", "")."""
     rows: dict[str, tuple[str, str, str]] = {}
     fields = {f.name: f for f in dataclasses.fields(cls)} if dataclasses.is_dataclass(cls) else {}
@@ -255,9 +255,9 @@ def flag_rows(parser: argparse.ArgumentParser, prefix: str) -> list[str]:
 
 
 def cli_section() -> None:
-    main = importlib.import_module("ripresa.__main__")
-    replay = importlib.import_module("ripresa._replay")
-    out.append("## `python -m ripresa`")
+    main = importlib.import_module("durabo.__main__")
+    replay = importlib.import_module("durabo._replay")
+    out.append("## `python -m durabo`")
     out.append("")
     out.append("| Command | Argument or flag | Takes | Default |")
     out.append("|---|---|---|---|")
@@ -273,7 +273,7 @@ def cli_section() -> None:
 
 
 def pytest_section() -> None:
-    plugin = importlib.import_module("ripresa.testing.pytest")
+    plugin = importlib.import_module("durabo.testing.pytest")
     ini: list[str] = []
 
     class Recorder:
@@ -285,7 +285,7 @@ def pytest_section() -> None:
 
     plugin.pytest_addoption(Recorder())
     fixtures = sorted(n for n, v in vars(plugin).items() if not n.startswith("_") and fixture(v))
-    out.append("## The pytest plugin (`-p ripresa.testing.pytest`)")
+    out.append("## The pytest plugin (`-p durabo.testing.pytest`)")
     out.append("")
     out.append(f"Fixtures: {', '.join(code(f) for f in fixtures)}.")
     out.append("")
@@ -294,15 +294,15 @@ def pytest_section() -> None:
 
 
 def environment_section() -> None:
-    src = pathlib.Path(importlib.import_module("ripresa").__file__ or "").parent
+    src = pathlib.Path(importlib.import_module("durabo").__file__ or "").parent
     found: dict[str, set[str]] = {}
     for path in sorted(src.rglob("*.py")):
         text = path.read_text(encoding="utf-8")
-        for m in re.finditer(r"\b(RIPRESA_[A-Z0-9_]+)\b", text):
+        for m in re.finditer(r"\b(DURABO_[A-Z0-9_]+)\b", text):
             found.setdefault(m.group(1), set()).add(str(path.relative_to(src.parent)))
     out.append("## Environment variables")
     out.append("")
-    out.append("Every `RIPRESA_*` name the package's source mentions, and where.")
+    out.append("Every `DURABO_*` name the package's source mentions, and where.")
     out.append("")
     out.append("| Variable | Read in |")
     out.append("|---|---|")

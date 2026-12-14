@@ -27,7 +27,7 @@ interface ScheduleItem {
 
 const ADMIN_FLAGS: readonly FlagSpec[] = [
   { name: 'reason', type: 'string', value: '<text>', help: 'why, for the audit log (1 to 1,000 bytes)' },
-  { name: 'on-behalf-of', type: 'string', value: '<who>', help: 'who asked, for the audit log (default: RIPRESA_ON_BEHALF_OF, else the OS user)' },
+  { name: 'on-behalf-of', type: 'string', value: '<who>', help: 'who asked, for the audit log (default: DURABO_ON_BEHALF_OF, else the OS user)' },
 ];
 
 function when(spec: Record<string, unknown>): string {
@@ -45,9 +45,9 @@ const listFlags: readonly FlagSpec[] = [
 async function list(ctx: Ctx): Promise<void> {
   const db = await ctx.db();
   const after = ctx.cursor('schedules');
-  if (after !== null && typeof after !== 'string') throw usage('--after is not a cursor from `ripresa schedules`', 'pass the cursor the previous page printed, unchanged');
+  if (after !== null && typeof after !== 'string') throw usage('--after is not a cursor from `durabo schedules`', 'pass the cursor the previous page printed, unchanged');
   const page = (await db.one<{ page: { schedules: ScheduleItem[]; next: string | null } }>(
-    'select ripresa_v1.list_schedules($1, $2) as page', [after, ctx.int('limit', 1, 1000, 50)])).page;
+    'select durabo_v1.list_schedules($1, $2) as page', [after, ctx.int('limit', 1, 1000, 50)])).page;
   const next = page.next === null ? null : encodeCursor(page.next);
   if (ctx.json) return ctx.emit({ schedules: page.schedules, next });
   if (page.schedules.length === 0) return ctx.out(after === null ? 'no schedules' : 'no more schedules');
@@ -61,7 +61,7 @@ async function list(ctx: Ctx): Promise<void> {
     { header: 'FIRED', value: (s) => int(s.fired), right: true },
     { header: 'OWNER', value: (s) => text(s.owner) },
   ]));
-  if (next !== null) ctx.out(`more: ripresa schedules --after ${next}`);
+  if (next !== null) ctx.out(`more: durabo schedules --after ${next}`);
 }
 
 export const schedulesList: CommandSpec<Ctx> = {
@@ -96,8 +96,8 @@ export const schedulesShow: CommandSpec<Ctx> = {
     const db = await ctx.db();
     const rows = await db.query<Record<string, unknown>>(SHOW, [name]);
     const s = rows[0];
-    if (s === undefined) throw new CliError('not_found', `no schedule ${JSON.stringify(name)}`, '`ripresa schedules` lists them');
-    const next = fireTimes(await db.query<FireTime>(`select ${FIRE} from ripresa_v1.next_fire_times($1, 5)`, [name]));
+    if (s === undefined) throw new CliError('not_found', `no schedule ${JSON.stringify(name)}`, '`durabo schedules` lists them');
+    const next = fireTimes(await db.query<FireTime>(`select ${FIRE} from durabo_v1.next_fire_times($1, 5)`, [name]));
     if (ctx.json) return ctx.emit({ schedule: s, next_fire_times: next });
     const spec = s.spec as Record<string, unknown>;
     const at = (v: unknown) => (typeof v === 'string' ? time(v) : text(v));
@@ -133,8 +133,8 @@ function adminCommand(verb: 'pause' | 'resume', outcomes: typeof PAUSE): Command
     async run(ctx) {
       const name = ctx.arg(0);
       const db = await ctx.db();
-      const { status } = await db.one<{ status: string }>(`select ripresa_v1.${verb}_schedule($1, $2::jsonb) as status`, [name, JSON.stringify(ctx.adminOptions())]);
-      if (status === 'not_found') throw new CliError('not_found', `no schedule ${JSON.stringify(name)}`, '`ripresa schedules` lists them');
+      const { status } = await db.one<{ status: string }>(`select durabo_v1.${verb}_schedule($1, $2::jsonb) as status`, [name, JSON.stringify(ctx.adminOptions())]);
+      if (status === 'not_found') throw new CliError('not_found', `no schedule ${JSON.stringify(name)}`, '`durabo schedules` lists them');
       const outcome = outcomes[status] ?? { message: status, exit: EXIT.internal };
       if (ctx.json) ctx.emit({ schedule: name, status });
       else ctx.out(`schedule ${name}: ${outcome.message}`);
@@ -144,7 +144,7 @@ function adminCommand(verb: 'pause' | 'resume', outcomes: typeof PAUSE): Command
 }
 
 export const schedulesPause = adminCommand('pause', PAUSE);
-/** A timestamptz column as the engine's JSON reads write times (ripresa.iso: UTC, microseconds). */
+/** A timestamptz column as the engine's JSON reads write times (durabo.iso: UTC, microseconds). */
 const iso = (c: string, from = 's.'): string => `to_char(${from}${c} at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') as ${c}`;
 
 /** A fire time's columns, its time as iso writes it. */
@@ -158,7 +158,7 @@ const FIRE = `${iso('fire_at', '')}, local_time`;
 const SHOW = `select s.name, s.owner, s.state, s.spec, ${iso('next_fire_at')}, ${iso('pending_fire_at')}, ${iso('last_fire_at')},
   s.last_task_id, s.fired::float8 as fired, s.overlapped::float8 as overlapped, s.dropped::float8 as dropped,
   ${iso('missed_through')}, ${iso('handled_through')}, s.error, ${iso('created_at')}, ${iso('updated_at')}
-  from ripresa_v1.schedule($1) as s`;
+  from durabo_v1.schedule($1) as s`;
 
 export const schedulesResume = adminCommand('resume', RESUME);
 
@@ -173,7 +173,7 @@ export const schedulesPreview: CommandSpec<Ctx> = {
   async run(ctx) {
     const name = ctx.args[0];
     const spec = ctx.str('spec');
-    if ((name === undefined) === (spec === undefined)) throw usage('give a schedule name or --spec, not both and not neither', 'ripresa schedules preview <name>, or ripresa schedules preview --spec \'{"cron": "*/5 * * * *"}\'');
+    if ((name === undefined) === (spec === undefined)) throw usage('give a schedule name or --spec, not both and not neither', 'durabo schedules preview <name>, or durabo schedules preview --spec \'{"cron": "*/5 * * * *"}\'');
     const count = ctx.int('count', 1, 1000, 10);
     let parsed: unknown;
     if (spec !== undefined) {
@@ -185,11 +185,11 @@ export const schedulesPreview: CommandSpec<Ctx> = {
     }
     const db = await ctx.db();
     const rows = name !== undefined
-      ? await db.query<FireTime>(`select ${FIRE} from ripresa_v1.next_fire_times($1, $2)`, [name, count])
-      : await db.query<FireTime>(`select ${FIRE} from ripresa_v1.preview_schedule($1::jsonb, $2)`, [JSON.stringify(parsed), count]);
+      ? await db.query<FireTime>(`select ${FIRE} from durabo_v1.next_fire_times($1, $2)`, [name, count])
+      : await db.query<FireTime>(`select ${FIRE} from durabo_v1.preview_schedule($1::jsonb, $2)`, [JSON.stringify(parsed), count]);
     if (name !== undefined && rows.length === 0) {
-      const exists = await db.query('select 1 from ripresa_v1.schedule($1)', [name]);
-      if (exists.length === 0) throw new CliError('not_found', `no schedule ${JSON.stringify(name)}`, '`ripresa schedules` lists them');
+      const exists = await db.query('select 1 from durabo_v1.schedule($1)', [name]);
+      if (exists.length === 0) throw new CliError('not_found', `no schedule ${JSON.stringify(name)}`, '`durabo schedules` lists them');
     }
     const times = fireTimes(rows);
     if (ctx.json) return ctx.emit({ fire_times: times });

@@ -21,8 +21,8 @@ import uuid
 
 from common import connect, parallel, run_benchmark
 
-ENQUEUE = "select * from ripresa_v1.enqueue(%s, 'job', %s::jsonb, %s::jsonb)"
-ENQUEUE_MANY = "select count(*) from ripresa_v1.enqueue_many(%s::jsonb)"
+ENQUEUE = "select * from durabo_v1.enqueue(%s, 'job', %s::jsonb, %s::jsonb)"
+ENQUEUE_MANY = "select count(*) from durabo_v1.enqueue_many(%s::jsonb)"
 # mode, batch, connections, calls per connection
 SHAPES = [
     ("enqueue", 1, 1, 2000),
@@ -63,7 +63,7 @@ def worker(url: str, queue: str, mode: str, batch: int, calls: int, barrier, out
 
 def body(run, url: str, scale: float) -> None:
     with connect(url) as conn:
-        conn.execute("select ripresa_v1.put_queue('enq', '{}')")
+        conn.execute("select durabo_v1.put_queue('enq', '{}')")
     for mode, batch, conns, calls in SHAPES:
         calls = max(1, int(calls * scale))
         t0, results = parallel(worker, [(url, "enq", mode, batch, calls)] * conns)

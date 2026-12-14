@@ -7,8 +7,8 @@
 // debt, each holder its task's current attempt), and tick runs as the reaper. Then every worker is
 // killed, and once their leases expired one reaper pass frees every slot they held: none stays
 // leaked past it. Last, every task finishes, every slot is free, and the ledger (e2e.fx) shows each
-// task that succeeded ran. 20 s by default; 10 minutes with RIPRESA_E2E_HEAVY=1 (RIPRESA_E2E_CHAOS_S
-// sets it). RIPRESA_E2E_SEED replays the kill schedule.
+// task that succeeded ran. 20 s by default; 10 minutes with DURABO_E2E_HEAVY=1 (DURABO_E2E_CHAOS_S
+// sets it). DURABO_E2E_SEED replays the kill schedule.
 
 import { join } from 'node:path';
 
@@ -16,8 +16,8 @@ import { expect, test } from '../../fixtures/index.ts';
 import { Engine, Rng, seedFromEnv } from '../engine/helpers.ts';
 import { I7_QUERIES } from './helpers.ts';
 
-const HEAVY = process.env.RIPRESA_E2E_HEAVY === '1';
-const SECONDS = Number(process.env.RIPRESA_E2E_CHAOS_S ?? (HEAVY ? 600 : 20));
+const HEAVY = process.env.DURABO_E2E_HEAVY === '1';
+const SECONDS = Number(process.env.DURABO_E2E_CHAOS_S ?? (HEAVY ? 600 : 20));
 const WORKERS = 6;
 // More than the workers finish in the run, so the load lasts to the end.
 const TASKS = HEAVY ? 40_000 : 3_000;
@@ -36,7 +36,7 @@ test('worker processes killed at random under load never over-allocate a slot, n
       const key = KEYS[(i + j) % KEYS.length];
       return { queue: 'q', task: 'job', payload: i + j, options: key === null ? {} : { concurrency_key: key } };
     });
-    await e.query('select * from ripresa_v1.enqueue_many($1)', [JSON.stringify(items)]);
+    await e.query('select * from durabo_v1.enqueue_many($1)', [JSON.stringify(items)]);
   }
   let n = 0;
   const start = async () => {
@@ -60,7 +60,7 @@ test('worker processes killed at random under load never over-allocate a slot, n
         const rows = await monitor.query(sql);
         if (rows.length > 0) violations.push(`${name}: ${JSON.stringify(rows)}`);
       }
-      const [r] = await monitor.query<{ n: number }>("select coalesce(max(n), 0)::int as n from (select count(*) as n from ripresa.tasks where queue = 'q' and state = 'running' and flow_key is not null group by flow_key) as x");
+      const [r] = await monitor.query<{ n: number }>("select coalesce(max(n), 0)::int as n from (select count(*) as n from durabo.tasks where queue = 'q' and state = 'running' and flow_key is not null group by flow_key) as x");
       maxRunning = Math.max(maxRunning, r?.n ?? 0);
       samples++;
       await monitor.tick();
@@ -84,28 +84,28 @@ test('worker processes killed at random under load never over-allocate a slot, n
   // running tasks with live leases (none: no worker is left).
   for (const w of workers) w.signal('SIGKILL');
   await sleep(2_500);
-  const [orphaned] = await e.query<{ n: number }>(`select count(*)::int as n from ripresa.flow_slots as s
-    join ripresa.tasks as t on t.id = s.task_id where t.state = 'running'`);
+  const [orphaned] = await e.query<{ n: number }>(`select count(*)::int as n from durabo.flow_slots as s
+    join durabo.tasks as t on t.id = s.task_id where t.state = 'running'`);
   await e.tick();
-  expect(await e.query(`select s.task_id from ripresa.flow_slots as s
-    join ripresa.tasks as t on t.id = s.task_id where t.state = 'running'`), `seed ${seed}: slots leaked past one reaper pass`).toEqual([]);
+  expect(await e.query(`select s.task_id from durabo.flow_slots as s
+    join durabo.tasks as t on t.id = s.task_id where t.state = 'running'`), `seed ${seed}: slots leaked past one reaper pass`).toEqual([]);
   // The drain: the test claims and completes the rest.
   for (let round = 0; round < 2_000; round++) {
-    const [open] = await e.query<{ n: number }>("select count(*)::int as n from ripresa.tasks where queue = 'q' and state not in ('succeeded', 'failed', 'cancelled')");
+    const [open] = await e.query<{ n: number }>("select count(*)::int as n from durabo.tasks where queue = 'q' and state not in ('succeeded', 'failed', 'cancelled')");
     if (open?.n === 0) break;
     await e.tick();
     for (const c of await e.claim('q', { limit: 10, leaseMs: 60_000 })) if (c.task_id !== null) await e.complete({ task_id: c.task_id, epoch: c.epoch, lease_token: c.lease_token });
     if (round % 20 === 19) await sleep(100);
   }
-  expect(await e.query("select state, count(*)::int as n from ripresa.tasks where queue = 'q' and state not in ('succeeded', 'failed') group by state"), `seed ${seed}`).toEqual([]);
-  expect(await e.query('select count(*)::int as n from ripresa.flow_slots'), `seed ${seed}`).toEqual([{ n: 0 }]);
+  expect(await e.query("select state, count(*)::int as n from durabo.tasks where queue = 'q' and state not in ('succeeded', 'failed') group by state"), `seed ${seed}`).toEqual([]);
+  expect(await e.query('select count(*)::int as n from durabo.flow_slots'), `seed ${seed}`).toEqual([{ n: 0 }]);
   for (const [name, sql] of Object.entries(I7_QUERIES)) expect(await e.query(sql), `seed ${seed}: ${name}`).toEqual([]);
   // The ledger: the workers ran tasks (a 'start' per attempt they began), and every 'done' they
   // recorded is a task that succeeded.
   const [ledger] = await e.query<{ starts: number; done: number; wrong: number }>(`
     select (select count(*)::int from e2e.fx where phase = 'start') as starts,
            (select count(*)::int from e2e.fx where phase = 'done') as done,
-           (select count(*)::int from e2e.fx as f join ripresa.tasks as t on t.id::text = f.task_id
+           (select count(*)::int from e2e.fx as f join durabo.tasks as t on t.id::text = f.task_id
             where f.phase = 'done' and t.state <> 'succeeded') as wrong`);
   console.log(JSON.stringify({ seed, seconds: SECONDS, kills, samples, maxRunning, tasks: TASKS, slotsOfKilledWorkers: orphaned?.n, ...ledger }));
   expect(ledger?.starts).toBeGreaterThan(0);

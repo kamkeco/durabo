@@ -53,7 +53,7 @@ function statements(): string[] {
       if (expression.kind === ts.SyntaxKind.ThisKeyword || (ts.isIdentifier(expression) && expression.text === 'e')) {
         const sql = node.arguments[0];
         if (name.text === 'query' || name.text === 'one') {
-          if (sql && ts.isStringLiteralLike(sql) && sql.text.includes('ripresa_v1.')) queries.add(sql.text);
+          if (sql && ts.isStringLiteralLike(sql) && sql.text.includes('durabo_v1.')) queries.add(sql.text);
         } else helpers.add(name.text);
       }
     }
@@ -68,25 +68,25 @@ function statements(): string[] {
   return [...queries];
 }
 
-test('every ripresa_v1 signature is drawn by a generator or excluded with a reason', async ({ db }) => {
+test('every durabo_v1 signature is drawn by a generator or excluded with a reason', async ({ db }) => {
   const session = await db.session();
   // Let PostgreSQL resolve defaults, casts and overloads. A view records the exact
   // function OIDs without running the calls. NULL has the type of an untyped bind.
   const columns = statements().map((sql, i) => `exists (${sql.replace(/\$\d+/g, 'null')}) as draw_${i}`);
   await session.query(`create temp view draws as select ${columns.join(', ')}`);
   const inventory = async () => (await session.query<{ signature: string; drawn: boolean }>(`
-    select replace(p.oid::regprocedure::text, 'ripresa_v1.', '') as signature,
+    select replace(p.oid::regprocedure::text, 'durabo_v1.', '') as signature,
            exists (select 1 from pg_depend d join pg_rewrite r on r.oid = d.objid
                     where d.classid = 'pg_rewrite'::regclass and r.ev_class = 'pg_temp.draws'::regclass
                       and d.refclassid = 'pg_proc'::regclass and d.refobjid = p.oid) as drawn
-      from pg_proc p where p.pronamespace = 'ripresa_v1'::regnamespace order by 1`)).rows;
+      from pg_proc p where p.pronamespace = 'durabo_v1'::regnamespace order by 1`)).rows;
   const rows = await inventory();
   const undrawn = rows.filter((r) => !r.drawn).map((r) => r.signature);
   expect(undrawn.sort()).toEqual(Object.keys(EXCLUDED).sort());
   expect(rows.length - undrawn.length).toBeGreaterThan(50);
 
   // Neither of the two tested sends covers an added overload.
-  await session.query('create function ripresa_v1.send(integer) returns integer language sql as $$ select $1 $$');
+  await session.query('create function durabo_v1.send(integer) returns integer language sql as $$ select $1 $$');
   expect((await inventory()).filter((r) => r.signature.startsWith('send('))).toEqual([
     { signature: 'send(integer)', drawn: false },
     { signature: 'send(jsonb,text,jsonb)', drawn: true },

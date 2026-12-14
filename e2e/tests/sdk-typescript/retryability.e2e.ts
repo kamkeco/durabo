@@ -22,13 +22,13 @@ test.describe('typescript sdk: retryability', () => {
 
   test('a result the engine refuses at completion fails the task without a retry, instead of letting its lease expire', { timeout: 60_000 }, async ({ db, typescript }) => {
     // complete() refuses results holding REFUSE_ME with 22023, as for a value outside the profile.
-    await db.query('alter function ripresa_v1.complete(uuid, bigint, uuid, jsonb) rename to complete_unwrapped');
+    await db.query('alter function durabo_v1.complete(uuid, bigint, uuid, jsonb) rename to complete_unwrapped');
     await db.query(`
-      create function ripresa_v1.complete(p_task_id uuid, p_epoch bigint, p_lease_token uuid, p_result jsonb)
-      returns text language plpgsql security definer set search_path = pg_catalog, ripresa, pg_temp as $$
+      create function durabo_v1.complete(p_task_id uuid, p_epoch bigint, p_lease_token uuid, p_result jsonb)
+      returns text language plpgsql security definer set search_path = pg_catalog, durabo, pg_temp as $$
       begin
         if p_result::text like '%REFUSE_ME%' then raise exception 'result refused by the test' using errcode = '22023'; end if;
-        return ripresa_v1.complete_unwrapped(p_task_id, p_epoch, p_lease_token, p_result);
+        return durabo_v1.complete_unwrapped(p_task_id, p_epoch, p_lease_token, p_result);
       end $$`);
     await typescript.worker(WORKER);
     const id = await enqueue(db, 'basic', 'loud', { secret: 'REFUSE_ME', succeed: true }, THRICE);

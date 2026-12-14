@@ -53,13 +53,13 @@ def install_absurd(url):
 
 
 ENQUEUE = {
-    "ripresa": "select * from ripresa_v1.enqueue('tp','job',%s::jsonb,'{}')",
+    "durabo": "select * from durabo_v1.enqueue('tp','job',%s::jsonb,'{}')",
     "pgtask": "select * from pgtask.enqueue('job',%s::jsonb,'tp')",
     "absurd": "select * from absurd.spawn_task('tp','job',%s::jsonb,'{}')",
 }
 
 CLAIM = {
-    "ripresa": """select task_id,epoch,lease_token,handler_version from ripresa_v1.claim(
+    "durabo": """select task_id,epoch,lease_token,handler_version from durabo_v1.claim(
                    %s,'tp','[{"task":"job","version":1}]',%s,60000) where task_id is not null""",
     "pgtask": """select id,attempt,lease_token,handler_version from
                  pgtask.claim('tp',%s,array['job'],array[1],%s,60000)""",
@@ -67,26 +67,26 @@ CLAIM = {
 }
 
 SUCCEEDED = {
-    "ripresa": """select sum(n) from (
-                   select count(*) from ripresa.tasks where state='succeeded' union all
-                   select count(*) from ripresa.finished where state='succeeded' union all
-                   select count(*) from ripresa.finished_overflow where state='succeeded') as f(n)""",
+    "durabo": """select sum(n) from (
+                   select count(*) from durabo.tasks where state='succeeded' union all
+                   select count(*) from durabo.finished where state='succeeded' union all
+                   select count(*) from durabo.finished_overflow where state='succeeded') as f(n)""",
     "pgtask": "select count(*) from pgtask.tasks where state='succeeded'",
     "absurd": "select count(*) from absurd.t_tp where state='completed'",
 }
 
 
-def ripresa(db, steps, task, epoch, token, version):
+def durabo(db, steps, task, epoch, token, version):
     if steps:
-        db.execute("select * from ripresa_v1.checkpoints(%s)", (task,)).fetchall()
+        db.execute("select * from durabo_v1.checkpoints(%s)", (task,)).fetchall()
     for i in range(steps):
         row = db.execute(
-            """select status from ripresa_v1.put_checkpoint(%s,%s,%s,%s,'step',%s,'{"ok":{"v":1}}')""",
+            """select status from durabo_v1.put_checkpoint(%s,%s,%s,%s,'step',%s,'{"ok":{"v":1}}')""",
             (task, epoch, token, i, f"s{i}"),
         ).fetchone()
         if row != ("stored",):
             raise RuntimeError(f"checkpoint failed: {row}")
-    if db.execute("""select ripresa_v1.complete(%s,%s,%s,'{"ok":true}')""", (task, epoch, token)).fetchone() != ("ok",):
+    if db.execute("""select durabo_v1.complete(%s,%s,%s,'{"ok":true}')""", (task, epoch, token)).fetchone() != ("ok",):
         raise RuntimeError("completion failed")
 
 
@@ -112,7 +112,7 @@ def absurd(db, steps, task, run):
 
 
 def worker(url, engine, batch, steps, barrier, out):
-    finish = {"ripresa": ripresa, "absurd": absurd, "pgtask": pgtask}[engine]
+    finish = {"durabo": durabo, "absurd": absurd, "pgtask": pgtask}[engine]
     params = (str(uuid.uuid4()), batch)
     done = empty = 0
     with connect(url) as db:
@@ -163,7 +163,7 @@ def main():
     tasks = 40 if args.smoke else args.tasks
     if tasks <= 0:
         parser.error("--tasks must be positive")
-    engines = {"ripresa": install_engine, "pgtask": install_pgtask, "absurd": install_absurd}
+    engines = {"durabo": install_engine, "pgtask": install_pgtask, "absurd": install_absurd}
     missing = not (ROOT / "research/src/absurd/.git").exists()
     reason = f"Missing research/src/absurd at {ABSURD}. Run research/fetch-sources.sh before the comparison."
     if missing and args.require_all:

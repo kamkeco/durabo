@@ -14,8 +14,8 @@ import type { Bundle, Step } from './helpers.ts';
 
 const COLUMN: Step = {
   kind: 'tx',
-  statement: 'alter table ripresa.tasks add column e17_bucket int',
-  verify: { column: ['ripresa.tasks', 'e17_bucket'] },
+  statement: 'alter table durabo.tasks add column e17_bucket int',
+  verify: { column: ['durabo.tasks', 'e17_bucket'] },
   locks: 'AccessExclusiveLock',
   lock_budget_ms: 300,
   timeout_ms: 5_000,
@@ -28,7 +28,7 @@ async function replacedSteps(db: TestDb): Promise<Record<string, unknown>[]> {
   return db.query(
     `select (e ->> 'step')::int as step, e ->> 'kind' as kind, e ->> 'statement' as statement, (e ->> 'attempts')::int as attempts,
             (e ->> 'cleanups')::int as cleanups, e ->> 'last_error' as last_error
-       from ripresa.migration_replacements as r cross join jsonb_array_elements(r.replaced_steps) as e
+       from durabo.migration_replacements as r cross join jsonb_array_elements(r.replaced_steps) as e
       where r.version = 2 order by r.replaced_at, 1`,
   );
 }
@@ -51,7 +51,7 @@ test('a release replaces a recorded migration that can never complete: the revie
   const fixed = await bundleOf(db, { name: 'gated column', replaces: [broken.sum], steps: [COLUMN, gate('select 1'), FINISH] });
   const dry = await migrate({ url: db.directUrl, bundle: fixed.bundle, dryRun: true });
   expect([dry.loaded.map((m) => `${m.version} ${m.status}`), dry.plan.map((s) => `${s.step} ${s.next}`)]).toEqual([['1 installed', '2 replaced'], ['2 run', '3 run']]);
-  expect(await db.query('select count(*)::int as n from ripresa.migration_replacements')).toEqual([{ n: 0 }]);
+  expect(await db.query('select count(*)::int as n from durabo.migration_replacements')).toEqual([{ n: 0 }]);
   const run = await migrate({ url: db.directUrl, bundle: fixed.bundle });
   expect(run.loaded.map((m) => `${m.version} ${m.status}`)).toEqual(['1 installed', '2 replaced']);
   expect(run.events.map((e) => `${e.step} ${e.status}`)).toEqual(['2 done', '3 applied']);
@@ -62,16 +62,16 @@ test('a release replaces a recorded migration that can never complete: the revie
     { step: 2, started: false, done: true, attempts: 1, cleanups: 0 },
     { step: 3, started: false, done: true, attempts: 1, cleanups: 0 },
   ]);
-  expect(await db.query('select version, checksum from ripresa.migrations where version = 2')).toEqual([{ version: 2, checksum: fixed.sum }]);
-  expect(await db.query('select version, old_checksum, new_checksum, replaced_at is not null as at from ripresa.migration_replacements')).toEqual([
+  expect(await db.query('select version, checksum from durabo.migrations where version = 2')).toEqual([{ version: 2, checksum: fixed.sum }]);
+  expect(await db.query('select version, old_checksum, new_checksum, replaced_at is not null as at from durabo.migration_replacements')).toEqual([
     { version: 2, old_checksum: broken.sum, new_checksum: fixed.sum, at: true },
   ]);
   // It keeps the steps it deleted, with their progress: the broken gate's failed run (review N2).
   expect(await replacedSteps(db)).toEqual([
     { step: 2, kind: 'check', statement: 'select 1 where false', attempts: 1, cleanups: 0, last_error: '55000: migration 2 step 2: e17: the gate is not met' },
-    { step: 3, kind: 'tx', statement: 'select ripresa.migration_finish()', attempts: 0, cleanups: 0, last_error: null },
+    { step: 3, kind: 'tx', statement: 'select durabo.migration_finish()', attempts: 0, cleanups: 0, last_error: null },
   ]);
-  expect(await db.query("select array(select jsonb_object_keys(replaced_steps -> 0) order by 1) as keys from ripresa.migration_replacements")).toEqual([
+  expect(await db.query("select array(select jsonb_object_keys(replaced_steps -> 0) order by 1) as keys from durabo.migration_replacements")).toEqual([
     { keys: ['attempts', 'cleanup', 'cleanup_effect', 'cleanup_if', 'cleanups', 'estimate', 'kind', 'last_error', 'lock_budget_ms', 'locks', 'message', 'statement', 'step', 'timeout_ms', 'verify'] },
   ]);
   // The broken release now meets the corrected checksum, and is told it was replaced, by which
@@ -88,9 +88,9 @@ test('a release replaces a recorded migration that can never complete: the revie
 test('a replacement is refused when it changes a step done or started here, doesn\'t list the recorded checksum, or meets an applied migration (review R5)', async ({ db }) => {
   const build: Step = {
     kind: 'nontx',
-    statement: 'create index concurrently e17_tasks_probe on ripresa.tasks (queue, id)',
-    verify: { index_valid: 'ripresa.e17_tasks_probe' },
-    cleanup: 'drop index concurrently if exists ripresa.e17_tasks_probe',
+    statement: 'create index concurrently e17_tasks_probe on durabo.tasks (queue, id)',
+    verify: { index_valid: 'durabo.e17_tasks_probe' },
+    cleanup: 'drop index concurrently if exists durabo.e17_tasks_probe',
     cleanup_effect: 'undoes',
     locks: 'ShareUpdateExclusiveLock',
     lock_budget_ms: 0,
@@ -99,16 +99,16 @@ test('a replacement is refused when it changes a step done or started here, does
   const broken = await bundleOf(db, { name: 'gated column', steps: [COLUMN, build, gate('select 1 where false'), FINISH] });
   // Step 1 done, step 2 started (its statement handed out, then the client gone), step 3 not begun.
   const s = await db.session();
-  await s.query('select ripresa.migrate_lock()');
-  await s.query('select * from ripresa.migrate_load($1::jsonb)', [broken.bundle]);
+  await s.query('select durabo.migrate_lock()');
+  await s.query('select * from durabo.migrate_load($1::jsonb)', [broken.bundle]);
   await s.query('begin');
-  await s.query('select ripresa.migrate_begin(2, 1)');
+  await s.query('select durabo.migrate_begin(2, 1)');
   await s.query(COLUMN.statement as string);
-  await s.query('select ripresa.migrate_done(2, 1)');
+  await s.query('select durabo.migrate_done(2, 1)');
   await s.query('commit');
-  expect((await s.query('select step, phase from ripresa.migrate_next()')).rows).toEqual([{ step: 2, phase: 'run' }]);
-  await s.query('select ripresa.migrate_started(2, 2)');
-  await s.query('select ripresa.migrate_unlock()');
+  expect((await s.query('select step, phase from durabo.migrate_next()')).rows).toEqual([{ step: 2, phase: 'run' }]);
+  await s.query('select durabo.migrate_started(2, 2)');
+  await s.query('select durabo.migrate_unlock()');
   /** The dry run's refusal of migration 2 as given: its SQLSTATE and message, and its checksum. */
   const refusal = async (migration: Record<string, unknown>): Promise<[string | undefined, string | undefined, string]> => {
     const { bundle, sum } = await bundleOf(db, migration);
@@ -122,7 +122,7 @@ test('a replacement is refused when it changes a step done or started here, does
   const started = await refusal({
     name: 'gated column',
     replaces: [broken.sum],
-    steps: [COLUMN, { ...build, statement: 'create index concurrently e17_tasks_probe on ripresa.tasks (id)' }, gate('select 1'), FINISH],
+    steps: [COLUMN, { ...build, statement: 'create index concurrently e17_tasks_probe on durabo.tasks (id)' }, gate('select 1'), FINISH],
   });
   expect(started).toEqual(['55000', `migrate_load failed: 55000: migration 2 (gated column): this bundle's replacement (checksum ${started[2]}) changes step 2, which is started here: ${kept}`, started[2]]);
   // A checksum it doesn't replace.
@@ -133,7 +133,7 @@ test('a replacement is refused when it changes a step done or started here, does
       'this database was installed or migrated from a different bundle',
     other[2],
   ]);
-  expect(await db.query('select checksum from ripresa.migrations where version = 2')).toEqual([{ checksum: broken.sum }]);
+  expect(await db.query('select checksum from durabo.migrations where version = 2')).toEqual([{ checksum: broken.sum }]);
 
   // One that keeps steps 1 and 2 goes through: the started step's cleanup runs first, as before.
   const fixed = await bundleOf(db, { name: 'gated column', replaces: [broken.sum], steps: [COLUMN, build, gate('select 1'), FINISH] });
@@ -147,20 +147,20 @@ test('a replacement is refused when it changes a step done or started here, does
       'replaced; a release fixes it forward with a new migration',
     applied[2],
   ]);
-  expect(await db.query('select old_checksum, new_checksum from ripresa.migration_replacements')).toEqual([{ old_checksum: broken.sum, new_checksum: fixed.sum }]);
+  expect(await db.query('select old_checksum, new_checksum from durabo.migration_replacements')).toEqual([{ old_checksum: broken.sum, new_checksum: fixed.sum }]);
 });
 
 test('a batch step with committed runs counts as not started: a replacement may change it, the history row keeps its runs, and the replacement\'s batch runs over the rows they changed (review N2)', async ({ db }) => {
   const create: Step = {
     kind: 'tx',
-    statement: 'create table ripresa.e17_items (k int primary key, v int); insert into ripresa.e17_items select g, null from generate_series(1, 10) as g',
+    statement: 'create table durabo.e17_items (k int primary key, v int); insert into durabo.e17_items select g, null from generate_series(1, 10) as g',
     locks: 'AccessShareLock',
     lock_budget_ms: 0,
     timeout_ms: 5_000,
   };
   const batch = (v: number): Step => ({
     kind: 'batch',
-    statement: `update ripresa.e17_items set v = ${v} where k in (select k from ripresa.e17_items where v is null order by k limit 3)`,
+    statement: `update durabo.e17_items set v = ${v} where k in (select k from durabo.e17_items where v is null order by k limit 3)`,
     locks: 'RowExclusiveLock',
     lock_budget_ms: 0,
     timeout_ms: 5_000,
@@ -168,28 +168,28 @@ test('a batch step with committed runs counts as not started: a replacement may 
   const broken = await bundleOf(db, { name: 'backfill', steps: [create, batch(1), FINISH] });
   // Step 1 done, and one run of the batch committed with its report (again): then the client is gone.
   const s = await db.session();
-  await s.query('select ripresa.migrate_lock()');
-  await s.query('select * from ripresa.migrate_load($1::jsonb)', [broken.bundle]);
+  await s.query('select durabo.migrate_lock()');
+  await s.query('select * from durabo.migrate_load($1::jsonb)', [broken.bundle]);
   await s.query('begin');
-  await s.query('select ripresa.migrate_begin(2, 1)');
+  await s.query('select durabo.migrate_begin(2, 1)');
   await s.query(create.statement as string);
-  expect((await s.query('select ripresa.migrate_done(2, 1) as status')).rows).toEqual([{ status: 'done' }]);
+  expect((await s.query('select durabo.migrate_done(2, 1) as status')).rows).toEqual([{ status: 'done' }]);
   await s.query('commit');
   await s.query('begin');
-  await s.query('select ripresa.migrate_begin(2, 2)');
+  await s.query('select durabo.migrate_begin(2, 2)');
   const { rowCount } = await s.query(batch(1).statement as string);
-  expect((await s.query('select ripresa.migrate_done(2, 2, $1) as status', [rowCount])).rows).toEqual([{ status: 'again' }]);
+  expect((await s.query('select durabo.migrate_done(2, 2, $1) as status', [rowCount])).rows).toEqual([{ status: 'again' }]);
   await s.query('commit');
-  await s.query('select ripresa.migrate_unlock()');
+  await s.query('select durabo.migrate_unlock()');
   expect((await steps(db, 2)).map((x) => [x.step, x.started, x.done, x.attempts])).toEqual([[1, false, true, 1], [2, false, false, 1], [3, false, false, 0]]);
 
   // The release changes the batch: accepted, and its batch runs over what the first one changed.
   const fixed = await bundleOf(db, { name: 'backfill', replaces: [broken.sum], steps: [create, batch(2), FINISH] });
   const run = await migrate({ url: db.directUrl, bundle: fixed.bundle });
   expect([run.loaded.map((m) => `${m.version} ${m.status}`), run.events.map((e) => `${e.step} ${e.status}`)]).toEqual([['1 installed', '2 replaced'], ['2 done', '3 applied']]);
-  expect(await db.query('select v, count(*)::int as n from ripresa.e17_items group by v order by v')).toEqual([{ v: 1, n: 3 }, { v: 2, n: 7 }]);
+  expect(await db.query('select v, count(*)::int as n from durabo.e17_items group by v order by v')).toEqual([{ v: 1, n: 3 }, { v: 2, n: 7 }]);
   expect(await replacedSteps(db)).toEqual([
     { step: 2, kind: 'batch', statement: batch(1).statement, attempts: 1, cleanups: 0, last_error: null },
-    { step: 3, kind: 'tx', statement: 'select ripresa.migration_finish()', attempts: 0, cleanups: 0, last_error: null },
+    { step: 3, kind: 'tx', statement: 'select durabo.migration_finish()', attempts: 0, cleanups: 0, last_error: null },
   ]);
 });

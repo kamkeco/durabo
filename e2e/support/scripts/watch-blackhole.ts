@@ -32,7 +32,7 @@ try {
   // The cancel's connection is up: the statement it sends, and everything after, goes nowhere.
   pg.Client.prototype.query = function (this: pg.Client, ...args: unknown[]) {
     const parameters = (this as unknown as { connectionParameters?: { application_name?: string } }).connectionParameters;
-    if (parameters?.application_name === 'ripresa-e2e:cancel') proxy.blackhole();
+    if (parameters?.application_name === 'durabo-e2e:cancel') proxy.blackhole();
     return (query as (...a: unknown[]) => unknown).apply(this, args);
   } as typeof query;
   const started = Date.now();

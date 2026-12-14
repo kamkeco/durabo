@@ -10,7 +10,7 @@
 (* is the first worker changing the task, or writing a checkpoint, after    *)
 (* the second claim; nor an expired lease coming back to life. Every        *)
 (* lease-owned function locks the task row (FOR NO KEY UPDATE), samples     *)
-(* ripresa.fence_now() under the lock, checks state = running, the epoch,   *)
+(* durabo.fence_now() under the lock, checks state = running, the epoch,   *)
 (* the lease token and lease expiry > fence_now, and writes under the lock. *)
 (*                                                                          *)
 (* Modelling choices                                                        *)

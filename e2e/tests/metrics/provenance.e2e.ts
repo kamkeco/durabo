@@ -2,7 +2,7 @@
 // writer changes a task's state in one update that also writes what made the transition
 // (tasks.entered_by, a closed vocabulary) and when (tasks.entered_at), with the failures, error,
 // result, run and version it changes. Out of running, entered_by is exactly the outcome written to
-// the attempt it ends (ripresa.end_running). B1's cases one by one (design 2.9), on the task row and
+// the attempt it ends (durabo.end_running). B1's cases one by one (design 2.9), on the task row and
 // on its attempt; the deltas the trigger derives from them are checked in counts.e2e.ts.
 
 import { expect, test } from '../../fixtures/index.ts';
@@ -20,9 +20,9 @@ interface Provenance {
 
 async function provenance(e: Engine, id: string): Promise<Provenance> {
   return e.one<Provenance>(
-    `select state, ripresa.entered_name(entered_by) as entered, entered_at, failures,
+    `select state, durabo.entered_name(entered_by) as entered, entered_at, failures,
             error ->> 'type' as error_type, handler_version, run
-     from ripresa_test.tasks where id = $1`,
+     from durabo_test.tasks where id = $1`,
     [id],
   );
 }
@@ -30,13 +30,13 @@ async function provenance(e: Engine, id: string): Promise<Provenance> {
 /** The attempt the claim of `l` started: its outcome and end. */
 async function attempt(e: Engine, l: Lease) {
   return e.one<{ outcome: string; ended_at: Date | null; started_at: Date }>(
-    'select outcome, ended_at, started_at from ripresa_test.attempts where task_id = $1 and epoch = $2',
+    'select outcome, ended_at, started_at from durabo_test.attempts where task_id = $1 and epoch = $2',
     [l.task_id, l.epoch],
   );
 }
 
 async function continueAsNew(e: Engine, l: Lease, options: Record<string, unknown>): Promise<string> {
-  const sql = 'select status from ripresa_v1.continue_as_new($1, $2, $3, $4, $5)';
+  const sql = 'select status from durabo_v1.continue_as_new($1, $2, $3, $4, $5)';
   return (await e.one<{ status: string }>(sql, [l.task_id, l.epoch, l.lease_token, JSON.stringify({ next: true }), JSON.stringify(options)])).status;
 }
 
@@ -137,7 +137,7 @@ test.describe('provenance', () => {
     expect(await e.cancel(late)).toBe('cancelled');
     expect(await provenance(e, late)).toMatchObject({ state: 'cancelled', entered: 'cancel', entered_at: e.now });
     await e.advance(5);
-    expect((await e.one<{ s: string }>('select ripresa_v1.resume($1) as s', [late])).s).toBe('resumed');
+    expect((await e.one<{ s: string }>('select durabo_v1.resume($1) as s', [late])).s).toBe('resumed');
     expect(await provenance(e, late)).toMatchObject({ state: 'ready', entered: 'resume', entered_at: e.now });
   });
 
@@ -157,10 +157,10 @@ test.describe('provenance', () => {
     expect(await e.acknowledgeCancel(f)).toBe('cancelled');
     expect(await e.quarantine(g)).toBe('quarantined');
     const disagree = await e.query(
-      `select t.id, t.state, ripresa.entered_name(t.entered_by) as entered, a.outcome, t.entered_at, a.ended_at
-       from ripresa_test.tasks as t join ripresa_test.attempts as a on a.task_id = t.id and a.epoch = t.epoch
+      `select t.id, t.state, durabo.entered_name(t.entered_by) as entered, a.outcome, t.entered_at, a.ended_at
+       from durabo_test.tasks as t join durabo_test.attempts as a on a.task_id = t.id and a.epoch = t.epoch
        where t.id = any ($1::uuid[])
-         and (a.outcome is distinct from ripresa.entered_name(t.entered_by) or a.ended_at is distinct from t.entered_at)`,
+         and (a.outcome is distinct from durabo.entered_name(t.entered_by) or a.ended_at is distinct from t.entered_at)`,
       [ids],
     );
     expect(disagree).toEqual([]);

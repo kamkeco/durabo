@@ -28,7 +28,7 @@ test.describe('cancellation', () => {
     expect(await e.cancel('00000000-0000-4000-8000-000000000123')).toBe('not_found');
     // The template's own row (migrate_install) aside: the cancels, one per call that changed a task.
     const audit = await e.query<{ action: string; task_id: string }>(
-      "select action, task_id from ripresa.audit where action = 'cancel' order by seq",
+      "select action, task_id from durabo.audit where action = 'cancel' order by seq",
     );
     expect(audit).toHaveLength(3);
   });
@@ -53,7 +53,7 @@ test.describe('idempotency keys', () => {
   test('a repeated key returns the original task, scoped to its queue', async ({ db }) => {
     const e = await Engine.open(db);
     const enqueue = (queue: string, key: string, payload: unknown) =>
-      e.one<{ task_id: string; created: boolean }>('select * from ripresa_v1.enqueue($1, $2, $3, $4)', [
+      e.one<{ task_id: string; created: boolean }>('select * from durabo_v1.enqueue($1, $2, $3, $4)', [
         queue,
         'job',
         JSON.stringify(payload),
@@ -78,7 +78,7 @@ test.describe('idempotency keys', () => {
     await e.putQueue('q', { retention_ms: 10_000 });
     const enqueue = () =>
       e.one<{ task_id: string; created: boolean }>(
-        "select * from ripresa_v1.enqueue('q', 'job', '{}', '{\"idempotency_key\": \"k\"}')",
+        "select * from durabo_v1.enqueue('q', 'job', '{}', '{\"idempotency_key\": \"k\"}')",
       );
     const first = await enqueue();
     expect(await e.complete(await e.claimOne(), 'done')).toBe('ok');
@@ -86,7 +86,7 @@ test.describe('idempotency keys', () => {
     await e.advance(10_000);
     expect((await e.tick()).report.retention).toMatchObject({ fence_published: true, deleted: 0 });
     expect((await e.tick()).report.retention).toMatchObject({ deleted: 1 });
-    expect(await e.query('select * from ripresa_v1.task($1)', [first.task_id])).toHaveLength(0);
+    expect(await e.query('select * from durabo_v1.task($1)', [first.task_id])).toHaveLength(0);
     // The history is gone, the key is still reserved.
     expect(await enqueue()).toEqual({ task_id: first.task_id, created: false });
 
@@ -105,7 +105,7 @@ test.describe('idempotency keys', () => {
     await e.putQueue('q', { retention_ms: 1000 });
     const enqueue = () =>
       e.one<{ task_id: string; created: boolean }>(
-        "select * from ripresa_v1.enqueue('q', 'job', '{}', '{\"idempotency_key\": \"k\"}')",
+        "select * from durabo_v1.enqueue('q', 'job', '{}', '{\"idempotency_key\": \"k\"}')",
       );
     const first = await enqueue();
     expect(await e.complete(await e.claimOne(), 'done')).toBe('ok');
@@ -115,8 +115,8 @@ test.describe('idempotency keys', () => {
     await e.advance(1000);
     const keyed = () =>
       e.query<{ task_id: string; live: boolean }>(
-        `select k.task_id, exists (select 1 from ripresa.tasks as t where t.id = k.task_id) as live
-         from ripresa.idempotency_keys as k where k.queue = 'q' and k.key = 'k'`,
+        `select k.task_id, exists (select 1 from durabo.tasks as t where t.id = k.task_id) as live
+         from durabo.idempotency_keys as k where k.queue = 'q' and k.key = 'k'`,
       );
     expect(await keyed()).toEqual([{ task_id: first.task_id, live: false }]);
     return { first, enqueue, keyed };
@@ -129,12 +129,12 @@ test.describe('idempotency keys', () => {
 
     // The holder locks the expired reservation; the enqueue finds it taken and waits for its lock.
     await holder.query('begin');
-    await holder.query("select 1 from ripresa.idempotency_keys where queue = 'q' and key = 'k' for update");
+    await holder.query("select 1 from durabo.idempotency_keys where queue = 'q' and key = 'k' for update");
     const pid = await e.pid();
     const pending = enqueue();
     await waitUntilBlocked(db, pid);
     // Then drops it, as tick does with expired reservations, and commits.
-    await holder.query("delete from ripresa.idempotency_keys where queue = 'q' and key = 'k'");
+    await holder.query("delete from durabo.idempotency_keys where queue = 'q' and key = 'k'");
     await holder.query('commit');
 
     const second = await pending;
@@ -143,7 +143,7 @@ test.describe('idempotency keys', () => {
     // Its task holds the reservation, so a repeat finds it rather than creating another.
     expect(await keyed()).toEqual([{ task_id: second.task_id, live: true }]);
     expect(await enqueue()).toEqual({ task_id: second.task_id, created: false });
-    const { count } = await e.one<{ count: string }>("select count(*) from ripresa.tasks where idempotency_key = 'k'");
+    const { count } = await e.one<{ count: string }>("select count(*) from durabo.tasks where idempotency_key = 'k'");
     expect(count).toBe('1');
   });
 
@@ -156,7 +156,7 @@ test.describe('idempotency keys', () => {
     // Another producer takes the expired reservation over, in a transaction still open.
     await other.query('begin');
     const theirs = await other.one<{ task_id: string; created: boolean }>(
-      "select * from ripresa_v1.enqueue('q', 'job', '{}', '{\"idempotency_key\": \"k\"}')",
+      "select * from durabo_v1.enqueue('q', 'job', '{}', '{\"idempotency_key\": \"k\"}')",
     );
     expect(theirs.created).toBe(true);
     const pid = await e.pid();
@@ -174,7 +174,7 @@ test.describe('idempotency keys', () => {
     await e.putQueue('q', { retention_ms: 1000 });
     const enqueue = () =>
       e.one<{ task_id: string; created: boolean }>(
-        "select * from ripresa_v1.enqueue('q', 'job', '{}', '{\"idempotency_key\": \"k\"}')",
+        "select * from durabo_v1.enqueue('q', 'job', '{}', '{\"idempotency_key\": \"k\"}')",
       );
     const first = await enqueue();
     expect(await e.complete(await e.claimOne(), 'done')).toBe('ok');
@@ -183,22 +183,22 @@ test.describe('idempotency keys', () => {
     expect((await e.tick()).report.retention).toMatchObject({ deleted: 1 });
 
     // Then on the database's real clock, the reservation is still live, and a holder locks it.
-    await e.client.query("select set_config('ripresa.fake_now', '', false)");
+    await e.client.query("select set_config('durabo.fake_now', '', false)");
     const holder = await Engine.openRealClock(db);
     await holder.query('begin');
-    await holder.query("select 1 from ripresa.idempotency_keys where queue = 'q' and key = 'k' for update");
+    await holder.query("select 1 from durabo.idempotency_keys where queue = 'q' and key = 'k' for update");
     const pid = await e.pid();
     const pending = enqueue();
     await waitUntilBlocked(db, pid);
     // The reservation now runs out 200 ms after the enqueue started waiting, so the enqueue's
     // statement began while it was live however slowly this runs; the holder commits once it's past.
     await holder.query(
-      "update ripresa.idempotency_keys set expires_at = clock_timestamp() + interval '200 milliseconds' where queue = 'q' and key = 'k'",
+      "update durabo.idempotency_keys set expires_at = clock_timestamp() + interval '200 milliseconds' where queue = 'q' and key = 'k'",
     );
     for (let past = false; !past; ) {
       past = (
         await holder.one<{ past: boolean }>(
-          "select clock_timestamp() > expires_at as past from ripresa.idempotency_keys where queue = 'q' and key = 'k'",
+          "select clock_timestamp() > expires_at as past from durabo.idempotency_keys where queue = 'q' and key = 'k'",
         )
       ).past;
     }
@@ -210,7 +210,7 @@ test.describe('idempotency keys', () => {
     expect(second.created).toBe(true);
     expect(second.task_id).not.toBe(first.task_id);
     expect(await e.task(second.task_id)).toMatchObject({ state: 'ready' });
-    const keyed = await e.query<{ task_id: string }>("select task_id from ripresa.idempotency_keys where queue = 'q' and key = 'k'");
+    const keyed = await e.query<{ task_id: string }>("select task_id from durabo.idempotency_keys where queue = 'q' and key = 'k'");
     expect(keyed).toEqual([{ task_id: second.task_id }]);
   });
 });
@@ -262,7 +262,7 @@ test.describe('durable sleep', () => {
     // before the stored wake time, so it suspends again until that same time, whatever it asks.
     await e.advance(59_999);
     expect(await e.cancel(id)).toBe('cancelled');
-    expect((await e.one<{ s: string }>('select ripresa_v1.resume($1) as s', [id])).s).toBe('resumed');
+    expect((await e.one<{ s: string }>('select durabo_v1.resume($1) as s', [id])).s).toBe('resumed');
     const resumed = await e.claimOne();
     expect(await e.sleep(resumed, 0, 'nap', { delayMs: 1 })).toEqual({ status: 'suspended', wake_at: wake });
     expect(await e.task(id)).toMatchObject({ state: 'scheduled', run_at: wake });
@@ -319,7 +319,7 @@ test.describe('quarantine and resume', () => {
     expect(await e.tick()).toMatchObject({ next_due_at: null });
 
     const resume = (taskId: string) =>
-      e.one<{ s: string }>("select ripresa_v1.resume($1, '{\"on_behalf_of\": \"duy\", \"reason\": \"fixed\"}') as s", [taskId]);
+      e.one<{ s: string }>("select durabo_v1.resume($1, '{\"on_behalf_of\": \"duy\", \"reason\": \"fixed\"}') as s", [taskId]);
     expect((await resume(id)).s).toBe('resumed');
     expect(await e.task(id)).toMatchObject({ state: 'ready', failures: 0 });
     const again = await e.claimOne('q', { worker: WORKER_B });
@@ -334,20 +334,20 @@ test.describe('quarantine and resume', () => {
     expect(await e.task(id)).toMatchObject({ state: 'ready', failures: 0 });
 
     const audit = await e.query<{ actor: string; on_behalf_of: string; action: string; details: { from: string } }>(
-      "select actor, on_behalf_of, action, details from ripresa.audit where action = 'resume' order by seq",
+      "select actor, on_behalf_of, action, details from durabo.audit where action = 'resume' order by seq",
     );
     expect(audit.map((a) => [a.action, a.on_behalf_of, a.details.from])).toEqual([
       ['resume', 'duy', 'quarantined'],
       ['resume', 'duy', 'failed'],
     ]);
-    expect(audit[0]?.actor).toBe('ripresa');
+    expect(audit[0]?.actor).toBe('durabo');
   });
 
   test('a cancelled task can be resumed too', async ({ db }) => {
     const e = await Engine.open(db);
     const id = await e.enqueue('q', 'job', {});
     expect(await e.cancel(id)).toBe('cancelled');
-    expect((await e.one<{ s: string }>('select ripresa_v1.resume($1) as s', [id])).s).toBe('resumed');
+    expect((await e.one<{ s: string }>('select durabo_v1.resume($1) as s', [id])).s).toBe('resumed');
     expect(await e.task(id)).toMatchObject({ state: 'ready', cancel_requested: false, finished_at: null });
     expect((await e.claimOne()).task_id).toBe(id);
   });
@@ -356,19 +356,19 @@ test.describe('quarantine and resume', () => {
 test.describe('workers and protocol', () => {
   test('register, heartbeat and drain a worker; the protocol range is 1..1', async ({ db }) => {
     const e = await Engine.open(db);
-    expect(await e.one('select * from ripresa_v1.protocol_range()')).toEqual({ min: 1, max: 1 });
-    await e.query('select ripresa_v1.register_worker($1, $2)', [
+    expect(await e.one('select * from durabo_v1.protocol_range()')).toEqual({ min: 1, max: 1 });
+    await e.query('select durabo_v1.register_worker($1, $2)', [
       WORKER_A,
       JSON.stringify({ queues: ['q'], capabilities: [{ task: 'job', version: 1 }], sdk: 'python/0.1', host: 'h', pid: 42 }),
     ]);
     await e.advance(1000);
-    await e.query('select ripresa_v1.heartbeat_worker($1, true)', [WORKER_A]);
+    await e.query('select durabo_v1.heartbeat_worker($1, true)', [WORKER_A]);
     const worker = await e.one<{ queues: string[]; draining: boolean; last_seen_at: Date; pid: string }>(
-      'select queues, draining, last_seen_at, pid from ripresa.workers where id = $1',
+      'select queues, draining, last_seen_at, pid from durabo.workers where id = $1',
       [WORKER_A],
     );
     expect(worker).toEqual({ queues: ['q'], draining: true, last_seen_at: e.now, pid: '42' });
-    const { protocol } = await e.one<{ protocol: number }>('select protocol from ripresa.installation');
+    const { protocol } = await e.one<{ protocol: number }>('select protocol from durabo.installation');
     expect(protocol).toBe(1);
   });
 });

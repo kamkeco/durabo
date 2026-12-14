@@ -4,8 +4,8 @@
 // `versions` pages version_inventory: each routing key's live tasks by state, the oldest, the live
 // workers that register it, whether its work is stranded, and its drain. Every field says what it
 // knows: a capped count prints with `+`, an unknown one as `?`, an oldest that isn't proven as
-// `≥ <time>` (nothing may be inferred from it: retiring a patch needs `ripresa export --live` and
-// `python -m ripresa replay`). The running set may be read across calls: the CLI pages until both the
+// `≥ <time>` (nothing may be inferred from it: retiring a patch needs `durabo export --live` and
+// `python -m durabo replay`). The running set may be read across calls: the CLI pages until both the
 // keys and the running set are done, and adds the keys met only there as lower bounds.
 //
 // `versions drain` and `undrain` are the administrator's drain_version and undrain_version (audited);
@@ -74,7 +74,7 @@ export async function inventory(ctx: Ctx, queue: string | null, liveMs: number):
   let workersExact = true;
   let pages = 0;
   for (; pages < PAGES; pages++) {
-    const { page } = await db.one<{ page: InventoryPage }>('select ripresa_v1.version_inventory($1, $2, $3::jsonb, 100) as page', [
+    const { page } = await db.one<{ page: InventoryPage }>('select durabo_v1.version_inventory($1, $2, $3::jsonb, 100) as page', [
       queue, liveMs, after === null ? null : JSON.stringify(after),
     ]);
     runningExact &&= page.running_exact;
@@ -121,7 +121,7 @@ export async function inventory(ctx: Ctx, queue: string | null, liveMs: number):
 export async function drainOf(db: Db, q: string, t: string, v: number): Promise<{ state: string; since: string } | null> {
   let after: unknown = v > 1 ? { key: [q, t, v - 1], running_after: null } : null;
   for (let page = 0; page < 10; page++) {
-    const { page: p } = await db.one<{ page: InventoryPage }>('select ripresa_v1.version_inventory($1, 30000, $2::jsonb, 100) as page', [
+    const { page: p } = await db.one<{ page: InventoryPage }>('select durabo_v1.version_inventory($1, 30000, $2::jsonb, 100) as page', [
       q, after === null ? null : JSON.stringify(after),
     ]);
     // Key order is the index's collation, which JavaScript's comparison may not share: look, don't compare.
@@ -177,7 +177,7 @@ export const versions: CommandSpec<Ctx> = {
   flags: LIST_FLAGS,
   details: [
     'A count with + is a lower bound (its source was capped), ? unknown; an oldest shown as ≥ <time> isn\'t proven the',
-    'oldest, so it authorizes nothing (to retire a patch: `ripresa export --live` and `python -m ripresa replay`).',
+    'oldest, so it authorizes nothing (to retire a patch: `durabo export --live` and `python -m durabo replay`).',
     'A stranded line names a version with live tasks and, proven, no live worker that registers it.',
     'Needs the observer or administrator role. Exit 0.',
   ].join('\n'),
@@ -211,7 +211,7 @@ export const versions: CommandSpec<Ctx> = {
       else if (v.stranded === null && n.n > 0 && (v.workers ?? 0) === 0) ctx.out(`stranded: ${v.queue} ${v.task} version ${v.version}: unknown (more than 2,500 live workers)`);
     }
     if (inv.versions.some((v) => v.oldest !== null && !v.oldest.exact)) {
-      ctx.out('≥: not proven the oldest (the version has more ready tasks than one read counts, or the running set was read across calls): it authorizes no retirement; use `ripresa export --live` and `python -m ripresa replay`');
+      ctx.out('≥: not proven the oldest (the version has more ready tasks than one read counts, or the running set was read across calls): it authorizes no retirement; use `durabo export --live` and `python -m durabo replay`');
     }
     if (!inv.complete) ctx.out(`(the first ${PAGES} pages; more remain: --queue narrows it)`);
     return EXIT.ok;
@@ -220,7 +220,7 @@ export const versions: CommandSpec<Ctx> = {
 
 const ADMIN_FLAGS: readonly FlagSpec[] = [
   { name: 'reason', type: 'string', value: '<text>', help: 'why, for the audit log (1 to 1,000 bytes)' },
-  { name: 'on-behalf-of', type: 'string', value: '<who>', help: 'who asked, for the audit log (default: RIPRESA_ON_BEHALF_OF, else the OS user)' },
+  { name: 'on-behalf-of', type: 'string', value: '<who>', help: 'who asked, for the audit log (default: DURABO_ON_BEHALF_OF, else the OS user)' },
 ];
 
 const KEY_ARGS = [
@@ -244,15 +244,15 @@ export const versionsDrain: CommandSpec<Ctx> = {
   flags: ADMIN_FLAGS,
   details: [
     'Needs the administrator role. Enqueues, spawns, schedule occurrences and continue_as_new into the version raise',
-    'RP004 (the SDKs\' VersionDrained); claims go on. `ripresa versions status` says when it is empty; `versions undrain`',
+    'RP004 (the SDKs\' VersionDrained); claims go on. `durabo versions status` says when it is empty; `versions undrain`',
     'undoes it. Exit 0 draining (or already draining).',
   ].join('\n'),
   async run(ctx) {
     const [q, t, v] = key(ctx);
     const db = await ctx.db();
-    const { status } = await db.one<{ status: string }>('select ripresa_v1.drain_version($1, $2, $3, $4::jsonb) as status', [q, t, v, JSON.stringify(ctx.adminOptions())]);
+    const { status } = await db.one<{ status: string }>('select durabo_v1.drain_version($1, $2, $3, $4::jsonb) as status', [q, t, v, JSON.stringify(ctx.adminOptions())]);
     if (ctx.json) ctx.emit({ queue: q, task: t, version: v, status });
-    else ctx.out(`${describeKey(q, t, v)}: ${status === 'draining' ? 'draining' : 'already draining'}: new tasks of it are refused; \`ripresa versions status ${q} ${t} ${v} --wait\` says when it is empty`);
+    else ctx.out(`${describeKey(q, t, v)}: ${status === 'draining' ? 'draining' : 'already draining'}: new tasks of it are refused; \`durabo versions status ${q} ${t} ${v} --wait\` says when it is empty`);
     return EXIT.ok;
   },
 };
@@ -266,7 +266,7 @@ export const versionsUndrain: CommandSpec<Ctx> = {
   async run(ctx) {
     const [q, t, v] = key(ctx);
     const db = await ctx.db();
-    const { status } = await db.one<{ status: string }>('select ripresa_v1.undrain_version($1, $2, $3, $4::jsonb) as status', [q, t, v, JSON.stringify(ctx.adminOptions())]);
+    const { status } = await db.one<{ status: string }>('select durabo_v1.undrain_version($1, $2, $3, $4::jsonb) as status', [q, t, v, JSON.stringify(ctx.adminOptions())]);
     if (ctx.json) ctx.emit({ queue: q, task: t, version: v, status });
     else ctx.out(`${describeKey(q, t, v)}: ${status === 'undrained' ? 'undrained: new tasks of it are accepted again' : 'not draining: nothing to undo'}`);
     return status === 'undrained' ? EXIT.ok : EXIT.refused;
@@ -286,7 +286,7 @@ interface DrainStatus {
 /** drain_status, its own READ COMMITTED transaction; Db.query calls it again at once on 40001. */
 async function drainStatus(ctx: Ctx, q: string, t: string, v: number): Promise<DrainStatus> {
   const db = await ctx.db();
-  return (await db.one<{ s: DrainStatus }>('select ripresa_v1.drain_status($1, $2, $3) as s', [q, t, v])).s;
+  return (await db.one<{ s: DrainStatus }>('select durabo_v1.drain_status($1, $2, $3) as s', [q, t, v])).s;
 }
 
 function statusLines(q: string, t: string, v: number, s: DrainStatus): string[] {
@@ -333,7 +333,7 @@ export const versionsStatus: CommandSpec<Ctx> = {
     let s = await drainStatus(ctx, q, t, v);
     if (s.state === 'not_draining') {
       if (ctx.json) ctx.emit({ queue: q, task: t, version: v, status: s });
-      throw new CliError('not_found', `${describeKey(q, t, v)} isn't draining`, `\`ripresa versions drain ${q} ${t} ${v}\` drains it; \`ripresa versions\` shows each version's drain`);
+      throw new CliError('not_found', `${describeKey(q, t, v)} isn't draining`, `\`durabo versions drain ${q} ${t} ${v}\` drains it; \`durabo versions\` shows each version's drain`);
     }
     if (!wait) {
       if (ctx.json) ctx.emit({ queue: q, task: t, version: v, status: s });
@@ -353,14 +353,14 @@ export const versionsStatus: CommandSpec<Ctx> = {
     while (s.state !== 'empty') {
       if (timeout > 0 && Date.now() - started >= timeout) {
         if (ctx.json) ctx.emit({ queue: q, task: t, version: v, status: s, changes, timed_out: true });
-        throw new CliError('refused', `${describeKey(q, t, v)} is still ${s.state} after ${duration(timeout)}`, 'run it again, or look at what it waits for (`ripresa versions status` without --wait)');
+        throw new CliError('refused', `${describeKey(q, t, v)} is still ${s.state} after ${duration(timeout)}`, 'run it again, or look at what it waits for (`durabo versions status` without --wait)');
       }
       await new Promise((resolve) => setTimeout(resolve, interval));
       const before = s;
       s = await drainStatus(ctx, q, t, v);
       if (s.state === 'not_draining') {
         if (ctx.json) ctx.emit({ queue: q, task: t, version: v, status: s, changes });
-        throw new CliError('refused', `${describeKey(q, t, v)} was undrained while waiting`, `\`ripresa versions drain ${q} ${t} ${v}\` drains it again`);
+        throw new CliError('refused', `${describeKey(q, t, v)} was undrained while waiting`, `\`durabo versions drain ${q} ${t} ${v}\` drains it again`);
       }
       if (s.generation !== before.generation) say(`the drain was undone and done again: generation ${before.generation ?? '-'} became ${s.generation ?? '-'}, and its wait starts over`);
       else if (s.state !== before.state || JSON.stringify(s.waiting_for) !== JSON.stringify(before.waiting_for)) say(undefined);

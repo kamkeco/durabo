@@ -25,13 +25,13 @@ interface Report {
 }
 
 const SDK_CONNECTIONS = [
-  'pool:ripresa-client', // the async producer pool
-  'pool:ripresa-client-sync', // the sync facade's
-  'pool:ripresa-worker', // claims, ticks, checkpoints and transitions
-  'pool:ripresa-transactions', // transactional steps and their probes, async handlers
-  'pool:ripresa-transactions-sync', // and sync ones
-  'ripresa._lease', // the renewal connection
-  'ripresa._migrate', // the migration client's session
+  'pool:durabo-client', // the async producer pool
+  'pool:durabo-client-sync', // the sync facade's
+  'pool:durabo-worker', // claims, ticks, checkpoints and transitions
+  'pool:durabo-transactions', // transactional steps and their probes, async handlers
+  'pool:durabo-transactions-sync', // and sync ones
+  'durabo._lease', // the renewal connection
+  'durabo._migrate', // the migration client's session
 ];
 
 test.describe('python sdk: its own engine connections run at READ COMMITTED', () => {
@@ -45,7 +45,7 @@ test.describe('python sdk: its own engine connections run at READ COMMITTED', ()
       expect(report.migrate).toBe('ok');
       const wheres = new Set(report.connections.map((c) => c.where));
       for (const kind of SDK_CONNECTIONS) expect([...wheres], kind).toContain(kind);
-      expect(report.connections.map((c) => c.app)).toContain('ripresa-listener');
+      expect(report.connections.map((c) => c.app)).toContain('durabo-listener');
       for (const seen of report.connections) expect(seen, `${seen.where} (${seen.app})`).toMatchObject({ level: 'read committed' });
       expect(report.states).toEqual(['succeeded', 'succeeded', 'succeeded', 'succeeded']);
       // A step states its level in its BEGIN; on the application's connection, the setting the SDK

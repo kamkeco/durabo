@@ -7,7 +7,7 @@
 
 import pg from 'pg';
 
-import { connect, type EnqueueOptions, RipresaError, TaskBoundError, ValueProfileError } from '../../../sdk/typescript/src/index.ts';
+import { connect, type EnqueueOptions, DuraboError, TaskBoundError, ValueProfileError } from '../../../sdk/typescript/src/index.ts';
 import { add, app, closeFx, hold } from './tasks.ts';
 
 const command = process.argv[2];
@@ -22,7 +22,7 @@ async function inTransaction(end: 'rollback' | 'commit'): Promise<void> {
   await client.connect();
   await client.query('begin');
   const ref = await add.enqueue({ a: 1, b: 2 }, { client });
-  const inside = (await client.query<{ state: string }>('select state from ripresa_v1.task($1)', [ref.taskId])).rows[0]?.state;
+  const inside = (await client.query<{ state: string }>('select state from durabo_v1.task($1)', [ref.taskId])).rows[0]?.state;
   const outside = await app.info(ref.taskId); // another connection can't see it yet
   await client.query(end);
   await client.end();
@@ -106,7 +106,7 @@ async function shapes(): Promise<void> {
   for (const [name, payload, options] of cases) {
     try {
       const ref = await add.enqueue(payload as { a: number; b: number }, options);
-      const row = (await app.pool.query('select payload, headers, ripresa.iso(run_at) as run_at from ripresa_test.tasks where id = $1', [ref.taskId])).rows[0] as {
+      const row = (await app.pool.query('select payload, headers, durabo.iso(run_at) as run_at from durabo_test.tasks where id = $1', [ref.taskId])).rows[0] as {
         payload: unknown;
         headers: unknown;
         run_at: string;
@@ -120,7 +120,7 @@ async function shapes(): Promise<void> {
 }
 
 /**
- * Each SQLSTATE the engine documents, raised once by a trigger on ripresa.tasks, against an enqueue
+ * Each SQLSTATE the engine documents, raised once by a trigger on durabo.tasks, against an enqueue
  * on the SDK's pool and on a caller's client in a transaction: what was thrown, and how many times
  * the insert ran.
  */
@@ -137,8 +137,8 @@ async function sqlstates(): Promise<void> {
           return new;
         end $$`);
       await admin.query('alter sequence public.rp_injected restart with 1');
-      await admin.query('drop trigger if exists rp_inject on ripresa.tasks');
-      await admin.query('create trigger rp_inject before insert on ripresa.tasks for each row execute function public.rp_inject()');
+      await admin.query('drop trigger if exists rp_inject on durabo.tasks');
+      await admin.query('create trigger rp_inject before insert on durabo.tasks for each row execute function public.rp_inject()');
       let outcome: Record<string, unknown>;
       const client = new pg.Client(app.url);
       await client.connect();
@@ -161,7 +161,7 @@ async function sqlstates(): Promise<void> {
       results.push({ code, via, ...outcome, calls: Number(calls) });
     }
   }
-  await admin.query('drop trigger rp_inject on ripresa.tasks');
+  await admin.query('drop trigger rp_inject on durabo.tasks');
   await admin.end();
   out(results);
 }
@@ -178,7 +178,7 @@ async function many(): Promise<void> {
   } catch (err) {
     rejected = failure(err);
   }
-  out({ refs: refs.map((r) => ({ taskId: r.taskId, created: r.created })), rejected, tasks: Number((await app.pool.query('select count(*) from ripresa_test.tasks')).rows[0]?.count) });
+  out({ refs: refs.map((r) => ({ taskId: r.taskId, created: r.created })), rejected, tasks: Number((await app.pool.query('select count(*) from durabo_test.tasks')).rows[0]?.count) });
 }
 
 async function results(): Promise<void> {
@@ -198,7 +198,7 @@ async function migrate(): Promise<void> {
     out({ installed: await app.migrate() });
   } catch (err) {
     const sqlstate = err instanceof ValueProfileError ? err.sqlstate : undefined;
-    out({ error: failure(err), ripresa: err instanceof RipresaError, ...(sqlstate === undefined ? {} : { sqlstate }) });
+    out({ error: failure(err), durabo: err instanceof DuraboError, ...(sqlstate === undefined ? {} : { sqlstate }) });
   }
 }
 
@@ -210,7 +210,7 @@ async function quoted(): Promise<void> {
   const admin = new pg.Client(app.url);
   await admin.connect();
   await admin.query("create function public.rp_decode() returns trigger language plpgsql as $$ begin perform (new.payload->>'a')::uuid; return new; end $$");
-  await admin.query('create trigger rp_decode before insert on ripresa.tasks for each row execute function public.rp_decode()');
+  await admin.query('create trigger rp_decode before insert on durabo.tasks for each row execute function public.rp_decode()');
   const client = new pg.Client(app.url);
   await client.connect();
   try {
@@ -223,7 +223,7 @@ async function quoted(): Promise<void> {
   } finally {
     await client.query('rollback');
     await client.end();
-    await admin.query('drop trigger rp_decode on ripresa.tasks');
+    await admin.query('drop trigger rp_decode on durabo.tasks');
     await admin.query('drop function public.rp_decode()');
     await admin.end();
   }
@@ -369,7 +369,7 @@ async function schedulesFull(): Promise<void> {
   const client = new pg.Client(app.url);
   await client.connect();
   const count = async (names: string[]): Promise<number> =>
-    (await client.query<{ n: number }>('select count(*)::int as n from ripresa.schedules where name = any($1)', [names])).rows[0]?.n ?? -1;
+    (await client.query<{ n: number }>('select count(*)::int as n from durabo.schedules where name = any($1)', [names])).rows[0]?.n ?? -1;
   await client.query('begin');
   r.putInTx = await app.putSchedule('rolled_back', cron, { client });
   r.reconcileInTx = await app.reconcileSchedules('tx_owner', { tx_a: every }, { client });

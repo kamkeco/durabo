@@ -1,6 +1,6 @@
 // The audit of schedule changes names what changed, never a value: a definition holds the
 // payload and the headers, and a quarantine's message can quote values. Canaries planted in each
-// must never reach ripresa.audit, across create, update, reconcile, quarantine, pause, resume and
+// must never reach durabo.audit, across create, update, reconcile, quarantine, pause, resume and
 // delete.
 
 import { expect, test } from '../../fixtures/index.ts';
@@ -27,11 +27,11 @@ test.describe('the audit of schedule changes', () => {
     // A quarantine whose message quotes a value, then a resume.
     await s.e.query(`create function public.leak() returns trigger language plpgsql as $$
       begin raise exception 'cannot enqueue %', '${ERROR}'; end $$`);
-    await s.e.query("create trigger leak before insert on ripresa.tasks for each row when (new.headers ->> 'ripresa-schedule' = 'canary') execute function public.leak()");
+    await s.e.query("create trigger leak before insert on durabo.tasks for each row when (new.headers ->> 'durabo-schedule' = 'canary') execute function public.leak()");
     await s.advance(1000);
     expect((await s.tick()).report).toMatchObject({ quarantined: 1 });
     expect((await s.get('canary')).error).toMatchObject({ message: expect.stringContaining(ERROR) });
-    await s.e.query('drop trigger leak on ripresa.tasks');
+    await s.e.query('drop trigger leak on durabo.tasks');
     expect(await s.resume('canary', { reason: 'fixed' })).toBe('resumed');
     expect(await s.pause('canary', { reason: 'maintenance', on_behalf_of: 'ops' })).toBe('paused');
     expect(await s.resume('canary')).toBe('resumed');
@@ -39,7 +39,7 @@ test.describe('the audit of schedule changes', () => {
     expect(await s.remove('canary')).toBe('deleted');
 
     const audit = await s.e.query<{ action: string; details: Record<string, unknown> }>(
-      "select action, details from ripresa.audit where details ? 'schedule' order by seq",
+      "select action, details from durabo.audit where details ? 'schedule' order by seq",
     );
     expect(audit.filter((a) => /CANARY/.test(JSON.stringify(a)))).toEqual([]);
     // Rows of one virtual instant have no order between them: compare as a set.

@@ -161,16 +161,16 @@ export interface CheckOptions {
 }
 
 /**
- * `sql` with every `ripresa.<name>` that has a `ripresa_test.<name>` view (in `views`) read through
- * it: ripresa.tasks and the history members (E17's history layout), so a check sees finished tasks
- * and their history in ripresa.finished, the overflow table and the twins as well as the live rows.
+ * `sql` with every `durabo.<name>` that has a `durabo_test.<name>` view (in `views`) read through
+ * it: durabo.tasks and the history members (E17's history layout), so a check sees finished tasks
+ * and their history in durabo.finished, the overflow table and the twins as well as the live rows.
  * The views are the test install's (e2e/fixtures/db.ts, TEST_VIEWS); with none, `sql` unchanged.
  */
-/** The ripresa_test views the database has (none on an engine without ripresa.finished). */
+/** The durabo_test views the database has (none on an engine without durabo.finished). */
 export async function testViews(client: pg.ClientBase | pg.Pool): Promise<string[]> {
   const { rows } = await client.query<{ relname: string }>(
     `select c.relname from pg_catalog.pg_class as c join pg_catalog.pg_namespace as n on n.oid = c.relnamespace
-      where n.nspname = 'ripresa_test' and c.relkind = 'v'`,
+      where n.nspname = 'durabo_test' and c.relkind = 'v'`,
   );
   return rows.map((row) => row.relname);
 }
@@ -178,8 +178,8 @@ export async function testViews(client: pg.ClientBase | pg.Pool): Promise<string
 export function overBothPlaces(sql: string, views: readonly string[]): string {
   if (views.length === 0) return sql;
   const names = new Set(views);
-  return sql.replace(/(?<![\w.$])ripresa\.([a-z_][a-z0-9_]*)\b/g, (whole, name: string) =>
-    names.has(name) ? `ripresa_test.${name}` : whole);
+  return sql.replace(/(?<![\w.$])durabo\.([a-z_][a-z0-9_]*)\b/g, (whole, name: string) =>
+    names.has(name) ? `durabo_test.${name}` : whole);
 }
 
 /** Evaluates `invariants` against the database at `url`, on one snapshot. */
@@ -236,9 +236,9 @@ export async function checkInvariants(
     };
     await arm(deadline()?.ms);
           const at = (await client.query<{ at: Date }>('select statement_timestamp() as at')).rows[0]?.at ?? new Date();
-      // E17's history layout: a finished task and its history live in ripresa.finished and the
-      // members' twins, so every query reads ripresa.tasks and each history member through its
-      // ripresa_test view (both places), where the test install has them.
+      // E17's history layout: a finished task and its history live in durabo.finished and the
+      // members' twins, so every query reads durabo.tasks and each history member through its
+      // durabo_test view (both places), where the test install has them.
       const views = await testViews(client);
     // Why the invariants left aren't checked, once a query waited on a lock or the budget ran out.
     let halted: string | undefined;
@@ -607,7 +607,7 @@ export class InvariantChecks implements EvidenceSource {
    * fixture's teardown; by default now), a query the server runs past it anyway is stopped from a
    * control connection HARD_END_MARGIN_MS later, and an invariant it couldn't check fails it. Throws
    * InvariantViolation, naming each failing invariant, its queries and their rows, unless all
-   * hold. With RIPRESA_E2E_CATALOG_LOG set to a file, appends a JSON line with the check's time to it.
+   * hold. With DURABO_E2E_CATALOG_LOG set to a file, appends a JSON line with the check's time to it.
    */
   async verifyCatalog(since = Date.now()): Promise<InvariantReport | undefined> {
     const invariants = this.atTeardown;
@@ -621,7 +621,7 @@ export class InvariantChecks implements EvidenceSource {
       // A connection the client-side deadline stopped may be gone: the pool drops it.
       client.release(report?.stopped === undefined ? undefined : new Error(`the teardown check's query was ${report.stopped}`));
     }
-    const log = process.env['RIPRESA_E2E_CATALOG_LOG'];
+    const log = process.env['DURABO_E2E_CATALOG_LOG'];
     if (log !== undefined && log !== '') {
       const ms = Math.round(performance.now() - started);
       // `at`, when the check ended, finds its test in the run's report (each attempt's start and duration).

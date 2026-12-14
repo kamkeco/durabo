@@ -54,8 +54,8 @@ from mkdocs.structure.files import File, Files
 from mkdocs.structure.pages import Page
 
 SITE = Path(__file__).resolve().parent.parent
-# RIPRESA_REPO: the repository, for a copy of the site built elsewhere (the docs tests do).
-REPO = Path(os.environ.get("RIPRESA_REPO") or SITE.parent).resolve()
+# DURABO_REPO: the repository, for a copy of the site built elsewhere (the docs tests do).
+REPO = Path(os.environ.get("DURABO_REPO") or SITE.parent).resolve()
 DOCS = "site/docs"
 
 # The trees whose files the site may publish under source/: the code, the tests, the models and the

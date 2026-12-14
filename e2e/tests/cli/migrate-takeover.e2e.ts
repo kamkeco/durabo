@@ -28,11 +28,11 @@ async function holder(url: string, application: string, role?: string): Promise<
   await client.connect();
   if (role !== undefined) await client.query("select set_config('role', $1, false)", [role]);
   const row = (await client.query<{ pid: number; start: string }>('select pid, backend_start::text as start from pg_stat_activity where pid = pg_backend_pid()')).rows[0]!;
-  expect((await client.query('select status from ripresa.migrate_lock()')).rows).toEqual([{ status: 'acquired' }]);
+  expect((await client.query('select status from durabo.migrate_lock()')).rows).toEqual([{ status: 'acquired' }]);
   return { client, ...row };
 }
 
-const seq = async (db: TestDb): Promise<string> => (await db.query<{ seq: string }>('select coalesce(max(seq), 0)::text as seq from ripresa.audit'))[0]!.seq;
+const seq = async (db: TestDb): Promise<string> => (await db.query<{ seq: string }>('select coalesce(max(seq), 0)::text as seq from durabo.audit'))[0]!.seq;
 
 /** The audit rows after `after`, each holder's backend_start compared with `start` in SQL. */
 async function rowsAfter(query: (text: string, values: unknown[]) => Promise<unknown[]>, after: string, start: string): Promise<unknown[]> {
@@ -40,7 +40,7 @@ async function rowsAfter(query: (text: string, values: unknown[]) => Promise<unk
     `select action, actor, details - 'backend_start' - 'caller_pid' - 'caller_backend_start' - 'xact' as details,
             (details ->> 'backend_start')::timestamptz = $2::timestamptz as same_start,
             (details ->> 'caller_pid')::int <> (details ->> 'pid')::int as other_caller, details ? 'xact' as xact
-       from ripresa.audit where seq > $1 order by seq`,
+       from durabo.audit where seq > $1 order by seq`,
     [after, start],
   );
 }
@@ -81,7 +81,7 @@ test('D2b-1: a dry run refuses --takeover before connecting (exit 2): the holder
     const nowhere = await cli(procs, null, ['migrate', '--dry-run', '--takeover'], { url: 'postgresql://nobody@127.0.0.1:1/nothing' });
     expect(nowhere.code).toBe(2);
     expect(await db.query('select 1 as there from pg_stat_activity where pid = $1', [held.pid])).toEqual([{ there: 1 }]);
-    expect(await db.query('select action from ripresa.audit where seq > $1', [before])).toEqual([]);
+    expect(await db.query('select action from durabo.audit where seq > $1', [before])).toEqual([]);
   } finally {
     await held.client.end().catch(() => {});
   }
@@ -92,7 +92,7 @@ test('D2b-1: a takeover through --role names the member login, and the stuck ses
     await scratch.install();
     const admin = await scratch.session();
     const migration = { version: 2, name: 'noop', steps: [FINISH] };
-    const sum = (await admin.query<{ sum: string }>('select ripresa.migration_checksum($1::jsonb) as sum', [JSON.stringify(migration)])).rows[0]!.sum;
+    const sum = (await admin.query<{ sum: string }>('select durabo.migration_checksum($1::jsonb) as sum', [JSON.stringify(migration)])).rows[0]!.sum;
     const bundle = releaseBundle();
     bundle.migrations.push({ ...migration, checksum: sum });
     const file = bundleFile(bundle);
@@ -101,8 +101,8 @@ test('D2b-1: a takeover through --role names the member login, and the stuck ses
         await admin.query(`grant "${scratch.owner}" to "${member!.name}"`);
         const held = await holder(member!.url, 'fd2d-member-stuck', scratch.owner);
         try {
-          const before = (await admin.query<{ seq: string }>('select coalesce(max(seq), 0)::text as seq from ripresa.audit')).rows[0]!.seq;
-          const run = await cli(procs, null, ['migrate', '--role', scratch.owner, '--takeover'], { url: member!.url, env: { RIPRESA_BUNDLE: file.path } });
+          const before = (await admin.query<{ seq: string }>('select coalesce(max(seq), 0)::text as seq from durabo.audit')).rows[0]!.seq;
+          const run = await cli(procs, null, ['migrate', '--role', scratch.owner, '--takeover'], { url: member!.url, env: { DURABO_BUNDLE: file.path } });
           expect({ code: run.code, stderr: run.stderr }).toEqual({ code: 0, stderr: '' });
           expect(run.stdout).toContain(`\ntaking the migration lock over from session ${held.pid}: audited (migrate_takeover) before it is ended\n`);
           expect(run.stdout).toContain(`\nending session ${held.pid} of this login role, which holds the migration lock with its role set to the owner\n`);
@@ -120,7 +120,7 @@ test('D2b-1: a takeover through --role names the member login, and the stuck ses
             xact: true,
           });
           // Then the migration's own rows, every one the member's.
-          expect((await admin.query<{ actor: string }>('select distinct actor from ripresa.audit where seq > $1', [before])).rows).toEqual([{ actor: member!.name }]);
+          expect((await admin.query<{ actor: string }>('select distinct actor from durabo.audit where seq > $1', [before])).rows).toEqual([{ actor: member!.name }]);
         } finally {
           await held.client.end().catch(() => {});
         }
@@ -133,7 +133,7 @@ test('D2b-1: a takeover through --role names the member login, and the stuck ses
 
 /** migrate_lock(true) on `s`: status and pid. */
 async function lock(s: pg.Client): Promise<{ status: string; pid: number | null }> {
-  return (await s.query<{ status: string; pid: number | null }>('select status, pid from ripresa.migrate_lock(true)')).rows[0]!;
+  return (await s.query<{ status: string; pid: number | null }>('select status, pid from durabo.migrate_lock(true)')).rows[0]!;
 }
 
 async function alive(db: TestDb, pid: number): Promise<boolean> {
@@ -144,10 +144,10 @@ test('D2b-1: migrate_lock(true) signals only a holder a committed takeover row o
   const held = await holder(db.directUrl, 'fd2d-engine-held');
   const s = await db.session();
   try {
-    const count = async (): Promise<number> => (await db.query<{ n: number }>("select count(*)::int as n from ripresa.audit where action = 'migrate_takeover'"))[0]!.n;
+    const count = async (): Promise<number> => (await db.query<{ n: number }>("select count(*)::int as n from durabo.audit where action = 'migrate_takeover'"))[0]!.n;
     // A row naming the holder's pid with another backend_start (a pid another session reused) counts for nothing.
     expect(await lock(s)).toEqual({ status: 'takeover', pid: held.pid });
-    await db.query(`update ripresa.audit set details = details || '{"backend_start":"2000-01-01T00:00:00Z"}'
+    await db.query(`update durabo.audit set details = details || '{"backend_start":"2000-01-01T00:00:00Z"}'
                      where action = 'migrate_takeover'`);
     expect(await count()).toBe(1);
     // In one transaction: the first call writes the row and signals nothing; a second sees it in progress and signals nothing either.
@@ -161,7 +161,7 @@ test('D2b-1: migrate_lock(true) signals only a holder a committed takeover row o
     expect({ alive: await alive(db, held.pid), rows: await count() }).toEqual({ alive: true, rows: 2 });
     expect(await lock(s)).toEqual({ status: 'taken over', pid: held.pid });
     expect({ alive: await alive(db, held.pid), rows: await count() }).toEqual({ alive: false, rows: 2 });
-    expect((await s.query('select ripresa.migrate_unlock() as u')).rows).toEqual([{ u: 'released' }]);
+    expect((await s.query('select durabo.migrate_unlock() as u')).rows).toEqual([{ u: 'released' }]);
   } finally {
     await held.client.end().catch(() => {});
   }
@@ -171,11 +171,11 @@ test('D2b-1: migrate_lock(true) signals only a holder a committed takeover row o
 async function duringLookup(db: TestDb, caller: pg.Client, change: (blocker: pg.Client) => Promise<void>) {
   const blocker = await db.session();
   const { pid } = (await caller.query<{ pid: number }>('select pg_backend_pid() as pid')).rows[0]!;
-  await blocker.query('begin; lock table ripresa.audit in access exclusive mode');
+  await blocker.query('begin; lock table durabo.audit in access exclusive mode');
   const pending = lock(caller);
   try {
     await waitUntil(async () => (await db.query(
-      "select 1 from pg_locks where pid = $1 and relation = 'ripresa.audit'::regclass and not granted", [pid],
+      "select 1 from pg_locks where pid = $1 and relation = 'durabo.audit'::regclass and not granted", [pid],
     )).length > 0 || undefined, 'migrate_lock never waited on the audit table');
     await change(blocker);
   } finally {
@@ -193,19 +193,19 @@ for (const changedHands of [false, true]) {
       const replacement = await db.session();
       const { pid } = (await replacement.query<{ pid: number }>('select pg_backend_pid() as pid')).rows[0]!;
       const answer = await duringLookup(db, caller, async () => {
-        await held.client.query('select ripresa.migrate_unlock()');
+        await held.client.query('select durabo.migrate_unlock()');
         if (changedHands) {
           // Still the same session, still holding an advisory key, but the wrong one.
-          await held.client.query('select pg_advisory_lock(ripresa.lock_space(), 71)');
-          await replacement.query('select pg_advisory_lock(ripresa.lock_space(), 70)');
+          await held.client.query('select pg_advisory_lock(durabo.lock_space(), 71)');
+          await replacement.query('select pg_advisory_lock(durabo.lock_space(), 70)');
         }
       });
       expect({ answer, alive: await alive(db, held.pid) }).toEqual({
         answer: changedHands ? { status: 'takeover', pid } : { status: 'acquired', pid: null }, alive: true,
       });
       if (!changedHands) {
-        await caller.query('select ripresa.migrate_unlock()');
-        expect((await held.client.query('select status from ripresa.migrate_lock()')).rows).toEqual([{ status: 'acquired' }]);
+        await caller.query('select durabo.migrate_unlock()');
+        expect((await held.client.query('select status from durabo.migrate_lock()')).rows).toEqual([{ status: 'acquired' }]);
       }
     } finally {
       await held.client.end().catch(() => {});
@@ -218,18 +218,18 @@ test('FD2e: a takeover intent ages past 60 seconds while the second call waits f
   const caller = await db.session();
   try {
     // Age the first intent on the test clock, then let database time cross the boundary under lock.
-    await caller.query("select set_config('ripresa.fake_now', (clock_timestamp() - interval '58 seconds')::text, false)");
+    await caller.query("select set_config('durabo.fake_now', (clock_timestamp() - interval '58 seconds')::text, false)");
     expect(await lock(caller)).toEqual({ status: 'takeover', pid: held.pid });
-    await caller.query('reset ripresa.fake_now');
+    await caller.query('reset durabo.fake_now');
     const answer = await duringLookup(db, caller, async (blocker) => {
       const { rows } = await blocker.query(`
         select a.at + interval '60 seconds' > s.query_start as fresh_at_start,
-               pg_sleep_until(a.at + interval '60 seconds') from ripresa.audit a, pg_stat_activity s
+               pg_sleep_until(a.at + interval '60 seconds') from durabo.audit a, pg_stat_activity s
          where a.action = 'migrate_takeover' and s.pid = (a.details ->> 'caller_pid')::int`);
       expect(rows[0].fresh_at_start).toBe(true);
     });
     expect({ answer, alive: await alive(db, held.pid) }).toEqual({ answer: { status: 'takeover', pid: held.pid }, alive: true });
-    expect(await db.query("select seq from ripresa.audit where action = 'migrate_takeover'")).toHaveLength(2);
+    expect(await db.query("select seq from durabo.audit where action = 'migrate_takeover'")).toHaveLength(2);
     expect(await lock(caller)).toEqual({ status: 'taken over', pid: held.pid });
   } finally {
     await held.client.end().catch(() => {});
@@ -241,11 +241,11 @@ test('FD2e: a matching login and reused caller PID cannot authorize another back
   const caller = await db.session();
   try {
     expect(await lock(caller)).toEqual({ status: 'takeover', pid: held.pid });
-    await db.query(`update ripresa.audit set details = details || '{"caller_backend_start":"2000-01-01T00:00:00Z"}'
+    await db.query(`update durabo.audit set details = details || '{"caller_backend_start":"2000-01-01T00:00:00Z"}'
                      where action = 'migrate_takeover'`);
     expect(await lock(caller)).toEqual({ status: 'takeover', pid: held.pid });
     expect(await db.query(`select (details ->> 'caller_backend_start')::timestamptz = s.backend_start as matches
-      from ripresa.audit a join pg_stat_activity s on s.pid = (a.details ->> 'caller_pid')::int
+      from durabo.audit a join pg_stat_activity s on s.pid = (a.details ->> 'caller_pid')::int
       where action = 'migrate_takeover' order by seq`)).toEqual([{ matches: false }, { matches: true }]);
     expect(await alive(db, held.pid)).toBe(true);
   } finally {
@@ -261,12 +261,12 @@ for (const client of ['CLI', 'Python', 'reference']) {
       // Delay only the reply to the client, after the real migrate_lock has decided to hand off.
       const owner = await scratch.session(true);
       await owner.query(`
-        alter function ripresa.migrate_lock(boolean) rename to real_migrate_lock;
-        create function ripresa.migrate_lock(p_takeover boolean default false)
+        alter function durabo.migrate_lock(boolean) rename to real_migrate_lock;
+        create function durabo.migrate_lock(p_takeover boolean default false)
         returns table (status text, pid int, holder name, application text, since timestamptz, state text, query text, advice text)
         language plpgsql as $$
         begin
-          select * into status, pid, holder, application, since, state, query, advice from ripresa.real_migrate_lock(p_takeover);
+          select * into status, pid, holder, application, since, state, query, advice from durabo.real_migrate_lock(p_takeover);
           if status = 'held by your login role' then perform pg_advisory_xact_lock(818946); end if;
           return next;
         end $$`);
@@ -279,20 +279,20 @@ for (const client of ['CLI', 'Python', 'reference']) {
           const run = client === 'CLI'
             ? cli(procs, null, ['migrate', '--role', scratch.owner, '--takeover', '--json'], { url })
             : client === 'Python'
-              ? python.run('migrator.py', ['--options', JSON.stringify({ role: scratch.owner, takeover: true })], { env: { RIPRESA_DSN: url } })
+              ? python.run('migrator.py', ['--options', JSON.stringify({ role: scratch.owner, takeover: true })], { env: { DURABO_DSN: url } })
               : migrate({ url, role: scratch.owner, bundle: JSON.stringify(releaseBundle()), takeover: true }).then(() => ({ code: 0, stdout: '' }));
           await waitUntil(async () => (await admin.query(`
             select 1 from pg_locks where locktype = 'advisory' and objid = 818946 and not granted
               and database = (select oid from pg_database where datname = current_database())`)).rowCount || undefined,
           'the client never reached the own-login handoff', { timeoutMs: 20_000 });
-          await held.client.query('select ripresa.migrate_unlock(); select pg_advisory_lock(ripresa.lock_space(), 72)');
+          await held.client.query('select durabo.migrate_unlock(); select pg_advisory_lock(durabo.lock_space(), 72)');
           await admin.query('select pg_advisory_unlock(818946)');
           const result = await run;
           expect(result.code, result.stdout).toBe(0);
           expect((await admin.query('select pid from pg_stat_activity where pid = $1', [held.pid])).rows).toEqual([{ pid: held.pid }]);
           if (client === 'CLI') expect(JSON.parse(result.stdout).result.lock).toEqual({ status: 'acquired', from: null });
           expect((await admin.query(`select details ->> 'caller_backend_start' is not null as recorded
-            from ripresa.audit where action = 'migrate_takeover'`)).rows).toEqual([{ recorded: true }]);
+            from durabo.audit where action = 'migrate_takeover'`)).rows).toEqual([{ recorded: true }]);
         } finally {
           await admin.query('select pg_advisory_unlock_all()');
           await held.client.end().catch(() => {});
@@ -307,15 +307,15 @@ test('FD2e: each key needs its own committed intent, using the test clock when s
   const second = await db.session();
   const caller = await db.session();
   try {
-    await first.client.query('select pg_advisory_unlock(ripresa.lock_space(), 71)');
-    const { pid } = (await second.query<{ pid: number }>('select pg_backend_pid() as pid, pg_advisory_lock(ripresa.lock_space(), 71)')).rows[0]!;
-    await caller.query("set ripresa.fake_now = '2001-02-03T04:05:06Z'");
+    await first.client.query('select pg_advisory_unlock(durabo.lock_space(), 71)');
+    const { pid } = (await second.query<{ pid: number }>('select pg_backend_pid() as pid, pg_advisory_lock(durabo.lock_space(), 71)')).rows[0]!;
+    await caller.query("set durabo.fake_now = '2001-02-03T04:05:06Z'");
     expect(await lock(caller)).toEqual({ status: 'takeover', pid: first.pid });
     expect(await lock(caller)).toEqual({ status: 'takeover', pid });
     expect([await alive(db, first.pid), await alive(db, pid)]).toEqual([false, true]);
     // Even a sparse takeover history uses the three-key C-collation index without sorting.
     await caller.query('begin; set local enable_seqscan = off');
-    const plan = await caller.query(`explain (costs off) select seq from ripresa.audit
+    const plan = await caller.query(`explain (costs off) select seq from durabo.audit
       where action = 'migrate_takeover' and actor collate "C" = session_user::text and details ->> 'caller_pid' = pg_backend_pid()::text
         and details ->> 'pid' = $1 order by seq desc limit 1`, [String(pid)]);
     await caller.query('commit');
@@ -326,11 +326,11 @@ test('FD2e: each key needs its own committed intent, using the test clock when s
     expect(condLine).toContain('actor');
     expect(condLine).toContain("'caller_pid'");
     expect(condLine).toContain("'pid'");
-    await caller.query("set ripresa.fake_now = '2001-02-03T04:06:07Z'");
+    await caller.query("set durabo.fake_now = '2001-02-03T04:06:07Z'");
     expect(await lock(caller)).toEqual({ status: 'takeover', pid });
     expect(await alive(db, pid)).toBe(true);
     expect(await lock(caller)).toEqual({ status: 'taken over', pid });
-    expect((await db.query("select details ->> 'lock' as key from ripresa.audit where action = 'migrate_takeover' order by seq"))
+    expect((await db.query("select details ->> 'lock' as key from durabo.audit where action = 'migrate_takeover' order by seq"))
       .map((r) => r.key)).toEqual(['migration', 'maintenance', 'maintenance']);
   } finally {
     await first.client.end().catch(() => {});

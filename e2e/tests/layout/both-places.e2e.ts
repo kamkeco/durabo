@@ -31,29 +31,29 @@ const HOUR = 3_600_000;
 /** The public reads of a task's history, by name. */
 function publicReads(e: Engine, id: string, waitSeq: number | null, logs: string[]): Record<string, () => Promise<unknown>> {
   const reads: Record<string, () => Promise<unknown>> = {
-    checkpoints: () => e.query('select * from ripresa_v1.checkpoints($1)', [id]),
-    'checkpoints after seq 0, limit 2': () => e.query('select * from ripresa_v1.checkpoints($1, 0, 2)', [id]),
-    replay_outline: () => e.one('select * from ripresa_v1.replay_outline($1)', [id]),
-    stream_read: () => e.query('select * from ripresa_v1.stream_read($1)', [id]),
-    'stream_read after 0': () => e.query('select * from ripresa_v1.stream_read($1, 0, 1)', [id]),
+    checkpoints: () => e.query('select * from durabo_v1.checkpoints($1)', [id]),
+    'checkpoints after seq 0, limit 2': () => e.query('select * from durabo_v1.checkpoints($1, 0, 2)', [id]),
+    replay_outline: () => e.one('select * from durabo_v1.replay_outline($1)', [id]),
+    stream_read: () => e.query('select * from durabo_v1.stream_read($1)', [id]),
+    'stream_read after 0': () => e.query('select * from durabo_v1.stream_read($1, 0, 1)', [id]),
     'task_detail history': async () => {
-      const d = (await e.one<{ d: Record<string, unknown> }>('select ripresa_v1.task_detail($1) as d', [id])).d;
+      const d = (await e.one<{ d: Record<string, unknown> }>('select durabo_v1.task_detail($1) as d', [id])).d;
       return { attempts: d.attempts, checkpoints: d.checkpoints, patches: d.patches };
     },
     'export_page history': async () => {
       const lines = await e.query<{ l: { type: string } }>(
-        `select l from ripresa_v1.export_page(jsonb_build_object('task_ids', jsonb_build_array($1::text), 'which', 'all'), null, 1000) as l`,
+        `select l from durabo_v1.export_page(jsonb_build_object('task_ids', jsonb_build_array($1::text), 'which', 'all'), null, 1000) as l`,
         [id],
       );
       return lines.map((r) => r.l).filter((l) => ['attempt', 'checkpoint', 'wait_result'].includes(l.type));
     },
   };
-  if (waitSeq !== null) reads.wait_results = () => e.query('select * from ripresa_v1.wait_results($1, $2)', [id, waitSeq]);
+  if (waitSeq !== null) reads.wait_results = () => e.query('select * from durabo_v1.wait_results($1, $2)', [id, waitSeq]);
   for (const log of logs) {
-    reads[`log_entries ${log}`] = () => e.query('select * from ripresa_v1.log_entries($1, $2, -1, 1000)', [id, log]);
-    reads[`log_entries ${log} after 250`] = () => e.query('select * from ripresa_v1.log_entries($1, $2, 250, 100)', [id, log]);
-    reads[`log_tail ${log}`] = () => e.query('select * from ripresa_v1.log_tail($1, $2, 50)', [id, log]);
-    reads[`log_head ${log}`] = () => e.one('select ripresa_v1.log_head($1, $2) as h', [id, log]);
+    reads[`log_entries ${log}`] = () => e.query('select * from durabo_v1.log_entries($1, $2, -1, 1000)', [id, log]);
+    reads[`log_entries ${log} after 250`] = () => e.query('select * from durabo_v1.log_entries($1, $2, 250, 100)', [id, log]);
+    reads[`log_tail ${log}`] = () => e.query('select * from durabo_v1.log_tail($1, $2, 50)', [id, log]);
+    reads[`log_head ${log}`] = () => e.one('select durabo_v1.log_head($1, $2) as h', [id, log]);
   }
   return reads;
 }
@@ -92,10 +92,10 @@ const ROWS: Record<string, (e: Engine, dest: Dest) => Promise<Row>> = {
     const id = await e.enqueue('q', 'job', {});
     const l = await e.claimOne('q');
     expect((await append(e, l, 0, 'chat', ['a'])).status).toBe('stored');
-    await e.query(`update ripresa.checkpoints set value = '{"from": -1, "count": 1}' where task_id = $1 and seq = 0`, [id]);
+    await e.query(`update durabo.checkpoints set value = '{"from": -1, "count": 1}' where task_id = $1 and seq = 0`, [id]);
     const repeat = () => append(e, l, 0, 'chat', ['a']);
     expect((await repeat()).status).toBe('quarantined');
-    await e.query(`update ripresa.checkpoints set value = '{"from": 0, "count": 1}' where task_id = $1 and seq = 0`, [id]);
+    await e.query(`update durabo.checkpoints set value = '{"from": 0, "count": 1}' where task_id = $1 and seq = 0`, [id]);
     return { id, reads: { 'log_append repeat': repeat, ...publicReads(e, id, null, ['chat']) } };
   },
 
@@ -104,10 +104,10 @@ const ROWS: Record<string, (e: Engine, dest: Dest) => Promise<Row>> = {
     const id = await e.enqueue('q', 'job', {});
     const l = await e.claimOne('q');
     expect((await e.putCheckpoint(l, 0, 'step', 's', { ok: 1 })).status).toBe('stored');
-    await e.query(`update ripresa.checkpoints set value = '{"bad": 1}' where task_id = $1 and seq = 0`, [id]);
+    await e.query(`update durabo.checkpoints set value = '{"bad": 1}' where task_id = $1 and seq = 0`, [id]);
     const repeat = () => e.putCheckpoint(l, 0, 'step', 's', { ok: 1 });
     expect((await repeat()).status).toBe('quarantined');
-    await e.query(`update ripresa.checkpoints set value = '{"ok": 1}' where task_id = $1 and seq = 0`, [id]);
+    await e.query(`update durabo.checkpoints set value = '{"ok": 1}' where task_id = $1 and seq = 0`, [id]);
     return { id, reads: { 'put_checkpoint repeat': repeat, ...publicReads(e, id, null, []) } };
   },
 
@@ -115,11 +115,11 @@ const ROWS: Record<string, (e: Engine, dest: Dest) => Promise<Row>> = {
     const id = await e.enqueue('q', 'job', {});
     const l = await e.claimOne('q');
     expect((await patched(e, l, 0, 'p')).status).toBe('stored');
-    const stored = await e.one<{ value: unknown }>('select value from ripresa.checkpoints where task_id = $1 and seq < 0', [id]);
-    await e.query(`update ripresa.checkpoints set value = '{"seq": "x"}' where task_id = $1 and seq < 0`, [id]);
+    const stored = await e.one<{ value: unknown }>('select value from durabo.checkpoints where task_id = $1 and seq < 0', [id]);
+    await e.query(`update durabo.checkpoints set value = '{"seq": "x"}' where task_id = $1 and seq < 0`, [id]);
     const repeat = () => patched(e, l, 0, 'p');
     expect((await repeat()).status).toBe('quarantined');
-    await e.query('update ripresa.checkpoints set value = $2 where task_id = $1 and seq < 0', [id, JSON.stringify(stored.value)]);
+    await e.query('update durabo.checkpoints set value = $2 where task_id = $1 and seq < 0', [id, JSON.stringify(stored.value)]);
     return { id, reads: { 'patched repeat': repeat, ...publicReads(e, id, null, []) } };
   },
 

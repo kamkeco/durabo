@@ -3,7 +3,7 @@
 // order, counters, outcomes and values. conformance/normalization.md lists the rules.
 //
 // The engine keeps a task's current state, its attempts and its checkpoints, but not the states it
-// went through, so the suite installs a trigger on ripresa.tasks in the test database (in its own
+// went through, so the suite installs a trigger on durabo.tasks in the test database (in its own
 // schema, `conformance`) that logs every state change in the transaction that makes it. Changes one
 // transaction makes are one transition: nobody can see a state a transaction passes through, and an
 // engine may update a row twice where another updates it once.
@@ -39,9 +39,9 @@ export async function installTransitionLog(sql: Sql): Promise<void> {
     create or replace function conformance.log_transition() returns trigger
     language plpgsql as $$
     begin
-      -- E17's history layout: the move of a finished task out of ripresa.tasks and back (resume) is
-      -- no transition; it runs with ripresa.moving naming the task (070_history.sql, history_moving).
-      if split_part(coalesce(current_setting('ripresa.moving', true), ''), '@', 1)
+      -- E17's history layout: the move of a finished task out of durabo.tasks and back (resume) is
+      -- no transition; it runs with durabo.moving naming the task (070_history.sql, history_moving).
+      if split_part(coalesce(current_setting('durabo.moving', true), ''), '@', 1)
          = (case when tg_op = 'DELETE' then old.id else new.id end)::text then
         return null;
       end if;
@@ -57,21 +57,21 @@ export async function installTransitionLog(sql: Sql): Promise<void> {
       end if;
       return null;
     end $$;
-    drop trigger if exists conformance_log on ripresa.tasks;
-    create trigger conformance_log after insert or delete on ripresa.tasks
+    drop trigger if exists conformance_log on durabo.tasks;
+    create trigger conformance_log after insert or delete on durabo.tasks
       for each row execute function conformance.log_transition();
-    drop trigger if exists conformance_log_update on ripresa.tasks;
-    create trigger conformance_log_update after update on ripresa.tasks
+    drop trigger if exists conformance_log_update on durabo.tasks;
+    create trigger conformance_log_update after update on durabo.tasks
       for each row when (old.state is distinct from new.state
                          or old.cancel_requested is distinct from new.cancel_requested)
       execute function conformance.log_transition();
     -- E17 B3: retention deletes a finished task from the finished tables (the row-delete cursor), and
-    -- a resume or a keep-move leaves them with ripresa.moving set, which the function passes over.
-    drop trigger if exists conformance_log_finished on ripresa.finished;
-    create trigger conformance_log_finished after delete on ripresa.finished
+    -- a resume or a keep-move leaves them with durabo.moving set, which the function passes over.
+    drop trigger if exists conformance_log_finished on durabo.finished;
+    create trigger conformance_log_finished after delete on durabo.finished
       for each row execute function conformance.log_transition();
-    drop trigger if exists conformance_log_overflow on ripresa.finished_overflow;
-    create trigger conformance_log_overflow after delete on ripresa.finished_overflow
+    drop trigger if exists conformance_log_overflow on durabo.finished_overflow;
+    create trigger conformance_log_overflow after delete on durabo.finished_overflow
       for each row execute function conformance.log_transition();
 
     -- Every change of an attempt's outcome, for T12: an attempt's outcome is written once.
@@ -87,18 +87,18 @@ export async function installTransitionLog(sql: Sql): Promise<void> {
     language plpgsql as $$
     begin
       -- An attempt moved back with its task (resume, E17) is the same attempt, not a new one.
-      if split_part(coalesce(current_setting('ripresa.moving', true), ''), '@', 1) = new.task_id::text then
+      if split_part(coalesce(current_setting('durabo.moving', true), ''), '@', 1) = new.task_id::text then
         return null;
       end if;
       insert into conformance.attempt_outcomes (task_id, epoch, from_outcome, to_outcome)
       values (new.task_id, new.epoch, case when tg_op = 'UPDATE' then old.outcome end, new.outcome);
       return null;
     end $$;
-    drop trigger if exists conformance_log_attempt on ripresa.attempts;
-    create trigger conformance_log_attempt after insert on ripresa.attempts
+    drop trigger if exists conformance_log_attempt on durabo.attempts;
+    create trigger conformance_log_attempt after insert on durabo.attempts
       for each row execute function conformance.log_attempt();
-    drop trigger if exists conformance_log_attempt_update on ripresa.attempts;
-    create trigger conformance_log_attempt_update after update on ripresa.attempts
+    drop trigger if exists conformance_log_attempt_update on durabo.attempts;
+    create trigger conformance_log_attempt_update after update on durabo.attempts
       for each row when (old.outcome is distinct from new.outcome)
       execute function conformance.log_attempt();
   `);
@@ -139,7 +139,7 @@ export interface Effect {
   name: string;
 }
 
-/** Fields of ripresa.tasks a history keeps, in golden order. Counters the engine adds later join here. */
+/** Fields of durabo.tasks a history keeps, in golden order. Counters the engine adds later join here. */
 const TASK_FIELDS = ['state', 'epoch', 'failures', 'losses', 'cancel_requested', 'payload', 'result', 'error'] as const;
 
 /** One task's normalized history; `null` when the task doesn't exist (never enqueued, or deleted). */
@@ -151,7 +151,7 @@ export async function readHistory(
   // E17's history layout: a finished task and its history are read over both places (the test views).
   const views = await testViews(sql);
   const both = (text: string): string => overBothPlaces(text, views);
-  const task = await sql.query<{ row: string }>(both("select (to_jsonb(t) - 'place')::text as row from ripresa.tasks as t where t.id = $1"), [id]);
+  const task = await sql.query<{ row: string }>(both("select (to_jsonb(t) - 'place')::text as row from durabo.tasks as t where t.id = $1"), [id]);
   const logged = await sql.query<{ from_state: string | null; to_state: string | null; epoch: string; cancel_requested: boolean; xact: string }>(
     'select from_state, to_state, epoch::text, cancel_requested, xact::text from conformance.transitions where task_id = $1 order by n', [id]);
   // One transaction, one transition: from its first state to its last.
@@ -163,21 +163,21 @@ export async function readHistory(
     } else transitions.rows.push({ ...t });
   }
   const attempts = await sql.query<{ epoch: string; outcome: string; error: string | null }>(
-    both('select epoch::text, outcome, error::text from ripresa.attempts where task_id = $1 order by epoch'), [id]);
+    both('select epoch::text, outcome, error::text from durabo.attempts where task_id = $1 order by epoch'), [id]);
   const checkpoints = await sql.query<{ seq: number; kind: string; name: string; value: string; epoch: string; resolver: boolean }>(
-    both("select seq, kind, name, value::text, epoch::text, to_jsonb(c) ->> 'written_by' = 'resolver' as resolver from ripresa.checkpoints as c where task_id = $1 order by seq"), [id]);
+    both("select seq, kind, name, value::text, epoch::text, to_jsonb(c) ->> 'written_by' = 'resolver' as resolver from durabo.checkpoints as c where task_id = $1 order by seq"), [id]);
   // E06: what each resolved child wait recorded, and the messages no receive has taken yet.
   const results = await sql.query<{ seq: number; idx: number; child: string; state: string; result: string | null; error: string | null }>(
-    both(`select seq, idx, child_id::text as child, state, result::text, error::text from ripresa.wait_results where task_id = $1 order by seq, idx`), [id])
+    both(`select seq, idx, child_id::text as child, state, result::text, error::text from durabo.wait_results where task_id = $1 order by seq, idx`), [id])
     .catch(() => ({ rows: [] }));
   const mailbox = await sql.query<{ topic: string; payload: string }>(
-    both('select topic, payload::text from ripresa.messages where task_id = $1 order by position'), [id]).catch(() => ({ rows: [] }));
+    both('select topic, payload::text from durabo.messages where task_id = $1 order by position'), [id]).catch(() => ({ rows: [] }));
   const ledger = await sql.query<{ name: string; epoch: string; value: string | null }>(
     'select name, epoch::text, value::text from conformance.ledger where task_id = $1 order by n', [id]).catch(() => ({ rows: [] }));
   // E22: the task's own budgets (its enqueue's budgets option), where its calls' reservations and
-  // settlements land. Not history: they stay in ripresa.budgets until the task is deleted.
+  // settlements land. Not history: they stay in durabo.budgets until the task is deleted.
   const budgets = await sql.query<{ scope: string; unit: string; budget_limit: string; spent: string; reserved: string; overrun: string }>(
-    'select scope, unit, budget_limit::text, spent::text, reserved::text, overrun::text from ripresa.budgets where owner = $1 order by scope, unit', [id])
+    'select scope, unit, budget_limit::text, spent::text, reserved::text, overrun::text from durabo.budgets where owner = $1 order by scope, unit', [id])
     .catch(() => ({ rows: [] }));
 
   const entries: Array<[string, Json | undefined]> = [];

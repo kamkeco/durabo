@@ -15,7 +15,7 @@ test.describe('python sdk: durable sleep', () => {
     await clock.set('2030-01-01T00:00:00.000Z');
     await clock.followDatabase();
     const admin = await clock.session();
-    const runAt = async () => (await db.one<{ run_at: Date }>('select run_at from ripresa_v1.task($1)', [id])).run_at.toISOString();
+    const runAt = async () => (await db.one<{ run_at: Date }>('select run_at from durabo_v1.task($1)', [id])).run_at.toISOString();
 
     let worker = await python.worker(WORKER);
     const id = await enqueue(db, 'flow', 'nap', { secs: 3600 });
@@ -23,9 +23,9 @@ test.describe('python sdk: durable sleep', () => {
     await expect.poll(() => taskState(db, id)).toBe('scheduled');
     expect(await runAt()).toBe(WAKE);
 
-    await admin.query('select ripresa_v1.cancel($1)', [id]);
+    await admin.query('select durabo_v1.cancel($1)', [id]);
     expect(await taskState(db, id)).toBe('cancelled');
-    await admin.query('select ripresa_v1.resume($1)', [id]);
+    await admin.query('select durabo_v1.resume($1)', [id]);
     // Claimed at once, an hour early: the replay meets the sleep and sleeps again until WAKE.
     await worker.waitForLine(new RegExp(`task ${id}: sleep 'sleep' wakes at 2030-01-01 01:00:00\\+00:00, after this claim`));
     await expect.poll(() => taskState(db, id)).toBe('scheduled');
@@ -45,8 +45,8 @@ test.describe('python sdk: durable sleep', () => {
         async () =>
           (
             await db.query(
-              "select 1 from pg_stat_activity where application_name = 'ripresa-worker' and backend_start >= $1 and query like $2 and state = 'idle'",
-              [since, `%ripresa_v1.${call}(%`],
+              "select 1 from pg_stat_activity where application_name = 'durabo-worker' and backend_start >= $1 and query like $2 and state = 'idle'",
+              [since, `%durabo_v1.${call}(%`],
             )
           )[0],
         `the new worker's ${call}`,

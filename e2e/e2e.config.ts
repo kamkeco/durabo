@@ -1,10 +1,10 @@
 import type { E2EConfig } from 'e2e';
 
-// Ripresa is a library, not an app, so the suite runs on a target with no engine: no browser, no
+// Durabo is a library, not an app, so the suite runs on a target with no engine: no browser, no
 // device, no model calls. Tests drive PostgreSQL and the SDKs through the fixtures in ./fixtures.
 // Web targets for the UI (epic E19) get added here when it exists.
 export default {
-  projectId: 'ripresa',
+  projectId: 'durabo',
   targets: [{ name: 'postgres', platform: 'postgres' }],
   tests: 'tests/**/*.e2e.ts',
   timeout: 300_000,

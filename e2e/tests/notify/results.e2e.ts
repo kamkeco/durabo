@@ -18,7 +18,7 @@ test('a watched task that finishes notifies its result channel once, whatever fi
   const doomed = await e.enqueue('q', 'job', {}, { delay_ms: 60_000, deadlines: { start_ms: 1_000 }, ...WATCHED });
   const channels = new Map<string, string>();
   for (const id of [...ids, doomed]) channels.set(id, await resultChannel(db, id));
-  expect([...channels.values()].every((c) => /^ripresa_result_[0-9a-f]{32}$/.test(c))).toBe(true);
+  expect([...channels.values()].every((c) => /^durabo_result_[0-9a-f]{32}$/.test(c))).toBe(true);
   const listener = await Listener.open(db, channels.values());
   const ch = (id: string | undefined) => channels.get(id ?? '');
 
@@ -60,7 +60,7 @@ test('a watched task that finishes notifies its result channel once, whatever fi
   expect((await e.task(quiet)).state).toBe('succeeded');
   expect(await listener.drain(e.client)).toEqual([]);
   // A bad option is invalid input.
-  const err = await e.query("select * from ripresa_v1.enqueue('q', 'job', '{}', '{\"notify_result\": 1}')").catch((error: Error) => error);
+  const err = await e.query("select * from durabo_v1.enqueue('q', 'job', '{}', '{\"notify_result\": 1}')").catch((error: Error) => error);
   expect(err).toMatchObject({ code: '22023', message: 'options.notify_result: must be true or false' });
 });
 
@@ -69,8 +69,8 @@ test('watch_result: LISTEN, watch, read never misses a completion, in either ord
   const worker = await Engine.open(db);
   const clientPid = await client.pid();
   const workerPid = await worker.pid();
-  const watch = (id: string) => client.one<{ s: string }>('select ripresa_v1.watch_result($1) as s', [id]).then((r) => r.s);
-  const read = async (id: string) => (await client.one<{ state: string }>('select state from ripresa_v1.task($1)', [id])).state;
+  const watch = (id: string) => client.one<{ s: string }>('select durabo_v1.watch_result($1) as s', [id]).then((r) => r.s);
+  const read = async (id: string) => (await client.one<{ state: string }>('select state from durabo_v1.task($1)', [id])).state;
 
   // The completion holds the task row when the client watches: watch_result waits for it and
   // returns the final state, so the client needs no notification (and gets none).
@@ -109,7 +109,7 @@ test('watch_result: LISTEN, watch, read never misses a completion, in either ord
   expect(await watch(third)).toBe('ready');
   expect((await worker.fail(await worker.claimOne('once'))).status).toBe('failed');
   expect(await listener.drain(client.client)).toEqual([{ channel: await resultChannel(db, third), payload: '' }]);
-  expect(await client.one('select ripresa_v1.resume($1) as s', [third])).toEqual({ s: 'resumed' });
+  expect(await client.one('select durabo_v1.resume($1) as s', [third])).toEqual({ s: 'resumed' });
   expect(await worker.complete(await worker.claimOne('once'))).toBe('ok');
   expect(await listener.drain(client.client)).toEqual([{ channel: await resultChannel(db, third), payload: '' }]);
 
@@ -118,9 +118,9 @@ test('watch_result: LISTEN, watch, read never misses a completion, in either ord
   expect(await worker.complete(await worker.claimOne('q'))).toBe('ok');
   expect(await watch(done)).toBe('succeeded');
   // Finished, the task is in the finished tables (E17, L2): read over both places.
-  expect(await client.one('select notify_result from ripresa_test.tasks where id = $1', [done])).toEqual({ notify_result: false });
+  expect(await client.one('select notify_result from durabo_test.tasks where id = $1', [done])).toEqual({ notify_result: false });
   expect(await watch('00000000-0000-7000-8000-000000000000')).toBe('not_found');
-  const err = await client.query('select ripresa_v1.watch_result(null)').catch((error: Error) => error);
+  const err = await client.query('select durabo_v1.watch_result(null)').catch((error: Error) => error);
   expect(err).toMatchObject({ code: '22023', message: 'task_id: must not be null' });
 });
 
@@ -128,14 +128,14 @@ test('a client that LISTENs before it reads never misses a completion', async ({
   const e = await Engine.open(db);
   const worker = await db.session();
   const read = async (id: string) =>
-    (await e.one<{ state: string }>('select state from ripresa_v1.task($1)', [id])).state;
+    (await e.one<{ state: string }>('select state from durabo_v1.task($1)', [id])).state;
 
   // The completion commits while the client is between LISTEN and its read, or after its read:
   // the worker's complete is in flight (uncommitted) when the client subscribes and reads.
   const id = await e.enqueue('q', 'job', {}, WATCHED);
   const lease = await e.claimOne('q');
   await worker.query('begin');
-  await worker.query('select ripresa_v1.complete($1, $2, $3, $4)', [lease.task_id, lease.epoch, lease.lease_token, '{}']);
+  await worker.query('select durabo_v1.complete($1, $2, $3, $4)', [lease.task_id, lease.epoch, lease.lease_token, '{}']);
   const client = await Listener.open(db, [await resultChannel(db, id)]);
   expect(await read(id)).toBe('running');
   await worker.query('commit');

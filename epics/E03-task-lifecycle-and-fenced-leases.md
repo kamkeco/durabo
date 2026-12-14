@@ -44,7 +44,7 @@ The core of the engine, in SQL: tasks, attempts, leases with an epoch, and fence
 
 ## Done when
 
-- [ ] Every transition in the E02 state machine is a `ripresa_v1` function with the specified errors.
+- [ ] Every transition in the E02 state machine is a `durabo_v1` function with the specified errors.
 - [ ] Every lease-owned function does nothing for a stale epoch, including when it races a takeover. Forced-interleaving tests in the style of [`p8_interleavings.py`](../research/pgtask/p8_interleavings.py) pass for each one, the stalled checkpoint case included.
 - [ ] Property-based fuzzing of every public function's inputs finds no accepted value or setting that a claim, a transition or `tick` then fails to process.
 - [ ] At least 95% of lease renewals are HOT updates in the throughput benchmark. Absurd and pgtask both measured 0%.

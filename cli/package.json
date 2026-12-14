@@ -1,15 +1,15 @@
 {
-  "name": "ripresa-cli",
+  "name": "durabo-cli",
   "version": "0.0.1",
-  "description": "The Ripresa command line: install, diagnose, inspect and administer Ripresa on PostgreSQL",
+  "description": "The Durabo command line: install, diagnose, inspect and administer Durabo on PostgreSQL",
   "license": "Apache-2.0",
   "private": true,
   "type": "module",
   "bin": {
-    "ripresa": "dist/ripresa.cjs"
+    "durabo": "dist/durabo.cjs"
   },
   "files": [
-    "dist/ripresa.cjs",
+    "dist/durabo.cjs",
     "LICENSE",
     "NOTICE"
   ],

@@ -35,7 +35,7 @@ export async function signalBackend(url: string, pid: number, signal: BackendSig
     connectionString: url,
     connectionTimeoutMillis: timeoutMs,
     statement_timeout: timeoutMs,
-    application_name: `ripresa-e2e:${signal}`,
+    application_name: `durabo-e2e:${signal}`,
   });
   client.on('error', () => {});
   const fn = signal === 'cancel' ? 'pg_cancel_backend' : 'pg_terminate_backend';

@@ -32,7 +32,7 @@ cd "$(dirname "$0")/.."
 # --git-path follows core.hooksPath when it's set.
 hooks_dir=$(git rev-parse --path-format=absolute --git-path hooks)
 hook=$hooks_dir/commit-msg
-marker='# ripresa-commit-msg-hook'
+marker='# durabo-commit-msg-hook'
 
 ours() { [ -f "$hook" ] && grep -qF "$marker" "$hook"; }
 
@@ -41,13 +41,13 @@ if [ "$mode" = uninstall ]; then
     rm "$hook"
     echo "removed $hook"
   else
-    echo "no Ripresa commit-msg hook in $hooks_dir"
+    echo "no Durabo commit-msg hook in $hooks_dir"
   fi
   exit 0
 fi
 
 if [ -e "$hook" ] && ! ours && [ "$mode" != force ]; then
-  echo "$hook already exists and isn't Ripresa's. Move it away, or replace it with --force." >&2
+  echo "$hook already exists and isn't Durabo's. Move it away, or replace it with --force." >&2
   exit 1
 fi
 
@@ -55,7 +55,7 @@ mkdir -p "$hooks_dir"
 tmp=$(mktemp "$hooks_dir/.commit-msg.XXXXXX")
 cat >"$tmp" <<'HOOK'
 #!/bin/sh
-# ripresa-commit-msg-hook, installed by scripts/install-hooks.sh: run that again to update it.
+# durabo-commit-msg-hook, installed by scripts/install-hooks.sh: run that again to update it.
 # Checks that the commit message follows Conventional Commits and carries a DCO sign-off by the
 # commit's author. Skip it once with git commit --no-verify; CI still checks the sign-off.
 set -eu

@@ -52,7 +52,7 @@ export class Ctx {
   /** A task id argument: a UUID, checked before any round trip. */
   uuid(index: number, what = 'task id'): string {
     const value = this.arg(index);
-    if (!UUID.test(value)) throw usage(`${what} ${JSON.stringify(value)} is not a UUID`, 'task ids look like 01a18a70-6b7b-755c-b7fa-d865bff0a949 (`ripresa tasks list` shows them)');
+    if (!UUID.test(value)) throw usage(`${what} ${JSON.stringify(value)} is not a UUID`, 'task ids look like 01a18a70-6b7b-755c-b7fa-d865bff0a949 (`durabo tasks list` shows them)');
     return value.toLowerCase();
   }
 
@@ -69,7 +69,7 @@ export class Ctx {
     try {
       return decodeCursor(word);
     } catch {
-      throw usage(`--after ${JSON.stringify(word)} is not a cursor from \`ripresa ${command}\``, 'pass the cursor the previous page printed, unchanged');
+      throw usage(`--after ${JSON.stringify(word)} is not a cursor from \`durabo ${command}\``, 'pass the cursor the previous page printed, unchanged');
     }
   }
 
