@@ -60,7 +60,7 @@ impl.Bind(ref.invariant("step_commit")) {
 
 ael.Invariant("migration_audit") {
     title = "Committed migration work names its login"
-    statement = "Audit migrate_install, migrate_adopt, migrate_register, migrate_replace, migrate_start, migrate_reset, migrate_cleanup, migrate_step, migrate_apply and migrate_fail in their own action transactions. Record SQLSTATE without error text. Audit migrate_batch on the first committed again per step per run, with rows and attempt."
+    statement = "Audit migrate_install, migrate_adopt, migrate_register, migrate_replace, migrate_takeover, migrate_start, migrate_reset, migrate_cleanup, migrate_step, migrate_apply and migrate_fail in their own action transactions. Record SQLSTATE without error text. Audit migrate_batch on the first committed again per step per run, with rows and attempt."
     category = "security"
     scope = [ref.component("upgrades")]
     description = "actor is session_user even after SET ROLE. Capture on_behalf_of separately. Clear the session dry-run and batch markers on acquisition. Startup options cannot mute real audit. Rolling back a dry run leaves no audit or migration changes."
@@ -71,6 +71,8 @@ impl.Bind(ref.invariant("migration_audit")) {
         impl.file("e2e/tests/cli/migrate-audit.e2e.ts")
         impl.file("e2e/tests/migrations/loop.e2e.ts")
         impl.file("e2e/tests/migrations/replace.e2e.ts")
+        impl.file("e2e/tests/cli/migrate-takeover.e2e.ts")
+        impl.file("e2e/tests/sdk-python/migrate-takeover.e2e.ts")
     ]
 }
 
@@ -107,7 +109,7 @@ impl.Bind(ref.component("upgrades").state("ledger")) {
 
 ael.Operation(ref.component("upgrades"), "lock") {
     title = "Acquire or diagnose migration lock"
-    statement = "Use a dedicated owner or SET ROLE session, autocommit READ COMMITTED, client_connection_check_interval 1 s. Acquire migration then maintenance key without stacking. Report holder PID, login, application and advice. Takeover rechecks backend exit, restricted to an authorized login."
+    statement = "Use a dedicated owner or SET ROLE session, autocommit READ COMMITTED, client_connection_check_interval 1 s. Acquire migration then maintenance key without stacking. Report holder PID, login, application and advice. Takeover first commits a migrate_takeover audit row and returns takeover without signalling; a second call signals only a holder named by that committed row within 60 s. Dry runs refuse takeover."
     effects = ["io"]
     pre = [
         "Never use transaction pooling. Inspect machinery_version first. Install absent databases atomically, or bootstrap only 970–974 for a qualifying legacy install."
@@ -128,6 +130,8 @@ impl.Bind(ref.component("upgrades").operation("lock")) {
         impl.file("e2e/tests/cli/migrate-deadline.e2e.ts")
         impl.file("e2e/tests/migrations/owner.e2e.ts")
         impl.file("e2e/tests/sdk-python/migrate-cancel.e2e.ts")
+        impl.file("e2e/tests/cli/migrate-takeover.e2e.ts")
+        impl.file("e2e/tests/sdk-python/migrate-takeover.e2e.ts")
     ]
 }
 
@@ -247,7 +251,7 @@ ael.Flow("upgrade_gate") {
         ael.Step(ref.component("engine").operation("claim")) { action = "Confirm work completes on the mixed fleet. Compare upgraded catalogs with a fresh install and check compatibility." }
     ]
     satisfies = [ref.requirement("online_upgrade")]
-    description = "For lock hold measurement subtract only the committed attempt's own eligible lock waits. The heavy job warms for 30 seconds and overlaps for 60. The short e2e path runs one worker of each SDK."
+    description = "Measure every attempt's hold (failed attempts included), attributed by the message's leading /* ripresa-migrate <version>.<step>#<attempt> */ comment and subtracting only that attempt's own eligible lock waits. The heavy job warms for 30 seconds and overlaps for 60. The short e2e path runs one worker of each SDK."
 }
 
 impl.Bind(ref.flow("upgrade_gate")) {
