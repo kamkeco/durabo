@@ -129,10 +129,10 @@ const SCHEDULE_TASK: OptionTable = {
   max_attempts: ENQUEUE_OPTIONS.max_attempts ?? [[], []],
   handler_version: ENQUEUE_OPTIONS.handler_version ?? [[], []],
   // Room is left for the two headers the engine adds: {"a", "durabo-fire-at", "durabo-schedule"}
-  // with a 128-byte name and the longest fire time is 209 bytes and the value's string.
+  // with a 128-byte name and the longest fire time is 207 bytes and the value's string.
   headers: [
-    [...(ENQUEUE_OPTIONS.headers?.[0] ?? []), `{"a": ${sized(16_384 - 209)}}`],
-    ['{"a": 1}', '{"durabo-fire-at": "x"}', `{"a": ${sized(16_384 - 209 + 1)}}`],
+    [...(ENQUEUE_OPTIONS.headers?.[0] ?? []), `{"a": ${sized(16_384 - 207)}}`],
+    ['{"a": 1}', '{"durabo-fire-at": "x"}', `{"a": ${sized(16_384 - 207 + 1)}}`],
   ],
   deadlines: ENQUEUE_OPTIONS.deadlines ?? [[], []],
 };
