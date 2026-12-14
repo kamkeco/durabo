@@ -56,3 +56,13 @@ test('wake_cost measures all three warmed fleets, paired costs and a change of f
     expect(row).toMatchObject({ notifies_s: expect.any(Number), handovers_s: expect.any(Number), releases_s: expect.any(Number) });
   }
 });
+
+test('scale times idle work over history, a scrape and each adversarial claim backlog', heavy, () => {
+  const rows = smoke('scale.py');
+  expect(rows.filter((r) => r.name === 'claim').map((r) => r.labels.shape)).toEqual([
+    'empty', 'tomorrow', 'stranded', 'priority',
+  ]);
+  for (const name of ['idle_tick', 'empty_retention', 'empty_buckets', 'scrape']) {
+    expect(rows.find((r) => r.name === name)?.latency_ms.n).toBeGreaterThan(0);
+  }
+});

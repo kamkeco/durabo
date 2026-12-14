@@ -31,7 +31,7 @@ HANDOFF's exit criteria for the SQL core, and the targets the epics add:
 | Claim p50 at 0, 10k and 1M pending (E04) | under 2 ms | 1.85 ms at 10k, 1.35 ms at 100k, 1.22 ms at 1M [claims]; 0 not measured separately (the gate's 2k backlog: 42 buffers [gate]) | met here; to certify |
 | Claim p99 at the same sizes (E04) | under 10 ms | 55 ms at 10k, 21 ms at 100k, 16 ms at 1M [claims] | not met here: the p99s follow the load (the buffers don't move), so only the reference environment can tell |
 | Recovery after a killed worker (HANDOFF) | within the lease plus 1 s | 1 s lease: p50 1,015 ms, worst 1,031 ms; 3 s lease: p50 3,023 ms, worst 3,035 ms; 16 of 16 trials within [recovery] | **met**, with a ticker that follows `next_due_at` and a 100 ms claim poll |
-| Wake-up p99 (HANDOFF, E07) | under 20 ms | not measurable: `main` has no notifications | open: [`bench/wake.py`](../../bench/wake.py) is a stub with the method |
+| Wake-up p99 (HANDOFF, E07) | under 20 ms | unavailable on the original 4ae6d86 engine | pending on the reference host with [the SDK benchmark](../../bench/wake_sdk.py) |
 | Stale checkpoint commits under fault injection (HANDOFF) | none | a correctness property: the e2e fencing tests check it, not the benchmarks | outside this suite |
 | Idle `tick` with 1M pending and 1M finished (E05) | under 1 ms | p50 1.79 ms empty and 2.22 ms over 100k ready, 100k scheduled and 20k finished (load 15); 73 and 79 buffers [tick A] | not met here, and not yet at E05's sizes; the buffer count stays flat |
 | Every drain shape against Absurd and pgtask (E16) | at least as fast as the faster of the two, same hardware | Ripresa's numbers are below; the research numbers come from a 2-vCPU VM, not this machine | can't be judged yet |
@@ -430,6 +430,36 @@ enough; `arm_delay`, which a fleet whose tasks come closer together than it neve
 worker per work notification changes wake arming's protocol and its TLA+ models, so it's for 1.1. The
 reference environment replaces these figures.
 
+### Hot-key contention (E09, indicative)
+
+The 2026-11-07 flow slice 4 run used [flow_hot.py](../../bench/flow_hot.py) at
+`d7002ed1` with `--tasks 20000 --clients 8,32` on the durable server at :55442
+(load 5–30). The source is `20261107T002655-flow_hot.json`, summarized in the slice 4
+report, lines 74–87. Each READ COMMITTED client claimed one task and immediately completed
+it. Latency includes empty calls. Peak concurrency is sampled.
+
+| keys (8 slots per key) | clients | tasks/s | claim p50 / p95 / p99 (ms) | empty | peak per key |
+|---|---:|---:|---:|---:|---:|
+| 1 | 8 | 1,758 | 1.89 / 4.76 / 7.63 | 0.1% | 8 |
+| 8 | 8 | 2,153 | 1.58 / 3.45 / 6.00 | 0.1% | 7 |
+| unlimited | 8 | 2,493 | 1.40 / 3.08 / 5.12 | 0.1% | — |
+| 1 | 32 | 611 | 0.88 / 13.0 / 99.9 | 89.0% | 8 |
+| 8 | 32 | 1,604 | 6.38 / 35.5 / 76.2 | 12.5% | 8 |
+| unlimited | 32 | 2,665 | 4.05 / 16.0 / 43.1 | 6.7% | — |
+
+At 32 clients on one key, the median mostly measures empty claims. Throughput fell to
+611 tasks/s even as the median fell below 1 ms.
+
+A separate **rate bucket prototype** measured contention within one key. Its source is
+`git show fd0c6214:docs/design/rate-limits.md`, lines 847–865, preserved in Git history.
+`bench_rates.py` used the prototype over engine `ab19c71` on PostgreSQL 17 at :55442.
+With a nonbinding rate and one shard, eight claimers drained 904 and 1,053 tasks/s
+(p50 4.1 and 3.9 ms), against 2,012 and 1,715 without the rate (1.5 and 1.8 ms).
+At 32 claimers the two runs reached 401 and 366 tasks/s (66% empty, p50 13.5 and
+15.1 ms), against 1,489 and 1,615. Eight shards reached 1,309 and 1,456 tasks/s
+at 8 and 32 claimers respectively (1.6% empty at 32). The runs below measure the
+subsequent implementation under binding rates.
+
 ### Rate limits (E09's third "done when", 2026-11-23, G1 and G1b)
 
 `e2e/tests/flow/rates-heavy.e2e.ts` under `RIPRESA_E2E_HEAVY=1` ([rate limits](../../.ael/limits.k)) runs
@@ -497,29 +527,38 @@ In the order this machine hit them:
 6. **Locked heads.** Each locked head a claim steps over costs about 10 buffers, bounded by the
    100-head cap; under heavy claim contention that's the claim's worst case (6.4 ms at 1M here).
 
-## What's left for the reference environment
+## S9 reference publication checklist
 
-- Fixed instance types for published numbers (E16), on Linux with real commit flushes, and a quiet
-  machine, so p99s mean something: E04's claim p99, the 32-way claim p99 STATUS asks for, and the
-  idle tick.
-- Claims at 10M pending, and the idle tick at E05's sizes (1M pending, 1M finished).
-- Absurd and pgtask on the same hardware with `p2_throughput.py`'s shapes (the research scripts
-  are in `research/`), for E16's comparison.
-- Wake-up latency once E07 merges (`bench/wake.py`), with wake arming's cost on
-  `enqueue_many(1000)` and on one shard under contention.
-- Enqueue-to-start p99 with the default `arm_delay` (0.25 s, claims about every 10 ms) in the
-  arming regime: SDK workers that outpace their producers (K = 16 at 50/s per producer, 8
-  producers). This machine's 25.9 ms tracks its round trips, not the delay (S5b). If it misses the
-  20 ms budget there, first shorten the in-delay claim interval, then build the coalescing notifier.
-- The cost of push wake-ups as shipped against a poll-only fleet, warmed, in the same regime (K = 16
-  and K = 4): this machine's medians are under 10% (−21.5% and 2.2%), but K = 4's interval reaches
-  past 10% and its round means swing with the load outside the measured processes, so the reference
-  environment publishes the figure (S5b).
-- The wake-up fan-out sweep (S5c's `wake_cost5.py` shape: the shipped worker, K = 16 at 8 to 256
-  tasks a second and K = 4 at 8 and 64), with the producers' call time against a poll-only fleet at
-  its peak, and NOTIFYs split into the producers' and the handovers'. 1.1's "a work notification
-  wakes one worker" is judged against it.
-- The rest of E16's list, not built yet: retention cost at scale, payload sizes, many queues, hot
-  keys, and bloat under long-running snapshots.
-- The CI gate's first run on GitHub's PostgreSQL 17 service: if its buffer counts differ from the
-  dev machine's, the baseline is rewritten from that run's artifact.
+Use a quiet, fixed Linux host with durable local PostgreSQL. Record CPU, memory, storage,
+OS, PostgreSQL versions and settings, load, the engine SQL hash, commit and sample counts.
+Run from the repository root with `sdk/python/.venv/bin/python` before each command below.
+Use PostgreSQL 17 throughout and repeat the B6 reads on 18. The same host runs all engines.
+Publish costs even where a target is missed, explain each gap and identify the limiting
+resource. The earlier laptop runs remain indicative.
+
+| Publish | Exact command |
+|---|---|
+| E04 and E16 fresh claim p50/p99, buffers, locked heads, drain before/after VACUUM, size and VACUUM time through 10M. At 10k and 1M the single claim targets are <2 ms p50 and <10 ms p99. | `bench/claims.py --sizes 10000,100000,1000000,10000000 --reps 300` |
+| E04 and E11 empty queue and one claimable head against 1M due tomorrow, stranded version 1 or lower priority tasks. Same p50/p99 targets. Verify version inventory. | `bench/scale.py --pending 1000000 --finished 10000000 --reps 300` |
+| E05 idle tick at 1M ready and 1M finished (<1 ms), E17 empty retention and bucket jobs at 10M finished (<1 ms combined), E18 all-queue scrape at 1M ready and 10M finished (<5 ms). Publish p50/p99. | `bench/scale.py --pending 1000000 --finished 10000000 --reps 300` |
+| E16 payload sweep (64 B, 4 KiB, 64 KiB), scrape at 1 and 1,000 queues, relation sizes before and after vacuum with and without a pinned snapshot. | `bench/scale.py --pending 1000000 --finished 10000000 --reps 300` |
+| E05 and E16 SIGKILL recovery p50, worst and overshoot in all 16 trials (≤ lease + 1 s). | `bench/recovery.py --leases 1000,3000 --trials 8 --poll-ms 100 --tick-cap-ms 1000` |
+| E07 and E16 enqueue-to-start and send-to-resume p50/p99, misses, push (<20 ms p99) and send's polling control. | `bench/wake_sdk.py --mode all --workers 1,8 --samples 200` |
+| E07 enqueue cost for 8 producers, single and batch of 1,000, with arming and always notifying, and shard contention. | `bench/wake.py --only throughput,contention --scale 1` |
+| E07 warmed call and throughput cost, paired intervals, CPU and loaded start p99 (especially A at K=16). Compare shipped A to poll-only C against the 10% budget. | `bench/wake_cost.py --mode fleets --ks 16,4 --pace 50 --rounds 16 --warm 3 --phase 4` |
+| Fan-out overhead/work, arm, release, empty and successful claim rates, producer and handover notifications, CPU and latency per point. | `bench/wake_cost.py --mode fanout --points 16:8,16:16,16:32,16:64,16:128,16:256,4:8,4:64 --rounds 3 --warm 3 --phase 4` |
+| Producer cost against poll-only at the previous overhead peak (64 tasks/s). | `bench/wake_cost.py --mode fleets --ks 16 --pace 8 --rounds 16 --warm 3 --phase 4` |
+| E09 claim p50 (<2 ms) and buffers behind one full key. | `bench/flow_held.py --held 1000000 --reps 500` |
+| E09 hot key, eight keys, unlimited. Tasks/s, claim percentiles, empty share, peak running. | `bench/flow_hot.py --tasks 20000 --clients 8,32` |
+| E09 own and key starts, achieved rate, worst sliding second, remaining demand, bounds and stranded held tasks over ten minutes. | `bench/flow_rates.py --seconds 600 --rate 200 --burst 200 --workers 8 --backlog held` |
+| Repeat at 32 workers and at 1,000/s (eight shards). | `bench/flow_rates.py --seconds 600 --rate 200 --burst 200 --workers 32 --backlog held` and `bench/flow_rates.py --seconds 600 --rate 1000 --burst 1000 --workers 8 --backlog held` |
+| E16 enqueue rate and call latency by batch size, connection count and idempotency. | `bench/enqueue.py --scale 1` |
+| E16 drain tasks/s, WAL and row versions per task, 32-way claim p99 and per-call latencies. | `bench/drain.py --tasks 5000 --shapes 0:1:1,0:8:1,0:32:1,0:1:10,0:8:10,0:32:10,0:8:100,3:8:1,3:32:1,3:8:10` |
+| E16 all six raw SQL drains against both pinned engines, including any shortfalls against the faster peer. | `bench/compare/drain.py --tasks 5000 --require-all` |
+| E17 B6 reads/s, fast-path locks and share waiting on the lock manager (about 10% budget), 17 and 18. | `bench/reads.py --finished 200000 --active 20000 --clients 16,32 --seconds 20` on each server |
+
+The history fixture follows the plan tests and populates unexpired overflow rows and the
+retention due index in bounded batches. The idle tick and scrape include the client round trip.
+The two history job durations come from each tick's report and are summed per pass before
+taking percentiles. The separate fencing scenarios in release CI check for stale commits
+under faults. The ordinary CI bench gate continues to compare work and ratios.
