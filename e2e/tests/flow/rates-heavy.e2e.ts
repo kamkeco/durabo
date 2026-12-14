@@ -1,5 +1,5 @@
 // E09's third "done when" ("a limit of N per second holds within 1% over 10 minutes across 8
-// workers"; docs/design/rate-limits.md section 10): real worker processes (rates-worker.ts, through
+// workers"; .ael/limits.k, invariant.admission_order): real worker processes (rates-worker.ts, through
 // the workbench's `procs`) claim in batches and complete at once from two queues on the real clock,
 // one at N a second with burst B on its own limit (rate_limit) and one at the same on one key
 // (rate_limit_per_key, every task of key k). Demand stays above the rate throughout: a backlog of
@@ -14,7 +14,7 @@
 // 1000 / 100), 1, least(8, 1000))) and 32 workers. RIPRESA_E2E_RATES_S sets the heavy runs' seconds.
 // bench/flow_rates.py measures the same on the durable server.
 //
-// Held from the start, as section 10 says, and, in the default suite, ready too: a ready backlog
+// Held from the start and, in the default suite, ready too: a ready backlog
 // under a bucket that holds tasks is parked by claims at most 100 a claim (no overtaking, path 4),
 // and the tasks the bucket admits meanwhile keep their place in claim order (T21 keeps run_at, G1b),
 // ahead of the backlog still unparked, so the next claims start them. Before G1b an admission's

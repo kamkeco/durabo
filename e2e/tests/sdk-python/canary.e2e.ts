@@ -82,7 +82,7 @@ test.describe('python sdk: the canary (E20)', () => {
     const spanNames = new Set(spanLines.map((l) => (JSON.parse(l) as { name: string }).name));
     for (const name of ['send enc', 'process enc', 'step remember', 'transaction record', 'sleep sleep', 'send enc', 'wait wait', 'receive', 'message']) expect(spanNames.has(name), name).toBe(true);
     // S10: every span the workload ends is named, and keyed, as the stable inventory lists them
-    // (docs/stable/observability.md, from observability.md 2.8): nothing emitted that 1.x doesn't promise.
+    // (docs/stable/observability.md, from .ael/catalog.k): nothing emitted that 1.x doesn't promise.
     const inventory = readFileSync(join(REPO_ROOT, 'docs', 'stable', 'observability.md'), 'utf8');
     const listed = (label: string) => new Set([...(new RegExp(`^${label}: (.*)$`, 'm').exec(inventory)?.[1] ?? '').matchAll(/`([^`]+)`/g)].map((m) => m[1] as string));
     const words = new Set([...listed('Span names')].map((n) => n.split(' ')[0]));

@@ -1,4 +1,4 @@
-"""OpenTelemetry in the SDK (docs/design/observability.md, 2.6): spans and metrics through
+"""OpenTelemetry in the SDK (.ael/telemetry.k): spans and metrics through
 ``opentelemetry-api`` only, the optional extra ``ripresa[otel]``.
 
 Without the package nothing changes: ``ENABLED``, set once at import, is False, and no code path
@@ -69,7 +69,7 @@ else:
 ENABLED: Final[bool] = _found
 
 SEMCONV_VERSION = "1.45.0"
-"""The semantic-conventions release Ripresa follows (2.6, "Convention version"): every ``messaging.*``
+"""The semantic-conventions release Ripresa follows (.ael/telemetry.k, config.python::tracing): every ``messaging.*``
 name used here, ``error.type`` and ``exception.type`` checked against its published registry
 (model/messaging/registry.yaml, model/error/registry.yaml and model/exceptions/registry.yaml at tag
 v1.45.0, 2026-11-02). The messaging conventions are at "development" status there, hence the pin."""
@@ -81,7 +81,7 @@ TRACESTATE = "tracestate"
 DROPPED = "ripresa.client.trace_context.dropped"
 
 BUCKETS = [0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 300, 900, 3600]
-"""The engine's histogram boundaries in seconds, fixed for 1.x (2.3): the SDK's histograms advise them."""
+"""The engine's histogram boundaries in seconds, fixed for 1.x (.ael/catalog.k, histogram_ms): the SDK's histograms advise them."""
 
 Value = str | bool | int | float
 Attrs = Mapping[str, Value]
@@ -182,7 +182,7 @@ class Telemetry:
         self.dropped = meter.create_counter(
             DROPPED, unit="{header}", description="Trace context headers left out of an enqueue to fit its limit"
         )
-        # 2.6's SDK metrics, with the engine's bucket boundaries as the API's advice (2.3).
+        # SDK metrics, with the engine's bucket boundaries as the API's advice (.ael/catalog.k, histogram_ms).
         self.operation = meter.create_histogram(
             "ripresa.client.operation.duration", unit="s", description="Engine calls, as the client times them",
             explicit_bucket_boundaries_advisory=BUCKETS,
@@ -416,7 +416,7 @@ WORKER_ID: contextvars.ContextVar[str | None] = contextvars.ContextVar("ripresa_
 """The worker whose code runs in this context (``Worker.run`` sets it): its records' ``ripresa_worker_id``."""
 LOGGERS = ("ripresa", "ripresa.worker", "ripresa.client", "ripresa.listener", "ripresa.migrate")
 """Every logger the SDK emits on: each gets the ``Correlate`` filter, since ``logging`` runs a logger's
-filters only for records created on it, never for those propagated from its children (2.7, S1)."""
+filters only for records created on it, never for those propagated from its children."""
 
 
 def trace_ids() -> tuple[str, str, bool]:
@@ -431,7 +431,7 @@ def trace_ids() -> tuple[str, str, bool]:
 
 
 class Correlate(logging.Filter):
-    """Sets ``otelTraceID``, ``otelSpanID`` and ``otelTraceSampled`` (2.7), and the worker's
+    """Sets ``otelTraceID``, ``otelSpanID`` and ``otelTraceSampled``, and the worker's
     ``ripresa_worker_id``, on each record that lacks them: values OpenTelemetry's own record factory
     set are kept. Never through ``extra``, which raises ``KeyError`` for a name a factory has set."""
 

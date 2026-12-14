@@ -5,6 +5,7 @@ Ripresa (working name) is an open-source durable-execution library on Postgres, 
 ## Where things stand
 
 - Development started on 2026-10-28. The plan for 1.0.0 is in `epics/`, starting at `epics/README.md`. `epics/STATUS.md` shows which epics are in progress, on which branch.
+- [`.ael/`](.ael/README.md) describes the architecture, behavior, invariants and design decisions. Start with `ael map --no-daemon`, then run `ael contract --no-daemon <file>` before editing. For SQL, also look up the file's bindings in `.ael/*.k`.
 - `docs/design/core-contract.md` is the contract between the SQL engine and the SDKs: task states, fencing, the value profile and the `ripresa_v1` functions. Read it before touching `sql/` or an SDK.
 - `HANDOFF.md` covers how the project started, what the research found and the decisions so far.
 - `research/` holds the 2026-10-28 deep dives and their evidence: `opus-report.md` (the engine, with benchmarks), `astra-report.md` (SDKs, developer experience, market and open-source strategy) and `pgtask-report.md` (pgtask run through the same failure scenarios). `research/README.md` explains the layout. Its probe scripts are a good source of e2e scenarios.
@@ -36,6 +37,7 @@ Ripresa (working name) is an open-source durable-execution library on Postgres, 
 - Commit early and often on your branch, as conventional commits with a DCO sign-off (`git commit -s`). Never commit to `main`, merge or rebase other branches, push, or add remotes. The coordinator merges into `main` after review.
 - Stay in the areas your task assigns. If you must change something another stream owns, make the smallest change and say so in the commit message and your final report.
 - Keep `docs/design/core-contract.md` true: changing a public function, a state or a rule changes the contract in the same commit.
+- Keep the relevant `.ael/` modules in sync with the implementation. Run `ael check --no-daemon` before finishing. Review drift before updating `.ael/ael.lock` with `ael lock --no-daemon`.
 - Python: `uv` with Python 3.13 (`uv run`, `uv add`). Node: 24 (`nvm use 24`); the scripts switch automatically.
 
 ## Rules

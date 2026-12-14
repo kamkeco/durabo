@@ -1,5 +1,5 @@
 // versions, versions drain, undrain and status (CLI slice 9; E11; contract "Changing workflow code
-// (E11)", "Versions and drains"; docs/design/versioning.md, sections 2.5 and 2.6).
+// (E11)", "Versions and drains"; .ael/versioning.k).
 //
 // `versions` pages version_inventory: each routing key's live tasks by state, the oldest, the live
 // workers that register it, whether its work is stranded, and its drain. Every field says what it

@@ -3,7 +3,7 @@
   sdk/python/.venv/bin/python bench/wake_sdk.py [--samples 200] [--workers 1,8]
 
 wake.py measures the design's listener written out in the benchmark; this measures the SDK's own
-(sdk/python, its Worker with wake_ups on, docs/design/wake-arming.md section 7). Each worker is a
+(sdk/python, its Worker with wake_ups on, .ael/wake.k, flow.idle_listener). Each worker is a
 ripresa Worker in a process of its own, concurrency 1, polling every 30 s, so a task that starts
 sooner was woken. A producer enqueues one task at a time at random intervals (0 to 500 ms, as
 wake.py's latency does) once the workers have armed; each sample is the enqueue's commit (its call

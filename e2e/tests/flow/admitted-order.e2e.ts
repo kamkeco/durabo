@@ -1,5 +1,5 @@
 // An admitted task keeps its place in claim order (T21; contract: "Flow control (E09)", "Rate
-// limits"; docs/design/rate-limits.md section 3, coordinator's decision 2026-11-23, G1b). A ready
+// limits"; .ael/limits.k, decision.preserve_run_at, 2026-11-23, G1b). A ready
 // backlog enqueued before a limit holds tasks is parked by claims at most 100 a claim (no
 // overtaking), from the head of claim order. What the limit admits meanwhile was parked from that
 // head, so with its run_at unchanged it is ahead of the ready backlog still unparked, and the next

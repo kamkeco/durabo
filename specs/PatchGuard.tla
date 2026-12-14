@@ -1,7 +1,7 @@
 ----------------------------- MODULE PatchGuard -----------------------------
 (***************************************************************************)
-(* The conflict guard of ripresa.patched (E11, docs/design/versioning.md   *)
-(* section 2.1, a design not built yet): the engine records a patch taken  *)
+(* The conflict guard of ripresa.patched (E11, .ael/versioning.k,          *)
+(* invariant.patch_guard). The engine records a patch taken                *)
 (* at seq k only while the run holds no checkpoint at k or later. Writers  *)
 (* of checkpoints at seqs of k or more (put_checkpoint, sleep,             *)
 (* transaction_checkpoint, E06's durable calls and resolvers) run          *)

@@ -3,10 +3,10 @@
   uv run --project bench python bench/flow_rates.py [--rate 200] [--burst 200] [--workers 8]
                                                     [--seconds 60] [--backlog held|ready]
 
-One database, the shape of e2e/tests/flow/rates-heavy.e2e.ts (docs/design/rate-limits.md section
-10): queue `own` at --rate starts a second with --burst on its own limit, queue `key` at the same on
-one key (every task of key k). Each gets a backlog of 1.5 x seconds x rate: `held` (the default and
-the Done-when's shape) enqueues it once setup claims have spent the burst and the bucket parked a
+This follows e2e/tests/flow/rates-heavy.e2e.ts (.ael/limits.k, invariant.admission_order).
+In one database, queue `own` has --rate starts a second with --burst on its own limit. Queue `key`
+has the same limit on one key (every task of key k). Each gets a backlog of 1.5 x seconds x rate.
+The default `held` backlog is enqueued once setup claims have spent the burst and the bucket parked a
 task, so every task is held at once; `ready` enqueues it first, the shape of a rate put on a queue
 with a ready backlog, which claims park at most 100 a claim (what the bucket admits meanwhile keeps
 its place in claim order, ahead of that backlog: G1b). Then --workers processes, each on its own

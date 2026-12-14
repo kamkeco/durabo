@@ -432,8 +432,8 @@ reference environment replaces these figures.
 
 ### Rate limits (E09's third "done when", 2026-11-23, G1 and G1b)
 
-`e2e/tests/flow/rates-heavy.e2e.ts` under `RIPRESA_E2E_HEAVY=1` (docs/design/rate-limits.md section
-10): real worker processes claim up to 100 at a time from two queues and complete at once, one queue
+`e2e/tests/flow/rates-heavy.e2e.ts` under `RIPRESA_E2E_HEAVY=1` ([rate limits](../../.ael/limits.k)) runs
+real worker processes that claim up to 100 at a time from two queues and complete at once, one queue
 at the rate on its own limit and one at the same on one key, demand above the rate throughout (a
 backlog of 1.5 · S · N held from the start, plus 50 a second), real clock, `tick` every 20 ms. The
 laptop of this page's later measurements (8 cores, shared with other builders), PostgreSQL 17.11

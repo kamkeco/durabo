@@ -1,8 +1,8 @@
-"""Wake-ups by idle arming (E07, docs/design/wake-arming.md section 9): latency and cost.
+"""Wake-ups by idle arming (E07, .ael/wake.k): latency and cost.
 
   uv run --project bench python bench/wake.py [--scale 1.0] [--only latency,throughput,...]
 
-Workers here are the design's listener (section 7) for one shard, in Python: a listener session
+Workers here are the listener (flow.idle_listener) for one shard, in Python: a listener session
 in autocommit and READ COMMITTED that LISTENs, calls wake_arm, sleeps on a notification or backs
 off, releases its key around its claim on a notification (the --latency-cases modes) and before it
 runs a task, and claims on a session of its own. Every part runs in its own process
@@ -14,7 +14,7 @@ samples compare.
               each sample is the enqueue's commit (its call returning) to the moment a worker's
               handler could start: its claim has returned the task and its release has answered.
               200 wake-ups per mode (times --scale) with 1 and 8 idle workers, per case of
-              --latency-cases. The wake-up's orders of section 7, step 5: 'arm' releases the woken
+              --latency-cases. Wake-up order: 'arm' releases the woken
               shard's key, then claims; 'claimfirst' claims first, keeping the key, then
               releases; 'parallel' sends the release and the claim at once, on the listener and
               the pool, so the path costs the slower of the two. (Round 4's 'armsync', the
@@ -111,7 +111,7 @@ def mode_at(cycle: list[str], t: float) -> str:
 
 
 def listener(url: str, queue: str, mode: str, stop_at: float, barrier, out) -> None:
-    """A worker of `queue`, section 7 for one shard. `mode` is 'listen', today's worker, which only
+    """A worker of `queue`, the listener for one shard. `mode` is 'listen', today's worker, which only
     LISTENs and claims on every notification; or one or more of these, '/'-separated, which take
     turns by slots of wall-clock time (mode_at), so that they share the machine's load: 'arm'
     releases the woken shard's key, then claims; 'claimfirst' claims first, keeping the key, then

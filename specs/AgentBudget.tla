@@ -1,6 +1,6 @@
 ----------------------------- MODULE AgentBudget -----------------------------
 (***************************************************************************)
-(* Budgets for model and tool calls (E22, docs/design/agents.md 2.4; built *)
+(* Budgets for model and tool calls (E22, .ael/agents.k; built             *)
 (* in sql/ripresa/340_budgets.sql: Begin, Admit are budget_reserve, Settle *)
 (* budget_settle, EndAttempt tasks_budget_end, ChangeLimit put_budget).    *)
 (* A budget is one row: limit, spent, reserved.                            *)

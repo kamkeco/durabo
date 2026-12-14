@@ -1,7 +1,7 @@
 ---------------------------- MODULE VersionDrain ----------------------------
 (***************************************************************************)
-(* Draining a handler version (E11, docs/design/versioning.md section 2.6, *)
-(* a design not built yet). An administrator's drain commits; enqueues of  *)
+(* Draining a handler version (E11, .ael/versioning.k,                     *)
+(* invariant.drain_empty). An administrator's drain commits. Enqueues of   *)
 (* the drained version may be in flight under READ COMMITTED or REPEATABLE *)
 (* READ, and may PREPARE TRANSACTION. drain_status runs the barrier        *)
 (* ripresa.xact_barrier (E11 and E17's sealing share it) and then counts:  *)

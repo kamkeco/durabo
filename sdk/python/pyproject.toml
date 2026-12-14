@@ -37,7 +37,7 @@ testing = [
     "pytest>=8",
     "pytest-asyncio>=0.24",
 ]
-# OpenTelemetry spans and metrics through the API only (docs/design/observability.md, 2.6): without
+# OpenTelemetry spans and metrics through the API only (.ael/telemetry.k): without
 # it the SDK imports and calls nothing of OpenTelemetry; with it and no SDK configured, the API's
 # tracer and meter are no-ops.
 otel = [

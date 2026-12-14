@@ -354,8 +354,8 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
-  # E17's upgrade job (Done-when 1, release gate 6; docs/design/upgrades-and-history.md, E, "The fleet
-  # run"): from the version ci/upgrade-from names (HEAD until the first release candidate) to this
+  # E17's upgrade job (Done-when 1, release gate 6; .ael/upgrades.k, flow.upgrade_gate)
+  # upgrades from the version ci/upgrade-from names (HEAD until the first release candidate) to this
   # tree, across the test-only DEMO migration, while a mixed fleet of Python and TypeScript workers
   # runs a workload: no task fails or runs twice, no wait behind the migration's locks passes the
   # declared budget, and the schema equals a fresh install's (e2e/tests/migrations/upgrade.e2e.ts; the

@@ -140,7 +140,7 @@ def no_answer_code(sqlstate: str | None) -> bool:
     """Whether an engine call's error code alone makes it no answer, whatever its severity: none at
     all, or one of class ``58`` (system error) or ``XX`` (internal error), which a ``PANIC`` almost
     always carries (core contract, section 6, item 19 (a); STATUS, "Session-ending errors by
-    class"). The listener's ``wake_*`` calls are judged so too (section 7, step 8)."""
+    class"). The listener's ``wake_*`` calls are judged so too (.ael/wake.k)."""
     return sqlstate is None or sqlstate[:2] in ("58", "XX")
 
 

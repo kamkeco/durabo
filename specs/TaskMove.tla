@@ -1,9 +1,8 @@
 ------------------------------ MODULE TaskMove ------------------------------
 (***************************************************************************)
 (* A final transition moves a task and its history while others look it up *)
-(* (P1), and history that moves after the final transition (P3): E17's     *)
-(* history layout, docs/design/upgrades-and-history.md, designed, not      *)
-(* built.                                                                  *)
+(* and the rest of its history moves after the final transition            *)
+(* (E17, .ael/history.k, invariant.one_location).                          *)
 (*                                                                         *)
 (* One task T with two history rows: h1 fits the final transition's bound  *)
 (* (1 MiB and 500 rows) and h2 doesn't, so the transition leaves it        *)
