@@ -42,3 +42,17 @@ test('wake_sdk measures every enqueue and every suspended receive with push and 
     expect(Number.isFinite(row.latency_ms.p50) && Number.isFinite(row.latency_ms.p99)).toBe(true);
   }
 });
+
+test('wake_cost measures all three warmed fleets, paired costs and a change of fan-out load', heavy, () => {
+  const rows = smoke('wake_cost.py', '--mode', 'all');
+  const fleets = rows.filter((r) => r.name === 'wake_fleet');
+  expect(fleets.map((r) => r.labels.fleet)).toEqual(['A', 'B', 'C']);
+  expect(rows.filter((r) => r.name === 'wake_pair').map((r) => r.labels.pair)).toEqual(['A-C', 'A-B', 'B-C']);
+  const sweep = rows.filter((r) => r.name === 'wake_fanout');
+  expect(sweep.map((r) => r.labels.total)).toEqual([2, 32]);
+  for (const row of [...fleets, ...sweep]) {
+    expect(row.latency_ms.n).toBeGreaterThan(0);
+    expect(row.missed).toBe(0);
+    expect(row).toMatchObject({ notifies_s: expect.any(Number), handovers_s: expect.any(Number), releases_s: expect.any(Number) });
+  }
+});

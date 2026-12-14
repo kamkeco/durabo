@@ -97,7 +97,9 @@ def body(run, url, params):
             queue = f"wq_{workers}_{int(resume)}_{int(push)}"
             with connect(url) as conn:
                 conn.execute("select ripresa_v1.put_queue(%s, '{}')", (queue,))
-                channel = conn.execute("select channel from ripresa_v1.queue_channels(array[%s])", (queue,)).fetchone()[0]
+                channel = conn.execute("select channel from ripresa_v1.queue_channels(array[%s])", (queue,)).fetchone()[
+                    0
+                ]
             stop = multiprocessing.get_context("spawn").Event()
             jobs = [("worker", (url, queue, resume, push, stop))] * workers
             jobs.append(("producer", (url, queue, resume, n, params["max_gap_s"], stop)))
@@ -112,7 +114,13 @@ def body(run, url, params):
             samples = [(starts[t] - c) * 1000 for t, c in commits.items() if t in starts]
             run.record(
                 "send_resume_sdk" if resume else "wake_latency_sdk",
-                {"workers": workers, "sdk": "python", "channel": channel, "wake_ups": push, "poll_s": 30 if push else 1},
+                {
+                    "workers": workers,
+                    "sdk": "python",
+                    "channel": channel,
+                    "wake_ups": push,
+                    "poll_s": 30 if push else 1,
+                },
                 samples_ms=samples,
                 missed=n - len(samples),
                 target_p99_ms=20 if push else None,
