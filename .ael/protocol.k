@@ -20,6 +20,7 @@ impl.Bind(ref.requirement("bounded_work")) {
         impl.file("bench/wake_cost.py")
         impl.file("bench/compare/drain.py")
         impl.file("bench/reference.py")
+        impl.file("bench/evidence.py")
         impl.file("e2e/tests/harness/benchmarks.e2e.ts")
     ]
 }
@@ -79,6 +80,7 @@ impl.Bind(ref.interface("protocol")) {
     ]
     verified_by = [
         impl.file("e2e/tests/stable/inventory.e2e.ts")
+        impl.file("e2e/tests/engine/fuzz-coverage.e2e.ts")
         impl.file("e2e/tests/engine/generative-families.e2e.ts")
     ]
 }

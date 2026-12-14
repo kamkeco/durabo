@@ -108,6 +108,7 @@ impl.Bind(ref.invariant("admission_order")) {
         impl.file("e2e/tests/flow/admitted-order.e2e.ts")
         impl.file("e2e/tests/flow/rates-heavy.e2e.ts")
         impl.file("bench/flow_rates.py")
+        impl.file("bench/evidence.py")
     ]
 }
 
