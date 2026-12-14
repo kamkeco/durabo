@@ -17,7 +17,7 @@ A first-rate backend for durable AI agents: cached model and tool calls, long co
 - **Model and tool calls as steps,** cached by a hash of the request, with token and cost accounting recorded on the step and in telemetry.
 - **An append-only message log** per task, loaded incrementally, so resuming a long conversation doesn't reload all of it.
 - **Streams:** chunks appended to a task's stream with a notification, read from a cursor that survives reconnects, with retention. They serve model output and progress reporting.
-- **Budgets** for tokens, money and tool calls, reserved atomically in SQL before a call and settled after it, with [E09](E09-flow-control.md)'s holder rules (an attempt owns its holds, and whatever ends it settles them) on budget rows of their own: E09's counters give a slot back when an attempt ends and overshoot by design, which a budget exists to prevent ([design](../docs/design/agents.md), 2.4).
+- **Budgets** for tokens, money and tool calls, reserved atomically in SQL before a call and settled after it, with [E09](E09-flow-control.md)'s holder rules (an attempt owns its holds, and whatever ends it settles them) on budget rows of their own: E09's counters give a slot back when an attempt ends and overshoot by design, which a budget exists to prevent ([budget accounting](../.ael/agents.k)).
 - **Human approval** as a message wait with a recorded timeout ([E06](E06-durable-waits-and-child-workflows.md)), with approve and reject actions in the CLI, and in the UI with 1.1.
 - **Integrations:**
   - a Pydantic AI durable-execution backend for Python;
@@ -28,7 +28,7 @@ A first-rate backend for durable AI agents: cached model and tool calls, long co
 
 ## Done when
 
-- [ ] An agent whose conversation holds 500 messages of 20 KB resumes a turn whose recorded window is its last 40 messages with under 10 ms of Ripresa overhead, from the claim's answer to the next new call, p50 on the durable server. Absurd's agent pattern reloads all 500 messages on every resume (59 ms); no model takes all 10 MB as context, so an agent that reads its whole log pays that read as data ([design](../docs/design/agents.md), 2.2 and Part 4, Q2).
+- [ ] An agent whose conversation holds 500 messages of 20 KB resumes a turn whose recorded window is its last 40 messages with under 10 ms of Ripresa overhead, from the claim's answer to the next new call, p50 on the durable server. Absurd's agent pattern reloads all 500 messages on every resume (59 ms); no model takes all 10 MB as context, so an agent that reads its whole log pays that read as data ([message logs](../.ael/agents.k)).
 - [ ] A crash in the middle of a conversation resumes without repeating any finished model call, checked with a fake provider that counts calls.
 - [ ] A stream reader that disconnects resumes from its cursor with no gaps or duplicates.
 - [ ] Concurrent calls never overspend a budget ([E15](E15-fault-injection-workbench.md)).

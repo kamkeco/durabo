@@ -1,7 +1,7 @@
 # ADR 0013 · Durable agents: a message log a turn reads a window of, streams by position under the row lock, budgets charged in full when an attempt ends
 
 **Status:** proposed (E22): the design passed GPT-6 Astra's focused review of round 3 on 2026-11-07, and is accepted once its build rounds merge · **Date:** 2026-11-07 ·
-**Epic:** E22 · **Design:** [agents](../docs/design/agents.md) · **Contract:** "Durable AI agents
+**Epic:** E22 · **Design:** [agents](../.ael/agents.k) · **Contract:** "Durable AI agents
 (E22)" (draft) · **Models:** `specs/AgentBudget.tla`, `specs/StreamCursor.tla`
 
 ## Context

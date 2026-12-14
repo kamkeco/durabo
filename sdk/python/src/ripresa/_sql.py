@@ -77,7 +77,7 @@ RECONCILE_SCHEDULES: Final = "select name, status, next_fire_at from ripresa_v1.
 TRANSACTION_CHECKPOINT: Final = "select * from ripresa_v1.transaction_checkpoint(%s, %s, %s, %s, %s, %s, %s::xid8)"
 ENGINE_DATABASE: Final = "select id, database from ripresa_v1.engine_database()"
 # Wake-ups (E07): the shards come from the engine, on the pool; the wake_* calls run on the listener
-# session alone (docs/design/wake-arming.md, section 7), and the old listener's end is checked and
+# session alone (.ael/wake.k), and the old listener's end is checked and
 # made on the pool before its owed handovers go out (step 8).
 QUEUE_CHANNELS: Final = "select queue, channel, enabled from ripresa_v1.queue_channels(%s)"
 PING_LISTENER: Final = "select channel, queue_usage from ripresa_v1.ping_listener(%s)"
@@ -87,7 +87,7 @@ WAKE_RELEASE: Final = "select * from ripresa_v1.wake_release(%s, %s) as handed_o
 WAKE_HANDOVER: Final = "select * from ripresa_v1.wake_handover(%s) as handed_over"
 # The listener's own backend, on its own session (a session always sees its own row): the server's
 # PID, which behind a session pooler the driver's isn't, and its start time as an integer, microseconds
-# since the Unix epoch (section 7, step 1), kept exactly and compared in SQL against the same
+# since the Unix epoch, kept exactly and compared in SQL against the same
 # expression: never a timestamp's text, which depends on the session's TimeZone and DateStyle, nor a
 # driver's timestamp type (STATUS, "Section 7, both reviews of wake arming round 5"; Astra's C1).
 OWN_BACKEND: Final = (

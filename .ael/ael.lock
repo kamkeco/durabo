@@ -3,7 +3,7 @@
     "constraint.node_scope": {
       "verifier_files": {
         "conformance/runners.json": {
-          "content_hash": "2feeb0cd75be6f1349fcef33b7d05a29ae40f08ef001dc8ccce21466f307b367"
+          "content_hash": "960fc3bdf6c5a8be13eec5e0852837f675d03a4bb07dcb6df2ad7fd2b1a9b9a2"
         },
         "e2e/tests/conformance/coverage.e2e.ts": {
           "content_hash": "ffd919defe0d77b5784acba55be9fdf526c5cfedb2263bce035f407fa587c553"
@@ -26,7 +26,7 @@
     "constraint.release": {
       "verifier_files": {
         "e2e/tests/stable/inventory.e2e.ts": {
-          "content_hash": "7c420da5d1a981c20ccb8b8b7fb3ba48d28ce886e758134248520e38514e94d4"
+          "content_hash": "b237d6162547c1d37ade819e37b7a6dfcf7fd1dbc5033c95522ec14d8cad0d19"
         }
       }
     },
@@ -71,7 +71,7 @@
           "content_hash": "81d8c978c2f32dc57b7e9739ae976cdff1a0a144bbddb640bdf8bc6a6710728a"
         },
         "specs/StreamCursor.tla": {
-          "content_hash": "e33c4b82c4cb7c751506ec46a541c604c442760384fc014d5ac4cad3d534fb13"
+          "content_hash": "6ede13da774ce28c59cb9ce657d3422bd18e27bcc8119d947816376d96d56dfc"
         }
       }
     },
@@ -84,10 +84,10 @@
           "content_hash": "88b04f2d50fcc929cde170718b6d4f07742878c479d99426b10fd49b06dd410a"
         },
         "specs/WakeArming.tla": {
-          "content_hash": "984d5f6c650d5acd43cce91d2a6477a9a7c646d6389362c1d7a4beb6ac404ad6"
+          "content_hash": "c1eadd72dc8368a1d44e147a893dec8d5ea6bba5109515eb62e5d8365a7de203"
         },
         "specs/WakeArmingShards.tla": {
-          "content_hash": "5361f36dd3257c487b48750740b462747d1e1ebc54eaee343155fe83b24068e3"
+          "content_hash": "49984754cddd7073f661b28ad1f9150dec79dc234a7def137921beff4cfc6bb1"
         }
       }
     },
@@ -165,7 +165,7 @@
     "invariant.budget_conservation": {
       "verifier_files": {
         "conformance/scenarios/agents/budget-crash-charged.json": {
-          "content_hash": "c8e27ba4313764d386e25baadae1d8ffcbbab3cdb8047349b4fbe309ea602378"
+          "content_hash": "53b3faf9b1c5aa9604dbcf508896172441fa5bd97cbd07f1e0be87f37fabf32e"
         },
         "e2e/tests/agents/budgets.e2e.ts": {
           "content_hash": "89d3876772293b8aa6dd83e75478855d52e242a7f9e60e6ef5531aad944d35cb"
@@ -174,7 +174,7 @@
           "content_hash": "f4439c5d513d954b49212e14dae5d5fd6e0f3c2b783da5ebf7d6ad8010be2334"
         },
         "specs/AgentBudget.tla": {
-          "content_hash": "e21ae1aac86d4fffa95c11c942690537f1f2ffc82ef1fb674e3489edbf516eb5"
+          "content_hash": "2201904b4f6c45ad568887696e0ef026e6aecaf3896f4bef820ebf905bf428f4"
         }
       }
     },
@@ -245,14 +245,14 @@
           "content_hash": "744f9853345f9d7bd2052c769b664429c78e279acc9b624d6c34889716d979c6"
         },
         "specs/MetricRounds.tla": {
-          "content_hash": "92b2aa0922d61249c99167896a418d07b71d1ee318e2111d076e2da56aaaf9ce"
+          "content_hash": "ae351c46bc172db84c25422c0defdb230dc76ee4e8b00403aac1d1de5b5808f2"
         }
       }
     },
     "invariant.decode_once": {
       "verifier_files": {
         "conformance/vectors/codec-envelopes.json": {
-          "content_hash": "134ece79a7d396c3e0e8f3a043255a4325ae527a4c35f618bc7167906f04e5ad"
+          "content_hash": "75cf1462b558fa62f465f7f56c4d77068da345e6017a8d7a4c0333a49a9ba3fb"
         },
         "e2e/tests/sdk-python/codec-envelopes.e2e.ts": {
           "content_hash": "1083da9dd6fe67d1cf3f8cbad47effec6ef044757aa2e635af3dc2bfe588726a"
@@ -277,7 +277,7 @@
           "content_hash": "0c0c091694877ec6ce3b0a234924350b13920729a92cee3f2be86f4bdf05d90d"
         },
         "specs/VersionDrain.tla": {
-          "content_hash": "ad47350532809faf80a30ab2b0445c69bac795cea8a2bf2c5be198720393370c"
+          "content_hash": "27e5dcf0295f99de0675577e8db45eba1c32d3da55bb3655350ab3819c1198be"
         }
       }
     },
@@ -367,7 +367,7 @@
           "content_hash": "e87d0e6629756fe36ea28b339d516af12dfe7a0b67bfe6292cf6ff8c4f849755"
         },
         "specs/FlowRatesJoint.tla": {
-          "content_hash": "5124a3d77eb2e6064ed89559a3d4d5ff7323312d1408c5b9c94f24f1547810ae"
+          "content_hash": "57fbb4fd306dad16bbaab497f08e6c65b392128a62f0797b70b1b58ab4eddede"
         }
       }
     },
@@ -476,10 +476,10 @@
           "content_hash": "ecad843b957277dab5fbb195809941253e8195a59d1348dd6ed378be969c37b9"
         },
         "specs/BucketRetire.tla": {
-          "content_hash": "1dbeead30e517a46cc949a4e54f0e93c01fd76f9902c1653ef21d8cecca9188a"
+          "content_hash": "189ba6eb75a3b7a71d2c39d2a398a6eb7e5b9468765a06a5927409cce0530b4e"
         },
         "specs/KeepMove.tla": {
-          "content_hash": "7788e5c6d67c5e1c68840de3873d491b29fdcdf2736f314f664ae158f8847f75"
+          "content_hash": "ca29f80b905183431927e51d6064f4d90ef25304b68051955a80ebc9b8c0220c"
         }
       }
     },
@@ -559,10 +559,10 @@
           "content_hash": "992f4f7bbe15b9da74ecc001840a5a16fa7cd543cfb35c904455c4ed28180256"
         },
         "specs/KeepMove.tla": {
-          "content_hash": "7788e5c6d67c5e1c68840de3873d491b29fdcdf2736f314f664ae158f8847f75"
+          "content_hash": "ca29f80b905183431927e51d6064f4d90ef25304b68051955a80ebc9b8c0220c"
         },
         "specs/TaskMove.tla": {
-          "content_hash": "65856365aab3bb17f0f28a1b900c9d1056412abbe88bedb06a5cbe0c7bd21fd6"
+          "content_hash": "789048520e8023e56fd1af6fcef9cf45d617c82c72d08922166a25af2a471952"
         }
       }
     },
@@ -613,7 +613,7 @@
           "content_hash": "c5a2d45094dd6be5b3c5ca5c4fd7a23a668c8966acf1aa49c725fd118a1262a1"
         },
         "specs/MigrationLoop.tla": {
-          "content_hash": "a509b21754bceeabd801ded8cc05b4fc5122058997b5f0021396b5dd595687f8"
+          "content_hash": "6361d680a43b3b5648c24c0409ade5b5c5f3672de00b7e17e6f7bd8bbcfa7f73"
         }
       }
     },
@@ -629,7 +629,7 @@
           "content_hash": "3b2b4dabb2b09b1fb9710dd9d02149b57a42d176b49c77d1acd5a16e35e42df6"
         },
         "specs/PatchGuard.tla": {
-          "content_hash": "f9fbe86109847994b2d880f61d3967989caf2f450a249b7b979a7b7f21cc93be"
+          "content_hash": "100e4379eb78929b95114c4d4f07952a4b368129c61a6dce5e3448b13256b5c5"
         }
       }
     },
@@ -690,7 +690,7 @@
           "content_hash": "9c6c45078e90a1b46744d99981ff61d00176c0fc0204093de12f3572906b619a"
         },
         "specs/MetricRounds.tla": {
-          "content_hash": "92b2aa0922d61249c99167896a418d07b71d1ee318e2111d076e2da56aaaf9ce"
+          "content_hash": "ae351c46bc172db84c25422c0defdb230dc76ee4e8b00403aac1d1de5b5808f2"
         }
       }
     },
@@ -706,7 +706,7 @@
           "content_hash": "ce15f40d155d26e5794b2609f5b0dfab7f4b9af6952079a0b4fb79fc8b52aa29"
         },
         "specs/FlowRates.tla": {
-          "content_hash": "079b69f3f7ec2606a809a2805da881fd5d048ae202390c21b1bec93563b4c26b"
+          "content_hash": "4bfe396842c8f53ab84a4d0433b54f1250e74abb5e2620d2562964bc94a06479"
         }
       }
     },
@@ -722,10 +722,10 @@
           "content_hash": "6d35f2e0986c20a29950532668148f313d8e374e34f56e9d3cd8a10acded9c0b"
         },
         "specs/RetentionFence.tla": {
-          "content_hash": "253fa09c5709682dcd35e57da6b7433404cbb76391a83e04845a479a2bbcae1d"
+          "content_hash": "c80b491463cd0937714c9117a370a6ecf083c5b1260ffc7c635af5d5781e3cec"
         },
         "specs/RetireCursor.tla": {
-          "content_hash": "be5831db09684dc60282162d0b3ad3b281371f87dd3df24d95ec888445e14cce"
+          "content_hash": "1abb9ab402e0db389c67241dc68faa946f801461b24cca367723cebc33a46faa"
         }
       }
     },
@@ -818,7 +818,7 @@
           "content_hash": "e0f85930d5ca70c4b6d60bcf31047e366e5473827188465de6acfd9a40fa8869"
         },
         "specs/MigrationLoop.tla": {
-          "content_hash": "a509b21754bceeabd801ded8cc05b4fc5122058997b5f0021396b5dd595687f8"
+          "content_hash": "6361d680a43b3b5648c24c0409ade5b5c5f3672de00b7e17e6f7bd8bbcfa7f73"
         }
       }
     },
@@ -983,7 +983,7 @@
           "content_hash": "041a1d579f34d6eac2b42902226bdfcb9e0375b33a8f9e0942be87ea97d9ff02"
         },
         "e2e/tests/stable/inventory.e2e.ts": {
-          "content_hash": "7c420da5d1a981c20ccb8b8b7fb3ba48d28ce886e758134248520e38514e94d4"
+          "content_hash": "b237d6162547c1d37ade819e37b7a6dfcf7fd1dbc5033c95522ec14d8cad0d19"
         }
       }
     },
@@ -1020,7 +1020,7 @@
       },
       "verifier_files": {
         "conformance/vectors/codec-envelopes.json": {
-          "content_hash": "134ece79a7d396c3e0e8f3a043255a4325ae527a4c35f618bc7167906f04e5ad"
+          "content_hash": "75cf1462b558fa62f465f7f56c4d77068da345e6017a8d7a4c0333a49a9ba3fb"
         },
         "e2e/tests/sdk-python/codec-envelopes.e2e.ts": {
           "content_hash": "1083da9dd6fe67d1cf3f8cbad47effec6ef044757aa2e635af3dc2bfe588726a"
@@ -1105,7 +1105,7 @@
           "content_hash": "99d0c2e6c554d0154e825f367c74c9ecd1ff0f12e39d3c4e5f4e44bab63798cf"
         },
         "e2e/tests/stable/inventory.e2e.ts": {
-          "content_hash": "7c420da5d1a981c20ccb8b8b7fb3ba48d28ce886e758134248520e38514e94d4"
+          "content_hash": "b237d6162547c1d37ade819e37b7a6dfcf7fd1dbc5033c95522ec14d8cad0d19"
         }
       }
     },
@@ -1115,7 +1115,7 @@
           "content_hash": "4e517db7764cb6d511f5493e3298fff8639270f10767cd53f7d3b4d9d49c9ee0"
         },
         "e2e/tests/stable/inventory.e2e.ts": {
-          "content_hash": "7c420da5d1a981c20ccb8b8b7fb3ba48d28ce886e758134248520e38514e94d4"
+          "content_hash": "b237d6162547c1d37ade819e37b7a6dfcf7fd1dbc5033c95522ec14d8cad0d19"
         }
       }
     },
@@ -1153,7 +1153,7 @@
           "content_hash": "f7c3390a42dbbca0cf3b7939528aee2754cbce9beb478ea97aec46567362b988"
         },
         "e2e/tests/stable/inventory.e2e.ts": {
-          "content_hash": "7c420da5d1a981c20ccb8b8b7fb3ba48d28ce886e758134248520e38514e94d4"
+          "content_hash": "b237d6162547c1d37ade819e37b7a6dfcf7fd1dbc5033c95522ec14d8cad0d19"
         }
       }
     },
@@ -1413,7 +1413,7 @@
           "content_hash": "89d3876772293b8aa6dd83e75478855d52e242a7f9e60e6ef5531aad944d35cb"
         },
         "specs/AgentBudget.tla": {
-          "content_hash": "e21ae1aac86d4fffa95c11c942690537f1f2ffc82ef1fb674e3489edbf516eb5"
+          "content_hash": "2201904b4f6c45ad568887696e0ef026e6aecaf3896f4bef820ebf905bf428f4"
         }
       }
     },
@@ -3095,7 +3095,7 @@
           "content_hash": "9c6c45078e90a1b46744d99981ff61d00176c0fc0204093de12f3572906b619a"
         },
         "specs/MetricRounds.tla": {
-          "content_hash": "92b2aa0922d61249c99167896a418d07b71d1ee318e2111d076e2da56aaaf9ce"
+          "content_hash": "ae351c46bc172db84c25422c0defdb230dc76ee4e8b00403aac1d1de5b5808f2"
         }
       }
     },
@@ -3568,7 +3568,7 @@
     "flow.charged_crash": {
       "verifier_files": {
         "conformance/scenarios/agents/budget-crash-charged.json": {
-          "content_hash": "c8e27ba4313764d386e25baadae1d8ffcbbab3cdb8047349b4fbe309ea602378"
+          "content_hash": "53b3faf9b1c5aa9604dbcf508896172441fa5bd97cbd07f1e0be87f37fabf32e"
         }
       }
     },
@@ -3581,7 +3581,7 @@
           "content_hash": "d71d2ca11940e1a72fb4a57252d4043f9dd8776a305e1493efdf4bd9270b8e3c"
         },
         "specs/WakeArmingShards.tla": {
-          "content_hash": "5361f36dd3257c487b48750740b462747d1e1ebc54eaee343155fe83b24068e3"
+          "content_hash": "49984754cddd7073f661b28ad1f9150dec79dc234a7def137921beff4cfc6bb1"
         }
       }
     },
@@ -3601,7 +3601,7 @@
           "content_hash": "f6057ab239a482bffd22a5ea9bd66d7060ea51b861189d04f1bb2fe4aab31b95"
         },
         "specs/MetricRounds.tla": {
-          "content_hash": "92b2aa0922d61249c99167896a418d07b71d1ee318e2111d076e2da56aaaf9ce"
+          "content_hash": "ae351c46bc172db84c25422c0defdb230dc76ee4e8b00403aac1d1de5b5808f2"
         }
       }
     },
@@ -3621,7 +3621,7 @@
           "content_hash": "377495310fa6a66d7d95e4c5e8ae63f84d81d89764ab5aa9a9bdd04501325f82"
         },
         "specs/MigrationLoop.tla": {
-          "content_hash": "a509b21754bceeabd801ded8cc05b4fc5122058997b5f0021396b5dd595687f8"
+          "content_hash": "6361d680a43b3b5648c24c0409ade5b5c5f3672de00b7e17e6f7bd8bbcfa7f73"
         }
       }
     },
@@ -3631,7 +3631,7 @@
           "content_hash": "ecad843b957277dab5fbb195809941253e8195a59d1348dd6ed378be969c37b9"
         },
         "specs/BucketRetire.tla": {
-          "content_hash": "1dbeead30e517a46cc949a4e54f0e93c01fd76f9902c1653ef21d8cecca9188a"
+          "content_hash": "189ba6eb75a3b7a71d2c39d2a398a6eb7e5b9468765a06a5927409cce0530b4e"
         }
       }
     },

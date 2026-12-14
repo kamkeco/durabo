@@ -1,5 +1,5 @@
-"""A worker stopped while a call of its claim loop is in flight (PY11-S1; wake arming's section 7,
-step 7, S8), as e2e/tests/sdk-python/wake-stop.e2e.ts drives it.
+"""A worker stopped while a call of its claim loop is in flight (PY11-S1, S8,
+.ael/wake.k, flow.idle_listener), as e2e/tests/sdk-python/wake-stop.e2e.ts drives it.
 
 listener_stop.py MODE
 

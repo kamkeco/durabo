@@ -1,8 +1,8 @@
 --------------------------- MODULE RetentionFence ---------------------------
 (***************************************************************************)
-(* The row-delete cursor's horizon (E17's history layout, "Retention per   *)
-(* queue inside a bucket", docs/design/upgrades-and-history.md, round 4,   *)
-(* Astra's B3-R3), designed, not built: judged by what an ordinary owner   *)
+(* The row-delete cursor's horizon (E17, .ael/history.k,                   *)
+(* invariant.retention_fence, round 4, Astra's B3-R3)                      *)
+(* is judged by what an ordinary owner                                     *)
 (* sees (other logins' backend_xid and backend_xmin, pg_prepared_xacts),   *)
 (* never by their xact_start, which it sees as null.                       *)
 (*                                                                         *)

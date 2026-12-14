@@ -19,7 +19,7 @@ Deploy new workflow code while old workflows are still running, without strandin
   - tasks already past that point keep the old path, and new ones take the new path;
   - the choice is recorded, so replays stay consistent;
   - a patch can be retired once no old task remains.
-- **Step identity** as one sequence per run, taken in program order, with each operation's kind and name recorded and compared on replay, so there are no string suffixes to collide (Absurd's `x`, `x`, `x#2` returned `[1, 2, 2]`) and a reorder is caught, which a sequence per name would accept ([versioning.md](../docs/design/versioning.md), section 2.2). Explicit keys remain possible.
+- **Step identity** as one sequence per run, taken in program order, with each operation's kind and name recorded and compared on replay, so there are no string suffixes to collide (Absurd's `x`, `x`, `x#2` returned `[1, 2, 2]`) and a reorder is caught, which a sequence per name would accept ([step identity](../.ael/versioning.k)). Explicit keys remain possible.
 - **Nondeterminism detection:** the kind, name and sequence of every durable operation is recorded. A replay that diverges quarantines the task with a diff, instead of carrying on down a different path.
 - **Offline replay:** `ripresa export` writes recorded histories from production, and each SDK's own replay (`python -m ripresa replay`) runs the new handler code against them, with no side effects, and reports which tasks would diverge. It runs in CI before a deploy.
 - **Version inventory and draining:**

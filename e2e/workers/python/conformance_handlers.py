@@ -295,7 +295,7 @@ def handler_for(instructions: list[dict[str, Any]], rt: Runtime) -> Callable[[ri
             kind = ins["op"]
             try:
                 if kind == "patch":
-                    # E11's patch (docs/design/versioning.md, section 2.8): if ctx.patched(id): new, else old.
+                    # E11's patch (.ael/versioning.k): if ctx.patched(id): new, else old.
                     # The branch's instructions run in its place, under the patch's op.
                     taken = ctx.patched(str(ins["id"]))
                     branch = ins.get("new" if taken else "old") or []

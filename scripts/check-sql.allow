@@ -185,7 +185,7 @@ function pg_is_in_recovery    whether the server is a hot standby, where drain_s
 function nextval              the drain signal's next value, taken by drain_version under drain_ack's row lock and once by the install
 function pg_sequence_last_value the drain signal's last value, outside MVCC: read by the drain check at REPEATABLE READ and SERIALIZABLE and by tick's catch-up
 
-# The checkpoint writers (E11, versioning.md section 2.1; the "writer" rule in scripts/check-sql.mjs):
+# The checkpoint writers (E11, .ael/versioning.k, invariant.patch_guard; the "writer" rule in scripts/check-sql.mjs):
 # the only functions that insert into ripresa.checkpoints. patched's conflict guard holds only if
 # every writer of a seq of 0 or more takes the task row lock before it inserts and keeps it until its
 # transaction ends; each line says how this one does.
@@ -214,7 +214,7 @@ function to_hex               an integer's hexadecimal text (cli_uuid_at: the mi
 function jsonb_strip_nulls    a JSON object without its null members (list_tasks: only the filters given go in the cursor)
 
 
-# Rate limits (E09, 780_flow_rates.sql, docs/design/rate-limits.md section 1): the bucket's exact
+# Rate limits (E09, 780_flow_rates.sql, .ael/limits.k): the bucket's exact
 # numeric arithmetic, each on numbers the engine computed, never on input text.
 function div                  numeric's exact integer quotient: the emission interval's ceiling, a debt's count of intervals, whole hours of a time
 function mod                  numeric's exact remainder beside div: whether the ceiling rounds up

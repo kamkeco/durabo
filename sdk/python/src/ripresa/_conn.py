@@ -206,7 +206,7 @@ RECORD_FIELDS = (
     "ripresa_task_id", "ripresa_epoch", "ripresa_queue", "ripresa_task", "ripresa_version", "ripresa_worker_id",
     "otelTraceID", "otelSpanID", "otelTraceSampled",
 )  # fmt: skip
-"""The attributes Ripresa's records carry (docs/design/observability.md, 2.7), when they have them."""
+"""The attributes Ripresa's records carry (.ael/catalog.k, log_contexts), when they have them."""
 
 
 class JsonLines(logging.Formatter):

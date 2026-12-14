@@ -1,9 +1,7 @@
 ---------------------------- MODULE BucketRetire ----------------------------
 (***************************************************************************)
-(* Retiring a partition of finished tasks: P2 of                           *)
-(* docs/design/upgrades-and-history.md (E17's history layout, designed,    *)
-(* not built), with xact_barrier as docs/design/versioning.md section 2.6  *)
-(* specifies it and E11's engine round builds it.                          *)
+(* Retiring a partition of finished tasks (E17, .ael/history.k)            *)
+(* uses xact_barrier from E11 (.ael/versioning.k).                         *)
 (*                                                                         *)
 (* Two buckets on a clock of whole units: b1 = [0, 1), which retires, and  *)
 (* b2, the newest, which outlives the run. One task T, a child whose       *)

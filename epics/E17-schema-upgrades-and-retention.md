@@ -30,7 +30,7 @@ Upgrading Ripresa, and keeping its history under control, never takes the system
 - **Dry runs** that show what a migration will do, which locks it takes, and roughly how long it lasts.
 - **History layout:**
   - active and finished tasks are kept apart, so the active set stays small;
-  - finished tasks are partitioned by when they expire and retained by dropping whole partitions; a task whose queue keeps it for less than a partition's width is deleted on time by a bounded cursor instead, so a short-retention queue beside a long one is never kept late ([design](../docs/design/upgrades-and-history.md), C);
+  - finished tasks are partitioned by when they expire and retained by dropping whole partitions; a task whose queue keeps it for less than a partition's width is deleted on time by a bounded cursor instead, so a short-retention queue beside a long one is never kept late ([retention](../.ael/history.k));
   - checkpoints, messages and attempts go with their task.
 - **Retention policies per queue** for finished tasks, idempotency keys, messages and schedule occurrences. They respect active waits and the links between parents and children.
 - **Vacuum:** autovacuum settings for the busiest tables, and guidance on long-running snapshots, which Opus measured raising idle claim cost from 2.4 to 12.5 ms.

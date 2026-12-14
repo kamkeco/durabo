@@ -2,7 +2,7 @@
 (***************************************************************************)
 (* Wake-ups by idle arming (E07): producers NOTIFY a shard only while one  *)
 (* of its workers is armed. Protocol in SQL terms:                         *)
-(* docs/design/wake-arming.md.                                             *)
+(* .ael/wake.k, invariant.armed_recheck.                                   *)
 (*                                                                         *)
 (* One shard. The arm is an advisory lock: an armed worker (the sentinel)  *)
 (* holds it exclusively at session level; a producer try-locks it shared,  *)

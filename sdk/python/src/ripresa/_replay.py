@@ -1,5 +1,5 @@
 """``python -m ripresa replay``: the application's handlers run against exported histories, with no
-database (docs/design/versioning.md, section 2.4, "Replay"; core contract, "Changing workflow code
+database (.ael/versioning.k, flow.replay_check; core contract, "Changing workflow code
 (E11)").
 
 The histories are ``ripresa export``'s file, format 1: a header line, then each task's lines (``task``,

@@ -4,7 +4,7 @@
 // function or argument, a Python name or parameter, a CLI flag or --json key, a metric, attribute,
 // reason or action) therefore fails here until the file is regenerated, and the regenerated file
 // shows the removal in review. The generator's own consistency checks (the contract against the
-// catalog, observability.md against the scrape, the SDK and explain) fail it too.
+// catalog, .ael/catalog.k against the scrape, the SDK and explain) fail it too.
 
 import { execFile } from 'node:child_process';
 import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';

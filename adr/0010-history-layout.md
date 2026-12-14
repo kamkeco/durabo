@@ -8,7 +8,7 @@ stands
 
 ADR 0006 keeps every task in `ripresa.tasks` and deletes a finished task and its history row by
 row once its queue's retention has passed. Measured on a model of that layout at 2M finished tasks
-(docs/design/upgrades-and-history.md, B), removing one expired day of 250,000 tasks took 376 s and
+(see [history placement](../.ael/history.k)), removing one expired day of 250,000 tasks took 376 s and
 1.8 GiB of WAL, its vacuum 42 s and 1.6 GiB more, and the next pass with nothing to delete read
 3,114 buffers (12 ms at the median) until that vacuum ran; the real retention job reads 187 buffers
 with nothing due on 10 queues, more with each queue. E17 asks for the active set kept apart,
@@ -34,7 +34,7 @@ that goes with its task.
   maintenance loop (the migration client's twin, outside any transaction) only detaches an expired
   partition, `DETACH PARTITION ... CONCURRENTLY` or `... FINALIZE`, once `ripresa.xact_barrier`
   shows no transaction can still route a task into it and no snapshot older than its last move out
-  survives (P2 of the design).
+  survives (see [bucket retirement](../.ael/history.k)).
 - A bucket is sealed, then every task in it that E06's keep rule may still need is moved once to the
   newest partition, its idempotency reservation with it, before the partition goes. When no
   maintenance loop runs, `tick` empties expired partitions row by row in bounded batches, marking

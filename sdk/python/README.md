@@ -642,7 +642,7 @@ A receive or a durable send named by its topic (the default) is `receive` or `me
 can carry business identifiers, so it is an attribute, `ripresa.wait.topic`. Every span carries
 `messaging.system = "ripresa"`, `messaging.destination.name` (the queue), `ripresa.task.id`,
 `ripresa.task.name` and `ripresa.task.version`; the full list of attributes is in
-[observability](../../docs/design/observability.md) 2.6 and 2.8, and [versioning](../../docs/versioning.md)
+the [observability catalog](../../.ael/catalog.k), and [versioning](../../docs/versioning.md)
 covers them. A replayed step, sleep, wait or transaction is still a span, with
 `ripresa.step.replayed = true`. One task's attempts are siblings under its producer's `send` span, and
 a child's attempts are under its parent's spawn: a workflow and its children are one trace.
@@ -725,8 +725,8 @@ app = ripresa.App(dsn, encryption=AesGcmSiv(keys, current="2026-11"))
 
 ## Changing workflow code
 
-Deployed code must replay the histories of the tasks it finds (docs/design/versioning.md; core
-contract, "Changing workflow code (E11)"). Every durable call takes the run's next sequence number in
+Deployed code must replay the histories of the tasks it finds. See [workflow versioning](../../.ael/versioning.k)
+and the core contract, "Changing workflow code (E11)". Every durable call takes the run's next sequence number in
 program order, and a replay checks each call's kind and name against its record: a reordered, renamed
 or removed step quarantines the task with exactly `{"type": "nondeterminism", "message", "seq",
 "replayed": {"kind", "name"}, "recorded": {"kind", "name"}}` (`{"kind": "return"}` for a handler that
