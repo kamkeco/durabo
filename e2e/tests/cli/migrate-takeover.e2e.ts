@@ -320,11 +320,12 @@ test('FD2e: each key needs its own committed intent, using the test clock when s
         and details ->> 'pid' = $1 order by seq desc limit 1`, [String(pid)]);
     await caller.query('commit');
     const planText = plan.rows.map((r: { 'QUERY PLAN': string }) => r['QUERY PLAN']).join('\n');
+    const condLine = planText.split('\n').find((l) => l.includes('Index Cond:')) ?? '';
     expect(planText).toContain('audit_migrate_takeover');
     expect(planText).not.toContain('Sort');
-    expect(planText).toContain('Index Cond');
-    expect(planText).toContain('actor');
-    expect(planText).toContain('caller_pid');
+    expect(condLine).toContain('actor');
+    expect(condLine).toContain("'caller_pid'");
+    expect(condLine).toContain("'pid'");
     await caller.query("set ripresa.fake_now = '2001-02-03T04:06:07Z'");
     expect(await lock(caller)).toEqual({ status: 'takeover', pid });
     expect(await alive(db, pid)).toBe(true);

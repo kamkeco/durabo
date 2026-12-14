@@ -66,7 +66,11 @@ _HOLDER: Final = (
 
 
 class _DeadlineReached(Exception):
-    """An acquisition call was canceled by the statement timeout set to the deadline."""
+    """The acquisition deadline passed (either before dispatch or by canceling a call in flight)."""
+
+    def __init__(self, *, canceled: bool = True) -> None:
+        super().__init__()
+        self.canceled = canceled
 
 
 """A step's errors after which the loop backs off and goes back to call 5 (call 6)."""
@@ -448,6 +452,8 @@ class _Loop:
         deadline = time.monotonic() + self.lock_wait
         session_timeout = str(self.scalar("statement_timeout", "select current_setting('statement_timeout')"))
         said = ""
+        last_advice = ""
+        last_pid: int | None = None
         ended: int | None = None
         audited: dict[int, str] = {}  # each holder's takeover answer: when the engine audited it
         again: int | None = None
@@ -462,7 +468,11 @@ class _Loop:
                     session_timeout,
                     allow_past=first,
                 )
-            except _DeadlineReached:
+            except _DeadlineReached as exc:
+                if not exc.canceled and last_advice:
+                    raise MigrationLockHeld(
+                        f"the migration lock is held: {last_advice}", advice=last_advice, pid=last_pid
+                    ) from None
                 self.gave_up(session_timeout)
             first = False
             row = found[0]
@@ -472,6 +482,8 @@ class _Loop:
                 # without signalling this holder. Ask again at once to end only a holder so audited
                 # (re-review D2b-1). The same answer twice in a row waits 50 ms rather than spin.
                 pid = int(row["pid"])
+                last_advice = str(row["advice"] or "")
+                last_pid = pid
                 if pid == again:
                     self.sleep(max(0.0, min(0.05, deadline - time.monotonic())))
                 elif pid not in audited:
@@ -481,13 +493,14 @@ class _Loop:
                     )
                 audited.setdefault(pid, str(row["asked"]))
                 if time.monotonic() >= deadline:
-                    advice = str(row["advice"] or "")
-                    raise MigrationLockHeld(f"the migration lock is held: {advice}", advice=advice, pid=pid)
+                    raise MigrationLockHeld(f"the migration lock is held: {last_advice}", advice=last_advice, pid=pid)
                 again = pid
                 continue
             again = None
             if status == "held by your login role":
                 pid = int(row["pid"])
+                last_advice = str(row["advice"] or "")
+                last_pid = pid
                 mlog.warning(
                     "ending session %d of this client's login role, which holds the migration lock with its role set"
                     " to the owner",
@@ -504,15 +517,15 @@ class _Loop:
             if status != "held":
                 raise MigrationError(f"migrate_lock: an answer this client doesn't know: {status}", call="migrate_lock")
             advice = str(row["advice"] or "")
+            raw_pid = row["pid"]
+            last_advice = advice
+            last_pid = None if raw_pid is None else int(raw_pid)
             if advice != said:
                 said = advice
                 mlog.warning("waiting for the migration lock: %s", advice)
             left = deadline - time.monotonic()
             if left <= 0:
-                pid = row["pid"]
-                raise MigrationLockHeld(
-                    f"the migration lock is held: {advice}", advice=advice, pid=None if pid is None else int(pid)
-                )
+                raise MigrationLockHeld(f"the migration lock is held: {advice}", advice=advice, pid=last_pid)
             self.sleep(min(1.0, left))
 
     def bounded(
@@ -532,7 +545,7 @@ class _Loop:
         ``held`` while it is still there, and ``lock`` asks again) can't run past the deadline. A call
         always gets ``_MIN_CALL_MS``, so a try that doesn't wait answers even at the deadline. Canceled by that timeout, the call has reached the deadline: ``_DeadlineReached``."""
         if not allow_past and time.monotonic() >= deadline:
-            raise _DeadlineReached
+            raise _DeadlineReached(canceled=False)
         left_ms = max(_MIN_CALL_MS, math.ceil((deadline - time.monotonic()) * 1000))
         self.rows("set statement_timeout", sql.SQL("set statement_timeout = {}").format(sql.Literal(left_ms)))
         self.stopped()
@@ -540,7 +553,7 @@ class _Loop:
             self.rows(
                 "set statement_timeout", sql.SQL("set statement_timeout = {}").format(sql.Literal(session_timeout))
             )
-            raise _DeadlineReached
+            raise _DeadlineReached(canceled=False)
         try:
             cur = self.conn.cursor(row_factory=dict_row)
             cur.execute(query, params)

@@ -454,7 +454,7 @@
           "content_hash": "072c77f3ce00fdfcef8792ba2fa9edc51555b4ad341ba1dd318f4e09ed62df71"
         },
         "e2e/tests/cli/migrate-takeover.e2e.ts": {
-          "content_hash": "4710272d3866b96ac9f0aa0374ba0e179a7e9841a3f26ea529dd6fe7f58505d4"
+          "content_hash": "2a8c1aaf0db8ec5afdad970d99cf9843be3dbcb945016e36afd526cea077753e"
         },
         "e2e/tests/migrations/loop.e2e.ts": {
           "content_hash": "c10dcac7937138b320f7dc0e1af829d14425eb16e0eeb197cc7c52e55e50a185"
@@ -3394,7 +3394,7 @@
           "content_hash": "01c20a70597b5bb7657c66295b73b4c9bb704889a81ca1b8b67b9cf180b5296e"
         },
         "e2e/tests/cli/migrate-takeover.e2e.ts": {
-          "content_hash": "4710272d3866b96ac9f0aa0374ba0e179a7e9841a3f26ea529dd6fe7f58505d4"
+          "content_hash": "2a8c1aaf0db8ec5afdad970d99cf9843be3dbcb945016e36afd526cea077753e"
         },
         "e2e/tests/migrations/owner.e2e.ts": {
           "content_hash": "653cdaba376809dc45775c99041960a56a7d60e34fd4b4dafde8ca6e9cbae46b"
