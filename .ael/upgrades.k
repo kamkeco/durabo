@@ -109,7 +109,7 @@ impl.Bind(ref.component("upgrades").state("ledger")) {
 
 ael.Operation(ref.component("upgrades"), "lock") {
     title = "Acquire or diagnose migration lock"
-    statement = "Use a dedicated owner or SET ROLE session, autocommit READ COMMITTED, client_connection_check_interval 1 s. Acquire migration then maintenance key without stacking. Report holder PID, login, application and advice. Takeover first commits a migrate_takeover audit row and returns takeover without signalling; a second call signals only a holder named by that committed row within 60 s. Dry runs refuse takeover."
+    statement = "Use a dedicated owner or SET ROLE session, autocommit READ COMMITTED, client_connection_check_interval 1 s. Acquire migration then maintenance key without stacking. Report holder PID, login, application and advice. Takeover commits an intent for a single key, caller and holder without signalling that holder. Match the caller login, PID and backend start. Check the 60 s window after the audit read. Retry the key and verify the exact grant and session in this database before any signal, including the own-login handoff. Reject dry-run takeover before connecting."
     effects = ["io"]
     pre = [
         "Never use transaction pooling. Inspect machinery_version first. Install absent databases atomically, or bootstrap only 970–974 for a qualifying legacy install."
@@ -125,7 +125,7 @@ ael.Operation(ref.component("upgrades"), "lock") {
 }
 
 impl.Bind(ref.component("upgrades").operation("lock")) {
-    code = [impl.file("sql/ripresa/971_migrate_lock.sql")]
+    code = [impl.file("sql/ripresa/050_tables.sql"), impl.file("sql/ripresa/971_migrate_lock.sql")]
     verified_by = [
         impl.file("e2e/tests/cli/migrate-deadline.e2e.ts")
         impl.file("e2e/tests/migrations/owner.e2e.ts")

@@ -55,3 +55,31 @@ test.describe('python sdk: migrate takeover audit (FD2d)', () => {
     }
   });
 });
+
+for (const api of ['sync', 'async']) {
+  test(`FD2e: ${api} dry run refuses takeover before a virtual clock can connect`, async ({ python }) => {
+    const run = await migrator(python, 'postgresql://nobody@127.0.0.1:1/nothing', [
+      '--virtual-clock', ...(api === 'async' ? ['--async'] : []), '--options', JSON.stringify({ dry_run: true, takeover: true }),
+    ]);
+    expect({ code: run.code, error: run.out.error, message: run.out.message }, run.log).toEqual({
+      code: 1, error: 'ValueProfileError', message: expect.stringContaining('a dry run changes nothing and ends no session'),
+    });
+  });
+}
+
+test('FD2e: lock_wait=0 permits one takeover request and leaves the live holder alone', async ({ db, python }) => {
+  const holder = new pg.Client({ connectionString: db.directUrl });
+  holder.on('error', () => {});
+  await holder.connect();
+  try {
+    const { pid } = (await holder.query<{ pid: number }>('select pg_backend_pid() as pid from ripresa.migrate_lock()')).rows[0]!;
+    const run = await migrator(python, db.directUrl, ['--options', JSON.stringify({ takeover: true, lock_wait: 0 })]);
+    const alive = await db.query('select pid from pg_stat_activity where pid = $1', [pid]);
+    expect({ code: run.code, error: run.out.error, sqlstate: run.out.sqlstate, pid: run.out.pid, alive }).toEqual({
+      code: 1, error: 'MigrationLockHeld', sqlstate: '55P03', pid, alive: [{ pid }],
+    });
+    expect(await db.query("select action from ripresa.audit where action = 'migrate_takeover'")).toHaveLength(1);
+  } finally {
+    await holder.end().catch(() => {});
+  }
+});

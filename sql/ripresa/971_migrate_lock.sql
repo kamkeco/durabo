@@ -68,43 +68,54 @@ end $$;
 -- transaction, and a row written in the call that signals would roll back with that call (a
 -- client's deadline cancels it) after the session was ended. So migrate_lock(true), finding a
 -- holder it may end, first writes a migrate_takeover row naming that holder and answers takeover,
--- signalling nothing; the row commits with that call (call 2 runs in autocommit). Only the next
--- call signals, and only a holder that a committed row of this session (its pid and login) names
+-- without signalling that holder; the row commits with that call (call 2 runs in autocommit). Only the next
+-- call signals, and only a holder that a committed row of this session (pid, start and login) names
 -- by pid and backend_start, written in the last 60 s: a pid another session reused since has
 -- another backend_start and is never signalled.
 --
 -- The state of this session's newest takeover row for holder (p_pid, p_start) of the last 60 s:
 -- null when there is none, committed, or in progress when this very transaction wrote it (a second
--- call in the transaction of the first, which signals nothing: its row could still roll back).
-create function ripresa.migration_takeover_state(p_pid int, p_start timestamptz) returns text
-language sql volatile
+-- call in the same transaction cannot signal this holder because its row could still roll back).
+create function ripresa.migration_takeover_state(p_pid int, p_login name, p_start timestamptz, p_lock text,
+                                                 p_caller_start timestamptz) returns text
+language plpgsql volatile
 set search_path = pg_catalog, pg_temp
 as $$
-  select pg_xact_status((a.details ->> 'xact')::xid8)
+declare
+  v_at timestamptz;
+  v_xact xid8;
+begin
+  select a.at, (a.details ->> 'xact')::xid8 into v_at, v_xact
   from ripresa.audit as a
-  where a.action = 'migrate_takeover' and a.actor = session_user
+  where a.action = 'migrate_takeover' and a.actor = session_user::text
     and a.details ->> 'caller_pid' = pg_backend_pid()::text
-    and a.details ->> 'pid' = p_pid::text
+    and (a.details ->> 'caller_backend_start')::timestamptz = p_caller_start
+    and a.details ->> 'pid' = p_pid::text and a.details ->> 'login' = p_login::text
     and (a.details ->> 'backend_start')::timestamptz is not distinct from p_start
-    and a.at >= ripresa.now() - interval '60 seconds'
+    and a.details ->> 'lock' = p_lock
   order by a.seq desc
-  limit 1
-$$;
+  limit 1;
+  -- The lookup itself can block. Read the live database clock (or the test clock) afterwards.
+  if found and v_at >= ripresa.fence_now() - interval '60 seconds' then
+    return pg_xact_status(v_xact);
+  end if;
+  return null;
+end $$;
 
 -- Writes the migrate_takeover row for a holder of the migration (70) or maintenance (71) key,
 -- whatever the session's ripresa.migrate_dry_run says: a dry run never takes over (its clients
 -- refuse --takeover before they connect), and a takeover is audited always. xact is the writing
 -- transaction (pg_current_xact_id), which migration_takeover_state asks pg_xact_status about.
 create function ripresa.migration_takeover_audit(p_pid int, p_login name, p_application text, p_start timestamptz,
-                                                  p_state text, p_key int) returns void
+                                                  p_state text, p_lock text, p_caller_start timestamptz) returns void
 language plpgsql volatile
 set search_path = pg_catalog, pg_temp
 as $$
 begin
   perform ripresa.audit('migrate_takeover', null, null, jsonb_build_object(
     'pid', p_pid, 'login', p_login, 'application', p_application, 'backend_start', p_start, 'state', p_state,
-    'lock', case p_key when ripresa.migration_lock_key() then 'migration' else 'maintenance' end,
-    'caller_pid', pg_backend_pid(), 'xact', pg_current_xact_id()::text));
+    'lock', p_lock, 'caller_pid', pg_backend_pid(), 'caller_backend_start', p_caller_start,
+    'xact', pg_current_xact_id()::text));
 end $$;
 
 -- Takes keys 70 and 71 for this session, without waiting: acquired, or held with the session
@@ -112,7 +123,7 @@ end $$;
 -- gives up (contract, "The loop"). Any role can take an advisory key, since they need no
 -- privilege, so the holder may not be a migrator at all (ADR 0009, "Who may hold the lock").
 -- p_takeover ends a holder that is a session of the owner (a stuck client, say) and takes its
--- place: takeover first, which audits it and signals nothing (above), then, called again,
+-- place: takeover first, which audits it without signalling it (above), then, called again,
 -- taken over. It waits for that session at most about 1 s (round 7): a session still there
 -- then is answered held, so the client's one deadline decides what happens next (contract, "The
 -- loop", call 2). pg_stat_activity names a session by its login role, never the role it set,
@@ -137,6 +148,8 @@ declare
   v_took int;
   v_owner name;
   v_lock text;
+  v_caller_start timestamptz;
+  v_intent text;
   v_until timestamptz;
   v_lingers boolean := false;
   h record;
@@ -168,23 +181,33 @@ begin
       v_lock := case v_key when 70 then 'migration' else 'maintenance' end;
       -- A holder this call may end (the owner's session) or hand to the client to end (one of
       -- this login role): ended only once a committed takeover row of this session names it.
-      -- Without one: the row, and takeover, which signals nothing; the client calls again at once.
-      -- A session of this login role that isn't the owner's shows the owner no backend_start (nor
-      -- state): its row names the pid and login, and the client, which ends it as that login role,
-      -- ends it only if it started before its takeover answer (contract, "The loop", call 2).
-      if p_takeover and ((h.usename = v_owner and h.backend_start is not null) or h.usename = session_user)
-         and ripresa.migration_takeover_state(h.pid, h.backend_start) is distinct from 'committed' then
-        if ripresa.migration_takeover_state(h.pid, h.backend_start) is null then
-          perform ripresa.migration_takeover_audit(h.pid, h.usename, h.application_name, h.backend_start, h.state, v_key);
+      -- SET ROLE can hide even our own backend_start. In that case the client recorded it
+      -- as the login role before asking for takeover. Never match a missing caller identity.
+      if p_takeover and ((h.usename = v_owner and h.backend_start is not null) or h.usename = session_user) then
+        select coalesce(a.backend_start, nullif(current_setting('ripresa.migrate_caller_start', true), '')::timestamptz)
+          into v_caller_start from pg_stat_activity as a where a.pid = pg_backend_pid();
+        if v_caller_start is null then
+          raise exception using errcode = '55000',
+            message = 'migrate_lock: record this login''s backend_start in ripresa.migrate_caller_start before SET ROLE';
         end if;
-        status := 'takeover'; pid := h.pid; holder := h.usename; application := h.application_name;
-        since := h.backend_start; state := h.state; query := h.query;
-        advice := format(
-          'session %s of %s holds Ripresa''s %s lock (advisory key (%s, %s)): its takeover is audited (migrate_takeover), '
-          'and the row commits with this call; call migrate_lock(true) again, in a transaction of its own, to end it',
-          h.pid, h.usename, v_lock, ripresa.lock_space(), v_key);
-        return next;
-        return;
+        v_intent := ripresa.migration_takeover_state(h.pid, h.usename, h.backend_start, v_lock, v_caller_start);
+        -- The previous owner may have unlocked and returned its connection to a pool while
+        -- the audit was locked. Prefer taking a free key, even if the session is still alive.
+        exit when pg_try_advisory_lock(ripresa.lock_space(), v_key);
+        if v_intent is distinct from 'committed' then
+          if v_intent is null then
+            perform ripresa.migration_takeover_audit(h.pid, h.usename, h.application_name, h.backend_start,
+                                                      h.state, v_lock, v_caller_start);
+          end if;
+          status := 'takeover'; pid := h.pid; holder := h.usename; application := h.application_name;
+          since := h.backend_start; state := h.state; query := h.query;
+          advice := format(
+            'session %s of %s holds Ripresa''s %s lock (advisory key (%s, %s)): its takeover is audited (migrate_takeover), '
+            'and the row commits with this call; call migrate_lock(true) again, in a transaction of its own, to end it',
+            h.pid, h.usename, v_lock, ripresa.lock_space(), v_key);
+          return next;
+          return;
+        end if;
       end if;
       if p_takeover and h.usename = v_owner and v_try < 3 then
         -- Without a timeout, which would make the server wait for the session up to that long,
@@ -195,9 +218,16 @@ begin
         -- cached copy of pg_stat_activity, so each look reads it afresh. Gone: the lock is tried
         -- again, as after any holder. Still there (blocked in a write, or in a program that
         -- ignores the signal): held, saying so. Only the session the audit names is signalled: its
-        -- pid and backend_start, read afresh.
+        -- pid, backend_start and ownership of this exact key, read afresh.
         perform pg_stat_clear_snapshot();
-        perform pg_terminate_backend(a.pid) from pg_stat_activity as a where a.pid = h.pid and a.backend_start = h.backend_start;
+        perform pg_terminate_backend(a.pid)
+        from pg_stat_activity as a join pg_locks as l on l.pid = a.pid
+        where a.pid = h.pid and a.backend_start = h.backend_start and a.usename = v_owner
+          and l.locktype = 'advisory' and l.granted and l.objsubid = 2
+          and l.database = (select d.oid from pg_database as d where d.datname = current_database())
+          and l.classid = ripresa.lock_space()::oid and l.objid = v_key::oid
+        limit 1;
+        continue when not found;
         v_until := clock_timestamp() + interval '1 second';
         loop
           perform pg_stat_clear_snapshot();

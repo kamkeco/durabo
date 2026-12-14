@@ -257,6 +257,9 @@ create table ripresa.audit (
   details jsonb not null default '{}'
 );
 create index audit_task on ripresa.audit (task_id, seq);
+-- Find a caller's latest intent for one holder without walking unrelated administrative history.
+create index audit_migrate_takeover on ripresa.audit (actor, (details ->> 'caller_pid'), (details ->> 'pid'), seq desc)
+  where action = 'migrate_takeover';
 
 -- Rows that a maintenance job could neither process nor quarantine (design rule 6: never silent).
 create table ripresa.maintenance_errors (

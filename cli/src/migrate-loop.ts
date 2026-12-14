@@ -277,19 +277,37 @@ class LockDeadline {
  * its answer, false or a warning included, proves nothing: the session is gone once
  * pg_stat_activity no longer shows it, looked for every 50 ms until the deadline.
  */
-async function endOwnSession(client: pg.Client, pid: number, before: string, deadline: LockDeadline, waitMs: number, target: Target): Promise<void> {
+async function endOwnSession(client: pg.Client, pid: number, before: string, deadline: LockDeadline, waitMs: number, target: Target): Promise<boolean> {
   const late = (): CliError => new CliError('held', `session ${pid} at ${target.description}, which holds the migration lock, didn't end within --lock-wait-ms (${waitMs} ms)`,
     `see why it doesn't end (pg_stat_activity shows session ${pid}'s state and wait event: a backend blocked in a program or a write ends once that returns), then run \`ripresa migrate --takeover\` again`);
-  const role = ((await deadline.call(() => client.query<{ role: string }>('select current_user as role'), late)).rows[0] as { role: string }).role;
+  // The owner takes 70 then 71, so the first missing key is the one just handed off.
+  const { role, space, key } = (await deadline.call(() => client.query<{ role: string; space: number; key: number }>(`
+    select current_user as role, ripresa.lock_space() as space,
+           case when ripresa.migration_locks_mine() = 0 then ripresa.migration_lock_key()
+                else ripresa.maintenance_lock_key() end as key`), late)).rows[0]!;
   await deadline.call(() => client.query('set role none'), late);
+  let sent = false;
   try {
-    // Only the session the takeover audited: one that started before its takeover answer (a pid
-    // another session reused since started after it; re-review D2b-1).
-    await deadline.call(() => client.query('select pg_terminate_backend(a.pid) from pg_stat_activity as a where a.pid = $1 and a.usename = session_user and a.backend_start < $2::timestamptz', [pid, before]), late);
-    while ((await deadline.call(() => client.query('select 1 from pg_stat_activity where pid = $1', [pid]), late)).rows.length > 0) {
+    // The holder may have unlocked between the answer and SET ROLE NONE. Only the login
+    // can see its exact start. Check it again alongside the granted key at the signal.
+    const { acquired, started } = (await deadline.call(() => client.query<{ acquired: boolean; started: string | null }>(`
+      select pg_try_advisory_lock($1, $2) as acquired,
+             (select backend_start::text from pg_catalog.pg_stat_activity
+               where pid = $3 and usename = session_user and backend_start < $4::timestamptz) as started`, [space, key, pid, before]), late)).rows[0]!;
+    if (!acquired && started !== null) {
+      const signal = await deadline.call(() => client.query(`
+        select pg_terminate_backend(a.pid) from pg_catalog.pg_stat_activity a join pg_catalog.pg_locks l on l.pid = a.pid
+       where a.pid = $1 and a.usename = session_user and a.backend_start = $2::timestamptz
+         and l.locktype = 'advisory' and l.granted and l.objsubid = 2
+         and l.database = (select oid from pg_catalog.pg_database where datname = current_database())
+         and l.classid = $3::oid and l.objid = $4::oid limit 1`, [pid, started, space, key]), late);
+      sent = signal.rows.length > 0;
+    }
+    while (sent && (await deadline.call(() => client.query('select 1 from pg_stat_activity where pid = $1', [pid]), late)).rows.length > 0) {
       await sleep(Math.min(50, deadline.left()));
     }
     await deadline.call(() => client.query("select set_config('role', $1, false)", [role]), late);
+    return sent;
   } catch (error) {
     // At the deadline, the role back (without the bound, which has passed), so the session can
     // release what it took (takeLock); any other failure closes the session anyway.
@@ -321,6 +339,12 @@ const HELD_FIX = 'run `ripresa migrate` again once that session is done; when it
  * --takeover with it).
  */
 async function takeLock(client: pg.Client, target: Target, o: LoopOptions): Promise<LoopResult['lock']> {
+  // SET ROLE can hide our own start. Read it as the login in one implicit transaction.
+  if (o.takeover) {
+    await client.query(`set local role none;
+      select pg_catalog.set_config('ripresa.migrate_caller_start', backend_start::text, false)
+      from pg_catalog.pg_stat_activity where pid = pg_catalog.pg_backend_pid()`);
+  }
   const session = ((await client.query<{ v: string }>("select current_setting('statement_timeout') as v")).rows[0] as { v: string }).v;
   const deadline = new LockDeadline(client, o.lockWaitMs, session);
   let last: LockRow | undefined;
@@ -341,7 +365,7 @@ async function takeLock(client: pg.Client, target: Target, o: LoopOptions): Prom
       const lock = (await (o.lockWaitMs === 0 ? ask() : deadline.call(ask, late))).rows[0] as LockRow;
       if (lock.status === 'takeover') {
         // The engine wrote the takeover's audit row in that call, which committed with it, and
-        // signalled nothing; the next call ends only a holder so audited. Asked again at once; the
+        // did not signal that holder. The next call ends only a holder so audited. Asked again at once; the
         // same answer twice in a row (its row not yet seen committed) waits 50 ms.
         const pid = lock.pid as number;
         if (again === pid) await sleep(Math.min(50, deadline.left()));
@@ -354,9 +378,9 @@ async function takeLock(client: pg.Client, target: Target, o: LoopOptions): Prom
       if (lock.status === 'held by your login role') {
         last = lock;
         o.log(`ending session ${lock.pid} of this login role, which holds the migration lock with its role set to the owner`);
-        await endOwnSession(client, lock.pid as number, audited.get(lock.pid as number) ?? lock.asked, deadline, o.lockWaitMs, target);
-        // That holder is gone: the next answer names the next one, if any.
-        ended = lock.pid;
+        if (await endOwnSession(client, lock.pid as number, audited.get(lock.pid as number) ?? lock.asked, deadline, o.lockWaitMs, target)) {
+          ended = lock.pid;
+        }
         last = undefined;
         continue;
       }

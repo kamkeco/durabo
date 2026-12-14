@@ -709,11 +709,13 @@ own login role and set its role to the owner is ended by `migrate --takeover --r
 that same login, which ends it as the login role ("held by your login role"). `--takeover` never ends
 another login's session: its own role, a superuser or a member of `pg_signal_backend` ends it, with
 the `pg_terminate_backend` the advice gives. Ending a session is audited before it happens: the
-engine's first answer to a takeover (`takeover`) writes a `migrate_takeover` row naming the session,
-which commits with that call, and signals nothing; `migrate` then asks again at once, and only that
-answer ends the session the committed row names (its pid and start time, so a pid reused by another
-session since is never ended; a session of your own login role, whose start the owner can't see, is
-ended only if it started before the takeover answer). `--dry-run` with `--takeover` is refused (exit 2) before connecting:
+engine's `takeover` answer records the calling session, the holder and the key in a
+`migrate_takeover` row without signalling that holder. The CLI asks again under the same deadline.
+The engine checks the 60-second window after reading the audit. Before a signal the engine or CLI
+tries the key again and checks that the same session still holds that key in this database.
+A connection returned to the pool after releasing the key can continue working. For a holder of your login
+role the CLI checks the session's start against the time of the audited request as that login.
+`--dry-run` with `--takeover` is refused (exit 2) before connecting:
 a dry run changes nothing and ends no session.
 
 One deadline, `--lock-wait-ms` from the first try on a monotonic clock, bounds every call of the

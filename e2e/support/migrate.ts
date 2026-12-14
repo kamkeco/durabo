@@ -282,22 +282,37 @@ async function lateStop(client: pg.Client, message: string): Promise<never> {
  * NONE), and only while that pid is still a session of it; then sets the role back. Each call runs
  * under the deadline: past it, the run stops with 55P03 naming the session.
  */
-async function endOwnSession(client: pg.Client, pid: number, before: string, deadline: Deadline, options: MigrateOptions): Promise<void> {
-  const role = (await client.query<{ role: string }>('select current_user as role')).rows[0]!.role;
+async function endOwnSession(client: pg.Client, pid: number, before: string, deadline: Deadline, options: MigrateOptions): Promise<boolean> {
+  const { role, space, key } = (await client.query<{ role: string; space: number; key: number }>(`
+    select current_user as role, ripresa.lock_space() as space,
+           case when ripresa.migration_locks_mine() = 0 then ripresa.migration_lock_key()
+                else ripresa.maintenance_lock_key() end as key`)).rows[0]!;
   const alive =
     options.sessionAlive ?? (async (c: pg.Client, p: number): Promise<boolean> => (await c.query('select 1 from pg_stat_activity where pid = $1', [p])).rows.length > 0);
+  let sent = false;
   let late = false;
   await client.query('set role none');
   try {
-    // Without a timeout of its own, which would wait for the session on the server whatever the
-    // deadline: its answer, false or a warning included, proves nothing, and the session is gone
-    // only once pg_stat_activity no longer shows it, looked for every 50 ms until the deadline.
-    const asked = await bounded(client, deadline, () =>
-      // Only the session the takeover audited: one that started before its takeover answer.
-      client.query('select pg_terminate_backend(a.pid) from pg_stat_activity as a where a.pid = $1 and a.usename = session_user and a.backend_start < $2::timestamptz', [pid, before]),
-    );
-    late = asked === LATE;
-    while (!late) {
+    // Retry the missing key after the handoff. Signal only the same session still holding it.
+    const check = await bounded(client, deadline, () => client.query<{ acquired: boolean; started: string | null }>(`
+      select pg_try_advisory_lock($1, $2) as acquired,
+             (select backend_start::text from pg_catalog.pg_stat_activity
+               where pid = $3 and usename = session_user and backend_start < $4::timestamptz) as started`, [space, key, pid, before]));
+    if (check === LATE) late = true;
+    else {
+      const { acquired, started } = check.rows[0]!;
+      if (!acquired && started !== null) {
+        const signal = await bounded(client, deadline, () => client.query(`
+          select pg_terminate_backend(a.pid) from pg_catalog.pg_stat_activity a join pg_catalog.pg_locks l on l.pid = a.pid
+         where a.pid = $1 and a.usename = session_user and a.backend_start = $2::timestamptz
+           and l.locktype = 'advisory' and l.granted and l.objsubid = 2
+           and l.database = (select oid from pg_catalog.pg_database where datname = current_database())
+           and l.classid = $3::oid and l.objid = $4::oid limit 1`, [pid, started, space, key]));
+        if (signal === LATE) late = true;
+        else sent = signal.rows.length > 0;
+      }
+    }
+    while (sent && !late) {
       const there = await bounded(client, deadline, () => alive(client, pid));
       if (there === false) break;
       late = there === LATE || monotonic() >= deadline.at;
@@ -307,9 +322,15 @@ async function endOwnSession(client: pg.Client, pid: number, before: string, dea
     await client.query("select set_config('role', $1, false)", [role]);
   }
   if (late) await lateStop(client, `session ${pid}, which holds the migration lock, didn't end before the lock's deadline`);
+  return sent;
 }
 
 async function takeLock(client: pg.Client, options: MigrateOptions, log: (line: string) => void): Promise<LockRow> {
+  if (options.takeover) {
+    await client.query(`set local role none;
+      select pg_catalog.set_config('ripresa.migrate_caller_start', backend_start::text, false)
+      from pg_catalog.pg_stat_activity where pid = pg_catalog.pg_backend_pid()`);
+  }
   const at = monotonic() + (options.lockWaitMs ?? 60_000);
   const deadline: Deadline = { at, sessionTimeout: (await client.query<{ t: string }>("select current_setting('statement_timeout') as t")).rows[0]!.t };
   let said = '';
@@ -330,7 +351,7 @@ async function takeLock(client: pg.Client, options: MigrateOptions, log: (line: 
     if (lock === LATE) return heldStop();
     if (lock.status === 'takeover') {
       // The engine audited the takeover (migrate_takeover) in a call of its own, which committed,
-      // and signalled nothing: asked again at once, which ends only a holder so audited.
+      // without signalling this holder. Ask again at once to end only a holder so audited.
       const pid = lock.pid!;
       if (again === pid) await sleep(Math.min(50, Math.max(0, deadline.at - monotonic())));
       else if (!audited.has(pid)) log(`taking the migration lock over from session ${pid}: audited (migrate_takeover) before it is ended`);
@@ -348,8 +369,7 @@ async function takeLock(client: pg.Client, options: MigrateOptions, log: (line: 
     last = lock;
     if (lock.status === 'held by your login role') {
       log(`ending session ${lock.pid} of this client's login role, which holds the migration lock with its role set to the owner`);
-      await endOwnSession(client, lock.pid!, audited.get(lock.pid!) ?? asked, deadline, options);
-      ended = lock.pid;
+      if (await endOwnSession(client, lock.pid!, audited.get(lock.pid!) ?? asked, deadline, options)) ended = lock.pid;
       continue;
     }
     if (lock.advice !== said) log(`waiting for the migration lock: ${(said = lock.advice ?? '')}`);
@@ -445,6 +465,7 @@ interface Saved {
   readonly role: string;
   readonly lock_timeout: string;
   readonly statement_timeout: string;
+  readonly caller_start: string | null;
   readonly check_interval: string;
   readonly isolation: string;
 }
@@ -470,8 +491,8 @@ async function finalize(client: pg.Client, saved: Saved | undefined, asked: bool
     if (asked) await client.query('select ripresa.migrate_unlock()');
     if (saved !== undefined) {
       await client.query(
-        "select set_config('lock_timeout', $1, false), set_config('statement_timeout', $2, false), set_config('client_connection_check_interval', $3, false), set_config('default_transaction_isolation', $4, false)",
-        [saved.lock_timeout, saved.statement_timeout, saved.check_interval, saved.isolation],
+        "select set_config('lock_timeout', $1, false), set_config('statement_timeout', $2, false), set_config('client_connection_check_interval', $3, false), set_config('default_transaction_isolation', $4, false), set_config('ripresa.migrate_caller_start', $5, false)",
+        [saved.lock_timeout, saved.statement_timeout, saved.check_interval, saved.isolation, saved.caller_start],
       );
       await client.query("select set_config('role', $1, false)", [saved.role]);
     }
@@ -532,7 +553,7 @@ async function run(client: pg.Client, options: MigrateOptions, owned: boolean, s
   if (!owned) {
     state.saved = (
       await client.query<Saved>(
-        "select current_setting('role') as role, current_setting('lock_timeout') as lock_timeout, current_setting('statement_timeout') as statement_timeout, current_setting('client_connection_check_interval') as check_interval, current_setting('default_transaction_isolation') as isolation",
+        "select current_setting('role') as role, current_setting('lock_timeout') as lock_timeout, current_setting('statement_timeout') as statement_timeout, current_setting('client_connection_check_interval') as check_interval, current_setting('default_transaction_isolation') as isolation, current_setting('ripresa.migrate_caller_start', true) as caller_start",
       )
     ).rows[0]!;
   }
