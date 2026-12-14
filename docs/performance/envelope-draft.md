@@ -34,7 +34,7 @@ HANDOFF's exit criteria for the SQL core, and the targets the epics add:
 | Wake-up p99 (HANDOFF, E07) | under 20 ms | unavailable on the original 4ae6d86 engine | pending on the reference host with [the SDK benchmark](../../bench/wake_sdk.py) |
 | Stale checkpoint commits under fault injection (HANDOFF) | none | a correctness property: the e2e fencing tests check it, not the benchmarks | outside this suite |
 | Idle `tick` with 1M pending and 1M finished (E05) | under 1 ms | p50 1.79 ms empty and 2.22 ms over 100k ready, 100k scheduled and 20k finished (load 15); 73 and 79 buffers [tick A] | not met here, and not yet at E05's sizes; the buffer count stays flat |
-| Every drain shape against Absurd and pgtask (E16) | at least as fast as the faster of the two, same hardware | Ripresa's numbers are below; the research numbers come from a 2-vCPU VM, not this machine | can't be judged yet |
+| Every drain shape against Absurd and pgtask (E16) | at least as fast as the faster of the two, same hardware | the same-server run below covers Ripresa and pgtask | pending Absurd on the reference host |
 | A gated number regressing more than 10% fails CI (E16) | | the `bench-gate` job ([`bench/README.md`](../../bench/README.md#the-ci-regression-gate)) | in place; not yet run on GitHub |
 
 [claims] `20261029T145421-claims.json`; [gate] `20261029T153248-gate.json`;
@@ -101,6 +101,31 @@ The earlier run of the same matrix, `20261029T145532-drain.json`, is in brackets
   1,095, 219 and 230 tasks/s on `p2_throughput.py`'s six shapes, and Absurd with its index fix
   219, 376, 417, 2,685, 413 and 434. E16's comparison needs all three on the reference
   environment.
+
+### Same-server drain comparison (2026-12-14, indicative)
+
+[Raw measurements](results/2026-12-14/20261214T195857-compare.json) from
+[`bench/compare/drain.py --tasks 5000`](../../bench/compare/README.md) at `882f7b8e`
+(engine hash `d941526253c7fd03`). One run on a shared Apple M2, eight cores, Linux,
+PostgreSQL 17.11 on :55442, `fsync`, `full_page_writes` and `synchronous_commit` on.
+The 1-minute load average went from 0.81 to 2.83. Each engine and shape used a fresh
+database under the same bench lock. The timer includes the empty polls at the end and
+excludes setup. The run took 572.4 s. All 60,000 completions matched the stored states.
+
+| checkpoints | workers | claim batch | Ripresa tasks/s | pgtask tasks/s |
+|---:|---:|---:|---:|---:|
+| 0 | 1 | 1 | 83.1 | 78.1 |
+| 0 | 8 | 1 | 379.4 | 133.7 |
+| 0 | 32 | 1 | 1,243.6 | 133.4 |
+| 0 | 8 | 10 | 657.5 | 190.4 |
+| 3 | 8 | 1 | 151.5 | 111.2 |
+| 3 | 32 | 1 | 567.3 | 117.6 |
+
+Ripresa was faster than pgtask on these six runs. The pgtask schema was present in
+the research archive at the `4de9289` pin. Absurd's `3cfc64f` SQL lives in a separate
+checkout (`research/src/absurd/sql/absurd.sql`) that was unavailable offline.
+The reference run requires that pin and compares each shape with the faster of both
+peers. These two-engine measurements leave that criterion open.
 
 ### Enqueue
 
