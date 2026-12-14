@@ -709,7 +709,9 @@ test('seeded: every family whose accepted inputs feed a claim, a transition or t
       case 2: {
         const ms = rng.chance(0.93) ? rng.pick([1000, 30_000, 600_000]) : rng.pick([999, 600_001]);
         const outcome = await run(`watch_stream(${id}, ${ms})`, () => e.query('select ripresa_v1.watch_stream($1, $2) as s', [id, ms]));
-        return check(ms >= 1000 && ms <= 600_000, outcome);
+        // watch_stream returns the watched task's current state, which may already be an expected quarantine.
+        if (outcome.ok && reportsQuarantine(outcome.value)) await checkQuarantines(id);
+        return check(ms >= 1000 && ms <= 600_000, outcome, [], true);
       }
       case 3: {
         const channel = rng.chance(0.9) ? `ripresa_ping_${rng.pick(['a', 'w_1', 'x'.repeat(48)])}` : rng.pick(['ripresa_ping_', 'ripresa_ping_A', `ripresa_ping_${'x'.repeat(49)}`]);
