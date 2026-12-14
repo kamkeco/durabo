@@ -619,7 +619,9 @@ applied (`migrate_apply`), a `nontx` step started (`migrate_start`, its `attempt
 resumption), set back to run again (`migrate_reset`) and its cleanup (`migrate_cleanup`), a run's
 first committed chunk of a `batch` step (`migrate_batch`: a run killed after committing chunks keeps
 its author, and the run that resumes is audited too), and an error recorded (`migrate_fail`, with its
-SQLSTATE only). The `actor` is the login that connected (with `--role`, the member, not the owner);
+SQLSTATE only), and a takeover (`migrate_takeover`, naming the session it ends: its pid, login,
+application, start and state, and which lock it held), committed before that session is signalled.
+The `actor` is the login that connected (with `--role`, the member, not the owner);
 `on_behalf_of` is `RIPRESA_ON_BEHALF_OF`, else the operating system's user name (at most 255 bytes,
 else exit 2), which the CLI sets as the session's `ripresa.on_behalf_of` over any startup option. A
 step that fails leaves no row of its own. A dry run writes none: it tells the engine its transaction
@@ -629,9 +631,10 @@ audited whatever the session was started with.
 
 It prints what happens as it happens: the migrations by status (`installed`, `adopted`, `applied`,
 `in progress`, `replaced`, `registered`, then `newer` for those the database has beyond the bundle),
-each statement's outcome (`2.1 tx run: done in 12 ms`; for a step sent in one message, how long
-that message held its lock), a batch's progress, each retry (`2.1 tx run: 55P03 after 301 ms, again in
-250 ms`), then the schema version it reached. `--dry-run` lists every step not done, in the order
+each statement's outcome (`2.1 tx run: done in 12 ms`), a batch's progress, each retry
+(`2.1 tx run: 55P03 after 301 ms, again in 250 ms`), then the schema version it reached.
+For a step sent in one message, it also reports the message duration through `COMMIT` or
+`ROLLBACK`, including lock waits. `--dry-run` lists every step not done, in the order
 the run takes them, with its kind, what the run would do with it now (`run`, `cleanup` or `done`),
 the locks it takes, its lock budget (`-` when its lock lets writes through), its statement timeout,
 its estimate, its earlier attempts and its statement, and writes nothing: it loads the bundle in a
@@ -643,10 +646,21 @@ JSON: `{"dry_run", "plan": {"action": "install"|"migrate"|"refuse", "summary", "
 {"action": "installed"|"migrated"|"none"|"planned", "summary", "lock": {"status", "from"},
 "migrations": [{"version", "name", "status"}], "plan": [{"version", "step", "kind", "next", "locks",
 "lock_budget_ms", "lock_timeout_ms", "statement_timeout_ms", "estimate_ms", "attempts", "cleanups",
-"last_error", "statement"}], "steps": [{"version", "step", "kind", "phase", "status", "ms",
-"message_ms"?}], "schema_version"} | null}`: `result` is null for a refusal and for an install's dry
-run, `plan` holds the dry run's steps, and `steps` what the run did, a retry being a step whose
-`status` is the SQLSTATE.
+"last_error", "statement"}], "steps": [{"run_id", "backend_pid", "version", "step", "kind", "phase", "status", "attempt",
+"ms", "message_ms"?}], "schema_version"} | null}`: `result` is null for a refusal and for an install's dry
+run, `plan` holds the dry run's steps, and `steps` what the run did, one entry per attempt, a retry
+being a step whose `status` is the SQLSTATE. `run_id` is a UUID unique to this invocation,
+`backend_pid` identifies its PostgreSQL session and `attempt` counts this step's attempts from 1.
+For a step sent in one message, `message_ms` is an **upper bound on lock hold time**. It includes
+time waiting to acquire locks and runs through the reply to `COMMIT` or, on failure, `ROLLBACK`.
+If the command reports an error after collecting step events, the JSON error document on stderr
+includes those events in a top-level `steps` array, including a failed attempt with a SQLSTATE.
+
+A step whose lock blocks writes starts its single message with the comment
+`/* ripresa-migrate <version>.<step>#<attempt> <run_id> */`. This identifies the invocation and
+attempt even when PostgreSQL truncates the end of `pg_stat_activity.query`. The upgrade job
+subtracts only waits sampled during that invocation for that attempt while it held no lock that
+blocks writes. The session keeps its `application_name` (`ripresa-migrate` or `PGAPPNAME`).
 
 Exit 0 migrated or nothing to run, 3 the connection failed or was lost, 4 a database it can't migrate
 (a partial install, one from before migrations, a bundle the engine refuses), 5 not the owner (or
@@ -697,7 +711,15 @@ who can end it, checks again about once a second for `--lock-wait-ms` (60 s by d
 own login role and set its role to the owner is ended by `migrate --takeover --role <owner>` run as
 that same login, which ends it as the login role ("held by your login role"). `--takeover` never ends
 another login's session: its own role, a superuser or a member of `pg_signal_backend` ends it, with
-the `pg_terminate_backend` the advice gives.
+the `pg_terminate_backend` the advice gives. Ending a session is audited before it happens: the
+engine's `takeover` answer records the calling session, the holder and the key in a
+`migrate_takeover` row without signalling that holder. The CLI asks again under the same deadline.
+The engine checks the 60-second window after reading the audit. Before a signal the engine or CLI
+tries the key again and checks that the same session still holds that key in this database.
+A connection returned to the pool after releasing the key can continue working. For a holder of your login
+role the CLI checks the session's start against the time of the audited request as that login.
+`--dry-run` with `--takeover` is refused (exit 2) before connecting:
+a dry run changes nothing and ends no session.
 
 One deadline, `--lock-wait-ms` from the first try on a monotonic clock, bounds every call of the
 acquisition: each retry while the lock is held, the takeover's wait for the old session to end, and

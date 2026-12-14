@@ -174,7 +174,7 @@ test.describe('E17: the upgrade CI job', () => {
         },
       });
       console.log(`upgrade job beside another database's migrator: ${JSON.stringify(result.stats)}`);
-      const own = (result.stats.holds as { step: string; messageMs: number; waitMs: number; holdMs: number }[]).find((h) => h.step === '2.6')!;
+      const own = (result.stats.holds as { step: string; status: string; messageMs: number; waitMs: number; holdMs: number }[]).find((h) => h.step === '2.6' && h.status === 'done')!;
       expect(own.messageMs).toBeGreaterThanOrEqual(1_200);
       expect(own.waitMs).toBeLessThan(100);
       expect(own.holdMs).toBeGreaterThanOrEqual(1_200);
@@ -229,11 +229,160 @@ test.describe('E17: the upgrade CI job', () => {
       },
     });
     console.log(`upgrade job with a failed attempt's wait before a long hold: ${JSON.stringify(result.stats)}`);
-    const step = (result.stats.holds as { step: string; messageMs: number; waitMs: number; holdMs: number }[]).find((h) => h.step === '2.6')!;
+    const holds = result.stats.holds as { step: string; attempt: number; status: string; messageMs: number; waitMs: number; holdMs: number }[];
+    const step = holds.find((h) => h.step === '2.6' && h.status === 'done')!;
     expect(step.messageMs).toBeGreaterThanOrEqual(400);
     expect(step.waitMs).toBeLessThan(100);
     expect(step.holdMs).toBeGreaterThanOrEqual(400);
-    expect(result.failures.join('\n')).toMatch(/step 2\.6 held its AccessExclusiveLock for \d+ ms, past its lock budget of 300 ms/);
+    // The failed attempt's own wait came off its own message, not the retry's (FD2d: by attempt).
+    const failed = holds.find((h) => h.step === '2.6' && h.status === '40001')!;
+    expect({ attempt: failed.attempt, waited: failed.waitMs >= 100, within: failed.holdMs <= 300 }).toEqual({ attempt: 1, waited: true, within: true });
+    expect(result.failures.join('\n')).toMatch(/step 2\.6 held its AccessExclusiveLock for \d+ ms, past its lock budget of 300 ms, in attempt 2, which committed \(done\)/);
+  });
+
+  // Re-review D2b-2 (FD2d): every attempt's hold counts, a failed one's too. The step holds its
+  // AccessExclusiveLock 600 ms in its first attempt, which then fails with a retryable SQLSTATE, and
+  // its retry commits at once: the job measured only the committed attempt and passed.
+  for (const code of ['40001', '40P01', '55P03']) {
+    test(`D2b-2: an attempt that holds its lock past its budget and then fails with ${code} fails the job, naming that attempt and its SQLSTATE`, { timeout: 300_000 }, async ({ procs }) => {
+      const result = await runUpgradeJob({
+        procs, from: 'HEAD', warmMs: 1_000, mixedMs: 1_000,
+        extra: [
+          { kind: 'tx', statement: 'create table ripresa.fd2d_failed_hold (id int); create sequence ripresa.fd2d_failed_try', locks: 'RowExclusiveLock', lock_budget_ms: 0, timeout_ms: 5_000 },
+          {
+            kind: 'tx',
+            statement: 'alter table ripresa.fd2d_failed_hold add column late int; ' +
+              `do $$ begin if nextval('ripresa.fd2d_failed_try') = 1 then perform pg_sleep(0.6); raise exception 'fd2d failed long hold' using errcode = '${code}'; end if; end $$`,
+            locks: 'AccessExclusiveLock',
+            lock_budget_ms: 300,
+            timeout_ms: 10_000,
+          },
+        ],
+      });
+      console.log(`upgrade job with a failed attempt's long hold (${code}): ${JSON.stringify(result.stats)}`);
+      expect(result.failures.join('\n')).toMatch(new RegExp(`step 2\\.\\d+ held its AccessExclusiveLock for \\d{3,} ms, past its lock budget of 300 ms, in attempt 1, which failed with ${code} \\(its message took \\d+ ms, \\d+ of them waiting for a lock while holding none that blocks writes; the sampler looked every \\d+ ms at most, the measurement's resolution\\)`));
+    });
+  }
+
+  // Re-review D2b-3 (FD2d): three attempts that fail at once, too fast for the sampler to see, then
+  // one that waits 175 ms holding nothing that blocks writes and holds its lock 150 ms. The job read
+  // the attempts by counting the transactions it saw, so it counted the whole 330 ms message as the
+  // hold; each wait is now attributed to its attempt by the message's leading comment.
+  test('D2b-3: fast failed attempts the sampler never sees don\'t turn a legal wait plus hold into a failure', { timeout: 300_000 }, async ({ procs }) => {
+    const key = 818931;
+    const result = await runUpgradeJob({
+      procs, from: 'HEAD', warmMs: 1_000, mixedMs: 1_000,
+      extra: [
+        { kind: 'tx', statement: 'create table ripresa.fd2d_short_hold (id int); create sequence ripresa.fd2d_short_try', locks: 'RowExclusiveLock', lock_budget_ms: 0, timeout_ms: 5_000 },
+        {
+          kind: 'tx',
+          statement: `do $$ declare n bigint := nextval('ripresa.fd2d_short_try'); begin if n <= 3 then raise exception 'fd2d short retry' using errcode = (array['40001', '40P01', '55P03'])[n]; end if; end $$; ` +
+            `select pg_advisory_xact_lock(${key}); alter table ripresa.fd2d_short_hold add column late int; select pg_sleep(0.15)`,
+          locks: 'AccessExclusiveLock',
+          lock_budget_ms: 300,
+          timeout_ms: 10_000,
+        },
+      ],
+      alongside: async (url, migrator) => {
+        const c = new pg.Client({ connectionString: url, application_name: 'fd2d-short-blocker' });
+        c.on('error', () => {});
+        await c.connect();
+        await c.query('select pg_advisory_lock($1)', [key]);
+        const released = (async () => {
+          try {
+            await waitUntil(async () => {
+              const ms = (await c.query<{ ms: number }>(
+                `select coalesce(max(1000 * extract(epoch from clock_timestamp() - l.waitstart)), 0)::float8 as ms
+                   from pg_catalog.pg_locks as l join pg_catalog.pg_stat_activity as a on a.pid = l.pid
+                  where a.datname = current_database() and a.application_name = $1 and l.locktype = 'advisory' and not l.granted and l.waitstart is not null`,
+                [migrator],
+              )).rows[0]!.ms;
+              return ms >= 175 ? true : undefined;
+            }, 'the committed attempt waits 175 ms', { timeoutMs: 30_000, intervalMs: 5 });
+          } finally {
+            await c.query('select pg_advisory_unlock_all()').catch(() => {});
+            await c.end().catch(() => {});
+          }
+        })();
+        return () => released;
+      },
+    });
+    console.log(`upgrade job with fast failed attempts before a wait and a hold: ${JSON.stringify(result.stats)}`);
+    expect(result.failures).toEqual([]);
+    const holds = result.stats.holds as { step: string; attempt: number; status: string; waitMs: number; holdMs: number }[];
+    const attempts = holds.filter((h) => h.step === holds.at(-1)!.step);
+    expect(attempts.map((h) => `${h.attempt} ${h.status}`)).toEqual(['1 40001', '2 40P01', '3 55P03', '4 done']);
+    expect(attempts.at(-1)!.waitMs).toBeGreaterThanOrEqual(100);
+    expect(attempts.at(-1)!.holdMs).toBeGreaterThanOrEqual(150);
+  });
+
+  test('FD2e: a competing CLI with the same database, application, bundle, step and attempt cannot hide a long hold', { timeout: 300_000 }, async ({ db, procs }) => {
+    // Both CLIs execute 2.6#1. The first waits, then fails. Only the measured one holds the table.
+    const key = 818945;
+    const extra = [
+      { kind: 'tx', statement: 'create table ripresa.run_side (id int)', locks: 'RowExclusiveLock', lock_budget_ms: 0, timeout_ms: 5_000 },
+      {
+        kind: 'tx',
+        statement: `do $$ begin if current_setting('ripresa.first_run', true) = 'on' then
+                      perform pg_advisory_xact_lock(${key}); raise exception 'interrupted first run'; end if; end $$;
+                    alter table ripresa.run_side add column late int; select pg_sleep(1.5)`,
+        locks: 'AccessExclusiveLock', lock_budget_ms: 1_200, timeout_ms: 10_000,
+      },
+    ];
+    const file = bundleFile(await bundleWith(db, [{
+      name: 'e17 demo: the upgrade job', steps: [...DEMO.filter((s) => s.kind !== 'check' && s !== FINISH), ...extra, FINISH],
+    }]));
+    try {
+      const result = await runUpgradeJob({
+        procs, from: 'HEAD', warmMs: 1_000, mixedMs: 1_000, extra,
+        alongside: async (url, migrator) => {
+          const c = new pg.Client({ connectionString: url });
+          await c.connect();
+          try {
+            await c.query('select pg_advisory_lock($1)', [key]);
+            const other = await startCli(procs, null, ['migrate', '--json'], {
+              url, env: { PGAPPNAME: migrator, RIPRESA_BUNDLE: file.path, PGOPTIONS: '-c ripresa.first_run=on' },
+            });
+            await waitUntil(async () => (await c.query(`
+              select 1 from pg_locks l join pg_stat_activity a on a.pid = l.pid
+               where a.datname = current_database() and a.application_name = $1 and l.locktype = 'advisory'
+                 and not l.granted and l.objid = $2 and a.query like '%migrate_done(2, 6)%'`, [migrator, key])).rowCount || undefined,
+            'the other CLI never reached step 2.6', { timeoutMs: 30_000 });
+            // Keep its wait visible while the measured process starts and waits for the migration lock.
+            const release = sleep(650).then(() => c.end());
+            return async () => {
+              await release;
+              const first = await finished(other);
+              expect(first.code).toBe(7);
+              expect(first.stderr).toContain('interrupted first run');
+            };
+          } catch (error) {
+            await c.end();
+            throw error;
+          }
+        },
+      });
+      const holds = result.stats.holds as { step: string; attempt: number; waitMs: number; holdMs: number }[];
+      const own = holds.find((h) => h.step === '2.6' && h.attempt === 1)!;
+      expect(own.waitMs).toBe(0);
+      expect(own.holdMs).toBeGreaterThanOrEqual(1_500);
+      expect(result.failures.join('\n')).toContain('past its lock budget of 1200 ms, in attempt 1, which committed');
+    } finally {
+      file.cleanup();
+    }
+  });
+
+  test('FD2e: the job retains earlier steps and the last failed message when the CLI stops', { timeout: 300_000 }, async ({ procs }) => {
+    const { failures, stats } = await runUpgradeJob({
+      procs, from: 'HEAD', warmMs: 1_000, mixedMs: 1_000,
+      extra: [{
+        kind: 'tx', statement: "create table ripresa.terminal (id int); select pg_sleep(0.4); do $$ begin raise exception 'terminal'; end $$",
+        locks: 'AccessExclusiveLock', lock_budget_ms: 200, timeout_ms: 10_000,
+      }],
+    });
+    expect(failures.join('\n')).toContain('migrate exited 7');
+    expect(failures.join('\n')).toContain('past its lock budget of 200 ms, in attempt 1, which failed with P0001');
+    expect((stats.holds as { step: string }[]).map((h) => h.step)).toContain('2.1');
   });
 
   test('a step whose result depends on the data an install holds fails the job: the upgraded schema differs from a fresh install plus the same migration', { timeout: 300_000 }, async ({ procs }) => {

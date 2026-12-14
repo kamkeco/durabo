@@ -5,6 +5,8 @@
 // passes the bundle's text to the engine as is, never parsing it, and makes every call, statement
 // and cleanup on the one session that holds the migration lock.
 
+import { randomUUID } from 'node:crypto';
+
 import type pg from 'pg';
 import { sqlstate } from 'ripresa/admin';
 
@@ -15,6 +17,7 @@ export type Phase = 'run' | 'cleanup';
 
 /** A row of ripresa.migrate_next(). */
 export interface NextRow {
+  readonly backend_pid: number;
   readonly version: number;
   readonly step: number;
   readonly kind: Kind;
@@ -50,18 +53,25 @@ export interface PlanRow {
 
 /** What one statement came to: the engine's answer, or the SQLSTATE it failed with. */
 export interface StepEvent {
+  /** One ID per invocation. The PID identifies the backend in samples of other sessions blocked by it. */
+  readonly run_id: string;
+  readonly backend_pid: number;
   readonly version: number;
   readonly step: number;
   readonly kind: Kind;
   readonly phase: Phase;
   readonly status: string;
+  /** The step's attempt in this run, from 1, which a step sent in one message names in its leading comment. */
+  readonly attempt: number;
   /** The whole step, from BEGIN or migrate_started to its report or COMMIT. */
   readonly ms: number;
-  /** A step sent in one message (its lock blocks writes): that message alone, the longest it held its lock. */
+  /** A step sent in one message (its lock blocks writes): that message alone, to its COMMIT or, failed, its ROLLBACK, including time waiting for locks. */
   readonly message_ms?: number;
 }
 
 export interface LoopOptions {
+  /** The caller keeps the timings even when a later step or report fails. */
+  readonly events: StepEvent[];
   /** The bundle file's text. */
   readonly bundle: string;
   readonly dryRun: boolean;
@@ -84,7 +94,6 @@ export interface LoopResult {
   readonly loaded: readonly LoadRow[];
   /** The dry run's plan; empty otherwise. */
   readonly plan: readonly PlanRow[];
-  readonly events: readonly StepEvent[];
   readonly schemaVersion: number;
 }
 
@@ -246,6 +255,7 @@ class LockDeadline {
     if (left < 1) throw new Late(late());
     await this.#client.query(`set statement_timeout = ${left}`);
     this.#changed = true;
+    if (this.left() < 1) throw new Late(late());
     try {
       return await run();
     } catch (error) {
@@ -275,17 +285,37 @@ class LockDeadline {
  * its answer, false or a warning included, proves nothing: the session is gone once
  * pg_stat_activity no longer shows it, looked for every 50 ms until the deadline.
  */
-async function endOwnSession(client: pg.Client, pid: number, deadline: LockDeadline, waitMs: number, target: Target): Promise<void> {
+async function endOwnSession(client: pg.Client, pid: number, before: string, deadline: LockDeadline, waitMs: number, target: Target): Promise<boolean> {
   const late = (): CliError => new CliError('held', `session ${pid} at ${target.description}, which holds the migration lock, didn't end within --lock-wait-ms (${waitMs} ms)`,
     `see why it doesn't end (pg_stat_activity shows session ${pid}'s state and wait event: a backend blocked in a program or a write ends once that returns), then run \`ripresa migrate --takeover\` again`);
-  const role = ((await deadline.call(() => client.query<{ role: string }>('select current_user as role'), late)).rows[0] as { role: string }).role;
+  // The owner takes 70 then 71, so the first missing key is the one just handed off.
+  const { role, space, key } = (await deadline.call(() => client.query<{ role: string; space: number; key: number }>(`
+    select current_user as role, ripresa.lock_space() as space,
+           case when ripresa.migration_locks_mine() = 0 then ripresa.migration_lock_key()
+                else ripresa.maintenance_lock_key() end as key`), late)).rows[0]!;
   await deadline.call(() => client.query('set role none'), late);
+  let sent = false;
   try {
-    await deadline.call(() => client.query('select pg_terminate_backend(a.pid) from pg_stat_activity as a where a.pid = $1 and a.usename = session_user', [pid]), late);
-    while ((await deadline.call(() => client.query('select 1 from pg_stat_activity where pid = $1', [pid]), late)).rows.length > 0) {
+    // The holder may have unlocked between the answer and SET ROLE NONE. Only the login
+    // can see its exact start. Check it again alongside the granted key at the signal.
+    const { acquired, started } = (await deadline.call(() => client.query<{ acquired: boolean; started: string | null }>(`
+      select pg_try_advisory_lock($1, $2) as acquired,
+             (select backend_start::text from pg_catalog.pg_stat_activity
+               where pid = $3 and usename = session_user and backend_start < $4::timestamptz) as started`, [space, key, pid, before]), late)).rows[0]!;
+    if (!acquired && started !== null) {
+      const signal = await deadline.call(() => client.query(`
+        select pg_terminate_backend(a.pid) from pg_catalog.pg_stat_activity a join pg_catalog.pg_locks l on l.pid = a.pid
+       where a.pid = $1 and a.usename = session_user and a.backend_start = $2::timestamptz
+         and l.locktype = 'advisory' and l.granted and l.objsubid = 2
+         and l.database = (select oid from pg_catalog.pg_database where datname = current_database())
+         and l.classid = $3::oid and l.objid = $4::oid limit 1`, [pid, started, space, key]), late);
+      sent = signal.rows.length > 0;
+    }
+    while (sent && (await deadline.call(() => client.query('select 1 from pg_stat_activity where pid = $1', [pid]), late)).rows.length > 0) {
       await sleep(Math.min(50, deadline.left()));
     }
     await deadline.call(() => client.query("select set_config('role', $1, false)", [role]), late);
+    return sent;
   } catch (error) {
     // At the deadline, the role back (without the bound, which has passed), so the session can
     // release what it took (takeLock); any other failure closes the session anyway.
@@ -298,9 +328,11 @@ async function endOwnSession(client: pg.Client, pid: number, deadline: LockDeadl
 }
 
 interface LockRow {
-  readonly status: 'acquired' | 'held' | 'taken over' | 'held by your login role';
+  readonly status: 'acquired' | 'held' | 'takeover' | 'taken over' | 'held by your login role';
   readonly pid: number | null;
   readonly advice: string | null;
+  /** The call's statement_timestamp(), as text: a takeover answer's is when the engine audited it. */
+  readonly asked: string;
 }
 
 const HELD_FIX = 'run `ripresa migrate` again once that session is done; when it is a stuck client of the owner or of this login role, `ripresa migrate --takeover` ends it, and the message says who can end any other';
@@ -315,6 +347,12 @@ const HELD_FIX = 'run `ripresa migrate` again once that session is done; when it
  * --takeover with it).
  */
 async function takeLock(client: pg.Client, target: Target, o: LoopOptions): Promise<LoopResult['lock']> {
+  // SET ROLE can hide our own start. Read it as the login in one implicit transaction.
+  if (o.takeover) {
+    await client.query(`set local role none;
+      select pg_catalog.set_config('ripresa.migrate_caller_start', backend_start::text, false)
+      from pg_catalog.pg_stat_activity where pid = pg_catalog.pg_backend_pid()`);
+  }
   const session = ((await client.query<{ v: string }>("select current_setting('statement_timeout') as v")).rows[0] as { v: string }).v;
   const deadline = new LockDeadline(client, o.lockWaitMs, session);
   let last: LockRow | undefined;
@@ -326,16 +364,31 @@ async function takeLock(client: pg.Client, target: Target, o: LoopOptions): Prom
           // E17 round 7: the engine's takeover answers held when the owner's session it asked to end is
       // still there about 1 s later; a session of this login it ended before is said too.
       : new CliError('held', `the migration lock at ${target.description} is held: ${last.advice}${ended === null || ended === last.pid ? '' : `; session ${ended}, which held it before, was ended`}`, HELD_FIX));
-  const ask = (): Promise<pg.QueryResult<LockRow>> => client.query<LockRow>('select status, pid, advice from ripresa.migrate_lock($1)', [o.takeover]);
+  const ask = (): Promise<pg.QueryResult<LockRow>> => client.query<LockRow>('select status, pid, advice, statement_timestamp()::text as asked from ripresa.migrate_lock($1)', [o.takeover]);
   try {
+    // Re-review D2b-1: each holder's takeover answer, when the engine audited it (migrate_takeover).
+    const audited = new Map<number, string>();
+    let again: number | null = null;
     for (;;) {
       const lock = (await (o.lockWaitMs === 0 ? ask() : deadline.call(ask, late))).rows[0] as LockRow;
+      if (lock.status === 'takeover') {
+        // The engine wrote the takeover's audit row in that call, which committed with it, and
+        // did not signal that holder. The next call ends only a holder so audited. Asked again at once; the
+        // same answer twice in a row (its row not yet seen committed) waits 50 ms.
+        const pid = lock.pid as number;
+        if (again === pid) await sleep(Math.min(50, deadline.left()));
+        else if (!audited.has(pid)) o.log(`taking the migration lock over from session ${pid}: audited (migrate_takeover) before it is ended`);
+        if (!audited.has(pid)) audited.set(pid, lock.asked);
+        again = pid;
+        continue;
+      }
+      again = null;
       if (lock.status === 'held by your login role') {
         last = lock;
         o.log(`ending session ${lock.pid} of this login role, which holds the migration lock with its role set to the owner`);
-        await endOwnSession(client, lock.pid as number, deadline, o.lockWaitMs, target);
-        // That holder is gone: the next answer names the next one, if any.
-        ended = lock.pid;
+        if (await endOwnSession(client, lock.pid as number, audited.get(lock.pid as number) ?? lock.asked, deadline, o.lockWaitMs, target)) {
+          ended = lock.pid;
+        }
         last = undefined;
         continue;
       }
@@ -373,7 +426,7 @@ function rowCount(result: pg.QueryResult | pg.QueryResult[]): number {
  * step's runs are logged at most every 10 s, so a long backfill shows it is going on. `committed`
  * runs after every report whose transaction committed, a batch's `again` included (call 6).
  */
-async function runStep(client: pg.Client, row: NextRow, log: (line: string) => void, committed: () => void): Promise<{ answer: string; messageMs?: number }> {
+async function runStep(client: pg.Client, row: NextRow, log: (line: string) => void, committed: () => void, runId: string, attempt: number, timing: { messageMs?: number }): Promise<{ answer: string; messageMs?: number }> {
   const ms = (n: number): number => Math.max(0, Math.trunc(n));
   if (row.phase === 'run' && row.kind !== 'nontx') {
     // tx, batch, check: migrate_begin first in the transaction, which it marks as the step's; the
@@ -383,6 +436,7 @@ async function runStep(client: pg.Client, row: NextRow, log: (line: string) => v
     let said = performance.now();
     for (;;) {
       await client.query('begin');
+      let rolledBack = false;
       try {
         await client.query('select ripresa.migrate_begin($1, $2)', [row.version, row.step]);
         await client.query(`set local lock_timeout = ${ms(row.lock_timeout_ms)}`);
@@ -390,13 +444,27 @@ async function runStep(client: pg.Client, row: NextRow, log: (line: string) => v
         if (row.lock_timeout_ms > 0) {
           // Its lock blocks writes, so it is a tx step and a catalog-only change: the statement,
           // its report and COMMIT in one message, holding the lock across no round trip. The
-          // newline ends a trailing line comment; version and step are integers.
+          // newline ends a trailing line comment; version, step and attempt are integers. The
+          // leading comment names the run, step and attempt (docs/cli.md, migrate), so
+          // pg_stat_activity.query says from its first byte which attempt holds or waits for the
+          // lock, and the upgrade job attributes each wait it samples to its attempt (re-review
+          // D2b-3). The message is timed to its COMMIT, or for a failed attempt to its ROLLBACK,
+          // which is when that attempt's lock goes (D2b-2).
           const t0 = performance.now();
-          const results = (await client.query(
-            `${row.statement}\n;\nselect ripresa.migrate_done(${int(row.version)}, ${int(row.step)}) as status;\ncommit`,
-          )) as unknown as Array<pg.QueryResult<{ status: string }>>;
+          let results: Array<pg.QueryResult<{ status: string }>>;
+          try {
+            results = (await client.query(
+              `/* ripresa-migrate ${int(row.version)}.${int(row.step)}#${int(attempt)} ${runId} */\n${row.statement}\n;\nselect ripresa.migrate_done(${int(row.version)}, ${int(row.step)}) as status;\ncommit`,
+            )) as unknown as Array<pg.QueryResult<{ status: string }>>;
+          } catch (error) {
+            rolledBack = true;
+            await client.query('rollback').catch(() => undefined);
+            timing.messageMs = performance.now() - t0;
+            throw error;
+          }
+          timing.messageMs = performance.now() - t0;
           committed();
-          return { answer: (results.at(-2)?.rows[0] as { status: string }).status, messageMs: performance.now() - t0 };
+          return { answer: (results.at(-2)?.rows[0] as { status: string }).status, messageMs: timing.messageMs };
         }
         const rows = rowCount((await client.query(row.statement)) as unknown as pg.QueryResult | pg.QueryResult[]);
         const answer = await status(client, 'select ripresa.migrate_done($1, $2, $3) as status', [row.version, row.step, rows]);
@@ -411,7 +479,7 @@ async function runStep(client: pg.Client, row: NextRow, log: (line: string) => v
           log(`${row.version}.${row.step} ${row.kind} ${row.phase}: again, ${int(runs)} run(s) so far, ${int(changed)} row(s) changed`);
         }
       } catch (error) {
-        await client.query('rollback').catch(() => undefined);
+        if (!rolledBack) await client.query('rollback').catch(() => undefined);
         throw error;
       }
     }
@@ -434,8 +502,6 @@ async function runStep(client: pg.Client, row: NextRow, log: (line: string) => v
   committed();
   return { answer };
 }
-
-const pick = (row: NextRow) => ({ version: row.version, step: row.step, kind: row.kind, phase: row.phase });
 
 /** The loop on `client`, which connected as the owner (or set its role to it): every migration of the bundle not applied, or with dryRun the plan. */
 export async function runLoop(client: pg.Client, target: Target, o: LoopOptions): Promise<LoopResult> {
@@ -465,9 +531,9 @@ export async function runLoop(client: pg.Client, target: Target, o: LoopOptions)
     await call('ROLLBACK', target, () => client.query('rollback'));
     // A ROLLBACK leaves session-level locks held: released now, not when the session ends.
     await call('migrate_unlock', target, () => client.query('select ripresa.migrate_unlock()'));
-    return { lock, adopt, loaded, plan, events: [], schemaVersion: version };
+    return { lock, adopt, loaded, plan, schemaVersion: version };
   }
-  const events: StepEvent[] = [];
+  const runId = randomUUID();
   // Failed attempts in a row (call 6): every committed report sets it back to none, and the
   // back-off with it; the run stops when the 20th attempt in a row fails, after 19 back-offs.
   let failures = 0;
@@ -475,22 +541,29 @@ export async function runLoop(client: pg.Client, target: Target, o: LoopOptions)
     failures = 0;
   };
   const maxFailures = Math.max(1, o.maxFailures ?? 20);
+  const attempts = new Map<string, number>();
   for (;;) {
     const row = await call('migrate_next', target, async () => (await client.query<NextRow>(
-      'select version, step, kind, phase, statement, lock_timeout_ms, statement_timeout_ms from ripresa.migrate_next()')).rows[0]);
+      'select pg_backend_pid() as backend_pid, version, step, kind, phase, statement, lock_timeout_ms, statement_timeout_ms from ripresa.migrate_next()')).rows[0]);
     if (row === undefined) break;
     const label = `${row.version}.${row.step} ${row.kind} ${row.phase}`;
+    // The step's attempt in this run, from 1: each row migrate_next hands out for it, a batch's
+    // agains within one attempt, whatever the phase.
+    const attempt = (attempts.get(`${row.version}.${row.step}`) ?? 0) + 1;
+    attempts.set(`${row.version}.${row.step}`, attempt);
+    const event = { run_id: runId, backend_pid: row.backend_pid, version: row.version, step: row.step, kind: row.kind, phase: row.phase, attempt };
+    const timing: { messageMs?: number } = {};
     const t0 = performance.now();
     try {
-      const { answer, messageMs } = await runStep(client, row, o.log, committed);
-      events.push({ ...pick(row), status: answer, ms: performance.now() - t0, ...(messageMs === undefined ? {} : { message_ms: messageMs }) });
+      const { answer, messageMs } = await runStep(client, row, o.log, committed, runId, attempt, timing);
+      o.events.push({ ...event, status: answer, ms: performance.now() - t0, ...(messageMs === undefined ? {} : { message_ms: messageMs }) });
       const held = messageMs === undefined ? '' : ` (its statement, report and COMMIT in one message of ${Math.round(messageMs)} ms, the longest it held its lock)`;
       o.log(`${label}: ${answer} in ${Math.round(performance.now() - t0)} ms${held}`);
     } catch (error) {
       const code = sqlstate(error);
       if (code === undefined) throw lost(error, target);
       const message = `${code}: ${(error as Error).message}`;
-      events.push({ ...pick(row), status: code, ms: performance.now() - t0 });
+      o.events.push({ ...event, status: code, ms: performance.now() - t0, ...(timing.messageMs === undefined ? {} : { message_ms: timing.messageMs }) });
       try {
         await status(client, 'select ripresa.migrate_failed($1, $2, $3) as status', [row.version, row.step, message]);
       } catch (failure) {
@@ -498,12 +571,12 @@ export async function runLoop(client: pg.Client, target: Target, o: LoopOptions)
         throw callFailed(`migrate_failed (reporting migration ${row.version} step ${row.step}, ${row.kind}, ${row.phase}: ${message})`, failure, target);
       }
       const stopped = `migration ${row.version} step ${row.step} (${row.kind}, ${row.phase}) failed at ${target.description}: ${message}`;
-        if (!RETRYABLE.has(code)) {
-          // A refusal with advice of its own (a report's 42501, track_counts' 55000, ...), else the step's own failure.
-          const known = refusal(code, (error as Error).message);
-          throw new CliError(known?.kind ?? 'refused', stopped, known?.fix
-            ?? `fix what the message names (the step's data or the objects it needs), then ${RESUMES}; a migration that can never complete here needs a release that replaces it (docs/cli.md, migrate)`);
-        }
+      if (!RETRYABLE.has(code)) {
+        // A refusal with advice of its own (a report's 42501, track_counts' 55000, ...), else the step's own failure.
+        const known = refusal(code, (error as Error).message);
+        throw new CliError(known?.kind ?? 'refused', stopped, known?.fix
+          ?? `fix what the message names (the step's data or the objects it needs), then ${RESUMES}; a migration that can never complete here needs a release that replaces it (docs/cli.md, migrate)`);
+      }
       failures += 1;
       if (failures >= maxFailures) {
         throw new CliError('refused', `${stopped}, after ${failures} failed attempts in a row, so the run stops`,
@@ -511,11 +584,12 @@ export async function runLoop(client: pg.Client, target: Target, o: LoopOptions)
       }
       const first = o.backoffMs ?? 200;
       const pause = Math.min(first * 2 ** (failures - 1), first * 25) * (0.5 + Math.random());
-      o.log(`${label}: ${code} after ${Math.round(performance.now() - t0)} ms, again in ${Math.round(pause)} ms`);
+      const held = timing.messageMs === undefined ? '' : ` (attempt ${attempt}: its message took ${Math.round(timing.messageMs)} ms through ROLLBACK, including lock waits)`;
+      o.log(`${label}: ${code} after ${Math.round(performance.now() - t0)} ms${held}, again in ${Math.round(pause)} ms`);
       await sleep(pause);
     }
   }
   const version = await schemaVersion();
   await call('migrate_unlock', target, () => client.query('select ripresa.migrate_unlock()'));
-  return { lock, adopt, loaded, plan: [], events, schemaVersion: version };
+  return { lock, adopt, loaded, plan: [], schemaVersion: version };
 }

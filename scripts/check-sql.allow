@@ -177,6 +177,7 @@ function pg_prepared_xact     the prepared transactions (xid, gid, owner and dat
 function age                  how many xids an xid is older than the current one (or the interval since a timestamp); it computes from its argument alone
 function xid                  the 32-bit xid of an xid8, compared through age() with the activity views' xids
 function pg_current_xact_id_if_assigned the id of the session's top-level transaction, or null when it has none; it takes no argument and assigns nothing
+function pg_xact_status       whether the transaction an xid8 names committed, aborted or is in progress (commit log lookup): whether a takeover's audit row committed before the takeover signals (971_migrate_lock.sql); it reads no relation
 
 function row_number           a row's position in its window (860_inventory.sql: which entry of a counted range is the one more that says it goes on; E18's demand: the ordinal of a row in its due walks); it computes from no other row's values
 function pg_is_in_recovery    whether the server is a hot standby, where drain_status refuses (25006): a standby assigns no xid for a horizon and sees its own sessions, not the primary's; it takes no argument

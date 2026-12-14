@@ -4,6 +4,7 @@ JSON object: the result, or the error with its SQLSTATE, call and advice.
 migrator.py [--options JSON] [--async] [--fast-backoff] [--cancel-after S] [--cli ARG...]
 
 --options        migrate()'s keyword arguments, as a JSON object
+--virtual-clock  enable the test-install preflight
 --async          App.migrate() instead of app.sync.migrate()
 --fast-backoff   call 6's pauses 10 ms (a streak of 20 errors waits about a minute otherwise)
 --cancel-after   App.migrate(), cancelled after S seconds: prints {"outcome": "cancelled" or "finished"}
@@ -38,6 +39,7 @@ def _error(exc: BaseException) -> dict[str, Any]:
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--options", default="{}")
+    parser.add_argument("--virtual-clock", action="store_true")
     parser.add_argument("--async", dest="use_async", action="store_true")
     parser.add_argument("--fast-backoff", action="store_true")
     parser.add_argument("--cancel-after", type=float, default=None)
@@ -73,6 +75,10 @@ def main() -> int:
 
         migrate_module._Loop.lock = timed_lock  # type: ignore[method-assign]
     app = ripresa.App(os.environ["RIPRESA_DSN"])
+    if args.virtual_clock:
+        from ripresa import testing
+
+        testing.install_clock(app, testing.VirtualClock())
     options = json.loads(args.options)
     if args.cancel_after is not None:
         cancel_after: float = args.cancel_after

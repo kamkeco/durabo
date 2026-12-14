@@ -34,7 +34,7 @@ from ._dberrors import call_async, call_sync
 from ._encryption import Codec, Encryption
 from ._errors import ResultTimeout, RipresaError, ValueProfileError
 from ._hello import greet, greet_sync
-from ._migrate import LOCK_WAIT, MigrateResult, migrate_dsn, migrate_dsn_async
+from ._migrate import LOCK_WAIT, MigrateResult, check_takeover, migrate_dsn, migrate_dsn_async
 from ._otel import Telemetry, send_attrs, send_name, sent, timing
 from ._profile import MAX_BATCH, RetryPolicy, check_int, check_seconds, check_text
 from ._schedules import Reconciled, Schedule, items, owner_name, reconciled
@@ -292,6 +292,7 @@ class App:
         Raises ``MigrationError`` naming the call or step that failed, ``ProtocolMismatch`` when the
         result doesn't speak this SDK's protocol. On a virtual clock, a database that isn't (or isn't
         being installed as) a test install raises ``RipresaError`` before anything is sent."""
+        check_takeover(dry_run=dry_run, takeover=takeover)
         await require_test_install(self, migrating=True)
         return await migrate_dsn_async(
             self.dsn, install_dir=self._sql_dir, bundle=bundle, takeover=takeover, lock_wait=lock_wait,
@@ -458,6 +459,7 @@ class SyncApp:
         bundle: str | os.PathLike[str] | None = None,
     ) -> MigrateResult:
         """``App.migrate``, synchronously."""
+        check_takeover(dry_run=dry_run, takeover=takeover)
         require_test_install_sync(self.app, migrating=True)
         return migrate_dsn(
             self.app.dsn, install_dir=self.app._sql_dir, bundle=bundle, takeover=takeover,  # pyright: ignore[reportPrivateUsage]

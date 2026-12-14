@@ -57,6 +57,16 @@ export interface MigrationResult {
   readonly schema_version: number;
 }
 
+/** A normal CLI error with the attempts recorded before the run stopped. No statement text. */
+export class MigrationFailure extends CliError {
+  readonly steps: readonly StepEvent[];
+
+  constructor(error: CliError, steps: readonly StepEvent[]) {
+    super(error.kind, error.message, error.fix);
+    this.steps = steps;
+  }
+}
+
 export interface ApplyOptions {
   readonly dryRun: boolean;
   /** The owner, for a login that is a member of it: SET ROLE after connecting. */
@@ -201,6 +211,7 @@ export class EngineMigrator implements Migrator {
   async apply(plan: MigrationPlan, open: () => Promise<Db>, o: ApplyOptions): Promise<MigrationResult> {
     if (plan.action === 'refuse') throw new CliError('schema', plan.summary, plan.fix);
     const db = await open();
+    const events: StepEvent[] = [];
     let failure: unknown;
     try {
       // The engine audits every migration action it commits as session_user, for the session's
@@ -218,7 +229,7 @@ export class EngineMigrator implements Migrator {
         installed = await install(db);
         o.log(installed ? `installed the Ripresa engine (protocol ${PROTOCOL}, sources ${plan.sources.hash}) into ${db.target.description}` : 'another session installed the engine meanwhile');
       }
-      const loop = await runLoop(db.client, db.target, { bundle: engineBundle().text, dryRun: o.dryRun, takeover: o.takeover, lockWaitMs: o.lockWaitMs, log: o.log, ...(o.backoffMs === undefined ? {} : { backoffMs: o.backoffMs }) });
+      const loop = await runLoop(db.client, db.target, { events, bundle: engineBundle().text, dryRun: o.dryRun, takeover: o.takeover, lockWaitMs: o.lockWaitMs, log: o.log, ...(o.backoffMs === undefined ? {} : { backoffMs: o.backoffMs }) });
       // A dry run's pending steps may add what the check looks for.
       if (!o.dryRun || loop.plan.length === 0) await checkEngine(db);
       const applied = loop.loaded.filter((m) => ['registered', 'in progress', 'replaced'].includes(m.status)).length;
@@ -226,15 +237,15 @@ export class EngineMigrator implements Migrator {
       const beyond = newer.length > 0 ? `; the database has migrations beyond this bundle (${newer.join(', ')}): a newer release's` : '';
       const summary = o.dryRun
         ? `schema version ${loop.schemaVersion}: ${loop.plan.length === 0 ? 'nothing would run' : `${int(loop.plan.length)} step(s) not done, which the run takes in this order`}${beyond}`
-        : applied > 0 ? `migrated to schema version ${loop.schemaVersion}: ${applied} migration(s) applied, ${int(loop.events.length)} statement(s) run${beyond}`
+        : applied > 0 ? `migrated to schema version ${loop.schemaVersion}: ${applied} migration(s) applied, ${int(events.length)} statement(s) run${beyond}`
           : `nothing to run: the database is at schema version ${loop.schemaVersion}${beyond}`;
       return {
         action: o.dryRun ? 'planned' : installed ? 'installed' : applied > 0 ? 'migrated' : 'none',
-        summary, lock: loop.lock, migrations: loop.loaded, plan: loop.plan, steps: loop.events, schema_version: loop.schemaVersion,
+        summary, lock: loop.lock, migrations: loop.loaded, plan: loop.plan, steps: events, schema_version: loop.schemaVersion,
       };
     } catch (error) {
-      failure = error;
-      throw error;
+      failure = events.length === 0 ? error : new MigrationFailure(toCliError(error, db.target, 'command'), events);
+      throw failure;
     } finally {
       const closing = await db.close();
       if (closing !== undefined) {
@@ -280,6 +291,9 @@ export const migrateCommand: CommandSpec<Ctx> = {
     const lockWaitMs = ctx.int('lock-wait-ms', 0, 3_600_000, 60_000);
     // A takeover waits for the session it ends, which a deadline of 0 leaves no time for.
     if (lockWaitMs === 0 && ctx.bool('takeover')) throw usage('--takeover needs time to end the session that holds the migration lock: --lock-wait-ms 0 leaves none', 'give --lock-wait-ms more than 0 (the default is 60000)');
+  // A takeover ends a session, an administrative action the engine audits; a dry run changes
+  // nothing, so it never ends one (re-review D2b-1): refused before connecting.
+  if (dryRun && ctx.bool('takeover')) throw usage('--dry-run with --takeover: a dry run changes nothing and ends no session', 'run the dry run without --takeover; to end a stuck session that holds the migration lock, run `ripresa migrate --takeover`');
           const backoffMs = backoffFromEnv();
       const onBehalfOf = defaultOnBehalfOf();
       if (onBehalfOf !== undefined && Buffer.byteLength(onBehalfOf) > 255) throw usage('RIPRESA_ON_BEHALF_OF (or the OS user name) must be at most 255 bytes: the audit names it for every migration action', 'set RIPRESA_ON_BEHALF_OF to who runs the migration, 1 to 255 bytes');

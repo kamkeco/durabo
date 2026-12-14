@@ -6,7 +6,7 @@
 
 import { type CommandSpec, checkArgs, commandDoc, commandHelp, helpDoc, overviewHelp, resolve } from './args.ts';
 import { doctor } from './commands/doctor.ts';
-import { migrateCommand } from './commands/migrate.ts';
+import { migrateCommand, MigrationFailure } from './commands/migrate.ts';
 import { queues, status, version, workers } from './commands/overview.ts';
 import { queuesPause, queuesResume, queuesSet } from './commands/queues.ts';
 import { schedulesList, schedulesListAlias, schedulesPause, schedulesPreview, schedulesResume, schedulesShow } from './commands/schedules.ts';
@@ -62,7 +62,7 @@ function report(err: CliError, done?: () => void): void {
   const fix = err.fix === undefined ? undefined : redact(err.fix);
   const warnings = pendingWarnings();
   const text = json
-    ? `${JSON.stringify({ error: { kind: err.kind, message, fix: fix ?? null, exit: err.exit }, ...(warnings.list.length > 0 ? { warnings: warnings.list } : {}) })}\n`
+    ? `${JSON.stringify({ error: { kind: err.kind, message, fix: fix ?? null, exit: err.exit }, ...(err instanceof MigrationFailure ? { steps: err.steps } : {}), ...(warnings.list.length > 0 ? { warnings: warnings.list } : {}) })}\n`
     : `${warnings.lines}ripresa: ${message}\n${fix === undefined ? '' : `  fix: ${fix}\n`}`;
   process.stderr.write(text, () => done?.());
 }

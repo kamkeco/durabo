@@ -44,7 +44,7 @@ from psycopg.rows import dict_row
 
 from ._conn import PROTOCOL, Limits, connect_kwargs, log
 from ._dberrors import TRANSIENT_RETRIES, call_sync, db_message, transient
-from ._errors import MigrationError, MigrationLockHeld, NotInstalled, ProtocolMismatch, RipresaError
+from ._errors import MigrationError, MigrationLockHeld, NotInstalled, ProtocolMismatch, RipresaError, ValueProfileError
 from ._profile import check_seconds
 from ._sql import PROTOCOL_RANGE
 
@@ -66,7 +66,11 @@ _HOLDER: Final = (
 
 
 class _DeadlineReached(Exception):
-    """An acquisition call was canceled by the statement timeout set to the deadline."""
+    """The acquisition deadline passed (either before dispatch or by canceling a call in flight)."""
+
+    def __init__(self, *, canceled: bool = True) -> None:
+        super().__init__()
+        self.canceled = canceled
 
 
 """A step's errors after which the loop backs off and goes back to call 5 (call 6)."""
@@ -435,32 +439,75 @@ class _Loop:
     # -- call 2 --------------------------------------------------------------------------------
 
     def lock(self) -> None:
+        if self.takeover:
+            # SET ROLE can hide our own start. LOCAL lasts just this implicit transaction.
+            try:
+                self.execute(
+                    "set local role none;"
+                    " select pg_catalog.set_config('ripresa.migrate_caller_start', backend_start::text, false)"
+                    " from pg_catalog.pg_stat_activity where pid = pg_catalog.pg_backend_pid()"
+                )
+            except psycopg.Error as exc:
+                raise self.outside("migrate_lock", exc) from None
         deadline = time.monotonic() + self.lock_wait
         session_timeout = str(self.scalar("statement_timeout", "select current_setting('statement_timeout')"))
         said = ""
+        last_advice = ""
+        last_pid: int | None = None
         ended: int | None = None
+        audited: dict[int, str] = {}  # each holder's takeover answer: when the engine audited it
+        again: int | None = None
+        first = True
         while True:
             try:
                 found = self.bounded(
                     "migrate_lock",
-                    "select * from ripresa.migrate_lock(%s)",
+                    "select *, statement_timestamp()::text as asked from ripresa.migrate_lock(%s)",
                     (self.takeover,),
                     deadline,
                     session_timeout,
+                    allow_past=first,
                 )
-            except _DeadlineReached:
+            except _DeadlineReached as exc:
+                if not exc.canceled and last_advice:
+                    raise MigrationLockHeld(
+                        f"the migration lock is held: {last_advice}", advice=last_advice, pid=last_pid
+                    ) from None
                 self.gave_up(session_timeout)
+            first = False
             row = found[0]
             status = str(row["status"])
+            if status == "takeover":
+                # The engine audited the takeover (migrate_takeover) in that call, committed with it,
+                # without signalling this holder. Ask again at once to end only a holder so audited
+                # (re-review D2b-1). The same answer twice in a row waits 50 ms rather than spin.
+                pid = int(row["pid"])
+                last_advice = str(row["advice"] or "")
+                last_pid = pid
+                if pid == again:
+                    self.sleep(max(0.0, min(0.05, deadline - time.monotonic())))
+                elif pid not in audited:
+                    mlog.warning(
+                        "taking the migration lock over from session %d: audited (migrate_takeover) before it is ended",
+                        pid,
+                    )
+                audited.setdefault(pid, str(row["asked"]))
+                if time.monotonic() >= deadline:
+                    raise MigrationLockHeld(f"the migration lock is held: {last_advice}", advice=last_advice, pid=pid)
+                again = pid
+                continue
+            again = None
             if status == "held by your login role":
                 pid = int(row["pid"])
+                last_advice = str(row["advice"] or "")
+                last_pid = pid
                 mlog.warning(
                     "ending session %d of this client's login role, which holds the migration lock with its role set"
                     " to the owner",
                     pid,
                 )
-                self.end_own_session(pid, deadline)
-                ended = pid
+                if self.end_own_session(pid, audited.get(pid, str(row["asked"])), deadline, session_timeout):
+                    ended = pid
                 continue
             if status in ("acquired", "taken over"):
                 taken = int(row["pid"]) if status == "taken over" else ended
@@ -470,19 +517,26 @@ class _Loop:
             if status != "held":
                 raise MigrationError(f"migrate_lock: an answer this client doesn't know: {status}", call="migrate_lock")
             advice = str(row["advice"] or "")
+            raw_pid = row["pid"]
+            last_advice = advice
+            last_pid = None if raw_pid is None else int(raw_pid)
             if advice != said:
                 said = advice
                 mlog.warning("waiting for the migration lock: %s", advice)
             left = deadline - time.monotonic()
             if left <= 0:
-                pid = row["pid"]
-                raise MigrationLockHeld(
-                    f"the migration lock is held: {advice}", advice=advice, pid=None if pid is None else int(pid)
-                )
+                raise MigrationLockHeld(f"the migration lock is held: {advice}", advice=advice, pid=last_pid)
             self.sleep(min(1.0, left))
 
     def bounded(
-        self, call: str, query: Any, params: Sequence[Any], deadline: float, session_timeout: str
+        self,
+        call: str,
+        query: Any,
+        params: Sequence[Any],
+        deadline: float,
+        session_timeout: str,
+        *,
+        allow_past: bool = False,
     ) -> list[dict[str, Any]]:
         """An acquisition call under the one deadline (STATUS: every acquisition call runs under
         ``statement_timeout`` set to the time left): the time left is set first, as a statement of
@@ -490,9 +544,16 @@ class _Loop:
         ends the holder inside the engine (``migrate_lock`` waits about 1 s for it, then answers
         ``held`` while it is still there, and ``lock`` asks again) can't run past the deadline. A call
         always gets ``_MIN_CALL_MS``, so a try that doesn't wait answers even at the deadline. Canceled by that timeout, the call has reached the deadline: ``_DeadlineReached``."""
+        if not allow_past and time.monotonic() >= deadline:
+            raise _DeadlineReached(canceled=False)
         left_ms = max(_MIN_CALL_MS, math.ceil((deadline - time.monotonic()) * 1000))
         self.rows("set statement_timeout", sql.SQL("set statement_timeout = {}").format(sql.Literal(left_ms)))
         self.stopped()
+        if not allow_past and time.monotonic() >= deadline:
+            self.rows(
+                "set statement_timeout", sql.SQL("set statement_timeout = {}").format(sql.Literal(session_timeout))
+            )
+            raise _DeadlineReached(canceled=False)
         try:
             cur = self.conn.cursor(row_factory=dict_row)
             cur.execute(query, params)
@@ -533,33 +594,59 @@ class _Loop:
             f"the migration lock is held: {advice}", advice=advice, pid=None if pid is None else int(pid)
         )
 
-    def end_own_session(self, pid: int, deadline: float) -> None:
+    def end_own_session(self, pid: int, before: str, deadline: float, session_timeout: str) -> bool:
         """Ends a session of this client's login role that holds the lock with its role set to the
         owner, as the login role (only a role with its privileges may), while that pid is still a
         session of it; then sets the role back. ``pg_terminate_backend`` gets no timeout, so it
         answers once the signal is sent, and ``pg_stat_activity`` is polled every 50 ms until the
         session is gone: a backend slow to end is given up at the deadline, never up to 5 s past it
         (decided, Python round 12, item 10)."""
-        role = self.scalar("current_user", "select current_user")
-        self.rows("set role", "set role none")
+
+        def ask(query: str, params: Sequence[Any] = ()) -> list[dict[str, Any]]:
+            if time.monotonic() >= deadline:
+                raise _DeadlineReached
+            return self.bounded("takeover", query, params, deadline, session_timeout)
+
         try:
-            self.rows(
-                "pg_terminate_backend",
-                "select pg_terminate_backend(a.pid) from pg_stat_activity as a"
-                " where a.pid = %s and a.usename = session_user",
-                (pid,),
-            )
-            while self.rows("pg_stat_activity", "select 1 from pg_stat_activity where pid = %s", (pid,)):
-                left = deadline - time.monotonic()  # the same deadline as every held retry's
-                if left <= 0:
-                    raise MigrationLockHeld(
-                        f"session {pid}, which holds the migration lock, didn't end before the deadline",
-                        advice="",
-                        pid=pid,
-                    )
-                self.sleep(min(0.05, left))
-        finally:
-            self.rows("set role", "select set_config('role', %s, false)", (role,))
+            # migrate_lock takes 70 then 71. Retry the missing key after the role switch.
+            owner = ask(
+                "select current_user as role, ripresa.lock_space() as space,"
+                " case when ripresa.migration_locks_mine() = 0 then ripresa.migration_lock_key()"
+                " else ripresa.maintenance_lock_key() end as key"
+            )[0]
+            space, key = owner["space"], owner["key"]
+            ask("set role none")
+            try:
+                check = ask(
+                    "select pg_try_advisory_lock(%s, %s) as acquired,"
+                    " (select backend_start::text from pg_catalog.pg_stat_activity"
+                    " where pid = %s and usename = session_user and backend_start < %s::timestamptz) as started",
+                    (space, key, pid, before),
+                )[0]
+                if check["acquired"] or check["started"] is None:
+                    return False
+                sent = ask(
+                    "select pg_terminate_backend(a.pid) from pg_catalog.pg_stat_activity a"
+                    " join pg_catalog.pg_locks l on l.pid = a.pid"
+                    " where a.pid = %s and a.usename = session_user and a.backend_start = %s::timestamptz"
+                    " and l.locktype = 'advisory' and l.granted and l.objsubid = 2"
+                    " and l.database = (select oid from pg_catalog.pg_database where datname = current_database())"
+                    " and l.classid = %s::oid and l.objid = %s::oid limit 1",
+                    (pid, check["started"], space, key),
+                )
+                if not sent:
+                    return False
+                while ask("select 1 from pg_stat_activity where pid = %s", (pid,)):
+                    self.sleep(max(0.0, min(0.05, deadline - time.monotonic())))
+                return True
+            finally:
+                self.rows("set role", "select set_config('role', %s, false)", (owner["role"],))
+        except _DeadlineReached:
+            raise MigrationLockHeld(
+                f"session {pid}, which holds the migration lock, didn't end before the deadline",
+                advice="",
+                pid=pid,
+            ) from None
 
     # -- calls 3, 4 and 7, and the dry run -----------------------------------------------------
 
@@ -836,6 +923,14 @@ def run(
     return MigrateResult(fresh, adopted, states, tuple(loop.ran), version)
 
 
+def check_takeover(*, dry_run: bool, takeover: bool) -> None:
+    """A takeover ends a session, which the engine audits; a dry run changes nothing and ends no
+    session, so the two together are refused before connecting (re-review D2b-1), as ``lock_wait``
+    out of range is."""
+    if dry_run and takeover:
+        raise ValueProfileError("takeover", "a dry run changes nothing and ends no session: drop takeover or dry_run")
+
+
 def migrate_dsn(
     dsn: str,
     *,
@@ -856,6 +951,7 @@ def migrate_dsn(
     On an error the connection is closed at once, with no ``ROLLBACK`` first: the session's end
     rolls back whatever it began."""
     lock_wait = check_seconds("lock_wait", lock_wait)  # before any conversion (PY12-S2)
+    check_takeover(dry_run=dry_run, takeover=takeover)
     text = bundle_text(bundle)
     kwargs = connect_kwargs(dsn, Limits.for_producer(), "ripresa-migrate")
     if stop is not None and stop.is_set():
@@ -892,6 +988,7 @@ async def migrate_dsn_async(dsn: str, **options: Any) -> MigrateResult:
 
     if "lock_wait" in options:
         check_seconds("lock_wait", options["lock_wait"])  # refused here, before a thread starts
+    check_takeover(dry_run=bool(options.get("dry_run")), takeover=bool(options.get("takeover")))
     call = functools.partial(migrate_dsn, dsn, stop=stop, opened=opened, **options)
     future = asyncio.get_running_loop().run_in_executor(None, call)
     try:
