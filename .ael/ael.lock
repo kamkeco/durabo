@@ -2007,6 +2007,9 @@
         "e2e/tests/layout/purge.e2e.ts": {
           "content_hash": "9251360ce980ceb1e9f6e0cc9b74cef09c1cfb7a9e42d3751be61e65a863f3dd"
         },
+        "e2e/tests/layout/retention-cost.e2e.ts": {
+          "content_hash": "85f5558e3beb08537e560397a54588178806720c6a71d089e3a623cbcbc90461"
+        },
         "e2e/tests/maintenance/purge.e2e.ts": {
           "content_hash": "1883fcfc43dc347bd915d54581115bcf0f84370ec9f00ee5fcc7d1058ecccb82"
         },
@@ -2067,6 +2070,9 @@
         },
         "e2e/tests/layout/keep-moves.e2e.ts": {
           "content_hash": "f9085fe5bb94cbc91942bc1cf66c28a4dc83aa47d1c3ee872580375257435433"
+        },
+        "e2e/tests/layout/retention-cost.e2e.ts": {
+          "content_hash": "85f5558e3beb08537e560397a54588178806720c6a71d089e3a623cbcbc90461"
         }
       }
     },
