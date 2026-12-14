@@ -64,9 +64,12 @@ SUPPORTS = [
     *(("patch",) if hasattr(ripresa.Context, "patched") else ()),  # E11's ctx.patched
     "wake_ups",  # an API beyond the core (runners.json ships): E07's listener, the worker option wake_ups (T26)
 ]
-# The SQL broken runners' defects (runners/broken.ts) that a Python application gets from the SDK's
-# own options or its logging configuration, with no patch to the SDK (item 7).
+# The broken runners' controls that a Python application gets from the SDK's own options or its
+# logging configuration, with no patch to the SDK (item 7). Both a1 occurrences end a UUID group.
+LOG_WORKER = uuid.UUID("01234567-c4a1-4000-8000-0000000085a1")
 CONFIG_DEFECTS: dict[str, dict[str, Any]] = {
+    "worker-uuid": {"worker_id": LOG_WORKER},
+    "leaky-worker-uuid": {"worker_id": LOG_WORKER},
     "serial-worker": {"concurrency": 1},  # one handler at a time, whatever concurrency the suite asked for
     "debug-values": {"debug_values": True},  # diagnostics with the values they name, which by default carry none
     "leaky-logger": {},  # review B1: a logging filter that adds each task's payload to the records naming it
@@ -282,6 +285,12 @@ class Runner:
             raise RuntimeError(f"no handler for task {key}: the runner enqueues only the tasks it was given")
         try:
             payload = handlers.native(command.get("payload"))
+            if defect == "leaky-worker-uuid" and isinstance(payload, dict) and "a" in payload:
+                # Include the rejected payload's first scalar next to the same ID in both channels.
+                value = payload["a"][0]
+                logging.getLogger("ripresa.client").warning(
+                    "worker %s a=%s", LOG_WORKER, value, extra={"detail": f"worker {LOG_WORKER} a: {value}"}
+                )
             end = command.get("transaction")
             if end is None:
                 ref = await handle.enqueue(payload, **options)
