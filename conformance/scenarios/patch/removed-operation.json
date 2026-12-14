@@ -3,7 +3,7 @@
   "format": 1,
   "id": "patch/removed-operation",
   "title": "removing an operation behind a patch: an old history replays it, a new run skips it",
-  "description": "E11 (versioning.md 2.1): the new code wraps the audit step in `if not patched(\"drop-audit\")`. t-old's attempt 1, before the deploy, ran it and failed: at k = 1 its history goes on, so the patch is false and audit replays. t-new runs the new code from its start: the patch is true, recorded at k = 1, audit never runs, and b takes seq 1.",
+  "description": "E11 (.ael/versioning.k, invariant.patch_guard): the new code wraps the audit step in `if not patched(\"drop-audit\")`. t-old's attempt 1, before the deploy, ran it and failed: at k = 1 its history goes on, so the patch is false and audit replays. t-new runs the new code from its start: the patch is true, recorded at k = 1, audit never runs, and b takes seq 1.",
   "guarantees": ["versioning", "T2", "T38"],
   "error_types": ["Flaky"],
   "queues": { "q": {} },

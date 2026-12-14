@@ -143,7 +143,7 @@ const cases: Array<{ defect: string; what: string; scenario: string; reads?: Reg
   { defect: 'no-stuck-exit', what: 'never ends its process for a step body that ignores its abort', scenario: 'recovery/stuck-handler-exits', reads: /did not exit within \d+ ms/, timesOut: true },
   { defect: 'complete-beside-escaped', what: 'completes while a step its handler started without awaiting still runs', scenario: 'lifecycle/unawaited-step-aborted', reads: /task t1 is succeeded, not running/ },
   { defect: 'seq-after-handler-cancel', what: 'runs a durable call after its handler cancelled one', scenario: 'replay/no-seq-after-handler-cancel', reads: /step after ran 1 time\(s\), expected 0/ },
-  // E11's conformance round (versioning.md 2.8): one per defect the design names.
+  // E11's conformance round (.ael/versioning.k): one per defect the design names.
   { defect: 'patch-takes-seq', what: 'lets a patch take a seq', scenario: 'patch/old-history-keeps-old-path', reads: /t1: step b ran 2 time\(s\), expected 1/ },
   { defect: 'patch-recorded-late', what: 'records a taken patch after the operation that follows it', scenario: 'patch/new-task-takes-patch', reads: /t1: state is "quarantined", expected "succeeded"/ },
   { defect: 'patch-always-true', what: 'answers every patch true', scenario: 'patch/old-history-keeps-old-path', reads: /t1: state is "quarantined", expected "succeeded"/ },

@@ -1,7 +1,7 @@
 ----------------------------- MODULE StreamCursor -----------------------------
 (***************************************************************************)
-(* A task's stream (E22, docs/design/agents.md 2.3, a design not built     *)
-(* yet): chunks appended by the lease holder's calls, several at once (a   *)
+(* A task's stream (E22, .ael/agents.k, state.agents::stream).             *)
+(* Chunks appended by the lease holder's calls, several at once (a         *)
 (* gather of streaming calls, each on a connection of its own), and read  *)
 (* by readers that keep only a cursor, the last position they received,   *)
 (* across reconnects.                                                      *)

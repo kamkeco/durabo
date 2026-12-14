@@ -43,7 +43,8 @@ not replace persisted protocol names or rewrite migration checksums by hand. See
 | `conformance/` | Scenarios every SDK must pass |
 | `bench/` | Benchmarks behind the performance envelope |
 | `tools/` | The CLI and the UI |
-| `docs/` | Documentation, starting with the contract between the engine and the SDKs, `docs/design/core-contract.md` |
+| [`.ael/`](.ael/README.md) | Machine-checked architecture, behavior, invariants and design decisions |
+| `docs/` | Documentation, starting with the [contract between the engine and the SDKs](docs/design/core-contract.md) |
 | `specs/`, `adr/` | TLA+ models and architecture decision records |
 | `scripts/` | `check.sh`, `lint.sh`, `e2e.sh`, `dev-postgres.sh` and `install-hooks.sh` |
 | `.github/` | CI and the release dry run |

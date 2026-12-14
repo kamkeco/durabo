@@ -93,6 +93,11 @@ function checkValues(def) {
   return [...def.matchAll(/'([a-z_]+)'::text/g)].map((m) => m[1]);
 }
 
+function attemptOutcomes(contract) {
+  const line = /\*\*Attempts\.\*\*[^\n]*/.exec(contract)?.[0] ?? '';
+  return [...line.matchAll(/`([a-z_]+)`/g)].map((m) => m[1]);
+}
+
 async function sqlInventory(client) {
   const fns = (
     await client.query(`
@@ -156,8 +161,7 @@ async function sqlInventory(client) {
   if (states.length === 0) problems.push('sql: no CHECK constraint lists ripresa.tasks.state');
   for (const s of states) if (!documented.includes(s)) problems.push(`sql: task state ${s} isn't in the contract's section 2 table`);
   for (const s of documented) if (!states.includes(s)) problems.push(`sql: the contract's section 2 names state ${s}, which ripresa.tasks doesn't allow`);
-  const attemptLine = /\*\*Attempts\.\*\*[^\n]*/.exec(section2)?.[0] ?? '';
-  const documentedOutcomes = [...attemptLine.matchAll(/`([a-z_]+)`/g)].map((m) => m[1]);
+  const documentedOutcomes = attemptOutcomes(section2);
   for (const o of outcomes) if (!documentedOutcomes.includes(o)) problems.push(`sql: attempt outcome ${o} isn't in the contract's section 2, **Attempts.**`);
   for (const o of documentedOutcomes) if (!outcomes.includes(o)) problems.push(`sql: the contract's section 2 names attempt outcome ${o}, which ripresa.attempts doesn't allow`);
 
@@ -445,40 +449,33 @@ async function cliInventory(env) {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Observability: the engine's metric names (the scrape's own names, 905_metrics_read.sql) beside
-// observability.md 2.8's types, units and labels; the label vocabularies; the SDK's instruments
-// (_otel.py); span names and attribute keys (2.6 and 2.8) checked against the SDK's source; log
-// attributes (2.7); and explain's reasons, next.what values, actions and facts (910_explain.sql)
-// beside 2.5's table.
+// Observability: .ael/catalog.k is the contract. Its catalog field is a JSON literal checked
+// by .ael/ext/observability.k. Read it directly so inventory checks don't require AEL or KCL.
 
-const OBSERVABILITY = join(root, 'docs', 'design', 'observability.md');
+function readCatalog() {
+  const source = readFileSync(join(root, '.ael', 'catalog.k'), 'utf8');
+  const match = /\bcatalog\s*=\s*(\{[\s\S]*\})\s*\}\s*$/.exec(source);
+  if (!match) throw new Error('Missing observability catalog in .ael/catalog.k');
+  return JSON.parse(match[1]);
+}
 
-/** Documented names not emitted yet, and why: each must be fixed or recorded (S10's report). */
-const NOT_EMITTED = {};
-
-function section(text, from, to) {
-  const start = text.indexOf(from);
-  if (start < 0) {
-    problems.push(`observability: observability.md has no "${from}"`);
-    return '';
+/** Compare in both directions, including when the inventory is being regenerated. */
+function checkCatalog(what, actual, expected, { ordered = false } = {}) {
+  const found = new Set(actual);
+  const listed = new Set(expected);
+  for (const value of found) if (!listed.has(value)) problems.push(`observability: ${what} includes ${value}, missing from .ael/catalog.k`);
+  for (const value of listed) if (!found.has(value)) problems.push(`observability: .ael/catalog.k lists ${value}, missing from ${what}`);
+  if (ordered && [...found].some((value, i) => value !== expected[i])) {
+    problems.push(`observability: ${what} order differs from .ael/catalog.k`);
   }
-  const end = to === undefined ? -1 : text.indexOf(to, start + from.length);
-  return text.slice(start, end < 0 ? undefined : end);
 }
 
-/** A Markdown table's body rows, as trimmed cells (the header and the rule left out). */
-function tableRows(text) {
-  return text
-    .split('\n')
-    .filter((l) => l.startsWith('|') && !/^\|[-| ]+\|$/.test(l))
-    .slice(1)
-    .map((l) => l.split(/(?<!\\)\|/).slice(1, -1).map((c) => c.trim()));
-}
-
+const sqlWords = (text) => [...text.matchAll(/'([a-z_]+)'/g)].map((m) => m[1]);
 const ticks = (s) => [...s.matchAll(/`([^`]+)`/g)].map((m) => m[1]);
+const codeList = (values) => values.map(code).join(', ');
 
-async function observabilityInventory(env) {
-  const doc = readFileSync(OBSERVABILITY, 'utf8');
+function observabilityInventory() {
+  const catalog = readCatalog();
   const sqlDir = join(root, 'sql', 'ripresa');
   const sdk = join(root, 'sdk', 'python', 'src', 'ripresa');
   const sdkText = readdirSync(sdk, { recursive: true, encoding: 'utf8' })
@@ -490,27 +487,35 @@ async function observabilityInventory(env) {
   // Engine metrics.
   const scrape = readFileSync(join(sqlDir, '905_metrics_read.sql'), 'utf8').replace(/--[^\n]*/g, '');
   const emitted = new Set([...scrape.matchAll(/'(ripresa_[a-z_]+)'/g)].map((m) => m[1]));
-  const engineRows = tableRows(section(doc, '**Engine metrics,**', '**SDK metrics**'));
-  const engine = engineRows.flatMap(([names, type, labels, meaning]) => ticks(names).map((name) => ({ name, type, labels, meaning })));
-  for (const m of engine) {
-    if (!emitted.has(m.name) && !(m.name in NOT_EMITTED)) problems.push(`observability: observability.md 2.8 documents ${m.name}, which metrics() doesn't emit`);
+  checkCatalog('metrics()', emitted, catalog.engine_metrics.map((m) => m.name));
+
+  const fold = readFileSync(join(sqlDir, '901_metrics_fold.sql'), 'utf8');
+  const bounds = /create function ripresa\.metric_bounds_ms\(\)[^;]*?'\{([\d,\s]+)\}'/.exec(fold)?.[1];
+  if (bounds?.split(',').map(Number).join() !== catalog.histogram_ms.join()) {
+    problems.push('observability: ripresa.metric_bounds_ms() differs from .ael/catalog.k histogram_ms');
   }
-  for (const name of emitted) if (!engine.some((m) => m.name === name)) problems.push(`observability: metrics() emits ${name}, which observability.md 2.8 doesn't document`);
 
   // Label vocabularies: the jobs maintenance_lag() names; the causes ripresa.metric_cause keeps,
   // against the contract's list ("Observability (E18)", Counts).
   const health = readFileSync(join(sqlDir, '940_reads_health.sql'), 'utf8').replace(/--[^\n]*/g, '');
   const lagBody = /create function ripresa_v1\.maintenance_lag[\s\S]*?\nend \$\$;/.exec(health)?.[0] ?? '';
-  const jobs = [...new Set([...lagBody.matchAll(/job := '([a-z_]+)'/g)].map((m) => m[1]))];
+  const jobs = [...lagBody.matchAll(/job := '([a-z_]+)'/g)].map((m) => m[1]);
+  checkCatalog('maintenance_lag() jobs', jobs, catalog.lag_jobs, { ordered: true });
+  const tick = readFileSync(join(sqlDir, '490_tick_api.sql'), 'utf8');
+  const errorJobs = /create function ripresa\.tick_jobs\(\)[^;]*?array\[([^\]]+)\]/.exec(tick)?.[1] ?? '';
+  checkCatalog('tick_jobs() jobs with exception scopes', sqlWords(errorJobs), catalog.error_jobs);
   const counts = readFileSync(join(sqlDir, '900_metrics_counts.sql'), 'utf8');
-  const causes = [...(/create function ripresa\.metric_cause[\s\S]*?\$\$([\s\S]*?)\$\$/.exec(counts)?.[1] ?? '').matchAll(/'([a-z_]+)'/g)].map((m) => m[1]).filter((c) => c !== 'error');
+  const causeValues = sqlWords(/create function ripresa\.metric_cause[\s\S]*?\$\$([\s\S]*?)\$\$/.exec(counts)?.[1] ?? '');
+  checkCatalog('ripresa.metric_cause', causeValues, catalog.causes, { ordered: true });
+  const causes = causeValues.filter((c) => c !== 'error');
   const contract = readFileSync(CONTRACT, 'utf8');
   const countsText = /\*\*Counts\.\*\*[\s\S]*?the error's type when it is one of ([\s\S]*?), else\s+`error`/.exec(contract)?.[1] ?? '';
   const contractCauses = ticks(countsText);
   if (contractCauses.length === 0) problems.push('observability: the contract\'s "Observability (E18)", **Counts.**, lists no causes');
   for (const c of causes) if (!contractCauses.includes(c)) problems.push(`observability: ripresa.metric_cause keeps cause ${c}, which the contract's "Observability (E18)", **Counts.**, doesn't list`);
   for (const c of contractCauses) if (!causes.includes(c)) problems.push(`observability: the contract's **Counts.** lists cause ${c}, which ripresa.metric_cause doesn't keep`);
-  const outcomesLine = engine.find((m) => m.name === 'ripresa_attempts_total')?.labels ?? '';
+  const outcomes = attemptOutcomes(contract).filter((o) => o !== 'running');
+  checkCatalog('ended attempt outcomes in the core contract', outcomes, catalog.engine_metrics.find((m) => m.name === 'ripresa_attempts_total')?.values);
 
   // SDK instruments.
   const otel = readFileSync(join(sdk, '_otel.py'), 'utf8');
@@ -520,62 +525,60 @@ async function observabilityInventory(env) {
     name: m[2] ?? constants[m[3]],
     unit: m[4],
   }));
-  const sdkDoc = tableRows(section(doc, '**SDK metrics,**', 'Claim latency is')).flatMap(([names, kind, attrs]) => ticks(names).map((name) => ({ name, kind, attrs })));
+  checkCatalog('SDK instruments', instruments.map((i) => i.name), catalog.sdk_metrics.map((m) => m.name), { ordered: true });
+  if (instruments.length !== catalog.sdk_metrics.length) problems.push('observability: SDK instrument count differs from .ael/catalog.k');
   for (const i of instruments) {
-    const d = sdkDoc.find((x) => x.name === i.name);
-    if (d === undefined) problems.push(`observability: the SDK creates ${i.name}, which observability.md 2.6's SDK metrics table doesn't list`);
-    else if (!d.kind.includes(`\`${i.unit}\``)) problems.push(`observability: ${i.name}'s unit is ${i.unit} in the SDK, not ${d.kind} as 2.6 says`);
-  }
-  for (const d of sdkDoc) if (!instruments.some((i) => i.name === d.name)) problems.push(`observability: 2.6 lists SDK metric ${d.name}, which the SDK doesn't create`);
-
-  // Span names and attribute keys: 2.8's lists, against the SDK's source.
-  const names28 = section(doc, '**Span names:**', '**Attribute keys:**');
-  const spanNames = [...new Set(ticks(names28).filter((n) => /^[a-z]+( \{[a-z]+\})?$/.test(n)))];
-  const keys28 = section(doc, '**Attribute keys:**', '**Log attributes:**');
-  const documentedKeys = new Set();
-  let last = '';
-  for (const k of ticks(keys28)) {
-    if (k.startsWith('.')) documentedKeys.add(`${last}${k}`);
-    else if (k.includes('.')) {
-      documentedKeys.add(k);
-      last = k.replace(/\.[a-z_]+$/, '');
+    const metric = catalog.sdk_metrics.find((m) => m.name === i.name);
+    if (!metric) continue;
+    for (const field of ['kind', 'unit']) {
+      if (metric[field] !== i[field]) problems.push(`observability: ${i.name}'s ${field} is ${i[field]} in the SDK and ${metric[field]} in .ael/catalog.k`);
     }
   }
-  // Metric names the list mentions (the attribute's instrument) aren't attribute keys.
-  for (const i of instruments) documentedKeys.delete(i.name);
+
+  // Span names (including bare fallbacks), attribute keys and log fields across the Python SDK.
   const usedKeys = new Set([...sdkText.matchAll(/"((?:messaging|ripresa|error|exception)\.[a-z_]+(?:\.[a-z_]+)*)"/g)].map((m) => m[1]));
   // Names in the SDK's source that are loggers, scopes or metric names, not attribute keys.
   const notKeys = new Set([...instruments.map((i) => i.name), 'ripresa.client', 'ripresa.worker', 'ripresa.listener', 'ripresa.migrate']);
-  for (const k of usedKeys) if (!notKeys.has(k) && !/^ripresa\.(testing|adapters|encryption)\b/.test(k) && !documentedKeys.has(k)) problems.push(`observability: the SDK sets attribute ${k}, which observability.md 2.8's attribute keys don't list`);
-  for (const k of documentedKeys) if (!usedKeys.has(k)) problems.push(`observability: 2.8 lists attribute key ${k}, which the SDK's source never names`);
+  const attributes = [...usedKeys].filter((k) => !notKeys.has(k) && !/^ripresa\.(testing|adapters|encryption)\b/.test(k));
+  checkCatalog('SDK attribute keys', attributes, catalog.attribute_keys);
+  const spanNames = [...catalog.spans.map((s) => s.name), ...catalog.spans.map((s) => s.fallback).filter(Boolean)];
   for (const n of spanNames) {
     const word = n.split(' ')[0];
-    if (!new RegExp(`["'(]${word}[ "']|f"${word} \\{`).test(sdkText)) problems.push(`observability: 2.8 lists span ${n}, which the SDK's source never names`);
+    if (!new RegExp(`["'(]${word}[ "']|f"${word} \\{`).test(sdkText)) problems.push(`observability: .ael/catalog.k lists span ${n}, which the SDK's source never names`);
   }
-  const spanRows = tableRows(section(doc, '**Spans.**', 'The common attributes on every span')).map(([op, name, kind, , attrs]) => ({ op, name, kind, attrs }));
+  checkCatalog('log contexts', catalog.log_contexts.flatMap((g) => g.attrs), catalog.log_attrs);
+  for (const a of catalog.log_attrs) if (!sdkText.includes(`"${a}"`)) problems.push(`observability: .ael/catalog.k lists log attribute ${a}, which the SDK's source never names`);
 
-  // Log attributes (2.7).
-  const logRows = tableRows(section(doc, '### 2.7 Structured logs', 'What changes in today'));
-  const logAttrs = logRows.flatMap(([names]) => ticks(names));
-  for (const a of logAttrs) if (!sdkText.includes(`"${a}"`)) problems.push(`observability: 2.7 lists log attribute ${a}, which the SDK's source never names`);
+  checkExplain(sqlDir, catalog);
+  return renderObservability(catalog, spanNames);
+}
 
-  // explain (910_explain.sql) beside 2.5's table.
+function checkExplain(sqlDir, catalog) {
   const explain = readFileSync(join(sqlDir, '910_explain.sql'), 'utf8').replace(/--[^\n]*/g, '');
   const body = explain.slice(explain.indexOf('create function ripresa_v1.explain('));
-  /** The keys a helper's jsonb_build_object calls name, for facts a reason takes whole from it. */
+  // After the state branches, explain appends optional facts shared across reasons. Only the
+  // outer keys belong to facts (resumed, for example, has an actor and an at of its own).
+  const common = body.indexOf('if v_paused and r.state in');
+  if (common < 0) throw new Error('Missing shared facts in 910_explain.sql');
+  const shared = [...body.slice(common).matchAll(/v_facts := v_facts \|\| jsonb_build_object\('([a-z_]+)'/g)].map((m) => m[1]);
+  checkCatalog('explain common facts', shared, catalog.common_facts);
+  const types = /v_err ->> 'error_type' in \(([^)]*)\)/.exec(body)?.[1] ?? '';
+  checkCatalog('explain quarantine types', sqlWords(types), catalog.quarantine_types);
+
+  // Some reasons take a helper's jsonb_build_object result as their facts.
+  const all = engineFiles(sqlDir).map((f) => f.text.replace(/--[^\n]*/g, '')).join('\n');
   const helperKeys = (fn) => {
-    const all = readdirSync(sqlDir).filter((f) => f.endsWith('.sql')).map((f) => readFileSync(join(sqlDir, f), 'utf8').replace(/--[^\n]*/g, '')).join('\n');
     const def = new RegExp(`create function ripresa\\.${fn}\\([\\s\\S]*?\\n(?:end )?\\$\\$;`).exec(all)?.[0] ?? '';
-    return [...def.matchAll(/jsonb_build_object\(([^;]*?)\)/g)].flatMap((m) => [...m[1].matchAll(/(?:^|,)\s*'([a-z_]+)',/g)].map((k) => k[1]));
+    return [...def.matchAll(/jsonb_build_object\(([^;]*)\)/g)].flatMap((m) => [...m[1].matchAll(/(?:^|,)\s*'([a-z_]+)',/g)].map((k) => k[1]));
   };
-  const reasons = [];
-  const blocks = body.split(/(?=v_reason := ')/);
+  const reasons = new Map();
+  const blocks = body.slice(0, common).split(/(?=v_reason := ')/);
   for (let i = 1; i < blocks.length; i++) {
     const block = blocks[i];
-    // 'quarantined.' || the error's type: 2.5's quarantined.<type>.
+    // 'quarantined.' || the error's type is catalogued as quarantined.<type>.
     const head = /^v_reason := '([a-z_.]+)'( \|\|)?/.exec(block);
     const reason = head[2] ? `${head[1]}<type>` : head[1];
-    const facts = new Set();
+    const facts = reasons.get(reason) ?? new Set();
     for (const m of block.matchAll(/v_facts := (?:v_facts \|\| )?jsonb_build_object\(([\s\S]*?)\);/g)) {
       for (const k of m[1].matchAll(/(?:^|,)\s*'([a-z_]+)',/g)) facts.add(k[1]);
     }
@@ -587,60 +590,88 @@ async function observabilityInventory(env) {
       const keys = helper ? helperKeys(helper) : [...x.matchAll(/(?:\(|,)\s*'([a-z_]+)',/g)].map((k) => k[1]);
       for (const k of keys) facts.add(k);
     }
-    const r = reasons.find((x) => x.reason === reason);
-    if (r === undefined) reasons.push({ reason, facts });
-    else for (const f of facts) r.facts.add(f);
+    if (/v_facts := v_err - 'error_type';/.test(block)) {
+      for (const k of helperKeys('explain_error')) if (k !== 'error_type') facts.add(k);
+    }
+    reasons.set(reason, facts);
   }
-  const whats = [...new Set([...body.matchAll(/v_what := '([a-z_]+)'/g)].map((m) => m[1]))].sort();
-  const actions = [...new Set([...body.matchAll(/v_actions := array\[([^\]]*)\]/g)].flatMap((m) => [...m[1].matchAll(/'([a-z_]+)'/g)].map((x) => x[1])))].sort();
-  const reasonDoc = tableRows(section(doc, '| State | `reason`, in order |', '\n\n')).map((r) => ticks(r[1])[0]).filter(Boolean);
-  for (const r of reasons) if (!reasonDoc.includes(r.reason)) problems.push(`observability: explain returns reason ${r.reason}, which observability.md 2.5's table doesn't list`);
-  for (const r of reasonDoc) if (!reasons.some((x) => x.reason === r)) problems.push(`observability: 2.5 lists reason ${r}, which explain never returns`);
-  const actionsDoc = ticks(/what an operator can do \(`"actions"`: ([^)]*)\)/.exec(doc)?.[1] ?? '');
-  for (const a of actions) if (!actionsDoc.includes(a)) problems.push(`observability: explain offers action ${a}, which 2.5's list of actions doesn't name`);
-  for (const a of actionsDoc) if (!actions.includes(a)) problems.push(`observability: 2.5 names action ${a}, which explain never offers`);
+  checkCatalog('explain reasons', reasons.keys(), catalog.explain_reasons.map((r) => r.reason), { ordered: true });
+  for (const r of catalog.explain_reasons) checkCatalog(`explain facts for ${r.reason}`, reasons.get(r.reason), r.facts);
 
+  // A lease expiry assigns next.what through a CASE, including the quarantine branch.
+  const whats = [...body.matchAll(/v_what := ([^;]+);/g)].flatMap((m) => sqlWords(m[1]));
+  const actions = [...body.matchAll(/v_actions := array\[([^\]]*)\]/g)].flatMap((m) => sqlWords(m[1]));
+  checkCatalog('explain next.what values', whats, catalog.next_values);
+  checkCatalog('explain actions', actions, catalog.actions);
+  checkCatalog('next.what values by reason', catalog.explain_reasons.flatMap((r) => r.next), catalog.next_values);
+  checkCatalog('actions by reason', catalog.explain_reasons.flatMap((r) => r.actions), catalog.actions);
+}
+
+// The Python SDK canary reads the two single-line lists headed "Span names" and "Attribute keys".
+function renderObservability(catalog, spanNames) {
   return [
-    HEADER('Stable metrics, spans, logs and `explain`', "the engine's scrape (905_metrics_read.sql) and explain (910_explain.sql), the SDK's source (_otel.py), and observability.md 2.5 to 2.8"),
+    HEADER('Stable metrics, spans, logs and `explain`', '.ael/catalog.k, checked against the SQL engine and Python SDK'),
     '',
     '## Engine metrics (`ripresa_v1.metrics()`)',
     '',
-    'Names from the scrape itself; types, units and labels from [observability](../design/observability.md) 2.8. A histogram\'s samples are `<name>_bucket` (with `le`), `<name>_sum` and `<name>_count`; its buckets, in seconds, are fixed for 1.x.',
+    'The [observability catalog](../../.ael/catalog.k) lists all labels, including `queue`. A unit of `1` denotes a count or a boolean.',
     '',
-    table(['Name', 'Type, unit', 'Labels'], engine.map((m) => [code(m.name), m.type, m.labels])),
+    table(['Name', 'Type', 'Unit', 'Labels', 'Meaning'], catalog.engine_metrics.map((m) => [
+      code(m.name), m.type, code(m.unit), codeList(m.labels) || 'none', m.meaning,
+    ])),
+    '',
+    'Histograms emit `<name>_bucket` with the additional label `le`, then `<name>_sum` and `<name>_count`. ' +
+      `The inclusive upper bounds in seconds are ${codeList([...catalog.histogram_ms.map((ms) => ms / 1000), '+Inf'])}.`,
     '',
     '## Label vocabularies',
     '',
-    `- \`state\` (\`ripresa_tasks\`, \`ripresa_tasks_finished_total\`): the task states of [sql](sql.md).`,
-    `- \`outcome\` (\`ripresa_attempts_total\`, \`ripresa_attempt_duration_seconds\`): ${ticks(outcomesLine).filter((t) => t !== 'outcome').map(code).join(', ')}.`,
-    `- \`cause\` (\`ripresa_task_retries_total\`, \`ripresa_quarantines_total\`; \`ripresa.metric_cause\`): ${[...causes, 'error'].map(code).join(', ')}.`,
-    `- \`job\` (\`ripresa_tick_lag_seconds\`, \`ripresa_maintenance_errors_total\`; \`maintenance_lag()\`): ${jobs.map(code).join(', ')}.`,
+    table(['Metric', 'Label', 'Values'], [
+      ...catalog.engine_metrics.filter((m) => m.values).map((m) => [code(m.name), code(m.labels.find((l) => l === 'state' || l === 'outcome')), codeList(m.values)]),
+      [codeList(catalog.engine_metrics.filter((m) => m.labels.includes('cause')).map((m) => m.name)), code('cause'), codeList(catalog.causes)],
+      [code('ripresa_tick_lag_seconds'), code('job'), codeList(catalog.lag_jobs)],
+      [code('ripresa_maintenance_errors_total'), code('job'), codeList(catalog.error_jobs)],
+    ]),
     '',
     '## SDK metrics (Python, OpenTelemetry)',
     '',
-    table(['Name', 'Instrument', 'Unit', 'Attributes (2.6)'], instruments.map((i) => [code(i.name), i.kind, code(i.unit), sdkDoc.find((d) => d.name === i.name)?.attrs ?? ''])),
+    table(['Name', 'Instrument', 'Unit', 'Attributes'], catalog.sdk_metrics.map((m) => [code(m.name), m.kind, code(m.unit), codeList(m.attrs)])),
     '',
     '## Spans',
     '',
-    `Span names: ${spanNames.map(code).join(', ')}; \`send\`, \`receive\` and \`message\` alone when the name would carry a batch's several queues or a topic (2.8).`,
+    `Span names: ${codeList(spanNames)}.`,
     '',
-    table(['Operation', 'Span name', 'Kind', 'Attributes beyond the common ones'], spanRows.map((r) => [r.op, r.name, r.kind, r.attrs.replace(/\(([^()]*)\)/g, '($1)')])),
+    'A batch over several queues uses the bare producer name. A receive or a durable send uses its bare name when the topic would appear in the span name.',
     '',
-    `Attribute keys: ${[...documentedKeys].sort().map(code).join(', ')}.`,
+    `Spans include ${codeList(catalog.common_attrs)} when known. On failure they can include ${codeList(catalog.failure_attrs)}.`,
+    '',
+    table(['Operation', 'Span name', 'Bare name', 'Kind', 'Parent', 'Additional attributes'], catalog.spans.map((s) => [
+      codeList(s.ops), code(s.name), code(s.fallback), s.kind, s.parent, codeList(s.attrs),
+    ])),
+    '',
+    '## SDK attribute keys and closed vocabularies',
+    '',
+    `Attribute keys: ${codeList(catalog.attribute_keys)}.`,
+    '',
+    table(['Attribute', 'Values'], catalog.attribute_values.map((v) => [code(v.key), codeList(v.values)])),
     '',
     '## Log attributes',
     '',
-    `${logAttrs.map(code).join(', ')} (2.7).`,
+    table(['Context', 'Attributes'], catalog.log_contexts.map((g) => [g.scope, codeList(g.attrs)])),
     '',
     '## `explain`',
     '',
-    `\`next.what\` values: ${whats.map(code).join(', ')}.`,
+    `Possible \`next.what\` values are ${codeList(catalog.next_values)}.`,
     '',
-    `Actions: ${actions.map(code).join(', ')}.`,
+    `Operator actions are ${codeList(catalog.actions)}. Each row gives the actions in the order offered.`,
     '',
-    'Reasons, with the facts each names (from the code; a helper\'s facts as that helper builds them):',
+    `The optional facts ${codeList(catalog.common_facts)} apply across reasons.`,
     '',
-    table(['Reason', 'Facts'], reasons.map((r) => [code(r.reason), [...r.facts].sort().map(code).join(', ')])),
+    `The \`quarantined.<type>\` row covers ${codeList(catalog.quarantine_types.map((t) => `quarantined.${t}`))}. ` +
+      'Only an exhausted recovery budget adds `losses` and `max_losses` to these facts.',
+    '',
+    table(['Reason', 'Possible facts', '`next.what`', 'Actions'], catalog.explain_reasons.map((r) => [
+      code(r.reason), codeList(r.facts), codeList(r.next), codeList(r.actions),
+    ])),
     '',
   ].join('\n');
 }
@@ -712,7 +743,7 @@ const GENERATORS = {
   },
   python: async () => pythonInventory(),
   cli: async (env) => cliInventory({ url: await env.scratch(), tmp: env.tmp }),
-  observability: async (env) => observabilityInventory(env),
+  observability: observabilityInventory,
 };
 
 async function main() {

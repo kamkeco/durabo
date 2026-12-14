@@ -1,4 +1,4 @@
-"""OpenTelemetry in the Python SDK (docs/design/observability.md, 2.6 and 2.9; otel.e2e.ts). Every
+"""OpenTelemetry in the Python SDK (.ael/telemetry.k; otel.e2e.ts). Every
 mode but noext installs the tests' SDK (otel_export.py): spans to $SPANS, metrics in memory.
 
 otel_trace.py enqueue TASK QUEUE SECRET   enqueues TASK {"secret": SECRET} on QUEUE inside a span of the

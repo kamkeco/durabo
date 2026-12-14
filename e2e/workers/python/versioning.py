@@ -1,4 +1,4 @@
-"""Changing workflow code (E11; docs/design/versioning.md, sections 2.1, 2.3 and 2.6; versioning.e2e.ts).
+"""Changing workflow code (E11; .ael/versioning.k; versioning.e2e.ts).
 
 versioning.py worker DEPLOY   a worker of queue ``versioning`` running deploy DEPLOY's code: ``old``,
                               ``mid``, ``new``, ``retired``, or ``late`` (``new``'s code on an SDK that
@@ -8,7 +8,7 @@ versioning.py worker DEPLOY   a worker of queue ``versioning`` running deploy DE
                               charge step in place, without a patch (for the replay's CI job).
 versioning.py drained         a producer's calls against a drained version; prints JSON.
 versioning.py roundtrip       enqueues ``echo`` with a payload whose top level has a ``$codec`` member,
-                              lets it go on, and prints its id and result (section 2.7).
+                              lets it go on, and prints its id and result (.ael/values.k).
 
 The patch tasks wait for a message on topic ``go`` where the deploy happens, so the test decides
 which deploy replays them. Step bodies record their effects in the e2e ledger (``tasks.fx``), so a
@@ -42,7 +42,7 @@ async def step(ctx: Context, name: str) -> str:
     return await ctx.step(name, lambda: (fx(ctx, name), name)[1])
 
 
-# -- patches (section 2.1): one task per case, its code as each deploy has it ------------------------
+# -- patches (.ael/versioning.k): one task per case, its code as each deploy has it ------------------------
 
 
 @app.task("checkout", queue=Q)
@@ -184,7 +184,7 @@ async def intruder(ctx: Context, p: dict[str, Any]) -> int:
 
 @app.task("echo", queue=Q)
 async def echo(ctx: Context, p: Any) -> Any:
-    """Codec envelopes (section 2.7): a step value and a result whose top level has a ``$codec``
+    """Codec envelopes (.ael/values.k): a step value and a result whose top level has a ``$codec``
     member, which look like envelopes and are stored escaped; the step replays after the wait."""
     value = await ctx.step("value", lambda: {"$codec": "plain/1", "data": 1})
     await ctx.receive("go")
@@ -201,7 +201,7 @@ async def roundtrip() -> dict[str, Any]:
     return {"task_id": str(ref.task_id), "result": result}
 
 
-# -- versions and drains (sections 2.6, 1.1's gap) --------------------------------------------------
+# -- versions and drains (.ael/versioning.k) --------------------------------------------------
 
 
 @app.task("job", queue=Q, version=1)

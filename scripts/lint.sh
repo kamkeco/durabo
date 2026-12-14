@@ -2,6 +2,7 @@
 # Lint every component that exists, and skip the ones that don't exist yet:
 #   shell scripts        ShellCheck; scripts with a shebang must be executable
 #   sql/ripresa          engine files are named NNN_area.sql
+#   .ael                 architecture and verifier bindings when ael is installed
 #   Python               Ruff (lint and format) on sdk/python, e2e/workers/python, bench and site, with the
 #                        version sdk/python/uv.lock pins; mypy --strict and pyright (strict) on the
 #                        SDK and its examples, from its locked dev group
@@ -102,6 +103,13 @@ if [ -d sql/ripresa ]; then
   check 'sql/ripresa file names' test "$misnamed" -eq 0
 else
   skip 'sql/ripresa (not present yet)'
+fi
+
+section 'Architecture'
+if command -v ael >/dev/null; then
+  check 'ael check' ael check --no-daemon --yes --strict --depth
+else
+  skip 'ael: install it to check the architecture'
 fi
 
 section 'Python'

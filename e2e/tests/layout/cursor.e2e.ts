@@ -1,5 +1,5 @@
-// The row-delete cursor (E17, B3; docs/design/upgrades-and-history.md, B "Retention per queue
-// inside a bucket: the row-delete cursor" and "The horizon"; 430_tick_retention.sql): a finished task
+// The row-delete cursor (E17, B3; .ael/history.k, invariant.retention_fence and
+// operation.history::expire; 430_tick_retention.sql): a finished task
 // whose bucket ends more than its queue's own width after its expiry is in the due list
 // (ripresa.retention_due). The retention job seeks it from the cursor, but deletes nothing past the
 // settled fence: finding a due row past it, the job publishes the next fence (its xid the mark), and

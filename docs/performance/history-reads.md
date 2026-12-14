@@ -5,10 +5,9 @@
 > `fsync` doesn't change them, but the load does: compare L1 and L2 within a version, which ran
 > alternately, not the absolute numbers, and read the rounds' spread as the noise.
 
-The acceptance of the history layout ([design B, "Partitions and reads"](../design/upgrades-and-history.md),
-"The acceptance is the benchmark"): at 16 and 32 clients on PostgreSQL 17 and 18, lock-manager
-waits (`LWLock:LockManager` and `Lock:*` samples) under about 10% of active backend time, and
-reads of finished tasks not halved against L1 on 17 (L2 / L1 not under 0.5).
+The [history layout](../../.ael/history.k) must meet two targets at 16 and 32 clients on PostgreSQL
+17 and 18. Lock-manager waits (`LWLock:LockManager` and `Lock:*` samples) must stay under about 10% of active backend time.
+On PostgreSQL 17, reads of finished tasks must reach at least half of L1 throughput (L2 / L1 ≥ 0.5).
 
 ## How it was measured
 

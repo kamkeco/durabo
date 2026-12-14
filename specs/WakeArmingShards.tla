@@ -1,7 +1,7 @@
 -------------------------- MODULE WakeArmingShards --------------------------
 (***************************************************************************)
 (* Wake-ups by idle arming (E07) across shards: the SDK listener's         *)
-(* per-shard rule (docs/design/wake-arming.md, section 7). WakeArming      *)
+(* per-shard rule (.ael/wake.k, flow.idle_listener). WakeArming            *)
 (* checks one shard in depth (isolation levels, lockers, rollbacks, kinds  *)
 (* of work); this model checks what one shard can't show: a listener       *)
 (* serving several shards, which keeps per shard a key (none, the arm or   *)

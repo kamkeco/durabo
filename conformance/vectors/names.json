@@ -1,5 +1,5 @@
 {
-  "$comment": "Normative (agents.md 2.6; contract, section 4 and \"Durable AI agents (E22)\"). Step, wait, topic, transaction, log and stream-call names: any UTF-8 text without NUL, 1 to 255 bytes, compared byte for byte, never normalized or trimmed. Every SDK accepts each valid name and replays it unchanged, refuses each invalid one with its value-profile error before the call takes a seq, and computes fit_name's outputs exactly. The engine checks those with engine absent or true (e2e/tests/agents/names.e2e.ts).",
+  "$comment": "Normative (.ael/agents.k; contract, section 4 and \"Durable AI agents (E22)\"). Step, wait, topic, transaction, log and stream-call names: any UTF-8 text without NUL, 1 to 255 bytes, compared byte for byte, never normalized or trimmed. Every SDK accepts each valid name and replays it unchanged, refuses each invalid one with its value-profile error before the call takes a seq, and computes fit_name's outputs exactly. The engine checks those with engine absent or true (e2e/tests/agents/names.e2e.ts).",
   "version": 1,
   "profile": {
     "min_bytes": 1,

@@ -1,4 +1,4 @@
-# The release the upgrade CI job (E17, design E) upgrades from: one line, a commit or a tag of this
+# The upgrade CI job (.ael/upgrades.k, flow.upgrade_gate) starts from a commit or a tag of this
 # repository, or HEAD; lines starting with # are comments (e2e/tests/migrations/upgrade.ts reads it,
 # RIPRESA_UPGRADE_FROM overrides it for a local run). Until the first release candidate it holds HEAD:
 # the job installs this tree's engine, runs this tree's workers as the old fleet, crosses the

@@ -1,4 +1,4 @@
-"""Structured logs (docs/design/observability.md, 2.7; S1; logs.e2e.ts), in one process with the tests'
+"""Structured logs (.ael/telemetry.k; logs.e2e.ts), in one process with the tests'
 OpenTelemetry SDK (otel_export.py; spans to $SPANS).
 
 otel_logs.py QUEUE   records on every Ripresa logger inside a span, inside a valid non-recording span

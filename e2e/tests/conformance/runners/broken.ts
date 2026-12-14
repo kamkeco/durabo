@@ -518,7 +518,7 @@ const defects: Record<string, new () => SqlRunner> = {
       return undefined;
     }
   },
-  // E11's conformance round (versioning.md 2.8): the broken runners its scenarios must catch.
+  // E11's conformance round (.ael/versioning.k): the broken runners its scenarios must catch.
   /** Lets a patch take a seq, as an operation would: an old history's later operations misalign. */
   'patch-takes-seq': class extends SqlRunner {
     override patchSeqs(): number {

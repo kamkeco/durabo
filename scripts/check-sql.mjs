@@ -44,8 +44,8 @@
 //                running job, which takes the outcome and entered_by from one column of its CTE.
 //   writer       Only the functions on the checkpoint writers' list in scripts/check-sql.allow
 //                ("writer <schema.function> <why>") insert into ripresa.checkpoints, by INSERT or
-//                MERGE at any depth; no install statement does. patched's guard (E11, versioning.md
-//                section 2.1) rests on every writer of a checkpoint at a seq of 0 or more taking the
+//                MERGE at any depth; no install statement does. patched's guard (E11, .ael/versioning.k,
+//                invariant.patch_guard) rests on every writer of a checkpoint at a seq of 0 or more taking the
 //                task row lock before it inserts and keeping it to its transaction's end, so a new
 //                writer is reviewed against that rule before it's listed.
 //   truncate     Only ripresa.metric_truncated, the reset of the counts after TRUNCATE
@@ -639,7 +639,7 @@ class Inspector {
     this.report(
       'writer',
       `${context}: writes ripresa.checkpoints, and ${this.fn ?? 'an install statement'} isn't on the checkpoint writers' list (scripts/check-sql.allow): ` +
-        'a writer takes the task row lock before it inserts (versioning.md section 2.1)',
+        'a writer takes the task row lock before it inserts (.ael/versioning.k, invariant.patch_guard)',
     );
   }
 

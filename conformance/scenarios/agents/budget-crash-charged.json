@@ -3,7 +3,7 @@
   "format": 1,
   "id": "agents/budget-crash-charged",
   "title": "killed after a model call under a budget, before its settlement: the lost attempt's reservation is charged in full, and the retried call is reserved and settled at its usage",
-  "description": "E22's budgets (agents.md 2.4, \"When the attempt ends first\"): the call reserves 100 tokens on the task's own budget, the provider answers (its effect), and the worker dies before the settlement and the checkpoint commit together. tick reaps the expired lease, and the attempt's end charges the hold in full (100); the next attempt finds no checkpoint, reserves again, calls again and settles at the 60 the provider reported: 160 spent, nothing reserved, so a crash never spends for free.",
+  "description": "E22's budgets (.ael/agents.k, flow.charged_crash): the call reserves 100 tokens on the task's own budget, the provider answers (its effect), and the worker dies before the settlement and the checkpoint commit together. tick reaps the expired lease, and the attempt's end charges the hold in full (100); the next attempt finds no checkpoint, reserves again, calls again and settles at the 60 the provider reported: 160 spent, nothing reserved, so a crash never spends for free.",
   "guarantees": [
     "recovery",
     "T25",

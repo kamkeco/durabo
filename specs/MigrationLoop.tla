@@ -1,7 +1,7 @@
 ---------------------------- MODULE MigrationLoop ----------------------------
 (***************************************************************************)
-(* The migration loop (E17, protocol P4 of docs/design/upgrades-and-history *)
-(* .md): the engine (sql/ripresa/970-974) plans and records every step, and *)
+(* The migration loop (E17, .ael/upgrades.k, flow.resume_migration).       *)
+(* The engine (sql/ripresa/970-974) plans and records every step, and      *)
 (* thin clients run the statements it hands out, as the owner, holding the *)
 (* migration lock (advisory key 70) for their whole run.                    *)
 (*                                                                          *)
