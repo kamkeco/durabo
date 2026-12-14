@@ -316,6 +316,75 @@ test.describe('E17: the upgrade CI job', () => {
     expect(attempts.at(-1)!.holdMs).toBeGreaterThanOrEqual(150);
   });
 
+  test('FD2e: a competing CLI with the same database, application, bundle, step and attempt cannot hide a long hold', { timeout: 300_000 }, async ({ db, procs }) => {
+    // Both CLIs execute 2.6#1. The first waits, then fails. Only the measured one holds the table.
+    const key = 818945;
+    const extra = [
+      { kind: 'tx', statement: 'create table ripresa.run_side (id int)', locks: 'RowExclusiveLock', lock_budget_ms: 0, timeout_ms: 5_000 },
+      {
+        kind: 'tx',
+        statement: `do $$ begin if current_setting('ripresa.first_run', true) = 'on' then
+                      perform pg_advisory_xact_lock(${key}); raise exception 'interrupted first run'; end if; end $$;
+                    alter table ripresa.run_side add column late int; select pg_sleep(1.5)`,
+        locks: 'AccessExclusiveLock', lock_budget_ms: 1_200, timeout_ms: 10_000,
+      },
+    ];
+    const file = bundleFile(await bundleWith(db, [{
+      name: 'e17 demo: the upgrade job', steps: [...DEMO.filter((s) => s.kind !== 'check' && s !== FINISH), ...extra, FINISH],
+    }]));
+    try {
+      const result = await runUpgradeJob({
+        procs, from: 'HEAD', warmMs: 1_000, mixedMs: 1_000, extra,
+        alongside: async (url, migrator) => {
+          const c = new pg.Client({ connectionString: url });
+          await c.connect();
+          try {
+            await c.query('select pg_advisory_lock($1)', [key]);
+            const other = await startCli(procs, null, ['migrate', '--json'], {
+              url, env: { PGAPPNAME: migrator, RIPRESA_BUNDLE: file.path, PGOPTIONS: '-c ripresa.first_run=on' },
+            });
+            await waitUntil(async () => (await c.query(`
+              select 1 from pg_locks l join pg_stat_activity a on a.pid = l.pid
+               where a.datname = current_database() and a.application_name = $1 and l.locktype = 'advisory'
+                 and not l.granted and l.objid = $2 and a.query like '%migrate_done(2, 6)%'`, [migrator, key])).rowCount || undefined,
+            'the other CLI never reached step 2.6', { timeoutMs: 30_000 });
+            // Keep its wait visible while the measured process starts and waits for the migration lock.
+            const release = sleep(650).then(() => c.end());
+            return async () => {
+              await release;
+              const first = await finished(other);
+              expect(first.code).toBe(7);
+              expect(first.stderr).toContain('interrupted first run');
+            };
+          } catch (error) {
+            await c.end();
+            throw error;
+          }
+        },
+      });
+      const holds = result.stats.holds as { step: string; attempt: number; waitMs: number; holdMs: number }[];
+      const own = holds.find((h) => h.step === '2.6' && h.attempt === 1)!;
+      expect(own.waitMs).toBe(0);
+      expect(own.holdMs).toBeGreaterThanOrEqual(1_500);
+      expect(result.failures.join('\n')).toContain('past its lock budget of 1200 ms, in attempt 1, which committed');
+    } finally {
+      file.cleanup();
+    }
+  });
+
+  test('FD2e: the job retains earlier steps and the last failed message when the CLI stops', { timeout: 300_000 }, async ({ procs }) => {
+    const { failures, stats } = await runUpgradeJob({
+      procs, from: 'HEAD', warmMs: 1_000, mixedMs: 1_000,
+      extra: [{
+        kind: 'tx', statement: "create table ripresa.terminal (id int); select pg_sleep(0.4); do $$ begin raise exception 'terminal'; end $$",
+        locks: 'AccessExclusiveLock', lock_budget_ms: 200, timeout_ms: 10_000,
+      }],
+    });
+    expect(failures.join('\n')).toContain('migrate exited 7');
+    expect(failures.join('\n')).toContain('past its lock budget of 200 ms, in attempt 1, which failed with P0001');
+    expect((stats.holds as { step: string }[]).map((h) => h.step)).toContain('2.1');
+  });
+
   test('a step whose result depends on the data an install holds fails the job: the upgraded schema differs from a fresh install plus the same migration', { timeout: 300_000 }, async ({ procs }) => {
     const { failures } = await runUpgradeJob({
       procs,

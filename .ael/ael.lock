@@ -454,7 +454,7 @@
           "content_hash": "072c77f3ce00fdfcef8792ba2fa9edc51555b4ad341ba1dd318f4e09ed62df71"
         },
         "e2e/tests/cli/migrate-takeover.e2e.ts": {
-          "content_hash": "740b548e5238c25e95309d203f54db6a0937a1067470f413d0302ea1dabc88cd"
+          "content_hash": "12cc47f0ac63fe1194294cc3da0852d7a3c3181e105bbe6dd8d9bf27e67b8ece"
         },
         "e2e/tests/migrations/loop.e2e.ts": {
           "content_hash": "c10dcac7937138b320f7dc0e1af829d14425eb16e0eeb197cc7c52e55e50a185"
@@ -463,7 +463,7 @@
           "content_hash": "98e6edab529ea72c8880d78363229fdbdba3403ae6ba46a5f62b3f863d3c4f2a"
         },
         "e2e/tests/sdk-python/migrate-takeover.e2e.ts": {
-          "content_hash": "f3877ea7887c32f855d1cf0d5730d7573c65025547a2648500c35e7231867f55"
+          "content_hash": "58f8d835888eebb800a3f7d69f763049bf6fe498e71566739f66895fd40daf03"
         }
       }
     },
@@ -1661,7 +1661,7 @@
         },
         "cli::src::migrate-loop::endOwnSession": {
           "file": "cli/src/migrate-loop.ts",
-          "signature_hash": "74ca2269d988e8cb0505eed85316c806ff027efbbcab8091d90d53d7547816f1"
+          "signature_hash": "453a74d18cd4e50197edc69b4eab0a8f984dcdd99fe3892a276153f178359de7"
         },
         "cli::src::migrate-loop::refusal": {
           "file": "cli/src/migrate-loop.ts",
@@ -1673,7 +1673,7 @@
         },
         "cli::src::migrate-loop::runStep": {
           "file": "cli/src/migrate-loop.ts",
-          "signature_hash": "10f110857e27d82ca137d76a2e342319b9facb059b3725bd070faaa87ee565c0"
+          "signature_hash": "68f46c3c2a32642720d950c090afb9be0c25d2545f2fa9848942dc194a40aa60"
         },
         "cli::src::migrate-loop::takeLock": {
           "file": "cli/src/migrate-loop.ts",
@@ -3394,7 +3394,7 @@
           "content_hash": "01c20a70597b5bb7657c66295b73b4c9bb704889a81ca1b8b67b9cf180b5296e"
         },
         "e2e/tests/cli/migrate-takeover.e2e.ts": {
-          "content_hash": "740b548e5238c25e95309d203f54db6a0937a1067470f413d0302ea1dabc88cd"
+          "content_hash": "12cc47f0ac63fe1194294cc3da0852d7a3c3181e105bbe6dd8d9bf27e67b8ece"
         },
         "e2e/tests/migrations/owner.e2e.ts": {
           "content_hash": "653cdaba376809dc45775c99041960a56a7d60e34fd4b4dafde8ca6e9cbae46b"
@@ -3403,7 +3403,7 @@
           "content_hash": "0f8fcdc91e5a61859fef0c5c0fe9d5152030ce35002ed8fddf56737bbeb25bcd"
         },
         "e2e/tests/sdk-python/migrate-takeover.e2e.ts": {
-          "content_hash": "f3877ea7887c32f855d1cf0d5730d7573c65025547a2648500c35e7231867f55"
+          "content_hash": "58f8d835888eebb800a3f7d69f763049bf6fe498e71566739f66895fd40daf03"
         }
       }
     },
@@ -3687,10 +3687,10 @@
     "flow.upgrade_gate": {
       "verifier_files": {
         "e2e/tests/migrations/upgrade.e2e.ts": {
-          "content_hash": "20d570abc9e50509fa886fe22a0d01b0cbad2496f882a3569cffb3166b22b7f7"
+          "content_hash": "2affee4ef5636db37140a212d79797f405503231256b6a19f45df3b65df51125"
         },
         "e2e/tests/migrations/upgrade.ts": {
-          "content_hash": "215dfe783217448c05ea194ef329db0ceaa334f738bc7c962028dff456620be7"
+          "content_hash": "0251b2ad29b45df39c5136299e153c2cfe9d76b31007fd3d2cc583c29d454528"
         }
       }
     },

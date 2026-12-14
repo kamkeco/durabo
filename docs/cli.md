@@ -631,10 +631,10 @@ audited whatever the session was started with.
 
 It prints what happens as it happens: the migrations by status (`installed`, `adopted`, `applied`,
 `in progress`, `replaced`, `registered`, then `newer` for those the database has beyond the bundle),
-each statement's outcome (`2.1 tx run: done in 12 ms`; for a step sent in one message, how long
-that message held its lock), a batch's progress, each retry (`2.1 tx run: 55P03 after 301 ms, again in
-250 ms`; for a step sent in one message, its attempt and how long that message held its lock, to its
-`ROLLBACK`), then the schema version it reached. `--dry-run` lists every step not done, in the order
+each statement's outcome (`2.1 tx run: done in 12 ms`), a batch's progress, each retry
+(`2.1 tx run: 55P03 after 301 ms, again in 250 ms`), then the schema version it reached.
+For a step sent in one message, it also reports the message duration through `COMMIT` or
+`ROLLBACK`, including lock waits. `--dry-run` lists every step not done, in the order
 the run takes them, with its kind, what the run would do with it now (`run`, `cleanup` or `done`),
 the locks it takes, its lock budget (`-` when its lock lets writes through), its statement timeout,
 its estimate, its earlier attempts and its statement, and writes nothing: it loads the bundle in a
@@ -646,18 +646,21 @@ JSON: `{"dry_run", "plan": {"action": "install"|"migrate"|"refuse", "summary", "
 {"action": "installed"|"migrated"|"none"|"planned", "summary", "lock": {"status", "from"},
 "migrations": [{"version", "name", "status"}], "plan": [{"version", "step", "kind", "next", "locks",
 "lock_budget_ms", "lock_timeout_ms", "statement_timeout_ms", "estimate_ms", "attempts", "cleanups",
-"last_error", "statement"}], "steps": [{"version", "step", "kind", "phase", "status", "attempt",
+"last_error", "statement"}], "steps": [{"run_id", "backend_pid", "version", "step", "kind", "phase", "status", "attempt",
 "ms", "message_ms"?}], "schema_version"} | null}`: `result` is null for a refusal and for an install's dry
 run, `plan` holds the dry run's steps, and `steps` what the run did, one entry per attempt, a retry
-being a step whose `status` is the SQLSTATE. `attempt` counts the step's attempts in this run from
-1; `message_ms`, for a step sent in one message, is that message's time to its `COMMIT` or, for a
-failed attempt, to its `ROLLBACK`: how long that attempt held its lock.
+being a step whose `status` is the SQLSTATE. `run_id` is a UUID unique to this invocation,
+`backend_pid` identifies its PostgreSQL session and `attempt` counts this step's attempts from 1.
+For a step sent in one message, `message_ms` is an **upper bound on lock hold time**. It includes
+time waiting to acquire locks and runs through the reply to `COMMIT` or, on failure, `ROLLBACK`.
+If the command reports an error after collecting step events, the JSON error document on stderr
+includes those events in a top-level `steps` array, including a failed attempt with a SQLSTATE.
 
-A step sent in one message (its lock blocks writes) starts that message with the comment
-`/* ripresa-migrate <version>.<step>#<attempt> */`, so `pg_stat_activity.query` shows, from its
-first byte whatever the statement's length, which step and attempt holds or waits for the lock;
-the upgrade CI job reads it to attribute each lock wait it samples to its attempt. The session's
-`application_name` stays the CLI's (`ripresa-migrate`, or `PGAPPNAME`).
+A step whose lock blocks writes starts its single message with the comment
+`/* ripresa-migrate <version>.<step>#<attempt> <run_id> */`. This identifies the invocation and
+attempt even when PostgreSQL truncates the end of `pg_stat_activity.query`. The upgrade job
+subtracts only waits sampled during that invocation for that attempt while it held no lock that
+blocks writes. The session keeps its `application_name` (`ripresa-migrate` or `PGAPPNAME`).
 
 Exit 0 migrated or nothing to run, 3 the connection failed or was lost, 4 a database it can't migrate
 (a partial install, one from before migrations, a bundle the engine refuses), 5 not the owner (or

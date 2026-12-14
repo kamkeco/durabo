@@ -44,8 +44,7 @@ const IDLE_QUEUE = 'up_idle';
 /**
  * The name every migrate CLI gives its sessions (its fallback application_name). The job's run names
  * its own after it and its database (`ripresa-migrate-<database>`, through PGAPPNAME), and the
- * sampler reads only this database's sessions of that name: another migrator in the cluster, waiting
- * at a step of the same number, never counts as this run's wait (final review D2-2).
+ * sampler filters by database and name before matching the measured CLI's run ID and backend.
  */
 export const MIGRATOR = 'ripresa-migrate';
 /** lock_timeout's timer firing late, and the queued session waking, on a loaded machine (online.e2e.ts). */
@@ -329,21 +328,23 @@ interface CliPlanRow {
 }
 
 interface CliEvent {
+  readonly run_id: string;
+  readonly backend_pid: number;
   readonly version: number;
   readonly step: number;
   readonly status: string;
   /** The step's attempt in this run, which the CLI names in its one message's leading comment. */
-  readonly attempt?: number;
+  readonly attempt: number;
   /** A message step's one message, until its COMMIT or, for a failed attempt, its ROLLBACK. */
   readonly message_ms?: number;
 }
 
 /**
  * The leading comment the CLI starts a message step's one message with (docs/cli.md, migrate):
- * `/* ripresa-migrate <version>.<step>#<attempt> *\/`, which pg_stat_activity.query shows from its
+ * `/* ripresa-migrate <version>.<step>#<attempt> <run_id> *\/`, which pg_stat_activity.query shows from its
  * first byte whatever the statement's length.
  */
-const ATTEMPT = String.raw`^/\* ripresa-migrate (\d+)\.(\d+)#(\d+) \*/`;
+const ATTEMPT = String.raw`^/\* ripresa-migrate (\d+\.\d+#\d+) ([0-9a-f-]{36}) \*/`;
 
 interface CliMigrate {
   readonly result: { readonly plan: readonly CliPlanRow[]; readonly steps: readonly CliEvent[]; readonly schema_version: number } | null;
@@ -415,13 +416,10 @@ export async function runUpgradeJob(o: JobOptions): Promise<JobResult> {
       const produced: string[] = [];
       const planned = new Set<string>();
       const errors: string[] = [];
-      let slowestWait = { ms: 0, query: '' };
-      // The migration session's own lock waits while it holds no lock that blocks writes, by wait
-      // (pid and waitstart): the attempt it waits in, read from the leading comment of the message
-      // it waits in (ATTEMPT: `<version>.<step>#<attempt>`, an identity the CLI's events carry too,
-      // re-review D2b-2 and D2b-3), and the longest it was seen waiting. Each attempt's message is
-      // timed whole, so its hold is the message less these waits of that attempt.
-      const migratorWaits = new Map<string, { attempt: string; ms: number }>();
+      // Different CLIs can share a database and PGAPPNAME. Match waits behind the measured
+      // backend by PID, and its own waits by the run and attempt in the message and JSON event.
+      const behind = new Map<number, { ms: number; query: string }>();
+      const migratorWaits = new Map<string, { run: string; attempt: string; ms: number }>();
       // The sampler's resolution: the longest gap between two of its looks while the migration ran.
       let migrating = false;
       let looked = 0;
@@ -474,39 +472,41 @@ export async function runUpgradeJob(o: JobOptions): Promise<JobResult> {
             const c = await connect(job.directUrl, 'e17-sampler');
             try {
               while (sampling) {
-                const rows = (
-                  await c.query<{ ms: number; query: string }>(
-                    `select (1000 * extract(epoch from clock_timestamp() - l.waitstart))::float8 as ms, left(a.query, 200) as query
-                       from pg_catalog.pg_locks as l join pg_catalog.pg_stat_activity as a on a.pid = l.pid
-                      where not l.granted and l.waitstart is not null and a.application_name <> $1
-                        and exists (select 1 from pg_catalog.pg_stat_activity as m
-                                     where m.datname = pg_catalog.current_database() and m.application_name = $1
-                                       and m.pid = any (pg_catalog.pg_blocking_pids(l.pid)))`,
-                    [migrator],
-                  )
-                ).rows;
-                for (const r of rows) if (r.ms > slowestWait.ms) slowestWait = { ms: r.ms, query: r.query };
-                const own = (
-                  await c.query<{ id: string; attempt: string; ms: number }>(
-                    `select l.pid || ':' || l.waitstart::text as id, m[1] || '.' || m[2] || '#' || m[3] as attempt,
-                            (1000 * extract(epoch from clock_timestamp() - l.waitstart))::float8 as ms
-                       from pg_catalog.pg_locks as l join pg_catalog.pg_stat_activity as a on a.pid = l.pid
-                          cross join lateral pg_catalog.regexp_match(a.query, $2) as m
+                if (!migrating) {
+                  await sleep(10);
+                  continue;
+                }
+                const rows = (await c.query<{ pid: number; ms: number; query: string }>(
+                  `select m.pid, (1000 * extract(epoch from clock_timestamp() - l.waitstart))::float8 as ms, left(a.query, 200) as query
+                     from pg_catalog.pg_locks as l join pg_catalog.pg_stat_activity as a on a.pid = l.pid
+                     join pg_catalog.pg_stat_activity as m on m.pid = any (pg_catalog.pg_blocking_pids(l.pid))
+                    where not l.granted and l.waitstart is not null
+                      and m.datname = pg_catalog.current_database() and m.application_name = $1`,
+                  [migrator],
+                )).rows;
+                if (!migrating) break;
+                for (const r of rows) {
+                  if (r.ms > (behind.get(r.pid)?.ms ?? 0)) behind.set(r.pid, r);
+                }
+                const own = (await c.query<{ id: string; run: string; attempt: string; ms: number }>(
+                  `select l.pid || ':' || l.waitstart::text as id, m[1] as attempt, m[2] as run,
+                          (1000 * extract(epoch from clock_timestamp() - l.waitstart))::float8 as ms
+                     from pg_catalog.pg_locks as l join pg_catalog.pg_stat_activity as a on a.pid = l.pid
+                     cross join lateral pg_catalog.regexp_match(a.query, $2) as m
                     where a.datname = pg_catalog.current_database() and a.application_name = $1 and not l.granted and l.waitstart is not null
                       and m is not null
                       and not exists (select 1 from pg_catalog.pg_locks as g where g.pid = l.pid and g.granted and g.locktype = 'relation'
                                       and g.mode in ('ShareLock', 'ShareRowExclusiveLock', 'ExclusiveLock', 'AccessExclusiveLock'))`,
                   [migrator, ATTEMPT],
-                )
-              ).rows;
-              const at = performance.now();
-              if (migrating && looked > 0) resolution = Math.max(resolution, at - looked);
+                )).rows;
+                if (!migrating) break;
+                const at = performance.now();
+                if (looked > 0) resolution = Math.max(resolution, at - looked);
                 looked = at;
                 for (const r of own) {
-                  const seen = migratorWaits.get(r.id);
-                if (seen === undefined || r.ms > seen.ms) migratorWaits.set(r.id, { attempt: r.attempt, ms: r.ms });
-              }
-              await sleep(10);
+                  if (r.ms > (migratorWaits.get(r.id)?.ms ?? 0)) migratorWaits.set(r.id, r);
+                }
+                await sleep(10);
               }
             } finally {
               await c.end().catch(() => {});
@@ -546,8 +546,19 @@ export async function runUpgradeJob(o: JobOptions): Promise<JobResult> {
         reading = false;
         await reader;
         stats.migrateMs = t1 - t0;
-        const events = run.code === 0 ? (json<CliMigrate>(run).result?.steps ?? []) : [];
-        if (run.code !== 0) failures.push(`migrate exited ${run.code}: ${run.stderr.trim().slice(-2000)}`);
+        let events: readonly CliEvent[] = [];
+        if (run.code === 0) {
+          events = json<CliMigrate>(run).result?.steps ?? [];
+        } else {
+          failures.push(`migrate exited ${run.code}: ${run.stderr.trim().slice(0, 2000)}`);
+          // A normal CLI error has a JSON envelope. A killed process may leave no complete output.
+          try {
+            events = (JSON.parse(run.stderr) as { steps?: CliEvent[] }).steps ?? [];
+          } catch {
+            // The exit and raw diagnostic above still fail the job.
+          }
+        }
+        const slowestWait = (events[0] && behind.get(events[0].backend_pid)) ?? { ms: 0, query: '' };
 
         // The mixed fleet: one worker of each SDK at HEAD beside the old ones.
         workers.push(await startWorker(o.procs, head, 'python', 'head-python', job.directUrl));
@@ -599,7 +610,7 @@ export async function runUpgradeJob(o: JobOptions): Promise<JobResult> {
         // largest budget, plus the longest hold, plus the timer's lateness. Every attempt of a step
         // sent as one message counts, failed ones included (re-review D2b-2): a failed attempt holds
         // its lock until its ROLLBACK, which its message_ms runs to. An attempt's hold is its message
-        // less the lock waits the sampler attributed to that same attempt (by the message's leading
+        // less the lock waits of the same invocation and attempt (by the message's leading
         // comment, never by counting transactions: D2b-3) while the session held nothing that blocks
         // writes (behind the analytics reader, up to lock_timeout = the budget): those block no
         // enqueue. The measurement's resolution is the sampler's interval (`resolution`, the longest
@@ -608,20 +619,20 @@ export async function runUpgradeJob(o: JobOptions): Promise<JobResult> {
         // is over-counted by less than that per wait, never under-counted.
         const budgets = plan.filter((p) => p.lock_budget_ms !== null && p.lock_budget_ms > 0);
         let maxHold = 0;
-        const holds: { step: string; attempt: number | null; status: string; messageMs: number; waitMs: number; holdMs: number }[] = [];
+        const holds: { step: string; attempt: number; status: string; messageMs: number; waitMs: number; holdMs: number }[] = [];
         for (const p of budgets) {
           const key = `${p.version}.${p.step}`;
           for (const e of events.filter((x) => x.version === p.version && x.step === p.step && x.message_ms !== undefined)) {
-            const id = `${key}#${e.attempt ?? '?'}`;
+            const id = `${key}#${e.attempt}`;
             const message = e.message_ms!;
-            const wait = [...migratorWaits.values()].filter((w) => w.attempt === id).reduce((sum, w) => sum + w.ms, 0);
+            const wait = [...migratorWaits.values()].filter((w) => w.run === e.run_id && w.attempt === id).reduce((sum, w) => sum + w.ms, 0);
             const hold = Math.max(0, message - wait);
-            holds.push({ step: key, attempt: e.attempt ?? null, status: e.status, messageMs: message, waitMs: wait, holdMs: hold });
+            holds.push({ step: key, attempt: e.attempt, status: e.status, messageMs: message, waitMs: wait, holdMs: hold });
             maxHold = Math.max(maxHold, hold);
             const how = /^[0-9A-Z]{5}$/.test(e.status) ? `which failed with ${e.status}` : `which committed (${e.status})`;
             if (hold > p.lock_budget_ms!) {
               failures.push(
-                `step ${key} held its ${p.locks} for ${hold.toFixed(0)} ms, past its lock budget of ${p.lock_budget_ms} ms, in attempt ${e.attempt ?? '?'}, ${how} ` +
+                `step ${key} held its ${p.locks} for ${hold.toFixed(0)} ms, past its lock budget of ${p.lock_budget_ms} ms, in attempt ${e.attempt}, ${how} ` +
                   `(its message took ${message.toFixed(0)} ms, ${wait.toFixed(0)} of them waiting for a lock while holding none that blocks writes; ` +
                   `the sampler looked every ${resolution.toFixed(0)} ms at most, the measurement's resolution)`,
               );

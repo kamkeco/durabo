@@ -251,7 +251,7 @@ ael.Flow("upgrade_gate") {
         ael.Step(ref.component("engine").operation("claim")) { action = "Confirm work completes on the mixed fleet. Compare upgraded catalogs with a fresh install and check compatibility." }
     ]
     satisfies = [ref.requirement("online_upgrade")]
-    description = "Measure every attempt's hold (failed attempts included), attributed by the message's leading /* ripresa-migrate <version>.<step>#<attempt> */ comment and subtracting only that attempt's own eligible lock waits. The heavy job warms for 30 seconds and overlaps for 60. The short e2e path runs one worker of each SDK."
+    description = "Keep step timings on success and terminal errors. Match the leading /* ripresa-migrate <version>.<step>#<attempt> <run_id> */ comment with the JSON event. Subtract only eligible waits for the same invocation and attempt sampled during the measured command. Attribute waits behind it by backend PID. The heavy job warms for 30 seconds and overlaps for 60. The short e2e path runs one worker of each SDK."
 }
 
 impl.Bind(ref.flow("upgrade_gate")) {
