@@ -29,7 +29,7 @@ Documentation that teaches the failure model before the happy path, and links ev
 
 ## Done when
 
-- [ ] Every code sample in the docs is tested in CI.
-- [ ] Every guarantee on the failure-model page links to a passing test.
+- [x] Every code sample in the docs is tested in CI.
+- [x] Every guarantee on the failure-model page links to a passing test.
 - [ ] Someone outside the project goes from installing Durabo to watching a killed worker's workflow finish on another worker in under ten minutes, following the quickstart alone.
-- [ ] The Absurd and DBOS migration guides are each validated by moving one example application.
+- [x] The Absurd and DBOS migration guides are each validated by moving one example application.

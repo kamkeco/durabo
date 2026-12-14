@@ -27,6 +27,6 @@ Database work inside a workflow happens exactly once. A step's own SQL, its chec
 ## Done when
 
 - [ ] Killing the worker before, during and after commit ([E15](E15-fault-injection-workbench.md) kill points) leaves exactly one copy of each step's rows and spawned tasks, across 10,000 randomised runs.
-- [ ] A transactional step whose lease has been lost commits nothing.
-- [ ] Each adapter has an example and a test proving that rolling back the application's transaction leaves no task behind.
-- [ ] When a started marker exists without a result, the reconcile function runs instead of the step.
+- [x] A transactional step whose lease has been lost commits nothing.
+- [x] Each adapter has an example and a test proving that rolling back the application's transaction leaves no task behind.
+- [x] When a started marker exists without a result, the reconcile function runs instead of the step.

@@ -30,5 +30,5 @@ A claim costs the same whether 10 or 10 million tasks are waiting, whatever thei
   - 1M pending tasks of a version no running worker serves;
   - 1M tasks due tomorrow;
   - 1M low-priority tasks behind high-priority ones.
-- [ ] No hot-path plan contains a sequential scan, a sort or JIT at any backlog size in the test matrix, and a plan test guards it.
-- [ ] A priority-0 task behind a continuous stream of priority-10 tasks is claimed within its configured aging bound.
+- [x] No hot-path plan contains a sequential scan, a sort or JIT at any backlog size in the test matrix, and a plan test guards it.
+- [x] A priority-0 task behind a continuous stream of priority-10 tasks is claimed within its configured aging bound.

@@ -28,8 +28,8 @@ A first-rate backend for durable AI agents: cached model and tool calls, long co
 
 ## Done when
 
-- [ ] An agent whose conversation holds 500 messages of 20 KB resumes a turn whose recorded window is its last 40 messages with under 10 ms of Durabo overhead, from the claim's answer to the next new call, p50 on the durable server. Absurd's agent pattern reloads all 500 messages on every resume (59 ms); no model takes all 10 MB as context, so an agent that reads its whole log pays that read as data ([message logs](../.ael/agents.k)).
-- [ ] A crash in the middle of a conversation resumes without repeating any finished model call, checked with a fake provider that counts calls.
-- [ ] A stream reader that disconnects resumes from its cursor with no gaps or duplicates.
-- [ ] Concurrent calls never overspend a budget ([E15](E15-fault-injection-workbench.md)).
-- [ ] Each integration ships with tested examples covering tools, approvals and streaming.
+- [ ] (1.1) An agent whose conversation holds 500 messages of 20 KB resumes a turn whose recorded window is its last 40 messages with under 10 ms of Durabo overhead, from the claim's answer to the next new call, p50 on the durable server. Absurd's agent pattern reloads all 500 messages on every resume (59 ms); no model takes all 10 MB as context, so an agent that reads its whole log pays that read as data ([message logs](../.ael/agents.k)).
+- [ ] (1.1) A crash in the middle of a conversation resumes without repeating any finished model call, checked with a fake provider that counts calls.
+- [x] A stream reader that disconnects resumes from its cursor with no gaps or duplicates (engine 1.0; SDK wrapper in 1.1).
+- [x] Concurrent calls never overspend a budget ([E15](E15-fault-injection-workbench.md)).
+- [ ] (1.1) Each integration ships with tested examples covering tools, approvals and streaming.

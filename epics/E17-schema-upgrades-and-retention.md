@@ -39,5 +39,5 @@ Upgrading Durabo, and keeping its history under control, never takes the system 
 
 - [ ] CI upgrades from every earlier release to the current code while a mixed-version fleet runs a workload. That's every 1.x from 1.0 on, and before 1.0, the previous minor. No task fails or runs twice, and no enqueue queues behind a step's lock request longer than the step's declared lock budget; a step that blocks writes is a catalog-only change, so it holds its lock for milliseconds.
 - [ ] Removing a day of history is a partition drop, and a retention pass with nothing to delete costs under 1 ms with 10M finished tasks.
-- [ ] An SDK connecting to an incompatible schema stops immediately, naming the versions it supports.
-- [ ] The upgrade guide lists each migration's locks and duration from its dry run.
+- [x] An SDK connecting to an incompatible schema stops immediately, naming the versions it supports.
+- [x] The upgrade guide lists each migration's locks and duration from its dry run.

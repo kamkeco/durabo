@@ -24,7 +24,7 @@ Ready work reaches a worker within milliseconds. LISTEN/NOTIFY is only a hint an
 ## Done when
 
 - [ ] Enqueue-to-start and send-to-resume p99 are both under 20 ms on the reference environment ([E16](E16-performance-envelope.md)). pgtask measured 21 ms and 40 ms.
-- [ ] With the listener blackholed (the `silent` mode of [`p6_latency.py`](../research/pgtask/p6_latency.py)), latency recovers within two health-check intervals.
-- [ ] No work is missed when notifications are dropped, duplicated or reordered ([E15](E15-fault-injection-workbench.md)).
+- [x] With the listener blackholed (the `silent` mode of [`p6_latency.py`](../research/pgtask/p6_latency.py)), latency recovers within two health-check intervals.
+- [x] No work is missed when notifications are dropped, duplicated or reordered ([E15](E15-fault-injection-workbench.md)).
 - [ ] Notifications cost under 10% of enqueue throughput with 8 producers.
-- [ ] Poll-only mode passes the full conformance suite behind PgBouncer in transaction mode.
+- [x] Poll-only mode passes the full conformance suite behind PgBouncer in transaction mode.

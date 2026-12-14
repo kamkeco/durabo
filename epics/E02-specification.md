@@ -52,4 +52,4 @@ Write down what Durabo guarantees before building it: the task state machine, th
 - [x] The TLA+ models check every invariant in CI with no violations, and each model has a deliberately broken variant that the checker catches.
 - [x] The traceability table lists every guarantee, with the spec and model columns filled in.
 
-Done on 2026-10-30: the spec merged after four reviews (4ae6d86), ADRs 0001 to 0008 are accepted, CI checks every TLA+ model in its own job with its broken variants, and since 001d62a the invariant catalog checks every test's database at teardown on PostgreSQL 15 to 18. Its E07 and E09 rows stay provisional until those epics' SDK and merge rounds revalidate them.
+Done (updated 2026-12-15): the spec merged after four reviews (4ae6d86), ADRs 0001 to 0014 are accepted, `scripts/check-tla.sh` checks all 19 TLA+ models with broken variants and reachability witnesses, the invariant catalog checks every test's database at teardown on PostgreSQL 15 to 18, and `docs/spec/traceability.md` maps T1–T41 with no provisional rows remaining.

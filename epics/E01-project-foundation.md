@@ -34,8 +34,8 @@ An open-source project that's ready for outside contributors and users from its 
 
 ## Done when
 
-- [ ] A fresh clone builds, lints and tests every component with one command.
+- [x] A fresh clone builds, lints and tests every component with one command.
 - [ ] CI runs on every supported PostgreSQL major version, and behind PgBouncer, and blocks merges on failure.
 - [ ] A dry-run release produces signed, reproducible PyPI and npm packages and the tools image, with SBOMs and provenance, without publishing anything.
 - [ ] `GOVERNANCE.md`, `CONTRIBUTING.md`, `SECURITY.md`, the code of conduct and the versioning policy are written and approved by Duy.
-- [ ] CI rejects commits without a DCO sign-off.
+- [x] CI rejects commits without a DCO sign-off.

@@ -24,6 +24,6 @@ Recurring workflows from cron expressions and time zones, fired exactly once per
 ## Done when
 
 - [ ] Property tests agree with a reference cron implementation on every fire time across ten years of daylight-saving changes, in at least 20 time zones.
-- [ ] Fifty workers racing to fire one occurrence create exactly one task.
-- [ ] A schedule that can't be fired (injected) is quarantined, and every other schedule keeps firing, as in part C of [`p5_poison.py`](../research/pgtask/p5_poison.py).
-- [ ] After three days of downtime, each missed-run policy creates exactly the occurrences it specifies.
+- [x] Fifty workers racing to fire one occurrence create exactly one task.
+- [x] A schedule that can't be fired (injected) is quarantined, and every other schedule keeps firing, as in part C of [`p5_poison.py`](../research/pgtask/p5_poison.py).
+- [x] After three days of downtime, each missed-run policy creates exactly the occurrences it specifies.

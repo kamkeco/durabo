@@ -33,7 +33,7 @@ Operators can see what every workflow is doing, and why it isn't moving, through
 
 ## Done when
 
-- [ ] A workflow with retries, a sleep and a child produces one connected trace across processes and attempts.
+- [x] A workflow with retries, a sleep and a child produces one connected trace across processes and attempts.
 - [ ] A metrics scrape costs under 5 ms with 1M pending and 10M finished tasks.
-- [ ] `explain()` gives a correct, specific reason for every state in the [E02](E02-specification.md) state machine, with a test per state.
-- [ ] Metric and span names are documented and covered by the versioning policy ([E01](E01-project-foundation.md)).
+- [x] `explain()` gives a correct, specific reason for every state in the [E02](E02-specification.md) state machine, with a test per state.
+- [x] Metric and span names are documented and covered by the versioning policy ([E01](E01-project-foundation.md)).

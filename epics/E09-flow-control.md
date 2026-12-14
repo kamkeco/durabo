@@ -30,7 +30,7 @@ Limit how much runs at once, and how fast, per queue and per key. The limits are
 
 ## Done when
 
-- [ ] Under randomised load with worker crashes ([E15](E15-fault-injection-workbench.md)), slots are never over-allocated and never stay leaked past one reaper pass, checked against the [E02](E02-specification.md) model.
+- [x] Under randomised load with worker crashes ([E15](E15-fault-injection-workbench.md)), slots are never over-allocated and never stay leaked past one reaper pass, checked against the [E02](E02-specification.md) model.
 - [ ] Claim p50 stays under 2 ms with a million tasks held behind one full key.
-- [ ] A limit of N per second holds within 1% over 10 minutes across 8 workers.
+- [x] A limit of N per second holds within 1% over 10 minutes across 8 workers.
 - [ ] Contention on a single hot key is measured and published in the performance envelope ([E16](E16-performance-envelope.md)).

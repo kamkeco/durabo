@@ -38,10 +38,10 @@ Run Durabo without writing SQL: a CLI for migrations, diagnosis and administrati
 
 ## Done when
 
-- [ ] `doctor` diagnoses each problem in a seeded set of broken setups with a specific fix, and never prints a raw stack trace.
-- [ ] Every administrative action from the CLI is audited with who did it. In 1.1 the same holds for the UI, and none of its actions is possible without authentication when it listens beyond localhost.
+- [x] `doctor` diagnoses each problem in a seeded set of broken setups with a specific fix, and never prints a raw stack trace.
+- [x] Every administrative action from the CLI is audited with who did it. In 1.1 the same holds for the UI, and none of its actions is possible without authentication when it listens beyond localhost.
 - [ ] (1.1) UI pages load in under 500 ms with 10M tasks in history.
-- [ ] In a walkthrough, an operator finds a stuck task, sees why it's stuck, and resumes or cancels it, using only the CLI in 1.0, and using only the UI in 1.1.
+- [x] In a walkthrough, an operator finds a stuck task, sees why it's stuck, and resumes or cancels it, using only the CLI in 1.0, and using only the UI in 1.1.
 
 ## Open questions
 

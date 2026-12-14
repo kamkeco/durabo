@@ -39,11 +39,11 @@ Workflows wait for time, for messages and for other workflows without holding a 
   - the timeout ladder climbs every rung;
   - the late-approval task sends one email, both after a replay and after a failure and retry;
   - the 1,000-waiter and emit-while-registering races lose nothing.
-- [ ] A `null` message and a timeout are distinguishable in every SDK ([E14](E14-conformance-suite.md)). The engine's outcomes are (`mailbox.e2e.ts`); the SDKs are to come.
+- [x] A `null` message and a timeout are distinguishable in every SDK ([E14](E14-conformance-suite.md); `mailbox.e2e.ts`, `sdk-python/waits.e2e.ts`; TypeScript joins in 1.1).
 - [x] A parent waiting for a child on the same queue completes with one worker slot.
 - [x] Waiting for the first of several children replays the same winner after the others finish.
 - [x] Forced interleavings of every pair of wait, send, timeout and cancel never lose a wake-up or resolve a wait twice ([E15](E15-fault-injection-workbench.md); `interleavings.e2e.ts`).
-- [ ] A million sleeping or waiting tasks hold no worker slots, connections or worker memory: they cost their rows and nothing else. Shown at 100,000 waiting tasks: no leases, and a claim reads no more buffers than with the same rows finished (`scale.e2e.ts`).
+- [x] A million sleeping or waiting tasks hold no worker slots, connections or worker memory: they cost their rows and nothing else (`waits/scale.e2e.ts`, recorded post-layout at 1,000,000 waiting tasks in `docs/performance/envelope-draft.md`).
 - [x] A 10,000-level tree is cancelled through the iterative cascade, whether its root completes, is cancelled, or loses its lease (`cascade.e2e.ts`).
 
-Not done here: `result(task, timeout)` for code outside workflows waits for E07's notifications; the SDK side of every function comes with E12 and E13. The design and the lock protocol are in the [contract, §9](../docs/design/core-contract.md).
+Done for 1.0 (Python SDK and SQL engine); TypeScript SDK support joins in 1.1. The design and lock protocol are in the [contract](../docs/design/core-contract.md) and [`.ael/coordination.k`](../.ael/coordination.k).

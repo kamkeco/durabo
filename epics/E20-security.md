@@ -34,7 +34,7 @@ Least privilege by default: each component gets only the database rights it need
 
 ## Done when
 
-- [ ] An access-matrix test proves each role can do exactly what it should and nothing more.
-- [ ] A static check fails CI if any function builds dynamic SQL from its parameters.
+- [x] An access-matrix test proves each role can do exactly what it should and nothing more.
+- [x] A static check fails CI if any function builds dynamic SQL from its parameters.
 - [ ] The threat model is written, and every finding from the security review is fixed or accepted in writing.
-- [ ] A test runs a workload with a canary value in every payload, and finds it in no notification, log line or span.
+- [x] A test runs a workload with a canary value in every payload, and finds it in no notification, log line or span.

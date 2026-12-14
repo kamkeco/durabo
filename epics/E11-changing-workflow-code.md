@@ -29,7 +29,7 @@ Deploy new workflow code while old workflows are still running, without strandin
 
 ## Done when
 
-- [ ] Reordering, renaming or removing a step in a deployed handler is caught by nondeterminism detection in the Python SDK, and in TypeScript's with 1.1 ([E14](E14-conformance-suite.md)).
-- [ ] A patched change sends old tasks down the old path and new ones down the new path, through replays.
+- [x] Reordering, renaming or removing a step in a deployed handler is caught by nondeterminism detection in the Python SDK, and in TypeScript's with 1.1 ([E14](E14-conformance-suite.md)).
+- [x] A patched change sends old tasks down the old path and new ones down the new path, through replays.
 - [ ] In a CI job, `python -m durabo replay` flags a diverging change and passes a compatible one, against 10,000 histories recorded with `durabo export`.
 - [ ] With a million tasks of an old version and no worker for it, claims for the new version stay within the [E04](E04-constant-cost-claims.md) targets, and the inventory shows the stranded work.

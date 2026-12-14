@@ -45,9 +45,9 @@ The first complete SDK: producers, workers and the testing kit, in plain Python 
 ## Done when
 
 - [ ] It passes the full conformance suite ([E14](E14-conformance-suite.md)) and the workbench release gate ([E15](E15-fault-injection-workbench.md)).
-- [ ] A slow step under a short lease runs once, including when it blocks the event loop or spins the CPU (the `long`, `self`, `blocking` and `busy` cases in [`p3_fencing.py`](../research/pgtask/p3_fencing.py)).
-- [ ] In the `blackhole` case of the same script, the partitioned worker's handler is cancelled before its lease expires.
-- [ ] `except Exception` around any durable call can't turn a suspension into a failure, swallow a cancellation, or run a later step early.
-- [ ] `mypy --strict` and pyright pass on code that uses the API, and they catch a payload of the wrong type before it runs.
-- [ ] No failure is silent: every lost lease, retry, quarantine and reconnection is logged at a suitable level by default.
-- [ ] It supports every CPython version still supported upstream at release.
+- [x] A slow step under a short lease runs once, including when it blocks the event loop or spins the CPU (the `long`, `self`, `blocking` and `busy` cases in [`p3_fencing.py`](../research/pgtask/p3_fencing.py)).
+- [x] In the `blackhole` case of the same script, the partitioned worker's handler is cancelled before its lease expires.
+- [x] `except Exception` around any durable call can't turn a suspension into a failure, swallow a cancellation, or run a later step early.
+- [x] `mypy --strict` and pyright pass on code that uses the API, and they catch a payload of the wrong type before it runs.
+- [x] No failure is silent: every lost lease, retry, quarantine and reconnection is logged at a suitable level by default.
+- [x] It supports every CPython version still supported upstream at release.

@@ -32,8 +32,8 @@ Everything driven by time runs in a bounded `tick` that any worker can run: leas
 
 ## Done when
 
-- [ ] A row that makes its job fail (injected) is quarantined, and every other due row is processed in the same pass.
+- [x] A row that makes its job fail (injected) is quarantined, and every other due row is processed in the same pass.
 - [ ] Cancelling or completing the root of a 100,000-level task chain finishes, and so does reaping its expired lease.
 - [ ] An idle `tick` costs under 1 ms with 1M pending and 1M finished tasks.
-- [ ] Expired leases are recovered within the lease plus 1 s.
-- [ ] Concurrent `tick` callers never process a row twice ([E15](E15-fault-injection-workbench.md)).
+- [x] Expired leases are recovered within the lease plus 1 s.
+- [x] Concurrent `tick` callers never process a row twice ([E15](E15-fault-injection-workbench.md)).

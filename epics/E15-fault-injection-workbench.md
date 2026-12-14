@@ -30,7 +30,7 @@ Prove the failure model before every release by crashing, pausing, partitioning 
 
 ## Done when
 
-- [ ] Every guarantee in the [E02](E02-specification.md) traceability table has a workbench test, run before every release.
+- [x] Every guarantee in the [E02](E02-specification.md) traceability table has a workbench test, run before every release.
 - [ ] A 24-hour randomised soak finds no invariant violations. This is a 1.0 release gate.
-- [ ] Every fault the research reproduced in Absurd and pgtask is a regression test that Durabo passes.
-- [ ] With the testing kit, a workflow that sleeps for a week completes in under a second of real time, and a crash-injection test fails when a user's handler isn't safe to replay.
+- [x] Every fault the research reproduced in Absurd and pgtask is a regression test that Durabo passes.
+- [x] With the testing kit, a workflow that sleeps for a week completes in under a second of real time, and a crash-injection test fails when a user's handler isn't safe to replay.
