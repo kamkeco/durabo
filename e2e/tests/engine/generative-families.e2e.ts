@@ -51,21 +51,6 @@ const genValue = often(drawValue);
 const genError = often(drawError);
 const genOptions = often(drawOptions);
 
-/** The calls a step picks among by name, spelled out so fuzz-coverage.e2e.ts reads them here. */
-const SQL: Record<string, string> = {
-  cancel: 'select * from ripresa_v1.cancel($1, $2)',
-  resume: 'select * from ripresa_v1.resume($1, $2)',
-  rerun: 'select * from ripresa_v1.rerun($1, $2)',
-  pause_schedule: 'select ripresa_v1.pause_schedule($1, $2) as s',
-  resume_schedule: 'select ripresa_v1.resume_schedule($1, $2) as s',
-  delete_schedule: 'select ripresa_v1.delete_schedule($1, $2) as s',
-  drain_version: 'select ripresa_v1.drain_version($1, $2, $3, $4) as s',
-  undrain_version: 'select ripresa_v1.undrain_version($1, $2, $3, $4) as s',
-  release: 'select ripresa_v1.release($1, $2, $3) as s',
-  acknowledge_cancel: 'select ripresa_v1.acknowledge_cancel($1, $2, $3) as s',
-};
-const sqlOf = (name: string) => SQL[name] as string;
-
 const QUEUES = ['f0', 'f1', 'f2'];
 const TASKS = ['job', 'agent', 'flow.v:2'];
 const KEYS = ['"k1"', '"k2"', JSON.stringify('é'.repeat(127))];
@@ -435,7 +420,12 @@ test('seeded: every family whose accepted inputs feed a claim, a transition or t
     ]);
     const which = rng.pick(['cancel', 'resume', 'rerun']);
     if (which === 'resume') await checkQuarantines(id);
-    const outcome = await run(`${which}(${id}, ${options.text})`, () => e.query(sqlOf(which), [id, options.text]));
+    const outcome = await run(`${which}(${id}, ${options.text})`, () => {
+      const params = [id, options.text];
+      if (which === 'cancel') return e.query('select * from ripresa_v1.cancel($1, $2)', params);
+      if (which === 'resume') return e.query('select * from ripresa_v1.resume($1, $2)', params);
+      return e.query('select * from ripresa_v1.rerun($1, $2)', params);
+    });
     check(options.valid, outcome, which === 'rerun' ? [{ code: 'RP001' }, { code: 'RP004' }] : []);
     if (outcome.ok && which === 'resume') quarantinedByUs.delete(id);
     if (outcome.ok && which === 'rerun') {
@@ -525,7 +515,12 @@ test('seeded: every family whose accepted inputs feed a claim, a transition or t
       );
     } else if (kind < 8) {
       const which = rng.pick(['pause_schedule', 'resume_schedule', 'delete_schedule']);
-      const outcome = await run(`${which}(${name}, ${options.text})`, () => e.query(sqlOf(which), [name, options.text]));
+      const outcome = await run(`${which}(${name}, ${options.text})`, () => {
+        const params = [name, options.text];
+        if (which === 'pause_schedule') return e.query('select ripresa_v1.pause_schedule($1, $2) as s', params);
+        if (which === 'resume_schedule') return e.query('select ripresa_v1.resume_schedule($1, $2) as s', params);
+        return e.query('select ripresa_v1.delete_schedule($1, $2) as s', params);
+      });
       check(name !== 'bad name' && options.valid, outcome);
     } else if (kind === 8) {
       const names = SCHEDULES.filter(() => rng.chance(0.4));
@@ -563,9 +558,11 @@ test('seeded: every family whose accepted inputs feed a claim, a transition or t
     const version = rng.chance(0.95) ? rng.pick([1, 2, 2_147_483_647]) : 0;
     const which = rng.chance(0.4) ? 'drain_version' : 'undrain_version';
     const options: Gen = rng.chance(0.9) ? { text: '{"reason": "rollout"}', valid: true } : { text: '{"bogus": true}', valid: false };
-    const outcome = await run(`${which}(${queue}, ${task}, ${version}, ${options.text})`, () =>
-      e.query(sqlOf(which), [queue, task, version, options.text]),
-    );
+    const outcome = await run(`${which}(${queue}, ${task}, ${version}, ${options.text})`, () => {
+      const params = [queue, task, version, options.text];
+      if (which === 'drain_version') return e.query('select ripresa_v1.drain_version($1, $2, $3, $4) as s', params);
+      return e.query('select ripresa_v1.undrain_version($1, $2, $3, $4) as s', params);
+    });
     check(version >= 1 && options.valid, outcome);
     if (outcome.ok) {
       if (which === 'drain_version') drained.add(`${queue}/${task}/${version}`);
@@ -849,7 +846,9 @@ test('seeded: every family whose accepted inputs feed a claim, a transition or t
       const call =
         which === 'quarantine'
           ? () => e.one('select ripresa_v1.quarantine($1, $2, $3, $4) as s', [...lease, reason.text])
-          : () => e.one(sqlOf(which), lease);
+          : which === 'release'
+            ? () => e.one('select ripresa_v1.release($1, $2, $3) as s', lease)
+            : () => e.one('select ripresa_v1.acknowledge_cancel($1, $2, $3) as s', lease);
       const outcome = await run(`${which}(${c.task_id})`, call);
       check(which !== 'quarantine' || reason.valid, outcome, [], which === 'quarantine');
       if (outcome.ok && which === 'quarantine' && value<{ s: string }>(outcome).s === 'quarantined') quarantinedByUs.add(c.task_id);
