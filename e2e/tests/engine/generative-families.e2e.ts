@@ -174,6 +174,13 @@ const ANCHORS: [string[], string[]] = [
 const GRACE: [string[], string[]] = [['1000', '60000', '86400000', '3153600000000'], ['999', '0']];
 
 type Outcome = { ok: true; value: unknown } | { ok: false; code: string | undefined; message: string | undefined };
+
+// e.one returns one row and e.query an array. Inspect only status columns, never user values.
+function reportsQuarantine(value: unknown): boolean {
+  const rows = Array.isArray(value) ? value : [value];
+  return rows.some((row) => row?.status === 'quarantined' || row?.s === 'quarantined');
+}
+
 /** An error the contract promises for a valid call, with the message it gives when the code is shared. */
 interface Promised {
   code: string;
@@ -219,12 +226,17 @@ test('seeded: every family whose accepted inputs feed a claim, a transition or t
     }
   };
   /** A valid call succeeds or raises a promised error; an invalid one raises 22023. */
-  const check = (valid: boolean, outcome: Outcome, promised: Promised[] = []) => {
+  const check = (valid: boolean, outcome: Outcome, promised: Promised[] = [], intentionalQuarantine = false) => {
     if (!valid) {
       expect({ seed, step, where, got: outcome.ok ? 'accepted' : outcome.code }).toEqual({ seed, step, where, got: '22023' });
       return;
     }
-    if (outcome.ok) return;
+    if (outcome.ok) {
+      if (!intentionalQuarantine && reportsQuarantine(outcome.value)) {
+        throw new Error(`seed ${seed} step ${step}: ${where} unexpectedly returned quarantined`);
+      }
+      return;
+    }
     const kept = promised.some((p) => p.code === outcome.code && (!p.message || p.message.test(outcome.message ?? '')));
     if (!kept) expect({ seed, step, where, got: `${outcome.code}: ${outcome.message}` }).toEqual({ seed, step, where, got: 'accepted' });
   };
@@ -252,6 +264,16 @@ test('seeded: every family whose accepted inputs feed a claim, a transition or t
   const known: string[] = [];
   const children = new Map<string, string[]>();
   const quarantinedByUs = new Set<string>();
+  // Check before any operator resume can erase the cause, including in the random phase.
+  const checkQuarantines = async (id: string | null = null) => {
+    const rows = await e.query<{ id: string; error_type: string | null }>(
+      `select id, error ->> 'type' as error_type from ripresa.tasks
+       where state = 'quarantined' and ($1::uuid is null or id = $1)`, [id],
+    );
+    const unexpected = rows.filter((t) => !quarantinedByUs.has(t.id) && t.error_type !== 'recovery_budget_exhausted');
+    expect({ seed, step, unexpected }).toEqual({ seed, step, unexpected: [] });
+    return rows;
+  };
   const pickId = () => (known.length > 0 && rng.chance(0.95) ? rng.pick(known) : '00000000-0000-4000-8000-000000000001');
   const versionOf = (options: string) => /"handler_version": (\d+)/.exec(options)?.[1] ?? '1';
   const parse = (text: string): Record<string, unknown> | null => {
@@ -412,6 +434,7 @@ test('seeded: every family whose accepted inputs feed a claim, a transition or t
       { text: '{"reason": ""}', valid: false },
     ]);
     const which = rng.pick(['cancel', 'resume', 'rerun']);
+    if (which === 'resume') await checkQuarantines(id);
     const outcome = await run(`${which}(${id}, ${options.text})`, () => e.query(sqlOf(which), [id, options.text]));
     check(options.valid, outcome, which === 'rerun' ? [{ code: 'RP001' }, { code: 'RP004' }] : []);
     if (outcome.ok && which === 'resume') quarantinedByUs.delete(id);
@@ -792,7 +815,7 @@ test('seeded: every family whose accepted inputs feed a claim, a transition or t
     if (c.ended && rng.chance(0.4)) {
       // A repeat after a lost reply gets the original response, or lease_lost once retention deleted the task.
       const outcome = await run(`repeat on ${c.task_id}`, c.ended.call);
-      check(true, outcome);
+      check(true, outcome, [], reportsQuarantine(c.ended.response));
       const gone = (await e.query('select 1 from ripresa_test.tasks where id = $1', [c.task_id])).length === 0;
       const repeated = value<unknown>(outcome);
       if (gone) expect({ seed, step, where, lost: JSON.stringify(repeated).includes('lease_lost') }).toEqual({ seed, step, where, lost: true });
@@ -828,7 +851,7 @@ test('seeded: every family whose accepted inputs feed a claim, a transition or t
           ? () => e.one('select ripresa_v1.quarantine($1, $2, $3, $4) as s', [...lease, reason.text])
           : () => e.one(sqlOf(which), lease);
       const outcome = await run(`${which}(${c.task_id})`, call);
-      check(which !== 'quarantine' || reason.valid, outcome);
+      check(which !== 'quarantine' || reason.valid, outcome, [], which === 'quarantine');
       if (outcome.ok && which === 'quarantine' && value<{ s: string }>(outcome).s === 'quarantined') quarantinedByUs.add(c.task_id);
       if (outcome.ok) ending(call, outcome.value);
     } else if (kind === 4) {
@@ -1154,7 +1177,7 @@ test('seeded: every family whose accepted inputs feed a claim, a transition or t
   // A quarantined task stays so until an operator acts, and holds a parent's child wait meanwhile
   // (a quarantined child isn't final: seed 2031374423, a parent waiting on a child its recovery
   // budget quarantined). The operator resumes each one, and the drain finishes them.
-  for (const { id } of await e.query<{ id: string }>(`select id from ripresa.tasks where state = 'quarantined'`)) {
+  for (const { id } of await checkQuarantines()) {
     const outcome = await run(`drain resume(${id})`, () => e.one<{ s: string }>('select ripresa_v1.resume($1) as s', [id]));
     check(true, outcome);
     quarantinedByUs.delete(id);
