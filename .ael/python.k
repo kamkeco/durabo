@@ -222,6 +222,7 @@ impl.Bind(ref.component("python").operation("virtual_time")) {
         impl.file("e2e/tests/sdk-python/virtual-clock-gate.e2e.ts")
         impl.file("e2e/tests/sdk-python/virtual-clock-jump.e2e.ts")
         impl.file("e2e/tests/sdk-python/virtual-clock-leases.e2e.ts")
+        impl.file("e2e/tests/sdk-python/inproc-worker.e2e.ts")
     ]
 }
 
@@ -371,6 +372,7 @@ impl.Bind(ref.component("python").operation("replay")) {
     verified_by = [
         impl.file("e2e/tests/sdk-python/replay.e2e.ts")
         impl.file("e2e/tests/sdk-python/replay-unread.e2e.ts")
+        impl.file("e2e/tests/sdk-python/pytest-plugin.e2e.ts")
         impl.file("e2e/tests/sdk-python/versioning.e2e.ts")
         impl.file("e2e/tests/sdk-python/step-failures.e2e.ts")
     ]

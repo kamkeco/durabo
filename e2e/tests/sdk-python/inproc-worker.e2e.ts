@@ -1,7 +1,7 @@
 // The in-process testing worker (E12's testing kit; Python round 15, item 2):
 // ripresa.testing.worker runs the production Worker on the test's own event loop with a virtual
 // clock (e2e/workers/python/inproc.py). drain(auto_advance=True) claims and ticks until nothing is
-// due or running, then moves the clock to the next due moment: a workflow with a step, an hour's
+// due or running, then moves the clock to the next due moment: a workflow with a step, a week's
 // sleep, a child and a message comes to its result without waiting for any of that time. A sync
 // handler still running past its local lease deadline raises testing.StuckHandler in the test,
 // where a production worker ends the process with 70: since round 18 on real time, with a short
@@ -16,11 +16,13 @@ async function scenario(python: Parameters<Parameters<typeof test>[2]>[0]['pytho
 }
 
 test.describe('python sdk: the in-process testing worker', () => {
-  test('drain(auto_advance=True) takes a workflow with a step, an hour\'s sleep, a child and a message to its result', { timeout: 120_000 }, async ({ python }) => {
+  test('drain(auto_advance=True) takes a workflow with a step, a week\'s sleep, a child and a message to its result in under a second', { timeout: 120_000 }, async ({ python }) => {
     const out = await scenario(python, 'flow');
     expect(out.result).toEqual({ one: 1, child: 42, message: { from: 'child' } });
-    expect(out.moved_s as number).toBeGreaterThanOrEqual(3_600); // the sleep's hour, of the clock
-    expect(out.wall as number).toBeLessThan(30);
+    console.log(`workflow: ${out.moved_s} virtual seconds in ${out.wall} real seconds`);
+    expect(out.moved_s as number).toBeGreaterThanOrEqual(604_800);
+    expect(out.moved_s as number).toBeLessThan(604_801);
+    expect(out.wall as number).toBeLessThan(1);
   });
 
   test('a sync handler still running past its local lease deadline raises StuckHandler in the test, and the process does not end with 70', { timeout: 120_000 }, async ({ python }) => {

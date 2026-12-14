@@ -2738,6 +2738,9 @@
         }
       },
       "verifier_files": {
+        "e2e/tests/sdk-python/pytest-plugin.e2e.ts": {
+          "content_hash": "42a53d01674c92bcb55e49a921560d791e4133a3b86f3b0b026bdf13775e051f"
+        },
         "e2e/tests/sdk-python/replay-unread.e2e.ts": {
           "content_hash": "068a90e9178dfebfad21ecdb51c30172f242e8dd3208aa5f43d84304e1375854"
         },
@@ -2885,6 +2888,9 @@
         }
       },
       "verifier_files": {
+        "e2e/tests/sdk-python/inproc-worker.e2e.ts": {
+          "content_hash": "b62e0dd520ceb21be5b90f56dc10e80aca955dba92a1eb4f946bd2dd34cefff9"
+        },
         "e2e/tests/sdk-python/virtual-clock-gate.e2e.ts": {
           "content_hash": "c29c72885dbd1420a75ee4977be9aa2d384662771866d1c59deb484488efd8d0"
         },

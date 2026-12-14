@@ -1,7 +1,7 @@
 """The in-process testing worker (Python round 15, item 2): ``ripresa.testing.worker`` on the test's own
 loop, with a virtual clock. Prints one JSON line per scenario.
 
-inproc.py flow    a workflow with a step, an hour's sleep, a child and a message, drained to its
+inproc.py flow    a workflow with a step, a week's sleep, a child and a message, drained to its
                   result with auto_advance
 inproc.py stuck   a sync handler that can't be interrupted, past its short real lease's local
                   deadline: the test gets StuckHandler, and the process doesn't end with 70
@@ -34,7 +34,7 @@ async def ip_child(ctx: ripresa.Context, p: dict[str, Any]) -> int:
 @flow_app.task("ip_flow", queue="ip")
 async def ip_flow(ctx: ripresa.Context, p: dict[str, Any]) -> dict[str, Any]:
     one = await ctx.step("one", lambda: 1)
-    await ctx.sleep(3_600)
+    await ctx.sleep(7 * 86_400)
     kid = await ctx.spawn(ip_child, {"n": 21, "parent": str(ctx.task_id)})
     done = await ctx.wait_all([kid])
     got = await ctx.receive("go", timeout=86_400)
@@ -53,8 +53,8 @@ def ip_stuck(ctx: ripresa.SyncContext, p: dict[str, Any]) -> str:
 async def flow() -> dict[str, Any]:
     clock = testing.VirtualClock()
     async with testing.worker(flow_app, queues=["ip"], clock=clock, lease=10.0) as w:
-        ref = await ip_flow.enqueue({})
         start, wall = time.perf_counter(), clock.wall
+        ref = await ip_flow.enqueue({})
         await w.drain(auto_advance=True)
         await w.until(ref, "succeeded")
         result = await ref.result()
