@@ -357,8 +357,8 @@ jobs:
   # runs a workload: no task fails or runs twice, no wait behind the migration's locks passes the
   # declared budget, and the schema equals a fresh install's (e2e/tests/migrations/upgrade.e2e.ts; the
   # default suite runs the short job). Once ci/upgrade-from names a commit, the job needs the history
-  # (fetch-depth 0) to archive it and to see whether the engine's SQL changed since. Not required by
-  # ci-passed until it has run green on GitHub once.
+  # (fetch-depth 0) to archive it and to see whether the engine's SQL changed since. Both PostgreSQL
+  # versions must pass for ci-passed to succeed.
   upgrade:
     name: Upgrade from ci/upgrade-from (PostgreSQL ${{ matrix.postgres }})
     runs-on: ubuntu-24.04
