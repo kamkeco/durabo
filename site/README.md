@@ -29,8 +29,8 @@ is generated from the SDK's docstrings by mkdocstrings.
 **Links into the repository** are written relative to the page's own file, as the repository has
 them (`../../e2e/tests/engine/fencing.e2e.ts` from `docs/failure-model.md`). The hook turns a link to
 a mounted file into a link to its page, a link to any other file that isn't Markdown (a test, a
-model) into a link to that file served under `source/`, and a link to Markdown the site doesn't
-show into its text and repository path. A link to nothing fails the build.
+model) into a link to that file served under `source/`, and a link to unmounted Markdown or an
+architecture module (`.ael/*.k`) into its text and repository path. A link to nothing fails the build.
 
 **What the site publishes.** Every linked path is resolved, symlinks included, before anything is
 copied. Only files in the public source trees are served under `source/`: `bench/`, `cli/`,
@@ -39,9 +39,9 @@ The build fails, naming the page and the link, on a link
 
 - that leads outside the repository, by `../` or through a symlink;
 - into a private part of it, at any depth: `.empryo/`, `.worktrees/`, `.git/`, any other name that
-  starts with a dot, `node_modules/`, `__pycache__/`;
-- to a file outside the public trees that isn't Markdown (`research/`, `epics/`, `adr/`, the
-  top-level files): these trees aren't published;
+  starts with a dot (except the module references above), `node_modules/`, `__pycache__/`;
+- to any other non-Markdown file outside the public trees (`research/`, `epics/`, `adr/`, the
+  top-level files). These trees stay out of the build.
 - to a symlink, even one that stays in a public tree: link to the file itself;
 - to an alias of a file: a name its directory doesn't list exactly (`NoDe_MoDuLeS/` on a filesystem
   that ignores case; private names are compared case-folded too), or a file with more than one hard

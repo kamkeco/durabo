@@ -1,5 +1,5 @@
 // ripresa export (CLI slice 9; E11; contract "Changing workflow code (E11)", export_page; design
-// docs/design/versioning.md, section 2.4): tasks' recorded histories as export format 1, which
+// .ael/versioning.k, interface.history_export): tasks' recorded histories as export format 1, which
 // `python -m ripresa replay` replays against new code.
 //
 // The transaction protocol: pages are read in REPEATABLE READ READ ONLY transactions, which never

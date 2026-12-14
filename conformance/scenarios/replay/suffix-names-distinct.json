@@ -3,7 +3,7 @@
   "format": 1,
   "id": "replay/suffix-names-distinct",
   "title": "steps x, x and x#2 are three operations at seqs 0, 1 and 2, each with its own record: a replay returns each its own value",
-  "description": "E11 (versioning.md 2.2, step identity): a step is its seq, kind and name, so repeated names never collide with a name an SDK might make up for the repeat (Absurd's case, where the second x became x#2 and met the step named x#2). Attempt 2 replays all three from their records, running none.",
+  "description": "E11 (.ael/versioning.k, decision.global_seq): a step is its seq, kind and name, so repeated names never collide with a name an SDK might make up for the repeat (Absurd's case, where the second x became x#2 and met the step named x#2). Attempt 2 replays all three from their records, running none.",
   "guarantees": ["versioning", "T2"],
   "error_types": ["Flaky"],
   "queues": { "q": {} },

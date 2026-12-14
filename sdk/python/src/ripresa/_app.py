@@ -133,7 +133,7 @@ class App:
         Async handlers take a ``Context``; synchronous ones take a ``SyncContext`` and run in the
         worker's thread pool. ``max_attempts`` and ``retry`` are defaults for each enqueue.
 
-        ``version`` is the handler version (docs/design/versioning.md): register several versions of
+        ``version`` is the handler version (.ael/versioning.k): register several versions of
         one name, each with its own handler, and one worker serves them all, each claim running the
         handler of the claimed task's version. A handle enqueues its own version; ``app.tasks[name]``
         is the highest version registered.

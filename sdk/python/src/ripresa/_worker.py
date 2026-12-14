@@ -316,7 +316,7 @@ class Worker:
         self._phase = "starting"
         server: asyncio.Server | None = None
         self._clock.attach(self)  # a VirtualClock asks it before it moves (held_attempts)
-        named = WORKER_ID.set(str(self.worker_id))  # its records' ripresa_worker_id, its tasks' too (2.7)
+        named = WORKER_ID.set(str(self.worker_id))  # its records' ripresa_worker_id, its tasks' too
         self.telemetry.worker_started(self.concurrency, lambda: self.health().ready, str(self.worker_id))
         try:
             if self.health_port is not None:
@@ -677,7 +677,7 @@ class Worker:
             if got.gave_up:
                 # A claim stopped at its bound of heads it couldn't take (locked, or parked by flow
                 # control): work may be waiting behind them. Every queue counts as one shard here
-                # (section 7, Claims): claim again after the give-up back-off, 10 ms doubling to 1 s
+                # (core contract, section 6, item 3): claim again after the give-up back-off, 10 ms doubling to 1 s
                 # while rounds keep giving up, or once a slot frees. The give-up row takes precedence
                 # over the immediate repeat: a round that also filled every slot or said more resets
                 # the delay, and still waits 10 ms.
@@ -692,7 +692,7 @@ class Worker:
             await self._wait(await self._idle_tick())
 
     async def _wake_loop(self, lst: Listener) -> None:
-        """The claim loop with wake-ups, docs/design/wake-arming.md section 7's steps, per shard:
+        """The per-shard claim loop with wake-ups (.ael/wake.k, flow.idle_listener):
         claims run on the pool, by the shard's queues; the listener's calls, in this task, one at a
         time. A shard sleeps on its key until a notification, its back-off or the safety poll (the
         poll interval, or ``tick``'s next due time if sooner) ends the wait. A freed slot, or the
@@ -706,7 +706,7 @@ class Worker:
             await self._listen(lst)  # step 1
         todo: set[str] | None = None  # the shards to claim now; None claims every one, back-offs included
         after_work: set[str] = set()  # claimed right after a 'work' answer: nothing found backs off
-        # The give-up back-off, per shard (section 7, Claims; STATUS, "Section 7, both reviews of wake
+        # The give-up back-off, per shard (flow.idle_listener; STATUS, "Section 7, both reviews of wake
         # arming round 5"): a shard whose last claim gave up waits its own delay, 10 ms doubling to 1 s
         # while its rounds keep giving up, and a give-up on another shard leaves it alone. Until its due
         # time it's left out of every "claim everything" and isn't armed; a flag of it, a freed slot or
@@ -819,7 +819,7 @@ class Worker:
                     if todo:
                         continue
             if self._stopping:
-                # Section 7, step 7 (S8): the claim loop is quiet before the final release. No new
+                # Listener step 7 (S8): the claim loop is quiet before the final release. No new
                 # listener call starts once the stop is asked for, and the call in flight has been
                 # awaited, within its deadline, before the shutdown pays the debts and releases.
                 break
@@ -988,11 +988,11 @@ class Worker:
     async def _claim_round(self, free: int, queues: Sequence[str]) -> _Claimed:
         """Claims up to ``free`` tasks from ``queues``, queue by queue. Each claimed task holds a slot
         and its lease is renewed from now on, but its handler starts only with ``_start``: a
-        listener gives up its keys first (section 7, step 3). Stops at a claim that gave up with
+        listener gives up its keys first. Stops at a claim that gave up with
         nothing taken: its one row has no task (STATUS, a claim reports work it couldn't take). A
         claim that fails raises, unless the round already holds tasks: it then ends the round, and
         is returned in ``failed`` beside them, since the tasks already taken are always dispatched
-        (section 7, Claims: "a task: take it"), whatever a later queue's claim does."""
+        whatever a later queue's claim does."""
         assert self._keeper is not None
         got = _Claimed()
         for queue in queues:
@@ -1121,7 +1121,7 @@ class Worker:
     # -- running a handler ---------------------------------------------------------------------
 
     async def _execute(self, slot: _Slot) -> None:
-        """Runs one attempt in its ``process`` span (docs/design/observability.md, 2.6): a child of the
+        """Runs one attempt in its ``process`` span (.ael/telemetry.k): a child of the
         context in the task's ``traceparent``, a root without one or for a run after
         ``continue_as_new`` (linked to it then); ended with the attempt's outcome. The handler, and
         every durable call it makes, run in its context."""
@@ -1485,7 +1485,7 @@ class Worker:
         self._stopping = True
         loop = asyncio.get_running_loop()
         if self._listener is not None:
-            # Section 7, step 7, before anything else closes: its keys go, a sentinel's handover
+            # Listener step 7, before anything else closes: its keys go, a sentinel's handover
             # included, so producers stop notifying a worker that takes nothing more.
             try:
                 await self._listener.stop()

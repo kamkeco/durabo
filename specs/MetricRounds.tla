@@ -1,7 +1,7 @@
 ---------------------------- MODULE MetricRounds ----------------------------
 (***************************************************************************)
-(* E18's counts (docs/design/observability.md, 2.1 and 2.2, a design not  *)
-(* built yet): insert-only deltas, one per transition, folded by tick's    *)
+(* E18's counts (.ael/telemetry.k, flow.publish) use insert-only           *)
+(* deltas, one per transition, folded by tick's                            *)
 (* metrics job in rounds, and the repair. Round 3 added the folder as a    *)
 (* writer, per-key pending rows applied in bounded batches, a savepoint    *)
 (* rolled back inside a writer that commits, and the repair at READ        *)

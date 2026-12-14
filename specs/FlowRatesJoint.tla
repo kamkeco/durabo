@@ -1,7 +1,7 @@
 --------------------------- MODULE FlowRatesJoint ---------------------------
 (***************************************************************************)
-(* E09's rate limits under two buckets (docs/design/rate-limits.md, section *)
-(* 3a; designed, not built): the queue's own bucket "q" and a concurrency   *)
+(* E09's rate limits under two buckets (.ael/limits.k,                     *)
+(* invariant.joint_room): the queue's own bucket "q" and a concurrency     *)
 (* key's bucket "k", each a GCRA bucket as in FlowRates. Keyed tasks are     *)
 (* under both, the others under "q" only. Lock order: "q", then "k".        *)
 (*                                                                         *)

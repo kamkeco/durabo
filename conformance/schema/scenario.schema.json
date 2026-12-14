@@ -208,7 +208,7 @@
         {
           "if": { "properties": { "op": { "const": "patch" } } },
           "then": {
-            "description": "E11: if ctx.patched(id): new, else old (docs/design/versioning.md, section 2.8). The branch taken runs in the patch's place, its instructions under the patch's op. A patch takes no seq.",
+            "description": "E11: if ctx.patched(id): new, else old (.ael/versioning.k, operation.versions::patch). The branch taken runs in the patch's place, its instructions under the patch's op. A patch takes no seq.",
             "required": ["id"],
             "additionalProperties": false,
             "properties": {
@@ -237,7 +237,7 @@
               "handler_timeout_ms": { "description": "Round 10: the handler cancels the call itself once it has run this long on the worker's own clock (Python: asyncio.timeout around ctx.step), catches the cancellation and goes on; the attempt takes no further seq (contract section 6, item 19(c)).", "type": "integer", "minimum": 1 },
               "awaited": { "description": "Round 10, escaped work: false makes the handler start the step without awaiting it; it goes on once the body has started, and the SDK aborts the body when the handler settles and waits for it before it writes the outcome (contract section 6, item 8).", "const": false },
               "budget": {
-                "description": "E22: the step is a call under budgets (agents.md 2.4): before its body it reserves `reserve` ({\"<unit>\": n}) on the task's own, its root's tree and the `keys`' budgets; exhausted fails it with budget_exhausted, not retryable; its checkpoint commits with its settlement at `usage` (its reservation when absent). A replayed step reserves nothing.",
+                "description": "E22: the step is a call under budgets (.ael/agents.k, invariant.budget_conservation): before its body it reserves `reserve` ({\"<unit>\": n}) on the task's own, its root's tree and the `keys`' budgets; exhausted fails it with budget_exhausted, not retryable; its checkpoint commits with its settlement at `usage` (its reservation when absent). A replayed step reserves nothing.",
                 "type": "object",
                 "required": ["reserve"],
                 "additionalProperties": false,

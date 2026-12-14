@@ -194,7 +194,7 @@ class Lease:
         self.task_id = task_id
         self.epoch = epoch
         self.token = token
-        # The attempt's attributes on every record ``log`` makes (docs/design/observability.md, 2.7):
+        # The attempt's attributes on every record ``log`` makes (.ael/catalog.k, log_contexts):
         # the worker adds the routing key and its id. Identifiers only, never a value.
         self.extra: dict[str, Any] = {"ripresa_task_id": str(task_id), "ripresa_epoch": epoch}
         self.lease_s = lease_s

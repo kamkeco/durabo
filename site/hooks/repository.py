@@ -12,14 +12,14 @@ and in the site's own pages (``site/docs``), whose links into the repository cli
 - to any other file of the repository that isn't Markdown (a test, a TLA+ model, a script) in one of
   the public source trees (``PUBLIC``): a link to that file, served as is under ``source/``, so a
   guarantee's link opens the test that proves it;
-- to Markdown that isn't on the site (an ADR, an epic): the link's text and its repository path,
-  since that file's own links would lead further out of the site. Nothing of the file is published.
+- to Markdown that isn't on the site (an ADR, an epic) or an architecture module (``.ael/*.k``):
+  the link's text and its repository path. Nothing of the file is published.
 
 Every linked path is resolved first, symlinks included. A link that leads outside the repository,
 through a private part of it (``.empryo/``, ``.worktrees/``, ``.git/``, any other directory or file
-whose name starts with a dot, ``PRIVATE_NAMES``), or to a file that would be published from outside
-``PUBLIC`` (``research/``, say) fails the build with a warning that names it: the site publishes
-nothing it wasn't meant to. No alias gets past that either: private names are compared case-folded
+whose name starts with a dot except the module references above, ``PRIVATE_NAMES``), or to a file
+that would be published from outside ``PUBLIC`` (``research/``, say) fails the build with a warning
+that names it. To rule out aliases, private names are compared case-folded
 (macOS's filesystem ignores case, so ``NoDe_MoDuLeS`` opens ``node_modules``), a file is published
 only under the exact name each of its directories lists for it, and never when it has more than one
 hard link (another name for it may be private).
@@ -225,6 +225,12 @@ def _rewrite_link(match: re.Match[str], page: Page, pages: dict[str, str]) -> st
     canonical = (REPO / resolved).resolve()
     if resolved.startswith("../") or resolved == "..":
         return _refuse(page, target, text, f"it leads outside the repository (to {canonical})")
+    # Keep links to the architecture clickable in the repository. On the site show only the
+    # path, like an unmounted ADR. Never add a dot directory to PUBLIC or follow an alias.
+    if re.fullmatch(r"\.ael/[a-z][a-z_]*\.k", resolved):
+        if canonical != REPO / resolved or not canonical.is_file():
+            return _refuse(page, target, text, "link directly to an existing architecture module")
+        return f"{text} (`{resolved}`)"
     why = _refusal(resolved, canonical)
     if why is not None:
         return _refuse(page, target, text, why)

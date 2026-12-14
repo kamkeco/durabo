@@ -1,6 +1,6 @@
 # ADR 0011 · Changing workflow code: patches outside the numbering, drains without locks, encodings in the value
 
-**Status:** proposed (E11): the design passed GPT-6 Astra's focused review of round 4 on 2026-11-01, and is accepted once its build rounds merge · **Date:** 2026-11-01 · **Epic:** E11 · **Design:** [versioning](../docs/design/versioning.md)
+**Status:** proposed (E11): the design passed GPT-6 Astra's focused review of round 4 on 2026-11-01, and is accepted once its build rounds merge · **Date:** 2026-11-01 · **Epic:** E11 · **Design:** [workflow versioning](../.ael/versioning.k)
 
 ## Context
 
@@ -31,4 +31,4 @@ Deployed workflow code changes while old tasks still run. Ripresa already routes
 - An enqueue on a queue without drains reads nothing more; a drained key costs one index probe. The report of a drain can be held up by any old transaction of the database, which it names, as `CREATE INDEX CONCURRENTLY` can.
 - Transitions into scheduled, held, waiting and quarantined add one index entry, flow control's holds included: an immediate enqueue it holds, and a ready task a claim parks, each pay one, and so does a non-HOT update of a task that stays in one of those states, as for every index of the tasks table. The bench gate measures representative scheduled and held inserts and updates (`enqueue_delayed_buffers`, `sleep_buffers`, `enqueue_held_buffers`, `claim_park_buffers`); retries, waits and quarantines pay the same one entry, unmeasured. Completions, and claims and immediate enqueues that flow control doesn't hold, add none for the row they complete or claim; finalizing a child also writes its parent, which adds one when it quarantines a waiting parent or updates a held, waiting or quarantined parent non-HOT.
 - `RP004` and the codec envelope's reader rule must ship in 1.0: adding a SQLSTATE to `enqueue` later would break older SDKs, and a 1.0 SDK without the reader rule would misread values a later codec writes.
-- E17's sealing wait (design round 2, P2) has the prepared-transaction case of the drain's race; it calls the same `xact_barrier`, and its "autovacuum workers aside" needs `pg_read_all_stats` (probe P2). `drain_status` can't run on a hot standby, which assigns no xids; the inventory and the export can.
+- E17's [bucket sealing](../.ael/history.k) has the prepared-transaction case of the drain's race; it calls the same `xact_barrier`, and its "autovacuum workers aside" needs `pg_read_all_stats` (probe P2). `drain_status` can't run on a hot standby, which assigns no xids; the inventory and the export can.

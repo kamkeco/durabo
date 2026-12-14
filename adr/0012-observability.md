@@ -1,6 +1,6 @@
 # ADR 0012 · Observability: transitions counted in an insert-only table, a one-statement scrape, explain over task_detail, OpenTelemetry from the SDK
 
-**Status:** proposed (E18): the design passed GPT-6 Astra's focused review of round 4 on 2026-11-06, and is accepted once its build rounds merge · **Date:** 2026-11-02 · **Epic:** E18 · **Design:** [observability](../docs/design/observability.md) · **Contract:** "Observability (E18)" (draft)
+**Status:** proposed (E18): the design passed GPT-6 Astra's focused review of round 4 on 2026-11-06, and is accepted once its build rounds merge · **Date:** 2026-11-02 · **Epic:** E18 · **Design:** [telemetry](../.ael/telemetry.k) and [catalog](../.ael/catalog.k) · **Contract:** "Observability (E18)" (draft)
 
 ## Context
 

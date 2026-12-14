@@ -1,4 +1,4 @@
-"""The worker's listener for wake-ups (E07): docs/design/wake-arming.md, section 7, step by step;
+"""The worker's listener for wake-ups (E07): .ael/wake.k, flow.idle_listener;
 core contract, "Notifications (E07)".
 
 One listener session per worker, of its own: autocommit, opened with
@@ -17,6 +17,10 @@ queue name), the listener keeps the key it holds (none, ``arm`` or ``cover``), a
 ``retry`` or ``locked``, with its current delay), the *work* and *handover* flags, and *owed*, a
 handover it still owes the shard's covered workers. The worker's claim loop drives the steps
 (``Worker._wake_loop``); this class makes the calls and keeps the state.
+
+The step numbers in both files refer to the listener loop. Steps 0–3 resolve shards, connect,
+arm and release keys before dispatch. Steps 4–6 wait, handle the wake-up and pay owed handovers.
+Steps 7–9 cover shutdown, error recovery and health checks.
 """
 
 from __future__ import annotations
@@ -80,11 +84,11 @@ class ListenerSilent(Exception):
 
 
 class _Halted(Exception):
-    """The worker is stopping: ``connect`` starts no further call (section 7, step 7, S8)."""
+    """The worker is stopping: ``connect`` starts no further call."""
 
 
 def listener_kwargs(dsn: str) -> dict[str, Any]:
-    """The listener session's connection settings (section 7, "The listener session"), merged over
+    """The listener session's connection settings, merged over
     what ``dsn`` says: READ COMMITTED and no statement timeout whatever the role's, the database's or
     the DSN's own options say (its calls have the client's deadline instead; wake arming's review 5,
     item 4), keepalives and a TCP user timeout, autocommit. The startup options win over a role's or
@@ -540,7 +544,7 @@ class Listener:
         (``pg_terminate_backend``: a role may end its own backends). It is never ended by its PID
         alone: while the pool's role can't see the row's start time, the worker waits for the PID to
         go. Every wait ends ``OLD_WAIT`` after the loss (the server's keepalives end a backend whose
-        client vanished within it, by section 7's settings), and the handovers are sent then."""
+        client vanished within it, by the listener settings), and the handovers are sent then."""
         left: list[OldBackend] = []
         now = time.monotonic()
         for old in self._ended:

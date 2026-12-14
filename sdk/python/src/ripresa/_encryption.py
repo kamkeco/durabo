@@ -23,8 +23,8 @@ send records (the task reached; created or delivered), and a transactional step'
 The envelope, with the reference cipher's layout (``ripresa.encryption``), is the core contract's
 section 6, item 22: the Python SDK's 1.0 format, which the TypeScript SDK adopts in 1.1.
 
-Codec envelopes (core contract, "Changing workflow code (E11)", Encodings; docs/design/versioning.md,
-section 2.7): a stored value is plain JSON or, at its top level, exactly
+Codec envelopes (core contract, "Changing workflow code (E11)", Encodings; .ael/values.k,
+interface.encryption): a stored value is plain JSON or, at its top level, exactly
 ``{"$codec": "<name>/<version>", "data": <JSON>}``. This SDK writes plain JSON, and escapes a plain
 value whose top level is an object with a ``$codec`` member as ``{"$codec": "plain/1", "data":
 <value>}``, so that it is never taken for an envelope (an encryption envelope has no such member,
@@ -53,7 +53,7 @@ KEY_ID = re.compile(r"[A-Za-z0-9._:-]{1,64}")
 """A key id, stored in the clear in each envelope."""
 _MEMBERS = frozenset({"encrypted", "key", "data"})
 CODEC = "$codec"
-"""The member that makes a top-level object a codec envelope (section 2.7)."""
+"""The member that makes a top-level object a codec envelope (.ael/values.k)."""
 CODEC_ID = re.compile(r"[a-z0-9][a-z0-9._-]{0,62}/[1-9][0-9]{0,8}")
 """A codec id, ``<name>/<version>``, at most 73 bytes, compared byte for byte."""
 PLAIN_ID = "plain/1"
@@ -196,7 +196,7 @@ def escaped(plain: JSON, field: str, max_bytes: int = MAX_JSON_BYTES) -> JSON:
 
 
 def unwrapped(stored: JSON, what: str) -> tuple[bool, JSON]:
-    """Reads a stored value's codec envelope (section 2.7): ``(False, stored)`` for a value that
+    """Reads a stored value's codec envelope (.ael/values.k): ``(False, stored)`` for a value that
     isn't a top-level object with a ``$codec`` member; ``(True, data)`` for ``plain/1``, unwrapped
     once, never read again for another envelope. ``CodecError`` otherwise, in this order: a
     malformed envelope (not exactly ``$codec`` and ``data``), a malformed codec id (named by its

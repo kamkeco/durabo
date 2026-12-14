@@ -1,6 +1,6 @@
 ------------------------------ MODULE FlowRates ------------------------------
 (***************************************************************************)
-(* E09's rate limits (docs/design/rate-limits.md, designed, not built): one  *)
+(* E09's rate limits (.ael/limits.k, invariant.rate_spend): one            *)
 (* token bucket in GCRA form, a theoretical arrival time `tat` on a finite   *)
 (* clock, taken by claims under the bucket row's lock (FOR NO KEY UPDATE     *)
 (* SKIP LOCKED) at the claim's time; a task without a token held (T20) and   *)

@@ -1,6 +1,6 @@
 """A minimal exporter for the replay's tests: ``export_histories.py OUT FILTER``, the engine's
 ``ripresa_v1.export_page`` paged in one REPEATABLE READ READ ONLY transaction (``--snapshot whole``'s
-protocol, docs/design/versioning.md, section 2.4), written as export format 1: the header line, then
+protocol, .ael/versioning.k, interface.history_export), written as export format 1: the header line, then
 the pages' lines without their ``page`` lines. ``ripresa export`` (the CLI) is the real one. Prints
 {"lines", "pages"}.
 """

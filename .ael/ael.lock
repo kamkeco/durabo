@@ -1,0 +1,3777 @@
+{
+  "entities": {
+    "constraint.node_scope": {
+      "verifier_files": {
+        "conformance/runners.json": {
+          "content_hash": "960fc3bdf6c5a8be13eec5e0852837f675d03a4bb07dcb6df2ad7fd2b1a9b9a2"
+        },
+        "e2e/tests/conformance/coverage.e2e.ts": {
+          "content_hash": "ffd919defe0d77b5784acba55be9fdf526c5cfedb2263bce035f407fa587c553"
+        },
+        "e2e/tests/conformance/play.e2e.ts": {
+          "content_hash": "e74657b0f1afaf188f929463895e8225b4afa7cf935d4099a6178dee5164983f"
+        }
+      }
+    },
+    "constraint.plain_postgres": {
+      "verifier_files": {
+        "e2e/tests/security/check-sql.e2e.ts": {
+          "content_hash": "8d0e0534d85b90daed91ad993648f4adc9a78976b51154cda81623f465675b48"
+        },
+        "e2e/tests/security/install.e2e.ts": {
+          "content_hash": "8a91f245d2d4f623ce6972808c2d616e83aab8c6cfc149d6b6db3c63e2e84157"
+        }
+      }
+    },
+    "constraint.release": {
+      "verifier_files": {
+        "e2e/tests/stable/inventory.e2e.ts": {
+          "content_hash": "b237d6162547c1d37ade819e37b7a6dfcf7fd1dbc5033c95522ec14d8cad0d19"
+        }
+      }
+    },
+    "invariant.actor": {
+      "verifier_files": {
+        "e2e/tests/engine/audit-order.e2e.ts": {
+          "content_hash": "dda60ab441c2d79024b95874409775b2fd560e25f765c01a115cd41547e3828a"
+        },
+        "e2e/tests/security/admin-clock.e2e.ts": {
+          "content_hash": "b5624f9a33aff9485c102ca282f5de2d04d00560d66b0042e2e1b7926939cea3"
+        },
+        "e2e/tests/security/canary.e2e.ts": {
+          "content_hash": "70ffac4d47d430ff66572296996c2a1dbd203a1255052ebaa15cfd8952f6eb68"
+        },
+        "e2e/tests/security/queue-audit.e2e.ts": {
+          "content_hash": "c95e811191ad1335b6e8629e5c033cc1cffe6b24e7d13fb5fef582cf1e198f4e"
+        }
+      }
+    },
+    "invariant.agent_members": {
+      "verifier_files": {
+        "e2e/tests/agents/layout.e2e.ts": {
+          "content_hash": "8bc110a17358a1e1c1a02a88465624111940c0b71682bcf7784664394c4951ef"
+        },
+        "e2e/tests/agents/retention.e2e.ts": {
+          "content_hash": "4625cc1a3f6f1a1c1b0f4e8602de1ec1b4501cf1b4afa8a4f248eb8398951ad3"
+        },
+        "e2e/tests/layout/keep-moves.e2e.ts": {
+          "content_hash": "f9085fe5bb94cbc91942bc1cf66c28a4dc83aa47d1c3ee872580375257435433"
+        }
+      }
+    },
+    "invariant.agent_order": {
+      "verifier_files": {
+        "e2e/tests/agents/log-isolation.e2e.ts": {
+          "content_hash": "6003e259a7421fbca98d97ddb7f4987c9d7e0ed474f26fef42d36e993e1c1c9a"
+        },
+        "e2e/tests/agents/stale-snapshots.e2e.ts": {
+          "content_hash": "f4439c5d513d954b49212e14dae5d5fd6e0f3c2b783da5ebf7d6ad8010be2334"
+        },
+        "e2e/tests/agents/streams.e2e.ts": {
+          "content_hash": "81d8c978c2f32dc57b7e9739ae976cdff1a0a144bbddb640bdf8bc6a6710728a"
+        },
+        "specs/StreamCursor.tla": {
+          "content_hash": "6ede13da774ce28c59cb9ce657d3422bd18e27bcc8119d947816376d96d56dfc"
+        }
+      }
+    },
+    "invariant.armed_recheck": {
+      "verifier_files": {
+        "e2e/tests/notify/listener.e2e.ts": {
+          "content_hash": "d00e288ed23ccfb7f3ab745c5efc51e7bf85ec448eac194c43043537f49d7525"
+        },
+        "e2e/tests/notify/producer.e2e.ts": {
+          "content_hash": "88b04f2d50fcc929cde170718b6d4f07742878c479d99426b10fd49b06dd410a"
+        },
+        "specs/WakeArming.tla": {
+          "content_hash": "c1eadd72dc8368a1d44e147a893dec8d5ea6bba5109515eb62e5d8365a7de203"
+        },
+        "specs/WakeArmingShards.tla": {
+          "content_hash": "49984754cddd7073f661b28ad1f9150dec79dc234a7def137921beff4cfc6bb1"
+        }
+      }
+    },
+    "invariant.atomic_step": {
+      "verifier_files": {
+        "conformance/scenarios/transactions/lost-commit-answer.json": {
+          "content_hash": "e4852f3a90114f6cb33d1e0b3829058a894dbe694afe3396b12b9a02140eacdf"
+        },
+        "e2e/tests/sdk-python/transaction-abort.e2e.ts": {
+          "content_hash": "9820f2541e76257f484dc7105df9586ddd8a4f265302c151611caa417ae424c5"
+        },
+        "e2e/tests/sdk-python/transaction-faults.e2e.ts": {
+          "content_hash": "56b46d2de049aea3fcabf44195f931fcd9d8d55da92d950b17e64d9c64809bda"
+        },
+        "e2e/tests/sdk-python/transactions.e2e.ts": {
+          "content_hash": "9d4cac9451d48bb24d484127f060770a9e7efe9552b9a0be46d70dea82f716a9"
+        }
+      }
+    },
+    "invariant.attempt_charges": {
+      "verifier_files": {
+        "e2e/tests/engine/recovery.e2e.ts": {
+          "content_hash": "cbf8f0580461b4ad8a366c9caf1f3aad4754ba2775531f4e8a3230c9085e8185"
+        },
+        "e2e/tests/engine/retries.e2e.ts": {
+          "content_hash": "89a24ae3f8b9992859bde7f9a0d5171e5822adce7a84d640fd0ee2dc010e9209"
+        },
+        "e2e/tests/engine/runs.e2e.ts": {
+          "content_hash": "d7d544e24e7c81e356c8cafb7fa05e083d641d52a8718f473649ce22519962fa"
+        },
+        "specs/LeaseFencing.tla": {
+          "content_hash": "40c2b91d35fc69120df3efd2e02e09f1be2426cb5d205461641d02c5e76fcf77"
+        }
+      }
+    },
+    "invariant.audited_decision": {
+      "verifier_files": {
+        "e2e/tests/agents/send-reserved.e2e.ts": {
+          "content_hash": "603893d582efe3b7430c1a784d4a4a144cd57dca471eec6f736ee01494155bd4"
+        },
+        "e2e/tests/waits/approvals.e2e.ts": {
+          "content_hash": "bb7bb0558a73ca531cbddda807d433907155151fd282d77793140893a6da44b2"
+        }
+      }
+    },
+    "invariant.bounded_frontier": {
+      "verifier_files": {
+        "e2e/tests/flow/flow-windows.e2e.ts": {
+          "content_hash": "9a2b61ed298fc2f36ae7f84161ace7d15d6cc930df12cb42a5604e6bfc964fee"
+        },
+        "e2e/tests/flow/live-frontier.e2e.ts": {
+          "content_hash": "7c00dfe2d4db65077411a37162a305ae30cf602621546a6be5ea3559362ff489"
+        },
+        "e2e/tests/flow/plans.e2e.ts": {
+          "content_hash": "9d1e71f6e624935fb9fcf3687dbae5088296a44b212a436ba6adfa1588189a3d"
+        },
+        "e2e/tests/flow/rates-bounds.e2e.ts": {
+          "content_hash": "961e873fd30c0ebfdbd49d2821991d2724f193e75f1b63a56cea73c7f3d43d94"
+        }
+      }
+    },
+    "invariant.bounded_moves": {
+      "verifier_files": {
+        "e2e/tests/layout/history-cost.e2e.ts": {
+          "content_hash": "8473af60173a8fa15e3517d962c65d231eea21d7756640a0d0a512a4e374d4dd"
+        },
+        "e2e/tests/layout/history-job.e2e.ts": {
+          "content_hash": "d82dfcb84aacb37b34e4fe5dde67860210f90bf4d710b518f83d41fd10d6e570"
+        },
+        "e2e/tests/layout/history-oversize.e2e.ts": {
+          "content_hash": "1e0de81cd2a6d1ba228c57c984f31f19196d3432f62de7d0f30a1ec57d775137"
+        }
+      }
+    },
+    "invariant.budget_conservation": {
+      "verifier_files": {
+        "conformance/scenarios/agents/budget-crash-charged.json": {
+          "content_hash": "53b3faf9b1c5aa9604dbcf508896172441fa5bd97cbd07f1e0be87f37fabf32e"
+        },
+        "e2e/tests/agents/budgets.e2e.ts": {
+          "content_hash": "89d3876772293b8aa6dd83e75478855d52e242a7f9e60e6ef5531aad944d35cb"
+        },
+        "e2e/tests/agents/stale-snapshots.e2e.ts": {
+          "content_hash": "f4439c5d513d954b49212e14dae5d5fd6e0f3c2b783da5ebf7d6ad8010be2334"
+        },
+        "specs/AgentBudget.tla": {
+          "content_hash": "2201904b4f6c45ad568887696e0ef026e6aecaf3896f4bef820ebf905bf428f4"
+        }
+      }
+    },
+    "invariant.calendar_cost": {
+      "verifier_files": {
+        "e2e/tests/schedules/bounds.e2e.ts": {
+          "content_hash": "8d9c787c8aee694fd42ff57719c320d53efdd0e5221646a23ddc6e55293884ba"
+        },
+        "e2e/tests/schedules/cap.e2e.ts": {
+          "content_hash": "18ecc0b38d38c5e3c0e7d040ec62f351e476688acc56824b69d37584c63bed6a"
+        },
+        "e2e/tests/schedules/missed-cost.e2e.ts": {
+          "content_hash": "55288139ace0f9e67547f76a928078514f98b9c30f67229e7dc1bc6ac27f52bc"
+        }
+      }
+    },
+    "invariant.child_owner": {
+      "verifier_files": {
+        "e2e/tests/waits/cascade.e2e.ts": {
+          "content_hash": "4d6e19192282a3c6661ba7a83d7ca438e6cebda1fdd6943e5b54da1e37ffd55b"
+        },
+        "e2e/tests/waits/children.e2e.ts": {
+          "content_hash": "4d8640f355bac805fbc6465ef98f3bd5232ae6d3ef66558c3000d6db7e8ed12d"
+        },
+        "e2e/tests/waits/retention.e2e.ts": {
+          "content_hash": "07b3b9ad896c1773cbacc77ac87cde22b13b5091808c725e9370d8b8f71fe931"
+        },
+        "specs/ChildCancel.tla": {
+          "content_hash": "70e8e181d8204c76ff8ffa3dbb0fd15d65fbc1d83e2610e150da9509f9e7787a"
+        }
+      }
+    },
+    "invariant.clock_control": {
+      "verifier_files": {
+        "e2e/tests/sdk-python/virtual-clock-gate.e2e.ts": {
+          "content_hash": "c29c72885dbd1420a75ee4977be9aa2d384662771866d1c59deb484488efd8d0"
+        },
+        "e2e/tests/security/install.e2e.ts": {
+          "content_hash": "8a91f245d2d4f623ce6972808c2d616e83aab8c6cfc149d6b6db3c63e2e84157"
+        }
+      }
+    },
+    "invariant.confirmed_stop": {
+      "verifier_files": {
+        "e2e/tests/cli/migrate-deadline.e2e.ts": {
+          "content_hash": "01c20a70597b5bb7657c66295b73b4c9bb704889a81ca1b8b67b9cf180b5296e"
+        },
+        "e2e/tests/cli/migrate-exits.e2e.ts": {
+          "content_hash": "2233325b8c34be5aaf0c09321c89ec911d4150eed0203260003b846eef76a1ad"
+        },
+        "e2e/tests/versioning/signal.e2e.ts": {
+          "content_hash": "907f47e204071ca61edc18a338c5f2b28cb6143809ee9397af0fac65092a545b"
+        }
+      }
+    },
+    "invariant.count_identity": {
+      "verifier_files": {
+        "e2e/tests/metrics/counts.e2e.ts": {
+          "content_hash": "4707d8ecaa1ce03d04ba4e2b8c84557b4896e788244e70204f18eaccfb531efa"
+        },
+        "e2e/tests/metrics/provenance.e2e.ts": {
+          "content_hash": "0f790d61b8a7a0588c46352fdbcc8ad67b3970742b233ce38121b3251f027d5b"
+        },
+        "e2e/tests/metrics/repair.e2e.ts": {
+          "content_hash": "93406c267bbae36e2fd045ff2e64e91ea0d78880136c66fab6cc32da66f4854d"
+        },
+        "e2e/tests/metrics/reset.e2e.ts": {
+          "content_hash": "744f9853345f9d7bd2052c769b664429c78e279acc9b624d6c34889716d979c6"
+        },
+        "specs/MetricRounds.tla": {
+          "content_hash": "ae351c46bc172db84c25422c0defdb230dc76ee4e8b00403aac1d1de5b5808f2"
+        }
+      }
+    },
+    "invariant.decode_once": {
+      "verifier_files": {
+        "conformance/vectors/codec-envelopes.json": {
+          "content_hash": "75cf1462b558fa62f465f7f56c4d77068da345e6017a8d7a4c0333a49a9ba3fb"
+        },
+        "e2e/tests/sdk-python/codec-envelopes.e2e.ts": {
+          "content_hash": "1083da9dd6fe67d1cf3f8cbad47effec6ef044757aa2e635af3dc2bfe588726a"
+        },
+        "e2e/tests/sdk-python/encryption.e2e.ts": {
+          "content_hash": "69ffa424c3e6292d82c40c771ce344a3031902e63d09f729ac7eca3502ce2213"
+        }
+      }
+    },
+    "invariant.drain_empty": {
+      "verifier_files": {
+        "e2e/tests/versioning/barrier.e2e.ts": {
+          "content_hash": "e84a86e5c6319614261828796cb62453c9c4bae885f5fcc058717b9c4e758529"
+        },
+        "e2e/tests/versioning/drains.e2e.ts": {
+          "content_hash": "15650272357adc3a768a19a4a7561d8c2734bddb5644945bee0b2d3989574304"
+        },
+        "e2e/tests/versioning/signal.e2e.ts": {
+          "content_hash": "907f47e204071ca61edc18a338c5f2b28cb6143809ee9397af0fac65092a545b"
+        },
+        "e2e/tests/versioning/writers.e2e.ts": {
+          "content_hash": "0c0c091694877ec6ce3b0a234924350b13920729a92cee3f2be86f4bdf05d90d"
+        },
+        "specs/VersionDrain.tla": {
+          "content_hash": "27e5dcf0295f99de0675577e8db45eba1c32d3da55bb3655350ab3819c1198be"
+        }
+      }
+    },
+    "invariant.eligible_heads": {
+      "verifier_files": {
+        "e2e/tests/claims/aging.e2e.ts": {
+          "content_hash": "5e53e3071d1da077289bc03f4b3129aeb438606b71511e6423a9e12ff92754de"
+        },
+        "e2e/tests/claims/capabilities.e2e.ts": {
+          "content_hash": "7863d6b9aa0a217332f36b47dadedaa3eb33b64fbcd1658badd9a2cf31f764d5"
+        },
+        "e2e/tests/claims/envelope.e2e.ts": {
+          "content_hash": "f97da92e409af65a80c2677001c01df5f4d4fb2e99f010b557aedfa9bc97d954"
+        },
+        "e2e/tests/claims/late.e2e.ts": {
+          "content_hash": "63f28c6c805c401348396a1cbc929563862efc9ecef1f8ce0dd13009f71804b5"
+        },
+        "e2e/tests/claims/locked.e2e.ts": {
+          "content_hash": "834c44099a1351909740a3b1e89cb0f190ddc9fff6e9ba4e169fe51cc94ccf29"
+        }
+      }
+    },
+    "invariant.first_answer": {
+      "verifier_files": {
+        "conformance/scenarios/fencing/first-write-wins.json": {
+          "content_hash": "8acce419edbf74463223f8c827a1af0c695e2e8b693bd85a7b44820aa1e1b166"
+        },
+        "e2e/tests/engine/checkpoint-kinds.e2e.ts": {
+          "content_hash": "74edf47d036dc2b10ec550f7b581f14756d4b69ddcfbe3db9b887dbaa80ae55e"
+        },
+        "e2e/tests/engine/checkpoints.e2e.ts": {
+          "content_hash": "54f1303433ad4ca5e33ddefe5cb3bdc2528f12ed1373f55d9790163b3835cfab"
+        },
+        "e2e/tests/waits/replay.e2e.ts": {
+          "content_hash": "32bdfc4274a4eb3570b0cf628f91e32505282611d2d7a506374c1e5e636ccb23"
+        }
+      }
+    },
+    "invariant.fresh_budget": {
+      "verifier_files": {
+        "e2e/tests/metrics/fold.e2e.ts": {
+          "content_hash": "f6057ab239a482bffd22a5ea9bd66d7060ea51b861189d04f1bb2fe4aab31b95"
+        },
+        "e2e/tests/metrics/scrape.e2e.ts": {
+          "content_hash": "89e7a620b8026f7720a85c08c5d74872a4c912431d4d715b57087d785eb423b4"
+        }
+      }
+    },
+    "invariant.history_snapshot": {
+      "verifier_files": {
+        "e2e/tests/cli/export.e2e.ts": {
+          "content_hash": "1f80512af41a715f137b12bf979a31dd3e4645adaf4976efe070f6417ee8d786"
+        },
+        "e2e/tests/versioning/export.e2e.ts": {
+          "content_hash": "9894b3f40cf99b6aeac1e073d8e68d71c7fafd264ad03d671ee43f489ba9d913"
+        },
+        "e2e/tests/versioning/scratch.e2e.ts": {
+          "content_hash": "c8f884f5c8d4c8491e11c9f43887dea516c320b9c2ec3ffb36c46ea0491302fc"
+        }
+      }
+    },
+    "invariant.honest_probes": {
+      "verifier_files": {
+        "e2e/tests/cli/doctor.e2e.ts": {
+          "content_hash": "f79c5569cdc97ce84768fcf4bb12e4ab63782b0919ae3dbb3e9c88ff371035be"
+        },
+        "e2e/tests/metrics/demand.e2e.ts": {
+          "content_hash": "92deeb8f3fb622b984235b3932165ec503fdd7138bddf0b2536039737f270736"
+        },
+        "e2e/tests/metrics/explain.e2e.ts": {
+          "content_hash": "dcc1c11dc91d49751efe6d952a52c80374826c50ab22ddf6abdc519909de223d"
+        },
+        "e2e/tests/metrics/scrape.e2e.ts": {
+          "content_hash": "89e7a620b8026f7720a85c08c5d74872a4c912431d4d715b57087d785eb423b4"
+        }
+      }
+    },
+    "invariant.joint_room": {
+      "verifier_files": {
+        "e2e/tests/flow/rates-bounds.e2e.ts": {
+          "content_hash": "961e873fd30c0ebfdbd49d2821991d2724f193e75f1b63a56cea73c7f3d43d94"
+        },
+        "e2e/tests/flow/rates-hold.e2e.ts": {
+          "content_hash": "7b6767d1301229d2adebc8ec3af66e32d8dc4571875b79c758cf3534cc497e4f"
+        },
+        "e2e/tests/flow/room.e2e.ts": {
+          "content_hash": "e87d0e6629756fe36ea28b339d516af12dfe7a0b67bfe6292cf6ff8c4f849755"
+        },
+        "specs/FlowRatesJoint.tla": {
+          "content_hash": "57fbb4fd306dad16bbaab497f08e6c65b392128a62f0797b70b1b58ab4eddede"
+        }
+      }
+    },
+    "invariant.kept_capacity": {
+      "verifier_files": {
+        "conformance/scenarios/flow/slot-kept-through-sleep.json": {
+          "content_hash": "4affe5ab3df48e6bb46168dc72a62151ce204529cfad6b7cb64ea31c767b7426"
+        },
+        "e2e/tests/flow/waitlevels.e2e.ts": {
+          "content_hash": "6a686dcc3059e25d13c547a1f60424d03a64324143a07fe5aae1820bcc1f3bbe"
+        },
+        "e2e/tests/flow/waits.e2e.ts": {
+          "content_hash": "de6ce3f7e37a060948f303c677b13154bccf28887d562e01af987d2a2e89f580"
+        }
+      }
+    },
+    "invariant.keys": {
+      "verifier_files": {
+        "e2e/tests/sdk-python/encryption.e2e.ts": {
+          "content_hash": "69ffa424c3e6292d82c40c771ce344a3031902e63d09f729ac7eca3502ce2213"
+        }
+      }
+    },
+    "invariant.known_answers": {
+      "verifier_files": {
+        "e2e/tests/conformance/play.e2e.ts": {
+          "content_hash": "e74657b0f1afaf188f929463895e8225b4afa7cf935d4099a6178dee5164983f"
+        },
+        "e2e/tests/sdk-python/database-errors.e2e.ts": {
+          "content_hash": "5c445edf465a50efa896eff2a394d76f6d01db96eda9aceb8f7f4c71fd28282c"
+        },
+        "e2e/tests/sdk-python/durable-failures.e2e.ts": {
+          "content_hash": "d9340c369353a89be31f7d31fff018eb01026a2a4f5e5773809f71aef7d727ce"
+        },
+        "e2e/tests/sdk-typescript/abandoned.e2e.ts": {
+          "content_hash": "86d76d50f56ad707cbeb5c731435c7f44b0887fee4ad066409f9066ab55bd49b"
+        },
+        "e2e/tests/sdk-typescript/confirmed.e2e.ts": {
+          "content_hash": "0da27edf241289c5d7e147be8f42f6d69f9e2c267ae384ca5e898ee2f31b2950"
+        }
+      }
+    },
+    "invariant.lease_fence": {
+      "verifier_files": {
+        "conformance/scenarios/fencing/lease-ends-at-expiry.json": {
+          "content_hash": "a922e4259c7787dbb799d9ee21dee108e15aa0abc9432f554057eed45aaeab91"
+        },
+        "e2e/tests/engine/fence-clock.e2e.ts": {
+          "content_hash": "e8f3f2318b3217ae4581d23949f33a96ff64eb3cde6f9e30efd517b9d72fe40d"
+        },
+        "e2e/tests/engine/fencing.e2e.ts": {
+          "content_hash": "8223baf40e41dd8d0f2fe32d502b13c5b0618f7a983f39dd9f456bdbfe69d06e"
+        },
+        "specs/LeaseFencing.tla": {
+          "content_hash": "40c2b91d35fc69120df3efd2e02e09f1be2426cb5d205461641d02c5e76fcf77"
+        }
+      }
+    },
+    "invariant.least_privilege": {
+      "verifier_files": {
+        "e2e/tests/migrations/grants.e2e.ts": {
+          "content_hash": "063b3777eea56f6defdaaf9493eab793dd8edf387cb65dc5ab5c468bc5f2a2e6"
+        },
+        "e2e/tests/security/access.e2e.ts": {
+          "content_hash": "9ce6c43fcf49c408228448c0d991277fab508204474774675d10e8622734d25b"
+        },
+        "e2e/tests/security/check-sql.e2e.ts": {
+          "content_hash": "8d0e0534d85b90daed91ad993648f4adc9a78976b51154cda81623f465675b48"
+        },
+        "e2e/tests/security/grants.e2e.ts": {
+          "content_hash": "95d448d917a9b2f7c3e13bf2f65d4f27f9adab9594af838469f2afc62cd40e65"
+        },
+        "e2e/tests/security/install.e2e.ts": {
+          "content_hash": "8a91f245d2d4f623ce6972808c2d616e83aab8c6cfc149d6b6db3c63e2e84157"
+        },
+        "e2e/tests/security/threats.e2e.ts": {
+          "content_hash": "08c6ba97ab6182379b87d82e9880c3fd096ec8a236dd843bcef0a0c0ec38a405"
+        }
+      }
+    },
+    "invariant.migration_audit": {
+      "verifier_files": {
+        "e2e/tests/cli/migrate-audit.e2e.ts": {
+          "content_hash": "072c77f3ce00fdfcef8792ba2fa9edc51555b4ad341ba1dd318f4e09ed62df71"
+        },
+        "e2e/tests/migrations/loop.e2e.ts": {
+          "content_hash": "c10dcac7937138b320f7dc0e1af829d14425eb16e0eeb197cc7c52e55e50a185"
+        },
+        "e2e/tests/migrations/replace.e2e.ts": {
+          "content_hash": "98e6edab529ea72c8880d78363229fdbdba3403ae6ba46a5f62b3f863d3c4f2a"
+        }
+      }
+    },
+    "invariant.no_early_drop": {
+      "verifier_files": {
+        "e2e/tests/agents/layout.e2e.ts": {
+          "content_hash": "8bc110a17358a1e1c1a02a88465624111940c0b71682bcf7784664394c4951ef"
+        },
+        "e2e/tests/layout/buckets.e2e.ts": {
+          "content_hash": "453d7655cf1ab02e0d338eaebc9281c9024ed4ae880f12baf7a377b6692a998e"
+        },
+        "e2e/tests/layout/keep-moves.e2e.ts": {
+          "content_hash": "f9085fe5bb94cbc91942bc1cf66c28a4dc83aa47d1c3ee872580375257435433"
+        },
+        "e2e/tests/layout/maintainer.e2e.ts": {
+          "content_hash": "ecad843b957277dab5fbb195809941253e8195a59d1348dd6ed378be969c37b9"
+        },
+        "specs/BucketRetire.tla": {
+          "content_hash": "189ba6eb75a3b7a71d2c39d2a398a6eb7e5b9468765a06a5927409cce0530b4e"
+        },
+        "specs/KeepMove.tla": {
+          "content_hash": "ca29f80b905183431927e51d6064f4d90ef25304b68051955a80ebc9b8c0220c"
+        }
+      }
+    },
+    "invariant.no_late_start": {
+      "verifier_files": {
+        "e2e/tests/sdk-python/claim.e2e.ts": {
+          "content_hash": "a4cfc38f39d842b6b958ca6df8d9d8f3eaef8a86e9c543d60b22583a815b7685"
+        },
+        "e2e/tests/sdk-python/late-claim.e2e.ts": {
+          "content_hash": "f5dc5bb9413ff945db307d6ad31d1e3ce746ff6643eec2c62e0ce44f8ec77fc7"
+        },
+        "e2e/tests/sdk-typescript/worker.e2e.ts": {
+          "content_hash": "3487146954ceacb297f58c208e20d3c1fb21748f5e8833e10ef85aa4467299f9"
+        }
+      }
+    },
+    "invariant.no_overlap": {
+      "verifier_files": {
+        "e2e/tests/sdk-python/lease-race.e2e.ts": {
+          "content_hash": "c61221ba977893302ca87849dcaa0801cb770a4553cde961cf10390b8da94f2a"
+        },
+        "e2e/tests/sdk-python/stuck.e2e.ts": {
+          "content_hash": "d10d9c9ca1e09166012d009fea11b0ba81c67748701e94a6b86a050db6dfc291"
+        },
+        "e2e/tests/sdk-python/suspended.e2e.ts": {
+          "content_hash": "7278246f3e3adbf63a45797ed3b4455c404435eaf44b9e58454cefe37868cf66"
+        },
+        "e2e/tests/sdk-python/work.e2e.ts": {
+          "content_hash": "232a96c056c91327b298518137261f01667cbb65796bc7aa505ff67735ee25ae"
+        }
+      }
+    },
+    "invariant.once_per_fire": {
+      "verifier_files": {
+        "e2e/tests/schedules/backpressure.e2e.ts": {
+          "content_hash": "35840dbbd31e8f99a15d0fada1fc17365e5d209bdcb872dd35ca4c10be58474a"
+        },
+        "e2e/tests/schedules/clock.e2e.ts": {
+          "content_hash": "dfbf68431a089066a0cf1ac252f5e310b8ce6f2d84b4f0fe470ede0e6ddbb58d"
+        },
+        "e2e/tests/schedules/handled.e2e.ts": {
+          "content_hash": "3a9dc4079c6962d40c736d1f82761aecbe4f7678835229e20318a51483a1dedb"
+        },
+        "e2e/tests/schedules/race.e2e.ts": {
+          "content_hash": "ec5fd39f934255249b4a9f66dd0290dcb3cde1897b554c8398b87b2daee5badf"
+        },
+        "e2e/tests/schedules/reserved.e2e.ts": {
+          "content_hash": "85cc9c1bd77f4a824e90e67af604dd8ed33c2be0d62a7bc76b4095e4cd96a2a9"
+        }
+      }
+    },
+    "invariant.one_answer": {
+      "verifier_files": {
+        "conformance/scenarios/fencing/lost-reply-replayed.json": {
+          "content_hash": "f088be60c70768037103985fe1a730df6ef0937d1e54aa670ea6a3d6130dd045"
+        },
+        "e2e/tests/engine/replies.e2e.ts": {
+          "content_hash": "5baa18489fcf63a59f8753e1eb07bd376117314c32e1088736ad2b565c8b89b4"
+        },
+        "e2e/tests/layout/answers.e2e.ts": {
+          "content_hash": "700241322e536eefa39031db51ac2a6cdf33b49c4578001637c4ca8d0e70bfd0"
+        }
+      }
+    },
+    "invariant.one_location": {
+      "verifier_files": {
+        "e2e/tests/layout/answers.e2e.ts": {
+          "content_hash": "700241322e536eefa39031db51ac2a6cdf33b49c4578001637c4ca8d0e70bfd0"
+        },
+        "e2e/tests/layout/both-places.e2e.ts": {
+          "content_hash": "6ff0dfb9145b2e70193cab92d67d6cbed92b512c14fa1091b29caf44af811c93"
+        },
+        "e2e/tests/layout/move.e2e.ts": {
+          "content_hash": "a44b12c1bd4865f697b6b58a6877d8c06a11f862be204d19b82a500354712f33"
+        },
+        "e2e/tests/layout/reads.e2e.ts": {
+          "content_hash": "992f4f7bbe15b9da74ecc001840a5a16fa7cd543cfb35c904455c4ed28180256"
+        },
+        "specs/KeepMove.tla": {
+          "content_hash": "ca29f80b905183431927e51d6064f4d90ef25304b68051955a80ebc9b8c0220c"
+        },
+        "specs/TaskMove.tla": {
+          "content_hash": "789048520e8023e56fd1af6fcef9cf45d617c82c72d08922166a25af2a471952"
+        }
+      }
+    },
+    "invariant.operator_data": {
+      "verifier_files": {
+        "e2e/tests/cli/values.e2e.ts": {
+          "content_hash": "ca6290f855140a0cf815d039a77d6f24f1c7ac8bbdd2264ddb4a76b4a936d7ca"
+        },
+        "e2e/tests/security/access.e2e.ts": {
+          "content_hash": "9ce6c43fcf49c408228448c0d991277fab508204474774675d10e8622734d25b"
+        },
+        "e2e/tests/security/boundary.e2e.ts": {
+          "content_hash": "cd06ea073351705c40a3d77651849d3119a96801eebb5faf3a38502380987726"
+        }
+      }
+    },
+    "invariant.ordered_history": {
+      "verifier_files": {
+        "e2e/tests/sdk-python/replay-unread.e2e.ts": {
+          "content_hash": "068a90e9178dfebfad21ecdb51c30172f242e8dd3208aa5f43d84304e1375854"
+        },
+        "e2e/tests/sdk-python/replay.e2e.ts": {
+          "content_hash": "8ea60c887f1589110b6d8b05ff7f85436bf51fddf9123ada0807363156775161"
+        },
+        "e2e/tests/sdk-python/step-failures.e2e.ts": {
+          "content_hash": "a375393cf34befa0986747dbb2488d31014711c9e9742004a3500a68b526df35"
+        },
+        "e2e/tests/sdk-typescript/history.e2e.ts": {
+          "content_hash": "97fb16f3f58ae383d169424bfb07bec36f3994e6901fc2a2a5b1b8bbb393f922"
+        },
+        "e2e/tests/sdk-typescript/race.e2e.ts": {
+          "content_hash": "8433084a1a688b43d850640995a97beb02dfb010239aeef3517b8291f0b5b61d"
+        }
+      }
+    },
+    "invariant.owner_session": {
+      "verifier_files": {
+        "e2e/tests/migrations/cluster.e2e.ts": {
+          "content_hash": "6cfe2a6ec724b7790252b560babbe13333807b5da83835e75d777e8681e38488"
+        },
+        "e2e/tests/migrations/isolation.e2e.ts": {
+          "content_hash": "671b49fe4d990e7f7e6bcbb04130e5b0697854e0f832b9b85c49cc5685a25523"
+        },
+        "e2e/tests/migrations/owner.e2e.ts": {
+          "content_hash": "a0bbad92e7b9aaec0f2daf7d3903d06b2fccda216a0a597f6c8f3eeb01e60327"
+        },
+        "e2e/tests/migrations/rolemap.e2e.ts": {
+          "content_hash": "c5a2d45094dd6be5b3c5ca5c4fd7a23a668c8966acf1aa49c725fd118a1262a1"
+        },
+        "specs/MigrationLoop.tla": {
+          "content_hash": "6361d680a43b3b5648c24c0409ade5b5c5f3672de00b7e17e6f7bd8bbcfa7f73"
+        }
+      }
+    },
+    "invariant.patch_guard": {
+      "verifier_files": {
+        "conformance/scenarios/patch/old-history-keeps-old-path.json": {
+          "content_hash": "7604f1a39ac49416e62f9f14beb12d2b6828236dfcc1f38849bb8bf12cdda759"
+        },
+        "e2e/tests/sdk-python/versioning.e2e.ts": {
+          "content_hash": "f0873e8dc8a17164c0bfb4bf790d8f13ac49f8b31109ed69d2064b7877472d91"
+        },
+        "e2e/tests/versioning/patches.e2e.ts": {
+          "content_hash": "3b2b4dabb2b09b1fb9710dd9d02149b57a42d176b49c77d1acd5a16e35e42df6"
+        },
+        "specs/PatchGuard.tla": {
+          "content_hash": "100e4379eb78929b95114c4d4f07952a4b368129c61a6dce5e3448b13256b5c5"
+        }
+      }
+    },
+    "invariant.poison_isolation": {
+      "verifier_files": {
+        "e2e/tests/maintenance/bisection.e2e.ts": {
+          "content_hash": "a3d53748c413799b5a0d531d69ae8c32c2151cbe4668ea495156624f23afd2ef"
+        },
+        "e2e/tests/maintenance/faults.e2e.ts": {
+          "content_hash": "148b6c80bc279f6610bf2808eedba950923a9d13c64c163fa2fb283b60e807af"
+        },
+        "e2e/tests/maintenance/gone-deferrals.e2e.ts": {
+          "content_hash": "f68397566be66c8a97474bdc77336e99ae8cb81ccac2c99e05a5096e833757fc"
+        },
+        "e2e/tests/maintenance/recovery.e2e.ts": {
+          "content_hash": "b9d60f2a526414ffb89b93d5425a4c4cbbf4a1af7fa56aad89475176b669e18d"
+        }
+      }
+    },
+    "invariant.poll_backstop": {
+      "verifier_files": {
+        "e2e/tests/sdk-python/wake-faults.e2e.ts": {
+          "content_hash": "5b24d9c00a55a889182b25750960c614b51639cf7fcf0e270d5974c6c8589a2b"
+        },
+        "e2e/tests/sdk-python/wake-silent.e2e.ts": {
+          "content_hash": "d71d2ca11940e1a72fb4a57252d4043f9dd8776a305e1493efdf4bd9270b8e3c"
+        },
+        "e2e/tests/sdk-python/wake-stop.e2e.ts": {
+          "content_hash": "828019fe2beae27fc845089e61248f7d5bfc60b2720b3a238b9030f7f1a4ad7b"
+        },
+        "e2e/tests/sdk-python/wake.e2e.ts": {
+          "content_hash": "803f5539b41bbda63baa73b95a707336e555ac0d32a6ed85adbd4cd8f51665da"
+        }
+      }
+    },
+    "invariant.portable": {
+      "verifier_files": {
+        "e2e/tests/conformance/boundaries.e2e.ts": {
+          "content_hash": "91194809ec7c1a360a05842202e5d941e1fd1b82d3bb430910fec1f099365ce9"
+        },
+        "e2e/tests/engine/generative-families.e2e.ts": {
+          "content_hash": "4e517db7764cb6d511f5493e3298fff8639270f10767cd53f7d3b4d9d49c9ee0"
+        },
+        "e2e/tests/engine/value-profile.e2e.ts": {
+          "content_hash": "2f1fd780b8fbd772e551a193f75cdab0f1cec7044e58b59a92f923d8c28c0cd1"
+        }
+      }
+    },
+    "invariant.publication": {
+      "verifier_files": {
+        "e2e/tests/metrics/fold.e2e.ts": {
+          "content_hash": "f6057ab239a482bffd22a5ea9bd66d7060ea51b861189d04f1bb2fe4aab31b95"
+        },
+        "e2e/tests/metrics/scrape.e2e.ts": {
+          "content_hash": "89e7a620b8026f7720a85c08c5d74872a4c912431d4d715b57087d785eb423b4"
+        },
+        "e2e/tests/metrics/tick.e2e.ts": {
+          "content_hash": "9c6c45078e90a1b46744d99981ff61d00176c0fc0204093de12f3572906b619a"
+        },
+        "specs/MetricRounds.tla": {
+          "content_hash": "ae351c46bc172db84c25422c0defdb230dc76ee4e8b00403aac1d1de5b5808f2"
+        }
+      }
+    },
+    "invariant.rate_spend": {
+      "verifier_files": {
+        "e2e/tests/flow/rates-bucket.e2e.ts": {
+          "content_hash": "ee84ecf73c9a01caf5a9dedfce839a8619dc0fad959ca109ed5c5c46e9379ea7"
+        },
+        "e2e/tests/flow/rates-model.e2e.ts": {
+          "content_hash": "1e99b920496f054242fade1581c0c10130c9f73eaa400a6ad4af4f9c00217b8c"
+        },
+        "e2e/tests/flow/rates.e2e.ts": {
+          "content_hash": "ce15f40d155d26e5794b2609f5b0dfab7f4b9af6952079a0b4fb79fc8b52aa29"
+        },
+        "specs/FlowRates.tla": {
+          "content_hash": "4bfe396842c8f53ab84a4d0433b54f1250e74abb5e2620d2562964bc94a06479"
+        }
+      }
+    },
+    "invariant.retention_fence": {
+      "verifier_files": {
+        "e2e/tests/layout/cursor.e2e.ts": {
+          "content_hash": "1146679a56b3cfa970ef416107fa2cc354bb601af151274774e415bc8fb0c490"
+        },
+        "e2e/tests/maintenance/retention-change.e2e.ts": {
+          "content_hash": "a8b6b4f72a0bed83cc012811b417bf71f0bedbdb5b4d478f61a3708f41c21740"
+        },
+        "e2e/tests/maintenance/retention-locked.e2e.ts": {
+          "content_hash": "6d35f2e0986c20a29950532668148f313d8e374e34f56e9d3cd8a10acded9c0b"
+        },
+        "specs/RetentionFence.tla": {
+          "content_hash": "c80b491463cd0937714c9117a370a6ecf083c5b1260ffc7c635af5d5781e3cec"
+        },
+        "specs/RetireCursor.tla": {
+          "content_hash": "1abb9ab402e0db389c67241dc68faa946f801461b24cca367723cebc33a46faa"
+        }
+      }
+    },
+    "invariant.safe_output": {
+      "verifier_files": {
+        "e2e/tests/cli/errors.e2e.ts": {
+          "content_hash": "ecf133f663ab3e25b83a9e9ae9497b035a9da9b58d8b04fad39ef041c244e514"
+        },
+        "e2e/tests/cli/pgpass.e2e.ts": {
+          "content_hash": "ff7e77e5f968da579c5436fe6ee29122b7db033d23d445fb1b9cf30721513ff9"
+        },
+        "e2e/tests/cli/secrets.e2e.ts": {
+          "content_hash": "280abbb0aaddb371cc6b12c466b3e487e438c68a0fb7bd4c5370e89d2899c761"
+        },
+        "e2e/tests/cli/values.e2e.ts": {
+          "content_hash": "ca6290f855140a0cf815d039a77d6f24f1c7ac8bbdd2264ddb4a76b4a936d7ca"
+        }
+      }
+    },
+    "invariant.session_contract": {
+      "verifier_files": {
+        "e2e/tests/sdk-python/connections.e2e.ts": {
+          "content_hash": "a9b8ae87a6e7be97cc986bb4ca55b0b269b409f506028846c08bc64f7ed1584b"
+        },
+        "e2e/tests/sdk-python/hello.e2e.ts": {
+          "content_hash": "09cfafaeb51ff73020029df6f691db2460216a2cfefb298434a603b3c8e5f935"
+        },
+        "e2e/tests/sdk-python/isolation.e2e.ts": {
+          "content_hash": "a192deee8dbeb398003af48e2dadff426e5e8478e9a2308649055df7725a3083"
+        },
+        "e2e/tests/sdk-python/producer-pool.e2e.ts": {
+          "content_hash": "10a36a6f80045e4b75e5e3222b742aab841ad3535c07d949c2f0d8f7775dfb8e"
+        },
+        "e2e/tests/sdk-python/session-settings.e2e.ts": {
+          "content_hash": "7bdd7e4c9cf49a6082d82a150dfc365aa5775eff8f3825968d82bcaa37beac9d"
+        }
+      }
+    },
+    "invariant.slot_conservation": {
+      "verifier_files": {
+        "e2e/tests/flow/changes.e2e.ts": {
+          "content_hash": "e655898feb6ac4ba2c04fcfc37128740e1f0a145aead1d813960f8e1c8a65839"
+        },
+        "e2e/tests/flow/crashes.e2e.ts": {
+          "content_hash": "13aa3f3b7ab9456d3036d3ad84691218530f76ead0a83358bdba30adb29b2c77"
+        },
+        "e2e/tests/flow/snapshots.e2e.ts": {
+          "content_hash": "762699c79afd250f71281c88f3f5d7b1f431df298054da063719e929590af3e6"
+        },
+        "specs/FlowSlots.tla": {
+          "content_hash": "ad0fd9527a953f935a8666c252c73704f7c4bee796b8d2e1f5afd8d14a04d57a"
+        }
+      }
+    },
+    "invariant.slot_generation": {
+      "verifier_files": {
+        "e2e/tests/sdk-typescript/drain.e2e.ts": {
+          "content_hash": "b7597e3303bdf659a1c228a576c80c2d8b88586419a96e856cfd96e41e990f9c"
+        },
+        "e2e/tests/sdk-typescript/fencing.e2e.ts": {
+          "content_hash": "c0813606a5ad8dc94787713d13dd0fa0cabf6852fc89efacbca4b028112542df"
+        },
+        "e2e/tests/sdk-typescript/stuck.e2e.ts": {
+          "content_hash": "90a2a4289d688b4059702132c43f6687edeb4a6e502e26964e0f5d7c74fa8585"
+        }
+      }
+    },
+    "invariant.snapshots": {
+      "verifier_files": {
+        "e2e/tests/engine/snapshots-all.e2e.ts": {
+          "content_hash": "490c552e700084d252f8bb6a088258302220cbc18f7d392616bcab6b973af693"
+        },
+        "e2e/tests/engine/snapshots.e2e.ts": {
+          "content_hash": "0e32ef9954476eba433ca85342d0f840bf2c1136581c25f0d6510373aae60f52"
+        }
+      }
+    },
+    "invariant.step_commit": {
+      "verifier_files": {
+        "e2e/tests/migrations/loop.e2e.ts": {
+          "content_hash": "c10dcac7937138b320f7dc0e1af829d14425eb16e0eeb197cc7c52e55e50a185"
+        },
+        "e2e/tests/migrations/online.e2e.ts": {
+          "content_hash": "04686e94200db1a8c9b945ac6ef7c5dce5d56acf360c2fd519e882a276c955ce"
+        },
+        "e2e/tests/migrations/recovery.e2e.ts": {
+          "content_hash": "377495310fa6a66d7d95e4c5e8ae63f84d81d89764ab5aa9a9bdd04501325f82"
+        },
+        "e2e/tests/migrations/txcontrol.e2e.ts": {
+          "content_hash": "e0f85930d5ca70c4b6d60bcf31047e366e5473827188465de6acfd9a40fa8869"
+        },
+        "specs/MigrationLoop.tla": {
+          "content_hash": "6361d680a43b3b5648c24c0409ade5b5c5f3672de00b7e17e6f7bd8bbcfa7f73"
+        }
+      }
+    },
+    "invariant.telemetry_privacy": {
+      "verifier_files": {
+        "e2e/tests/metrics/scrape.e2e.ts": {
+          "content_hash": "89e7a620b8026f7720a85c08c5d74872a4c912431d4d715b57087d785eb423b4"
+        },
+        "e2e/tests/sdk-python/logs.e2e.ts": {
+          "content_hash": "cb0b334be02e0c15cd1ba35a846ef021033eb89fc12d9d2363c40ad5b93d0f9c"
+        },
+        "e2e/tests/sdk-python/otel.e2e.ts": {
+          "content_hash": "99d0c2e6c554d0154e825f367c74c9ecd1ff0f12e39d3c4e5f4e44bab63798cf"
+        },
+        "e2e/tests/security/canary.e2e.ts": {
+          "content_hash": "70ffac4d47d430ff66572296996c2a1dbd203a1255052ebaa15cfd8952f6eb68"
+        }
+      }
+    },
+    "invariant.wait_once": {
+      "verifier_files": {
+        "e2e/tests/waits/interleavings.e2e.ts": {
+          "content_hash": "37c4a38c757fe08f15d387bdf295cfbd5257f06bb1db2e3e7abd8e60682c70ce"
+        },
+        "e2e/tests/waits/isolation.e2e.ts": {
+          "content_hash": "6f78ad67c8f11d4b6c4c12990c05b0c1da41bc35deda5906dbceb032b17e804f"
+        },
+        "e2e/tests/waits/races.e2e.ts": {
+          "content_hash": "7db5928e050e0381ee7ac7411f886d45668c38a8cd6089051ecdb917c14debf1"
+        },
+        "e2e/tests/waits/timeout-clock.e2e.ts": {
+          "content_hash": "923f34e7738e521362d10fd16d27c331bff9bdc0837a699be670318511379352"
+        },
+        "specs/WaitMailbox.tla": {
+          "content_hash": "0d54fbd039ed5dfcf4334d0bc03ecdc6c18b1bcb9edee516639662db5635d1f0"
+        }
+      }
+    },
+    "invariant.whole_task": {
+      "verifier_files": {
+        "e2e/tests/cli/export.e2e.ts": {
+          "content_hash": "1f80512af41a715f137b12bf979a31dd3e4645adaf4976efe070f6417ee8d786"
+        },
+        "e2e/tests/versioning/export.e2e.ts": {
+          "content_hash": "9894b3f40cf99b6aeac1e073d8e68d71c7fafd264ad03d671ee43f489ba9d913"
+        },
+        "e2e/tests/versioning/replay-ci.e2e.ts": {
+          "content_hash": "f2e306f31a6e592b828d9acbbd222fcb06a6e4ac4c7985edc29b1c3e37742d6b"
+        }
+      }
+    },
+    "measure.fresh_span": {
+      "verifier_files": {
+        "e2e/tests/metrics/scrape.e2e.ts": {
+          "content_hash": "89e7a620b8026f7720a85c08c5d74872a4c912431d4d715b57087d785eb423b4"
+        }
+      }
+    },
+    "measure.frontier_candidates": {
+      "verifier_files": {
+        "e2e/tests/flow/flow-windows.e2e.ts": {
+          "content_hash": "9a2b61ed298fc2f36ae7f84161ace7d15d6cc930df12cb42a5604e6bfc964fee"
+        },
+        "e2e/tests/flow/live-frontier.e2e.ts": {
+          "content_hash": "7c00dfe2d4db65077411a37162a305ae30cf602621546a6be5ea3559362ff489"
+        }
+      }
+    },
+    "measure.missed_heads": {
+      "verifier_files": {
+        "e2e/tests/claims/locked.e2e.ts": {
+          "content_hash": "834c44099a1351909740a3b1e89cb0f190ddc9fff6e9ba4e169fe51cc94ccf29"
+        },
+        "e2e/tests/flow/giveup.e2e.ts": {
+          "content_hash": "d0439c5dd7ea6f097e7fbdce704cf3bcec976761314e3667103fd2a355f30fdd"
+        }
+      }
+    },
+    "measure.move_rows": {
+      "verifier_files": {
+        "e2e/tests/layout/history-cost.e2e.ts": {
+          "content_hash": "8473af60173a8fa15e3517d962c65d231eea21d7756640a0d0a512a4e374d4dd"
+        },
+        "e2e/tests/layout/history-job.e2e.ts": {
+          "content_hash": "d82dfcb84aacb37b34e4fe5dde67860210f90bf4d710b518f83d41fd10d6e570"
+        }
+      }
+    },
+    "measure.occurrences": {
+      "verifier_files": {
+        "e2e/tests/schedules/cap.e2e.ts": {
+          "content_hash": "18ecc0b38d38c5e3c0e7d040ec62f351e476688acc56824b69d37584c63bed6a"
+        }
+      }
+    },
+    "measure.tick_scopes": {
+      "verifier_files": {
+        "e2e/tests/maintenance/batches.e2e.ts": {
+          "content_hash": "b8a65377a69f560760fa31f7ddb8c3fc565d93c4542780c9aaa584fc91576d89"
+        },
+        "e2e/tests/maintenance/bisection.e2e.ts": {
+          "content_hash": "a3d53748c413799b5a0d531d69ae8c32c2151cbe4668ea495156624f23afd2ef"
+        }
+      }
+    },
+    "interface.bundle": {
+      "verifier_files": {
+        "e2e/tests/migrations/bundle.e2e.ts": {
+          "content_hash": "85b97158bdbd48e23450f7a07913d51f69d5a813f554d7ae8b677f9ae4d53d47"
+        },
+        "e2e/tests/migrations/replace.e2e.ts": {
+          "content_hash": "98e6edab529ea72c8880d78363229fdbdba3403ae6ba46a5f62b3f863d3c4f2a"
+        },
+        "e2e/tests/migrations/version.e2e.ts": {
+          "content_hash": "be40535640ea43d3fd15ed9bcaa2e361b203c3bb1737803463a13ea6c4a282c6"
+        }
+      }
+    },
+    "interface.command_line": {
+      "signatures": {
+        "cli::src::args::resolve": {
+          "file": "cli/src/args.ts",
+          "signature_hash": "3b144560daab786c0551cf97863d75fa2c09110f8d04876a1af1c7c6b172520e"
+        },
+        "cli::src::args::tokenize": {
+          "file": "cli/src/args.ts",
+          "signature_hash": "dc93c471dff85cc78c58e85d2439cca2e937df4ca581d139acb99d5b8ecfc612"
+        },
+        "cli::src::errors::EXIT": {
+          "file": "cli/src/errors.ts",
+          "signature_hash": "ad8c4f335db476fa370cd7fc4bbcfb699ea3fffabd5c35345b4f0321c25c22ae"
+        },
+        "cli::src::errors::toCliError": {
+          "file": "cli/src/errors.ts",
+          "signature_hash": "73aafe5c2bb58793d6ae0d986e4e188578ca4ea4cc46887d0b30ec7c70711df8"
+        },
+        "cli::src::main::COMMANDS": {
+          "file": "cli/src/main.ts",
+          "signature_hash": "b9df8da98107ebceabfb213b563110abef5d0e6b816df9443ea9edf9f00a46be"
+        },
+        "cli::src::main::fail": {
+          "file": "cli/src/main.ts",
+          "signature_hash": "314c7383e0f8fdd8791d754d84d4c6822c275839fc7f92f481b73aab04af0cf5"
+        },
+        "cli::src::main::interrupt": {
+          "file": "cli/src/main.ts",
+          "signature_hash": "94d2c409afa10efca9e6f866e28d0b4fa613056cbf1c55198d5a559e16981ef1"
+        },
+        "cli::src::main::main": {
+          "file": "cli/src/main.ts",
+          "signature_hash": "abe0449655dafa42ab947605681099aa74d7183eb9d24cac664aafeb7ad64c0e"
+        }
+      },
+      "verifier_files": {
+        "e2e/tests/cli/commands.e2e.ts": {
+          "content_hash": "6fb1009af4f44bce8093bc0ad4ccb6e992beff0650b9715c1a941eb601faf8f7"
+        },
+        "e2e/tests/cli/errors.e2e.ts": {
+          "content_hash": "ecf133f663ab3e25b83a9e9ae9497b035a9da9b58d8b04fad39ef041c244e514"
+        },
+        "e2e/tests/cli/packages.e2e.ts": {
+          "content_hash": "041a1d579f34d6eac2b42902226bdfcb9e0375b33a8f9e0942be87ea97d9ff02"
+        },
+        "e2e/tests/stable/inventory.e2e.ts": {
+          "content_hash": "b237d6162547c1d37ade819e37b7a6dfcf7fd1dbc5033c95522ec14d8cad0d19"
+        }
+      }
+    },
+    "interface.encryption": {
+      "signatures": {
+        "sdk::python::src::ripresa::_encryption::Codec::open": {
+          "file": "sdk/python/src/ripresa/_encryption.py",
+          "signature_hash": "86cc58d03381e634a373055389c88727290bc3e8e4cef34b37fbbb02f8b96251"
+        },
+        "sdk::python::src::ripresa::_encryption::Codec::seal": {
+          "file": "sdk/python/src/ripresa/_encryption.py",
+          "signature_hash": "0788a97857c1abc40a428f9b75e0068bf1837e9c9d542a2d1df77d4ba4e3da3a"
+        },
+        "sdk::python::src::ripresa::_encryption::escaped": {
+          "file": "sdk/python/src/ripresa/_encryption.py",
+          "signature_hash": "c9d2b0627acc7c5e2377445a0dd8e3a65be6d1c2ebc34b06647fe61980735b46"
+        },
+        "sdk::python::src::ripresa::_encryption::unwrapped": {
+          "file": "sdk/python/src/ripresa/_encryption.py",
+          "signature_hash": "b617fe023a394f013cc5e68cebc7af180fef418d3a8664c113faf20cd235e566"
+        },
+        "sdk::python::src::ripresa::encryption::AesGcmSiv::decrypt": {
+          "file": "sdk/python/src/ripresa/encryption.py",
+          "signature_hash": "77b0c933154833ea6f1bf552eae9bbd52f1bc0b9db579213254678f87efe7513"
+        },
+        "sdk::python::src::ripresa::encryption::AesGcmSiv::encrypt": {
+          "file": "sdk/python/src/ripresa/encryption.py",
+          "signature_hash": "7aae4a2fcfdc3dcbe5eeaae1fdd3d1d503156d6c9a96f05793cae92d5301d8dd"
+        },
+        "sdk::python::src::ripresa::encryption::_bound": {
+          "file": "sdk/python/src/ripresa/encryption.py",
+          "signature_hash": "2d7b9507b8a76f14966cc76aabdb59a030369ebd5a970dc25eba73e2d7b85782"
+        }
+      },
+      "verifier_files": {
+        "conformance/vectors/codec-envelopes.json": {
+          "content_hash": "75cf1462b558fa62f465f7f56c4d77068da345e6017a8d7a4c0333a49a9ba3fb"
+        },
+        "e2e/tests/sdk-python/codec-envelopes.e2e.ts": {
+          "content_hash": "1083da9dd6fe67d1cf3f8cbad47effec6ef044757aa2e635af3dc2bfe588726a"
+        },
+        "e2e/tests/sdk-python/encryption.e2e.ts": {
+          "content_hash": "69ffa424c3e6292d82c40c771ce344a3031902e63d09f729ac7eca3502ce2213"
+        }
+      }
+    },
+    "interface.history_export": {
+      "verifier_files": {
+        "e2e/tests/sdk-python/replay-offline.e2e.ts": {
+          "content_hash": "c2319c6a35103ced1a6011a614ea808c08eb319957ff1b592a341272cd417459"
+        },
+        "e2e/tests/versioning/export.e2e.ts": {
+          "content_hash": "9894b3f40cf99b6aeac1e073d8e68d71c7fafd264ad03d671ee43f489ba9d913"
+        }
+      }
+    },
+    "interface.json_values": {
+      "verifier_files": {
+        "e2e/tests/conformance/boundaries.e2e.ts": {
+          "content_hash": "91194809ec7c1a360a05842202e5d941e1fd1b82d3bb430910fec1f099365ce9"
+        },
+        "e2e/tests/engine/value-profile.e2e.ts": {
+          "content_hash": "2f1fd780b8fbd772e551a193f75cdab0f1cec7044e58b59a92f923d8c28c0cd1"
+        },
+        "e2e/tests/sdk-python/boundary.e2e.ts": {
+          "content_hash": "e410727078f8b872c72c47b8fea90d0ec208cffd9fcb3de8140d657e4bf89900"
+        }
+      }
+    },
+    "interface.node_admin": {
+      "signatures": {
+        "sdk::typescript::src::conn::clientConfig": {
+          "file": "sdk/typescript/src/conn.ts",
+          "signature_hash": "cb9c00462aef28aa79b01ef5abd8985fc026cec6b8b3045be6c276ecfc74e913"
+        },
+        "sdk::typescript::src::dberrors::mapDbError": {
+          "file": "sdk/typescript/src/dberrors.ts",
+          "signature_hash": "9b057bf8eb69d911a60ba5b342a73c233f7bf881379b3086184c330eeb47b7c4"
+        },
+        "sdk::typescript::src::dberrors::sqlstate": {
+          "file": "sdk/typescript/src/dberrors.ts",
+          "signature_hash": "aa8421393a4708a0d8915050a193cddb0bd75feca326000cacdbe09f5102f965"
+        }
+      },
+      "verifier_files": {
+        "e2e/tests/cli/commands.e2e.ts": {
+          "content_hash": "6fb1009af4f44bce8093bc0ad4ccb6e992beff0650b9715c1a941eb601faf8f7"
+        },
+        "e2e/tests/cli/packages.e2e.ts": {
+          "content_hash": "041a1d579f34d6eac2b42902226bdfcb9e0375b33a8f9e0942be87ea97d9ff02"
+        },
+        "e2e/tests/sdk-typescript/producer.e2e.ts": {
+          "content_hash": "1600c545ef4e5d4320482b6ddaeaac2e62458c6bee4054941dfc187741fccfaf"
+        }
+      }
+    },
+    "interface.observability": {
+      "signatures": {
+        "sdk::python::src::ripresa::_otel::Correlate": {
+          "file": "sdk/python/src/ripresa/_otel.py",
+          "signature_hash": "121d0d74909e9ab595829c65b36027397720bf3cf33ab7d9031dc2cc460d9647"
+        },
+        "sdk::python::src::ripresa::_otel::Telemetry": {
+          "file": "sdk/python/src/ripresa/_otel.py",
+          "signature_hash": "b4636141cbeaa7af50a9515e122c959e1df880d36d99f480a78a14943fb08a65"
+        }
+      },
+      "verifier_files": {
+        "e2e/tests/metrics/explain.e2e.ts": {
+          "content_hash": "dcc1c11dc91d49751efe6d952a52c80374826c50ab22ddf6abdc519909de223d"
+        },
+        "e2e/tests/metrics/scrape.e2e.ts": {
+          "content_hash": "89e7a620b8026f7720a85c08c5d74872a4c912431d4d715b57087d785eb423b4"
+        },
+        "e2e/tests/sdk-python/logs.e2e.ts": {
+          "content_hash": "cb0b334be02e0c15cd1ba35a846ef021033eb89fc12d9d2363c40ad5b93d0f9c"
+        },
+        "e2e/tests/sdk-python/otel.e2e.ts": {
+          "content_hash": "99d0c2e6c554d0154e825f367c74c9ecd1ff0f12e39d3c4e5f4e44bab63798cf"
+        },
+        "e2e/tests/stable/inventory.e2e.ts": {
+          "content_hash": "b237d6162547c1d37ade819e37b7a6dfcf7fd1dbc5033c95522ec14d8cad0d19"
+        }
+      }
+    },
+    "interface.protocol": {
+      "verifier_files": {
+        "e2e/tests/engine/generative-families.e2e.ts": {
+          "content_hash": "4e517db7764cb6d511f5493e3298fff8639270f10767cd53f7d3b4d9d49c9ee0"
+        },
+        "e2e/tests/stable/inventory.e2e.ts": {
+          "content_hash": "b237d6162547c1d37ade819e37b7a6dfcf7fd1dbc5033c95522ec14d8cad0d19"
+        }
+      }
+    },
+    "interface.python_api": {
+      "signatures": {
+        "sdk::python::src::ripresa::_app::App": {
+          "file": "sdk/python/src/ripresa/_app.py",
+          "signature_hash": "9f7498c2cb2d65ac0c94d7d2167a0a25b5156add87b5c4e1d953e3d8c3d3d15f"
+        },
+        "sdk::python::src::ripresa::_app::SyncApp": {
+          "file": "sdk/python/src/ripresa/_app.py",
+          "signature_hash": "3ac723de785621fd0c1374c4516f8ce0da0ee5ff3d9e0bfd0f21b175ad877ed2"
+        },
+        "sdk::python::src::ripresa::_context::Context": {
+          "file": "sdk/python/src/ripresa/_context.py",
+          "signature_hash": "690c3bf1ee9d3af8a59c2233e3070bf2ea1d993e4d088dae5a14319d901aabcc"
+        },
+        "sdk::python::src::ripresa::_context::SyncContext": {
+          "file": "sdk/python/src/ripresa/_context.py",
+          "signature_hash": "4bc4042cfd839eb838bc945c62e841083735bbcaf515173f611769ba2eeec1c3"
+        },
+        "sdk::python::src::ripresa::_worker::Worker": {
+          "file": "sdk/python/src/ripresa/_worker.py",
+          "signature_hash": "feca38db048f2d77baca08ef23ef3581e165c2ff9db6feca2c67b53a0a93f8a9"
+        }
+      },
+      "verifier_files": {
+        "e2e/tests/conformance/apis.e2e.ts": {
+          "content_hash": "961077ce731b1de3ae89550acfc4a7451be776e88f03b42b5fceb41e647b80e2"
+        },
+        "e2e/tests/sdk-python/python-versions.e2e.ts": {
+          "content_hash": "a03b8adb2cc76aaa607424b8ab56464e68b562ddb702ef68916a39ac932318e2"
+        },
+        "e2e/tests/sdk-python/typing.e2e.ts": {
+          "content_hash": "f7c3390a42dbbca0cf3b7939528aee2754cbce9beb478ea97aec46567362b988"
+        },
+        "e2e/tests/stable/inventory.e2e.ts": {
+          "content_hash": "b237d6162547c1d37ade819e37b7a6dfcf7fd1dbc5033c95522ec14d8cad0d19"
+        }
+      }
+    },
+    "interface.wake_hints": {
+      "verifier_files": {
+        "e2e/tests/notify/results.e2e.ts": {
+          "content_hash": "2c6a74f7cd4600586dabf69ae1a6cf6e8450b7832ac03c094e80b2a854bfc9dd"
+        },
+        "e2e/tests/notify/shards.e2e.ts": {
+          "content_hash": "e9cda552b97de537d55f7595017a62a33ca685f9c2f38e2116ec8b1101b85205"
+        },
+        "e2e/tests/notify/wakeups.e2e.ts": {
+          "content_hash": "1d6e1b02a07ac598080ec72de77fa5b245f64126f9cc813ba2677db81c5e4ac4"
+        }
+      }
+    },
+    "state.python::authority": {
+      "signatures": {
+        "sdk::python::src::ripresa::_lease::Keeper": {
+          "file": "sdk/python/src/ripresa/_lease.py",
+          "signature_hash": "2ce73e51e57aceb35aa94368e6349a55c98d3d3dd617b48bf46f93e4ff0cd739"
+        },
+        "sdk::python::src::ripresa::_lease::Lease": {
+          "file": "sdk/python/src/ripresa/_lease.py",
+          "signature_hash": "e570370dcedccdf14ae2a49152a979d922bb42973e47ae0181bf399cffbc5cd1"
+        },
+        "sdk::python::src::ripresa::_work::CountingExecutor": {
+          "file": "sdk/python/src/ripresa/_work.py",
+          "signature_hash": "b9aed5aacdcfee04f2431393fff69cb0947480b8cf281d8c8f51b9f79b43c0ee"
+        },
+        "sdk::python::src::ripresa::_work::task_factory": {
+          "file": "sdk/python/src/ripresa/_work.py",
+          "signature_hash": "cfdf8eb6b02a88dd0ff9be104098ed7e6072beb1fb20b7ec10f3d4854fefb194"
+        }
+      }
+    },
+    "state.python::cursor": {
+      "signatures": {
+        "sdk::python::src::ripresa::_run::Run": {
+          "file": "sdk/python/src/ripresa/_run.py",
+          "signature_hash": "11584a932190cafaef9aad003650da2779d1f8b47756c08b2d308a9b602024e3"
+        },
+        "sdk::python::src::ripresa::_run::Run::load": {
+          "file": "sdk/python/src/ripresa/_run.py",
+          "signature_hash": "2c03a57d79662b7b75ee543658ab87b78b63fe51bb726da8a9a02794ed1f78cc"
+        },
+        "sdk::python::src::ripresa::_run::Run::lookup": {
+          "file": "sdk/python/src/ripresa/_run.py",
+          "signature_hash": "6915dc83f5e18f7b38475610914357239a5c74cd4ebc0e4de676afaf66bee2a3"
+        },
+        "sdk::python::src::ripresa::_run::Run::outline": {
+          "file": "sdk/python/src/ripresa/_run.py",
+          "signature_hash": "30fc28073980ab2361f092f4ac2354481f6bd3b51b18889f924544334bf8713f"
+        }
+      }
+    },
+    "state.typescript::slots": {
+      "signatures": {
+        "sdk::typescript::src::lease-shared::genOf": {
+          "file": "sdk/typescript/src/lease-shared.ts",
+          "signature_hash": "45917364c6c72bbe67ef204bc551de7cf50a46b2f7c04547756a7eef2bb60f9e"
+        },
+        "sdk::typescript::src::lease-shared::markRenewed": {
+          "file": "sdk/typescript/src/lease-shared.ts",
+          "signature_hash": "d7d6c203967a140e27b7e562cf17a6e2481bd3c655ef7b3b2fc07c0e8e857b5d"
+        },
+        "sdk::typescript::src::lease-shared::sharedLeases": {
+          "file": "sdk/typescript/src/lease-shared.ts",
+          "signature_hash": "b022ead0027e4bf66d14e74b9a6c2d41592a020e2c1f1d397a8f264ae0ec6974"
+        },
+        "sdk::typescript::src::lease-shared::transition": {
+          "file": "sdk/typescript/src/lease-shared.ts",
+          "signature_hash": "8a92324b8868cffb2645ba7ee603bb90d6e6de734e9ffe2695b906ffbb5c53d2"
+        },
+        "sdk::typescript::src::lease::Lease": {
+          "file": "sdk/typescript/src/lease.ts",
+          "signature_hash": "e570370dcedccdf14ae2a49152a979d922bb42973e47ae0181bf399cffbc5cd1"
+        },
+        "sdk::typescript::src::lease::Leases": {
+          "file": "sdk/typescript/src/lease.ts",
+          "signature_hash": "42bbb2f1077256054692b6d55cde44f9cbaac1dd9f10f69fac4e0c20d3b556c8"
+        }
+      }
+    },
+    "operation.access::audit_change": {
+      "verifier_files": {
+        "e2e/tests/engine/audit-order.e2e.ts": {
+          "content_hash": "dda60ab441c2d79024b95874409775b2fd560e25f765c01a115cd41547e3828a"
+        },
+        "e2e/tests/schedules/audit.e2e.ts": {
+          "content_hash": "ef5ddd46aa3c36e9d27909bab78ec103665f38d3bea1a259725662384f319f02"
+        },
+        "e2e/tests/security/queue-audit.e2e.ts": {
+          "content_hash": "c95e811191ad1335b6e8629e5c033cc1cffe6b24e7d13fb5fef582cf1e198f4e"
+        }
+      }
+    },
+    "operation.access::grants": {
+      "verifier_files": {
+        "e2e/tests/migrations/rolemap.e2e.ts": {
+          "content_hash": "c5a2d45094dd6be5b3c5ca5c4fd7a23a668c8966acf1aa49c725fd118a1262a1"
+        },
+        "e2e/tests/security/access.e2e.ts": {
+          "content_hash": "9ce6c43fcf49c408228448c0d991277fab508204474774675d10e8622734d25b"
+        },
+        "e2e/tests/security/check-sql.e2e.ts": {
+          "content_hash": "8d0e0534d85b90daed91ad993648f4adc9a78976b51154cda81623f465675b48"
+        },
+        "e2e/tests/security/grants.e2e.ts": {
+          "content_hash": "95d448d917a9b2f7c3e13bf2f65d4f27f9adab9594af838469f2afc62cd40e65"
+        }
+      }
+    },
+    "operation.access::inspect": {
+      "verifier_files": {
+        "e2e/tests/cli/doctor.e2e.ts": {
+          "content_hash": "f79c5569cdc97ce84768fcf4bb12e4ab63782b0919ae3dbb3e9c88ff371035be"
+        },
+        "e2e/tests/cli/filters.e2e.ts": {
+          "content_hash": "a042e64f775b3213aa3970015e0e87a1b588d6be6a83155e4fb017e7001777d0"
+        },
+        "e2e/tests/cli/find.e2e.ts": {
+          "content_hash": "40c300d8dd8c65ce1819d5e8c955180dff9638fab890671f2a2b2e1925325efb"
+        },
+        "e2e/tests/cli/pagination.e2e.ts": {
+          "content_hash": "69224e91a274922cc2e760f75a2c99217328833b4dc2756c0f2b58b11410b26b"
+        },
+        "e2e/tests/cli/plans.e2e.ts": {
+          "content_hash": "eb5ccca2173ed1619098a2241c9f97051ee86ddcc9c5eb8700ed849217adb692"
+        },
+        "e2e/tests/security/access.e2e.ts": {
+          "content_hash": "9ce6c43fcf49c408228448c0d991277fab508204474774675d10e8622734d25b"
+        }
+      }
+    },
+    "operation.admin::prepare": {
+      "signatures": {
+        "sdk::typescript::src::conn::clientConfig": {
+          "file": "sdk/typescript/src/conn.ts",
+          "signature_hash": "cb9c00462aef28aa79b01ef5abd8985fc026cec6b8b3045be6c276ecfc74e913"
+        },
+        "sdk::typescript::src::conn::producerLimits": {
+          "file": "sdk/typescript/src/conn.ts",
+          "signature_hash": "3b7900c9cd3819e2626e334786a342fbffb4f06d897852f9cce50f4972481deb"
+        },
+        "sdk::typescript::src::conn::workerLimits": {
+          "file": "sdk/typescript/src/conn.ts",
+          "signature_hash": "4635eb7b9e3e575ca9d94827dd0a670f09154c5daa6d7b20a55b941c15eacc08"
+        },
+        "sdk::typescript::src::dberrors::borrowed": {
+          "file": "sdk/typescript/src/dberrors.ts",
+          "signature_hash": "9adf8b9e9050140bd542cdca6ed787ed5bb2674a65a03a9434b0a8be179a030c"
+        },
+        "sdk::typescript::src::dberrors::mapDbError": {
+          "file": "sdk/typescript/src/dberrors.ts",
+          "signature_hash": "9b057bf8eb69d911a60ba5b342a73c233f7bf881379b3086184c330eeb47b7c4"
+        },
+        "sdk::typescript::src::dberrors::owned": {
+          "file": "sdk/typescript/src/dberrors.ts",
+          "signature_hash": "725389ce8148860ed6128c936a71c2fc5af4a66e0476c4fc4bb03efd45a92cc5"
+        },
+        "sdk::typescript::src::dberrors::sqlstate": {
+          "file": "sdk/typescript/src/dberrors.ts",
+          "signature_hash": "aa8421393a4708a0d8915050a193cddb0bd75feca326000cacdbe09f5102f965"
+        },
+        "sdk::typescript::src::profile::checkLease": {
+          "file": "sdk/typescript/src/profile.ts",
+          "signature_hash": "37b984a40470b5634bd8e5f7c951bfb43d86cb59594f7a0dceb6ec02be773f76"
+        },
+        "sdk::typescript::src::profile::checkName": {
+          "file": "sdk/typescript/src/profile.ts",
+          "signature_hash": "7068391fe3be14b2b3aadc3c5bc4df97f127028311c474ec8e71bca8ebd4973a"
+        },
+        "sdk::typescript::src::profile::checkTimestamp": {
+          "file": "sdk/typescript/src/profile.ts",
+          "signature_hash": "ca5ce83ac3cc483ed6f40466a92a677211b02da6c712b39d1a1882378b1e6b96"
+        },
+        "sdk::typescript::src::profile::encodeJson": {
+          "file": "sdk/typescript/src/profile.ts",
+          "signature_hash": "ee8519921f2c8a84a94506d5a24d9f7fc20f25ccc2a18a3a28674df2a3967d59"
+        },
+        "sdk::typescript::src::sql::PROTOCOL_RANGE": {
+          "file": "sdk/typescript/src/sql.ts",
+          "signature_hash": "16fe38f4848eaaab41c56970df2082955aa194eca9d7188b7171556dc6ddf244"
+        }
+      },
+      "verifier_files": {
+        "e2e/tests/cli/isolation.e2e.ts": {
+          "content_hash": "f80aca5061f265d5d75ebad4d50fb760d0c740789ef6602fcb8b1c35857a5b2d"
+        },
+        "e2e/tests/sdk-typescript/producer.e2e.ts": {
+          "content_hash": "1600c545ef4e5d4320482b6ddaeaac2e62458c6bee4054941dfc187741fccfaf"
+        },
+        "e2e/tests/sdk-typescript/retryability.e2e.ts": {
+          "content_hash": "6b0929f39ee4fff304b1d7b4b40fef379314a3d02b82e45621b166a03789aa9b"
+        }
+      }
+    },
+    "operation.admin::protocol": {
+      "signatures": {
+        "sdk::typescript::src::migrate::REQUIRED_FUNCTIONS": {
+          "file": "sdk/typescript/src/migrate.ts",
+          "signature_hash": "07a4915d2f77060eb327daf50e0ab9b399b2b06b0a63a4064ee3fc88e31a0132"
+        },
+        "sdk::typescript::src::migrate::checkProtocol": {
+          "file": "sdk/typescript/src/migrate.ts",
+          "signature_hash": "1b71098a1cf554031d5dfe745671ba0b58387d8007ce602a684917e0a73d1209"
+        },
+        "sdk::typescript::src::migrate::engineFiles": {
+          "file": "sdk/typescript/src/migrate.ts",
+          "signature_hash": "77b57fd58e6f9f90ad7502a21802962564187da0e1805b7fac0ceaf2a8a47a17"
+        },
+        "sdk::typescript::src::migrate::migrate": {
+          "file": "sdk/typescript/src/migrate.ts",
+          "signature_hash": "d0fa1921ae334134a50737911486b2ec7f4557438b20cc8b912f885e2f55e4b1"
+        },
+        "sdk::typescript::src::migrate::sourceHash": {
+          "file": "sdk/typescript/src/migrate.ts",
+          "signature_hash": "d7e96d8fd39088f9dc54b1f5cc0ccc48d66b7ffb1c614b2475644f69adc4d058"
+        }
+      },
+      "verifier_files": {
+        "e2e/tests/cli/migrate.e2e.ts": {
+          "content_hash": "0ca46d8ca15ab4b74121d67ca0f746782f845b6afef521159576f1cc613f971b"
+        },
+        "e2e/tests/sdk-typescript/worker.e2e.ts": {
+          "content_hash": "3487146954ceacb297f58c208e20d3c1fb21748f5e8833e10ef85aa4467299f9"
+        }
+      }
+    },
+    "operation.agents::append_log": {
+      "verifier_files": {
+        "e2e/tests/agents/log-plans.e2e.ts": {
+          "content_hash": "47f1dfbbbb301fa6a0a77c67c6c3ada753a0fd3e29b5a6c8a82fe9f3d48f480e"
+        },
+        "e2e/tests/agents/log.e2e.ts": {
+          "content_hash": "efca16930dc4acfccab4f72a1c13465f903464c9cef3f5c6e60d5a01ef0eecb1"
+        },
+        "e2e/tests/agents/names.e2e.ts": {
+          "content_hash": "25cbeadd82a034e582075b659048b23b26a844a073db3b4cfb15d9fd4c838b09"
+        }
+      }
+    },
+    "operation.agents::append_stream": {
+      "verifier_files": {
+        "e2e/tests/agents/streams-plans.e2e.ts": {
+          "content_hash": "16615a33007250b9a4c85d7f6fb13035c891268157580bc2edce38904718028b"
+        },
+        "e2e/tests/agents/streams.e2e.ts": {
+          "content_hash": "81d8c978c2f32dc57b7e9739ae976cdff1a0a144bbddb640bdf8bc6a6710728a"
+        }
+      }
+    },
+    "operation.agents::charge": {
+      "verifier_files": {
+        "e2e/tests/agents/budgets.e2e.ts": {
+          "content_hash": "89d3876772293b8aa6dd83e75478855d52e242a7f9e60e6ef5531aad944d35cb"
+        },
+        "specs/AgentBudget.tla": {
+          "content_hash": "2201904b4f6c45ad568887696e0ef026e6aecaf3896f4bef820ebf905bf428f4"
+        }
+      }
+    },
+    "operation.agents::decide": {
+      "verifier_files": {
+        "e2e/tests/waits/approvals.e2e.ts": {
+          "content_hash": "bb7bb0558a73ca531cbddda807d433907155151fd282d77793140893a6da44b2"
+        }
+      }
+    },
+    "operation.agents::follow": {
+      "verifier_files": {
+        "e2e/tests/agents/stream-watches.e2e.ts": {
+          "content_hash": "e3139240a130f6555eb86ad4aa7cbe4fb07fbee1285995539d06be85ab80c413"
+        },
+        "e2e/tests/agents/streams-plans.e2e.ts": {
+          "content_hash": "16615a33007250b9a4c85d7f6fb13035c891268157580bc2edce38904718028b"
+        }
+      }
+    },
+    "operation.agents::reserve": {
+      "verifier_files": {
+        "e2e/tests/agents/budgets.e2e.ts": {
+          "content_hash": "89d3876772293b8aa6dd83e75478855d52e242a7f9e60e6ef5531aad944d35cb"
+        },
+        "e2e/tests/agents/stale-snapshots.e2e.ts": {
+          "content_hash": "f4439c5d513d954b49212e14dae5d5fd6e0f3c2b783da5ebf7d6ad8010be2334"
+        }
+      }
+    },
+    "operation.agents::settle": {
+      "verifier_files": {
+        "e2e/tests/agents/budgets.e2e.ts": {
+          "content_hash": "89d3876772293b8aa6dd83e75478855d52e242a7f9e60e6ef5531aad944d35cb"
+        }
+      }
+    },
+    "operation.cli::administer": {
+      "signatures": {
+        "cli::src::commands::queues::queuesPause": {
+          "file": "cli/src/commands/queues.ts",
+          "signature_hash": "c6372e38c5f783aacf169c3d0cd41c73c923a6534dc7ac150be3fad029c3d343"
+        },
+        "cli::src::commands::queues::queuesResume": {
+          "file": "cli/src/commands/queues.ts",
+          "signature_hash": "ef00b3fbde93131793b9962e72019686b3446b2fdd240d918188a79bf45cc578"
+        },
+        "cli::src::commands::queues::queuesSet": {
+          "file": "cli/src/commands/queues.ts",
+          "signature_hash": "c428d93b3a4f8abeea22ff925657c8cbecab7cbddfdb350127a3887aa4d3e220"
+        },
+        "cli::src::commands::schedules::schedulesPause": {
+          "file": "cli/src/commands/schedules.ts",
+          "signature_hash": "fe278ece80fe0677cad863d437c74f8898a1014e2d569894acd0fc6ba9b2d63d"
+        },
+        "cli::src::commands::schedules::schedulesResume": {
+          "file": "cli/src/commands/schedules.ts",
+          "signature_hash": "6f2799bf0c66787ed3dedbd32b9edf6577a21e6a13ca014fc5ec72748834bcae"
+        },
+        "cli::src::commands::tasks::bulk": {
+          "file": "cli/src/commands/tasks.ts",
+          "signature_hash": "e5a994ab79c9fb564d3ab754902ddc480682525db587c7b80c79d739ab6679a5"
+        },
+        "cli::src::commands::tasks::tasksCancel": {
+          "file": "cli/src/commands/tasks.ts",
+          "signature_hash": "5a1e9e8b27a8c0907bcbe3e800c885698e912062e071c7eaff994cf611bd749b"
+        },
+        "cli::src::commands::tasks::tasksRerun": {
+          "file": "cli/src/commands/tasks.ts",
+          "signature_hash": "f19a7bcabb2a8813802e33020d9d0674bc8cfcdf2b2987ae372a5062acd67d53"
+        },
+        "cli::src::commands::tasks::tasksResume": {
+          "file": "cli/src/commands/tasks.ts",
+          "signature_hash": "4b3f77e2ca02f456b9791fc4638932475830d1b64bb86b41171fbcfcda311cb8"
+        },
+        "cli::src::commands::versions::versionsDrain": {
+          "file": "cli/src/commands/versions.ts",
+          "signature_hash": "af92339984ce7d03617a43bbdc84cde868a7a86118609e31b87bbbd11fdbfb3a"
+        },
+        "cli::src::commands::versions::versionsUndrain": {
+          "file": "cli/src/commands/versions.ts",
+          "signature_hash": "0450099e68b64bbb278cd02c157d7d970bf007b2a6b136ac7dfeab581514a3c0"
+        }
+      },
+      "verifier_files": {
+        "e2e/tests/cli/bulk.e2e.ts": {
+          "content_hash": "b2a6ea06d2b4de0fa8b381f129173051a4b752f7c8403028787eab0af81b64dd"
+        },
+        "e2e/tests/cli/deleting.e2e.ts": {
+          "content_hash": "346c764fda0b06b6e987b316797a07857c2198d03094558ba9ad22a98be6fd3e"
+        },
+        "e2e/tests/cli/queues.e2e.ts": {
+          "content_hash": "dd5c336add2a9e01a1b3258171f6476ef4ca0b4ad3532a0602bac776b11ca57c"
+        },
+        "e2e/tests/cli/rerun.e2e.ts": {
+          "content_hash": "92f9d5aae596dee8a67aedf1e746784643fe2c562de4dbc697bd20b3eb54f68f"
+        },
+        "e2e/tests/cli/versions.e2e.ts": {
+          "content_hash": "7be0d9d1573cd89fb1ed805b6e01c5301150d35f7c1c2b4d1c76d120b0304297"
+        }
+      }
+    },
+    "operation.cli::connect": {
+      "signatures": {
+        "cli::src::db::Db::hello": {
+          "file": "cli/src/db.ts",
+          "signature_hash": "4f3216746cf7aa7c9694cd427a49c2e5174666966818a022f153c09e45ed51cb"
+        },
+        "cli::src::db::Db::transaction": {
+          "file": "cli/src/db.ts",
+          "signature_hash": "424c9ef2c1be0c36b3970caa7d0f1a1eb9ed6f1d175b7868ddaab2c744bda337"
+        },
+        "cli::src::db::connect": {
+          "file": "cli/src/db.ts",
+          "signature_hash": "ad6c64d933aa0868942dbe682100e3c5f172edfd6ab272b837e354a2206087f7"
+        },
+        "cli::src::db::newClient": {
+          "file": "cli/src/db.ts",
+          "signature_hash": "5d3827713b7b81bed78b7ee6fdbd3e5096dc8684b85a8419e7632fb68a595629"
+        },
+        "cli::src::db::redact": {
+          "file": "cli/src/db.ts",
+          "signature_hash": "5422a8121023341da413a9d5c972a55448d559e9df53ab88c1d44cf603d2f0f6"
+        },
+        "cli::src::db::requireBinding": {
+          "file": "cli/src/db.ts",
+          "signature_hash": "1115fe16702bfda9ad36726b5d82f48021c46389f7fe2311a647e4cff030ec5e"
+        },
+        "cli::src::db::settingsFrom": {
+          "file": "cli/src/db.ts",
+          "signature_hash": "e98895e2bb587dcfe890f10f873f4cc57eb6792e7a8869424be5f03023eee558"
+        },
+        "cli::src::pgpass::passwordFromFile": {
+          "file": "cli/src/pgpass.ts",
+          "signature_hash": "c9c871b26c2df5fa78635f41b042dc50266ae6a1fd86133901e400519f731a6a"
+        },
+        "cli::src::tls::fallsBack": {
+          "file": "cli/src/tls.ts",
+          "signature_hash": "62eb07e57574ab46950e227cd1a4e2bd619ab212609fb9ec69ba9e654a4402ab"
+        },
+        "cli::src::tls::tlsError": {
+          "file": "cli/src/tls.ts",
+          "signature_hash": "db458a41353cf3570d20586d75a1120f00b375603ec769690db054af283aa743"
+        },
+        "cli::src::tls::tlsSettings": {
+          "file": "cli/src/tls.ts",
+          "signature_hash": "b712f6373670ea16ae193748d33e43c508cceccc6d624d49771a39e0c952b175"
+        }
+      },
+      "verifier_files": {
+        "e2e/tests/cli/channel-binding.e2e.ts": {
+          "content_hash": "b1e5673947a7a1a69bc7175539b830d4852e32175881f7d2dbf559278139b6e7"
+        },
+        "e2e/tests/cli/isolation.e2e.ts": {
+          "content_hash": "f80aca5061f265d5d75ebad4d50fb760d0c740789ef6602fcb8b1c35857a5b2d"
+        },
+        "e2e/tests/cli/pgpass.e2e.ts": {
+          "content_hash": "ff7e77e5f968da579c5436fe6ee29122b7db033d23d445fb1b9cf30721513ff9"
+        },
+        "e2e/tests/cli/query-utf8.e2e.ts": {
+          "content_hash": "0b9c14262f6c00b0edf8931e2bb48f0ac38712a536b1808c3bf1dbad76eade71"
+        },
+        "e2e/tests/cli/secrets.e2e.ts": {
+          "content_hash": "280abbb0aaddb371cc6b12c466b3e487e438c68a0fb7bd4c5370e89d2899c761"
+        },
+        "e2e/tests/cli/tls.e2e.ts": {
+          "content_hash": "7e9cd1e1276178fb4ac9ea60a6ad5b3d92db1658729af4bd58c36ef2f0d7c8a5"
+        }
+      }
+    },
+    "operation.cli::export": {
+      "signatures": {
+        "cli::src::commands::export::Held::add": {
+          "file": "cli/src/commands/export.ts",
+          "signature_hash": "25d07f16092c5f0694978d29a2a520a46688639aa3890c2e5c16f3b96b42426b"
+        },
+        "cli::src::commands::export::Held::drop": {
+          "file": "cli/src/commands/export.ts",
+          "signature_hash": "3f35e1f6acdf1cfd24fb1d963a03ee9d1096f24dbebc72650edbd85151c78070"
+        },
+        "cli::src::commands::export::Held::flush": {
+          "file": "cli/src/commands/export.ts",
+          "signature_hash": "151905298927196681bb6b46f2fd5e7a4c8af27b2eaaedcfa144004179c11449"
+        },
+        "cli::src::commands::export::exportCommand": {
+          "file": "cli/src/commands/export.ts",
+          "signature_hash": "2f20126c5e354af8664b32f333864cbcfcc06dfa72202bf6e0063cd00a6006ab"
+        },
+        "cli::src::commands::export::restartable": {
+          "file": "cli/src/commands/export.ts",
+          "signature_hash": "372546325ad9c3eef4a7a5b6151a8e822d04d3db3b975e0b936075f928c3cda7"
+        }
+      },
+      "verifier_files": {
+        "e2e/tests/cli/export.e2e.ts": {
+          "content_hash": "1f80512af41a715f137b12bf979a31dd3e4645adaf4976efe070f6417ee8d786"
+        },
+        "e2e/tests/versioning/scratch.e2e.ts": {
+          "content_hash": "c8f884f5c8d4c8491e11c9f43887dea516c320b9c2ec3ffb36c46ea0491302fc"
+        },
+        "e2e/tests/versioning/signal.e2e.ts": {
+          "content_hash": "907f47e204071ca61edc18a338c5f2b28cb6143809ee9397af0fac65092a545b"
+        }
+      }
+    },
+    "operation.cli::migrate": {
+      "signatures": {
+        "cli::src::commands::migrate::EngineMigrator::apply": {
+          "file": "cli/src/commands/migrate.ts",
+          "signature_hash": "14e2aff4841e1386ffe93e5ad4f733a3e69c5457c10efa7eeb3c2ad07328d021"
+        },
+        "cli::src::commands::migrate::EngineMigrator::plan": {
+          "file": "cli/src/commands/migrate.ts",
+          "signature_hash": "e7088d186f771b45c111ca97d355ec1b61254b2ee59dfda5d033c551159f5e09"
+        },
+        "cli::src::commands::migrate::install": {
+          "file": "cli/src/commands/migrate.ts",
+          "signature_hash": "6acec37374ecac3fdf8cc2c96e719092426eb32b1b7a9633fd25afc4eee965f3"
+        },
+        "cli::src::commands::migrate::setRole": {
+          "file": "cli/src/commands/migrate.ts",
+          "signature_hash": "b0885a0eb4b1976cb00347b883e6562fd618645066f9d7628439af83403fbfde"
+        },
+        "cli::src::engine-sql::engineBundle": {
+          "file": "cli/src/engine-sql.ts",
+          "signature_hash": "0eac63ac69175e4db859d2f94179daaf7819f6de8a57135cea9f534ba1231bf6"
+        },
+        "cli::src::engine-sql::engineSql": {
+          "file": "cli/src/engine-sql.ts",
+          "signature_hash": "6211f97b06191081aeb5479092beace10372fcc50b4e25220b417834f51f3d65"
+        },
+        "cli::src::migrate-loop::LockDeadline::call": {
+          "file": "cli/src/migrate-loop.ts",
+          "signature_hash": "7da8d4a05123adb70a0c3d96926a0294c8268628b9bc1a3c5c7e471526545fb5"
+        },
+        "cli::src::migrate-loop::callFailed": {
+          "file": "cli/src/migrate-loop.ts",
+          "signature_hash": "ab87be5491b9aedf05dc9c4f1492bbcbdd14e61fb89e139f2f958cdc8beb746f"
+        },
+        "cli::src::migrate-loop::endOwnSession": {
+          "file": "cli/src/migrate-loop.ts",
+          "signature_hash": "ce07b48f7991ef6d451e52dcdc5d60035dac33f6a70e56608c0b5758b5431aa0"
+        },
+        "cli::src::migrate-loop::refusal": {
+          "file": "cli/src/migrate-loop.ts",
+          "signature_hash": "ab0a5ad563ce142ec3a3e26c8805fbc5be9c64351d9d082bbed7f7d98ecb959e"
+        },
+        "cli::src::migrate-loop::runLoop": {
+          "file": "cli/src/migrate-loop.ts",
+          "signature_hash": "77e1bce4eda3a15ee130918b465c92013f20806c1b5657c89bd5add19f02feb4"
+        },
+        "cli::src::migrate-loop::runStep": {
+          "file": "cli/src/migrate-loop.ts",
+          "signature_hash": "61e7ad4271e829f2ec6a6b84119724ffde884ee608a8bce46bd35f74f7a32d17"
+        },
+        "cli::src::migrate-loop::takeLock": {
+          "file": "cli/src/migrate-loop.ts",
+          "signature_hash": "85ed2f6d0cfcfedaa7c252361049a1c879350a59048b08d24530ffde55c58699"
+        }
+      },
+      "verifier_files": {
+        "e2e/tests/cli/migrate-audit.e2e.ts": {
+          "content_hash": "072c77f3ce00fdfcef8792ba2fa9edc51555b4ad341ba1dd318f4e09ed62df71"
+        },
+        "e2e/tests/cli/migrate-deadline.e2e.ts": {
+          "content_hash": "01c20a70597b5bb7657c66295b73b4c9bb704889a81ca1b8b67b9cf180b5296e"
+        },
+        "e2e/tests/cli/migrate-online.e2e.ts": {
+          "content_hash": "7757798c3c8bbff181292d412ce25a5651bcad3c8ac0705b7410e2e9bb88b335"
+        },
+        "e2e/tests/cli/migrate-refusals.e2e.ts": {
+          "content_hash": "8f69054fb2fba43601e85ff9ece01880ca66fd3aaff6338b8c2e6b3fa2be15cf"
+        },
+        "e2e/tests/cli/migrate-retries.e2e.ts": {
+          "content_hash": "1fa466332487e1d14cb7f78f1b4a07aee42f1ea57748f1e79a52ddec89bb3910"
+        },
+        "e2e/tests/cli/migrate.e2e.ts": {
+          "content_hash": "0ca46d8ca15ab4b74121d67ca0f746782f845b6afef521159576f1cc613f971b"
+        }
+      }
+    },
+    "operation.cli::read": {
+      "signatures": {
+        "cli::src::commands::doctor-checks::checkEngine": {
+          "file": "cli/src/commands/doctor-checks.ts",
+          "signature_hash": "d209b2789c216f6970217c7bec38a8b1be1144d1d08891204528e59518e1f1f5"
+        },
+        "cli::src::commands::doctor-checks::checkPrivileges": {
+          "file": "cli/src/commands/doctor-checks.ts",
+          "signature_hash": "f220b0f4e34dbc31948aed5212105fc1312345512f07097e50d1d1c7163c1c88"
+        },
+        "cli::src::commands::doctor-checks::checkRetention": {
+          "file": "cli/src/commands/doctor-checks.ts",
+          "signature_hash": "cdbfd9f2e8969ce4826264a59cfa2f0418f6abdb9e1f6e98d5ba48b40444e463"
+        },
+        "cli::src::commands::doctor-checks::checkTick": {
+          "file": "cli/src/commands/doctor-checks.ts",
+          "signature_hash": "3ecba30fb2d5cbdb9c67bf366c0c03b752f6211b6135a60053150e9d86bd95df"
+        },
+        "cli::src::commands::doctor-checks::checkVersions": {
+          "file": "cli/src/commands/doctor-checks.ts",
+          "signature_hash": "e052db7e42f00a0ced9bce7c8932297033788dc1ace80167f10cb357af82fb0d"
+        },
+        "cli::src::commands::doctor-checks::gatherFacts": {
+          "file": "cli/src/commands/doctor-checks.ts",
+          "signature_hash": "370cb8723c3b582080f1bf2072b3bac79fdf40cc1d6374ab73c2a9800002f59e"
+        },
+        "cli::src::commands::doctor::doctor": {
+          "file": "cli/src/commands/doctor.ts",
+          "signature_hash": "e2d2b907204cc0dd408431345a3ccfcb1b56a0a691d0a372b2617508f278aad1"
+        },
+        "cli::src::commands::overview::queues": {
+          "file": "cli/src/commands/overview.ts",
+          "signature_hash": "f4acc673a26daeca57692c6143d589b44605c75ced9179aad010d6f332e4a025"
+        },
+        "cli::src::commands::overview::status": {
+          "file": "cli/src/commands/overview.ts",
+          "signature_hash": "e7d7edb151acab888d178b718acd088c195232c812ae866fb924f0bd166813a5"
+        },
+        "cli::src::commands::overview::workers": {
+          "file": "cli/src/commands/overview.ts",
+          "signature_hash": "9b4cc1a417760d1d68bf970ff1d82e4a295894a120ac7649141ecde61541824d"
+        },
+        "cli::src::commands::schedules::schedulesPreview": {
+          "file": "cli/src/commands/schedules.ts",
+          "signature_hash": "8ec54177176f551800414d53f1dc2d78e231d7fb96784e183b534079313b22d8"
+        },
+        "cli::src::commands::schedules::schedulesShow": {
+          "file": "cli/src/commands/schedules.ts",
+          "signature_hash": "5850b3b60f5e407941020d174a99bc439c6d94fedf737ecda8b2a2b7385fcf32"
+        },
+        "cli::src::commands::tasks::tasksFind": {
+          "file": "cli/src/commands/tasks.ts",
+          "signature_hash": "0471a65b27182b1795f3364667091f0052ed12a5eb2cf4d4250c4b371b951bd9"
+        },
+        "cli::src::commands::tasks::tasksList": {
+          "file": "cli/src/commands/tasks.ts",
+          "signature_hash": "6f26258cd1cbe03a7cd6f1999ea1b2deba71914d39f2d180f58843ccb225a04e"
+        },
+        "cli::src::commands::tasks::tasksShow": {
+          "file": "cli/src/commands/tasks.ts",
+          "signature_hash": "aec993c4c9101a8918a491d2969e491dc7b22d097c3fcc1a0b47450263960a28"
+        },
+        "cli::src::commands::versions::versionsStatus": {
+          "file": "cli/src/commands/versions.ts",
+          "signature_hash": "986f1c880a446ec9dc86abdb7b27bccd04400f6a5625d029a30eb9503765cefc"
+        },
+        "cli::src::output::bounded": {
+          "file": "cli/src/output.ts",
+          "signature_hash": "7ef41e895e002697704811269b1b2797191ff805e19efeaf07f7bce03a4f1d1d"
+        },
+        "cli::src::output::decodeCursor": {
+          "file": "cli/src/output.ts",
+          "signature_hash": "24278a39e7dd128a53935cea64a61ae538144112f362571715041404d5d4e2b6"
+        },
+        "cli::src::output::encodeCursor": {
+          "file": "cli/src/output.ts",
+          "signature_hash": "5f95e35b5709d0822ca034ce57b8d2e1f56619f2d97dcc38bc5acec06671bfa5"
+        }
+      },
+      "verifier_files": {
+        "e2e/tests/cli/doctor.e2e.ts": {
+          "content_hash": "f79c5569cdc97ce84768fcf4bb12e4ab63782b0919ae3dbb3e9c88ff371035be"
+        },
+        "e2e/tests/cli/filters.e2e.ts": {
+          "content_hash": "a042e64f775b3213aa3970015e0e87a1b588d6be6a83155e4fb017e7001777d0"
+        },
+        "e2e/tests/cli/find.e2e.ts": {
+          "content_hash": "40c300d8dd8c65ce1819d5e8c955180dff9638fab890671f2a2b2e1925325efb"
+        },
+        "e2e/tests/cli/flow.e2e.ts": {
+          "content_hash": "d7822061aadce85f1bc6cd52e589149ad8559e0bcf44d67e28e74c8e614f9244"
+        },
+        "e2e/tests/cli/json-times.e2e.ts": {
+          "content_hash": "a0f281ae6aca19742c5bce807c3a60762e88873b4f488c6c4ad3cf4dee625c4c"
+        },
+        "e2e/tests/cli/pagination.e2e.ts": {
+          "content_hash": "69224e91a274922cc2e760f75a2c99217328833b4dc2756c0f2b58b11410b26b"
+        },
+        "e2e/tests/cli/versions.e2e.ts": {
+          "content_hash": "7be0d9d1573cd89fb1ed805b6e01c5301150d35f7c1c2b4d1c76d120b0304297"
+        }
+      }
+    },
+    "operation.cli::stop": {
+      "signatures": {
+        "cli::src::db::Db::end": {
+          "file": "cli/src/db.ts",
+          "signature_hash": "2216291b0a9ccf93166fe0ae951019a4fc9efb6a9f808120e01e91e6ed734297"
+        },
+        "cli::src::db::Db::halt": {
+          "file": "cli/src/db.ts",
+          "signature_hash": "59fd962bb086c2520465905acb67ba078f2b27213450fefe7cd49c76b59b6b9a"
+        },
+        "cli::src::main::interrupt": {
+          "file": "cli/src/main.ts",
+          "signature_hash": "94d2c409afa10efca9e6f866e28d0b4fa613056cbf1c55198d5a559e16981ef1"
+        },
+        "cli::src::stop::stopMessage": {
+          "file": "cli/src/stop.ts",
+          "signature_hash": "cfb739b71a96b00d8d52b5c9ca7977fa4caf800269c3480e8e9cc0c98dcf4a8e"
+        },
+        "cli::src::stop::stopSessions": {
+          "file": "cli/src/stop.ts",
+          "signature_hash": "2ff77f55831d11f0d76ee393f8e3a79d334a61017d9778dc9f1450ea726a821b"
+        }
+      },
+      "verifier_files": {
+        "e2e/tests/cli/migrate-exits.e2e.ts": {
+          "content_hash": "2233325b8c34be5aaf0c09321c89ec911d4150eed0203260003b846eef76a1ad"
+        },
+        "e2e/tests/versioning/signal.e2e.ts": {
+          "content_hash": "907f47e204071ca61edc18a338c5f2b28cb6143809ee9397af0fac65092a545b"
+        }
+      }
+    },
+    "operation.engine::checkpoint": {
+      "verifier_files": {
+        "e2e/tests/engine/checkpoints.e2e.ts": {
+          "content_hash": "54f1303433ad4ca5e33ddefe5cb3bdc2528f12ed1373f55d9790163b3835cfab"
+        },
+        "e2e/tests/sdk-python/sleep.e2e.ts": {
+          "content_hash": "7649d6d32bf251c4fb6d557c4b2e8c4af29d75d9203fcc857e2d6ce6ad8b38bd"
+        }
+      }
+    },
+    "operation.engine::claim": {
+      "verifier_files": {
+        "e2e/tests/claims/backlogs-due.e2e.ts": {
+          "content_hash": "0226219be22cc761bdf757ddb883ba177db4f858cdfc9a2d5dd7584d33714621"
+        },
+        "e2e/tests/claims/backlogs-history.e2e.ts": {
+          "content_hash": "d85d51b74693d1b6441f3f3f8285c50688abc3c38fdcedd677a2ba35f2cac13c"
+        },
+        "e2e/tests/claims/backlogs-unserved.e2e.ts": {
+          "content_hash": "41782872d2b4272a6b5c558df4867a17e85c6a6da4bf2aba4d986edb454bddc4"
+        },
+        "e2e/tests/flow/giveup.e2e.ts": {
+          "content_hash": "d0439c5dd7ea6f097e7fbdce704cf3bcec976761314e3667103fd2a355f30fdd"
+        }
+      }
+    },
+    "operation.engine::control": {
+      "verifier_files": {
+        "e2e/tests/cli/rerun.e2e.ts": {
+          "content_hash": "92f9d5aae596dee8a67aedf1e746784643fe2c562de4dbc697bd20b3eb54f68f"
+        },
+        "e2e/tests/engine/admin.e2e.ts": {
+          "content_hash": "c6d43e3b6e8bcd5b0c4c5e218bb63bda882c767e4cc2c20e7a20d6e80e6dbc5e"
+        },
+        "e2e/tests/engine/runs.e2e.ts": {
+          "content_hash": "d7d544e24e7c81e356c8cafb7fa05e083d641d52a8718f473649ce22519962fa"
+        }
+      }
+    },
+    "operation.engine::enqueue": {
+      "verifier_files": {
+        "e2e/tests/engine/lifecycle.e2e.ts": {
+          "content_hash": "5bbe01b02879e24ba8b7e84fe1d9e8d98f3c27c0f637fd42fe42b2388c4cb0a2"
+        },
+        "e2e/tests/flow/admission.e2e.ts": {
+          "content_hash": "01bc8c1d53b7b7dc7784e6d44c332e91a77d2765bf90a9425f6b80fdfb973f31"
+        },
+        "e2e/tests/maintenance/retention.e2e.ts": {
+          "content_hash": "2939f934f07b89b67e5d857e0a35b47161b3bd0d19d6d075afacd44c51edee4e"
+        }
+      }
+    },
+    "operation.engine::finish": {
+      "verifier_files": {
+        "e2e/tests/engine/replies.e2e.ts": {
+          "content_hash": "5baa18489fcf63a59f8753e1eb07bd376117314c32e1088736ad2b565c8b89b4"
+        },
+        "e2e/tests/engine/retries.e2e.ts": {
+          "content_hash": "89a24ae3f8b9992859bde7f9a0d5171e5822adce7a84d640fd0ee2dc010e9209"
+        }
+      }
+    },
+    "operation.engine::renew": {
+      "verifier_files": {
+        "e2e/tests/engine/fence-clock.e2e.ts": {
+          "content_hash": "e8f3f2318b3217ae4581d23949f33a96ff64eb3cde6f9e30efd517b9d72fe40d"
+        },
+        "e2e/tests/engine/hot.e2e.ts": {
+          "content_hash": "57c7b7e16f524e1ddcb2b43d5fbde72ce779222dec23941fcdc92dd80bad803e"
+        }
+      }
+    },
+    "operation.flow::admit": {
+      "verifier_files": {
+        "e2e/tests/flow/flow-windows.e2e.ts": {
+          "content_hash": "9a2b61ed298fc2f36ae7f84161ace7d15d6cc930df12cb42a5604e6bfc964fee"
+        },
+        "e2e/tests/flow/live-frontier.e2e.ts": {
+          "content_hash": "7c00dfe2d4db65077411a37162a305ae30cf602621546a6be5ea3559362ff489"
+        },
+        "e2e/tests/flow/rates-bounds.e2e.ts": {
+          "content_hash": "961e873fd30c0ebfdbd49d2821991d2724f193e75f1b63a56cea73c7f3d43d94"
+        },
+        "e2e/tests/flow/rates-hold.e2e.ts": {
+          "content_hash": "7b6767d1301229d2adebc8ec3af66e32d8dc4571875b79c758cf3534cc497e4f"
+        }
+      }
+    },
+    "operation.flow::configure": {
+      "verifier_files": {
+        "e2e/tests/flow/changes.e2e.ts": {
+          "content_hash": "e655898feb6ac4ba2c04fcfc37128740e1f0a145aead1d813960f8e1c8a65839"
+        },
+        "e2e/tests/flow/isolation.e2e.ts": {
+          "content_hash": "d9407f8cc84a1e4c7efd34e00afaa3791dbd066bb75da8b64bf39a178809e9b9"
+        },
+        "e2e/tests/flow/levels.e2e.ts": {
+          "content_hash": "82277bf2e8597fe472efa4c4c2e6183108eb5a55b6ca350799d49e24cc03a63a"
+        }
+      }
+    },
+    "operation.flow::outstanding": {
+      "verifier_files": {
+        "e2e/tests/flow/admission.e2e.ts": {
+          "content_hash": "01bc8c1d53b7b7dc7784e6d44c332e91a77d2765bf90a9425f6b80fdfb973f31"
+        },
+        "e2e/tests/flow/counting.e2e.ts": {
+          "content_hash": "3b6d6807109b5f41507e5ea8b4275ad4b4e30cf18d077c6ca955dd65c9a62563"
+        }
+      }
+    },
+    "operation.flow::release": {
+      "verifier_files": {
+        "e2e/tests/flow/crashes.e2e.ts": {
+          "content_hash": "13aa3f3b7ab9456d3036d3ad84691218530f76ead0a83358bdba30adb29b2c77"
+        },
+        "e2e/tests/flow/limits.e2e.ts": {
+          "content_hash": "3aad475c8b8e77eda9d0af5b2429c084fb97b3b2824cf8c258803202a101c4fc"
+        }
+      }
+    },
+    "operation.flow::take": {
+      "verifier_files": {
+        "e2e/tests/flow/burst.e2e.ts": {
+          "content_hash": "d30c11158a8daa78976e7fa1b3c0fd0598bdf80ee0bf992da205fd48676f2125"
+        },
+        "e2e/tests/flow/giveup.e2e.ts": {
+          "content_hash": "d0439c5dd7ea6f097e7fbdce704cf3bcec976761314e3667103fd2a355f30fdd"
+        },
+        "e2e/tests/flow/multixacts.e2e.ts": {
+          "content_hash": "b19ce5c7a778eed8260856124dba7d4012459f2c02d933d25b12c601b91a2790"
+        }
+      }
+    },
+    "operation.history::detach": {
+      "verifier_files": {
+        "e2e/tests/layout/maintainer.e2e.ts": {
+          "content_hash": "ecad843b957277dab5fbb195809941253e8195a59d1348dd6ed378be969c37b9"
+        },
+        "e2e/tests/layout/operator.e2e.ts": {
+          "content_hash": "133e89929f5c9595b9c285350241dea98804b98b8b9eacde9a55373a3aa071d5"
+        }
+      }
+    },
+    "operation.history::expire": {
+      "verifier_files": {
+        "e2e/tests/layout/purge.e2e.ts": {
+          "content_hash": "9251360ce980ceb1e9f6e0cc9b74cef09c1cfb7a9e42d3751be61e65a863f3dd"
+        },
+        "e2e/tests/maintenance/purge.e2e.ts": {
+          "content_hash": "1883fcfc43dc347bd915d54581115bcf0f84370ec9f00ee5fcc7d1058ecccb82"
+        },
+        "e2e/tests/maintenance/retention-oneway.e2e.ts": {
+          "content_hash": "3dcbeda1aebfb3f4410464b4a1cdb38ce3765621391daab8002e6d62c05b5391"
+        },
+        "e2e/tests/waits/retention.e2e.ts": {
+          "content_hash": "07b3b9ad896c1773cbacc77ac87cde22b13b5091808c725e9370d8b8f71fe931"
+        }
+      }
+    },
+    "operation.history::finish": {
+      "verifier_files": {
+        "e2e/tests/layout/move.e2e.ts": {
+          "content_hash": "a44b12c1bd4865f697b6b58a6877d8c06a11f862be204d19b82a500354712f33"
+        },
+        "e2e/tests/layout/review.e2e.ts": {
+          "content_hash": "3b0b36926cc648ff3d6ce2bd31cf944169b5a6f10397fbfb7e3ae728b74b64d6"
+        },
+        "e2e/tests/layout/statements.e2e.ts": {
+          "content_hash": "f4b722d9887c6e5dc1284dc87414db97483d5d6907a48c3111a9ae1348208f70"
+        }
+      }
+    },
+    "operation.history::move": {
+      "verifier_files": {
+        "e2e/tests/layout/history-job.e2e.ts": {
+          "content_hash": "d82dfcb84aacb37b34e4fe5dde67860210f90bf4d710b518f83d41fd10d6e570"
+        },
+        "e2e/tests/layout/history-oversize.e2e.ts": {
+          "content_hash": "1e0de81cd2a6d1ba228c57c984f31f19196d3432f62de7d0f30a1ec57d775137"
+        }
+      }
+    },
+    "operation.history::resume": {
+      "verifier_files": {
+        "e2e/tests/layout/answers.e2e.ts": {
+          "content_hash": "700241322e536eefa39031db51ac2a6cdf33b49c4578001637c4ca8d0e70bfd0"
+        },
+        "e2e/tests/layout/deletion-marks.e2e.ts": {
+          "content_hash": "09687c7ad3bba8b95f770c75bf09960f38136abd3760567cf0a8bd183e59be93"
+        },
+        "e2e/tests/layout/keep-moves.e2e.ts": {
+          "content_hash": "f9085fe5bb94cbc91942bc1cf66c28a4dc83aa47d1c3ee872580375257435433"
+        }
+      }
+    },
+    "operation.history::retire": {
+      "verifier_files": {
+        "e2e/tests/layout/buckets.e2e.ts": {
+          "content_hash": "453d7655cf1ab02e0d338eaebc9281c9024ed4ae880f12baf7a377b6692a998e"
+        },
+        "e2e/tests/layout/cursor.e2e.ts": {
+          "content_hash": "1146679a56b3cfa970ef416107fa2cc354bb601af151274774e415bc8fb0c490"
+        },
+        "e2e/tests/layout/keep-moves.e2e.ts": {
+          "content_hash": "f9085fe5bb94cbc91942bc1cf66c28a4dc83aa47d1c3ee872580375257435433"
+        }
+      }
+    },
+    "operation.maintenance::reap": {
+      "verifier_files": {
+        "e2e/tests/engine/fence-clock.e2e.ts": {
+          "content_hash": "e8f3f2318b3217ae4581d23949f33a96ff64eb3cde6f9e30efd517b9d72fe40d"
+        },
+        "e2e/tests/engine/recovery.e2e.ts": {
+          "content_hash": "cbf8f0580461b4ad8a366c9caf1f3aad4754ba2775531f4e8a3230c9085e8185"
+        },
+        "e2e/tests/maintenance/expiry.e2e.ts": {
+          "content_hash": "eddeee028b23b647d68fce350239d34ff3e4a91a0d77fc53745c58034637a98e"
+        }
+      }
+    },
+    "operation.maintenance::tick": {
+      "verifier_files": {
+        "e2e/tests/maintenance/drain.e2e.ts": {
+          "content_hash": "7623c9995ef7f059132d14892b6f2767fa8576ec77455b5706f76fd5d1e2024f"
+        },
+        "e2e/tests/maintenance/expiry.e2e.ts": {
+          "content_hash": "eddeee028b23b647d68fce350239d34ff3e4a91a0d77fc53745c58034637a98e"
+        },
+        "e2e/tests/maintenance/idle-jobs.e2e.ts": {
+          "content_hash": "25a8ee47ba4f81f777fc2b5f4fc9a7397d3520201cfe5518812ed7ea916cf078"
+        },
+        "e2e/tests/maintenance/plans.e2e.ts": {
+          "content_hash": "b4946e5353f88f3c51c48977a5c937a39b87a43b651279f5be52cb63c8977f1e"
+        }
+      }
+    },
+    "operation.python::call": {
+      "signatures": {
+        "sdk::python::src::ripresa::_dberrors::earlier_unanswered": {
+          "file": "sdk/python/src/ripresa/_dberrors.py",
+          "signature_hash": "495487510e28eeab17cc39181e60c5481cb801948a0d7107b8b1e9a6bc29d67d"
+        },
+        "sdk::python::src::ripresa::_dberrors::mapped_error": {
+          "file": "sdk/python/src/ripresa/_dberrors.py",
+          "signature_hash": "f344018d4d2bcf30ffab45c11acd3f9fa5a5c349562ed5b62ef2c2d24a3e880d"
+        },
+        "sdk::python::src::ripresa::_dberrors::no_answer_code": {
+          "file": "sdk/python/src/ripresa/_dberrors.py",
+          "signature_hash": "5ac70e6d166ebaafda0df1dffe729c3ba008d224d53a5a99955f8d3a90eccb46"
+        },
+        "sdk::python::src::ripresa::_dberrors::unanswered": {
+          "file": "sdk/python/src/ripresa/_dberrors.py",
+          "signature_hash": "056fdaf764340f72cefd0d1c8d5bedecdc67b244ffdd4dcafd7c9ad65acb4852"
+        },
+        "sdk::python::src::ripresa::_run::Run::_fetch": {
+          "file": "sdk/python/src/ripresa/_run.py",
+          "signature_hash": "81c79366c625c36850ba425cdcc90f9efb9bdb4c40641f5a353edd3a67cfa1bf"
+        },
+        "sdk::python::src::ripresa::_run::Run::abandon": {
+          "file": "sdk/python/src/ripresa/_run.py",
+          "signature_hash": "d1292e39e637903e877bbd965f53178233dfe2f57d499a124790905d54ba0a25"
+        },
+        "sdk::python::src::ripresa::_run::Run::admit": {
+          "file": "sdk/python/src/ripresa/_run.py",
+          "signature_hash": "ef575dc88da8e3679bd11abe6def1dc02a32e1c578e85de3fe2d123096b8372a"
+        },
+        "sdk::python::src::ripresa::_run::Run::write": {
+          "file": "sdk/python/src/ripresa/_run.py",
+          "signature_hash": "b9a500f77a7e342b4ce8d248d0ca202f8e216d8c5d0df320508c20c9c370ae7f"
+        },
+        "sdk::python::src::ripresa::_run::shielded": {
+          "file": "sdk/python/src/ripresa/_run.py",
+          "signature_hash": "54d98425a922d1036697ef738e47924ec1afa468ebaf6be71c3e9637a4f16d5c"
+        }
+      },
+      "verifier_files": {
+        "e2e/tests/sdk-python/database-errors.e2e.ts": {
+          "content_hash": "5c445edf465a50efa896eff2a394d76f6d01db96eda9aceb8f7f4c71fd28282c"
+        },
+        "e2e/tests/sdk-python/durable-failures.e2e.ts": {
+          "content_hash": "d9340c369353a89be31f7d31fff018eb01026a2a4f5e5773809f71aef7d727ce"
+        },
+        "e2e/tests/sdk-python/errors.e2e.ts": {
+          "content_hash": "59bbfbc3887249d02e28a79acc451a9f159fda31fbcdbe764852231e1e71ae24"
+        },
+        "e2e/tests/sdk-python/no-silent-failure.e2e.ts": {
+          "content_hash": "0a93ce7427a5c30f1f9b846be6891bd5652bc7e8fdf72e81f711b83b982a9977"
+        }
+      }
+    },
+    "operation.python::connect": {
+      "signatures": {
+        "sdk::python::src::ripresa::_conn::Limits::for_lease": {
+          "file": "sdk/python/src/ripresa/_conn.py",
+          "signature_hash": "80e69c2c1cd51f4cfb0917e66ea52a01d16da5fbc210039bc3247a13ff0b7fff"
+        },
+        "sdk::python::src::ripresa::_conn::check_session": {
+          "file": "sdk/python/src/ripresa/_conn.py",
+          "signature_hash": "8ab123972f4c25ea7cc59d63bbfee3ecf89efc56c8a800abc90b9f66c185fc7b"
+        },
+        "sdk::python::src::ripresa::_conn::connect_kwargs": {
+          "file": "sdk/python/src/ripresa/_conn.py",
+          "signature_hash": "2af52795cb06fe5d4ccb2c4a3c9ffbd3d78cb333908d94a9f761918d14f681ef"
+        },
+        "sdk::python::src::ripresa::_conn::exact_loads": {
+          "file": "sdk/python/src/ripresa/_conn.py",
+          "signature_hash": "edfc010c7d6a97a00426c02c15d1f582959a01a59ab3f8c19bf929df48329e0b"
+        },
+        "sdk::python::src::ripresa::_hello::accept": {
+          "file": "sdk/python/src/ripresa/_hello.py",
+          "signature_hash": "49b2415f31fce33f1dcfbb30384cd979bae5d2103e25cf8337bea4c37e11a04a"
+        },
+        "sdk::python::src::ripresa::_hello::greet": {
+          "file": "sdk/python/src/ripresa/_hello.py",
+          "signature_hash": "f4839b0d7e024e13b292feff0ea48339438045c9863b3d9751e45c4f0153ee57"
+        },
+        "sdk::python::src::ripresa::_hello::greet_sync": {
+          "file": "sdk/python/src/ripresa/_hello.py",
+          "signature_hash": "4762ecd63b183eaa2fa1e77f0b50c90737ca0b9c0643c90032d9e2a0f465e48b"
+        },
+        "sdk::python::src::ripresa::_worker::Worker::_greet": {
+          "file": "sdk/python/src/ripresa/_worker.py",
+          "signature_hash": "8aac342348f92a8cacbc5062e4937023f8ff755991f7c3d7cccc81bc5e452f84"
+        },
+        "sdk::python::src::ripresa::_worker::Worker::refused": {
+          "file": "sdk/python/src/ripresa/_worker.py",
+          "signature_hash": "32d4ef293e975312fc0cdfc139fa93a753b492d226925320e9fce983130a04a9"
+        }
+      },
+      "verifier_files": {
+        "e2e/tests/sdk-python/hello.e2e.ts": {
+          "content_hash": "09cfafaeb51ff73020029df6f691db2460216a2cfefb298434a603b3c8e5f935"
+        },
+        "e2e/tests/sdk-python/isolation.e2e.ts": {
+          "content_hash": "a192deee8dbeb398003af48e2dadff426e5e8478e9a2308649055df7725a3083"
+        },
+        "e2e/tests/sdk-python/session-settings.e2e.ts": {
+          "content_hash": "7bdd7e4c9cf49a6082d82a150dfc365aa5775eff8f3825968d82bcaa37beac9d"
+        }
+      }
+    },
+    "operation.python::dispatch": {
+      "signatures": {
+        "sdk::python::src::ripresa::_run::Run::load": {
+          "file": "sdk/python/src/ripresa/_run.py",
+          "signature_hash": "2c03a57d79662b7b75ee543658ab87b78b63fe51bb726da8a9a02794ed1f78cc"
+        },
+        "sdk::python::src::ripresa::_worker::Worker::_attempt": {
+          "file": "sdk/python/src/ripresa/_worker.py",
+          "signature_hash": "64b85ea9b7bfee69b240667cdb5993ed917a97dd3aa0d36738118cae643ae818"
+        },
+        "sdk::python::src::ripresa::_worker::Worker::_claim_round": {
+          "file": "sdk/python/src/ripresa/_worker.py",
+          "signature_hash": "2843748d1404848cde2ad89dc405ff632784ace6d1b38bfea9b51e975ccedd3a"
+        },
+        "sdk::python::src::ripresa::_worker::Worker::_execute": {
+          "file": "sdk/python/src/ripresa/_worker.py",
+          "signature_hash": "7562792f24f15e3e2058942dec83b954c193d9243b97334cfa639a60cbab56e8"
+        },
+        "sdk::python::src::ripresa::_worker::Worker::_quarantine_unknown": {
+          "file": "sdk/python/src/ripresa/_worker.py",
+          "signature_hash": "5dfe4ebe3a6eee969018067792834a87ed98411f3b15c8f8a3e4de04999d3622"
+        },
+        "sdk::python::src::ripresa::_worker::Worker::_run": {
+          "file": "sdk/python/src/ripresa/_worker.py",
+          "signature_hash": "eaf5d65444068c94be7cadb07042afb4e827c92bb58e563500fe80f06aefa706"
+        },
+        "sdk::python::src::ripresa::_worker::Worker::_tick_loop": {
+          "file": "sdk/python/src/ripresa/_worker.py",
+          "signature_hash": "dcac60879a8c65df95e7189b5f6eb698891875599f97f376914a8ac138960daa"
+        },
+        "sdk::python::src::ripresa::_worker::Worker::run": {
+          "file": "sdk/python/src/ripresa/_worker.py",
+          "signature_hash": "a0a4e0ed1be0f4e4cf0d882684796597a4beeaf0cd1c278247134c60b586d436"
+        }
+      },
+      "verifier_files": {
+        "e2e/tests/sdk-python/claim.e2e.ts": {
+          "content_hash": "a4cfc38f39d842b6b958ca6df8d9d8f3eaef8a86e9c543d60b22583a815b7685"
+        },
+        "e2e/tests/sdk-python/late-claim.e2e.ts": {
+          "content_hash": "f5dc5bb9413ff945db307d6ad31d1e3ce746ff6643eec2c62e0ce44f8ec77fc7"
+        },
+        "e2e/tests/sdk-python/tick-due-now.e2e.ts": {
+          "content_hash": "7d93237ea8cbab3f7ed7b8a0736615e4e2378718bfbb3e181e43b63526da7d06"
+        },
+        "e2e/tests/sdk-python/worker.e2e.ts": {
+          "content_hash": "d436f1ce706dc9247819df0842dba68c4e42b6ae8d9daea91cc009f28b120f25"
+        }
+      }
+    },
+    "operation.python::envelope": {
+      "signatures": {
+        "sdk::python::src::ripresa::_encryption::Codec::open": {
+          "file": "sdk/python/src/ripresa/_encryption.py",
+          "signature_hash": "86cc58d03381e634a373055389c88727290bc3e8e4cef34b37fbbb02f8b96251"
+        },
+        "sdk::python::src::ripresa::_encryption::Codec::seal": {
+          "file": "sdk/python/src/ripresa/_encryption.py",
+          "signature_hash": "0788a97857c1abc40a428f9b75e0068bf1837e9c9d542a2d1df77d4ba4e3da3a"
+        },
+        "sdk::python::src::ripresa::_encryption::Codec::step": {
+          "file": "sdk/python/src/ripresa/_encryption.py",
+          "signature_hash": "2b425d30b9950e027ec639f0c10a3e7e6c85d7aacca8c49aaf76e34a24425172"
+        },
+        "sdk::python::src::ripresa::_encryption::_envelope": {
+          "file": "sdk/python/src/ripresa/_encryption.py",
+          "signature_hash": "a363dbdff7ca8fa0262b66c1f3e7b1fe08859c7604c36d4ff796c3d308729c99"
+        },
+        "sdk::python::src::ripresa::_encryption::_marked": {
+          "file": "sdk/python/src/ripresa/_encryption.py",
+          "signature_hash": "32f23f77b88366e88e1234e86d8b004bba1d9854304f27d6931332a8d16f8141"
+        },
+        "sdk::python::src::ripresa::encryption::AesGcmSiv": {
+          "file": "sdk/python/src/ripresa/encryption.py",
+          "signature_hash": "d30e44e0c25d96431f6df6f7be69a686e003b2eb104e04c87e2441fd96a77774"
+        }
+      },
+      "verifier_files": {
+        "e2e/tests/sdk-python/codec-envelopes.e2e.ts": {
+          "content_hash": "1083da9dd6fe67d1cf3f8cbad47effec6ef044757aa2e635af3dc2bfe588726a"
+        },
+        "e2e/tests/sdk-python/encryption.e2e.ts": {
+          "content_hash": "69ffa424c3e6292d82c40c771ce344a3031902e63d09f729ac7eca3502ce2213"
+        }
+      }
+    },
+    "operation.python::finish": {
+      "signatures": {
+        "sdk::python::src::ripresa::_failure::database_error": {
+          "file": "sdk/python/src/ripresa/_failure.py",
+          "signature_hash": "c3c21397561b50aa56dec9d03670626d8f9ec339e006188c79bcf2050fce2ee6"
+        },
+        "sdk::python::src::ripresa::_failure::error_object": {
+          "file": "sdk/python/src/ripresa/_failure.py",
+          "signature_hash": "feb708020667624dc1dfdc15f1480569fb32bb5c031c3c1bdb7a1947b18eb3a6"
+        },
+        "sdk::python::src::ripresa::_failure::minimal_error": {
+          "file": "sdk/python/src/ripresa/_failure.py",
+          "signature_hash": "90923140fbee25c046b1332e689da8c948072aea79a339e3fd327f7d2f85c3f7"
+        },
+        "sdk::python::src::ripresa::_run::Run::drain": {
+          "file": "sdk/python/src/ripresa/_run.py",
+          "signature_hash": "297b358d7aa797716d69c513466b6fef22df60d753453f8113a58463ffcbf483"
+        },
+        "sdk::python::src::ripresa::_run::Run::quiesce": {
+          "file": "sdk/python/src/ripresa/_run.py",
+          "signature_hash": "32cde817d65db64a1d38d7f0e957b29d2a2b33e1dd1ab127c55ad36f6748521b"
+        },
+        "sdk::python::src::ripresa::_worker::Worker::_abort": {
+          "file": "sdk/python/src/ripresa/_worker.py",
+          "signature_hash": "d5edbd73b4a2b7c2c07b7173c50d9b7705e9526e4a9f6ffcd95a5c146088354d"
+        },
+        "sdk::python::src::ripresa::_worker::Worker::_fail": {
+          "file": "sdk/python/src/ripresa/_worker.py",
+          "signature_hash": "dcda3bdaa27b513864939fbbe5fddb7077269f8e939f2c528ecb4418ab6871a6"
+        },
+        "sdk::python::src::ripresa::_worker::Worker::_finish_call": {
+          "file": "sdk/python/src/ripresa/_worker.py",
+          "signature_hash": "6056636a9194967e22c51e59488b19315c2e4b3398a790a0f4b8beb90ca748be"
+        },
+        "sdk::python::src::ripresa::_worker::Worker::_request_stop": {
+          "file": "sdk/python/src/ripresa/_worker.py",
+          "signature_hash": "a63c05188ab6c2d158da857ccda722195f997d82773b1f4f7e54f79113dfea8b"
+        },
+        "sdk::python::src::ripresa::_worker::Worker::_shutdown": {
+          "file": "sdk/python/src/ripresa/_worker.py",
+          "signature_hash": "43c32c78c58d8c508e13219d0ba37c6b75d40262484298cc77fae0a29987e494"
+        }
+      },
+      "verifier_files": {
+        "e2e/tests/sdk-python/diagnostics.e2e.ts": {
+          "content_hash": "6e9d367fd6c464135811694049a43c9b1eeac5b635eabb1bd28f6c4147a529ab"
+        },
+        "e2e/tests/sdk-python/drain.e2e.ts": {
+          "content_hash": "d8bbf9b5cdf58c7623971e54083832e0dad115b4efae2af1e0cd2c1058c6e15c"
+        },
+        "e2e/tests/sdk-python/stuck.e2e.ts": {
+          "content_hash": "d10d9c9ca1e09166012d009fea11b0ba81c67748701e94a6b86a050db6dfc291"
+        },
+        "e2e/tests/sdk-python/work.e2e.ts": {
+          "content_hash": "232a96c056c91327b298518137261f01667cbb65796bc7aa505ff67735ee25ae"
+        }
+      }
+    },
+    "operation.python::health": {
+      "signatures": {
+        "sdk::python::src::ripresa::_health::Health::to_json": {
+          "file": "sdk/python/src/ripresa/_health.py",
+          "signature_hash": "e23f674c2ee6cc32be5a548ad723d8f9bd4bec65810da6b0a0fecf7792c12cfb"
+        },
+        "sdk::python::src::ripresa::_health::serve": {
+          "file": "sdk/python/src/ripresa/_health.py",
+          "signature_hash": "5844b284d4c99e8698edf3ee78c5de607f1111c9ead07da79236e1ad29130294"
+        },
+        "sdk::python::src::ripresa::_worker::Worker::health": {
+          "file": "sdk/python/src/ripresa/_worker.py",
+          "signature_hash": "e39dd3da22a1a5a28a29ec854d100dee0426f7228ffc502091bdf26176ff6b7e"
+        },
+        "sdk::python::src::ripresa::_worker::Worker::run": {
+          "file": "sdk/python/src/ripresa/_worker.py",
+          "signature_hash": "a0a4e0ed1be0f4e4cf0d882684796597a4beeaf0cd1c278247134c60b586d436"
+        }
+      },
+      "verifier_files": {
+        "e2e/tests/sdk-python/health.e2e.ts": {
+          "content_hash": "12703a1d3125326c7e9db805f2626b94b0162a663365fb6df495e7365553a9bf"
+        },
+        "e2e/tests/sdk-python/otel.e2e.ts": {
+          "content_hash": "99d0c2e6c554d0154e825f367c74c9ecd1ff0f12e39d3c4e5f4e44bab63798cf"
+        }
+      }
+    },
+    "operation.python::instrument": {
+      "signatures": {
+        "sdk::python::src::ripresa::_otel::Correlate::filter": {
+          "file": "sdk/python/src/ripresa/_otel.py",
+          "signature_hash": "f2ff37865a8f3d509d688d82aa358e358cc388205a592c9e7ac081d3c3b399a9"
+        },
+        "sdk::python::src::ripresa::_otel::Span::failed": {
+          "file": "sdk/python/src/ripresa/_otel.py",
+          "signature_hash": "d7db0002a71c17787628019ef56fa3a42c547289c0bfe618f8a0a4f541712bf0"
+        },
+        "sdk::python::src::ripresa::_otel::Telemetry::attempt_parent": {
+          "file": "sdk/python/src/ripresa/_otel.py",
+          "signature_hash": "0e4a328aac917381dff3d16bd3b646c10b71268f23e0053670ba407072bea33a"
+        },
+        "sdk::python::src::ripresa::_otel::Telemetry::inject": {
+          "file": "sdk/python/src/ripresa/_otel.py",
+          "signature_hash": "ab1742016c3416f685cdfea8869eea5f6e9df1cc740ca15206ab796b77eca896"
+        },
+        "sdk::python::src::ripresa::_otel::Telemetry::span": {
+          "file": "sdk/python/src/ripresa/_otel.py",
+          "signature_hash": "96c0648f68b8382bf8889936e851ff4dd60f0c7e91868675914ef93fa09784a3"
+        },
+        "sdk::python::src::ripresa::_otel::op_name": {
+          "file": "sdk/python/src/ripresa/_otel.py",
+          "signature_hash": "fcacb50d0306dbfecc171cac625db19709c40854f1bd5eb56f4fb301f72fb30a"
+        },
+        "sdk::python::src::ripresa::_otel::trace_ids": {
+          "file": "sdk/python/src/ripresa/_otel.py",
+          "signature_hash": "e6702b457f462a83d6d5f516ec8185156b7538c3d8fd33cf5fe5bb5719822aa4"
+        },
+        "sdk::python::src::ripresa::_worker::Worker::_fetch_measured": {
+          "file": "sdk/python/src/ripresa/_worker.py",
+          "signature_hash": "808ee475161baded46b509a3fbf27361b12f823025fb904c6f537c142e0d1067"
+        }
+      },
+      "verifier_files": {
+        "e2e/tests/sdk-python/logs.e2e.ts": {
+          "content_hash": "cb0b334be02e0c15cd1ba35a846ef021033eb89fc12d9d2363c40ad5b93d0f9c"
+        },
+        "e2e/tests/sdk-python/otel.e2e.ts": {
+          "content_hash": "99d0c2e6c554d0154e825f367c74c9ecd1ff0f12e39d3c4e5f4e44bab63798cf"
+        }
+      }
+    },
+    "operation.python::listen": {
+      "signatures": {
+        "sdk::python::src::ripresa::_listener::Listener::_read": {
+          "file": "sdk/python/src/ripresa/_listener.py",
+          "signature_hash": "44b1c9790eb337851b1a778621be2378d448b71e2e36778bc024f2643e4cd1f2"
+        },
+        "sdk::python::src::ripresa::_listener::Listener::arm": {
+          "file": "sdk/python/src/ripresa/_listener.py",
+          "signature_hash": "dbdd00977c60e7848ff616fff46358b874cc89f67f4fc7c8ca58a4ea1674af04"
+        },
+        "sdk::python::src::ripresa::_listener::Listener::check": {
+          "file": "sdk/python/src/ripresa/_listener.py",
+          "signature_hash": "6ad8f4c07074b97b9ae7893c2c969ae0428684e0b74ddfe0f600c8c2f39f35a8"
+        },
+        "sdk::python::src::ripresa::_listener::Listener::connect": {
+          "file": "sdk/python/src/ripresa/_listener.py",
+          "signature_hash": "dd0a0aa4ce9d3aca8b3613449516c3cda0a90c3fe2cb5a3cd80f08538a51afc6"
+        },
+        "sdk::python::src::ripresa::_listener::Listener::health": {
+          "file": "sdk/python/src/ripresa/_listener.py",
+          "signature_hash": "20b40e758596ea48529937255ea397123a019528953c9550a8c9c17915e535bf"
+        },
+        "sdk::python::src::ripresa::_listener::Listener::pay": {
+          "file": "sdk/python/src/ripresa/_listener.py",
+          "signature_hash": "5a921d42c0f9500abbde274c85b18cb639bb35aa71559071c33343b7e04c3ebc"
+        },
+        "sdk::python::src::ripresa::_listener::Listener::release": {
+          "file": "sdk/python/src/ripresa/_listener.py",
+          "signature_hash": "897a9235987b6e9bc45069d67a3ea10aa826b54acc66c06852188785cfd4b5ad"
+        },
+        "sdk::python::src::ripresa::_worker::Worker::_arm_after": {
+          "file": "sdk/python/src/ripresa/_worker.py",
+          "signature_hash": "07446547981ed7172041f93b92c2481acf9a94dab6041bca4b0232d3c1611fb5"
+        },
+        "sdk::python::src::ripresa::_worker::Worker::_listen": {
+          "file": "sdk/python/src/ripresa/_worker.py",
+          "signature_hash": "a454dfe8e6cd48b7b3c2621b7361cdb8538d8cb06b128d0335ea81f1f9df1b9b"
+        },
+        "sdk::python::src::ripresa::_worker::Worker::_poll_loop": {
+          "file": "sdk/python/src/ripresa/_worker.py",
+          "signature_hash": "e4106a8cf3d6cbf06c8d75863b924852535612af241d139e0beb74da777314f0"
+        },
+        "sdk::python::src::ripresa::_worker::Worker::_wake_loop": {
+          "file": "sdk/python/src/ripresa/_worker.py",
+          "signature_hash": "2546cc8bf72a59d58f0e46679b366907153b971670f5b32fa88cef809dc05e20"
+        }
+      },
+      "verifier_files": {
+        "e2e/tests/sdk-python/wake-delay.e2e.ts": {
+          "content_hash": "f9883319e439558617d1628bfa658ccbe4434dd731c9e788b36046fba53f927a"
+        },
+        "e2e/tests/sdk-python/wake-faults.e2e.ts": {
+          "content_hash": "5b24d9c00a55a889182b25750960c614b51639cf7fcf0e270d5974c6c8589a2b"
+        },
+        "e2e/tests/sdk-python/wake-notify-faults.e2e.ts": {
+          "content_hash": "61af0cb85ef551cabed9a612db3575cf32b8f4ec78dd1dd6567fa14c754f031b"
+        },
+        "e2e/tests/sdk-python/wake-stop.e2e.ts": {
+          "content_hash": "828019fe2beae27fc845089e61248f7d5bfc60b2720b3a238b9030f7f1a4ad7b"
+        },
+        "e2e/tests/sdk-python/wake.e2e.ts": {
+          "content_hash": "803f5539b41bbda63baa73b95a707336e555ac0d32a6ed85adbd4cd8f51665da"
+        }
+      }
+    },
+    "operation.python::migrate": {
+      "signatures": {
+        "sdk::python::src::ripresa::_app::App::migrate": {
+          "file": "sdk/python/src/ripresa/_app.py",
+          "signature_hash": "b4d2a90fc5fd19dbe3458bd46ef9f959c8da66cb21a50e0ff9420d7ee2fae4e4"
+        },
+        "sdk::python::src::ripresa::_app::SyncApp::migrate": {
+          "file": "sdk/python/src/ripresa/_app.py",
+          "signature_hash": "29e14f51c4c7d390698f9dd01519d42f902ef3aa9779a990e1739a20edf4d7f4"
+        },
+        "sdk::python::src::ripresa::_migrate::_Loop::finish": {
+          "file": "sdk/python/src/ripresa/_migrate.py",
+          "signature_hash": "5fe628c717c95b6885731de4f22cb7e3e50059906df4029157cab35abeb88bef"
+        },
+        "sdk::python::src::ripresa::_migrate::_Loop::load": {
+          "file": "sdk/python/src/ripresa/_migrate.py",
+          "signature_hash": "e4ed3a73d30cc6482b6393584c2a125334c9a2eb65354ca893a8b09c4b03b280"
+        },
+        "sdk::python::src::ripresa::_migrate::_Loop::lock": {
+          "file": "sdk/python/src/ripresa/_migrate.py",
+          "signature_hash": "a49e40930daf8dc9e7c50d4c403409804ea8fe594d75976d4ab4638c47f5ed96"
+        },
+        "sdk::python::src::ripresa::_migrate::_Loop::outside": {
+          "file": "sdk/python/src/ripresa/_migrate.py",
+          "signature_hash": "d34fbe44640d26cb135fc90fa95e25033051795d3cad830573d9a7ca8015fdf8"
+        },
+        "sdk::python::src::ripresa::_migrate::_Loop::transactional": {
+          "file": "sdk/python/src/ripresa/_migrate.py",
+          "signature_hash": "4e6ba69ee076ac2948de8cf9f2b6225a2c589ce1e0907af86f530a3f064e25e8"
+        },
+        "sdk::python::src::ripresa::_migrate::bundle_text": {
+          "file": "sdk/python/src/ripresa/_migrate.py",
+          "signature_hash": "2a4af7e82199fb1f4f09f5f0990204e082b331353fd680d08e4d45d76835c109"
+        },
+        "sdk::python::src::ripresa::_migrate::run": {
+          "file": "sdk/python/src/ripresa/_migrate.py",
+          "signature_hash": "bacbf332d284fcc9685155c66596da02fb2364309dd24fb595563d022a108653"
+        }
+      },
+      "verifier_files": {
+        "e2e/tests/sdk-python/migrate-cancel.e2e.ts": {
+          "content_hash": "0f8fcdc91e5a61859fef0c5c0fe9d5152030ce35002ed8fddf56737bbeb25bcd"
+        },
+        "e2e/tests/sdk-python/migrate-refusals.e2e.ts": {
+          "content_hash": "56759537039fa4783074f766310824926cfe8e32b8212b65044c06d24946e29a"
+        },
+        "e2e/tests/sdk-python/migrate.e2e.ts": {
+          "content_hash": "64dfd5cee8b7b2c6beeba8c474dedd464313bb88336692db4b2738c1c3a52bbe"
+        }
+      }
+    },
+    "operation.python::offline": {
+      "signatures": {
+        "sdk::python::src::ripresa::_replay::_Offline": {
+          "file": "sdk/python/src/ripresa/_replay.py",
+          "signature_hash": "610dbfa9a647e69a304611c1e3a06b27bb42bafb0aa7b63c0dde92c42c6433b5"
+        },
+        "sdk::python::src::ripresa::_replay::_OfflineRun::lookup": {
+          "file": "sdk/python/src/ripresa/_replay.py",
+          "signature_hash": "6915dc83f5e18f7b38475610914357239a5c74cd4ebc0e4de676afaf66bee2a3"
+        },
+        "sdk::python::src::ripresa::_replay::main": {
+          "file": "sdk/python/src/ripresa/_replay.py",
+          "signature_hash": "8e695d90837f744b7f4f4ab880b62730498aa22271abf98c246cc2b7716b5893"
+        },
+        "sdk::python::src::ripresa::_replay::read_histories": {
+          "file": "sdk/python/src/ripresa/_replay.py",
+          "signature_hash": "e926afd7f5ef795486f8b13a7ff307e3ccf94c2f89bc7639205444808e2cbb9a"
+        },
+        "sdk::python::src::ripresa::_replay::replay_all": {
+          "file": "sdk/python/src/ripresa/_replay.py",
+          "signature_hash": "c541ca49c2815ee0a71c5d9d306a54edf0f59f17e92f6733014748e51cac4eec"
+        },
+        "sdk::python::src::ripresa::_replay::replay_one": {
+          "file": "sdk/python/src/ripresa/_replay.py",
+          "signature_hash": "74c3f5c368372fabff916b58fd508441b6a46345271f144341f4e9d9f0897de8"
+        }
+      },
+      "verifier_files": {
+        "e2e/tests/sdk-python/replay-offline.e2e.ts": {
+          "content_hash": "c2319c6a35103ced1a6011a614ea808c08eb319957ff1b592a341272cd417459"
+        },
+        "e2e/tests/versioning/replay-ci.e2e.ts": {
+          "content_hash": "f2e306f31a6e592b828d9acbbd222fcb06a6e4ac4c7985edc29b1c3e37742d6b"
+        }
+      }
+    },
+    "operation.python::produce": {
+      "signatures": {
+        "sdk::python::src::ripresa::_app::App::cancel": {
+          "file": "sdk/python/src/ripresa/_app.py",
+          "signature_hash": "53459fdd04bf0b301975824954e1b4e82855a8ec12dd30c3b7645ac2f28c8a96"
+        },
+        "sdk::python::src::ripresa::_app::App::enqueue": {
+          "file": "sdk/python/src/ripresa/_app.py",
+          "signature_hash": "b8a8d1a7dd8a1aa2768795bf8fcab86117ecacf57857d7c1c2f1a520fd01c89c"
+        },
+        "sdk::python::src::ripresa::_app::App::enqueue_many": {
+          "file": "sdk/python/src/ripresa/_app.py",
+          "signature_hash": "b97e8287f8419cb62e438b7f064e258c1e6b5b526b51068805e21f933a4c7595"
+        },
+        "sdk::python::src::ripresa::_app::App::reconcile_schedules": {
+          "file": "sdk/python/src/ripresa/_app.py",
+          "signature_hash": "600a014edc9322aad073fc4bd069582d05840b2f31ea3b315ced5d15b28bf596"
+        },
+        "sdk::python::src::ripresa::_app::App::result": {
+          "file": "sdk/python/src/ripresa/_app.py",
+          "signature_hash": "970faf958230557f58e382f8427bcad3b19fe1f32ac9cd4395fcfaa9d7b327a5"
+        },
+        "sdk::python::src::ripresa::_app::App::send": {
+          "file": "sdk/python/src/ripresa/_app.py",
+          "signature_hash": "1df2af14ddd496e1ef4c8e5e95c35248e046439b060ce9177e28a90850c5187b"
+        },
+        "sdk::python::src::ripresa::_app::SyncApp::enqueue_many": {
+          "file": "sdk/python/src/ripresa/_app.py",
+          "signature_hash": "23cd38b98eb59f1367e5f70e568e41dd284b191a6936a0b1f2ed838339969658"
+        },
+        "sdk::python::src::ripresa::_app::SyncApp::result": {
+          "file": "sdk/python/src/ripresa/_app.py",
+          "signature_hash": "fde9357b546182c2768392ea29850b1425a0f3d4128bc3f51c8233a4629284f0"
+        },
+        "sdk::python::src::ripresa::_schedules::Schedule::item": {
+          "file": "sdk/python/src/ripresa/_schedules.py",
+          "signature_hash": "2d5809d4d782d5628e2e72e4282e8104ccecfae276c63ba915dbb92def4ddc8f"
+        },
+        "sdk::python::src::ripresa::_schedules::items": {
+          "file": "sdk/python/src/ripresa/_schedules.py",
+          "signature_hash": "65df211b40cde3f932ce8094115cfa38bd0d7a0f9c55b2d6e33b57612681015e"
+        }
+      },
+      "verifier_files": {
+        "e2e/tests/notify/results.e2e.ts": {
+          "content_hash": "2c6a74f7cd4600586dabf69ae1a6cf6e8450b7832ac03c094e80b2a854bfc9dd"
+        },
+        "e2e/tests/sdk-python/producer-pool.e2e.ts": {
+          "content_hash": "10a36a6f80045e4b75e5e3222b742aab841ad3535c07d949c2f0d8f7775dfb8e"
+        },
+        "e2e/tests/sdk-python/producer.e2e.ts": {
+          "content_hash": "bc6283913a839fa2cb3c549f3c2f052f3a5ffd4c2644f7efb221954a717e337f"
+        },
+        "e2e/tests/sdk-python/schedules.e2e.ts": {
+          "content_hash": "f86aea49a66100fe9fd43de3f90c3b29f2b5138f44f4c788d868ce310b7241b4"
+        }
+      }
+    },
+    "operation.python::renew": {
+      "signatures": {
+        "sdk::python::src::ripresa::_lease::Keeper::_failed": {
+          "file": "sdk/python/src/ripresa/_lease.py",
+          "signature_hash": "3426f175b2f06a7a699d5ac8faa03e8b7787c358f57b0c1450b98c1de10a83e7"
+        },
+        "sdk::python::src::ripresa::_lease::Keeper::_renew": {
+          "file": "sdk/python/src/ripresa/_lease.py",
+          "signature_hash": "13cea7709f4db9d176e6394f8d06cb965d6ff870d821e57bfc4ecdacb6edfb18"
+        },
+        "sdk::python::src::ripresa::_lease::Keeper::_renew_loop": {
+          "file": "sdk/python/src/ripresa/_lease.py",
+          "signature_hash": "a7905f328da57c6259cf631637413685cbc098b356aa3474ea004bdbe6dc6144"
+        },
+        "sdk::python::src::ripresa::_lease::Keeper::_stuck": {
+          "file": "sdk/python/src/ripresa/_lease.py",
+          "signature_hash": "e9567b614ca696f05f09e202b8fd1d9cec47a9de9ddf2b964d0c768ca3527b7c"
+        },
+        "sdk::python::src::ripresa::_lease::Keeper::_watch_loop": {
+          "file": "sdk/python/src/ripresa/_lease.py",
+          "signature_hash": "5af757ccdc38e357fc7f96389753fd9bb0a72eb7365dcc5a3c5446d6f41e0ec9"
+        },
+        "sdk::python::src::ripresa::_lease::Lease::renewed": {
+          "file": "sdk/python/src/ripresa/_lease.py",
+          "signature_hash": "8e86464b1b3f5d84fbec98cc59f644fab0f1e04ac2134ef3050ff528179cea42"
+        },
+        "sdk::python::src::ripresa::_lease::Lease::take_abort": {
+          "file": "sdk/python/src/ripresa/_lease.py",
+          "signature_hash": "1fc773fb071f07e6240d06026fea5014ddd9efdd91cb13bd3fdfb624e08e6863"
+        },
+        "sdk::python::src::ripresa::_lease::_Backstop": {
+          "file": "sdk/python/src/ripresa/_lease.py",
+          "signature_hash": "27845c1d5a01833bf9365911dd5342c55aee26cb6f2ab61ba440c3670bd048fc"
+        },
+        "sdk::python::src::ripresa::_lease::deadline_margin": {
+          "file": "sdk/python/src/ripresa/_lease.py",
+          "signature_hash": "c70946b2232fffbbd679bf14ed5c800a78336049bf8bdc1b213222c143178a21"
+        }
+      },
+      "verifier_files": {
+        "e2e/tests/sdk-python/fencing.e2e.ts": {
+          "content_hash": "04f74b9acedbd247d2fd4651e0e20d01483362a79105651437811af0fd70a204"
+        },
+        "e2e/tests/sdk-python/lease-race.e2e.ts": {
+          "content_hash": "c61221ba977893302ca87849dcaa0801cb770a4553cde961cf10390b8da94f2a"
+        },
+        "e2e/tests/sdk-python/stuck.e2e.ts": {
+          "content_hash": "d10d9c9ca1e09166012d009fea11b0ba81c67748701e94a6b86a050db6dfc291"
+        },
+        "e2e/tests/sdk-python/suspended.e2e.ts": {
+          "content_hash": "7278246f3e3adbf63a45797ed3b4455c404435eaf44b9e58454cefe37868cf66"
+        }
+      }
+    },
+    "operation.python::replay": {
+      "signatures": {
+        "sdk::python::src::ripresa::_context::Context::_replay": {
+          "file": "sdk/python/src/ripresa/_context.py",
+          "signature_hash": "b6d802efe2bbaa2742456b0378656b159a634708a16182014d6621beabf7614b"
+        },
+        "sdk::python::src::ripresa::_context::_Base::patched": {
+          "file": "sdk/python/src/ripresa/_context.py",
+          "signature_hash": "56b6a71aa377acc34b4231c0163450969c40c87e64b8114c9a2881c782a3239c"
+        },
+        "sdk::python::src::ripresa::_run::Run::diverged": {
+          "file": "sdk/python/src/ripresa/_run.py",
+          "signature_hash": "6240b327dfafd4ac81773616d42b8864eb99d9f6229c6ded274e47449e4c8fdb"
+        },
+        "sdk::python::src::ripresa::_run::Run::flush": {
+          "file": "sdk/python/src/ripresa/_run.py",
+          "signature_hash": "fff24f9adfdb8fee2fed318e5df96327319809f48555094097bcd0484d20b953"
+        },
+        "sdk::python::src::ripresa::_run::Run::lookup": {
+          "file": "sdk/python/src/ripresa/_run.py",
+          "signature_hash": "6915dc83f5e18f7b38475610914357239a5c74cd4ebc0e4de676afaf66bee2a3"
+        },
+        "sdk::python::src::ripresa::_run::Run::patched": {
+          "file": "sdk/python/src/ripresa/_run.py",
+          "signature_hash": "56b6a71aa377acc34b4231c0163450969c40c87e64b8114c9a2881c782a3239c"
+        },
+        "sdk::python::src::ripresa::_run::Run::quarantine": {
+          "file": "sdk/python/src/ripresa/_run.py",
+          "signature_hash": "7d510cd9f8b726870c02954208ccae249481c5cc016aa560b7c43cd7b1593a06"
+        },
+        "sdk::python::src::ripresa::_run::Run::reserve": {
+          "file": "sdk/python/src/ripresa/_run.py",
+          "signature_hash": "80c2c2da1eec9e2e6a637bbf94ef923226903a5459d10f31862b15ca180dc56b"
+        },
+        "sdk::python::src::ripresa::_run::Run::returning": {
+          "file": "sdk/python/src/ripresa/_run.py",
+          "signature_hash": "519a29b4dab8b4488e3b24c2770e451d9ef12e57235b9ca9142393eb21fcb182"
+        },
+        "sdk::python::src::ripresa::_stepfail::rebuild": {
+          "file": "sdk/python/src/ripresa/_stepfail.py",
+          "signature_hash": "38dca02d3ff28f2a44dddbc309c95410ea77fa9b63d9a1937710b9247154babd"
+        },
+        "sdk::python::src::ripresa::_stepfail::survived": {
+          "file": "sdk/python/src/ripresa/_stepfail.py",
+          "signature_hash": "752aa4df10b293aaaef65a79c6321ea207fbe1339f77376b5b91acfc9c7ab51b"
+        }
+      },
+      "verifier_files": {
+        "e2e/tests/sdk-python/replay-unread.e2e.ts": {
+          "content_hash": "068a90e9178dfebfad21ecdb51c30172f242e8dd3208aa5f43d84304e1375854"
+        },
+        "e2e/tests/sdk-python/replay.e2e.ts": {
+          "content_hash": "8ea60c887f1589110b6d8b05ff7f85436bf51fddf9123ada0807363156775161"
+        },
+        "e2e/tests/sdk-python/step-failures.e2e.ts": {
+          "content_hash": "a375393cf34befa0986747dbb2488d31014711c9e9742004a3500a68b526df35"
+        },
+        "e2e/tests/sdk-python/versioning.e2e.ts": {
+          "content_hash": "f0873e8dc8a17164c0bfb4bf790d8f13ac49f8b31109ed69d2064b7877472d91"
+        }
+      }
+    },
+    "operation.python::step": {
+      "signatures": {
+        "sdk::python::src::ripresa::_context::Context::_race": {
+          "file": "sdk/python/src/ripresa/_context.py",
+          "signature_hash": "2cb7f7dcc8f9e5bd77eaef695b26dbce352b838d66deb5b6dcf053640ac3bc16"
+        },
+        "sdk::python::src::ripresa::_context::Context::_step_at": {
+          "file": "sdk/python/src/ripresa/_context.py",
+          "signature_hash": "891016b45e3bd4ef65baa07f01c907607a3f8d7b6d43e7264443571aabb236f3"
+        },
+        "sdk::python::src::ripresa::_context::Context::race": {
+          "file": "sdk/python/src/ripresa/_context.py",
+          "signature_hash": "9dd36200f454a717c81e92e5ec89601dc4bc986eb7db97eff13b61a296bdda73"
+        },
+        "sdk::python::src::ripresa::_context::Context::step": {
+          "file": "sdk/python/src/ripresa/_context.py",
+          "signature_hash": "e954e97bfc9eb2fff0591a30faebeb8cad51cf51457e9a75332cce167c76e844"
+        },
+        "sdk::python::src::ripresa::_context::SyncContext::step": {
+          "file": "sdk/python/src/ripresa/_context.py",
+          "signature_hash": "a8cffab96c2d3325d1091ce32def26957696535d9d051d573ed482f3aac60165"
+        },
+        "sdk::python::src::ripresa::_context::_Base::_started": {
+          "file": "sdk/python/src/ripresa/_context.py",
+          "signature_hash": "005fac56f1a1354b24811e1f0f27afb8718498c2470108f996e82fcb68d84b1a"
+        },
+        "sdk::python::src::ripresa::_context::_Base::fencing_token": {
+          "file": "sdk/python/src/ripresa/_context.py",
+          "signature_hash": "cb4fa3b6708388c673d9699e537a03c502f04e283a0cd9700294a937fc4c84e9"
+        },
+        "sdk::python::src::ripresa::_context::_Base::idempotency_key": {
+          "file": "sdk/python/src/ripresa/_context.py",
+          "signature_hash": "ed1bdeb45895204dd851f1130ca796ffc65fa5265adab93320a2bebd8bef6e8e"
+        },
+        "sdk::python::src::ripresa::_run::Run::step_failed": {
+          "file": "sdk/python/src/ripresa/_run.py",
+          "signature_hash": "91370566feba7fffec51b7b4847333709e403683d57dae9446927eb88e53b4c2"
+        }
+      },
+      "verifier_files": {
+        "e2e/tests/sdk-python/keys.e2e.ts": {
+          "content_hash": "8883757a8c43727ccb1c72f20e10cc4498d0ebe53bc444d4007ea04c816ded44"
+        },
+        "e2e/tests/sdk-python/replay.e2e.ts": {
+          "content_hash": "8ea60c887f1589110b6d8b05ff7f85436bf51fddf9123ada0807363156775161"
+        },
+        "e2e/tests/sdk-python/step-failures.e2e.ts": {
+          "content_hash": "a375393cf34befa0986747dbb2488d31014711c9e9742004a3500a68b526df35"
+        }
+      }
+    },
+    "operation.python::transaction": {
+      "signatures": {
+        "sdk::python::src::ripresa::_context::Context::transaction": {
+          "file": "sdk/python/src/ripresa/_context.py",
+          "signature_hash": "49f56d1655dd83b1f5274961af67532192d9840e77cb556ca3c061342c726830"
+        },
+        "sdk::python::src::ripresa::_context::SyncContext::transaction": {
+          "file": "sdk/python/src/ripresa/_context.py",
+          "signature_hash": "1ba12e33df5e7555333f9d9fcdbfe12809692ef61ef6335b6733d992adc0d209"
+        },
+        "sdk::python::src::ripresa::_transaction::_Hold::_restore": {
+          "file": "sdk/python/src/ripresa/_transaction.py",
+          "signature_hash": "f21d0bff476b6673402665d1341b39e61afd726242b1dd35d101afcac810344f"
+        },
+        "sdk::python::src::ripresa::_transaction::_attempt": {
+          "file": "sdk/python/src/ripresa/_transaction.py",
+          "signature_hash": "95f86164e442da4b4ebf5a6f2cfa29c90290155dedf2aee3b7a662c1c5695efc"
+        },
+        "sdk::python::src::ripresa::_transaction::_attempt_sync": {
+          "file": "sdk/python/src/ripresa/_transaction.py",
+          "signature_hash": "4b447989ee7febdfbf4c8031758f99260f225748934a5d5e83ff936b5a4f5dca"
+        },
+        "sdk::python::src::ripresa::_transaction::_doubt": {
+          "file": "sdk/python/src/ripresa/_transaction.py",
+          "signature_hash": "fe01079bb917c2aa99277511562d1bb53f2153f1c0ab473fdea947bac2110a21"
+        },
+        "sdk::python::src::ripresa::_transaction::probe": {
+          "file": "sdk/python/src/ripresa/_transaction.py",
+          "signature_hash": "e6682a090a4201ef12ef212602fcdd7db9175e7a0463a9c4b5520b87b72d3c2a"
+        },
+        "sdk::python::src::ripresa::_transaction::probe_sync": {
+          "file": "sdk/python/src/ripresa/_transaction.py",
+          "signature_hash": "fea3e2fac07c0502b90ba83e87999181062499adfdae830d580cb05a5196b5ba"
+        },
+        "sdk::python::src::ripresa::_transaction::transact": {
+          "file": "sdk/python/src/ripresa/_transaction.py",
+          "signature_hash": "c46caf328b3b59c7930d65fbffb1ebbaf870f5c5477e3ec43615146072f6cf63"
+        },
+        "sdk::python::src::ripresa::_transaction::transact_sync": {
+          "file": "sdk/python/src/ripresa/_transaction.py",
+          "signature_hash": "e5fc3d80b4b72b7607e67ff14c4f62b6b3d3a3343a0b51a614296c9b1ff95eaa"
+        },
+        "sdk::python::src::ripresa::_worker::Worker::_open_transaction_pools": {
+          "file": "sdk/python/src/ripresa/_worker.py",
+          "signature_hash": "edd9779a871e76b8b4ae37de9b9aa056a7084db3b7cdbbc6a5bd362b8add77d2"
+        }
+      },
+      "verifier_files": {
+        "e2e/tests/sdk-python/transaction-abort.e2e.ts": {
+          "content_hash": "9820f2541e76257f484dc7105df9586ddd8a4f265302c151611caa417ae424c5"
+        },
+        "e2e/tests/sdk-python/transaction-faults.e2e.ts": {
+          "content_hash": "56b46d2de049aea3fcabf44195f931fcd9d8d55da92d950b17e64d9c64809bda"
+        },
+        "e2e/tests/sdk-python/transaction-pool.e2e.ts": {
+          "content_hash": "fe52bbd9c3a198eb27eb0bb50f570f2c471b87d1b437c4a06226d749e959cb56"
+        },
+        "e2e/tests/sdk-python/transactions.e2e.ts": {
+          "content_hash": "9d4cac9451d48bb24d484127f060770a9e7efe9552b9a0be46d70dea82f716a9"
+        }
+      }
+    },
+    "operation.python::virtual_time": {
+      "signatures": {
+        "sdk::python::src::ripresa::_clock::VirtualClock::_still": {
+          "file": "sdk/python/src/ripresa/_clock.py",
+          "signature_hash": "509ab03fbc083bb0b56aba3dee196a59fe139d21c8a9256aae8000e78456f9c5"
+        },
+        "sdk::python::src::ripresa::_clock::VirtualClock::advance": {
+          "file": "sdk/python/src/ripresa/_clock.py",
+          "signature_hash": "7ebe84b19fb8719832cba1569cc7819804dc9f63b9ca273fa64a096713168c0e"
+        },
+        "sdk::python::src::ripresa::_clock::sync_fake_now": {
+          "file": "sdk/python/src/ripresa/_clock.py",
+          "signature_hash": "560da26b867c86f9fe7ddcc66e59593a14661bfa910f6c5a76f1801e34966003"
+        },
+        "sdk::python::src::ripresa::_worker::Worker::held_attempts": {
+          "file": "sdk/python/src/ripresa/_worker.py",
+          "signature_hash": "2707b7a0c0a610cdc1b5b8945112a400ada2221a22a0ab5b13040fa1db9da0a2"
+        }
+      },
+      "verifier_files": {
+        "e2e/tests/sdk-python/virtual-clock-gate.e2e.ts": {
+          "content_hash": "c29c72885dbd1420a75ee4977be9aa2d384662771866d1c59deb484488efd8d0"
+        },
+        "e2e/tests/sdk-python/virtual-clock-jump.e2e.ts": {
+          "content_hash": "4c8d164eda0c9ce62c6a3b5fa52280f8cab8ada40853c09f6f596c01660b50a9"
+        },
+        "e2e/tests/sdk-python/virtual-clock-leases.e2e.ts": {
+          "content_hash": "6c26f12c64909dfcff791e74fa7795ab38d0d73d3ff7ff2028278f65fbe75dff"
+        }
+      }
+    },
+    "operation.python::wait": {
+      "signatures": {
+        "sdk::python::src::ripresa::_context::Context::continue_as_new": {
+          "file": "sdk/python/src/ripresa/_context.py",
+          "signature_hash": "58010245e7511afa0a71338ae51096d9514d99cb81a3f5793575250586361eda"
+        },
+        "sdk::python::src::ripresa::_context::Context::receive": {
+          "file": "sdk/python/src/ripresa/_context.py",
+          "signature_hash": "ea2461640663ccca05e16ef4626d3d7376c171a87f28395d0e806b8e0459d875"
+        },
+        "sdk::python::src::ripresa::_context::Context::send": {
+          "file": "sdk/python/src/ripresa/_context.py",
+          "signature_hash": "11a290a6aa87a56c650a322f8750710b17607ecc1c6c84e95cc01badb22e7e4a"
+        },
+        "sdk::python::src::ripresa::_context::Context::sleep": {
+          "file": "sdk/python/src/ripresa/_context.py",
+          "signature_hash": "54bd49bd0c1ab0a64655c5cd9bb5aa78489d096d9cd2293b4697375925cbd64f"
+        },
+        "sdk::python::src::ripresa::_context::Context::sleep_until": {
+          "file": "sdk/python/src/ripresa/_context.py",
+          "signature_hash": "2c1a371a4ee66c790ce3d3b3afdf24dacc55001788b6b1ca8daa16071809f451"
+        },
+        "sdk::python::src::ripresa::_context::Context::spawn": {
+          "file": "sdk/python/src/ripresa/_context.py",
+          "signature_hash": "b5ffcc464dc412f0922d2518cf27fb7ae381b45338163c3a726354b6162f619e"
+        },
+        "sdk::python::src::ripresa::_context::Context::wait_all": {
+          "file": "sdk/python/src/ripresa/_context.py",
+          "signature_hash": "ab65fcb45d82152865ed507f8ffa5a31eaeedaf331f0364c38a9d0c72ed29602"
+        },
+        "sdk::python::src::ripresa::_context::Context::wait_first": {
+          "file": "sdk/python/src/ripresa/_context.py",
+          "signature_hash": "3775654f489a07a6d5db884842555c81cd346262735f2c3c32b492c6463ed39d"
+        },
+        "sdk::python::src::ripresa::_run::Run::resleep": {
+          "file": "sdk/python/src/ripresa/_run.py",
+          "signature_hash": "d9882ace0db94b2f0fcd18444491d3135f6150737dd24ddd612e6edaa20af83f"
+        },
+        "sdk::python::src::ripresa::_run::Run::suspend": {
+          "file": "sdk/python/src/ripresa/_run.py",
+          "signature_hash": "1b53f29b0ce3587d701e813bdd5c949c09df3661b873d23106654a62bface19c"
+        },
+        "sdk::python::src::ripresa::_run::Run::wait": {
+          "file": "sdk/python/src/ripresa/_run.py",
+          "signature_hash": "b9c814b45da96d17ba75aec3bbcd584f69c559c91fd243fa0631623e15738ecc"
+        },
+        "sdk::python::src::ripresa::_waits::child_outcome": {
+          "file": "sdk/python/src/ripresa/_waits.py",
+          "signature_hash": "67a889e9c5078548b3b8c5d4ac1f65b266c95b3fba89c4889f8ec05cb0d3fb52"
+        },
+        "sdk::python::src::ripresa::_waits::message_json": {
+          "file": "sdk/python/src/ripresa/_waits.py",
+          "signature_hash": "dcb2aa3638e9d88a24d0b6b2ffa4926a685236336d5d4eb9e61aaf9ea983250a"
+        },
+        "sdk::python::src::ripresa::_waits::wait_outcome": {
+          "file": "sdk/python/src/ripresa/_waits.py",
+          "signature_hash": "afb69ccbe60fc49a364c2c1f5cc61338341b3648d32beb44d0ab94ee5055c995"
+        }
+      },
+      "verifier_files": {
+        "e2e/tests/sdk-python/sleep.e2e.ts": {
+          "content_hash": "7649d6d32bf251c4fb6d557c4b2e8c4af29d75d9203fcc857e2d6ce6ad8b38bd"
+        },
+        "e2e/tests/sdk-python/suspended.e2e.ts": {
+          "content_hash": "7278246f3e3adbf63a45797ed3b4455c404435eaf44b9e58454cefe37868cf66"
+        },
+        "e2e/tests/sdk-python/wait-deadlock.e2e.ts": {
+          "content_hash": "46a486e9987b2fbfa27ed98e77dbfe17b9c8ba7853b223afeec381964af0b5a3"
+        },
+        "e2e/tests/sdk-python/waits.e2e.ts": {
+          "content_hash": "88a78e87a83f6765e0778ed3e653ff4f3a0f939970c20e5493243951eb2fae35"
+        }
+      }
+    },
+    "operation.schedules::calendar": {
+      "verifier_files": {
+        "e2e/tests/schedules/cron-days.e2e.ts": {
+          "content_hash": "0a39ee7285ece1dc4462546dec9d4938eab377c10ef9faccdc8105e4e1612161"
+        },
+        "e2e/tests/schedules/dst.e2e.ts": {
+          "content_hash": "7b6ef346560d92734b563a986b38f755c1e673973a95ad24a2764d27e4f17808"
+        },
+        "e2e/tests/schedules/fire-times.e2e.ts": {
+          "content_hash": "bb20192f170ce42af17fd226b99ddb5db7f7be5e18821ad2acafeb69d5c42f67"
+        },
+        "e2e/tests/schedules/validation.e2e.ts": {
+          "content_hash": "3aaa5ea6ef1631379866935e03b0c4cf8f22d9924fe19060b6aaa71587059fa4"
+        },
+        "e2e/tests/schedules/zones.e2e.ts": {
+          "content_hash": "a26bea450fdaa24ee293780090eaf4a1874c2a6861a79d701b12827f8fe2ab5b"
+        }
+      }
+    },
+    "operation.schedules::control": {
+      "verifier_files": {
+        "e2e/tests/schedules/audit.e2e.ts": {
+          "content_hash": "ef5ddd46aa3c36e9d27909bab78ec103665f38d3bea1a259725662384f319f02"
+        },
+        "e2e/tests/schedules/handled.e2e.ts": {
+          "content_hash": "3a9dc4079c6962d40c736d1f82761aecbe4f7678835229e20318a51483a1dedb"
+        },
+        "e2e/tests/schedules/quarantine.e2e.ts": {
+          "content_hash": "d87e2ad9bb60d18f37773b00b2199613b65b80be47f29cef1b9590a6a84b13fd"
+        }
+      }
+    },
+    "operation.schedules::declare": {
+      "verifier_files": {
+        "e2e/tests/schedules/declare.e2e.ts": {
+          "content_hash": "770c7bc469ec50df9cddd3f49846966af0c584f5b8bb90c002e5ab05cc77c26c"
+        },
+        "e2e/tests/schedules/owners.e2e.ts": {
+          "content_hash": "9fcb57ecf6ecc8a379ffd58e22450f1ebcb65d7621780bc2b0b6646f11c994e0"
+        },
+        "e2e/tests/schedules/redefine.e2e.ts": {
+          "content_hash": "1a792072d65a1b8e43da94353c8add467f8578e37d21627280b4d0efe4c644e1"
+        },
+        "e2e/tests/schedules/stale.e2e.ts": {
+          "content_hash": "317fd467e318b1775c3511aefe340e85f87c4c423695ef1cc5a0309ef39df86a"
+        }
+      }
+    },
+    "operation.schedules::fire": {
+      "verifier_files": {
+        "e2e/tests/schedules/backpressure.e2e.ts": {
+          "content_hash": "35840dbbd31e8f99a15d0fada1fc17365e5d209bdcb872dd35ca4c10be58474a"
+        },
+        "e2e/tests/schedules/plans.e2e.ts": {
+          "content_hash": "54abeb1c13029761856fa4fe1a8d6a5a1b73ee2111fb4b8182c113789be78868"
+        },
+        "e2e/tests/schedules/policies.e2e.ts": {
+          "content_hash": "6f3ddbb3827c6eafff3b13bf6e8d67d273304a516910f2926a92291b90cf8414"
+        },
+        "e2e/tests/schedules/quarantine.e2e.ts": {
+          "content_hash": "d87e2ad9bb60d18f37773b00b2199613b65b80be47f29cef1b9590a6a84b13fd"
+        },
+        "e2e/tests/schedules/tick.e2e.ts": {
+          "content_hash": "ba13dd283c66be19d57ff070c0be9e4938f40d1c5f2a217ec7e534d99bcf4a0a"
+        }
+      }
+    },
+    "operation.signals::cascade": {
+      "verifier_files": {
+        "e2e/tests/waits/batches.e2e.ts": {
+          "content_hash": "7d2428411502235ef2e1416c7b191bf84292bebf0b0336199d4eb2f0f3988fea"
+        },
+        "e2e/tests/waits/cascade.e2e.ts": {
+          "content_hash": "4d6e19192282a3c6661ba7a83d7ca438e6cebda1fdd6943e5b54da1e37ffd55b"
+        }
+      }
+    },
+    "operation.signals::continue_run": {
+      "verifier_files": {
+        "e2e/tests/engine/runs.e2e.ts": {
+          "content_hash": "d7d544e24e7c81e356c8cafb7fa05e083d641d52a8718f473649ce22519962fa"
+        },
+        "e2e/tests/versioning/writers.e2e.ts": {
+          "content_hash": "0c0c091694877ec6ce3b0a234924350b13920729a92cee3f2be86f4bdf05d90d"
+        },
+        "e2e/tests/waits/children.e2e.ts": {
+          "content_hash": "4d8640f355bac805fbc6465ef98f3bd5232ae6d3ef66558c3000d6db7e8ed12d"
+        }
+      }
+    },
+    "operation.signals::resolve": {
+      "verifier_files": {
+        "e2e/tests/waits/fence.e2e.ts": {
+          "content_hash": "e84fae4b7ceff7eb038dcaac269d6d190cf4858aa49b2651fa16cb2274cc1946"
+        },
+        "e2e/tests/waits/mailbox.e2e.ts": {
+          "content_hash": "85e9a596cce26544371451f5cb0583c76cc330cb447a7a21a05bc6508e8b4428"
+        },
+        "e2e/tests/waits/timeouts.e2e.ts": {
+          "content_hash": "e995d81c155408b4f243d2659382a0c18cd77eb723c0c2bdeaba821c9581ce08"
+        }
+      }
+    },
+    "operation.signals::spawn": {
+      "verifier_files": {
+        "e2e/tests/waits/admission.e2e.ts": {
+          "content_hash": "a9bd6072d4836381a9080158633a209d1411d70ed748ee6140adbb83453c0713"
+        },
+        "e2e/tests/waits/children.e2e.ts": {
+          "content_hash": "4d8640f355bac805fbc6465ef98f3bd5232ae6d3ef66558c3000d6db7e8ed12d"
+        }
+      }
+    },
+    "operation.signals::wait": {
+      "verifier_files": {
+        "e2e/tests/flow/waits.e2e.ts": {
+          "content_hash": "de6ce3f7e37a060948f303c677b13154bccf28887d562e01af987d2a2e89f580"
+        },
+        "e2e/tests/waits/deadlock.e2e.ts": {
+          "content_hash": "c25e91efd040d0f5a57e5a4fcf91e037f1b7ac8e43684e34f4a64092069d9c75"
+        },
+        "e2e/tests/waits/replay.e2e.ts": {
+          "content_hash": "32bdfc4274a4eb3570b0cf628f91e32505282611d2d7a506374c1e5e636ccb23"
+        }
+      }
+    },
+    "operation.telemetry::capture": {
+      "verifier_files": {
+        "e2e/tests/metrics/counts.e2e.ts": {
+          "content_hash": "4707d8ecaa1ce03d04ba4e2b8c84557b4896e788244e70204f18eaccfb531efa"
+        },
+        "e2e/tests/metrics/provenance.e2e.ts": {
+          "content_hash": "0f790d61b8a7a0588c46352fdbcc8ad67b3970742b233ce38121b3251f027d5b"
+        }
+      }
+    },
+    "operation.telemetry::demand": {
+      "verifier_files": {
+        "e2e/tests/metrics/demand.e2e.ts": {
+          "content_hash": "92deeb8f3fb622b984235b3932165ec503fdd7138bddf0b2536039737f270736"
+        }
+      }
+    },
+    "operation.telemetry::explain": {
+      "verifier_files": {
+        "e2e/tests/engine/audit-order.e2e.ts": {
+          "content_hash": "dda60ab441c2d79024b95874409775b2fd560e25f765c01a115cd41547e3828a"
+        },
+        "e2e/tests/metrics/explain.e2e.ts": {
+          "content_hash": "dcc1c11dc91d49751efe6d952a52c80374826c50ab22ddf6abdc519909de223d"
+        }
+      }
+    },
+    "operation.telemetry::fold": {
+      "verifier_files": {
+        "e2e/tests/metrics/fold.e2e.ts": {
+          "content_hash": "f6057ab239a482bffd22a5ea9bd66d7060ea51b861189d04f1bb2fe4aab31b95"
+        },
+        "e2e/tests/metrics/tick.e2e.ts": {
+          "content_hash": "9c6c45078e90a1b46744d99981ff61d00176c0fc0204093de12f3572906b619a"
+        },
+        "specs/MetricRounds.tla": {
+          "content_hash": "ae351c46bc172db84c25422c0defdb230dc76ee4e8b00403aac1d1de5b5808f2"
+        }
+      }
+    },
+    "operation.telemetry::lag": {
+      "verifier_files": {
+        "e2e/tests/cli/doctor.e2e.ts": {
+          "content_hash": "f79c5569cdc97ce84768fcf4bb12e4ab63782b0919ae3dbb3e9c88ff371035be"
+        },
+        "e2e/tests/maintenance/idle-jobs.e2e.ts": {
+          "content_hash": "25a8ee47ba4f81f777fc2b5f4fc9a7397d3520201cfe5518812ed7ea916cf078"
+        },
+        "e2e/tests/metrics/scrape.e2e.ts": {
+          "content_hash": "89e7a620b8026f7720a85c08c5d74872a4c912431d4d715b57087d785eb423b4"
+        }
+      }
+    },
+    "operation.telemetry::recount": {
+      "verifier_files": {
+        "e2e/tests/metrics/repair.e2e.ts": {
+          "content_hash": "93406c267bbae36e2fd045ff2e64e91ea0d78880136c66fab6cc32da66f4854d"
+        }
+      }
+    },
+    "operation.telemetry::scrape": {
+      "verifier_files": {
+        "e2e/tests/metrics/scrape.e2e.ts": {
+          "content_hash": "89e7a620b8026f7720a85c08c5d74872a4c912431d4d715b57087d785eb423b4"
+        }
+      }
+    },
+    "operation.transactions::record": {
+      "verifier_files": {
+        "e2e/tests/sdk-python/transaction-pool.e2e.ts": {
+          "content_hash": "fe52bbd9c3a198eb27eb0bb50f570f2c471b87d1b437c4a06226d749e959cb56"
+        },
+        "e2e/tests/sdk-python/transaction-sql.e2e.ts": {
+          "content_hash": "d1234216295c2e3b720b130e0b8126d9ed00209222457809de188617af438a46"
+        }
+      }
+    },
+    "operation.typescript::dispatch": {
+      "signatures": {
+        "sdk::typescript::src::worker::Worker::#awaitStragglers": {
+          "file": "sdk/typescript/src/worker.ts",
+          "signature_hash": "6d54a15114096d7263cdcfe4b07b1c0b23c9f405db9730a14d23d79730d9d3b7"
+        },
+        "sdk::typescript::src::worker::Worker::#claimLoop": {
+          "file": "sdk/typescript/src/worker.ts",
+          "signature_hash": "d41f6edb5b35166b6329b97d81ead1282dc65645e1077965d2e83ecf140fa239"
+        },
+        "sdk::typescript::src::worker::Worker::#execute": {
+          "file": "sdk/typescript/src/worker.ts",
+          "signature_hash": "8e1a8d692abc97d8c2257eaf76d4370dd1a9dcc39cc3644bf417f631dd15fc6c"
+        },
+        "sdk::typescript::src::worker::Worker::#late": {
+          "file": "sdk/typescript/src/worker.ts",
+          "signature_hash": "b64b5fa3714ed7075f87e2702c1a8cdf4b60feab59a8b710a98b8226cdea4e71"
+        },
+        "sdk::typescript::src::worker::Worker::#shutdown": {
+          "file": "sdk/typescript/src/worker.ts",
+          "signature_hash": "913e3505e88590b55151972ec1305673bbf551f630fc5c1a28189e5326f20f4a"
+        },
+        "sdk::typescript::src::worker::Worker::#tickLoop": {
+          "file": "sdk/typescript/src/worker.ts",
+          "signature_hash": "7a6bcffe1b0feb7938f7e9beb26afe197f4737e3cccb119f06af3aa322413fb9"
+        },
+        "sdk::typescript::src::worker::Worker::run": {
+          "file": "sdk/typescript/src/worker.ts",
+          "signature_hash": "ed82d0a216a49090f1213b80af2539e0b77808b0aaae7a008dc97c376442d534"
+        }
+      },
+      "verifier_files": {
+        "e2e/tests/sdk-typescript/drain.e2e.ts": {
+          "content_hash": "b7597e3303bdf659a1c228a576c80c2d8b88586419a96e856cfd96e41e990f9c"
+        },
+        "e2e/tests/sdk-typescript/flow.e2e.ts": {
+          "content_hash": "076f7b2ebb0a2ad6171950a1cdb4bad8e8a3d06e4ed9071bbf419cd206f2511e"
+        },
+        "e2e/tests/sdk-typescript/rates.e2e.ts": {
+          "content_hash": "b1d924b53c76477cb624c568998443de54f050673cc93535446d732dfef8df71"
+        },
+        "e2e/tests/sdk-typescript/worker.e2e.ts": {
+          "content_hash": "3487146954ceacb297f58c208e20d3c1fb21748f5e8833e10ef85aa4467299f9"
+        }
+      }
+    },
+    "operation.typescript::keep": {
+      "signatures": {
+        "sdk::typescript::src::keeper-thread::exitProcess": {
+          "file": "sdk/typescript/src/keeper-thread.ts",
+          "signature_hash": "7fe55109b2d832b134086adfb506c66f8789b6101f29c13eea5145bc0f06628c"
+        },
+        "sdk::typescript::src::keeper-thread::renewLoop": {
+          "file": "sdk/typescript/src/keeper-thread.ts",
+          "signature_hash": "2e5b8ef05e3e21b93744914ea2d52a8e22891fb4f38e3c373ac754d998b12097"
+        },
+        "sdk::typescript::src::keeper-thread::watch": {
+          "file": "sdk/typescript/src/keeper-thread.ts",
+          "signature_hash": "c5e327295f929f09665ca3fe38d8f1a233cb72bd604970376ac356b82c502111"
+        },
+        "sdk::typescript::src::keeper-thread::watchdog": {
+          "file": "sdk/typescript/src/keeper-thread.ts",
+          "signature_hash": "38959a9f9760c4b9850022908b4202a6713eae7b7320e10835b21cbd053b7d96"
+        },
+        "sdk::typescript::src::lease::Lease::held": {
+          "file": "sdk/typescript/src/lease.ts",
+          "signature_hash": "63a51490a24102494cbec7ae83f815c205e548efeec34172c7a17e4c9633c197"
+        },
+        "sdk::typescript::src::lease::Leases::acquire": {
+          "file": "sdk/typescript/src/lease.ts",
+          "signature_hash": "b91f8267be8febad9c9659bfce442f4c29407a4c7a0d40dfe788dee49ff07e12"
+        },
+        "sdk::typescript::src::lease::Leases::release": {
+          "file": "sdk/typescript/src/lease.ts",
+          "signature_hash": "1bc1505db9710266d437cc1c30e820b57e2e9468614f8099a95935a9aae04a61"
+        }
+      },
+      "verifier_files": {
+        "e2e/tests/sdk-typescript/fencing.e2e.ts": {
+          "content_hash": "c0813606a5ad8dc94787713d13dd0fa0cabf6852fc89efacbca4b028112542df"
+        },
+        "e2e/tests/sdk-typescript/stuck.e2e.ts": {
+          "content_hash": "90a2a4289d688b4059702132c43f6687edeb4a6e502e26964e0f5d7c74fa8585"
+        }
+      }
+    },
+    "operation.typescript::produce": {
+      "signatures": {
+        "sdk::typescript::src::app::App::enqueueMany": {
+          "file": "sdk/typescript/src/app.ts",
+          "signature_hash": "f075c5d7fee88271093e8e6e9af266b1c1552add7d31bc8c0afd8a93c751ffa4"
+        },
+        "sdk::typescript::src::app::App::reconcileSchedules": {
+          "file": "sdk/typescript/src/app.ts",
+          "signature_hash": "65335b6d218d95a3afb740c285c1a5dc01b4ecb0373ef9fa5a7d9c24c37388da"
+        },
+        "sdk::typescript::src::app::App::send": {
+          "file": "sdk/typescript/src/app.ts",
+          "signature_hash": "baca7f01e7bfacc246f579ab2ecf95bdbceda6b5990fe51d06339c70e302b6f5"
+        },
+        "sdk::typescript::src::app::App::task": {
+          "file": "sdk/typescript/src/app.ts",
+          "signature_hash": "e63821d8d7c2187061974270525e7136565348d0bae5f0530462e8f37bf7ca75"
+        },
+        "sdk::typescript::src::app::TaskHandle::enqueue": {
+          "file": "sdk/typescript/src/app.ts",
+          "signature_hash": "25228b3da8309d8f6d507876854f234418dbc1a0e0eaeba840f8b714f02ce124"
+        },
+        "sdk::typescript::src::app::TaskRef::result": {
+          "file": "sdk/typescript/src/app.ts",
+          "signature_hash": "f98ad430a6b63abe468feb9baa696ca44f19ce6a6098f6b25a2ce8c8217eafea"
+        },
+        "sdk::typescript::src::sql::ENQUEUE": {
+          "file": "sdk/typescript/src/sql.ts",
+          "signature_hash": "31e4e721a3af8c28be4c338d212b248f8288f1e30d3951fcffc05356504cf367"
+        },
+        "sdk::typescript::src::sql::ENQUEUE_MANY": {
+          "file": "sdk/typescript/src/sql.ts",
+          "signature_hash": "eace35b5af6de96827c3666774157cb7f7455dbe2c3c8328c11e05740bb35c81"
+        },
+        "sdk::typescript::src::sql::PRODUCER_SEND": {
+          "file": "sdk/typescript/src/sql.ts",
+          "signature_hash": "ff2bf876026b49f6f0ab10779a2c978c4e43d38b12410eccdf50c08535408161"
+        }
+      },
+      "verifier_files": {
+        "e2e/tests/sdk-typescript/keys.e2e.ts": {
+          "content_hash": "0be9c431119f467c7cb860caf00981731b83ed296843b0ff98ba9a5c9589135c"
+        },
+        "e2e/tests/sdk-typescript/producer.e2e.ts": {
+          "content_hash": "1600c545ef4e5d4320482b6ddaeaac2e62458c6bee4054941dfc187741fccfaf"
+        },
+        "e2e/tests/sdk-typescript/schedules.e2e.ts": {
+          "content_hash": "66b00ce61881d76601ac150b61aa47cf39ef4bc5b416ef6ec622f097e05c4e7c"
+        }
+      }
+    },
+    "operation.typescript::replay": {
+      "signatures": {
+        "sdk::typescript::src::context::Context::continueAsNew": {
+          "file": "sdk/typescript/src/context.ts",
+          "signature_hash": "d68cb2d89b34d1bef8eb533a9a13bca2f3ac47d03ae1676664466e14056b287a"
+        },
+        "sdk::typescript::src::context::Context::idempotencyKey": {
+          "file": "sdk/typescript/src/context.ts",
+          "signature_hash": "94184be8706675592e863554c90e0417b3dd8a474d14db86582716c97a137415"
+        },
+        "sdk::typescript::src::context::Context::race": {
+          "file": "sdk/typescript/src/context.ts",
+          "signature_hash": "dbfad71e3983a0dfa9e59e9d40c66b22d6520f42eb191453958f930e4431a58d"
+        },
+        "sdk::typescript::src::context::Context::receive": {
+          "file": "sdk/typescript/src/context.ts",
+          "signature_hash": "95600f3b22a62b7b88a377deb232621c0e57df1f7c27dfaa60d69e551db6dbb2"
+        },
+        "sdk::typescript::src::context::Context::sleep": {
+          "file": "sdk/typescript/src/context.ts",
+          "signature_hash": "82684065fe59fa144b9d63236209ec1cc71df4621fe39c859fa51fdc1d14b644"
+        },
+        "sdk::typescript::src::context::Context::step": {
+          "file": "sdk/typescript/src/context.ts",
+          "signature_hash": "3489b72dd41d38de76d130ba2276650e378be701a8b237d49da54f9697f85a2a"
+        },
+        "sdk::typescript::src::context::Context::waitAll": {
+          "file": "sdk/typescript/src/context.ts",
+          "signature_hash": "927af85391a2287040d503b54cd8d5b9f767912131bbc46cd0f8e9158e64104e"
+        },
+        "sdk::typescript::src::context::Context::waitFirst": {
+          "file": "sdk/typescript/src/context.ts",
+          "signature_hash": "2a8d5b298a50cf34a7b2dfc128b6ef5424f1e200101b42721a9fcc29318ae4aa"
+        },
+        "sdk::typescript::src::run::Run::#abandon": {
+          "file": "sdk/typescript/src/run.ts",
+          "signature_hash": "d47357e8ec16e8c45d5046bebca02cb8f69f881468c7ad8fe5e61428a8e27111"
+        },
+        "sdk::typescript::src::run::Run::checkReplayed": {
+          "file": "sdk/typescript/src/run.ts",
+          "signature_hash": "635f7718d076db514ef2c1d2fbdec702d6761c278acc1ac1da8fc97e418804bd"
+        },
+        "sdk::typescript::src::run::Run::durable": {
+          "file": "sdk/typescript/src/run.ts",
+          "signature_hash": "b9550445079d20b28e2b3565ec9a60aa8cdfe0a8f417af9e3b33f210fbb27d62"
+        },
+        "sdk::typescript::src::run::Run::flushFailures": {
+          "file": "sdk/typescript/src/run.ts",
+          "signature_hash": "c83bc46d45da51e03b7170e3fcd2e296b719fbec87dbfe2420a6101a8c5b382a"
+        },
+        "sdk::typescript::src::run::Run::load": {
+          "file": "sdk/typescript/src/run.ts",
+          "signature_hash": "b99faf8167b5dc0a25b80edfe194211703a2a954a14209d5df720741ed6cc545"
+        },
+        "sdk::typescript::src::run::Run::quarantine": {
+          "file": "sdk/typescript/src/run.ts",
+          "signature_hash": "af734b66f947db58c1b320f295aa1ff3f8d83e49c91e75466a96f316411f7be9"
+        }
+      },
+      "verifier_files": {
+        "e2e/tests/sdk-typescript/abandoned.e2e.ts": {
+          "content_hash": "86d76d50f56ad707cbeb5c731435c7f44b0887fee4ad066409f9066ab55bd49b"
+        },
+        "e2e/tests/sdk-typescript/confirmed.e2e.ts": {
+          "content_hash": "0da27edf241289c5d7e147be8f42f6d69f9e2c267ae384ca5e898ee2f31b2950"
+        },
+        "e2e/tests/sdk-typescript/history.e2e.ts": {
+          "content_hash": "97fb16f3f58ae383d169424bfb07bec36f3994e6901fc2a2a5b1b8bbb393f922"
+        },
+        "e2e/tests/sdk-typescript/outcomes.e2e.ts": {
+          "content_hash": "661b61ec369a7d7bd2630e60e20355d9107785a9c256ae2d44b4a423aba73fe3"
+        },
+        "e2e/tests/sdk-typescript/race.e2e.ts": {
+          "content_hash": "8433084a1a688b43d850640995a97beb02dfb010239aeef3517b8291f0b5b61d"
+        },
+        "e2e/tests/sdk-typescript/waits.e2e.ts": {
+          "content_hash": "5828893d3a4d532a0f7b35d704b230f14c55586a3d8f6087aefe43a6d668ff69"
+        }
+      }
+    },
+    "operation.upgrades::execute": {
+      "verifier_files": {
+        "e2e/tests/cli/migrate-retries.e2e.ts": {
+          "content_hash": "1fa466332487e1d14cb7f78f1b4a07aee42f1ea57748f1e79a52ddec89bb3910"
+        },
+        "e2e/tests/migrations/cluster.e2e.ts": {
+          "content_hash": "6cfe2a6ec724b7790252b560babbe13333807b5da83835e75d777e8681e38488"
+        },
+        "e2e/tests/migrations/grants.e2e.ts": {
+          "content_hash": "063b3777eea56f6defdaaf9493eab793dd8edf387cb65dc5ab5c468bc5f2a2e6"
+        },
+        "e2e/tests/migrations/txcontrol.e2e.ts": {
+          "content_hash": "e0f85930d5ca70c4b6d60bcf31047e366e5473827188465de6acfd9a40fa8869"
+        }
+      }
+    },
+    "operation.upgrades::load": {
+      "verifier_files": {
+        "e2e/tests/migrations/adopt.e2e.ts": {
+          "content_hash": "7f1b4d21c08477a545a00a0d9f6a5a68be9303728d033b9aa5feda17788a02d0"
+        },
+        "e2e/tests/migrations/client.e2e.ts": {
+          "content_hash": "4d7c1f3a7a7a83607032e876441486c2f793aad60df73e17e14c1b09653bf5f4"
+        },
+        "e2e/tests/migrations/replace.e2e.ts": {
+          "content_hash": "98e6edab529ea72c8880d78363229fdbdba3403ae6ba46a5f62b3f863d3c4f2a"
+        }
+      }
+    },
+    "operation.upgrades::lock": {
+      "verifier_files": {
+        "e2e/tests/cli/migrate-deadline.e2e.ts": {
+          "content_hash": "01c20a70597b5bb7657c66295b73b4c9bb704889a81ca1b8b67b9cf180b5296e"
+        },
+        "e2e/tests/migrations/owner.e2e.ts": {
+          "content_hash": "a0bbad92e7b9aaec0f2daf7d3903d06b2fccda216a0a597f6c8f3eeb01e60327"
+        },
+        "e2e/tests/sdk-python/migrate-cancel.e2e.ts": {
+          "content_hash": "0f8fcdc91e5a61859fef0c5c0fe9d5152030ce35002ed8fddf56737bbeb25bcd"
+        }
+      }
+    },
+    "operation.upgrades::outside": {
+      "verifier_files": {
+        "e2e/tests/cli/migrate-online.e2e.ts": {
+          "content_hash": "7757798c3c8bbff181292d412ce25a5651bcad3c8ac0705b7410e2e9bb88b335"
+        },
+        "e2e/tests/migrations/recovery.e2e.ts": {
+          "content_hash": "377495310fa6a66d7d95e4c5e8ae63f84d81d89764ab5aa9a9bdd04501325f82"
+        }
+      }
+    },
+    "operation.values::profile": {
+      "signatures": {
+        "sdk::python::src::ripresa::_codec::decode": {
+          "file": "sdk/python/src/ripresa/_codec.py",
+          "signature_hash": "5ec9d8094ffea8e69fa3bbe45e8cbeb19e15ab6a96112cf385c43295172e803e"
+        },
+        "sdk::python::src::ripresa::_codec::encode": {
+          "file": "sdk/python/src/ripresa/_codec.py",
+          "signature_hash": "f02e42f903a31102969f45010eeab8e60f7e4d726a80c3f96278939fde1cee2d"
+        },
+        "sdk::python::src::ripresa::_codec::parse_datetime": {
+          "file": "sdk/python/src/ripresa/_codec.py",
+          "signature_hash": "a0134803f754d705056c7539e6133f125b5af43dbb238c012207dd85b5852c5b"
+        },
+        "sdk::python::src::ripresa::_profile::check_headers": {
+          "file": "sdk/python/src/ripresa/_profile.py",
+          "signature_hash": "7af59ad6858202eac8ee10a944c3a89056aca73dbe05155d850c1d66690b87f3"
+        },
+        "sdk::python::src::ripresa::_profile::check_json": {
+          "file": "sdk/python/src/ripresa/_profile.py",
+          "signature_hash": "c46a6a638fa0f99526a316b3003145c7695cc3bd0d8ad135d524a10af5fe6390"
+        },
+        "sdk::python::src::ripresa::_profile::check_name": {
+          "file": "sdk/python/src/ripresa/_profile.py",
+          "signature_hash": "6d4febec881c8965a405b5975726f1403e6f499698c2c4e786748dba7c1016e0"
+        },
+        "sdk::python::src::ripresa::_profile::check_timestamp": {
+          "file": "sdk/python/src/ripresa/_profile.py",
+          "signature_hash": "9fdfa9e0b19f7caed630c0d728f6d53149cece0c12beda9f68fc48bf104d980a"
+        },
+        "sdk::python::src::ripresa::_profile::duration_ms": {
+          "file": "sdk/python/src/ripresa/_profile.py",
+          "signature_hash": "9b027a7ae51c3d2fab69cd6e97956a9ae21cab2f8f526d87d16a9e007b73b3a3"
+        },
+        "sdk::python::src::ripresa::_profile::json_size": {
+          "file": "sdk/python/src/ripresa/_profile.py",
+          "signature_hash": "65bd4045a1d25dbb008031309c7d2d00919d2c28b69fbf31058939ce83234708"
+        }
+      },
+      "verifier_files": {
+        "e2e/tests/conformance/boundaries.e2e.ts": {
+          "content_hash": "91194809ec7c1a360a05842202e5d941e1fd1b82d3bb430910fec1f099365ce9"
+        },
+        "e2e/tests/sdk-python/adapters.e2e.ts": {
+          "content_hash": "3ffab4665a2345f003a46bbbc9c970df3d09688c556310c9f7c0b67fa3ca5865"
+        },
+        "e2e/tests/sdk-python/arguments.e2e.ts": {
+          "content_hash": "34ba21eec28f6180c100ef2f13ee85673da9f19ddb137a0aab0cf4fa97ad24c9"
+        },
+        "e2e/tests/sdk-python/boundary.e2e.ts": {
+          "content_hash": "e410727078f8b872c72c47b8fea90d0ec208cffd9fcb3de8140d657e4bf89900"
+        },
+        "e2e/tests/sdk-python/durations.e2e.ts": {
+          "content_hash": "8c498f15da2735bb9c7f827867ad3cd375fd0ac3cdd41bc50d4f336326094e8a"
+        }
+      }
+    },
+    "operation.versions::barrier": {
+      "verifier_files": {
+        "e2e/tests/versioning/barrier.e2e.ts": {
+          "content_hash": "e84a86e5c6319614261828796cb62453c9c4bae885f5fcc058717b9c4e758529"
+        },
+        "e2e/tests/versioning/drains.e2e.ts": {
+          "content_hash": "15650272357adc3a768a19a4a7561d8c2734bddb5644945bee0b2d3989574304"
+        }
+      }
+    },
+    "operation.versions::check_drain": {
+      "verifier_files": {
+        "e2e/tests/versioning/signal.e2e.ts": {
+          "content_hash": "907f47e204071ca61edc18a338c5f2b28cb6143809ee9397af0fac65092a545b"
+        },
+        "e2e/tests/versioning/writers.e2e.ts": {
+          "content_hash": "0c0c091694877ec6ce3b0a234924350b13920729a92cee3f2be86f4bdf05d90d"
+        }
+      }
+    },
+    "operation.versions::drain": {
+      "verifier_files": {
+        "e2e/tests/versioning/drains.e2e.ts": {
+          "content_hash": "15650272357adc3a768a19a4a7561d8c2734bddb5644945bee0b2d3989574304"
+        },
+        "e2e/tests/versioning/signal.e2e.ts": {
+          "content_hash": "907f47e204071ca61edc18a338c5f2b28cb6143809ee9397af0fac65092a545b"
+        }
+      }
+    },
+    "operation.versions::export": {
+      "verifier_files": {
+        "e2e/tests/cli/export.e2e.ts": {
+          "content_hash": "1f80512af41a715f137b12bf979a31dd3e4645adaf4976efe070f6417ee8d786"
+        },
+        "e2e/tests/versioning/export.e2e.ts": {
+          "content_hash": "9894b3f40cf99b6aeac1e073d8e68d71c7fafd264ad03d671ee43f489ba9d913"
+        }
+      }
+    },
+    "operation.versions::inventory": {
+      "verifier_files": {
+        "e2e/tests/versioning/inventory.e2e.ts": {
+          "content_hash": "239c52ab94e0f12de5fc247bef490d6179d919aa7bcfabcbc6ddff599d4fe731"
+        },
+        "e2e/tests/versioning/plans.e2e.ts": {
+          "content_hash": "546a23d0fab83260c1dc2761c0e936d47faf510f4f8132dd1b3e70c71191d902"
+        },
+        "e2e/tests/versioning/stranded-scale.e2e.ts": {
+          "content_hash": "1ba0f22fe8e0ef2becec32f529a911f247a8791d089ce340e7ebf5ec8662427d"
+        }
+      }
+    },
+    "operation.versions::patch": {
+      "verifier_files": {
+        "e2e/tests/engine/checkpoint-kinds.e2e.ts": {
+          "content_hash": "74edf47d036dc2b10ec550f7b581f14756d4b69ddcfbe3db9b887dbaa80ae55e"
+        },
+        "e2e/tests/versioning/patches.e2e.ts": {
+          "content_hash": "3b2b4dabb2b09b1fb9710dd9d02149b57a42d176b49c77d1acd5a16e35e42df6"
+        }
+      }
+    },
+    "operation.wake::arm": {
+      "verifier_files": {
+        "e2e/tests/notify/listener.e2e.ts": {
+          "content_hash": "d00e288ed23ccfb7f3ab745c5efc51e7bf85ec448eac194c43043537f49d7525"
+        },
+        "e2e/tests/notify/waits.e2e.ts": {
+          "content_hash": "f9eff4bc52ca4af8686cf3dcd96fc1cfa38b1d88ae3fe27a128ba47d654367f5"
+        }
+      }
+    },
+    "operation.wake::release": {
+      "verifier_files": {
+        "e2e/tests/sdk-python/wake-faults.e2e.ts": {
+          "content_hash": "5b24d9c00a55a889182b25750960c614b51639cf7fcf0e270d5974c6c8589a2b"
+        },
+        "e2e/tests/sdk-python/wake-notify-faults.e2e.ts": {
+          "content_hash": "61af0cb85ef551cabed9a612db3575cf32b8f4ec78dd1dd6567fa14c754f031b"
+        }
+      }
+    },
+    "operation.wake::result": {
+      "verifier_files": {
+        "e2e/tests/notify/results.e2e.ts": {
+          "content_hash": "2c6a74f7cd4600586dabf69ae1a6cf6e8450b7832ac03c094e80b2a854bfc9dd"
+        }
+      }
+    },
+    "operation.wake::signal": {
+      "verifier_files": {
+        "e2e/tests/notify/health.e2e.ts": {
+          "content_hash": "bd9ecc72719e201e37e59da5940aaebb2ba9ef203b2226aab8a7dbc00e3daf60"
+        },
+        "e2e/tests/notify/producer.e2e.ts": {
+          "content_hash": "88b04f2d50fcc929cde170718b6d4f07742878c479d99426b10fd49b06dd410a"
+        },
+        "e2e/tests/notify/throughput.e2e.ts": {
+          "content_hash": "a88e3cbd185b3b18d16f60703f1da6d964076b6db88298576fb9367073dec4b1"
+        }
+      }
+    },
+    "flow.charged_crash": {
+      "verifier_files": {
+        "conformance/scenarios/agents/budget-crash-charged.json": {
+          "content_hash": "53b3faf9b1c5aa9604dbcf508896172441fa5bd97cbd07f1e0be87f37fabf32e"
+        }
+      }
+    },
+    "flow.idle_listener": {
+      "verifier_files": {
+        "e2e/tests/sdk-python/wake-delay.e2e.ts": {
+          "content_hash": "f9883319e439558617d1628bfa658ccbe4434dd731c9e788b36046fba53f927a"
+        },
+        "e2e/tests/sdk-python/wake-silent.e2e.ts": {
+          "content_hash": "d71d2ca11940e1a72fb4a57252d4043f9dd8776a305e1493efdf4bd9270b8e3c"
+        },
+        "specs/WakeArmingShards.tla": {
+          "content_hash": "49984754cddd7073f661b28ad1f9150dec79dc234a7def137921beff4cfc6bb1"
+        }
+      }
+    },
+    "flow.lost_answer": {
+      "verifier_files": {
+        "e2e/tests/sdk-python/durable-failures.e2e.ts": {
+          "content_hash": "d9340c369353a89be31f7d31fff018eb01026a2a4f5e5773809f71aef7d727ce"
+        },
+        "e2e/tests/sdk-python/fault-points.e2e.ts": {
+          "content_hash": "a6d0518dcdb7fa95ad36f5c08f9dd951be35495c08941ad4e4032d4bfb53ade6"
+        }
+      }
+    },
+    "flow.publish": {
+      "verifier_files": {
+        "e2e/tests/metrics/fold.e2e.ts": {
+          "content_hash": "f6057ab239a482bffd22a5ea9bd66d7060ea51b861189d04f1bb2fe4aab31b95"
+        },
+        "specs/MetricRounds.tla": {
+          "content_hash": "ae351c46bc172db84c25422c0defdb230dc76ee4e8b00403aac1d1de5b5808f2"
+        }
+      }
+    },
+    "flow.replay_check": {
+      "verifier_files": {
+        "e2e/tests/sdk-python/replay-offline.e2e.ts": {
+          "content_hash": "c2319c6a35103ced1a6011a614ea808c08eb319957ff1b592a341272cd417459"
+        },
+        "e2e/tests/versioning/replay-ci.e2e.ts": {
+          "content_hash": "f2e306f31a6e592b828d9acbbd222fcb06a6e4ac4c7985edc29b1c3e37742d6b"
+        }
+      }
+    },
+    "flow.resume_migration": {
+      "verifier_files": {
+        "e2e/tests/migrations/recovery.e2e.ts": {
+          "content_hash": "377495310fa6a66d7d95e4c5e8ae63f84d81d89764ab5aa9a9bdd04501325f82"
+        },
+        "specs/MigrationLoop.tla": {
+          "content_hash": "6361d680a43b3b5648c24c0409ade5b5c5f3672de00b7e17e6f7bd8bbcfa7f73"
+        }
+      }
+    },
+    "flow.retire_after_crash": {
+      "verifier_files": {
+        "e2e/tests/layout/maintainer.e2e.ts": {
+          "content_hash": "ecad843b957277dab5fbb195809941253e8195a59d1348dd6ed378be969c37b9"
+        },
+        "specs/BucketRetire.tla": {
+          "content_hash": "189ba6eb75a3b7a71d2c39d2a398a6eb7e5b9468765a06a5927409cce0530b4e"
+        }
+      }
+    },
+    "flow.suspend_resume": {
+      "verifier_files": {
+        "e2e/tests/waits/races.e2e.ts": {
+          "content_hash": "7db5928e050e0381ee7ac7411f886d45668c38a8cd6089051ecdb917c14debf1"
+        },
+        "e2e/tests/waits/replay.e2e.ts": {
+          "content_hash": "32bdfc4274a4eb3570b0cf628f91e32505282611d2d7a506374c1e5e636ccb23"
+        }
+      }
+    },
+    "flow.takeover": {
+      "verifier_files": {
+        "conformance/scenarios/fencing/paused-past-lease.json": {
+          "content_hash": "b3a924b1bebff3f09542308676858702750f33d9adbfe320858ae33877772784"
+        },
+        "e2e/tests/engine/recovery.e2e.ts": {
+          "content_hash": "cbf8f0580461b4ad8a366c9caf1f3aad4754ba2775531f4e8a3230c9085e8185"
+        }
+      }
+    },
+    "flow.uncertain_commit": {
+      "verifier_files": {
+        "e2e/tests/sdk-python/transaction-faults.e2e.ts": {
+          "content_hash": "56b46d2de049aea3fcabf44195f931fcd9d8d55da92d950b17e64d9c64809bda"
+        }
+      }
+    },
+    "flow.unstrand": {
+      "verifier_files": {
+        "e2e/tests/flow/chaos.e2e.ts": {
+          "content_hash": "8555cd1629c2225b691240bfb182c2292a7c073b94973ccdaa94935b259af59f"
+        },
+        "e2e/tests/flow/live-frontier.e2e.ts": {
+          "content_hash": "7c00dfe2d4db65077411a37162a305ae30cf602621546a6be5ea3559362ff489"
+        }
+      }
+    },
+    "flow.upgrade_gate": {
+      "verifier_files": {
+        "e2e/tests/migrations/upgrade.e2e.ts": {
+          "content_hash": "254e0ebeaac13027c34b45b56bfe81167bb24aa795fc9dfb5dee03135b444303"
+        },
+        "e2e/tests/migrations/upgrade.ts": {
+          "content_hash": "08c832391130acffdc8e540beb090b361f49744c0bacb9943df5a2bfa5ae85c0"
+        }
+      }
+    },
+    "config.access::harden_defaults": {
+      "verifier_files": {
+        "e2e/tests/security/install.e2e.ts": {
+          "content_hash": "8a91f245d2d4f623ce6972808c2d616e83aab8c6cfc149d6b6db3c63e2e84157"
+        }
+      }
+    },
+    "config.flow::limits": {
+      "verifier_files": {
+        "e2e/tests/flow/limits.e2e.ts": {
+          "content_hash": "3aad475c8b8e77eda9d0af5b2429c084fb97b3b2824cf8c258803202a101c4fc"
+        },
+        "e2e/tests/flow/rates.e2e.ts": {
+          "content_hash": "ce15f40d155d26e5794b2609f5b0dfab7f4b9af6952079a0b4fb79fc8b52aa29"
+        }
+      }
+    },
+    "config.python::encrypted_values": {
+      "signatures": {
+        "sdk::python::src::ripresa::_encryption::Codec": {
+          "file": "sdk/python/src/ripresa/_encryption.py",
+          "signature_hash": "86f98890a0db87e659c230a23bac9c248dda7242b2a42a6a31e5401427b39943"
+        }
+      },
+      "verifier_files": {
+        "e2e/tests/sdk-python/encryption.e2e.ts": {
+          "content_hash": "69ffa424c3e6292d82c40c771ce344a3031902e63d09f729ac7eca3502ce2213"
+        }
+      }
+    },
+    "config.python::stuck_handler": {
+      "signatures": {
+        "sdk::python::src::ripresa::_lease::Keeper::_stuck": {
+          "file": "sdk/python/src/ripresa/_lease.py",
+          "signature_hash": "e9567b614ca696f05f09e202b8fd1d9cec47a9de9ddf2b964d0c768ca3527b7c"
+        },
+        "sdk::python::src::ripresa::_worker::Worker::__init__": {
+          "file": "sdk/python/src/ripresa/_worker.py",
+          "signature_hash": "81774b60118b05474ad8f3126a1ddf02a51adbf38ffe776623da4e67adc405de"
+        }
+      },
+      "verifier_files": {
+        "e2e/tests/sdk-python/stuck.e2e.ts": {
+          "content_hash": "d10d9c9ca1e09166012d009fea11b0ba81c67748701e94a6b86a050db6dfc291"
+        }
+      }
+    },
+    "config.python::tracing": {
+      "signatures": {
+        "sdk::python::src::ripresa::_otel::ENABLED": {
+          "file": "sdk/python/src/ripresa/_otel.py",
+          "signature_hash": "a39b35fde70170fe79c172e4a4f95c13c835442a52927d5f73cab47fa1c3b35c"
+        },
+        "sdk::python::src::ripresa::_otel::SEMCONV_VERSION": {
+          "file": "sdk/python/src/ripresa/_otel.py",
+          "signature_hash": "81ac55b20d5f2f500675ab8393d2fafa0d77cd91fc1f555b3d34d975937623c7"
+        }
+      },
+      "verifier_files": {
+        "e2e/tests/sdk-python/otel.e2e.ts": {
+          "content_hash": "99d0c2e6c554d0154e825f367c74c9ecd1ff0f12e39d3c4e5f4e44bab63798cf"
+        }
+      }
+    },
+    "config.telemetry::metrics_k": {
+      "verifier_files": {
+        "e2e/tests/metrics/scrape.e2e.ts": {
+          "content_hash": "89e7a620b8026f7720a85c08c5d74872a4c912431d4d715b57087d785eb423b4"
+        }
+      }
+    },
+    "config.upgrades::dry_run": {
+      "verifier_files": {
+        "e2e/tests/cli/migrate-audit.e2e.ts": {
+          "content_hash": "072c77f3ce00fdfcef8792ba2fa9edc51555b4ad341ba1dd318f4e09ed62df71"
+        },
+        "e2e/tests/cli/migrate.e2e.ts": {
+          "content_hash": "0ca46d8ca15ab4b74121d67ca0f746782f845b6afef521159576f1cc613f971b"
+        }
+      }
+    },
+    "config.wake::notifications": {
+      "verifier_files": {
+        "e2e/tests/notify/flip.e2e.ts": {
+          "content_hash": "8472038fc8d7e859039df9cae2b691924da5a8e89861474332e1ffa3eef49fd9"
+        },
+        "e2e/tests/notify/switch.e2e.ts": {
+          "content_hash": "4409eb7e5239b7d79551dfe246c9fe6fe6d66720664542a5a8760319275d0c67"
+        }
+      }
+    }
+  }
+}

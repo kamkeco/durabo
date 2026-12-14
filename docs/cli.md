@@ -527,8 +527,8 @@ The next fire times (10 by default, at most 1,000) of a stored schedule, or of a
 
 ### `versions [--queue <q>] [--live-ms <ms>]`
 
-The version inventory (E11; contract, "Changing workflow code (E11)"; docs/design/versioning.md,
-section 2.5): for each (queue, task, version) with live tasks or a drain, its tasks by state (ready,
+The [version inventory](../.ael/versioning.k) (contract, "Changing workflow code (E11)") shows
+each (queue, task, version) with live tasks or a drain, its tasks by state (ready,
 scheduled, sleeping, held, waiting, running, quarantined), the oldest (the lowest id), the live
 workers that register it and its drain, through `ripresa_v1.version_inventory`, a page of keys at a
 time until the keys and the running set are both read. Every field says what it knows: a capped count
@@ -566,7 +566,7 @@ undrained meanwhile. JSON: `{"queue", "task", "version", "status": {"state", "ge
 
 ### `export [--queue <q>] [--task <name>] [--version <n>] [--live|--finished|--all] [--ids <file>] [--limit <n>] [--no-results] [--snapshot task|whole] [--out <file>]`
 
-Writes tasks' recorded histories as export format 1 (docs/design/versioning.md, section 2.4), for
+Writes tasks' recorded histories in [export format 1](../.ael/versioning.k) for
 `python -m ripresa replay`: a header line (`{"type": "export", "format": 1, "protocol": 1,
 "exported_at", "source_hash", "snapshot", "filter"}`), then each task's lines together, its task,
 attempts, checkpoints (patches first), children's rows and its `end` line with their counts. Live

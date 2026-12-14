@@ -3,10 +3,10 @@
   uv run --project bench python bench/reads.py [--finished 200000] [--active 20000] [--clients 16,32]
   RIPRESA_BENCH_SQL_DIR=<an older engine's sql/ripresa> uv run --project bench python bench/reads.py
 
-docs/design/upgrades-and-history.md, B, "Partitions and reads": the review's read benchmark, in the
-bench suite, so L2 (the history layout: finished tasks in ripresa.finished, partitioned by expiry
-bucket, at the install's partition cap) can be measured beside L1 (main's last pre-layout engine,
-finished tasks left in ripresa.tasks) with RIPRESA_BENCH_SQL_DIR. It passes when lock-manager waits
+This benchmark for .ael/history.k (tradeoff.bucket_width) measures L2 (finished tasks in
+ripresa.finished, partitioned by expiry bucket, at the install's partition cap) beside L1
+(main's last pre-layout engine, finished tasks left in ripresa.tasks) with RIPRESA_BENCH_SQL_DIR.
+It passes when lock-manager waits
 (LWLock:LockManager and Lock:* samples) stay under about 10% of active backend time at 16 and 32
 clients on 17 and 18, and reads of finished tasks aren't halved against L1 on 17.
 
