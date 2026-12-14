@@ -196,8 +196,9 @@ def measure(conn, url, k, rates, args, procs):
     postmaster = int(Path(f"/proc/{conn.info.backend_pid}/stat").read_text().rsplit(")", 1)[1].split()[1])
     observer = Group(listen, [(url, channels)], procs)
     control = CTX.Array("d", 3)
+    windows, reports = [], defaultdict(list)
+    fleets = {0: Group(worker, [(url, queues[0], True)] * k, procs)}
     writers = Group(producer, [(url, queues, p, control) for p in range(PRODUCERS)], procs)
-    windows, reports, fleets = [], defaultdict(list), {}
 
     def retire(index):
         # No more producers target this queue. Let in-flight tasks finish before stopping.
@@ -214,6 +215,9 @@ def measure(conn, url, k, rates, args, procs):
     def switch(spec, total):
         index = int(spec == "C")
         conn.execute("select ripresa_v1.configure_notifications(null, %s)", (Jsonb({"wake": spec != "B"}),))
+        # Where both fleets fit, leave producers on A/B until the poll-only workers are ready.
+        if index and k < 16 and index not in fleets:
+            fleets[index] = Group(worker, [(url, queues[index], False)] * k, procs)
         if control[0] != total:
             control[:] = [total, index, now() + 0.05]
         else:
@@ -295,6 +299,8 @@ def analyse(run, conn, k, paired, windows, reports, calls, notifications):
             ts.sort()
 
     call_times = [c[0] for c in calls]
+    commits = sorted(c[1] for c in calls)
+    notices = sorted(notifications["notifies"] + notifications["handovers"])
     groups = defaultdict(list)
     for w in windows:
         a, b = w["start"], w["end"]
@@ -308,12 +314,19 @@ def analyse(run, conn, k, paired, windows, reports, calls, notifications):
             handler = starts.get((p, n))
             # An arm overlaps if more arms have begun by end than have ended before t.
             overlap = bisect_left(times["arms"], end) > bisect_left(times["arm_ends"], t)
-            records.append([p, n, t, (end - t) * 1000, None if handler is None else (handler - end) * 1000, overlap])
+            # S5b allowed up to 20 ms for the plain listener to observe a notification.
+            i = bisect_left(notices, t)
+            near_notify = i < len(notices) and notices[i] <= end + 0.020
+            latency = None if handler is None else (handler - end) * 1000
+            records.append([p, n, t, (end - t) * 1000, latency, overlap, near_notify])
         w["calls"] = records
         w["call_ms"] = summarize([c[3] for c in records])
         w["latency_ms"] = summarize([c[4] for c in records if c[4] is not None])
         w["missed"] = len(records) - w["latency_ms"]["n"]
-        w["enq_s"] = len(records) / (b - a)
+        # Attribute latency by call start, but throughput by observed commit in the window.
+        w["enq_s"] = (bisect_left(commits, b) - bisect_left(commits, a)) / (b - a)
+        if not w["enq_s"]:
+            raise RuntimeError("no commits in measurement window")
         for key in ("took", "empty_claims", "arms", "releases", "renews", "completes", "notifies", "handovers"):
             ts = notifications[key] if key in ("notifies", "handovers") else times[key]
             w[key + "_s"] = (bisect_left(ts, b) - bisect_left(ts, a)) / (b - a)
@@ -329,7 +342,15 @@ def analyse(run, conn, k, paired, windows, reports, calls, notifications):
             "windows": windows,
             "lost": lost,
             "renewals": dict(renewals),
-            "fields": ["producer", "sequence", "start_s", "duration_ms", "enqueue_to_start_ms", "overlaps_arm"],
+            "fields": [
+                "producer",
+                "sequence",
+                "start_s",
+                "duration_ms",
+                "enqueue_to_start_ms",
+                "overlaps_arm",
+                "near_notify",
+            ],
         }
     )
     for (spec, total), group in groups.items():
