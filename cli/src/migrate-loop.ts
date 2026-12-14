@@ -255,6 +255,7 @@ class LockDeadline {
     if (left < 1) throw new Late(late());
     await this.#client.query(`set statement_timeout = ${left}`);
     this.#changed = true;
+    if (this.left() < 1) throw new Late(late());
     try {
       return await run();
     } catch (error) {

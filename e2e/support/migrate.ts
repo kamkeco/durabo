@@ -253,6 +253,10 @@ async function bounded<T>(client: pg.Client, deadline: Deadline, run: () => Prom
     await client.query("select set_config('statement_timeout', $1, false)", [deadline.sessionTimeout]);
   };
   await client.query(`set statement_timeout = ${left}`);
+  if (Math.floor(deadline.at - monotonic()) < 1) {
+    await restore();
+    return LATE;
+  }
   let result: T | typeof LATE;
   try {
     result = await run();

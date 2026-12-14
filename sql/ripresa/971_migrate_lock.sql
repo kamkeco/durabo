@@ -87,7 +87,7 @@ declare
 begin
   select a.at, (a.details ->> 'xact')::xid8 into v_at, v_xact
   from ripresa.audit as a
-  where a.action = 'migrate_takeover' and a.actor = session_user::text
+  where a.action = 'migrate_takeover' and a.actor collate "C" = session_user::text
     and a.details ->> 'caller_pid' = pg_backend_pid()::text
     and (a.details ->> 'caller_backend_start')::timestamptz = p_caller_start
     and a.details ->> 'pid' = p_pid::text and a.details ->> 'login' = p_login::text

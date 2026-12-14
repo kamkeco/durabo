@@ -451,6 +451,7 @@ class _Loop:
         ended: int | None = None
         audited: dict[int, str] = {}  # each holder's takeover answer: when the engine audited it
         again: int | None = None
+        first = True
         while True:
             try:
                 found = self.bounded(
@@ -459,9 +460,11 @@ class _Loop:
                     (self.takeover,),
                     deadline,
                     session_timeout,
+                    allow_past=first,
                 )
             except _DeadlineReached:
                 self.gave_up(session_timeout)
+            first = False
             row = found[0]
             status = str(row["status"])
             if status == "takeover":
@@ -513,7 +516,14 @@ class _Loop:
             self.sleep(min(1.0, left))
 
     def bounded(
-        self, call: str, query: Any, params: Sequence[Any], deadline: float, session_timeout: str
+        self,
+        call: str,
+        query: Any,
+        params: Sequence[Any],
+        deadline: float,
+        session_timeout: str,
+        *,
+        allow_past: bool = False,
     ) -> list[dict[str, Any]]:
         """An acquisition call under the one deadline (STATUS: every acquisition call runs under
         ``statement_timeout`` set to the time left): the time left is set first, as a statement of
@@ -521,9 +531,16 @@ class _Loop:
         ends the holder inside the engine (``migrate_lock`` waits about 1 s for it, then answers
         ``held`` while it is still there, and ``lock`` asks again) can't run past the deadline. A call
         always gets ``_MIN_CALL_MS``, so a try that doesn't wait answers even at the deadline. Canceled by that timeout, the call has reached the deadline: ``_DeadlineReached``."""
+        if not allow_past and time.monotonic() >= deadline:
+            raise _DeadlineReached
         left_ms = max(_MIN_CALL_MS, math.ceil((deadline - time.monotonic()) * 1000))
         self.rows("set statement_timeout", sql.SQL("set statement_timeout = {}").format(sql.Literal(left_ms)))
         self.stopped()
+        if not allow_past and time.monotonic() >= deadline:
+            self.rows(
+                "set statement_timeout", sql.SQL("set statement_timeout = {}").format(sql.Literal(session_timeout))
+            )
+            raise _DeadlineReached
         try:
             cur = self.conn.cursor(row_factory=dict_row)
             cur.execute(query, params)

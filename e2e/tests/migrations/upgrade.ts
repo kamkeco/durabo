@@ -419,7 +419,7 @@ export async function runUpgradeJob(o: JobOptions): Promise<JobResult> {
       // Different CLIs can share a database and PGAPPNAME. Match waits behind the measured
       // backend by PID, and its own waits by the run and attempt in the message and JSON event.
       const behind = new Map<number, { ms: number; query: string }>();
-      const migratorWaits = new Map<string, { run: string; attempt: string; ms: number }>();
+      const migratorWaits = new Map<string, { pid: number; run: string; attempt: string; ms: number }>();
       // The sampler's resolution: the longest gap between two of its looks while the migration ran.
       let migrating = false;
       let looked = 0;
@@ -488,8 +488,8 @@ export async function runUpgradeJob(o: JobOptions): Promise<JobResult> {
                 for (const r of rows) {
                   if (r.ms > (behind.get(r.pid)?.ms ?? 0)) behind.set(r.pid, r);
                 }
-                const own = (await c.query<{ id: string; run: string; attempt: string; ms: number }>(
-                  `select l.pid || ':' || l.waitstart::text as id, m[1] as attempt, m[2] as run,
+                const own = (await c.query<{ pid: number; id: string; run: string; attempt: string; ms: number }>(
+                  `select l.pid, l.pid || ':' || l.waitstart::text as id, m[1] as attempt, m[2] as run,
                           (1000 * extract(epoch from clock_timestamp() - l.waitstart))::float8 as ms
                      from pg_catalog.pg_locks as l join pg_catalog.pg_stat_activity as a on a.pid = l.pid
                      cross join lateral pg_catalog.regexp_match(a.query, $2) as m
@@ -625,7 +625,7 @@ export async function runUpgradeJob(o: JobOptions): Promise<JobResult> {
           for (const e of events.filter((x) => x.version === p.version && x.step === p.step && x.message_ms !== undefined)) {
             const id = `${key}#${e.attempt}`;
             const message = e.message_ms!;
-            const wait = [...migratorWaits.values()].filter((w) => w.run === e.run_id && w.attempt === id).reduce((sum, w) => sum + w.ms, 0);
+            const wait = [...migratorWaits.values()].filter((w) => w.pid === e.backend_pid && w.run === e.run_id && w.attempt === id).reduce((sum, w) => sum + w.ms, 0);
             const hold = Math.max(0, message - wait);
             holds.push({ step: key, attempt: e.attempt, status: e.status, messageMs: message, waitMs: wait, holdMs: hold });
             maxHold = Math.max(maxHold, hold);

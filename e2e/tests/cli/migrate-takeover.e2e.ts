@@ -313,13 +313,18 @@ test('FD2e: each key needs its own committed intent, using the test clock when s
     expect(await lock(caller)).toEqual({ status: 'takeover', pid: first.pid });
     expect(await lock(caller)).toEqual({ status: 'takeover', pid });
     expect([await alive(db, first.pid), await alive(db, pid)]).toEqual([false, true]);
-    // Even a sparse takeover history can be searched in caller/holder order.
+    // Even a sparse takeover history uses the three-key C-collation index without sorting.
     await caller.query('begin; set local enable_seqscan = off');
     const plan = await caller.query(`explain (costs off) select seq from ripresa.audit
-      where action = 'migrate_takeover' and actor = session_user and details ->> 'caller_pid' = pg_backend_pid()::text
+      where action = 'migrate_takeover' and actor collate "C" = session_user::text and details ->> 'caller_pid' = pg_backend_pid()::text
         and details ->> 'pid' = $1 order by seq desc limit 1`, [String(pid)]);
     await caller.query('commit');
-    expect(JSON.stringify(plan.rows)).toContain('audit_migrate_takeover');
+    const planText = plan.rows.map((r: { 'QUERY PLAN': string }) => r['QUERY PLAN']).join('\n');
+    expect(planText).toContain('audit_migrate_takeover');
+    expect(planText).not.toContain('Sort');
+    expect(planText).toContain('Index Cond');
+    expect(planText).toContain('actor');
+    expect(planText).toContain('caller_pid');
     await caller.query("set ripresa.fake_now = '2001-02-03T04:06:07Z'");
     expect(await lock(caller)).toEqual({ status: 'takeover', pid });
     expect(await alive(db, pid)).toBe(true);
