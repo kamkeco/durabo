@@ -3,8 +3,8 @@
 Durable execution on plain PostgreSQL: producers and workers for the Ripresa engine, in plain
 Python on psycopg 3. Async first, with a synchronous facade. CPython 3.11 or later: Ripresa 1.0
 supports the versions still supported upstream at its release (3.10's support ended in October
-2026), and CI runs each, 3.11 to 3.14; 3.15 runs too while in beta, allowed to fail, and is required
-from 3.15.0. The engine contract is
+2026). CI requires the SDK tests to pass on every CPython version from 3.11 through 3.15.
+The engine contract is
 [`docs/design/core-contract.md`](../../docs/design/core-contract.md); the plan is
 [E12](../../epics/E12-python-sdk.md).
 
