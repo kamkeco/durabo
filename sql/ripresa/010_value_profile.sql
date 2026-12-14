@@ -209,7 +209,7 @@ end $$;
 -- An ISO 8601 timestamp string with an explicit UTC offset or Z, so it never depends on the
 -- session's time zone.
 create function ripresa.json_timestamp(p_field text, p_value jsonb) returns timestamptz
-language plpgsql stable parallel safe
+language plpgsql stable parallel restricted
 as $$
 declare
   v_text text;
@@ -229,7 +229,7 @@ begin
 end $$;
 
 create function ripresa.json_uuid(p_field text, p_value jsonb) returns uuid
-language plpgsql stable parallel safe
+language plpgsql stable parallel restricted
 as $$
 begin
   if jsonb_typeof(p_value) is distinct from 'string' then

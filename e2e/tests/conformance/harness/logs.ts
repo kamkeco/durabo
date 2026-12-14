@@ -45,12 +45,16 @@ export interface LogRecord {
 const SECRET_MIN_LENGTH = 12;
 /** The leak marker of numbers: a number whose digits hold it is a sentinel, found by its value alone. */
 export const SECRET_DIGITS = '424242';
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const UUID_TEXT = '[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}';
+const UUID = new RegExp(`^${UUID_TEXT}$`);
 const TIMESTAMP = /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}(:?\d{2})?)?$/;
 /** A codec id (contract, "Changing workflow code (E11)", Encodings). */
 const CODEC_ID = /^[a-z0-9][a-z0-9._-]{0,62}\/[1-9][0-9]{0,8}$/;
 /** The words of a name or a text: `payload_order`, `payloadOrder` and `payload.order` are all payload, order. */
 const WORD = /\p{Lu}+(?!\p{Ll})|\p{Lu}?\p{Ll}+|\p{Lo}+|\p{N}+/gu;
+// A UUID in a message or text field is one metadata token. Splitting its hex groups
+// into words would read e.g. the end of -c4a1- as the payload pair a=1.
+const LOG_WORD = new RegExp(String.raw`\b${UUID_TEXT}\b|${WORD.source}`, 'gu');
 const words = (text: string): string[] => (text.match(WORD) ?? []).map((w) => w.toLowerCase());
 /** What may stand between a name and its value: a closing quote, spaces, `=`, `:`, `=>` or `->`, an opening quote. */
 const PAIR = /["'`\])]?[ \t]*(?:=>|->|[=:])?[ \t]*["'`(]?/y;
@@ -254,7 +258,7 @@ function holdsAt(text: string, at: number, s: Scalar): boolean {
 /** The scalars a text holds: a sentinel's text as a token anywhere, any scalar's text right after one of its names. */
 function scalarsIn(text: string, all: readonly Scalar[]): Array<[Scalar, string]> {
   const out: Array<[Scalar, string]> = [];
-  const found = [...text.matchAll(WORD)].map((m) => ({ word: m[0].toLowerCase(), end: m.index + m[0].length }));
+  const found = [...text.matchAll(LOG_WORD)].map((m) => ({ word: m[0].toLowerCase(), end: m.index + m[0].length }));
   for (const s of all) {
     if (s.sentinel && s.texts.some((t) => [...text.matchAll(new RegExp(t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'g'))].some((m) => !WENT_ON.test(text.slice(Math.max(0, m.index - 2), m.index)) && holdsAt(text, m.index, s)))) {
       out.push([s, s.shown]);

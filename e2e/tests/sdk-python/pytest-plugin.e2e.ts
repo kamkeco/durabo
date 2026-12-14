@@ -20,4 +20,17 @@ test.describe('python sdk: the pytest plugin', () => {
     const left = await db.query<{ n: number }>("select count(*)::int as n from pg_database where datname like 'ripresa\\_pytest\\_%' and datname not like 'ripresa\\_pytest\\_tpl\\_%'");
     expect(left).toEqual([{ n: 0 }]);
   });
+
+  test('a crash before completion exposes a duplicate charge outside a step', { timeout: 180_000 }, async ({ python, db }) => {
+    const run = await python.run('pytest_sample.py', ['crash'], { timeoutMs: 170_000, env: { RIPRESA_TEST_DSN: db.directUrl } });
+    expect(run.code, run.process.output()).toBe(1);
+    const lines = run.stdout.split('\n').filter((l) => l.startsWith('{')).map((l) => JSON.parse(l) as Record<string, unknown>);
+    expect(lines, run.process.output()).toEqual([
+      { test: 'test_charge_once[uninterrupted]', when: 'call', outcome: 'passed' },
+      { test: 'test_charge_once[safe]', when: 'call', outcome: 'passed' },
+      { test: 'test_charge_once[unsafe]', when: 'call', outcome: 'failed' },
+      { exit: 1 },
+    ]);
+    expect(run.stdout).toContain('AssertionError: charge effect ran 2 times for unsafe, expected once');
+  });
 });

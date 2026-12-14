@@ -1,8 +1,8 @@
-"""Runs the sample project's tests (pytest_sample/) with the opt-in plugin ripresa.testing.pytest
+"""Runs a sample project's tests with the opt-in plugin ripresa.testing.pytest
 (Python round 15, item 4), the way a project would: ``pytest -p ripresa.testing.pytest``. Prints
 pytest's exit code and the outcome of each test as JSON lines.
 
-pytest_sample.py    with RIPRESA_TEST_DSN (a server and a login that may create databases)
+pytest_sample.py [crash]    with RIPRESA_TEST_DSN (a server and a login that may create databases)
 """
 
 from __future__ import annotations
@@ -14,7 +14,7 @@ from typing import Any
 
 import pytest
 
-HERE = Path(__file__).parent / "pytest_sample"
+HERE = Path(__file__).parent / ("pytest_crash" if sys.argv[1:] == ["crash"] else "pytest_sample")
 
 
 class Outcomes:
@@ -37,3 +37,4 @@ if __name__ == "__main__":
     for seen in outcomes.seen:
         print(json.dumps(seen), flush=True)
     print(json.dumps({"exit": int(code)}), flush=True)
+    raise SystemExit(code)

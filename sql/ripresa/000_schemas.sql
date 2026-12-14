@@ -54,7 +54,7 @@ as $$ select timestamptz '9999-12-31 00:00:00+00' $$;
 -- clock (E20). The installation row is read only when the setting is present. Both clocks take a
 -- fake time from here, so one that equals the real time is still the fake clock.
 create function ripresa.fake_now() returns timestamptz
-language plpgsql stable parallel safe
+language plpgsql stable parallel restricted
 as $$
 declare
   v_fake text := current_setting('ripresa.fake_now', true);
@@ -82,7 +82,7 @@ end $$;
 -- The database clock: the only clock engine logic reads (design rule 5). It is the start of the
 -- current client statement, or the virtual clock where one is in effect.
 create function ripresa.now() returns timestamptz
-language plpgsql stable parallel safe
+language plpgsql stable parallel restricted
 as $$
 begin
   -- Without the setting there's no virtual clock, and nothing else to read.

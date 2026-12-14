@@ -75,7 +75,7 @@ end $$;
 -- A sleep's value, {"wake_at": "<ISO 8601 with a UTC offset or Z>"} and nothing else: returns the
 -- wake time, or raises 22023.
 create function ripresa.sleep_wake_at(p_field text, p_value jsonb) returns timestamptz
-language plpgsql stable parallel safe
+language plpgsql stable parallel restricted
 as $$
 begin
   if jsonb_typeof(p_value) is distinct from 'object' then

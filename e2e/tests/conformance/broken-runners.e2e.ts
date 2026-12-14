@@ -198,6 +198,14 @@ const PYTHON = loadRunners().find((r) => r.name === 'python');
 if (PYTHON !== undefined) {
   const runner: RunnerSpec = { ...PYTHON, name: 'python-misconfigured', known: [] };
   cases.push(
+    {
+      defect: 'worker-uuid', what: 'logs a worker UUID containing a1 (Python)', scenario: 'codec/integers-out-of-range',
+      passes: true, runner,
+    },
+    {
+      defect: 'leaky-worker-uuid', what: 'logs a real a=1 beside the same worker UUID (Python)', scenario: 'codec/integers-out-of-range',
+      reads: /runner A's SDK logged the value a=1 in its message, the value a=1 in the field detail \(warning "worker .* a=1"\)/, runner,
+    },
     { defect: 'serial-worker', what: 'runs one handler at a time (Python: concurrency=1)', scenario: 'lifecycle/concurrent-tasks', reads: /no kill point after_claim of t2/, timesOut: true, runner },
     // No debug-values case: the Python SDK's debug_values reaches database errors' descriptions only,
     // and its nondeterminism and undecodable_checkpoint diagnostics name operations, debug or not
@@ -222,6 +230,9 @@ for (const c of cases) {
     if (c.corrupts !== undefined) invariants.optOut(`the broken runner ${c.what}, which the catalog flags too`, c.corrupts);
     const result = await play(scenario, { db, procs, network, clock }, { runner: c.runner ?? BROKEN, args: [c.defect], ...(c.timesOut ? { awaitTimeoutMs: 10_000, waitCapMs: 10_000 } : { awaitTimeoutMs: 30_000 }) });
     const problems = [...result.problems, ...compareGolden(scenario.id, result.actual, { update: false })].join('\n\n');
+    if (c.defect === 'worker-uuid') {
+      expect(result.logs.some((r) => r.message.includes('worker 01234567-c4a1-4000-8000-0000000085a1 started'))).toBe(true);
+    }
     if (c.passes) expect(problems).toBe('');
     else expect(problems).toMatch(c.reads!);
   });
