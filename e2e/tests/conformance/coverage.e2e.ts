@@ -56,8 +56,9 @@ function scenarioCellProblems(where: string, g: string, cell: string, known: Rea
     problems.push(`${where}: ${g}'s scenario cell names nothing: a scenario, or the decided "${ENGINE_ONLY_MARK}" or "${SDK_LATER_MARK}", or **Pending**`);
   }
   for (const id of named) {
-    const exists = id.endsWith('/*') ? [...known].some((k) => k.startsWith(id.slice(0, -1))) : known.has(id);
-    if (!exists) problems.push(`${where}: ${g} names ${id}, but there is no such scenario`);
+    const matches = (k: string) => id.endsWith('/*') ? k.startsWith(id.slice(0, -1)) : k === id;
+    if (![...known].some(matches)) problems.push(`${where}: ${g} names ${id}, but there is no such scenario`);
+    else if (!declared.some(matches)) problems.push(`${where}: ${g} names ${id}, but no matching scenario declares ${g}`);
   }
   if (engineOnly && !ENGINE_ONLY.includes(g)) {
     problems.push(`${where}: ${g} says "${ENGINE_ONLY_MARK}", but an SDK can observe it: the decision allows that only for ${ENGINE_ONLY.join(', ')}`);
@@ -466,6 +467,9 @@ test('conformance: every guarantee names a scenario, or says why it has none whe
   expect(broken('T31', '**Pending**').join('\n')).toMatch(/T31 has no SDK behaviour \(the decision of 2026-11-17\), but its cell doesn't say/);
   expect(broken('T38', `${SDK_LATER_MARK}: later`).join('\n')).toMatch(/T38 puts its SDK half in 1\.1/);
   expect(broken('T5', '`cancel/no-such-scenario`').join('\n')).toMatch(/T5 names cancel\/no-such-scenario, but there is no such scenario/);
+  for (const ref of ['codec/integers-out-of-range', 'codec/*']) {
+    expect(broken('T29', `\`${ref}\``)).toContain(`traceability.md: T29 names ${ref}, but no matching scenario declares T29`);
+  }
   const uncovered = new Map(coverage);
   uncovered.set('T39', { running: [], pending: [], cell: '' });
   expect(scenarioColumnProblems(traceability, uncovered, scenarios).join('\n')).toMatch(/coverage\.md: T39's scenario cell names nothing/);

@@ -4,6 +4,7 @@
 
 import { expect, test } from '../../fixtures/index.ts';
 import { compareGolden } from './harness/golden.ts';
+import { type JsonObject, Num } from './harness/json.ts';
 import { play } from './harness/play.ts';
 import { CATALOG_OPT_OUTS, currentRoute, loadRunners, loadScenarios, type RunnerSpec, unavailable, unroutedApis } from './harness/scenario.ts';
 
@@ -195,6 +196,7 @@ if (MISCONFIGURED !== undefined) {
 // Item 7: the Python SDK's counterparts, through its own options and its logging configuration
 // (CONFIG_DEFECTS in e2e/workers/python/conformance.py).
 const PYTHON = loadRunners().find((r) => r.name === 'python');
+const UUID_KEY = '12345678-abcd-4000-8000-000000000007';
 if (PYTHON !== undefined) {
   const runner: RunnerSpec = { ...PYTHON, name: 'python-misconfigured', known: [] };
   cases.push(
@@ -205,6 +207,10 @@ if (PYTHON !== undefined) {
     {
       defect: 'leaky-worker-uuid', what: 'logs a real a=1 beside the same worker UUID (Python)', scenario: 'codec/integers-out-of-range',
       reads: /runner A's SDK logged the value a=1 in its message, the value a=1 in the field detail \(warning "worker .* a=1"\)/, runner,
+    },
+    {
+      defect: 'leaky-uuid-key', what: 'logs a scalar under its UUID-shaped key (Python)', scenario: 'codec/integers-out-of-range',
+      reads: new RegExp(`the value ${UUID_KEY}=7 as the field ${UUID_KEY}, the value ${UUID_KEY}=7 in its message, the value ${UUID_KEY}=7 in the field detail`), runner,
     },
     { defect: 'serial-worker', what: 'runs one handler at a time (Python: concurrency=1)', scenario: 'lifecycle/concurrent-tasks', reads: /no kill point after_claim of t2/, timesOut: true, runner },
     // No debug-values case: the Python SDK's debug_values reaches database errors' descriptions only,
@@ -222,6 +228,9 @@ for (const c of cases) {
   test(c.passes ? `conformance: the suite passes a runner that ${c.what}` : `conformance: the suite fails a runner that ${c.what}`, { timeout: 150_000 }, async ({ db, procs, network, clock, invariants }) => {
     const scenario = loadScenarios().find((s) => s.id === c.scenario);
     if (scenario === undefined) throw new Error(`no scenario ${c.scenario}`);
+    if (c.defect === 'leaky-uuid-key') {
+      (scenario.tasks['t-nested']!.payload as JsonObject)[UUID_KEY] = new Num('7');
+    }
     // Outside every runner's suite on this route (scenario.ts, unroutedApis): behind a transaction pooler.
     const unrouted = unroutedApis(scenario);
     test.skip(unrouted.length > 0, `${c.scenario} needs the ${unrouted.join(', ')} API, which needs a session of its own: not played on this route (${currentRoute()})`);
@@ -232,6 +241,9 @@ for (const c of cases) {
     const problems = [...result.problems, ...compareGolden(scenario.id, result.actual, { update: false })].join('\n\n');
     if (c.defect === 'worker-uuid') {
       expect(result.logs.some((r) => r.message.includes('worker 01234567-c4a1-4000-8000-0000000085a1 started'))).toBe(true);
+    }
+    if (c.defect === 'leaky-uuid-key') {
+      expect(result.logs.some((r) => r.message === `${UUID_KEY}=7` && (r.fields as JsonObject).detail === `${UUID_KEY}: 7`)).toBe(true);
     }
     if (c.passes) expect(problems).toBe('');
     else expect(problems).toMatch(c.reads!);

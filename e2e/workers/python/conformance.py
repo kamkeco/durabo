@@ -70,6 +70,7 @@ LOG_WORKER = uuid.UUID("01234567-c4a1-4000-8000-0000000085a1")
 CONFIG_DEFECTS: dict[str, dict[str, Any]] = {
     "worker-uuid": {"worker_id": LOG_WORKER},
     "leaky-worker-uuid": {"worker_id": LOG_WORKER},
+    "leaky-uuid-key": {"worker_id": LOG_WORKER},
     "serial-worker": {"concurrency": 1},  # one handler at a time, whatever concurrency the suite asked for
     "debug-values": {"debug_values": True},  # diagnostics with the values they name, which by default carry none
     "leaky-logger": {},  # review B1: a logging filter that adds each task's payload to the records naming it
@@ -291,6 +292,12 @@ class Runner:
                 logging.getLogger("ripresa.client").warning(
                     "worker %s a=%s", LOG_WORKER, value, extra={"detail": f"worker {LOG_WORKER} a: {value}"}
                 )
+            if defect == "leaky-uuid-key" and isinstance(payload, dict):
+                for name, value in payload.items():
+                    if UUID.fullmatch(name):
+                        logging.getLogger("ripresa.client").warning(
+                            "%s=%s", name, value, extra={"detail": f"{name}: {value}", name: value}
+                        )
             end = command.get("transaction")
             if end is None:
                 ref = await handle.enqueue(payload, **options)
