@@ -1,11 +1,11 @@
 # Benchmarks
 
 Ripresa's benchmark suite ([E16](../epics/E16-performance-envelope.md)) and its CI regression gate.
-Every benchmark drives the engine through its SQL API (`ripresa_v1.*`), installed from
+Benchmarks normally drive the engine through its SQL API (`ripresa_v1.*`), installed from
 `sql/ripresa` into a database of its own that is dropped when the run ends, so it measures the
-engine on whatever commit is checked out, without an SDK. It grew out of the research scripts in
+engine on whatever commit is checked out. The SDK wake benchmarks also run Python workers. It grew out of the research scripts in
 [`research/pgtask`](../research/pgtask) and [`research/opus/bench`](../research/opus/bench) and keeps
-their language and their single dependency: Python with psycopg 3.
+their language and driver, Python with psycopg 3.
 
 Numbers from a shared machine are indicative only. The envelope's published numbers come from the
 reference environment (E16), and every result file says which environment it came from.
@@ -57,7 +57,10 @@ On the shared dev machine:
 | `tick.py` | an idle tick (empty, and over 100k ready, 20k scheduled for tomorrow, 20k finished), and ticks over promote, reap and retention backlogs until each queue is clear | 100k | 2 to 5 min |
 | `recovery.py` | lease expiry + reap + reclaim after a worker is killed with SIGKILL right after its claim | leases of 1 s and 3 s, 8 trials each | 40 s |
 | `wake.py` | wake arming (E07): enqueue-to-claim latency with 1 and 8 idle workers, armed and always-notified; enqueue throughput with wake-ups off, arming and always-notify (one task, `enqueue_many(1000)`); advisory-lock contention on one shard; the deferred decision's cost per task; an idle queue beside a busy one; checks over locked rows and the rollback-to-claim latency | 200 wake-ups per shape, 6 rounds per mode | 20 min |
-| `wake_sdk.py` | wake-up latency through the Python SDK's own listener (E07): an enqueue's commit to its handler's first line, with 1 and 8 idle `ripresa` workers polling every 30 s. Run with the SDK's interpreter: `sdk/python/.venv/bin/python bench/wake_sdk.py` | 200 wake-ups per worker count | 4 min |
+| [`compare/drain.py`](compare/README.md) | six raw SQL drains in isolated databases on the same server with the research pins | 5,000 tasks per shape | depends on hardware |
+| `scale.py` | empty and adversarial queues, idle maintenance, retention, scrapes, payloads, many queues and a pinned snapshot | 1M pending, 10M finished | use `--smoke` locally |
+| `wake_sdk.py` | enqueue-to-start and send-to-resume with Python workers (below) | 200 samples per shape | depends on mode |
+| `wake_cost.py` | warmed comparison of three fleets and fan-out by offered load (below) | 8 producers, 4 and 16 workers | depends on mode |
 | `flow_rates.py` | a rate limit under sustained demand (E09's third "done when", the shape of `e2e/tests/flow/rates-heavy.e2e.ts`): a queue's own rate and one key's at `--rate` with `--burst`, a backlog held from the start (or `--backlog ready`), `--workers` processes claiming 100 at a time; the achieved rate, the worst 1 s window and whether the bounds hold. The Done-when is `--seconds 600`, then `--rate 1000 --burst 1000` and `--workers 32` | 200 a second, 8 workers, 60 s | 2 min (10 min for the Done-when) |
 | `reads.py` | reads of finished tasks by id (`ripresa_v1.task`, the SDKs' read), pgbench `-M prepared` at 16 and 32 clients: reads/s, the share of active backend samples waiting on `LWLock:LockManager` and `Lock:*`, and the relation locks one read takes (in and out of the fast path). E17's acceptance of the history layout: run it again with `RIPRESA_BENCH_SQL_DIR` at main's last pre-layout engine for L1's numbers ([`docs/performance/history-reads.md`](../docs/performance/history-reads.md)). Needs `pgbench` on PATH or `RIPRESA_BENCH_PGBENCH` | 200k finished, 20k pending, 20 s a shape | 3 min |
 | `gate.py` | the CI regression gate (below) | 2k and 100k pending | 20 to 40 s |
@@ -77,9 +80,50 @@ Method, common to all:
   touches 2,211 buffers on a session's first call, 112 to 185 on the next five, and 73 from then on).
 - Shapes that need a given state of `ripresa.tasks` vacuum it explicitly and turn its autovacuum
   off for the run; throughput runs leave autovacuum on, as in production.
-- Backlogs are built through `enqueue_many`, 1,000 tasks a call on 4 connections. Apart from
-  VACUUM, `ALTER TABLE ... autovacuum_enabled` and reads (statistics, relation sizes, WAL
-  positions, task counts, and task ids to cancel), everything goes through the API.
+- Most backlogs use `enqueue_many`, 1,000 tasks per call on 4 connections. The comparison uses
+  each engine's single-task API. The scale and held-key fixtures use bounded inserts for the
+  large synthetic backlogs, following the plan tests. Timed operations use the public API.
+
+### Python worker wake-ups
+
+Run these from the repo root. Use a **local Linux server** in the same PID namespace for
+`wake_cost.py` so it can sample PostgreSQL CPU from `/proc`. Add `--smoke` to exercise the
+measurement path with short windows or four latency samples. Smoke numbers have no timing target.
+
+```sh
+uv sync --frozen --project sdk/python --python 3.13
+sdk/python/.venv/bin/python bench/wake_sdk.py --mode all --workers 1,8 --samples 200
+sdk/python/.venv/bin/python bench/wake_cost.py --mode fleets --ks 16,4 --pace 50 --rounds 16 --warm 3 --phase 4
+sdk/python/.venv/bin/python bench/wake_cost.py --mode fanout --points 16:8,16:16,16:32,16:64,16:128,16:256,4:8,4:64 --rounds 3 --warm 3 --phase 4
+```
+
+**Latency.** `--mode enqueue` (default) times commit through the first handler line.
+`--mode send` prepares a batch of tasks, waits until all are suspended in `receive("go")`,
+then requires each send to report `delivered`. The endpoint is the first instruction after
+`await ctx.receive` on replay. A single producer spaces calls uniformly from 0 to 500 ms.
+Commit means the client observed the autocommit reply. All processes share one monotonic
+clock. Each worker has concurrency 1 and the default arm delay. Push has a 30 s safety poll.
+Send also runs with listeners disabled and a 1 s jittered poll. Check misses alongside p50/p99.
+
+**Cost.** Eight continuously paced producers each enqueue one task per transaction.
+A and B share SDK workers at default concurrency. A has notifications enabled and B disables
+them in the engine. C uses poll-only workers on another shard. At 16 workers or more the
+A/B fleet stops during C to fit 200 connections. Producers continue while fleets change.
+After exercising each fleet once, the comparison cycles through all six orders, warming
+under load after each switch. For X against Y, the paired call cost is 1 − mean(Y)/mean(X),
+the throughput cost is 1 − rate(X)/rate(Y). Each triple reports median, lower and upper
+order statistics for a distribution-free 95% interval (range for short runs).
+
+**Fan-out.** One fleet A per worker count stays up across all its rates. Each point gives
+total tasks/s across the eight producers. After warming at that pace, measure consecutive
+windows. Overhead is arms plus empty claims. Work is nonempty claims plus completions.
+Release calls and handover notifications are separate from arms and producer notifications.
+A plain listener counts the two payloads without arming. The SDK call counters wrap the real
+methods inside each worker process. Each result reports window medians and pooled start
+latencies. The JSON `traces` retain each window, including producer call starts and durations,
+arm overlap, nearby notifications, handler delays, server and outside CPU, renewal outcomes
+and lost-lease warnings. A notification is nearby if observed during a call or up to 20 ms
+afterward. Latencies use calls started inside the window. Rates use calls committed inside it.
 
 ## Result files
 
@@ -178,3 +222,28 @@ growth 18.8, p50 ratio 11.5).
 The gate doesn't cover what needs size or a quiet machine: claims at 1M and 10M pending,
 throughput, and the wake-up p99. Those are E16's reference-environment runs (see
 [`docs/performance/envelope-draft.md`](../docs/performance/envelope-draft.md)).
+
+## S9 reference measurements and signing
+
+The [publication checklist](../docs/performance/envelope-draft.md#s9-reference-publication-checklist)
+lists the commands printed by `python3 bench/reference.py --plan`. A manual run of
+[reference.yml](../.github/workflows/reference.yml) runs them serially. A `v*` tag repeats
+the run. Provide a quiet Linux runner labelled `self-hosted` and `reference`, local durable
+PostgreSQL 17 and 18, `pgbench`, Git, and enough disk for the 10M-row fixtures. Set
+`RIPRESA_BENCH_ADMIN_URL` (17) and `RIPRESA_BENCH_PG18_URL` (18) in the runner service's
+environment. The B6 reads use both versions. Every other measurement uses 17. Keep the
+server settings and instance types fixed between releases.
+
+The workflow checks out [the pinned comparison](compare/README.md) and uploads the individual
+files including call traces separately from the compact `<engine_sql_hash>.json`. It never
+commits results. Before tagging, review the measurements and run
+`python3 bench/reference.py --check-stdin < path/to/downloaded.json`. Commit a passing result
+under `docs/performance/results/` with its original filename. The signing job runs
+`python3 bench/reference.py --check` against the committed file for the SQL in the release.
+The tag-triggered artifact cannot substitute for a missing file in that commit.
+
+The checker requires a complete matrix from the reference environment, durable settings
+and a matching engine. It recomputes the claim, recovery, push latency, warmed fleet cost,
+idle tick, empty history pass, scrape, held-key and eight-worker 200/s targets. Other loads
+and comparison results are for publication and diagnosis. The release's CI suites cover
+stale commits under faults. They remain required independently of the timing measurements.

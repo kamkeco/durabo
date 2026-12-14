@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import contextlib
 import datetime as dt
-import hashlib
 import json
 import multiprocessing
 import os
@@ -32,6 +31,8 @@ from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 
 import psycopg
+
+from sql_image import sql_hash
 
 ROOT = Path(__file__).resolve().parents[1]
 # Another engine to measure, for before-and-after runs: a directory of NNN_area.sql files.
@@ -100,10 +101,7 @@ def engine_files() -> list[Path]:
 
 def engine_hash() -> str:
     """The same key as e2e/fixtures/db.ts's template: every engine file's name and text."""
-    digest = hashlib.sha256()
-    for f in engine_files():
-        digest.update(f"{f.name}\0{f.read_text(encoding='utf-8')}\0".encode())
-    return digest.hexdigest()[:16]
+    return sql_hash(SQL_DIR)
 
 
 def install_engine(url: str) -> None:
@@ -145,14 +143,14 @@ def bench_lock(wait_s: float = 1800.0):
 
 
 @contextlib.contextmanager
-def bench_database(tag: str):
+def bench_database(tag: str, *, install=install_engine):
     """A new database with the engine installed, dropped afterwards whatever happens."""
     name = f"ripresa_bench_{tag}_{os.getpid()}_{uuid.uuid4().hex[:6]}"
     with connect(url_for("postgres")) as admin:
         admin.execute(f'create database "{name}"')
     log(f"created database {name}")
     try:
-        install_engine(url_for(name))
+        install(url_for(name))
         yield url_for(name)
     finally:
         try:

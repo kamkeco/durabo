@@ -1,50 +1,47 @@
-"""Wake-up latency through the Python SDK (E07, E16): an enqueue's commit to its handler's start.
+"""Python SDK wake latency from enqueue to start or from send to return from receive.
 
-  sdk/python/.venv/bin/python bench/wake_sdk.py [--samples 200] [--workers 1,8]
+  sdk/python/.venv/bin/python bench/wake_sdk.py --mode all [--samples 200] [--workers 1,8]
 
-wake.py measures the design's listener written out in the benchmark; this measures the SDK's own
-(sdk/python, its Worker with wake_ups on, .ael/wake.k, flow.idle_listener). Each worker is a
-ripresa Worker in a process of its own, concurrency 1, polling every 30 s, so a task that starts
-sooner was woken. A producer enqueues one task at a time at random intervals (0 to 500 ms, as
-wake.py's latency does) once the workers have armed; each sample is the enqueue's commit (its call
-returning) to the handler's first line, both time.time() on this machine. With several workers, one
-is the shard's sentinel and the others are covered: every sample also pays the sentinel's release
-and handover before its claim. E07's 0.1 target: p99 under 20 ms.
-
-It needs the SDK importable (run it with sdk/python's interpreter) and the durable server, under
-the bench lock like every benchmark. Writes bench/results/<stamp>-wake_sdk.json.
+The producer observes commit at the return of the autocommit call. All processes use the same
+host's monotonic clock. Push uses a 30 s safety poll and the default arm delay. The send control
+uses the SDK's 1 s poll without a listener. Only the push measurements have a 20 ms p99 target.
 """
 
 from __future__ import annotations
 
 import argparse
 import asyncio
+import multiprocessing
 import random
 import time
 
-from common import connect, log, parallel, run_benchmark
+from common import connect, parallel, run_benchmark
 
-QUEUE = "wq"
 ENQUEUE = "select task_id from ripresa_v1.enqueue(%s, 'job', '{}', '{}')"
+SEND = "select status from ripresa_v1.send(jsonb_build_object('task_id', %s::uuid), 'go', '{}')"
 
 
-def worker(url: str, queue: str, stop_at: float, barrier, out) -> None:
-    """A ripresa Worker until stop_at; reports when each task's handler started."""
+def worker(url, queue, resume, push, stop, barrier, out):
     import ripresa
 
     app = ripresa.App(url)
-    starts: list[tuple[str, float]] = []
+    starts = []
 
     @app.task("job", queue=queue)
     async def job(ctx: ripresa.Context, payload: object) -> None:
-        starts.append((str(ctx.task_id), time.time()))
+        if resume:
+            await ctx.receive("go")
+        started = time.monotonic()
+        starts.append((str(ctx.task_id), started))
 
     async def main() -> None:
-        w = app.worker(queues=[queue], concurrency=1, poll_interval=30.0, handle_signals=False)
+        w = app.worker(
+            queues=[queue], concurrency=1, wake_ups=push, poll_interval=30.0 if push else 1.0, handle_signals=False
+        )
         runner = asyncio.ensure_future(w.run())
         await asyncio.to_thread(barrier.wait)
-        while time.time() < stop_at and not runner.done():
-            await asyncio.sleep(0.2)
+        while not stop.is_set() and not runner.done():
+            await asyncio.sleep(0.1)
         w.stop()
         await runner
         await app.close()
@@ -53,60 +50,100 @@ def worker(url: str, queue: str, stop_at: float, barrier, out) -> None:
     out.put({"starts": starts})
 
 
-def producer(url: str, queue: str, n: int, max_gap: float, barrier, out) -> None:
-    """Enqueues n tasks one at a time, 0 to max_gap s apart, once the workers have armed."""
-    conn = connect(url, application_name="ripresa-bench-producer")
-    barrier.wait()
-    time.sleep(3)  # the workers claim, listen and arm first: no sample pays for their start
-    commits: list[tuple[str, float]] = []
-    for _ in range(n):
-        time.sleep(random.uniform(0, max_gap))
-        task = conn.execute(ENQUEUE, (queue,)).fetchone()[0]
-        commits.append((str(task), time.time()))
-    time.sleep(1)
+def producer(url, queue, resume, n, max_gap, stop, barrier, out):
+    commits = {}
+    with connect(url, application_name="ripresa-bench-producer") as conn:
+        barrier.wait()
+        try:
+            # Prepare all receivers up front. Sending the next message never depends on how
+            # quickly the previous receiver resumed, even with a long poll interval.
+            if resume:
+                tasks = [conn.execute(ENQUEUE, (queue,)).fetchone()[0] for _ in range(n)]
+                deadline = time.monotonic() + 60
+                waiting = "select count(*) from ripresa.tasks where queue = %s and state = 'waiting'"
+                while conn.execute(waiting, (queue,)).fetchone()[0] != n:
+                    if time.monotonic() > deadline:
+                        raise TimeoutError("receivers did not all suspend")
+                    time.sleep(0.05)
+            time.sleep(3)  # allow workers to arm after startup or the last suspension
+            for i in range(n):
+                time.sleep(random.uniform(0, max_gap))
+                if resume:
+                    task = tasks[i]
+                    status = conn.execute(SEND, (task,)).fetchone()[0]
+                    committed = time.monotonic()
+                    if status != "delivered":
+                        raise RuntimeError(f"send to {task} returned {status}")
+                else:
+                    task = conn.execute(ENQUEUE, (queue,)).fetchone()[0]
+                    committed = time.monotonic()
+                commits[str(task)] = committed
+            time.sleep(2)  # includes a full jittered poll in the control fleet
+        finally:
+            stop.set()
     out.put({"commits": commits})
 
 
-def _dispatch(kind: str, args: tuple, barrier, out) -> None:
+def dispatch(kind, args, barrier, out):
     (worker if kind == "worker" else producer)(*args, barrier, out)
 
 
-def latency(url: str, workers: int, n: int, max_gap: float = 0.5) -> dict:
-    stop_at = time.time() + 15 + n * max_gap / 2 * 1.5
-    jobs = [("worker", (url, QUEUE, stop_at))] * workers + [("producer", (url, QUEUE, n, max_gap))]
-    _, results = parallel(_dispatch, jobs)
-    commits = dict(next(r["commits"] for r in results if "commits" in r))
-    started: dict[str, float] = {}
-    for r in results:
-        started.update(dict(r.get("starts", [])))
-    samples = [(started[t] - c) * 1000 for t, c in commits.items() if t in started]
-    return {"samples": samples, "missed": len(commits) - len(samples)}
-
-
-def body(run, url: str, n: int, counts: list[int]) -> None:
-    with connect(url) as conn:
-        conn.execute("select ripresa_v1.put_queue(%s, '{}')", (QUEUE,))
-        channel = conn.execute("select channel from ripresa_v1.queue_channels(array[%s])", (QUEUE,)).fetchone()[0]
-    for workers in counts:
-        r = latency(url, workers, n)
-        run.record(
-            "wake_latency_sdk",
-            {"workers": workers, "sdk": "python", "channel": channel},
-            samples_ms=r["samples"],
-            missed=r["missed"],
-            target_p99_ms=20,
-        )
+def body(run, url, params):
+    modes = {"enqueue": [(False, True)], "send": [(True, True), (True, False)]}
+    shapes = modes["enqueue"] + modes["send"] if params["mode"] == "all" else modes[params["mode"]]
+    n = params["samples"]
+    for workers in params["workers"]:
+        for resume, push in shapes:
+            queue = f"wq_{workers}_{int(resume)}_{int(push)}"
+            with connect(url) as conn:
+                conn.execute("select ripresa_v1.put_queue(%s, '{}')", (queue,))
+                channel = conn.execute("select channel from ripresa_v1.queue_channels(array[%s])", (queue,)).fetchone()[
+                    0
+                ]
+            stop = multiprocessing.get_context("spawn").Event()
+            jobs = [("worker", (url, queue, resume, push, stop))] * workers
+            jobs.append(("producer", (url, queue, resume, n, params["max_gap_s"], stop)))
+            _, results = parallel(dispatch, jobs, timeout_s=120 + n * params["max_gap_s"])
+            commits = next(r["commits"] for r in results if "commits" in r)
+            starts = {}
+            for result in results:
+                for task, started in result.get("starts", []):
+                    if task in starts:
+                        raise RuntimeError(f"duplicate start for {task}")
+                    starts[task] = started
+            samples = [(starts[t] - c) * 1000 for t, c in commits.items() if t in starts]
+            run.record(
+                "send_resume_sdk" if resume else "wake_latency_sdk",
+                {
+                    "workers": workers,
+                    "sdk": "python",
+                    "channel": channel,
+                    "wake_ups": push,
+                    "poll_s": 30 if push else 1,
+                },
+                samples_ms=samples,
+                missed=n - len(samples),
+                target_p99_ms=20 if push else None,
+            )
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--mode", choices=["enqueue", "send", "all"], default="enqueue")
     parser.add_argument("--samples", type=int, default=200, help="wake-ups per worker count")
     parser.add_argument("--workers", default="1,8", help="idle worker counts, comma-separated")
+    parser.add_argument("--smoke", action="store_true", help="one worker, four samples per shape")
     args = parser.parse_args()
-    counts = [int(c) for c in args.workers.split(",")]
-    params = {"samples": args.samples, "workers": counts}
-    run_benchmark("wake_sdk", params, lambda run, url: body(run, url, args.samples, counts))
-    log("done")
+    counts = [1] if args.smoke else [int(c) for c in args.workers.split(",")]
+    if min(counts) < 1 or args.samples < 1:
+        parser.error("workers and samples must be positive")
+    params = {
+        "mode": args.mode,
+        "samples": 4 if args.smoke else args.samples,
+        "workers": counts,
+        "max_gap_s": 0.05 if args.smoke else 0.5,
+    }
+    run_benchmark("wake_sdk", params, lambda run, url: body(run, url, params))
 
 
 if __name__ == "__main__":
