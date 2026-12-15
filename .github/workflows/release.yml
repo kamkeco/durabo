@@ -103,6 +103,8 @@ jobs:
         run: |
           build/cli/packaging/smoke.sh npm dist/npm/durabo-cli-*.tgz
           build/cli/packaging/smoke.sh wheel dist/wheels/durabo_cli-*-manylinux_2_28_x86_64.whl
+      - name: Create the SBOM output directory
+        run: mkdir -p dist/sbom
       - name: SBOM for the Python SDK
         if: hashFiles('build/sdk/python/pyproject.toml') != ''
         uses: anchore/sbom-action@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c # v0.24.3
@@ -380,6 +382,8 @@ jobs:
       # No PostgreSQL service on the macOS runners: version --json only, as on every platform.
       - name: Smoke-test the wheel in a scratch virtualenv
         run: build/cli/packaging/smoke.sh wheel dist/wheels/durabo_cli-*.whl
+      - name: Create the SBOM output directory
+        run: mkdir -p dist/sbom
       - name: SBOM for the wheel's executable
         uses: anchore/sbom-action@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c # v0.24.3
         with:

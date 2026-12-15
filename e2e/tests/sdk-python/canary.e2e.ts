@@ -44,6 +44,14 @@ test.describe('python sdk: the canary (E20)', () => {
     // Every wake channel, without arming: the worker's listener arms its own shard, and its
     // notifications reach this session too.
     const listener = await Listener.open(db, ALL_WAKE_CHANNELS, { arm: false });
+    const flow = String((await run('enqueue', 'enc', 'enc_flow', CANARY)).task_id);
+    const again = String((await run('enqueue', 'enc', 'enc_again', CANARY)).task_id);
+    // Result notifications are opt-in. Listen and watch before the worker can finish either task,
+    // even if it processes both without ever arming a wake channel.
+    const resultChannels = await Promise.all([flow, again].map((id) => resultChannel(db, id)));
+    await listener.listen(resultChannels);
+    for (const id of [flow, again]) await db.query('select durabo_v1.watch_result($1)', [id]);
+
     const worker = await python.spawn('secret_values.py', ['-', '-', 'work', 'enc'], {
       name: 'canary-worker',
       env: { ...env, HEALTH: '1', MARKER: CANARY, SPANS: spans() }, // and enc_every's occurrences, every second, carry it too
@@ -51,9 +59,6 @@ test.describe('python sdk: the canary (E20)', () => {
     });
     processes.push(worker);
 
-    const flow = String((await run('enqueue', 'enc', 'enc_flow', CANARY)).task_id);
-    const again = String((await run('enqueue', 'enc', 'enc_again', CANARY)).task_id);
-    await listener.listen(await Promise.all([flow, again].map((id) => resultChannel(db, id))));
     for (const id of [flow, again]) await expect.poll(() => taskState(db, id), { timeout: 90_000 }).toBe('succeeded');
     await expect.poll(async () => (await db.query("select 1 from durabo_test.tasks where task = 'enc_tick' and state = 'succeeded'")).length, { timeout: 30_000 }).toBeGreaterThan(0);
     await expect.poll(() => worker.output('out').split('\n').filter((l) => l.startsWith('health: ')).length, { timeout: 30_000 }).toBeGreaterThan(10);
@@ -72,7 +77,7 @@ test.describe('python sdk: the canary (E20)', () => {
     // result script prints the value it read) and the health bodies, checked apart.
     const logs = processes.flatMap((p) => p.output('err').split('\n')).filter((l) => l.trim() !== '');
     console.log(`canary workload: ${notes.length} notifications, ${logs.length} log lines, ${health.length} health bodies`);
-    expect(notes.length).toBeGreaterThan(0);
+    expect(notes.map((n) => n.channel)).toEqual(expect.arrayContaining(resultChannels));
     expect(logs.filter((l) => / DEBUG /.test(l)).length).toBeGreaterThan(10); // DEBUG was on
     expect(logs.some((l) => /enc_flow.*failed|first attempt fails/.test(l))).toBe(true); // the failure was logged
     expect(health.some((l) => l.startsWith('health: /readyz {'))).toBe(true);

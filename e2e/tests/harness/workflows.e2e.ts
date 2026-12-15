@@ -82,6 +82,18 @@ test('a release signs and lists nothing before CI has passed on its commit: ever
   }
 });
 
+test('each release job writing SBOMs creates the output directory before its first SBOM', () => {
+  const writers = [];
+  for (const [name, job] of jobsOf('release.yml')) {
+    const steps = job.lines.map((line) => line.trim());
+    const first = steps.findIndex((line) => line.startsWith('output-file: dist/sbom/'));
+    if (first < 0) continue;
+    writers.push(name);
+    expect(steps.slice(0, first), name).toContain('run: mkdir -p dist/sbom');
+  }
+  expect(writers).toEqual(expect.arrayContaining(['packages', 'cli-wheels']));
+});
+
 test('ci.yml requires the e2e suite on PostgreSQL 15 to 18, the TLA+ models, the upgrade and the bench gate on releases too', () => {
   const text = readFileSync(join(REPO_ROOT, '.github', 'workflows', 'ci.yml'), 'utf8');
   expect(text).toMatch(/^ {2}workflow_call:\n {4}inputs:\n {6}release:\n(?: {8}.*\n)* {8}type: boolean\n/m);

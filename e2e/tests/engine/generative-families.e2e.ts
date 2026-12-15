@@ -685,6 +685,12 @@ test('seeded: every family whose accepted inputs feed a claim, a transition or t
   // Notifications (E07): the switches a final transition, a wake-up and a stream append read, the
   // watches tick's jobs and appends read, and a worker's wake arming, which producers' decisions read.
 
+  // Both watches report the task's current state. Only accept a quarantine the model can explain.
+  const checkWatch = async (id: string, valid: boolean, outcome: Outcome) => {
+    const expected = outcome.ok && reportsQuarantine(outcome.value) && (await checkQuarantines(id)).length === 1;
+    check(valid, outcome, [], expected);
+  };
+
   const notifications = async () => {
     const id = pickId();
     switch (rng.int(0, 5)) {
@@ -704,14 +710,14 @@ test('seeded: every family whose accepted inputs feed a claim, a transition or t
         );
         return check(queue !== 'bad name' && options.valid, outcome);
       }
-      case 1:
-        return check(true, await run(`watch_result(${id})`, () => e.query('select durabo_v1.watch_result($1) as s', [id])));
+      case 1: {
+        const outcome = await run(`watch_result(${id})`, () => e.query('select durabo_v1.watch_result($1) as s', [id]));
+        return checkWatch(id, true, outcome);
+      }
       case 2: {
         const ms = rng.chance(0.93) ? rng.pick([1000, 30_000, 600_000]) : rng.pick([999, 600_001]);
         const outcome = await run(`watch_stream(${id}, ${ms})`, () => e.query('select durabo_v1.watch_stream($1, $2) as s', [id, ms]));
-        // watch_stream returns the watched task's current state, which may already be an expected quarantine.
-        if (outcome.ok && reportsQuarantine(outcome.value)) await checkQuarantines(id);
-        return check(ms >= 1000 && ms <= 600_000, outcome, [], true);
+        return checkWatch(id, ms >= 1000 && ms <= 600_000, outcome);
       }
       case 3: {
         const channel = rng.chance(0.9) ? `durabo_ping_${rng.pick(['a', 'w_1', 'x'.repeat(48)])}` : rng.pick(['durabo_ping_', 'durabo_ping_A', `durabo_ping_${'x'.repeat(49)}`]);
