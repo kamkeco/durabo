@@ -902,13 +902,19 @@ test.describe('explain: review fixes (E18 round 2 review: B1, B2, S1)', () => {
         await s.query('rollback');
       }
     };
-    const reads: Array<{ stage: string; audit: number; full: number }> = [];
+    const reads: Array<{ stage: string; audit: number; full: number; versions: number }> = [];
     const measure = async (stage: string, actor: string) => {
       const v = await explain(e, hot);
       expect(v, `${stage}: ${JSON.stringify(v)}`).toMatchObject({ reason: 'cancelled.requested', facts: { on_behalf_of: actor } });
       expect(v.facts, stage).not.toHaveProperty('resumed');
       const sql = `select durabo_v1.explain('${hot}')`;
-      reads.push({ stage, audit: await auditRead(sql), full: await entriesRead(s, sql) });
+      // Another database's open XID can keep all 5,001 transitions in the task indexes.
+      // Bound those entries by an exact-id lookup in the same snapshot, count its one
+      // visible row, and charge every other index entry. Plans catch heap scans too.
+      const m = await pointRead(s, hot, sql);
+      expectPointBound(m, stage);
+      reads.push({ stage, audit: m.by.audit_pkey ?? 0, full: m.other + m.taskRows, versions: m.v });
+      expect(planProblems(await statementPlans(s, sql), 40), stage).toEqual([]);
     };
     await measure('one row', 'initial');
     // 5,000 more of the task's own rows, all through the API: the hot task, stale statistics.

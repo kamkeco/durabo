@@ -12,10 +12,16 @@ import { Engine } from '../engine/helpers.ts';
 
 const ISOLATIONS = ['read committed', 'repeatable read', 'serializable'] as const;
 const TICK = "select durabo.tick_flow(durabo.fence_now(), clock_timestamp() - interval '1 second', 48)";
+// Calling the job directly bypasses tick's planner settings. With fresh statistics a
+// single key matches every row, so even a one-token EXISTS can otherwise use a Seq Scan.
+const TICK_SETTINGS = `select set_config(split_part(setting, '=', 1), split_part(setting, '=', 2), true)
+                        from pg_proc as p, unnest(p.proconfig) as setting
+                       where p.oid = 'durabo_v1.tick(uuid,integer)'::regprocedure`;
 type Db = Parameters<typeof Engine.open>[0];
 
 /** The most rows one scan node of `rel` read over the statements of a call, and those statements. */
-function reads(plans: StatementPlan[], rel: string): { rel: string; statements: number; maxRead: number; on: StatementPlan[] } {
+async function reads(e: Engine, rel: string): Promise<{ rel: string; statements: number; maxRead: number; on: StatementPlan[] }> {
+  const plans = await statementPlans(e.client, `${TICK_SETTINGS}; ${TICK}`);
   const nodes = (n: PlanNode): PlanNode[] => [n, ...((n.Plans ?? []) as PlanNode[]).flatMap(nodes)];
   const on = plans.filter((s) => nodes(s.plan).some((n) => n['Relation Name'] === rel));
   let maxRead = 0;
@@ -33,6 +39,7 @@ async function call(db: Db, iso: string): Promise<Record<string, unknown>> {
   const m = await Engine.open(db);
   await m.query("set lock_timeout = '2s'; set statement_timeout = '60s'");
   await m.query(`begin isolation level ${iso}`);
+  await m.query(TICK_SETTINGS);
   const { r } = await m.one<{ r: Record<string, unknown> }>(`${TICK} as r`);
   await m.query('commit');
   return r;
@@ -53,6 +60,7 @@ async function tokensBesideDebts(db: Db): Promise<Engine> {
   await e.putQueue('d', { max_running: 2001 });
   expect(await n(e, 'select count(*) from durabo.flow_free')).toBe(2000);
   expect(await n(e, 'select count(*) from durabo.flow_owed')).toBe(2000);
+  await e.query('analyze durabo.flow_keys, durabo.flow_free, durabo.flow_owed');
   return e;
 }
 
@@ -81,7 +89,7 @@ test.describe('R10: the flow job\'s scans of tokens, owed rows, count rows and e
       const e = await tokensBesideDebts(db);
       const locker = await lockPrefix(db, 'flow_free', 'key_id, slot', 1);
       // Round 9 and before: `limit owed for update skip locked` read every locked token.
-      guard(reads(await statementPlans(e.client, TICK), 'flow_free'), 500);
+      guard(await reads(e, 'flow_free'), 500);
       let calls = 0;
       while (calls < 10 && (await n(e, 'select count(*) from durabo.flow_owed')) === 2000) {
         await call(db, iso);
@@ -102,7 +110,7 @@ test.describe('R10: the flow job\'s scans of tokens, owed rows, count rows and e
       const owed = await n(e, 'select count(*) from durabo.flow_owed');
       expect(owed).toBe(2000);
       const locker = await lockPrefix(db, 'flow_owed', 'key_id, slot', 1);
-      guard(reads(await statementPlans(e.client, TICK), 'flow_owed'), 500);
+      guard(await reads(e, 'flow_owed'), 500);
       let calls = 0;
       while (calls < 10 && (await n(e, 'select count(*) from durabo.flow_owed')) === 2000) {
         await call(db, iso);
@@ -124,8 +132,9 @@ test.describe('R10: the flow job\'s scans of tokens, owed rows, count rows and e
       await e.query("select durabo_v1.enqueue('f', 'job', to_jsonb(g), '{}') from generate_series(1, 2000) as g");
       await e.query('commit');
       expect(await n(e, "select count(*) from durabo.flow_counts where queue = 'f'")).toBe(2000);
+      await e.query('analyze durabo.flow_counts');
       const locker = await lockPrefix(db, 'flow_counts', 'queue, id', 2);
-      guard(reads(await statementPlans(e.client, TICK), 'flow_counts'), 1001);
+      guard(await reads(e, 'flow_counts'), 1001);
       let calls = 0;
       while (calls < 3 && (await n(e, "select count(*) from durabo.flow_counts where queue = 'f'")) === 2000) {
         await call(db, iso);
@@ -143,8 +152,9 @@ test.describe('R10: the flow job\'s scans of tokens, owed rows, count rows and e
       await e.query("set lock_timeout = '5s'; set statement_timeout = '120s'");
       await e.query("select durabo_v1.put_queue('e' || g, '{\"max_outstanding\": 10}') from generate_series(1, 600) as g");
       expect(await n(e, 'select count(*) from durabo.flow_establish')).toBe(600);
+      await e.query('analyze durabo.flow_establish');
       const locker = await lockPrefix(db, 'flow_establish', 'started_at, queue', 100);
-      guard(reads(await statementPlans(e.client, TICK), 'flow_establish'), 100);
+      guard(await reads(e, 'flow_establish'), 100);
       let calls = 0;
       while (calls < 7 && (await n(e, 'select count(*) from durabo.flow_establish')) === 600) {
         await call(db, iso);
