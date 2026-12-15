@@ -4,10 +4,10 @@
 // Time is virtual: a worker's sessions start at the clock's instant, so moving on means a new worker.
 
 import { expect, test } from '../../fixtures/index.ts';
-import { waitUntil } from '../../support/wait.ts';
 import { enqueue, fxSummary, taskState, waitForEffect } from './support.ts';
 
 const WORKER = ['--queues', 'flow', '--lease', '10', '--poll', '0.1'];
+const HALFWAY = '2030-01-01T00:30:00.000Z';
 const WAKE = '2030-01-01T01:00:00.000Z';
 
 test.describe('python sdk: durable sleep', () => {
@@ -32,28 +32,20 @@ test.describe('python sdk: durable sleep', () => {
     expect(await runAt()).toBe(WAKE);
     expect(await fxSummary(fx, id)).toEqual({ 'before/done@1': 1 });
 
-    // Half an hour on, a new worker: still asleep, nothing claims it. This worker only polls, so
-    // its claims keep coming: an armed worker claims once, then waits for a wake-up, and its pool
-    // connection's next statement (a tick) can overwrite the claim this test looks for.
+    // Only the next worker can promote and claim this scheduled task. Its completion proves
+    // both happened at the half-hour mark while the original task was still asleep.
     await worker.terminate();
-    await clock.advance(30 * 60_000);
-    const since = new Date();
-    worker = await python.worker([...WORKER, '--no-wake-ups']);
-    // Its ticks (which make due tasks ready) and claims have run on the new instant.
-    for (const call of ['tick', 'claim']) {
-      await waitUntil(
-        async () =>
-          (
-            await db.query(
-              "select 1 from pg_stat_activity where application_name = 'durabo-worker' and backend_start >= $1 and query like $2 and state = 'idle'",
-              [since, `%durabo_v1.${call}(%`],
-            )
-          )[0],
-        `the new worker's ${call}`,
-        { timeoutMs: 10_000, intervalMs: 20 },
-      );
-    }
+    const sentinel = (await admin.query<{ task_id: string }>(
+      "select task_id from durabo_v1.enqueue('flow', 'stored_child_task', '{}', $1)", [{ run_at: HALFWAY }],
+    )).rows[0]!.task_id;
+    expect(await taskState(db, sentinel)).toBe('scheduled');
+    await clock.set(HALFWAY);
+    worker = await python.worker(WORKER);
+    await expect.poll(() => taskState(db, sentinel), { timeout: 20_000 }).toBe('succeeded');
+    const { started_at } = await db.one<{ started_at: Date }>('select started_at from durabo_test.attempts where task_id = $1', [sentinel]);
+    expect(started_at.toISOString()).toBe(HALFWAY);
     expect(await taskState(db, id)).toBe('scheduled');
+    expect(await runAt()).toBe(WAKE);
 
     // Past the wake time: the code after the sleep runs, once.
     await worker.terminate();

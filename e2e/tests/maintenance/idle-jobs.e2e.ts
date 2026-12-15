@@ -30,6 +30,10 @@ test.describe('the idle tick', () => {
     const e = await Engine.open(db);
     await e.putQueue('q', {});
     await e.query(`select durabo_v1.enqueue('q', 'job', '{}') from generate_series(1, 1000)`);
+    // Flush the registrations before vacuum and the warm-up ticks before measuring. Otherwise
+    // on PG 15, workers_seen can need a heap fetch (4 buffers instead of 3) and scans can still
+    // visit old history_buckets_retiring entries until they are marked dead (2 instead of 1).
+    await e.query('set synchronous_commit = on');
     await e.query(`select durabo_v1.register_worker(durabo.uuidv7(), '{"queues": ["q"]}') from generate_series(1, 500)`);
     await e.query('vacuum analyze durabo.workers');
     for (const s of ['jit = off', 'enable_seqscan = off', 'enable_bitmapscan = off', 'enable_sort = off']) await e.query(`set ${s}`);

@@ -22,6 +22,7 @@
 // it, and the bucket's tokens past its burst were lost (G1, 2026-11-23: a 9,000-task ready backlog
 // cost 8 workers about 5 s of starts; e2e/tests/flow/admitted-order.e2e.ts is the regression).
 
+import { availableParallelism } from 'node:os';
 import { join } from 'node:path';
 
 import { expect, test } from '../../fixtures/index.ts';
@@ -49,9 +50,14 @@ const SETUP_BATCH = 1_000;
 
 interface Shape { rate: number; burst: number; workers: number; seconds: number; backlog?: 'held' | 'ready'; ceiling?: boolean }
 
+// Both queues run at once. Leave headroom for the producer and tick on small hosts and CI's
+// two CPUs, where 200 starts/s per queue exceeds the workers' throughput.
+const SHORT = !HEAVY && (process.env.CI || availableParallelism() <= 4)
+  ? { rate: 50, burst: 50, workers: 4, seconds: 30 }
+  : { rate: 200, burst: 200, workers: 8, seconds: 30 };
 const SHAPES: Shape[] = [
-  { rate: 200, burst: 200, workers: 8, seconds: 30 },
-  { rate: 200, burst: 200, workers: 8, seconds: 30, backlog: 'ready' },
+  SHORT,
+  { ...SHORT, backlog: 'ready' },
   ...(HEAVY ? [
     { rate: 200, burst: 200, workers: 8, seconds: HEAVY_S },
     { rate: 1000, burst: 1000, workers: 8, seconds: HEAVY_S },

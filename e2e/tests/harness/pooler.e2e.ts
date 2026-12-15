@@ -4,6 +4,7 @@
 
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
+import { stripVTControlCharacters } from 'node:util';
 
 import { ADMIN_URL } from '../../fixtures/db.ts';
 import { expect, test } from '../../fixtures/index.ts';
@@ -27,7 +28,7 @@ test('the pooler test passes in a run whose processes go through a pooler', asyn
     );
     const exit = await run.waitForExit({ timeoutMs: 120_000 });
     expect(exit, run.output()).toEqual({ code: 0, signal: null });
-    expect(run.output()).toMatch(/Tests\s+1 passed \(1\)/);
+    expect(stripVTControlCharacters(run.output())).toMatch(/Tests\s+1 passed \(1\)/);
     // The nested test reached its database through the stand-in pooler.
     expect(pooler.stats.accepted).toBeGreaterThanOrEqual(1);
   } finally {

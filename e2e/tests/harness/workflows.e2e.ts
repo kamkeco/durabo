@@ -87,10 +87,13 @@ test('ci.yml requires the e2e suite on PostgreSQL 15 to 18, the TLA+ models, the
   expect(text).toMatch(/^ {2}workflow_call:\n {4}inputs:\n {6}release:\n(?: {8}.*\n)* {8}type: boolean\n/m);
   const ci = jobsOf('ci.yml');
   const e2e = ci.get('e2e')!;
-  expect(e2e.keys.get('timeout-minutes')).toBe('60');
+  expect(e2e.keys.get('timeout-minutes')).toBe('90');
   expect(e2e.lines.some((l) => /^ {8}postgres: \['15', '16', '17', '18'\]\s*$/.test(l))).toBe(true);
-  // The main rows run the whole suite (no SUITE), tests/conformance with it.
-  expect(e2e.lines.some((l) => l.includes('scripts/e2e.sh ${SUITE:+"$SUITE"}'))).toBe(true);
+  // The main rows run the whole suite (no SUITE), tests/conformance with it, on two workers.
+  const steps = e2e.lines.map((l) => l.trim());
+  expect(steps).toContain('SUITE: ${{ matrix.suite }}');
+  expect(steps).toContain("WORKERS: ${{ matrix.suite == '' && '2' || '1' }}");
+  expect(steps).toContain('run: scripts/e2e.sh --workers "$WORKERS" ${SUITE:+"$SUITE"}');
   expect(ci.get('tla')!.lines.some((l) => l.includes('scripts/check-tla.sh --module'))).toBe(true);
   const bench = ci.get('bench-gate')!;
   expect(bench.keys.has('if'), 'the bench gate runs on releases too').toBe(false);

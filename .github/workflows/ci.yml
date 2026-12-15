@@ -80,7 +80,7 @@ jobs:
   e2e:
     name: e2e (PostgreSQL ${{ matrix.postgres }}, CPython ${{ matrix.python }})
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -157,7 +157,9 @@ jobs:
         env:
           DURABO_PYTHON: ${{ matrix.python }}
           SUITE: ${{ matrix.suite }}
-        run: scripts/e2e.sh ${SUITE:+"$SUITE"}
+          # The full suite takes over an hour with e2e's single CI worker.
+          WORKERS: ${{ matrix.suite == '' && '2' || '1' }}
+        run: scripts/e2e.sh --workers "$WORKERS" ${SUITE:+"$SUITE"}
       - name: Keep the test output
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
