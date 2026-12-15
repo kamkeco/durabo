@@ -30,6 +30,6 @@ Know what Durabo can do, keep it there with gates in CI, publish it, and compare
   - no stale checkpoint commits under fault injection;
   - recovery within the lease plus 1 s;
   - wake-up p99 under 20 ms.
-- [ ] A regression of more than 10% in any gated number fails CI.
+- [x] A regression of more than 10% in any gated number fails CI.
 - [ ] Every drain shape in [`p2_throughput.py`](../research/pgtask/p2_throughput.py) is at least as fast as the faster of Absurd and pgtask on the same hardware, or the envelope explains the gap.
 - [ ] The envelope is published with the 1.0 documentation, including claim cost at 10M pending and hot-key contention.
