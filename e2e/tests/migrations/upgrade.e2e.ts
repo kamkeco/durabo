@@ -27,7 +27,8 @@ const git = (...args: string[]): string => execFileSync('git', args, { cwd: REPO
 test.describe('E17: the upgrade CI job', () => {
   test(`from ci/upgrade-from's version to this tree across DEMO, with a mixed fleet running: every task final as planned, no effect twice, no wait past the lock budget, the schema a fresh install's`, { timeout: HEAVY ? 1_800_000 : 300_000 }, async ({ procs }) => {
     const from = upgradeFrom();
-    expect(from, 'ci/upgrade-from holds HEAD until the first release candidate, then a commit or tag; UNSET is no version').not.toBe('UNSET');
+    expect(from, 'ci/upgrade-from must name a version').not.toBe('UNSET');
+    if (!process.env.DURABO_UPGRADE_FROM?.trim()) expect(from, 'CI upgrades from a pinned release').not.toBe('HEAD');
     const dir = mkdtempSync(join(tmpdir(), 'durabo-upgrade-'));
     try {
       const dryRunFile = join(dir, 'dry-run.json');
@@ -61,7 +62,7 @@ test.describe('E17: the upgrade CI job', () => {
     // two engines' installs, then the files: not a catalog diff after a whole run.
     expect(refused.failures).toHaveLength(3);
     expect(refused.failures[0]).toBe(engineChanged(before));
-    expect(refused.failures[0]).toBe(`the base was edited since ${before}; before the first release candidate the base bundle is edited in place, set ci/upgrade-from to HEAD`);
+    expect(refused.failures[0]).toBe(`the engine SQL changed since ${before} without a new migration version in sql/migrations/bundle.json`);
     expect(refused.failures[1]).toMatch(/^objects that differ between an install of the two engines \(\d+\): (relation|column|index|constraint|trigger|policy|sequence|type|function|view|event trigger|role function|schema) durabo/);
     expect(refused.failures[2]).toMatch(/^changed: .*sql\/durabo\//);
     expect(procs.list()).toEqual([]);

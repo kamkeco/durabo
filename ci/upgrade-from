@@ -1,8 +1,4 @@
-# The upgrade CI job (.ael/upgrades.k, flow.upgrade_gate) starts from a commit or a tag of this
-# repository, or HEAD; lines starting with # are comments (e2e/tests/migrations/upgrade.ts reads it,
-# DURABO_UPGRADE_FROM overrides it for a local run). Until the first release candidate it holds HEAD:
-# the job installs this tree's engine, runs this tree's workers as the old fleet, crosses the
-# test-only DEMO migration and compares the schema with a fresh install plus DEMO. Once it names a
-# commit or tag, an engine whose SQL (sql/durabo, sql/migrations) changed since then without a new
-# bundle step fails the job; otherwise the job upgrades from that commit's own engine and SDKs.
-HEAD
+# The upgrade job starts with this tag's engine and workers, then runs the current bundle
+# plus the test-only DEMO migration. Changes to the engine SQL require a new bundle step.
+# For a local run, DURABO_UPGRADE_FROM can select another commit, tag or HEAD.
+v1.0.0-rc1

@@ -7,7 +7,8 @@
 // nothing, the session closed on every exit, and call 6's count of errors in a row.
 
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -322,19 +323,24 @@ test.describe('python sdk: migrate (E17)', () => {
   // once the client has logged that answer: the next call finds the holder gone and takes over.
   test("the owner's takeover of a session still there 1 s after it was ended: migrate_lock answers held, saying so, and the client asks again within lock_wait until it takes over and migrates", { timeout: 180_000 }, async ({ db, python }) => {
     const file = bundleFile(await bundleWith(db, [{ name: 'noop', steps: [FINISH] }]));
-    const dir = mkdtempSync('/tmp/py-takeover-');
-    const flag = join(dir, 'hold');
-    writeFileSync(flag, '');
+    // COPY runs on the server, which may have a different /tmp. Its marker also tells us
+    // the trap is installed before we ask the migrator to signal the holder.
+    const flag = `/tmp/py-takeover-${randomUUID()}`;
+    const release = () => db.query(`copy (select 1 where false) to program 'rm -f ${flag}'`);
     const stuck = await db.session();
     try {
       const { pid } = (await stuck.query<{ pid: number }>('select pg_backend_pid() as pid')).rows[0]!;
       expect((await stuck.query('select status from durabo.migrate_lock()')).rows).toEqual([{ status: 'acquired' }]);
-      const copying = stuck.query(`copy (select 1) to program 'trap '''' TERM; while [ -e ${flag} ]; do sleep 0.1; done'`).catch(() => {});
-      await expect.poll(async () => (await db.query("select 1 from pg_stat_activity where pid = $1 and state = 'active' and query like 'copy%'", [pid])).length, { timeout: 10_000 }).toBe(1);
+      // If the test process dies, let the server clean up after the entire test timeout.
+      // The migrator's 60 s deadline expires well before this fallback can free the lock.
+      const copying = stuck.query(`copy (select 1) to program 'trap "" TERM; : > ${flag}
+        for i in $(seq 1800); do [ -e ${flag} ] || exit 0; sleep 0.1; done
+        rm -f ${flag}'`).catch(() => {});
+      await expect.poll(async () => (await db.one<{ ready: boolean }>('select (pg_stat_file($1, true)).size is not null as ready', [flag])).ready, { timeout: 10_000 }).toBe(true);
       const run = await python.spawn('migrator.py', ['--options', JSON.stringify({ bundle: file.path, takeover: true, lock_wait: 60 })], { name: 'migrator-lingers', env: { DURABO_DSN: db.directUrl } });
       await run.waitForLine(new RegExp(`waiting for the migration lock: session ${pid} of the owner holds Durabo's migration lock .*and was asked to end \\(pg_terminate_backend\\), but was still there 1 s later`), { timeoutMs: 60_000 });
       expect(await db.query('select 1 from pg_stat_activity where pid = $1', [pid]), 'the holder outlived its termination').toHaveLength(1);
-      rmSync(flag);
+      await release();
       await copying;
       const exit = await run.waitForExit({ timeoutMs: 90_000 });
       expect(exit.code, run.output()).toBe(0);
@@ -346,7 +352,7 @@ test.describe('python sdk: migrate (E17)', () => {
       await gone(db, pid);
       await lockIsFree(db);
     } finally {
-      rmSync(dir, { recursive: true, force: true });
+      await release().catch(() => {});
       await stuck.end().catch(() => {});
       file.cleanup();
     }

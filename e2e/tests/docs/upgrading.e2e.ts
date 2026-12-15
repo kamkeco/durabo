@@ -1,7 +1,7 @@
 // The upgrade guide (docs/upgrading.md, mounted at operations/upgrades.md; E17 Done-when 4): its plan is
 // generated from `durabo migrate --dry-run --json` by scripts/upgrade-guide.mjs. The dry run is made
 // here the way a reader makes it, with this tree's CLI and bundle, against an install of the version
-// ci/upgrade-from names (HEAD until the first release candidate), and the page must be what the
+// ci/upgrade-from names, and the page must be what the
 // generator writes from it. The generator itself is shown on a bundle with steps, DEMO's.
 
 import { spawnSync } from 'node:child_process';
@@ -53,7 +53,7 @@ test.describe('docs: the upgrade guide', () => {
       const page = join(dir, 'upgrading.md');
       copyFileSync(PAGE, page);
 
-      // The page as it is (HEAD's plan, no step) isn't this dry run's: --check fails and changes nothing.
+      // The published plan omits DEMO, so --check fails and changes nothing.
       const before = readFileSync(page, 'utf8');
       const check = generate(['--check', '--dry-run', input, '--from', 'HEAD', '--page', page]);
       expect(check.status).toBe(1);

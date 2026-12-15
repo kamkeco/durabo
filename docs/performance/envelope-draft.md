@@ -37,7 +37,7 @@ HANDOFF's exit criteria for the SQL core, and the targets the epics add:
 | Stale checkpoint commits under fault injection (HANDOFF) | none | a correctness property: the e2e fencing tests check it, not the benchmarks | outside this suite |
 | Idle `tick` with 1M pending and 1M finished (E05) | under 1 ms | p50 1.79 ms empty and 2.22 ms over 100k ready, 100k scheduled and 20k finished (load 15); 73 and 79 buffers [tick A] | not met here, and not yet at E05's sizes; the buffer count stays flat |
 | Every drain shape against Absurd and pgtask (E16) | at least as fast as the faster of the two, same hardware | the same-server run below covers Durabo and pgtask | pending Absurd on the reference host |
-| A gated number regressing more than 10% fails CI (E16) | | the `bench-gate` job ([`bench/README.md`](../../bench/README.md#the-ci-regression-gate)) | in place; not yet run on GitHub |
+| A gated number regressing more than 10% fails CI (E16) | | the `bench-gate` job ([`bench/README.md`](../../bench/README.md#the-ci-regression-gate)) | required by CI and releases after [run 49534271386](https://github.com/kamkeco/durabo/actions/runs/49534271386) passed the gate |
 
 [claims] `20261029T145421-claims.json`; [gate] `20261029T153248-gate.json`;
 [recovery] `20261029T145934-recovery.json`; [tick A] `20261029T150924-tick.json`.

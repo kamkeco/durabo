@@ -9,19 +9,16 @@
 // budget, nothing left to run, and the schema equal to a fresh install of the current code plus the
 // same migration.
 //
-// Before the first release candidate ci/upgrade-from holds `HEAD`: the job installs the current
-// engine and runs the current workers as the "old" fleet, which is what a release-less tree can
-// check. Once it names a commit or tag, an engine whose SQL (sql/durabo, sql/migrations) changed
-// since then with no new bundle step fails the job at once: the base bundle may be edited in place
-// only before the first release candidate, and an upgrade from such a commit can't reach HEAD's
-// schema. Otherwise the job upgrades for real, from a `git archive` of that commit.
+// CI uses a git archive of the pinned release. Changes to sql/durabo or sql/migrations since
+// that release require a new bundle step. Local and negative tests can also select HEAD to run
+// the current engine and workers on both sides of the migration.
 //
 // The job collects its failures instead of throwing them, so the tests can show that a broken
 // migration fails it (upgrade.e2e.ts).
 
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 import pg from 'pg';
@@ -69,7 +66,7 @@ export function upgradeFrom(): string {
 
 /** The message of a from-version whose engine SQL HEAD changed without a bundle step. */
 export const engineChanged = (from: string): string =>
-  `the base was edited since ${from}; before the first release candidate the base bundle is edited in place, set ci/upgrade-from to HEAD`;
+  `the engine SQL changed since ${from} without a new migration version in sql/migrations/bundle.json`;
 
 /**
  * Why the job can't upgrade from `from`, or undefined when it can: HEAD always can; a commit or tag
@@ -108,22 +105,33 @@ export interface Tree {
 export function fromTree(from: string): Tree {
   if (from === 'HEAD') return { from, root: REPO_ROOT };
   const sha = git('rev-parse', '--verify', `${from}^{commit}`);
-  const root = join(REPO_ROOT, 'e2e', '.e2e', 'upgrade-from', sha);
-  const ready = join(root, '.ready');
-  if (!existsSync(ready)) {
-    rmSync(root, { recursive: true, force: true });
-    mkdirSync(root, { recursive: true });
+  const archives = join(REPO_ROOT, 'e2e', '.e2e', 'upgrade-from');
+  const root = join(archives, sha);
+  if (existsSync(join(root, '.ready'))) return { from, root };
+  // The guide and fleet tests can start together on a cold checkout. Publish a complete
+  // archive in one rename so neither worker removes the other's files while it uses them.
+  mkdirSync(archives, { recursive: true });
+  const staging = mkdtempSync(`${root}-`);
+  try {
     const tar = execFileSync('git', ['archive', '--format=tar', sha, 'sql', 'sdk/python', 'sdk/typescript', 'e2e/workers', 'e2e/support', 'e2e/package.json', 'e2e/package-lock.json'], {
       cwd: REPO_ROOT,
       maxBuffer: 1024 * 1024 * 1024,
     });
-    execFileSync('tar', ['-x', '-C', root], { input: tar });
+    execFileSync('tar', ['-x', '-C', staging], { input: tar });
     for (const dir of ['sdk/typescript', 'e2e']) {
-      const same = existsSync(join(root, dir, 'package-lock.json')) && readFileSync(join(root, dir, 'package-lock.json'), 'utf8') === readFileSync(join(REPO_ROOT, dir, 'package-lock.json'), 'utf8');
-      if (same) symlinkSync(join(REPO_ROOT, dir, 'node_modules'), join(root, dir, 'node_modules'));
-      else execFileSync('npm', ['ci', '--ignore-scripts', '--no-audit', '--no-fund'], { cwd: join(root, dir), stdio: 'pipe' });
+      const lock = join(staging, dir, 'package-lock.json');
+      const same = existsSync(lock) && readFileSync(lock, 'utf8') === readFileSync(join(REPO_ROOT, dir, 'package-lock.json'), 'utf8');
+      if (same) symlinkSync(join(REPO_ROOT, dir, 'node_modules'), join(staging, dir, 'node_modules'));
+      else execFileSync('npm', ['ci', '--ignore-scripts', '--no-audit', '--no-fund'], { cwd: join(staging, dir), stdio: 'pipe' });
     }
-    writeFileSync(ready, `${sha}\n`);
+    writeFileSync(join(staging, '.ready'), `${sha}\n`);
+    try {
+      renameSync(staging, root);
+    } catch (error) {
+      if (!existsSync(join(root, '.ready'))) throw error;
+    }
+  } finally {
+    rmSync(staging, { recursive: true, force: true });
   }
   return { from, root };
 }

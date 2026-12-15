@@ -65,13 +65,12 @@ function calls(db: TestDb): Promise<ClaimCall[]> {
 
 /**
  * Two queues: `giveup` gives up on every call (one row without a task, with `more` and `now`, as a
- * claim held up by 100 locked heads does), and `work` claims as the engine does, its rows saying
- * `more` once public.claim_more has a row (the next call that returns rows takes it). Every call is
- * logged with its queue.
+ * claim held up by 100 locked heads does). Other queues claim as the engine does, with `more`
+ * forced on a marked task. Keep the marker on the task itself: the volatile claim can see a new
+ * enqueue even when the enclosing statement's snapshot can't yet see a separate flag.
  */
 async function wrapClaimTwoQueues(db: TestDb): Promise<void> {
   await db.query('create table public.claim_calls (n bigserial primary key, at timestamptz not null default clock_timestamp(), queue text not null, rows int not null, more boolean)');
-  await db.query('create table public.claim_more (flag boolean primary key)');
   await db.query('alter function durabo_v1.claim(uuid, text, jsonb, int, int) rename to claim_engine');
   await db.query(`create function durabo_v1.claim(p_worker_id uuid, p_queue text, p_capabilities jsonb, p_limit int, p_lease_ms int)
     returns table (${COLUMNS}) language plpgsql as $$
@@ -84,13 +83,15 @@ async function wrapClaimTwoQueues(db: TestDb): Promise<void> {
         return;
       end if;
       return query
-        with c as (select * from durabo_v1.claim_engine(p_worker_id, p_queue, p_capabilities, p_limit, p_lease_ms)),
-        taken as (delete from public.claim_more where exists (select 1 from c) returning 1),
+        with c as (
+          select r.*, r.more or r.payload @> '{"claim_more":true}'::jsonb as report_more
+          from durabo_v1.claim_engine(p_worker_id, p_queue, p_capabilities, p_limit, p_lease_ms) as r
+        ),
         logged as (insert into public.claim_calls (queue, rows, more)
-          select p_queue, count(*), bool_or(c.more) or exists (select 1 from taken) from c)
+          select p_queue, count(c.task_id), bool_or(c.report_more) from c)
         select c.task_id, c.epoch, c.lease_token, c.lease_expires_at, c.queue, c.task, c.handler_version, c.payload,
           c.headers, c.failures, c.max_attempts, c.enqueued_at, c.parent_id, c.root_id, c.deadline_at,
-          c.now, c.more or exists (select 1 from taken), c.run
+          c.now, c.report_more, c.run
         from c;
     end $$`);
 }
@@ -231,9 +232,8 @@ test.describe('python sdk: the claim', () => {
 
     // 2. A row of work2, in the round that claims giveup's shard, says more: the wait starts over at
     // 10 ms, giveup's give-up in that round included.
-    await db.query('insert into public.claim_more values (true)');
-    await enqueue(db, 'work2', 'pause', { secs: 60 });
-    const more = await callMade(db, 'the claim that says more', (c) => c.queue === 'work2' && c.more === true);
+    await enqueue(db, 'work2', 'pause', { secs: 60, claim_more: true });
+    const more = await callMade(db, 'the claim that says more', (c) => c.queue === 'work2' && c.rows === 1 && c.more === true);
     // At once, then after 10, 20, 40 and 80 ms at most, plus the calls' own time; not 1 s apart.
     expect(msBetween(more, (await giveUps(db, 5, more))[4])).toBeLessThan(2_500);
 

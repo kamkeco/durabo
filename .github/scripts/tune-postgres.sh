@@ -8,6 +8,10 @@ set -euo pipefail
 container=${1:?usage: tune-postgres.sh <container> [user]}
 user=${2:-durabo}
 
+# The Python failure tests check translated server errors (FEHLER) on the Debian images.
+docker exec "$container" sed -i 's/^# *de_DE\.UTF-8/de_DE.UTF-8/' /etc/locale.gen
+docker exec "$container" locale-gen de_DE.UTF-8
+
 docker exec "$container" psql -U "$user" -d postgres -v ON_ERROR_STOP=1 -q \
   -c 'ALTER SYSTEM SET max_connections = 400' \
   -c "ALTER SYSTEM SET shared_buffers = '256MB'" \

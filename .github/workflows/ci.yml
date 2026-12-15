@@ -80,7 +80,7 @@ jobs:
   e2e:
     name: e2e (PostgreSQL ${{ matrix.postgres }}, CPython ${{ matrix.python }})
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -102,7 +102,7 @@ jobs:
           - { postgres: '17', python: '3.15', suite: tests/sdk-python }
     services:
       postgres:
-        image: postgres:${{ matrix.postgres }}-alpine
+        image: postgres:${{ matrix.postgres }}
         env:
           POSTGRES_USER: durabo
           POSTGRES_PASSWORD: durabo
@@ -117,7 +117,7 @@ jobs:
           --health-retries 30
     env:
       # The suite uses this server instead of starting durabo-dev-pg (see scripts/dev-postgres.sh).
-      DURABO_TEST_ADMIN_URL: postgres://durabo:durabo@127.0.0.1:5432/postgres
+      DURABO_TEST_ADMIN_URL: postgresql://durabo:durabo@127.0.0.1:5432/postgres
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -181,7 +181,7 @@ jobs:
     timeout-minutes: 30
     services:
       postgres:
-        image: postgres:17-alpine
+        image: postgres:17
         env:
           POSTGRES_USER: durabo
           POSTGRES_PASSWORD: durabo
@@ -196,10 +196,10 @@ jobs:
           --health-retries 30
     env:
       # Admin work and the tests' own connections: PostgreSQL itself.
-      DURABO_TEST_ADMIN_URL: postgres://durabo:durabo@127.0.0.1:5432/postgres
+      DURABO_TEST_ADMIN_URL: postgresql://durabo:durabo@127.0.0.1:5432/postgres
       # db.url, which the SDK workers and other processes under test get: PgBouncer, as the pooled
       # role (pgbouncer-role.sh, below).
-      DURABO_TEST_POOLER_URL: postgres://durabo_pooled:durabo@127.0.0.1:6432/postgres
+      DURABO_TEST_POOLER_URL: postgresql://durabo_pooled:durabo@127.0.0.1:6432/postgres
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -237,7 +237,7 @@ jobs:
     timeout-minutes: 20
     services:
       postgres:
-        image: postgres:17-alpine
+        image: postgres:17
         env:
           POSTGRES_USER: durabo
           POSTGRES_PASSWORD: durabo
@@ -251,7 +251,7 @@ jobs:
           --health-timeout 5s
           --health-retries 30
     env:
-      DURABO_TEST_ADMIN_URL: postgres://durabo:durabo@127.0.0.1:5432/postgres
+      DURABO_TEST_ADMIN_URL: postgresql://durabo:durabo@127.0.0.1:5432/postgres
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -265,6 +265,10 @@ jobs:
           node-version: 24
           cache: npm
           cache-dependency-path: '**/package-lock.json'
+      # The migration audit and takeover tests also run the Python SDK.
+      - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
+        with:
+          python-version: '3.13'
       - name: Build the single executable and smoke-test it
         run: scripts/build-cli.sh --smoke
       # The TLS tests (tls.e2e.ts, tls-crl.e2e.ts, channel-binding.e2e.ts) start their own
@@ -308,7 +312,7 @@ jobs:
     timeout-minutes: 45
     services:
       postgres:
-        image: postgres:17-alpine
+        image: postgres:17
         env:
           POSTGRES_USER: durabo
           POSTGRES_PASSWORD: durabo
@@ -322,7 +326,7 @@ jobs:
           --health-timeout 5s
           --health-retries 30
     env:
-      DURABO_TEST_ADMIN_URL: postgres://durabo:durabo@127.0.0.1:5432/postgres
+      DURABO_TEST_ADMIN_URL: postgresql://durabo:durabo@127.0.0.1:5432/postgres
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -354,13 +358,11 @@ jobs:
           retention-days: 7
 
   # E17's upgrade job (Done-when 1, release gate 6; .ael/upgrades.k, flow.upgrade_gate)
-  # upgrades from the version ci/upgrade-from names (HEAD until the first release candidate) to this
-  # tree, across the test-only DEMO migration, while a mixed fleet of Python and TypeScript workers
-  # runs a workload: no task fails or runs twice, no wait behind the migration's locks passes the
-  # declared budget, and the schema equals a fresh install's (e2e/tests/migrations/upgrade.e2e.ts; the
-  # default suite runs the short job). Once ci/upgrade-from names a commit, the job needs the history
-  # (fetch-depth 0) to archive it and to see whether the engine's SQL changed since. Both PostgreSQL
-  # versions must pass for ci-passed to succeed.
+  # upgrades from the tag in ci/upgrade-from across the test-only DEMO migration while a mixed
+  # fleet of Python and TypeScript workers runs a workload. No task fails or runs twice, no wait
+  # behind the migration's locks passes the declared budget, and the schema equals a fresh install's
+  # (e2e/tests/migrations/upgrade.e2e.ts). The job needs the history (fetch-depth 0) to archive the
+  # tag and see whether the engine's SQL changed since. Both PostgreSQL versions must pass.
   upgrade:
     name: Upgrade from ci/upgrade-from (PostgreSQL ${{ matrix.postgres }})
     runs-on: ubuntu-24.04
@@ -371,7 +373,7 @@ jobs:
         postgres: ['15', '18']
     services:
       postgres:
-        image: postgres:${{ matrix.postgres }}-alpine
+        image: postgres:${{ matrix.postgres }}
         env:
           POSTGRES_USER: durabo
           POSTGRES_PASSWORD: durabo
@@ -385,7 +387,7 @@ jobs:
           --health-timeout 5s
           --health-retries 30
     env:
-      DURABO_TEST_ADMIN_URL: postgres://durabo:durabo@127.0.0.1:5432/postgres
+      DURABO_TEST_ADMIN_URL: postgresql://durabo:durabo@127.0.0.1:5432/postgres
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -429,7 +431,7 @@ jobs:
     timeout-minutes: 20
     services:
       postgres:
-        image: postgres:17-alpine
+        image: postgres:17
         env:
           POSTGRES_USER: durabo
           POSTGRES_PASSWORD: durabo
@@ -443,10 +445,10 @@ jobs:
           --health-timeout 5s
           --health-retries 30
     env:
-      DURABO_TEST_ADMIN_URL: postgres://durabo:durabo@127.0.0.1:5432/postgres
+      DURABO_TEST_ADMIN_URL: postgresql://durabo:durabo@127.0.0.1:5432/postgres
     steps:
       # The history: the upgrade guide's test (tests/docs/upgrading.e2e.ts) installs the engine of
-      # the version ci/upgrade-from names, once it names a commit or tag.
+      # the version ci/upgrade-from names.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -527,14 +529,11 @@ jobs:
   # killed worker, checked against bench/gate-baseline.json, which was measured on PostgreSQL 17.
   bench-gate:
     name: Bench gate (PostgreSQL 17)
-    # Not required (see ci-passed), so a release, which needs the whole called run to succeed,
-    # doesn't run it.
-    if: ${{ !inputs.release }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     services:
       postgres:
-        image: postgres:17-alpine
+        image: postgres:17
         env:
           POSTGRES_USER: durabo
           POSTGRES_PASSWORD: durabo
@@ -548,7 +547,7 @@ jobs:
           --health-timeout 5s
           --health-retries 30
     env:
-      DURABO_BENCH_ADMIN_URL: postgres://durabo:durabo@127.0.0.1:5432/postgres
+      DURABO_BENCH_ADMIN_URL: postgresql://durabo:durabo@127.0.0.1:5432/postgres
       DURABO_BENCH_ENV: ci
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -575,9 +574,7 @@ jobs:
   ci-passed:
     name: CI passed
     if: always()
-    # bench-gate isn't required until it has run green on GitHub once: its baseline was measured on
-    # the dev machine's PostgreSQL 17 build (epics/STATUS.md, decisions).
-    needs: [lint, dco, e2e, pgbouncer, cli, replay, docs, tla-models, tla, upgrade]
+    needs: [lint, dco, e2e, pgbouncer, cli, replay, docs, tla-models, tla, upgrade, bench-gate]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:

@@ -145,6 +145,9 @@ test.describe('python sdk: wake-ups', () => {
     await holdReleaseBesideClaim(db, q!.queue);
     const worker = await python.worker(['--queues', q!.queue, ...IDLE]);
     await holds(db, await listenerPid(worker), `arm ${q!.shard}`, 'the worker');
+    // The key is visible before wake_arm checks for work. Enqueue only after it has answered
+    // armed, so this task wakes an idle sentinel and cannot be taken by the initial check.
+    await worker.waitForLine(new RegExp(`wake_arm: ${q!.channel} arm armed`), { timeoutMs: 20_000 });
     const id = await enqueue(db, q!.queue, 'wake_job', {});
     const started = await waitForEffect(fx, id, 'start', { timeoutMs: 20_000 });
     await worker.waitForLine(new RegExp(`wake_release: armed \\['${q!.channel}'\\]`));

@@ -52,7 +52,8 @@ export const DEMO: readonly Step[] = [
   },
   {
     kind: 'nontx',
-    statement: 'create index concurrently e17_tasks_bucket on durabo.tasks (e17_bucket, id) where e17_bucket is not null',
+    // Include NULLs so each batch can find the next 500 unfilled rows in index order.
+    statement: 'create index concurrently e17_tasks_bucket on durabo.tasks (e17_bucket, id)',
     verify: { index_valid: 'durabo.e17_tasks_bucket' },
     cleanup: 'drop index concurrently if exists durabo.e17_tasks_bucket',
     cleanup_effect: 'undoes',
@@ -64,7 +65,7 @@ export const DEMO: readonly Step[] = [
   {
     kind: 'batch',
     statement:
-      'update durabo.tasks as t set e17_bucket = 0 where t.id = any (array(select t2.id from durabo.tasks as t2 where t2.e17_bucket is null limit 500 for update skip locked))',
+      'update durabo.tasks as t set e17_bucket = 0 where t.id = any (array(select t2.id from durabo.tasks as t2 where t2.e17_bucket is null order by t2.e17_bucket, t2.id limit 500 for update skip locked))',
     locks: 'RowExclusiveLock',
     lock_budget_ms: 0,
     timeout_ms: 10_000,

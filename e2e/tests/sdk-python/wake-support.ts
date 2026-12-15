@@ -98,8 +98,8 @@ const RELEASE_OUT = [20261101, 13] as const;
  * were out at once whichever reaches PostgreSQL first (Astra's round-12 follow-up: the earlier helper
  * recorded nothing when the parallel claim had already taken the task as the release began).
  *
- * - `wake_release` takes an advisory lock for as long as it runs, then holds its answer while a task
- *   of `queue` is ready, up to 3 s (inside the listener's 5 s deadline), and records in
+ * - `wake_release` sees the ready task before signalling the claim with an advisory lock. It holds
+ *   its answer while the task is ready, up to 3 s (inside the listener's 5 s deadline), and records in
  *   `public.release_seen` whether the task was claimed by then and when it answered.
  * - A claim that finds a task of `queue` ready waits, up to 2 s (inside the worker's statement
  *   timeout), until that lock is held, records in `public.claim_seen` whether it saw it, then claims.
@@ -124,9 +124,11 @@ export async function holdReleaseBesideClaim(db: TestDb, queue: string): Promise
        ready boolean;
        waited boolean;
      begin
-       perform pg_advisory_xact_lock(${RELEASE_OUT[0]}, ${RELEASE_OUT[1]});
        ready := ${ready};
        waited := ready;
+       if ready then
+         perform pg_advisory_xact_lock(${RELEASE_OUT[0]}, ${RELEASE_OUT[1]});
+       end if;
        for i in 1..150 loop
          exit when not ready;
          perform pg_sleep(0.02);

@@ -244,7 +244,7 @@ impl.Bind(ref.flow("resume_migration")) {
 
 ael.Flow("upgrade_gate") {
     title = "Exercise a mixed fleet and compare schemas"
-    statement = "CI selects ci/upgrade-from. HEAD currently exercises a test-only DEMO migration. A pinned archive instead uses the earlier engine and workers, and changed SQL then requires a bundle step."
+    statement = "CI installs the engine and starts workers from the tag in ci/upgrade-from. It runs the current bundle plus the test-only DEMO migration. Changed engine SQL requires a new bundle step."
     mode = "pipeline"
     trigger = "Upgrade release gate on the PostgreSQL matrix"
     steps = [

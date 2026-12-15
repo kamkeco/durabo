@@ -82,28 +82,36 @@ test('a release signs and lists nothing before CI has passed on its commit: ever
   }
 });
 
-test("ci.yml, called as a release, runs the suites a release needs: the e2e suite (conformance in it) on PostgreSQL 15 to 18 and the TLA+ models; it skips only the bench gate, which isn't required", () => {
+test('ci.yml requires the e2e suite on PostgreSQL 15 to 18, the TLA+ models, the upgrade and the bench gate on releases too', () => {
   const text = readFileSync(join(REPO_ROOT, '.github', 'workflows', 'ci.yml'), 'utf8');
   expect(text).toMatch(/^ {2}workflow_call:\n {4}inputs:\n {6}release:\n(?: {8}.*\n)* {8}type: boolean\n/m);
   const ci = jobsOf('ci.yml');
   const e2e = ci.get('e2e')!;
+  expect(e2e.keys.get('timeout-minutes')).toBe('60');
   expect(e2e.lines.some((l) => /^ {8}postgres: \['15', '16', '17', '18'\]\s*$/.test(l))).toBe(true);
   // The main rows run the whole suite (no SUITE), tests/conformance with it.
   expect(e2e.lines.some((l) => l.includes('scripts/e2e.sh ${SUITE:+"$SUITE"}'))).toBe(true);
   expect(ci.get('tla')!.lines.some((l) => l.includes('scripts/check-tla.sh --module'))).toBe(true);
+  const bench = ci.get('bench-gate')!;
+  expect(bench.keys.has('if'), 'the bench gate runs on releases too').toBe(false);
+  expect(bench.keys.has('continue-on-error'), 'a bench regression fails CI').toBe(false);
+  expect(bench.lines.some((l) => l.includes('run: scripts/bench-gate.sh'))).toBe(true);
 
-  // A called run fails its caller when any of its jobs fails, so only required jobs may run in it:
-  // every job is in ci-passed's needs, is skipped for a release, or is allowed to fail.
+  // A release calls the same required jobs as an ordinary CI run.
   const required = new Set(ci.get('ci-passed')!.needs);
-  // upgrade: a release crosses migrate with a mixed-version fleet (release gate 6, E17 Done-when 1).
-  for (const name of ['lint', 'e2e', 'tla-models', 'tla', 'upgrade']) expect(required.has(name), `${name} is required`).toBe(true);
-  const skipped = [...ci].filter(([, job]) => job.keys.get('if') === '${{ !inputs.release }}').map(([name]) => name);
-  expect(skipped).toEqual(['bench-gate']);
-  for (const name of ci.keys()) {
+  for (const name of ['lint', 'e2e', 'tla-models', 'tla', 'upgrade', 'bench-gate']) expect(required.has(name), `${name} is required`).toBe(true);
+  for (const [name, job] of ci) {
     if (name === 'ci-passed') continue;
-    const mayFail = ci.get(name)!.keys.get('continue-on-error') === 'true';
-    expect(required.has(name) || skipped.includes(name) || mayFail, `${name} is required, skipped for a release, or allowed to fail`).toBe(true);
+    expect(job.keys.get('if'), `${name} runs on releases too`).not.toBe('${{ !inputs.release }}');
+    expect(required.has(name) || job.keys.get('continue-on-error') === 'true', `${name} is required or allowed to fail`).toBe(true);
   }
+});
+
+test('the CLI job provides Python 3.13 and uv for the migration audit and takeover tests', () => {
+  const steps = jobsOf('ci.yml').get('cli')!.lines.join('\n');
+  const tests = steps.indexOf('run: scripts/e2e.sh --workers 2 tests/cli');
+  expect(tests).toBeGreaterThan(0);
+  expect(steps.slice(0, tests)).toMatch(/uses: astral-sh\/setup-uv@[0-9a-f]{40}.*\n +with:\n +python-version: '3\.13'/);
 });
 
 test('the pgbouncer job blocks merges: required by CI passed, never allowed to fail, and it runs the conformance suite through PgBouncer as a role that carries the session settings (E07 Done-when 5, E01 Done-when 2)', () => {
@@ -117,7 +125,8 @@ test('the pgbouncer job blocks merges: required by CI passed, never allowed to f
   // contract, section 6, item 2), set for the scenarios' shortest lease, and processes connect as it.
   expect(text).toMatch(/\.github\/scripts\/pgbouncer-role\.sh "\$DURABO_TEST_ADMIN_URL" durabo_pooled \S+ 3000/);
   expect(text).toMatch(/\.github\/scripts\/start-pgbouncer\.sh 5432 durabo_pooled /);
-  expect(text).toMatch(/DURABO_TEST_POOLER_URL: postgres:\/\/durabo_pooled:[^@]+@127\.0\.0\.1:6432\/postgres/);
+  expect(text).toMatch(/DURABO_TEST_ADMIN_URL: postgresql:\/\/durabo:[^@]+@127\.0\.0\.1:5432\/postgres/);
+  expect(text).toMatch(/DURABO_TEST_POOLER_URL: postgresql:\/\/durabo_pooled:[^@]+@127\.0\.0\.1:6432\/postgres/);
   expect(text).toMatch(/run: scripts\/e2e\.sh tests\/conformance\b/);
 });
 

@@ -52,14 +52,14 @@ test('the preflight stops the run in one clear line when PostgreSQL is unreachab
   const preflight = await procs.node('preflight', PREFLIGHT, ['--no-cleanup'], { env: { DURABO_TEST_ADMIN_URL: refusing.url } });
   expect(await preflight.waitForExit({ timeoutMs: 20_000 })).toEqual({ code: 2, signal: null });
   const message = preflight.output('err');
-  expect(message).toMatch(/^e2e: cannot reach the test PostgreSQL at postgresql:\/\/durabo:\*\*\*@127\.0\.0\.1:\d+\/postgres: .+\. check DURABO_TEST_ADMIN_URL\.$/);
+  expect(message).toMatch(/^e2e: cannot reach the test PostgreSQL at postgres(?:ql)?:\/\/durabo:\*\*\*@127\.0\.0\.1:\d+\/postgres: .+\. check DURABO_TEST_ADMIN_URL\.$/);
   expect(message).not.toContain(':durabo@');
 });
 
 test('the preflight names the server when it is reachable', async ({ procs }) => {
   const preflight = await procs.node('preflight', PREFLIGHT, ['--no-cleanup']);
   expect(await preflight.waitForExit({ timeoutMs: 20_000 })).toEqual({ code: 0, signal: null });
-  expect(preflight.output('out')).toMatch(/^e2e: PostgreSQL \d+\.\d+.* at postgresql:\/\/.+$/);
+  expect(preflight.output('out')).toMatch(/^e2e: PostgreSQL \d+\.\d+.* at postgres(?:ql)?:\/\/.+$/);
 });
 
 /**
@@ -191,7 +191,7 @@ test('db.keep(name) keeps the test database renamed out of the cleanup\'s reach,
   const run = await procs.node('keep-db', KEEP_DB, [as]);
   try {
     expect(await run.waitForExit({ timeoutMs: 30_000 })).toEqual({ code: 0, signal: null });
-    expect(run.output('out')).toMatch(new RegExp(`^kept test database t_\\d{13}_[0-9a-f]+ as ${as}: postgresql://\\S+$`, 'm'));
+    expect(run.output('out')).toMatch(new RegExp(`^kept test database t_\\d{13}_[0-9a-f]+ as ${as}: postgres(?:ql)?://\\S+$`, 'm'));
     expect(await existing([as])).toEqual([as]);
     // The test's database itself, with what the test left in it.
     const kept = new pg.Client({ connectionString: urlFor(as) });
@@ -209,7 +209,7 @@ test('db.keep(name) keeps the test database renamed out of the cleanup\'s reach,
 test('DURABO_E2E_KEEP_DB=1 keeps the test database and prints its name', async ({ procs }) => {
   const run = await procs.node('keep-db', KEEP_DB, [], { env: { DURABO_E2E_KEEP_DB: '1' } });
   expect(await run.waitForExit({ timeoutMs: 30_000 })).toEqual({ code: 0, signal: null });
-  const kept = /^kept test database (t_\d{13}_[0-9a-f]+) \(DURABO_E2E_KEEP_DB=1\): postgresql:\/\/\S+$/m.exec(run.output('out'))?.[1];
+  const kept = /^kept test database (t_\d{13}_[0-9a-f]+) \(DURABO_E2E_KEEP_DB=1\): postgres(?:ql)?:\/\/\S+$/m.exec(run.output('out'))?.[1];
   expect(kept).toBeDefined();
   try {
     expect(await existing([kept as string])).toEqual([kept]);
@@ -250,11 +250,12 @@ test('with DURABO_TEST_POOLER_URL, only processes under test go through the pool
 
   const preflight = await procs.node('preflight', PREFLIGHT, ['--no-cleanup'], { env });
   expect(await preflight.waitForExit({ timeoutMs: 20_000 })).toEqual({ code: 0, signal: null });
-  expect(preflight.output('out')).toContain(`processes under test connect through postgresql://durabo:***@127.0.0.1:${pooler.port}/postgres`);
+  const address = `${new URL(pooler.url).protocol}//durabo:***@127.0.0.1:${pooler.port}/postgres`;
+  expect(preflight.output('out')).toContain(`processes under test connect through ${address}`);
   pooler.reset();
   const refused = await procs.node('preflight-refused', PREFLIGHT, ['--no-cleanup'], { env });
   expect(await refused.waitForExit({ timeoutMs: 20_000 })).toEqual({ code: 2, signal: null });
-  expect(refused.output('err')).toContain('e2e: cannot reach the pooler at postgresql://durabo:***@127.0.0.1:');
+  expect(refused.output('err')).toContain(`e2e: cannot reach the pooler at ${address}`);
   expect(refused.output('err')).toContain('Check DURABO_TEST_POOLER_URL.');
 });
 
