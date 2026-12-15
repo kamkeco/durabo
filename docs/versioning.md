@@ -1,7 +1,7 @@
 # Versioning policy
 
-> **Pending the project lead's approval** (release gate 10). The interfaces it covers were reviewed
-> for 1.0 and are marked stable (release gate 2; [What 1.0 declares stable](#what-10-declares-stable)).
+> **Adopted for 1.0.** The interfaces covered below were reviewed for 1.0 and are marked stable
+> ([What 1.0 declares stable](#what-10-declares-stable)).
 
 Durabo follows [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html). This page says what a version number promises, which interfaces it covers, which versions get fixes, how deprecations work, and how the SDKs and the engine agree on a protocol.
 

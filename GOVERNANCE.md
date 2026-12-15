@@ -1,7 +1,5 @@
 # Governance
 
-> **Draft, pending approval by the project lead.** Nothing in this document is in force until the project lead approves it. The points still open are listed at the end.
-
 Durabo is an open-source durable-execution library on plain PostgreSQL, licensed under [Apache-2.0](LICENSE). This document says what the project promises, who decides, and how people become maintainers.
 
 ## What will never be paid for
@@ -62,18 +60,15 @@ Maintainers use two-factor authentication on every account with access to the pr
 
 ### Current maintainers
 
-| Name | Role |
-|---|---|
-| *To be filled in by the project lead* | Project lead, maintainer |
+| Name | Contact | Role |
+|---|---|---|
+| Duy Nguyen (`@duykamke`) | `duykamke@gmail.com` | Project lead, maintainer |
 
 ## Changing this document
 
 Changes to this document are pull requests that stay open for at least fourteen days and need the approval of the project lead and of a majority of the maintainers. The list of what will never be paid for can only grow.
 
-## Open points
+## Bootstrap notes
 
-These need the project lead's decision before this document is approved:
-
-- The names in the maintainer list, and how to reach the project lead.
-- Whether a second maintainer must be in place before the first public release.
-- Whether the project should later move to a neutral foundation, and when.
+- **Initial release:** Durabo enters 1.0 with the project lead as its initial maintainer under the bootstrap rule in [How decisions are made](#how-decisions-are-made); adding a second maintainer with merge rights is an active priority and does not block the release candidate.
+- **Neutral foundation:** Whether and when to transfer Durabo to a neutral open-source foundation will be decided later under [Changing this document](#changing-this-document) once the maintainer group has grown.

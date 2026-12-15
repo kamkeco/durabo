@@ -4,7 +4,7 @@
 
 Please report security problems privately. Don't open a public issue, pull request or discussion about them.
 
-- **Email:** [SECURITY CONTACT: to be filled in by the project lead before the first public release]
+- **Email:** `duykamke@gmail.com`
 - **GitHub:** once the project has a public repository, you can also use its private vulnerability reporting ("Report a vulnerability" on the Security tab).
 
 Please include:
