@@ -3258,7 +3258,7 @@
           "content_hash": "85fb05c33fd9cb6dd217e1316b830c3c80823998601b2882e0438cd1adf798d2"
         },
         "e2e/tests/sdk-typescript/rates.e2e.ts": {
-          "content_hash": "a5c080138296e4657ef8d942c1cd4e98cd8c443149defb8481f393ed4afcba32"
+          "content_hash": "6496cc0bd088b6c729123a411302da0f2cf05fd33de054d0d8bfaf8886c55cb0"
         },
         "e2e/tests/sdk-typescript/worker.e2e.ts": {
           "content_hash": "fd9e29cb2103539b9a30519283734756ecfdc28d87044e7018ff03f20d05638d"

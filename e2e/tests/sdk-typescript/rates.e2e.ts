@@ -35,7 +35,7 @@ async function backlog(db: TestDb, n: number): Promise<void> {
 /** Attempts started in [first, first + WINDOW_S s), and the most in any 1 s sliding window. */
 async function starts(db: TestDb): Promise<{ total: number; peak: number }> {
   return db.one<{ total: number; peak: number }>(
-    `with s as (select a.started_at as at from durabo.attempts as a),
+    `with s as (select a.started_at as at from durabo_test.attempts as a),
           w as (select s.at from s where s.at < (select min(at) from s) + make_interval(secs => $1))
      select (select count(*)::int from w) as total,
             (select coalesce(max((select count(*) from w as y where y.at >= x.at and y.at < x.at + interval '1 second')), 0)::int from w as x) as peak`,
@@ -44,10 +44,12 @@ async function starts(db: TestDb): Promise<{ total: number; peak: number }> {
 }
 
 async function waitWindow(db: TestDb): Promise<void> {
+  // Quick tasks move to history during the window. Include finished attempts in both queries
+  // so the first start stays fixed even after the worker empties the queue.
   await expect
     .poll(
       async () => (await db.one<{ done: boolean }>(
-        `select coalesce(durabo.now() >= min(started_at) + make_interval(secs => $1 + 1), false) as done from durabo.attempts`, [WINDOW_S])).done,
+        `select coalesce(durabo.now() >= min(started_at) + make_interval(secs => $1 + 1), false) as done from durabo_test.attempts`, [WINDOW_S])).done,
       { timeout: (WINDOW_S + 30) * 1000, interval: 500 },
     )
     .toBe(true);
