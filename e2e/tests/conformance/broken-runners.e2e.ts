@@ -157,7 +157,8 @@ const cases: Array<{ defect: string; what: string; scenario: string; reads?: Reg
   },
   {
     defect: 'newest-held-first', what: 'admits the newest held task first, so a task enqueued later takes the next token', scenario: 'rates/held-in-order',
-    reads: /task t2 is held, not succeeded/, timesOut: true,
+    // Depending on claim/tick timing around t2's already-admitted row, the LIFO mutant steals either t2's or t3's token.
+    reads: /task t[23] is held, not succeeded/, timesOut: true,
   },
 ];
 
