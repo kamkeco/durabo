@@ -8,9 +8,9 @@ E18 makes every workflow visible without scanning the backlog: metrics maintaine
 scrape under 5 ms with 1M pending and 10M finished tasks, `durabo_v1.explain(task)`, OpenTelemetry
 traces that join a producer's trace, structured logs and a demand metric for autoscalers. Durabo
 1.0 ships the engine, the Python SDK and the CLI; the TypeScript SDK follows in 1.1 with the same
-names. Absurd aggregates every queue on each scrape and has no tracing; pgtask counted its backlog
-on every heartbeat (199 ms at 100k pending). Today the operator reads count to a cap (10,000 index
-entries), and `task_detail` gathers a task's causes for the CLI to interpret.
+names. Recounting a backlog on each heartbeat makes monitoring more expensive as the queue
+grows ([fault P3](../docs/spec/research-faults.md)). The operator reads count to a cap
+(10,000 index entries), and `task_detail` gathers a task's causes for the CLI to interpret.
 
 Counting in the transition's own transaction is the only way to be exact at every isolation level
 without scanning, but a counter row that every transition of a queue updates serializes them: on

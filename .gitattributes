@@ -5,5 +5,5 @@
 *.jpg binary
 *.gif binary
 
-# Research evidence is kept byte for byte, mixed line endings included.
-research/** -text
+# The comparison benchmark verifies this dump's SHA-256 before loading it.
+bench/compare/schema/pgtask-0.4.0-schema.sql -text

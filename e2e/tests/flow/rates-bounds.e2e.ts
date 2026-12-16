@@ -1242,10 +1242,10 @@ test.describe('Astra R4: a removal\'s release and the retirement\'s markers neve
 });
 
 /**
- * bg-25's public state (.empryo/rates-r5-public-latehold.mts), by public calls only: a rate of 1 a
- * day on q, one task running and one held by the bucket; a producer's uncommitted enqueue of `n`
- * more (held by that bucket, invisible to the job); the rate removed and a tick retiring the bucket;
- * then the producer commits. The `n` late holds name the retired bucket's id, under a queue with no
+ * Reproduce late holds through public calls. Set q's rate to 1 a day, with one task running
+ * and one held by the bucket. A producer enqueues `n` more without committing, so the bucket
+ * holds them but the job can't see them. Remove the rate, tick to retire the bucket, then let
+ * the producer commit. The `n` late holds name the retired bucket's id, under a queue with no
  * rate.
  */
 async function publicLateHold(db: Parameters<typeof Engine.open>[0], n: number, options: Record<string, unknown> = {}): Promise<{ e: Engine; id: string }> {
@@ -1643,10 +1643,10 @@ const LEDGER = `select coalesce(sum(n_tup_ins + n_tup_upd + n_tup_del), 0)::int 
   where schemaname = 'durabo' and relname in ('tasks', 'flow_sweep', 'flow_rates_release')`;
 
 test.describe('R7 (bg32\'s ledger): one admission batch writes at most 500 rows, the tasks it admits, the release positions and the visit cursor included', () => {
-  // bg32's shape (.empryo/evidence/rates-r6-review/shared-ledger-v2.mts): late holds under several
-  // ids, one public tick with a 1 ms budget (one batch), measured by a fresh backend from a zero
-  // baseline. Before round 7, 1 + 600 wrote 499 tasks, the second id's position and the cursor
-  // moved past the first id: 501. Single lists are the controls (the cursor doesn't move). With
+  // Place late holds under several ids and run one public tick with a 1 ms budget (one batch).
+  // Measure the writes on a fresh backend from a zero baseline. Before round 7, 1 + 600
+  // wrote 501 rows, counting 499 tasks, the second id's position and the cursor moved past
+  // the first id. Single lists are the controls (the cursor doesn't move). With
   // release positions left before the tick (250 of ids that hold nothing), the sweep's 4 are held
   // back from the batch and it deletes one in it, its cursor written: still within 500.
   const cases: { lists: number[]; orphans: number }[] = [

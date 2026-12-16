@@ -2,9 +2,8 @@
 // reported done, the postcondition is checked again after a cleanup, a cleanup either undoes the
 // step (the statement runs again) or completes it (the step is done), and cleanup_if skips a
 // cleanup the interruption left nothing for. Contract: "Upgrades and history (E17)", "The loop".
-// The first two tests are the review's reproductions; both fail on the prototype's machinery
-// (research/e17/migrate/machinery.sql), which cleared started_at when it handed the cleanup out
-// and handed the statement out next without checking the postcondition again.
+// The first two tests guard against clearing started_at when cleanup is handed out. That can
+// cause a retry to rerun the statement without checking whether cleanup finished the step.
 
 import { expect, test } from '../../fixtures/index.ts';
 import type { TestDb } from '../../fixtures/index.ts';

@@ -1,15 +1,13 @@
-// Faults the research reproduced in Absurd that no other test reproduced as such
-// (docs/spec/research-faults.md lists them all, each with the test that shows Durabo doesn't have
-// it): a checkpoint written by a finished attempt or under another task's lease (research/astra,
-// probe 3), and a malformed time policy that wedges every claim on its queue (research/opus e15,
-// research/astra probe 2).
+// Two regressions from docs/spec/research-faults.md. Reject a checkpoint from a finished
+// attempt or another task's lease (A19). Keep the queue claimable when a producer supplies
+// a malformed deadline (A6).
 
 import { expect, test } from '../../fixtures/index.ts';
 import { type Claimed, Engine, sqlError } from './helpers.ts';
 
 const LOST = { status: 'lease_lost', value: null };
 
-test.describe('faults the research reproduced in Absurd', () => {
+test.describe('checkpoint ownership and queue isolation', () => {
   test("a checkpoint from an attempt that has completed, or under another task's lease, is lease_lost and writes nothing", async ({ db }) => {
     const e = await Engine.open(db);
     const a = await e.enqueue('q', 'job', {});

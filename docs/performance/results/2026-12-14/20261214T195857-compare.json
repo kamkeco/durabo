@@ -76,7 +76,7 @@
       "labels": {
         "engine": "absurd"
       },
-      "reason": "Missing research/src/absurd at 3cfc64f10b0bef7ff159ec4e01a4ae76424c8d05. Run research/fetch-sources.sh before the comparison.",
+      "reason": "Absurd checkout at 3cfc64f10b0bef7ff159ec4e01a4ae76424c8d05 was unavailable offline.",
       "load_avg_1m": 0.81
     },
     {

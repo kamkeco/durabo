@@ -10,8 +10,8 @@ runs a task, and claims on a session of its own. Every part runs in its own proc
 samples compare.
 
   latency     a worker idles on its listener over an empty queue, and a producer enqueues one task
-              at a time at random intervals (0 to 500 ms, as research/pgtask/p6_latency.py did);
-              each sample is the enqueue's commit (its call returning) to the moment a worker's
+              at a time at intervals drawn uniformly from 0 to 500 ms.
+              Each sample is the enqueue's commit (its call returning) to the moment a worker's
               handler could start: its claim has returned the task and its release has answered.
               200 wake-ups per mode (times --scale) with 1 and 8 idle workers, per case of
               --latency-cases. Wake-up order: 'arm' releases the woken

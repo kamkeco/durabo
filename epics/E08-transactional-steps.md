@@ -8,9 +8,8 @@ Database work inside a workflow happens exactly once. A step's own SQL, its chec
 
 ## Why
 
-- Neither Absurd nor pgtask can do this. Their steps run on a connection separate from the checkpoint, so a crash between the two repeats the work. Astra measured the duplicate ([Astra report](../research/astra-report.md), §3; [Opus report](../research/opus-report.md), P0-5).
-- Enqueueing in the application's own transaction is the main reason to keep a queue in PostgreSQL. Durabo extends that guarantee into the workflow itself.
-- Side effects outside the database stay at least once. The honest answer is stable idempotency keys and reconciliation, not a promise ([Astra report](../research/astra-report.md), §5 item 4).
+- When the application commits a write and the worker dies before recording its checkpoint, replay can repeat the write. PostgreSQL can commit both together when they share a transaction.
+- Enqueueing in the application's own transaction gives producers the same guarantee. Effects outside the database remain at least once and need stable idempotency keys and reconciliation.
 
 ## Scope
 

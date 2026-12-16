@@ -1,6 +1,6 @@
-// Control flow and replay in the Python SDK: suspensions that user code can't swallow (Absurd's
-// e13 "swallow" probe, research/opus/bench/e13_misc.py), nondeterminism, step retries and
-// timeouts, absolute sleeps, paged replays, and step identities by sequence number.
+// Control flow and replay in the Python SDK. A broad exception handler must leave a sleep intact.
+// Also cover nondeterminism, step retries and timeouts, absolute sleeps, paged replays and step
+// identities by sequence number.
 
 import { expect, test } from '../../fixtures/index.ts';
 import { enqueue, fxSummary, seconds, taskEffects, taskRow, taskState } from './support.ts';
@@ -186,8 +186,8 @@ test.describe('python sdk: control flow', () => {
     expect(checkpoints.map((c) => `${c.seq}:${c.kind}:${c.name}`)).toEqual(['0:step:x', '1:step:x', '2:sleep:sleep', '3:step:x']);
   });
 
-  // A16 (docs/spec/research-faults.md): Absurd's occurrence suffix names the second x "x#2", so a
-  // step really named x#2 gets the second x's value, [1, 2, 2] (research/astra-report.md:39).
+  // A16 (docs/spec/research-faults.md). A generated suffix for the second x can collide with
+  // the literal name x#2. The three steps must keep separate results and idempotency keys.
   test('steps named literally x, x and x#2 return 1, 2 and 3 across a replay, with three checkpoints of those names and three distinct idempotency keys', { timeout: 60_000 }, async ({ db, fx, python }) => {
     await python.worker(WORKER);
     const id = await enqueue(db, 'flow', 'suffix', { secs: 0.3 });

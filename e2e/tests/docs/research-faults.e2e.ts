@@ -1,5 +1,5 @@
-// docs/spec/research-faults.md (E15, Done-when 3) lists every fault the research reproduced in
-// pgtask and Absurd, each with the Durabo tests that show Durabo doesn't have it. Every row links
+// docs/spec/research-faults.md (E15, Done-when 3) pairs pgtask and Absurd fault scenarios
+// with the corresponding Durabo regression tests. Every row links
 // at least one test, and every link names a file under e2e/tests that holds a test of that title
 // (or, for a title built from a template, the template as written), so a renamed or deleted test
 // fails here, as the failure-model page's links do (failure-model.e2e.ts).
@@ -44,8 +44,8 @@ function links(markdown: string): [string, string][] {
   return [...markdown.matchAll(/\[((?:[^[\]]|\[[^\]]*\])+)\]\(([^()\s#]+)(#[^)]*)?\)/g)].map((m) => [m[1] as string, resolve(dirname(PAGE), m[2] as string)]);
 }
 
-test.describe('docs: the research faults', () => {
-  test('every fault the research reproduced names a Durabo test, and every test it names exists with that title', () => {
+test.describe('docs: fault catalog', () => {
+  test('every fault names a Durabo test, and every test it names exists with that title', () => {
     const page = readFileSync(PAGE, 'utf8');
     const table = rows(page);
     const problems: string[] = [];
@@ -56,7 +56,7 @@ test.describe('docs: the research faults', () => {
       const where = `research-faults.md:${row.line} (${row.id})`;
       if (row.cells.length !== 4) problems.push(`${where}: ${row.cells.length} cells, not 4`);
       if (!(row.cells[1] ?? '').trim()) problems.push(`${where}: no fault`);
-      if (!(row.cells[2] ?? '').trim()) problems.push(`${where}: no source in the research`);
+      if (!(row.cells[2] ?? '').trim()) problems.push(`${where}: no source or reproduction steps`);
       const named = links(row.cells[3] ?? '').filter(([, target]) => !relative(TESTS, target).startsWith('..'));
       if (named.length === 0) problems.push(`${where}: names no test`);
       for (const [title, target] of named) {
@@ -66,7 +66,7 @@ test.describe('docs: the research faults', () => {
         else if (!titles(target).has(title)) problems.push(`${where}: ${file} has no test titled "${title}"`);
       }
     }
-    // Every link elsewhere on the page resolves too (the research reports, the new tests' file).
+    // Every other link on the page must resolve too.
     for (const [, target] of links(page)) if (!existsSync(target)) problems.push(`research-faults.md: ${relative(REPO_ROOT, target)} doesn't exist`);
     expect(problems).toEqual([]);
 
@@ -76,7 +76,7 @@ test.describe('docs: the research faults', () => {
     expect(pgtask).toBeGreaterThan(0);
     expect(absurd).toBeGreaterThan(0);
     expect(page).toContain(`${table.length} rows (${pgtask} pgtask, ${absurd} Absurd)`);
-    console.log(`research faults: ${table.length} rows (${pgtask} pgtask, ${absurd} Absurd), ${tests} test links`);
+    console.log(`fault catalog: ${table.length} rows (${pgtask} pgtask, ${absurd} Absurd), ${tests} test links`);
   });
 
   test('a row that names a test missing from its file fails the check', () => {

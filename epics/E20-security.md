@@ -8,8 +8,8 @@ Least privilege by default: each component gets only the database rights it need
 
 ## Why
 
-- Absurd's CLI once had a SQL injection (#68, since fixed), and its UI changes data without authentication ([Opus report](../research/opus-report.md), §c; [Astra report](../research/astra-report.md), §3).
-- pgtask's role model is worth matching: producer, worker, observer and administrator roles that reach the data only through `SECURITY DEFINER` functions and security-barrier views ([pgtask README](../research/opus/pgtask-README.md)).
+- A producer needs to submit work without gaining permission to claim tasks. An observer needs to diagnose a stalled task without gaining permission to retry it.
+- Even a correctly authorised operation can copy sensitive data into a notification, error or trace. Exercise those paths with a recognisable canary.
 
 ## Scope
 
@@ -25,8 +25,9 @@ Least privilege by default: each component gets only the database rights it need
 - **No dynamic SQL** built from user input anywhere, and identifiers are never interpolated.
 - **No payloads** in notifications, logs or telemetry by default, with hooks for redaction.
 - **An encryption hook:** SDK codecs can encrypt payloads, results and checkpoints end to end, with key rotation.
-- **Authentication** for remote use of the CLI, and of the UI in 1.1 (OIDC and static tokens), and an audit log of administrative actions that records who acted.
-- **A threat model and a security review** before 1.0, on top of the supply-chain work in [E01](E01-project-foundation.md). An external review costs money, so that part waits for Duy.
+- **Authentication** through the PostgreSQL login for the CLI, with the acting user recorded in the audit log. Remote authentication for the web UI (OIDC and static tokens) comes in 1.1.
+- **The 1.0 security review** complements [E01](E01-project-foundation.md)'s supply-chain checks. The maintainer reviews the [threat model](../docs/security/threat-model.md), runs the full [security test matrix](../e2e/tests/security/) and [static SQL checks](../scripts/check-sql.sh), and checks for leaks using [engine](../e2e/tests/security/canary.e2e.ts) and [Python SDK](../e2e/tests/sdk-python/canary.e2e.ts) canaries. No paid external audit is required.
+- **Disclosure.** Publish the process for private reporting and coordinated disclosure in [`SECURITY.md`](../SECURITY.md).
 
 ## Not in this epic
 
@@ -36,5 +37,5 @@ Least privilege by default: each component gets only the database rights it need
 
 - [x] An access-matrix test proves each role can do exactly what it should and nothing more.
 - [x] A static check fails CI if any function builds dynamic SQL from its parameters.
-- [ ] The threat model is written, and every finding from the security review is fixed or accepted in writing.
+- [ ] The maintainer has reviewed the threat model, all security checks pass, every finding is fixed or accepted in writing, and the disclosure process is public.
 - [x] A test runs a workload with a canary value in every payload, and finds it in no notification, log line or span.

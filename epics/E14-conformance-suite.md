@@ -8,9 +8,8 @@ A suite of scenarios, independent of any language, that every SDK must pass with
 
 ## Why
 
-- A shared SQL engine doesn't give shared SDK behaviour by itself. Absurd's Python, TypeScript and Go SDKs differ on zero values, timeouts and step names ([Astra report](../research/astra-report.md), §2).
-- pgtask's worst faults came from its entry points disagreeing about what's valid ([pgtask report §4](../research/pgtask-report.md#4-one-bad-value)).
-- Golden traces that every SDK must pass were one of Astra's top proposals ([Astra report](../research/astra-report.md), §5 item 3).
+- A shared engine still leaves room for SDKs to disagree on zero values, timeouts, step identities or what they can decode. A producer in one language may enqueue work for a worker in another.
+- Comparing the recorded calls as well as the outcome catches differences that surface only after a retry or replay.
 
 ## Scope
 

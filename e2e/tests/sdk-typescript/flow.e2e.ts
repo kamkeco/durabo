@@ -51,8 +51,8 @@ test.describe('typescript sdk: control flow', () => {
     ]);
   });
 
-  // A16 (docs/spec/research-faults.md): Absurd's occurrence suffix names the second x "x#2", so a
-  // step really named x#2 gets the second x's value, [1, 2, 2] (research/astra-report.md:39).
+  // A16 (docs/spec/research-faults.md). A generated suffix for the second x can collide with
+  // the literal name x#2. The three steps must keep separate results and idempotency keys.
   test('steps named literally x, x and x#2 return 1, 2 and 3 across a replay, with three checkpoints of those names and three distinct idempotency keys', { timeout: 60_000 }, async ({ db, fx, typescript }) => {
     await typescript.worker(WORKER);
     const id = await enqueue(db, 'flow', 'suffix', { ms: 300 });

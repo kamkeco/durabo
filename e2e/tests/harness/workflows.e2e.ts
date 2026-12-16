@@ -155,6 +155,9 @@ test('reference.yml measures S9 only on the reference host and uploads the engin
   expect(job.keys.has('continue-on-error')).toBe(false);
   const steps = job.lines.join('\n');
   expect(steps).toContain('DURABO_BENCH_ENV: reference');
+  expect(steps).toContain('repository: earendil-works/absurd');
+  expect(steps).toContain('ref: 3cfc64f10b0bef7ff159ec4e01a4ae76424c8d05');
+  expect(steps).toContain('path: bench/compare/src/absurd');
   expect(steps).toContain('run: sdk/python/.venv/bin/python bench/reference.py --run');
   expect(steps).toMatch(/actions\/upload-artifact@[0-9a-f]{40}/);
   expect(steps).toContain('docs/performance/results/${{ steps.measure.outputs.engine }}.json');

@@ -5,7 +5,7 @@
 Please report security problems privately. Don't open a public issue, pull request or discussion about them.
 
 - **Email:** `duykamke@gmail.com`
-- **GitHub:** once the project has a public repository, you can also use its private vulnerability reporting ("Report a vulnerability" on the Security tab).
+- If the repository's Security tab offers **Report a vulnerability**, you can also send a private report there.
 
 Please include:
 
@@ -17,11 +17,11 @@ If you're not sure whether something is a security problem, report it privately 
 
 ## What happens next
 
-Durabo is maintained by a small group of volunteers, so these are targets, not guarantees:
+Durabo's [sole maintainer](GOVERNANCE.md#current-maintainers), Duy Nguyen, handles reports. The response times below are targets.
 
-- We acknowledge your report within three working days, and give you a first assessment within ten.
-- We agree a disclosure date with you. The default is when a fix is released, and at most 90 days after your report.
-- We prepare the fix in private, publish a security advisory with a CVE when one applies, and credit you unless you'd rather we didn't.
+- Duy aims to acknowledge your report within three working days and give you a first assessment within ten.
+- He agrees a disclosure date with you. The default is when a fix is released, at most 90 days after your report.
+- He prepares the fix in private, publishes a security advisory with a CVE when one applies, and credits you unless you prefer to remain anonymous.
 
 ## What counts
 

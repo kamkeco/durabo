@@ -41,7 +41,7 @@ const HEADER = (title, how) =>
 /** Problems the generator finds while reading the code: each fails the run, written or checked. */
 const problems = [];
 
-/** Problems known and being fixed, by the S10 finding that fixes them (.empryo's report): printed, not failed on. */
+/** Known findings are reported separately while fixes are in progress. */
 const KNOWN = {};
 
 async function connect(url) {

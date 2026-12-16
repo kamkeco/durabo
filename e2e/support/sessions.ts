@@ -1,6 +1,5 @@
 // Forced interleavings: drive several PostgreSQL sessions step by step, hold one at a chosen point,
-// and assert that a statement is blocked on a lock, as research/pgtask/p8_interleavings.py does by
-// hand.
+// and assert that a statement is blocked on a lock before releasing it.
 //
 // Two ways to hold a session at a point:
 // - a lock it will need: an uncommitted row lock (`select ... for update` in an open transaction)

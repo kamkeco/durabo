@@ -1,6 +1,6 @@
 // The Python worker's scheduling and lifecycle: several queues, sync and async handlers, slot refill
-// (Absurd #137 left free slots idle behind a blocked batch), ticking while busy, graceful shutdown,
-// cancellation and retries.
+// while another task in the batch blocks (docs/spec/research-faults.md, A17), ticking while busy,
+// graceful shutdown, cancellation and retries.
 
 import { expect, test } from '../../fixtures/index.ts';
 import { waitUntil } from '../../support/wait.ts';

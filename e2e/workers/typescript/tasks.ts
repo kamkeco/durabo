@@ -127,9 +127,8 @@ export const repeat = app.task<{ ms?: number }, number[]>('repeat', { queue: 'fl
 });
 
 /**
- * Absurd's occurrence-suffix collision (research/astra-report.md:39, A16): steps named literally x,
- * x and x#2, returning 1, 2 and 3, with a sleep (so a replay) before x#2. A scheme that names the
- * second x "x#2" hands the third step the second one's 2.
+ * Steps named x, x and x#2 return 1, 2 and 3. A sleep forces replay before x#2.
+ * If the second x is stored under x#2, the third step gets 2 instead of 3.
  */
 export const suffix = app.task<{ ms?: number }, number[]>('suffix', { queue: 'flow' }, async (ctx, p) => {
   const step = (name: string, value: number): Promise<number> =>

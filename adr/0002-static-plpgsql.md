@@ -4,7 +4,7 @@
 
 ## Context
 
-Design rule 1 puts the state machine in the database, so that a worker in any language is complete (ADR 0008). The functions that implement it run on every claim, renewal and transition. SQL built at run time with `EXECUTE` is planned on every call, can't be checked when it is installed, and is one mistake away from injection; Absurd needs it because its tables are per queue.
+Design rule 1 puts the state machine in the database so that a worker in any language is complete (ADR 0008). Every claim, renewal and transition calls these functions. SQL built at run time with `EXECUTE` is planned on every call, is harder to check at installation and risks injection if a parameter is interpolated incorrectly. Shared tables (ADR 0001) let every queue use the same static statements.
 
 ## Decision
 

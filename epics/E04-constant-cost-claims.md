@@ -8,10 +8,8 @@ A claim costs the same whether 10 or 10 million tasks are waiting, whatever thei
 
 ## Why
 
-- Absurd's claim took 0.8 ms on an empty queue and 54–82 ms at 100k pending. One partial index made its candidate query 2,500× faster ([Opus report](../research/opus-report.md), §b; re-run in the [pgtask report](../research/pgtask-report.md#1-claims-and-backlog)).
-- pgtask's claim took 1.3 ms on an empty queue, 128 ms at 100k pending and 755 ms at 1M (2.4 s for a batch of 10). Three things caused it: a cutoff applied as a join filter, a `LIMIT` the planner couldn't see, and JIT compilation ([pgtask report §1](../research/pgtask-report.md#1-claims-and-backlog)).
-- Three query changes and a planner setting brought pgtask to 1.9 ms at 1M. Tasks of versions no running worker serves still cost 50–190 ms per claim, because the claim index doesn't lead with task name and version.
-- The idle path scaled the same way: pgtask's next-due query took 138 ms and its demand sampling 199 ms at 100k pending.
+- A claim that reads every ready row gets slower as a queue falls behind, just when it needs to drain quickly. A join filter, a sort or a poor plan for a variable batch size can all defeat an index.
+- Even an idle worker can scan a large queue if it must skip future tasks or handler versions it cannot serve. Measure those shapes separately in the [claim benchmark](../bench/claims.py).
 
 ## Scope
 
@@ -26,7 +24,7 @@ A claim costs the same whether 10 or 10 million tasks are waiting, whatever thei
 ## Done when
 
 - [ ] Claim p50 is under 2 ms and p99 under 10 ms at 0, 10k and 1M pending, on the reference environment ([E16](E16-performance-envelope.md)).
-- [ ] The same holds for the backlog shapes in [`p1_claims.py`](../research/pgtask/p1_claims.py):
+- [ ] The same targets hold for each of these [backlog shapes](../e2e/tests/claims/backlog-shapes.ts).
   - 1M pending tasks of a version no running worker serves;
   - 1M tasks due tomorrow;
   - 1M low-priority tasks behind high-priority ones.

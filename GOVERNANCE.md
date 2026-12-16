@@ -2,6 +2,8 @@
 
 Durabo is an open-source durable-execution library on plain PostgreSQL, licensed under [Apache-2.0](LICENSE). This document says what the project promises, who decides, and how people become maintainers.
 
+[Duy Nguyen](#current-maintainers) is Durabo's sole maintainer and project lead. Contributors can take part in decisions through public pull requests and proposals.
+
 ## What will never be paid for
 
 Durabo exists so that running durable workflows correctly never depends on a paid tier. Everything below is, and will stay, free and open source under Apache-2.0, in this repository, with no licence keys, usage limits, feature flags or separate "enterprise" builds:
@@ -41,7 +43,7 @@ Contributors keep the copyright to their work and license it under Apache-2.0, a
 
 ## How decisions are made
 
-- **Day to day, by lazy consensus.** Every change is a pull request. It merges when CI passes, a maintainer other than its author approves it, and no maintainer has an unresolved objection. Until there are two maintainers, the only maintainer merges their own changes once CI passes; that gap is the main reason the project is looking for a second maintainer.
+- **Day to day.** Every change goes through a pull request. The sole maintainer reviews contributions and may merge any change, including their own, once CI passes and review concerns are resolved. With multiple maintainers, a maintainer other than the author must approve the change and no maintainer may have an unresolved objection.
 - **Significant changes start with a written proposal**, an architecture decision record in `adr/`, open for comment for at least seven days before anything is decided. A change is significant if it touches anything the [versioning policy](docs/versioning.md) covers (the `durabo_v1` SQL API, the SDK APIs, the CLI, metric and span names, configuration), the contract between the engine and the SDKs, the failure model and its guarantees, the supported PostgreSQL versions, or a new dependency every user would have to install.
 - **Disagreements are settled by discussion.** If discussion doesn't settle one, the project lead decides and writes the reasons down in the issue, pull request or decision record.
 - **Security fixes** may be prepared in private and merged with one maintainer's approval, as [SECURITY.md](SECURITY.md) describes.
@@ -50,9 +52,9 @@ No decision can weaken the list of what will never be paid for, add a contributo
 
 ## Maintainers
 
-The project aims for **at least two maintainers with merge rights**, so that no single person can stall reviews, releases or security fixes, or take the project somewhere alone.
+**Becoming a maintainer.** Anyone can suggest a candidate. A maintainer can nominate a contributor who has made sustained, high-quality contributions over several months (code, reviews, documentation or triage) and who has shown good judgement about correctness and about the promises in this document.
 
-**Becoming a maintainer.** A maintainer can nominate a contributor who has made sustained, high-quality contributions over several months (code, reviews, documentation or triage) and who has shown good judgement about correctness and about the promises in this document. The maintainer asks the contributor privately first, then opens a pull request adding them to the list below. The nomination is accepted when, after seven days, a majority of the maintainers approve it and none objects. While there are fewer than three maintainers, the project lead decides.
+The maintainer asks the contributor privately first, then opens a public pull request adding them to the list below. Anyone can comment on the nomination for at least seven days. After that, the project lead decides while there are fewer than three maintainers. With three or more maintainers, a nomination needs a majority in favour and no objections from maintainers.
 
 Maintainers use two-factor authentication on every account with access to the project, and follow this document and the [code of conduct](CODE_OF_CONDUCT.md). Once there are three or more maintainers, no single company or organisation should employ a majority of them.
 
@@ -62,13 +64,10 @@ Maintainers use two-factor authentication on every account with access to the pr
 
 | Name | Contact | Role |
 |---|---|---|
-| Duy Nguyen (`@duykamke`) | `duykamke@gmail.com` | Project lead, maintainer |
+| Duy Nguyen (`@duykamke`) | `duykamke@gmail.com` | Project lead and sole maintainer |
 
 ## Changing this document
 
 Changes to this document are pull requests that stay open for at least fourteen days and need the approval of the project lead and of a majority of the maintainers. The list of what will never be paid for can only grow.
 
-## Bootstrap notes
-
-- **Initial release:** Durabo enters 1.0 with the project lead as its initial maintainer under the bootstrap rule in [How decisions are made](#how-decisions-are-made); adding a second maintainer with merge rights is an active priority and does not block the release candidate.
-- **Neutral foundation:** Whether and when to transfer Durabo to a neutral open-source foundation will be decided later under [Changing this document](#changing-this-document) once the maintainer group has grown.
+Any future proposal to transfer Durabo to a neutral open-source foundation follows the same process.

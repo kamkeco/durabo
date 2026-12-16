@@ -1,4 +1,4 @@
-"""The six p2 raw SQL drains in fresh databases on one server. See bench/compare/README.md."""
+"""Six raw SQL drains in fresh databases on one server. See bench/compare/README.md."""
 
 from __future__ import annotations
 
@@ -26,8 +26,9 @@ from common import (  # noqa: E402
 )
 
 ABSURD = "3cfc64f10b0bef7ff159ec4e01a4ae76424c8d05"
+ABSURD_SRC = ROOT / "bench/compare/src/absurd"
 PGTASK = "4de9289baf620b995650d2713374edc6c7265079"
-DUMP = ROOT / "research/pgtask/schema/pgtask-0.4.0-schema.sql"
+DUMP = ROOT / "bench/compare/schema/pgtask-0.4.0-schema.sql"
 DUMP_SHA256 = "57332a8d8ff48bdb4488ea34a62f64368fddbad45025b4087643d3485f69d843"
 SHAPES = [(0, 1, 1), (0, 8, 1), (0, 32, 1), (0, 8, 10), (3, 8, 1), (3, 32, 1)]
 
@@ -35,7 +36,7 @@ SHAPES = [(0, 1, 1), (0, 8, 1), (0, 32, 1), (0, 8, 10), (3, 8, 1), (3, 32, 1)]
 def install_pgtask(url):
     dump = DUMP.read_bytes()
     if hashlib.sha256(dump).hexdigest() != DUMP_SHA256:
-        raise RuntimeError("pgtask schema differs from the pinned research dump")
+        raise RuntimeError("pgtask schema differs from the pinned dump")
     # pg_dump's psql-only guard and the original owner's name are local to the capture.
     ddl = re.sub(r"^(?:\\(?:un)?restrict .*|ALTER .* OWNER TO ripresa;)$", "", dump.decode(), flags=re.M)
     with connect(url) as db:
@@ -44,9 +45,8 @@ def install_pgtask(url):
 
 
 def install_absurd(url):
-    source = ROOT / "research/src/absurd"
-    # Read the pinned blob, independent of changes in the research checkout.
-    ddl = subprocess.check_output(["git", "-C", str(source), "show", f"{ABSURD}:sql/absurd.sql"])
+    # Read the pinned blob even if the checkout has local edits.
+    ddl = subprocess.check_output(["git", "-C", str(ABSURD_SRC), "show", f"{ABSURD}:sql/absurd.sql"])
     with connect(url) as db:
         db.execute(ddl.decode())
         db.execute("select absurd.create_queue('tp')")
@@ -164,8 +164,8 @@ def main():
     if tasks <= 0:
         parser.error("--tasks must be positive")
     engines = {"durabo": install_engine, "pgtask": install_pgtask, "absurd": install_absurd}
-    missing = not (ROOT / "research/src/absurd/.git").exists()
-    reason = f"Missing research/src/absurd at {ABSURD}. Run research/fetch-sources.sh before the comparison."
+    missing = not (ABSURD_SRC / ".git").exists()
+    reason = f"Missing {ABSURD_SRC.relative_to(ROOT)} at {ABSURD}. See bench/compare/README.md for setup."
     if missing and args.require_all:
         parser.error(reason)
     exit_on_sigterm()

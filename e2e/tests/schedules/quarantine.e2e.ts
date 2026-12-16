@@ -1,7 +1,6 @@
-// One bad schedule never stops the others (design rule 3). In pgtask, one schedule it couldn't
-// decode stopped every schedule in the database: a healthy 1 s schedule fired 8 times in 8 s on
-// its own and 0 times beside the bad one (research/pgtask-report.md, section 4; p5_poison.py part
-// C). Here the bad schedules are quarantined with their error, and every other one keeps firing.
+// One bad schedule never stops the others (design rule 3, docs/spec/research-faults.md P12).
+// Decoding a whole batch before isolating each schedule can roll back every firing. Quarantine
+// the bad schedule with its error and let the other schedules keep firing.
 
 import { expect, test } from '../../fixtures/index.ts';
 import { nested } from '../engine/helpers.ts';

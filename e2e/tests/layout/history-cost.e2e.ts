@@ -3,9 +3,8 @@
 // job 72 each move at most 500 rows (history_move_rows_max), and read the member in its order only
 // that far plus one row, whatever the history's size. Before the fix the move ran its window over
 // every row of the member: a complete fetched 1,000 and 20,000 checkpoints for the same 500 moved,
-// and one batch 20,500 for 500 (the reviewer's .empryo/tmp/rv-a/history-cost.sql and
-// tick-history-cost.sql). Histories built through the public API (put_checkpoint); the reads are
-// pg_stat_xact_user_tables' tuple counters of the open transaction.
+// and one batch fetched 20,500 to move 500. Build histories through put_checkpoint and count
+// the tuples read in the open transaction with pg_stat_xact_user_tables.
 
 import { expect, test } from '../../fixtures/index.ts';
 import { Engine } from '../engine/helpers.ts';

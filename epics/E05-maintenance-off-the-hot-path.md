@@ -8,10 +8,9 @@ Everything driven by time runs in a bounded `tick` that any worker can run: leas
 
 ## Why
 
-- Absurd runs its sweeps inside every claim, with no isolation between rows. One bad cancellation value broke every claim on its queue, and the sweep's cost grows with history ([Opus report](../research/opus-report.md), §b).
-- pgtask moved lease recovery out of claims, but one row could still fail a whole pass ([pgtask report §4](../research/pgtask-report.md#4-one-bad-value)):
-  - A task tree deeper than about 570 levels overflowed the stack in a recursive cancellation trigger. Lease recovery then failed on every pass for the whole queue.
-  - One schedule that couldn't be decoded stopped every schedule in the database.
+- Putting a sweep inside a claim makes every worker pay for old tasks. A malformed deadline can then stop a whole queue.
+- Recursive cancellation can overflow the database stack when a long chain loses its root lease. A reaper that retries the same failing batch indefinitely never reaches healthy tasks.
+- The scheduler must also isolate a single undecodable schedule from its neighbours.
 
 ## Scope
 

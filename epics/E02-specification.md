@@ -8,12 +8,9 @@ Write down what Durabo guarantees before building it: the task state machine, th
 
 ## Why
 
-- Credible correctness is the reason the project exists, and proving it is one of its biggest risks ([Opus report](../research/opus-report.md), §d).
-- Every engine fault the research found was an invariant nobody had written down:
-  - Absurd writes checkpoints without checking the lease.
-  - pgtask checks its checkpoint fence without locking the task row ([pgtask report §2](../research/pgtask-report.md#2-leases-and-fencing)).
-  - pgtask's protection against lost wake-ups rests on a foreign-key lock that nothing documents ([§3](../research/pgtask-report.md#3-waits-and-timeouts)).
-- pgtask added TLA+ models, a linearizability checker and SQL mutation testing in September and October 2026, alongside fixes for a lost wake-up (#23) and a task stranded on its final attempt (#28). The same discipline belongs in Durabo from the start.
+- A checkpoint can pass its lease check, stall on an insert and commit after a takeover. The check must hold the task lock through the write.
+- A message can arrive between checking the mailbox and registering a wait. Write down the lock order and check both interleavings in the model.
+- The [fault catalog](../docs/spec/research-faults.md) links concrete failures to the tests that guard these invariants.
 
 ## Scope
 
@@ -37,7 +34,7 @@ Write down what Durabo guarantees before building it: the task state machine, th
   - every public function, with its arguments, its errors (with SQLSTATE codes) and its guarantees;
   - the value profile: JSON depth and size, number ranges, timestamp bounds and string limits.
 - **ADRs** for the founding choices:
-  - shared tables rather than tables per queue (Absurd needed 14,000 catalogue rows for 500 queues);
+  - shared tables so a new queue adds a row without creating new database objects;
   - PL/pgSQL with static SQL, so plans are cached;
   - the database clock as the only clock;
   - the notification policy, the ID scheme (UUIDv7) and the history layout;

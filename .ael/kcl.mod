@@ -8,5 +8,5 @@ ael = { path = ".gen/ael" }
 packs = { path = ".gen/packs" }
 
 [ael]
-# Keep e2e/tests indexed as verifiers. Only the harness, probes, site and CI tooling are excluded.
-ignore = ["e2e/fixtures/**", "e2e/workers/**", "e2e/support/**", "e2e/*.ts", "research/**", "site/**", "scripts/**"]
+# Keep e2e/tests indexed as verifiers. Exclude the harness, site and CI tooling.
+ignore = ["e2e/fixtures/**", "e2e/workers/**", "e2e/support/**", "e2e/*.ts", "site/**", "scripts/**"]

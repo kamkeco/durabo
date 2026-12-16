@@ -7,8 +7,6 @@ Durabo (formerly the working name Ripresa) is an open-source durable-execution l
 - Development started on 2026-10-28. The plan for 1.0.0 is in `epics/`, starting at `epics/README.md`. `epics/STATUS.md` shows which epics are in progress, on which branch.
 - [`.ael/`](.ael/README.md) describes the architecture, behavior, invariants and design decisions. Start with `ael map --no-daemon`, then run `ael contract --no-daemon <file>` before editing. For SQL, also look up the file's bindings in `.ael/*.k`.
 - `docs/design/core-contract.md` is the contract between the SQL engine and the SDKs: task states, fencing, the value profile and the `durabo_v1` functions. Read it before touching `sql/` or an SDK.
-- `HANDOFF.md` covers how the project started, what the research found and the decisions so far.
-- `research/` holds the 2026-10-28 deep dives and their evidence: `opus-report.md` (the engine, with benchmarks), `astra-report.md` (SDKs, developer experience, market and open-source strategy) and `pgtask-report.md` (pgtask run through the same failure scenarios). `research/README.md` explains the layout. Its probe scripts are a good source of e2e scenarios.
 
 ## Layout
 
@@ -25,7 +23,7 @@ Durabo (formerly the working name Ripresa) is an open-source durable-execution l
 ## Testing
 
 - **No unit tests.** Duy decided on 2026-10-28 to iterate fast and test end to end only, with the e2e framework (https://e2e.tester.army, npm package `e2e`). Don't add pytest, vitest, pgTAP or any other test runner, and don't write tests of internal functions.
-- **Every behaviour that matters gets an e2e scenario** in `e2e/tests/<area>/*.e2e.ts` before it's called done, ideally with a fault injected: a killed or paused worker, a lost connection, a forced race. The research probes (`research/pgtask/p*.py`, `research/opus/bench/e*.py`) show the scenarios that broke Absurd and pgtask.
+- **Every behaviour that matters gets an e2e scenario** in `e2e/tests/<area>/*.e2e.ts` before it's called done. Where possible, kill or pause a worker, drop a connection or force a race. The [fault catalog](docs/spec/research-faults.md) links each scenario to its tests.
 - **Run it** with `scripts/e2e.sh` (everything), `scripts/e2e.sh tests/engine` (one directory) or `scripts/e2e.sh --grep "<title>"`. The script switches to Node 24 and starts `durabo-dev-pg` (PostgreSQL 17 on 127.0.0.1:55440), which every worktree shares.
 - **Write tests like users use Durabo:** drive it through `durabo_v1` functions or an SDK. Reading internal tables to assert is fine. Import `test` and `expect` from `e2e/fixtures/index.ts`; the `db` fixture gives each test a fresh database cloned from a template with `sql/durabo` installed. Put reusable helpers in `e2e/support/` or new fixtures in `e2e/fixtures/`.
 - **No model calls.** Don't use `agent.*` steps: they need a model and an API key.
@@ -42,10 +40,13 @@ Durabo (formerly the working name Ripresa) is an open-source durable-execution l
 
 ## Rules
 
-- Cite claims about Absurd, DBOS or pgtask as `file:line` at the pinned commits in `research/README.md`, or as a measured result we can re-run.
+- Cite claims about Absurd, DBOS or pgtask as `file:line` at a pinned upstream commit, or as a measured result we can re-run. Use these revisions for the existing comparisons.
+  - `earendil-works/absurd` at `3cfc64f10b0bef7ff159ec4e01a4ae76424c8d05`
+  - `Kludex/pgtask` at `4de9289baf620b995650d2713374edc6c7265079`
+  - `dbos-inc/dbos-transact-py` at `718d06613d9b7dc4c935e098e4608b6745267760`
+  - `dbos-inc/dbos-transact-ts` at `a70b65f93e5cf282014b7606a9db91b00231d753`
 - Correctness comes first. Follow the design rules in `epics/README.md`: the state machine lives in SQL, whatever the engine accepts every worker can process, one bad row never blocks another, cost follows the work, the database clock is the only clock, and no failure is silent.
 - Nothing that recovery, correctness or safe upgrades depend on may ever sit behind a paid tier. That promise is the reason the project exists.
 - Licence: Apache-2.0 with a DCO, no CLA.
 - Ask Duy before anything public or paid: pushing, creating GitHub repos or orgs, publishing packages, registering names or domains, signing up for services, opening issues or PRs on other projects, or contacting maintainers.
-- `research/` and `HANDOFF.md` are private working material. Don't publish them as they are.
 - Conventional commits. Workstream agents commit only on their own branch; only the coordinator commits to `main`.

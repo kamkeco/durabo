@@ -116,7 +116,7 @@ The same rules apply to maintainers.
 - Include the e2e scenarios that cover it, and make sure `scripts/check.sh` passes.
 - If it changes anything the [versioning policy](docs/versioning.md) covers, describe the change under "Unreleased" in [CHANGELOG.md](CHANGELOG.md).
 - If it changes how the engine and the SDKs work together (task states, fencing, the value profile or a `durabo_v1` function), update `docs/design/core-contract.md` in the same pull request.
-- CI must pass: lint, the sign-off check, and the e2e suite on every supported PostgreSQL version. A maintainer other than the author reviews and merges ([GOVERNANCE.md](GOVERNANCE.md)).
+- CI must pass lint, the sign-off check and the e2e suite on every supported PostgreSQL version. The sole maintainer reviews contributions and can merge their own changes under the [review rules](GOVERNANCE.md#how-decisions-are-made).
 
 ## Reporting bugs
 

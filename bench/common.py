@@ -224,7 +224,7 @@ def load_avg() -> list[float]:
 
 
 def pct(xs: list[float], p: float) -> float | None:
-    """The p-th percentile, interpolated linearly (as research/opus/bench/common.py)."""
+    """The p-th percentile, interpolated linearly between adjacent observations."""
     xs = sorted(xs)
     if not xs:
         return None

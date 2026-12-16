@@ -7,8 +7,6 @@ Durable execution on plain PostgreSQL. Workflows survive crashes, wait for days 
 **Durabo** is the project's name (formerly **Ripresa**). The canonical repository is
 [github.com/kamkeco/durabo](https://github.com/kamkeco/durabo).
 
-See `BACKUP_RESTORE.md` before restoring development work on another machine.
-
 ## What Durabo will be
 
 - **Durable workflows as ordinary code.** Python and TypeScript functions whose steps are checkpointed in PostgreSQL. When a worker dies, any other worker resumes its workflows from the last completed step, and a worker that has lost its lease can't change anything.

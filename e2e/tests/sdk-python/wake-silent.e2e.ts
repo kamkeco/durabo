@@ -1,5 +1,5 @@
-// E07, Done-when 2: a listener blackholed one way (research/pgtask/p6_latency.py's `silent` case)
-// gets its wake-up latency back within two health-check intervals. The listener connection goes
+// E07, Done-when 2. Restore wake-ups within two health-check intervals when the listener
+// connection silently stops delivering replies and notifications. The listener connection goes
 // through a proxy whose open connections then hold whatever PostgreSQL sends back (one-way, from
 // the target): the listener's commands still reach the server, but no answer and no notification
 // comes back, and the proxy's kernel still answers TCP keepalives. New connections pass, as after a

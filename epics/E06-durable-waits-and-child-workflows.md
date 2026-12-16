@@ -8,13 +8,9 @@ Workflows wait for time, for messages and for other workflows without holding a 
 
 ## Why
 
-- Absurd doesn't record event timeouts: in the research, one task sent both a rejection and an approval email (#96, #138). Its child waits poll inside a step, hold a worker slot and refuse children on the same queue ([Opus report](../research/opus-report.md), §a and §b).
-- pgtask gets most of this right ([pgtask report §3](../research/pgtask-report.md#3-waits-and-timeouts)):
-  - the timeout is a checkpoint written in the transaction that wakes the task;
-  - child waits suspend the parent;
-  - 2,000 racing emits lost no wake-ups.
-- But in pgtask a JSON `null` signal can't be told apart from a timeout, and the guarantee against lost wake-ups rests on a lock taken implicitly by a foreign key.
-- Fan-out and fan-in, and waiting for a person, are among the most requested features (Absurd #64, #93, #110, #126).
+- If a timeout is missing from history, a late approval can change the replay branch and send both a rejection and an approval email. A message containing JSON `null` must also remain distinct from a timeout.
+- The sender and the waiter need an explicit lock order so a message arriving during registration cannot be missed.
+- A parent that occupies the only worker slot while waiting for its child can deadlock a queue. Suspending the parent frees the slot.
 
 ## Scope
 
@@ -35,7 +31,7 @@ Workflows wait for time, for messages and for other workflows without holding a 
 
 ## Done when
 
-- [x] The scenarios in [`p4_waits.py`](../research/pgtask/p4_waits.py) pass (`e2e/tests/waits/timeouts.e2e.ts`, `races.e2e.ts`, `children.e2e.ts`):
+- [x] The [wait tests](../e2e/tests/waits/) cover timeouts, replay and races between registering a wait and sending a message.
   - the timeout ladder climbs every rung;
   - the late-approval task sends one email, both after a replay and after a failure and retry;
   - the 1,000-waiter and emit-while-registering races lose nothing.

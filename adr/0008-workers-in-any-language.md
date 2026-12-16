@@ -4,7 +4,7 @@
 
 ## Context
 
-pgtask keeps its state machine in Rust, so its TypeScript and Go SDKs can only enqueue; running a worker means using Rust or Python. DBOS has an SDK per language, each re-implementing the protocol. Either way, adding a language means re-implementing correctness-critical logic.
+A state machine embedded in a language runtime ties workers in other languages to that runtime. Implementing the state machine independently in each SDK risks disagreements about when a lease expires, which writes are fenced and how to recover a task. Each new SDK needs a way to run a complete worker with the same guarantees.
 
 ## Decision
 

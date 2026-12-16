@@ -4,7 +4,7 @@
 
 ## Context
 
-Leases, retries, sleeps, deadlines and wait timeouts all compare times. If those times come from different hosts, clock skew becomes behaviour: with a worker clock 4 s fast, an Absurd sleep woke 3.9 s early. Workers also run on machines nobody controls (laptops, serverless functions, containers with no time sync).
+Leases, retries, sleeps, deadlines and wait timeouts all compare times. A worker with a clock 4 s fast can wake a sleep nearly 4 s early if it computes the remaining delay from its own clock ([fault A8](../docs/spec/research-faults.md)). Workers may run on laptops, serverless functions and containers without time synchronisation.
 
 ## Decision
 

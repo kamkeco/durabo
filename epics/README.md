@@ -1,12 +1,8 @@
 # Durabo 1.0.0 epics
 
-Draft for Duy's review, 2026-10-28.
+Durabo 1.0.0 ships the SQL engine, Python SDK and CLI. The [TypeScript SDK](E13-typescript-sdk.md), [web UI](E19-cli-and-ui.md) and [agent SDK integrations](E22-durable-ai-agents.md) are planned for 1.1. The TypeScript tests already run against the engine.
 
-**Scope change, 2026-10-31 (Duy):** 1.0.0 ships with the Python SDK and the CLI. The TypeScript SDK ([E13](E13-typescript-sdk.md)) and the web UI (the UI half of [E19](E19-cli-and-ui.md)) move to 1.1. The TypeScript SDK's first rounds stay in the repository, and its tests keep running so engine changes don't break it, but 1.0.0 doesn't release or promise it.
-
-1.0.0 is the first version we'd tell a team to run in production. It has to be complete enough to choose over DBOS, pgtask or Absurd, with guarantees we can prove and interfaces we promise to keep. These 22 epics are the work between today, with the research done and no code written, and that release.
-
-[`HANDOFF.md`](../HANDOFF.md) has the background. The evidence behind each epic is in the [Opus](../research/opus-report.md), [Astra](../research/astra-report.md) and [pgtask](../research/pgtask-report.md) reports.
+These epics define what must hold before recommending Durabo for production. The [core contract](../docs/design/core-contract.md) specifies the SQL and SDK guarantees. The [fault catalog](../docs/spec/research-faults.md) links failure scenarios to regression tests.
 
 ## What 1.0.0 promises
 
@@ -19,15 +15,13 @@ Draft for Duy's review, 2026-10-28.
 
 ## Design rules
 
-Each rule comes from something that broke in Absurd or pgtask, and every epic follows them.
-
-1. **The database is the coordinator, and the state machine lives in SQL.** SDKs run user code and call versioned SQL functions, so an SDK in any language can run complete workers. pgtask keeps its rules in Rust, so its TypeScript and Go SDKs can only enqueue.
-2. **Whatever the engine accepts, every worker can process.** Values and settings are validated and bounded when they're written. Absurd accepted a float that broke every claim on its queue; pgtask accepted values that lost whole claim batches and crashed a worker.
-3. **One bad row never blocks another.** Maintenance runs off the claim path, one row at a time, and anything that can't be processed is quarantined where an operator can see it. In pgtask, one bad schedule stopped every schedule.
-4. **Cost follows the work, not the backlog or the history.** Claims, wake-ups, metrics and retention cost the same with a million tasks waiting. pgtask's claim took 755 ms at 1M pending.
-5. **The database clock is the only clock.** With the worker's clock 4 s fast, an Absurd sleep woke 3.9 s early.
-6. **Never silent.** Every failure is logged, counted and explainable. pgtask's Python worker logged nothing while healthy tasks failed.
-7. **Nothing correctness depends on is ever paid for.** E01 writes this into `GOVERNANCE.md`.
+1. **The database is the coordinator, and the state machine lives in SQL.** SDKs run user code and call versioned SQL functions, so an SDK in any language can run complete workers.
+2. **Whatever the engine accepts, every worker can process.** Validate and bound values and settings when they are written.
+3. **One bad row never blocks another.** Maintenance runs off the claim path. Quarantine rows that cannot be processed and make them visible to operators.
+4. **Cost follows the work.** Claims, wake-ups, metrics and retention must stay bounded as the backlog and history grow.
+5. **The database clock is the only clock.** A worker with a fast clock must never wake a task early.
+6. **No failure is silent.** Every failure is logged, counted and explainable.
+7. **Nothing correctness depends on is ever paid for.** The [governance pledge](../GOVERNANCE.md) also protects recovery and safe upgrades.
 
 ## Epics
 
@@ -56,19 +50,15 @@ Each rule comes from something that broke in Absurd or pgtask, and every epic fo
 | [E21](E21-documentation.md) | Documentation and examples | L | all | 1–3 |
 | [E22](E22-durable-ai-agents.md) | Durable AI agents | M | E06, E09, E12 | 3 |
 
-Sizes follow the Opus report: S is days, M is weeks, L is a month or more, for one experienced engineer. Together they come to roughly two to three person-years.
+For one experienced engineer, S is days, M is weeks and L is a month or more. Together they come to roughly two to three person-years.
 
 ## Order
 
-- **Wave 1, the engine and its proof:** E01–E08, E12 and E15, and the start of E14, E16 and E21. It ends in **0.1**, a private alpha with the Python SDK that meets the exit criteria from HANDOFF's first 90 days: claim p50 under 2 ms at 1M pending, no stale checkpoint commits under fault injection, recovery within the lease plus 1 s, and wake-up p99 under 20 ms.
+- **Wave 1, the engine and its proof:** E01–E08, E12 and E15, and the start of E14, E16 and E21. It ends in **0.1**, a private alpha with the Python SDK. The targets are claim p50 under 2 ms at 1M pending, no stale checkpoint commits under fault injection, recovery within the lease plus 1 s, and wake-up p99 under 20 ms.
 - **Wave 2, production features:** E09, E10, E11, E17, E18 and E20, and the rest of E14. It ends in a beta with the Python SDK.
 - **Wave 3, running and adopting it:** E19's CLI, E22, the public benchmark from E16 and the rest of E21. It ends in a release candidate.
 
-E13 and the UI half of E19 moved to 1.1 on 2026-10-31. If 1.0 needs to arrive sooner still, E22 is the next candidate to move.
-
-## Where the research landed
-
-Every P0 and P1 recommendation in HANDOFF maps to an epic.
+## Design priorities by epic
 
 | Recommendation | Epic |
 |---|---|
@@ -86,16 +76,16 @@ Every P0 and P1 recommendation in HANDOFF maps to an epic.
 | A testing and simulation kit | E15 |
 | Online migrations with partitioned history | E17 |
 | Primitives for AI agents | E22 |
-| Roles (P2) | E20 |
-| A published scaling envelope (P2) | E16 |
+| Roles | E20 |
+| A published scaling envelope | E16 |
 
-The [pgtask report](../research/pgtask-report.md#what-it-means-for-durabo) names where Durabo has to beat pgtask: workers in any language (E12–E14), constant-cost claims with versioned routing (E04), transactional steps (E08), flow control (E09), a governance pledge (E01) and a fault kit users can run (E15).
+The [conformance suite](E14-conformance-suite.md) lets authors of additional SDKs test workers against the same SQL protocol.
 
 ## Not in 1.0.0
 
 - **SDKs beyond Python.** The TypeScript SDK (E13) comes in 1.1, and the conformance suite (E14) is how others get added in 1.x.
 - **The web UI** (the UI half of E19) comes in 1.1. In 1.0 the CLI and the SQL operator reads cover the same reads and actions.
-- **Broadcast events** that wake every task waiting on a name. Mailboxes addressed by task ID or idempotency key cover correlation, and Absurd's maintainer questions keeping its own events (#136).
+- **Broadcast events** that wake every task waiting on a name. Mailboxes addressed by task ID or idempotency key cover correlation.
 - **Weighted fair scheduling** across keys, and debouncing or throttling enqueues.
 - **Tenant isolation** with row-level security.
 - **Sharding** with Citus or PgDog. No operation spans queues, so it stays possible.
@@ -105,13 +95,15 @@ The [pgtask report](../research/pgtask-report.md#what-it-means-for-durabo) names
 
 ## Release gate for 1.0.0
 
-1. Every epic's "Done when" list is complete.
+The release uses free public GitHub hosting, GitHub Actions and GitHub Pages, public GHCR, PyPI and npm packages, Sigstore signing and documented local or freely available hardware. No gate requires a paid account.
+
+1. Every “Done when” item in the 1.0 scope is complete.
 2. The interfaces are reviewed and marked stable: `durabo_v1`, the Python SDK's API, the CLI, and metric and span names.
 3. The TLA+ models check clean, and a 24-hour randomised soak finds no invariant violations (E02, E15).
 4. The Python SDK passes the full conformance suite (E14).
-5. The performance envelope is met and published (E16).
+5. Measurements with [`bench/reference.py`](../bench/reference.py) on documented local or freely available hardware meet the [E16](E16-performance-envelope.md) targets. The evidence for the release SQL hash is committed and the envelope is published.
 6. A mixed-version fleet upgrades from the last release candidate with no failed tasks (E17).
-7. The security review's findings are resolved (E20).
+7. The maintainer has reviewed the [threat model](../docs/security/threat-model.md) and resolved findings as described in [E20](E20-security.md). The full [security test matrix](../e2e/tests/security/), [static SQL checks](../scripts/check-sql.sh) and engine and SDK canary leak checks pass. The public [`SECURITY.md`](../SECURITY.md) explains private reporting and coordinated disclosure.
 8. The documentation is complete, with every sample tested (E21).
-9. At least two design partners have run it in production for four weeks without a correctness incident. Finding them means contacting people, which waits for Duy.
-10. `GOVERNANCE.md` is published. The research recommends at least two maintainers with merge rights, which is HANDOFF open decision 2.
+9. A public release candidate is available for community use and feedback. Reported correctness issues are resolved before 1.0. No private partner programme or minimum deployment period is required.
+10. [`GOVERNANCE.md`](../GOVERNANCE.md) is published with Duy Nguyen (`@duykamke`) as sole maintainer. Future nominations are open to public comment. No additional maintainer is required for 1.0.

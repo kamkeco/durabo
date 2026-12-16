@@ -1,12 +1,10 @@
 # scripts/lint.sh checks tracked paths and text, excluding this file.
 # Use a path (a trailing / means a directory) or <path>:<the exact line>.
-# Historical records and pinned evidence
-research/
+# Historical records
 .empryo/
-HANDOFF.md
 epics/STATUS.md
-BACKUP_RESTORE.md
-# Strip the original owner's name from the pinned pgtask dump.
+# Keep the pinned dump byte for byte and strip its original owner at load time.
+bench/compare/schema/pgtask-0.4.0-schema.sql
 bench/compare/drain.py:    ddl = re.sub(r"^(?:\\(?:un)?restrict .*|ALTER .* OWNER TO ripresa;)$", "", dump.decode(), flags=re.M)
 # Project name history
 README.md:**Durabo** is the project's name (formerly **Ripresa**). The canonical repository is

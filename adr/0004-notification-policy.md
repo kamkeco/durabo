@@ -4,7 +4,9 @@
 
 ## Context
 
-With polling only, Absurd took 135 ms on average from spawn to start (255 ms p95); a `LISTEN`/`NOTIFY` prototype took 4 ms. But PostgreSQL notifications can be lost: on failover, or when the listening connection dies silently. They are delivered only at commit, need a session connection (not a transaction-mode pooler), and serialise committing transactions that send them. And a full notification queue (8 GB by default, filled by a listener that stops consuming) is not a lost hint: `NOTIFY` then fails at commit, which **aborts the transaction that sent it**. pgtask relies on a 30 s reconciliation poll behind its listener, so a dead listener cost 26 s on average.
+Polling can add a full poll interval between enqueue and claim. PostgreSQL notifications reduce that delay, but a failover or a silently dead listener can leave a worker waiting for its next poll even while ordinary queries succeed ([faults A15 and P15](../docs/spec/research-faults.md)).
+
+Notifications are delivered only at commit, need a session connection and serialise notifying commits. When a listener stops consuming and the notification queue fills, `NOTIFY` fails at commit and **aborts the transaction that sent it**.
 
 ## Decision
 

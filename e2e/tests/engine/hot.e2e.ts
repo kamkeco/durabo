@@ -1,5 +1,6 @@
 // Lease renewals are HOT updates (contract section 3): no index holds the lease expiry, and the
-// lease table keeps room on every page for whole renewal batches. Absurd and pgtask measured 0%.
+// lease table keeps room on every page for whole renewal batches.
+// See docs/spec/research-faults.md, A14 and P4.
 //
 // How many renewals are HOT also depends on pruning, which waits for every snapshot in this
 // database and for every transaction with an xid in any database: while one is open, the cluster's

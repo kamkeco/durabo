@@ -1,11 +1,10 @@
 // Every decision a durabo_v1 function takes from data another transaction can change, against a
-// snapshot older than the change (contract section 3, "Snapshots"; the final review's A4, D2 and D5,
-// and FD-A's audit, .empryo/report_fd_a.md). One row per decision: the function, what it decides
-// from, and the change that invalidates it. For each row and level, A begins and takes its snapshot,
-// B commits the change (autocommit, READ COMMITTED), then A makes the call and commits. Under
-// REPEATABLE READ and SERIALIZABLE the call must raise 40001 or act on the new value, never on the
-// snapshot's old one; READ COMMITTED is the control and must act on the new value. A new decision
-// is one more row.
+// snapshot older than the change (contract section 3, "Snapshots"). Each row names the function,
+// the data it uses and the change that invalidates the decision. For each row and isolation level,
+// A begins and takes its snapshot, B commits the change (autocommit, READ COMMITTED), then A
+// makes the call and commits. Under REPEATABLE READ and SERIALIZABLE the call must raise 40001
+// or act on the new value. READ COMMITTED is the control and must act on the new value. Add
+// one row for each new decision.
 //
 // Not here: calls that raise 25000 above READ COMMITTED before they read anything (patched, the
 // migrate_* loop, metrics, demand, recount_metrics, drain_status, wake_arm, wake_check, the

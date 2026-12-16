@@ -71,14 +71,14 @@ A lease is lost when its holder stops renewing for longer than `lease_ms` (a GC 
 ## Network partitions
 
 - **Noisy** (connection reset, refused, DNS failure). Renewals fail at once. The SDK aborts the handler at `2 × lease_ms / 3` after the last renewal it sent successfully, which is before the database can consider the lease expired (`lease_ms` after that renewal's statement time). So the old handler stops before any new attempt can start: effects may repeat, but not overlap. On the database side the lease expires and is reaped as usual.
-- **Silent** (packets dropped, no reset). A renewal hangs instead of failing. pgtask's worker cancelled its handler only when renewal *failed*, so behind a silent partition it ran for 6.8 s after another worker had taken over. Durabo's SDK rule (A4) aborts on the local deadline whether or not `renew` has returned, and its socket and statement timeouts end the hung call. The overlap is then zero, as for a noisy partition, provided the handler honours the abort; code that blocks in a way the SDK can't interrupt keeps running, and its effects overlap the new attempt. Its database writes are still fenced.
+- **Silent** (packets dropped, no reset). A renewal hangs instead of failing. Waiting for a failed renewal before cancelling the handler can leave it running after a takeover ([fault P5](research-faults.md)). Durabo's SDK rule (A4) aborts on the local deadline whether or not `renew` has returned, and its socket and statement timeouts end the hung call. The overlap is then zero, as for a noisy partition, provided the handler honours the abort; code that blocks in a way the SDK can't interrupt keeps running, and its effects overlap the new attempt. Its database writes are still fenced.
 - **Producer partitions** matter only for idempotency: see the boundary table.
 
 ## Notifications
 
 Push wake-ups (E07) are hints. A notification carries no state, and every worker that waits for one also wakes at `next_due_at` from `tick` or after a poll interval, whichever is sooner (contract §6 step 2).
 
-- **Lost** (listener connection silently dead, a failover): only latency suffers, up to the poll interval. pgtask's 30 s reconciliation poll made a dead listener cost 26 s on average; Durabo's default poll interval is an E07 decision, bounded by its performance targets.
+- **Lost.** A failover or a silently dead listener can delay a wake-up by up to the poll interval, even when ordinary queries succeed ([fault P15](research-faults.md)).
 - **Full queue.** A full PostgreSQL notification queue is not a dropped hint: `NOTIFY` fails at commit and **aborts the transaction that sent it**, an `enqueue` or a transition included. E07 stops notifying while the queue is more than half full, which makes this unlikely but can't rule it out: the queue can fill between that check and the commit, all the more behind a long caller transaction. The caller sees an error, nothing was committed, and it retries as after any failed transaction (ADR 0004). A listener that stops consuming is what fills the queue, so E07 must also make listeners drain it.
 - **Duplicated or spurious**: a worker wakes, claims nothing and sleeps again. No guarantee depends on how many notifications arrive.
 
@@ -108,4 +108,4 @@ A pooler restart drops every connection, which looks like a noisy partition to e
 
 ## Bad input and bad rows
 
-Not a failure of the infrastructure, but the one that wedged Absurd and pgtask: a value that one component accepts and another can't process. The value profile (contract §4, I8) rejects it at write time with `22023`; anything that still breaks a `tick` job is quarantined row by row (T13, design rule 3) and reported, never retried in a loop and never silent.
+A value that one component accepts and another can't process can stall a queue or a scheduler ([faults A6 and P12](research-faults.md)). The value profile (contract §4, I8) rejects invalid values at write time with `22023`. If a row still breaks a `tick` job, the job quarantines and reports that row so the others can proceed (T13, design rule 3).

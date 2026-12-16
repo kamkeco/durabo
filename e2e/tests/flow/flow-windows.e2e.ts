@@ -1,10 +1,9 @@
-// Round 10 of the rate build, item 3 (docs/design/core-contract.md, "Flow control (E09)"): the flow
-// job's four scans that read past every row another transaction held, uncharged (`limit n for
-// update skip locked`; evidence .empryo r6-builder open-paths-diagnosis), now read a bounded,
-// charged, resumable window: debts paid (tokens and owed rows), a removed limit's tokens and owed
-// rows, the fold of count rows, and the establishing passes. Each test locks a prefix of 2,000 (500
-// for the passes) in another transaction: one call reads at most the window, and the rows behind
-// the prefix are reached within a bounded number of calls.
+// Flow control (E09, docs/design/core-contract.md). With LIMIT n FOR UPDATE SKIP LOCKED, four
+// scans could walk an entire locked prefix without charging the budget. Each now pays for a
+// bounded window and resumes where it stopped. Cover paying debts, releasing a removed limit's
+// tokens and owed rows, folding count rows and the establishing passes. Lock a prefix of 2,000
+// rows (500 for the passes) in another transaction. Each call reads at most the window. The job
+// must reach the rows behind the prefix within a bounded number of calls.
 
 import { expect, test } from '../../fixtures/index.ts';
 import { planProblems, statementPlans, type PlanNode, type StatementPlan } from '../claims/helpers.ts';

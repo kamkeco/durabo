@@ -73,7 +73,6 @@ export async function partitions(e: Engine): Promise<number> {
 }
 
 test.describe('reads over both places', () => {
-  // Astra's reproduction (review of B1, S1), copied from her private reviewer.e2e.ts:107-116.
   test('an exact repeat of complete answers ok while the bounded move left the attempt live', async ({ db }) => {
     const e = await Engine.open(db);
     await buckets(e);

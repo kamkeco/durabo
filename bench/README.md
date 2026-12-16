@@ -3,9 +3,8 @@
 Durabo's benchmark suite ([E16](../epics/E16-performance-envelope.md)) and its CI regression gate.
 Benchmarks normally drive the engine through its SQL API (`durabo_v1.*`), installed from
 `sql/durabo` into a database of its own that is dropped when the run ends, so it measures the
-engine on whatever commit is checked out. The SDK wake benchmarks also run Python workers. It grew out of the research scripts in
-[`research/pgtask`](../research/pgtask) and [`research/opus/bench`](../research/opus/bench) and keeps
-their language and driver, Python with psycopg 3.
+engine on whatever commit is checked out. The suite uses Python with psycopg 3.
+The SDK wake benchmarks also run Python workers.
 
 Numbers from a shared machine are indicative only. The envelope's published numbers come from the
 reference environment (E16), and every result file says which environment it came from.
@@ -57,7 +56,7 @@ On the shared dev machine:
 | `tick.py` | an idle tick (empty, and over 100k ready, 20k scheduled for tomorrow, 20k finished), and ticks over promote, reap and retention backlogs until each queue is clear | 100k | 2 to 5 min |
 | `recovery.py` | lease expiry + reap + reclaim after a worker is killed with SIGKILL right after its claim | leases of 1 s and 3 s, 8 trials each | 40 s |
 | `wake.py` | wake arming (E07): enqueue-to-claim latency with 1 and 8 idle workers, armed and always-notified; enqueue throughput with wake-ups off, arming and always-notify (one task, `enqueue_many(1000)`); advisory-lock contention on one shard; the deferred decision's cost per task; an idle queue beside a busy one; checks over locked rows and the rollback-to-claim latency | 200 wake-ups per shape, 6 rounds per mode | 20 min |
-| [`compare/drain.py`](compare/README.md) | six raw SQL drains in isolated databases on the same server with the research pins | 5,000 tasks per shape | depends on hardware |
+| [`compare/drain.py`](compare/README.md) | six raw SQL drains in isolated databases on the same server with Durabo and pinned versions of pgtask and Absurd | 5,000 tasks per shape | depends on hardware |
 | `scale.py` | empty and adversarial queues, idle maintenance, retention, scrapes, payloads, many queues and a pinned snapshot | 1M pending, 10M finished | use `--smoke` locally |
 | `wake_sdk.py` | enqueue-to-start and send-to-resume with Python workers (below) | 200 samples per shape | depends on mode |
 | `wake_cost.py` | warmed comparison of three fleets and fan-out by offered load (below) | 8 producers, 4 and 16 workers | depends on mode |
@@ -71,7 +70,7 @@ its database and releases the lock.
 Method, common to all:
 
 - Latency is client-side wall time over TCP from a client on the same machine, after unrecorded
-  warm-up calls; percentiles are interpolated linearly (as in the research scripts). A measured
+  warm-up calls. Percentiles are interpolated linearly. A measured
   call that would change the backlog (a claim) runs in a transaction that is rolled back, so every
   repetition sees the same backlog, as `e2e/tests/claims` does.
 - Buffers are the shared buffers (hit + read) a whole call touches, nested statements included,
@@ -186,7 +185,7 @@ size, and measures:
 | `log_window_buffers` | a `log_tail` of 40 over a log of 500 entries of 20 KB, the values read: a turn's window (E22) | baseline + 10% |
 | `stream_append_buffers`, `stream_append_full_buffers`, `stream_append_watched_buffers` | a `stream_append` of one 200-byte chunk to a stream of 400 whose ring keeps 500, unwatched; with the ring full (the append trims the oldest chunk); full and watched (the watch probe finds the watch and notifies) (E22, [streams](../.ael/agents.k)) | baseline + 10% |
 | `budget_reserve_buffers`, `budget_settle_buffers` | a `budget_reserve` of 100 tokens under a task's own budget and a key budget (two rows locked in id order, two holds), and its `budget_settle` (E22, [budgets](../.ael/agents.k)) | baseline + 10% |
-| `recovery_overshoot_ms` | recovery past a 1 s lease after a killed worker, worst of 3 trials | ceiling 1,000 ms (HANDOFF: within the lease plus 1 s) |
+| `recovery_overshoot_ms` | recovery past a 1 s lease after a killed worker, worst of 3 trials | ceiling 1,000 ms beyond lease expiry |
 | `burst_fresh_keys_ratio` | on S, last: 32 threads claim 1,000 tasks of fresh concurrency keys one at a time, at READ COMMITTED and again at once whatever they get; claim calls per task, over the same for 1,000 tasks of keys whose limits exist (review B7). Only calls made while more than 128 tasks were left count | baseline + 10%, ceiling 1.5 |
 
 How it stays steady on shared CI runners:
@@ -229,18 +228,28 @@ throughput, and the wake-up p99. Those are E16's reference-environment runs (see
 ## S9 reference measurements and signing
 
 The [publication checklist](../docs/performance/envelope-draft.md#s9-reference-publication-checklist)
-lists the commands printed by `python3 bench/reference.py --plan`. A manual run of
-[reference.yml](../.github/workflows/reference.yml) runs them serially. A `v*` tag repeats
-the run. Provide a quiet Linux runner labelled `self-hosted` and `reference`, local durable
-PostgreSQL 17 and 18, `pgbench`, Git, and enough disk for the 10M-row fixtures. Set
-`DURABO_BENCH_ADMIN_URL` (17) and `DURABO_BENCH_PG18_URL` (18) in the runner service's
-environment. The B6 reads use both versions. Every other measurement uses 17. Keep the
-server settings and instance types fixed between releases.
+lists the commands printed by `python3 bench/reference.py --plan`. Run the full matrix
+on a quiet local Linux machine with durable PostgreSQL 17 and 18, `pgbench`, Git and
+enough disk for the 10M-row fixtures. Document the hardware and keep it and the server
+settings fixed between releases. Set `DURABO_BENCH_ADMIN_URL` (17) and
+`DURABO_BENCH_PG18_URL` (18) in the environment. The B6 reads use both versions.
+Every other measurement uses 17.
 
-The workflow checks out [the pinned comparison](compare/README.md) and uploads the individual
-files including call traces separately from the compact `<engine_sql_hash>.json`. It never
+From a clean checkout, [prepare the pinned Absurd checkout](compare/README.md) and run
+the matrix directly on the machine. No cloud VM or Actions runner is required.
+
+```sh
+uv sync --frozen --project sdk/python --python 3.13
+DURABO_BENCH_ENV=reference sdk/python/.venv/bin/python bench/reference.py --run
+```
+
+The script writes the individual files including call traces under `bench/results/` and
+the compact `<engine_sql_hash>.json` under `docs/performance/results/`.
+[reference.yml](../.github/workflows/reference.yml) automates this on a machine labelled
+`self-hosted` and `reference` with both URLs in the runner environment. Manual dispatch
+and `v*` tags run the matrix and upload the two artifacts separately. The workflow never
 commits results. Before tagging, review the measurements and run
-`python3 bench/reference.py --check-stdin < path/to/downloaded.json`. Commit a passing result
+`python3 bench/reference.py --check-stdin < path/to/result.json`. Commit a passing result
 under `docs/performance/results/` with its original filename. The signing job runs
 `python3 bench/reference.py --check` against the committed file for the SQL in the release.
 The tag-triggered artifact cannot substitute for a missing file in that commit.

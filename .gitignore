@@ -15,10 +15,8 @@ venv/
 __pycache__/
 pycache/
 
-# Research: third-party checkouts and raw GitHub dumps.
-# research/fetch-sources.sh re-creates research/src.
-research/src/
-research/*/raw/
+# Optional comparison engine checkouts
+bench/compare/src/
 
 # TLA+ tools (downloaded by scripts/check-tla.sh) and TLC output
 specs/.tools/

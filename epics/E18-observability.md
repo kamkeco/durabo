@@ -8,8 +8,8 @@ Operators can see what every workflow is doing, and why it isn't moving, through
 
 ## Why
 
-- Absurd has no OpenTelemetry (#22), and its UI's metrics endpoint aggregates every queue in full on each scrape. DBOS's detailed views live in its commercial Conductor ([Opus report](../research/opus-report.md), §b and P1-4).
-- pgtask's demand sampling counted the whole backlog on every heartbeat (199 ms at 100k pending), and its Python worker logged nothing while tasks failed ([pgtask report §1](../research/pgtask-report.md#1-claims-and-backlog), [§4](../research/pgtask-report.md#4-one-bad-value)).
+- When tasks stop moving, operators need to distinguish a missing worker, an exhausted limit, a broken listener and a failed attempt without inspecting payloads.
+- Counting the whole backlog on every heartbeat or dashboard refresh adds load precisely when the queue is behind.
 
 ## Scope
 

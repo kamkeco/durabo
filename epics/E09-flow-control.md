@@ -8,9 +8,8 @@ Limit how much runs at once, and how fast, per queue and per key. The limits are
 
 ## Why
 
-- Absurd has no flow control (#89). pgtask has priority and admission limits, but no concurrency or rate limits.
-- DBOS computes its limits in `REPEATABLE READ` or `SERIALIZABLE` transactions with `NOWAIT`, and backs off for up to 120 s under contention ([Opus report](../research/opus-report.md), §b).
-- Model API quotas, GPU slots, and keeping one customer's work from crowding out another's are what teams now buy durable execution for ([Opus report](../research/opus-report.md), P1-1 and P1-7).
+- A limit local to one process multiplies with the number of workers. Teams need to share finite resources such as GPU slots and API quotas across the whole fleet.
+- One customer can fill every slot or leave a large backlog behind a saturated key. Claims for unrelated keys still need to make progress.
 
 ## Scope
 

@@ -71,7 +71,7 @@ section 'Shell scripts'
 scripts=()
 while IFS= read -r f; do
   [ -f "$f" ] && scripts+=("$f")
-done < <(git ls-files --cached --others --exclude-standard -- '*.sh' ':!:research/*')
+done < <(git ls-files --cached --others --exclude-standard -- '*.sh')
 if [ ${#scripts[@]} -eq 0 ]; then
   skip 'no shell scripts'
 elif ! command -v shellcheck >/dev/null; then

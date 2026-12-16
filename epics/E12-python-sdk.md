@@ -8,15 +8,9 @@ The first complete SDK: producers, workers and the testing kit, in plain Python 
 
 ## Why
 
-- Python comes first ([HANDOFF](../HANDOFF.md#decisions)). Plain Python keeps installation simple and leaves SQL as the one implementation of the rules. pgtask's Rust core is the reason its other SDKs can't run workers.
-- Absurd's Python SDK ([Opus report](../research/opus-report.md), §b; [Astra report](../research/astra-report.md), §3):
-  - its sync worker shared one connection across threads;
-  - its async worker left free slots idle behind a blocked batch (#137) and never reconnected (#141);
-  - user code could catch its control-flow exceptions.
-- pgtask's Python SDK ([pgtask report §2](../research/pgtask-report.md#2-leases-and-fencing), [§4](../research/pgtask-report.md#4-one-bad-value)):
-  - its worker logged nothing while healthy tasks failed;
-  - its `TaskSuspended` is an ordinary `Exception` (#74);
-  - a silently partitioned worker kept running its step for 6.8 s after another had taken over.
+- Python is the first SDK. Plain Python keeps installation simple and leaves the state machine in SQL so other languages can implement full workers.
+- A blocked event loop must leave lease renewal running. A lost renewal reply must stop the handler before its lease can expire. Other free slots need to keep taking work.
+- A broad exception handler must be safe around a suspension, and failed tasks must be visible with default logging.
 
 ## Scope
 
@@ -45,8 +39,8 @@ The first complete SDK: producers, workers and the testing kit, in plain Python 
 ## Done when
 
 - [ ] It passes the full conformance suite ([E14](E14-conformance-suite.md)) and the workbench release gate ([E15](E15-fault-injection-workbench.md)).
-- [x] A slow step under a short lease runs once, including when it blocks the event loop or spins the CPU (the `long`, `self`, `blocking` and `busy` cases in [`p3_fencing.py`](../research/pgtask/p3_fencing.py)).
-- [x] In the `blackhole` case of the same script, the partitioned worker's handler is cancelled before its lease expires.
+- [x] The [fencing tests](../e2e/tests/sdk-python/fencing.e2e.ts) run a slow step once under a short lease, including with a second slot free, a blocked event loop or a busy CPU.
+- [x] When renewal traffic is silently dropped, the partitioned worker's handler is cancelled before its lease expires.
 - [x] `except Exception` around any durable call can't turn a suspension into a failure, swallow a cancellation, or run a later step early.
 - [x] `mypy --strict` and pyright pass on code that uses the API, and they catch a payload of the wrong type before it runs.
 - [x] No failure is silent: every lost lease, retry, quarantine and reconnection is logged at a suitable level by default.

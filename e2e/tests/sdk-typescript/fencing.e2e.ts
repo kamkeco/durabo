@@ -1,7 +1,7 @@
-// Leases and fencing in the TypeScript SDK, mirroring research/pgtask/p3_fencing.py: a slow step under
-// a short lease (awaiting, blocking the event loop, spinning the CPU), a crashed worker, a paused one,
-// dropped connections and a renew that hangs on a silent network. Every side effect lands in the e2e
-// ledger on its own connection, so exactly-once is counted, not inferred.
+// Leases and fencing in the TypeScript SDK. A slow step outlives a short lease while awaiting,
+// blocking the event loop or spinning the CPU. Other cases kill or pause the worker, drop its
+// connections or stall a renewal on a silent network. Each effect uses its own connection to
+// the e2e ledger so the tests can count executions across attempts.
 
 import { expect } from '../../fixtures/index.ts';
 import { attempts, dbNow, enqueue, fxSummary, seconds, sleep, taskEffects, taskRow, taskState, test, waitForEffect } from './support.ts';

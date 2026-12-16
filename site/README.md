@@ -40,8 +40,8 @@ The build fails, naming the page and the link, on a link
 - that leads outside the repository, by `../` or through a symlink;
 - into a private part of it, at any depth: `.empryo/`, `.worktrees/`, `.git/`, any other name that
   starts with a dot (except the module references above), `node_modules/`, `__pycache__/`;
-- to any other non-Markdown file outside the public trees (`research/`, `epics/`, `adr/`, the
-  top-level files). These trees stay out of the build.
+- to any other non-Markdown file outside the public trees, including files under `epics/` or
+  `adr/` and top-level files;
 - to a symlink, even one that stays in a public tree: link to the file itself;
 - to an alias of a file: a name its directory doesn't list exactly (`NoDe_MoDuLeS/` on a filesystem
   that ignores case; private names are compared case-folded too), or a file with more than one hard
@@ -59,7 +59,7 @@ change that keeps the size within the filesystem's timestamp granularity can't b
 while something rewrites the linked files. A linked or mounted file larger than 16 MiB
 (`MAX_SOURCE_BYTES`) fails the build too, named, before it's read.
 
-A link to Markdown outside the public trees (an ADR, an epic, a research report) still shows as its
+A link to Markdown outside the public trees (an ADR or an epic) still shows as its
 text and path, and publishes nothing of the file.
 
 ## Samples

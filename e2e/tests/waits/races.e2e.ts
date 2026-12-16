@@ -1,6 +1,5 @@
-// Ports of research/pgtask/p4_waits.py (d) and (e): no lost wake-ups when sends race wait
-// registrations. Workers and senders are separate sessions running at once; every waiter must end
-// with exactly its own message.
+// A send racing a wait registration must wake the waiter or leave a message for it to find.
+// Workers and senders use separate sessions. Every waiter must receive exactly its own message.
 
 import { expect, test } from '../../fixtures/index.ts';
 import type { TestDb } from '../../fixtures/index.ts';

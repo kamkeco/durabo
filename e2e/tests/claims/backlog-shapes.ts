@@ -1,8 +1,7 @@
-// E04: a claim costs the same whatever waits behind it. The backlog shapes of
-// research/pgtask/p1_claims.py, each grown to 0, 1k and 10k rows (and 1M with
-// DURABO_E2E_HEAVY=1) once with generate_series inserts and measured at each size: claims of 1 and
-// of 10 return the right tasks, no statement they run scans a table, sorts what it read or
-// compiles, the buffers they touch stay within a small constant, and they grow by at most one
+// E04. Test due, future, unserved, finished and waiting backlogs. Grow each shape once with
+// generate_series inserts to 0, 1k and 10k rows (and 1M with DURABO_E2E_HEAVY=1).
+// At each size check that claims of 1 and 10 return the right tasks without a table scan,
+// sort or compilation. The buffers they touch stay within a small constant and grow by at most one
 // B-tree level from one nonzero size to the next (1k to 10k by default). p50s are recorded
 // (e2e/.e2e/hot-path.jsonl), never asserted: latency targets are certified on E16's reference
 // environment. Three files run the shapes, so no file runs long: backlogs-*.e2e.ts.

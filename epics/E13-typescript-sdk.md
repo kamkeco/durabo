@@ -10,8 +10,8 @@ The second complete SDK, workers included, on the same SQL and passing the same 
 
 ## Why
 
-- pgtask's TypeScript and Go SDKs can only enqueue: its workers run only in Rust or Python ([pgtask report](../research/pgtask-report.md#the-project)). A second complete SDK is what shows a SQL-first design delivers.
-- Absurd's TypeScript SDK doesn't connect the types a producer enqueues to the handler that runs them, and its watchdog ends the whole process when a lease isn't renewed ([Astra report](../research/astra-report.md), §2).
+- Running the same histories through two independent workers tests whether the SQL protocol defines enough behaviour for another language.
+- A typed task definition should connect the producer's payload to the handler's input. A lost lease should cancel only the affected handler so other tasks can finish.
 
 ## Scope
 

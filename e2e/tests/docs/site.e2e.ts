@@ -168,7 +168,7 @@ test.describe('docs: the site', () => {
   });
 
   // Review B1: a link was enough to publish any file under source/, symlinks followed.
-  test('a link publishes only public files: private trees, research, symlinks and the outside world fail the build', { timeout: 280_000 }, async () => {
+  test('a link publishes only public files: private trees, epics, symlinks and the outside world fail the build', { timeout: 280_000 }, async () => {
     await syncSite();
     const id = `durabo-docs-canary-${process.pid}-${Date.now()}`;
     const outside = mkdtempSync(join(tmpdir(), 'durabo-outside-'));
@@ -194,7 +194,7 @@ test.describe('docs: the site', () => {
     try {
       const refused = [
         canary(`.empryo/${id}.txt`),
-        canary(`research/${id}.txt`),
+        canary(`epics/${id}.txt`),
         canary(`.worktrees/${id}.txt`),
         link(`${id}-escape.txt`, join(outside, 'secret.txt')),
         // A symlink inside a public tree, to a private file.

@@ -18,7 +18,7 @@ and in the site's own pages (``site/docs``), whose links into the repository cli
 Every linked path is resolved first, symlinks included. A link that leads outside the repository,
 through a private part of it (``.empryo/``, ``.worktrees/``, ``.git/``, any other directory or file
 whose name starts with a dot except the module references above, ``PRIVATE_NAMES``), or to a file
-that would be published from outside ``PUBLIC`` (``research/``, say) fails the build with a warning
+that would be published from outside ``PUBLIC`` (such as ``epics/``) fails the build with a warning
 that names it. To rule out aliases, private names are compared case-folded
 (macOS's filesystem ignores case, so ``NoDe_MoDuLeS`` opens ``node_modules``), a file is published
 only under the exact name each of its directories lists for it, and never when it has more than one
@@ -59,7 +59,7 @@ REPO = Path(os.environ.get("DURABO_REPO") or SITE.parent).resolve()
 DOCS = "site/docs"
 
 # The trees whose files the site may publish under source/: the code, the tests, the models and the
-# documents users are pointed to. research/, epics/, adr/ and the repository's top-level files aren't
+# documents users are pointed to. The epics/, adr/ and top-level files aren't
 # among them (a link to their Markdown shows its path, and publishes nothing).
 PUBLIC = ("bench", "cli", "conformance", "docs", "e2e", "scripts", "sdk", "specs", "sql")
 # Never linked at all, wherever they are: they hold private notes, other checkouts, git's own files.

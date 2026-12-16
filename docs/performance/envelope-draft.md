@@ -25,16 +25,16 @@
 
 ## Against the exit criteria
 
-HANDOFF's exit criteria for the SQL core, and the targets the epics add:
+The SQL core and release targets are measured as follows.
 
 | criterion | target | today, on the dev machine | verdict |
 |---|---|---|---|
-| Claim p50 at 1M pending (HANDOFF, E04) | under 2 ms | **1.22 ms** (fresh backlog, limit 1, 300 calls, load 33); 54 buffers, against 46 at 10k [claims] | met here; to certify |
+| Claim p50 at 1M pending (E04) | under 2 ms | **1.22 ms** (fresh backlog, limit 1, 300 calls, load 33); 54 buffers, against 46 at 10k [claims] | met here; to certify |
 | Claim p50 at 0, 10k and 1M pending (E04) | under 2 ms | 1.85 ms at 10k, 1.35 ms at 100k, 1.22 ms at 1M [claims]; 0 not measured separately (the gate's 2k backlog: 42 buffers [gate]) | met here; to certify |
 | Claim p99 at the same sizes (E04) | under 10 ms | 55 ms at 10k, 21 ms at 100k, 16 ms at 1M [claims] | not met here: the p99s follow the load (the buffers don't move), so only the reference environment can tell |
-| Recovery after a killed worker (HANDOFF) | within the lease plus 1 s | 1 s lease: p50 1,015 ms, worst 1,031 ms; 3 s lease: p50 3,023 ms, worst 3,035 ms; 16 of 16 trials within [recovery] | **met**, with a ticker that follows `next_due_at` and a 100 ms claim poll |
-| Wake-up p99 (HANDOFF, E07) | under 20 ms | unavailable on the original 4ae6d86 engine | pending on the reference host with [the SDK benchmark](../../bench/wake_sdk.py) |
-| Stale checkpoint commits under fault injection (HANDOFF) | none | a correctness property: the e2e fencing tests check it, not the benchmarks | outside this suite |
+| Recovery after a killed worker (E05, E16) | within the lease plus 1 s | 1 s lease: p50 1,015 ms, worst 1,031 ms; 3 s lease: p50 3,023 ms, worst 3,035 ms; 16 of 16 trials within [recovery] | **met**, with a ticker that follows `next_due_at` and a 100 ms claim poll |
+| Wake-up p99 (E07) | under 20 ms | unavailable on the original 4ae6d86 engine | pending on the reference host with [the SDK benchmark](../../bench/wake_sdk.py) |
+| Stale checkpoint commits under fault injection | none | the e2e fencing tests check this correctness property | outside this suite |
 | Idle `tick` with 1M pending and 1M finished (E05) | under 1 ms | p50 1.79 ms empty and 2.22 ms over 100k ready, 100k scheduled and 20k finished (load 15); 73 and 79 buffers [tick A] | not met here, and not yet at E05's sizes; the buffer count stays flat |
 | Every drain shape against Absurd and pgtask (E16) | at least as fast as the faster of the two, same hardware | the same-server run below covers Durabo and pgtask | pending Absurd on the reference host |
 | A gated number regressing more than 10% fails CI (E16) | | the `bench-gate` job ([`bench/README.md`](../../bench/README.md#the-ci-regression-gate)) | required by CI and releases after [run 49534271386](https://github.com/kamkeco/durabo/actions/runs/49534271386) passed the gate |
@@ -99,10 +99,6 @@ The earlier run of the same matrix, `20261029T145532-drain.json`, is in brackets
   update: a row version, its index entries and its WAL per task.
 - **Scaling:** 8 workers drain 6 to 16 times as fast as one, and batches of 10 help; 32 workers
   on 8 busy cores do no better than 8, sometimes worse.
-- **Against the research numbers** (a 2-vCPU VM, so not comparable): pgtask drained 181, 379, 309,
-  1,095, 219 and 230 tasks/s on `p2_throughput.py`'s six shapes, and Absurd with its index fix
-  219, 376, 417, 2,685, 413 and 434. E16's comparison needs all three on the reference
-  environment.
 
 ### Same-server drain comparison (2026-12-14, indicative)
 
@@ -123,9 +119,10 @@ excludes setup. The run took 572.4 s. All 60,000 completions matched the stored 
 | 3 | 8 | 1 | 151.5 | 111.2 |
 | 3 | 32 | 1 | 567.3 | 117.6 |
 
-Durabo was faster than pgtask on these six runs. The pgtask schema was present in
-the research archive at the `4de9289` pin. Absurd's `3cfc64f` SQL lives in a separate
-checkout (`research/src/absurd/sql/absurd.sql`) that was unavailable offline.
+Durabo was faster than pgtask on these six runs. The run used the
+[pgtask schema](../../bench/compare/schema/pgtask-0.4.0-schema.sql) at
+`4de9289baf620b995650d2713374edc6c7265079`. The Absurd checkout at
+`3cfc64f10b0bef7ff159ec4e01a4ae76424c8d05` was unavailable offline.
 The reference run requires that pin. For each shape, compare Durabo with the faster
 peer and explain any shortfall in the published envelope. These two-engine measurements
 leave that criterion open.
@@ -254,8 +251,8 @@ up to 3,167 tasks when the producers stop, so the latencies are queueing). At K 
 stays at 239 or under, but four leases were lost to CPU starvation. K = 4's 9.2% doesn't come from
 notifications either: 0.3% of commits notify. With wake-ups on, the workers drain more during the
 round (backlogs of 1,253 to 2,101 against 2,577 to 3,167), so they compete harder with the
-producers. Neither p99 meets E07's 20 ms on this machine. The reference environment, with workers
-on hosts of their own, decides the published figure.
+producers. Neither p99 meets E07's 20 ms on this machine. The quiet reference host
+determines the published figure.
 
 A second run (2026-11-16, the same script, server and settings) repeated full speed with eight
 rounds, K = 4, 8 and 16:
@@ -558,7 +555,8 @@ In the order this machine hit them:
 
 ## S9 reference publication checklist
 
-Use a quiet, fixed Linux host with durable local PostgreSQL. Record CPU, memory, storage,
+Run [the reference matrix](../../bench/README.md#s9-reference-measurements-and-signing)
+on a quiet, fixed Linux host with durable local PostgreSQL. Record CPU, memory, storage,
 OS, PostgreSQL versions and settings, load, the engine SQL hash, commit and sample counts.
 Run from the repository root with `sdk/python/.venv/bin/python` before each command below.
 Use PostgreSQL 17 throughout and repeat the B6 reads on 18. The same host runs all engines.

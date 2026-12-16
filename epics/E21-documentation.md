@@ -8,8 +8,8 @@ Documentation that teaches the failure model before the happy path, and links ev
 
 ## Why
 
-- Absurd's docs and code disagree: `maxDelay` is documented as time without a checkpoint, but means time before the first start. Its UI is documented as read-only when it isn't ([Opus report](../research/opus-report.md), §b; [Astra report](../research/astra-report.md), §3).
-- Astra's advice: teach crash windows and deployment compatibility before showing off the payment example ([Astra report](../research/astra-report.md), §5 item 14).
+- A payment example needs to explain what can run twice after a crash. A deployment guide needs to say exactly which worker and database versions can coexist.
+- A deadline for the first start and a deadline for stalled progress are different promises. Test examples and link the underlying guarantees to executable scenarios.
 
 ## Scope
 

@@ -8,9 +8,10 @@ From 0.1 on, every release must upgrade the previous one while workers run (E17,
 the Python SDK, the TypeScript SDK and the CLI alike. Design rule 1 keeps logic in SQL, but the
 statements that make an upgrade online can't run in SQL: `CREATE INDEX CONCURRENTLY`, `DROP INDEX
 CONCURRENTLY` and `DETACH PARTITION ... CONCURRENTLY` are refused inside a transaction block, a
-function or a procedure. Absurd's migrations build indexes in one transaction and block enqueues
-(research/opus-report.md, #115). Today's install runs every file in one transaction and has no
-upgrade path at all.
+function or a procedure. An ordinary index build blocks writes while it runs. For example,
+`earendil-works/absurd` at `3cfc64f10b0bef7ff159ec4e01a4ae76424c8d05` builds indexes on
+existing queues this way (`sql/migrations/0.5.0-0.5.1.sql:200–217`). Durabo's original installer
+ran every file in one transaction, which ruled out online index builds during upgrades.
 
 ## Decision
 

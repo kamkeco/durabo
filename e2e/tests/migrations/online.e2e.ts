@@ -1,9 +1,9 @@
-// A migration under the previous release's workload (E17): research/e17/migrate/probe_migrate.py
-// as an e2e test. Producers and workers mapped by configure_grants keep calling hello(1), enqueue,
-// claim and complete while the demo migration's expand steps run; an analytics reader holds the
-// tasks table, so the ALTER waits its 300 ms lock budget, gives up and retries. No call fails, no
-// task runs twice, the dry run lists every step's lock and lock budget, the new function reaches
-// the mapped roles, and protocol_range() moves to (1, 2): hello(2) answers, hello(3) gets RP002.
+// A migration under the previous release's workload (E17). Producers and workers mapped by
+// configure_grants keep calling hello(1), enqueue, claim and complete while the demo migration's
+// expand steps run. An analytics reader holds the tasks table, so the ALTER waits its 300 ms
+// lock budget, gives up and retries. No call fails and no task runs twice. The dry run lists
+// each step's lock and budget. Mapped roles get the new function and protocol_range() moves to
+// (1, 2). Then hello(2) answers and hello(3) gets RP002.
 // What the budget bounds (review R4): an enqueue's wait for its lock on the tasks table, timed
 // apart from its work, stays within the budget, plus lock_timeout's timer's lateness under load,
 // plus the ALTER's hold: its successful attempt's one message (statement, report and COMMIT), timed

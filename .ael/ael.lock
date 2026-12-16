@@ -3,10 +3,10 @@
     "requirement.bounded_work": {
       "verifier_files": {
         "bench/claims.py": {
-          "content_hash": "710bdc29ba086742cac1b978cbdf2d111a69e3428b87d9dd356e96fb99cdf877"
+          "content_hash": "b611d775cfeff8dca39fe7d875785dcf75f13853d6621b6b39b135ce17cf48e3"
         },
         "bench/compare/drain.py": {
-          "content_hash": "1466480216350bec874d0d9ae6814f1047f5f78073ef1166d15d49dcc82e5f6c"
+          "content_hash": "5932f4d2466a15cd5dc1082d16aedd25e1de3b4d65eb9938223cf03610c0a466"
         },
         "bench/evidence.py": {
           "content_hash": "281fa3a37e5cba01658d71112afe6c63752e728eb329746803ae3d7daee29382"
@@ -24,7 +24,7 @@
           "content_hash": "51adb1f929f520d158f14444323fc782151a6d45391375773e2fcc8cef0b5b12"
         },
         "e2e/tests/harness/benchmarks.e2e.ts": {
-          "content_hash": "fdc62e7d0dd6ccd0cfaf9bce24fd80e4b97c709e34e906ccece72e18d57f6820"
+          "content_hash": "f3960718056731cc78dd0557d7b5f1dc53ee3c4e7841b6902bb2f095813e92ed"
         }
       }
     },
@@ -54,7 +54,7 @@
     "constraint.release": {
       "verifier_files": {
         "e2e/tests/harness/workflows.e2e.ts": {
-          "content_hash": "755411d84ffc0fae5450ebf7fe3ba4b26afcf8f7da938e69167c410c31c15a8a"
+          "content_hash": "b352819b4998bce81efb58ae16b1ff2ec521a2e5bd3642ff86b08d6f07696192"
         },
         "e2e/tests/stable/inventory.e2e.ts": {
           "content_hash": "dde2eca230273496828b83e5c73897280efdd99afa9d814c3031dfd4148097c6"
@@ -183,7 +183,7 @@
     "invariant.bounded_frontier": {
       "verifier_files": {
         "e2e/tests/flow/flow-windows.e2e.ts": {
-          "content_hash": "8e46f294fc125bb660f5fe7e2255a58bcd52c463e11e238ed80e14c1cfda2fa5"
+          "content_hash": "98b04209fc161cd2216eda0987ae90d82563c65def79c916524deda5a246d1d0"
         },
         "e2e/tests/flow/live-frontier.e2e.ts": {
           "content_hash": "65c62eed6f448e32d4161c7f6792037ee72a29cd518e96b3c7c80a943a08b90a"
@@ -192,20 +192,20 @@
           "content_hash": "2fa1e75e0dff4e91c5be40cf75c3e0ff0d93781db055f5dab266254e28492a43"
         },
         "e2e/tests/flow/rates-bounds.e2e.ts": {
-          "content_hash": "51d444c72747c5039347cdad0115faf3bb671ae9b8cecbb9f4d6469fe2c4123a"
+          "content_hash": "33f7feb800f7c8e0fa11264a355c686b71ae012537adb931e9c510c3b67fdb62"
         }
       }
     },
     "invariant.bounded_moves": {
       "verifier_files": {
         "e2e/tests/layout/history-cost.e2e.ts": {
-          "content_hash": "ddd52a934181cea52dcbe76f2d1f3545905269399a58917e28b81c0d1f0ad286"
+          "content_hash": "9e003cd03a1b3bd177cd152f8e0d65416c19a9386da6829fbf1583b1017e3d60"
         },
         "e2e/tests/layout/history-job.e2e.ts": {
           "content_hash": "1b1a9e1815130c13d233a8acaa8af81a02567d537e49c01dac586ef88bd4659b"
         },
         "e2e/tests/layout/history-oversize.e2e.ts": {
-          "content_hash": "ea7a297f6f3952885f258ea55e9c27fb73495f4fbf8c60db4c8b30b997e645c9"
+          "content_hash": "9597887f26ea57343581e673fe324eeacc425170729e9968bf7b7a1afa289d58"
         }
       }
     },
@@ -405,7 +405,7 @@
     "invariant.joint_room": {
       "verifier_files": {
         "e2e/tests/flow/rates-bounds.e2e.ts": {
-          "content_hash": "51d444c72747c5039347cdad0115faf3bb671ae9b8cecbb9f4d6469fe2c4123a"
+          "content_hash": "33f7feb800f7c8e0fa11264a355c686b71ae012537adb931e9c510c3b67fdb62"
         },
         "e2e/tests/flow/rates-hold.e2e.ts": {
           "content_hash": "00a1429a844fac8f5101a4b9c3afbd0ec533c76c36ed1a96198ef3f8b55775b1"
@@ -609,7 +609,7 @@
           "content_hash": "08eb5de2bd40fe820da98d8d0b4f388c5cc5b9f24e5adb9131094140aa6cc110"
         },
         "e2e/tests/layout/reads.e2e.ts": {
-          "content_hash": "a61d913582e32955d5296d48f74e76a75d34cebcf4765126ad945b56e1fa5c74"
+          "content_hash": "047c683761375986b15d2cf3d14fca5b711d53ec4afe7cb5e74d042a6782fe44"
         },
         "specs/KeepMove.tla": {
           "content_hash": "ca29f80b905183431927e51d6064f4d90ef25304b68051955a80ebc9b8c0220c"
@@ -708,7 +708,7 @@
           "content_hash": "7d1a35fc3cab466b5b39b6e31419b1056efcba05763c6d229b2ab1e28c89ef95"
         },
         "e2e/tests/sdk-python/wake-silent.e2e.ts": {
-          "content_hash": "670f2e3185481289546f9a02b6d7b5626d127dbea0860c6055ca027bc6e61fd2"
+          "content_hash": "d132fbf4d012e82ebc27c17edab54ebc5778b4c5a4c52f8401106f271e1cab13"
         },
         "e2e/tests/sdk-python/wake-stop.e2e.ts": {
           "content_hash": "828019fe2beae27fc845089e61248f7d5bfc60b2720b3a238b9030f7f1a4ad7b"
@@ -842,7 +842,7 @@
           "content_hash": "6f06e41440b67646ac9604daceb7e816d888ab77fef8b7a55f4139eb629abe39"
         },
         "e2e/tests/sdk-typescript/fencing.e2e.ts": {
-          "content_hash": "68ff4ac6650669783b9df62be9e276e88c4ee03792674826a0a0f880160189ea"
+          "content_hash": "6aaf218fd540c23a9ede87461c7e899fa137f832bb2a04a6ebcb21c20fce2888"
         },
         "e2e/tests/sdk-typescript/stuck.e2e.ts": {
           "content_hash": "31744f8a5e1aec43eab727a91ba4550fbf7b66859085de6825b919fe0c77e985"
@@ -852,7 +852,7 @@
     "invariant.snapshots": {
       "verifier_files": {
         "e2e/tests/engine/snapshots-all.e2e.ts": {
-          "content_hash": "18f8eeb7762e50605d8179e442ffcb2316e3dc4922fb3e36de04584d9e693879"
+          "content_hash": "d6ee539bc76a20208cf685a237d8be6bcf54040f1421a33bc036dde6db20218b"
         },
         "e2e/tests/engine/snapshots.e2e.ts": {
           "content_hash": "6737b4ad165bc3ffcf4b7053579f0c7589a5b6a754d6cf147c7a38ab4bcf7b6f"
@@ -865,10 +865,10 @@
           "content_hash": "b22cde93d5cf690bb907aef2980eca6e218195887104d4cb0bb7daaf272935b0"
         },
         "e2e/tests/migrations/online.e2e.ts": {
-          "content_hash": "82f631ee3d5f06f33509f6057055e26fd30822e3fc9fea331e952352160cc794"
+          "content_hash": "fa2aea5d18b8a6d02b7eb12ae03a889c39006ee2494fd20ed6f05b032a393afc"
         },
         "e2e/tests/migrations/recovery.e2e.ts": {
-          "content_hash": "fa51ada65c498992396e921e968b7a1108ae019a4259803b789a7731ace35bcd"
+          "content_hash": "ab8b1c6a6da99aed20e4c3425854c25386b0227ed623f36f739ad917429f299b"
         },
         "e2e/tests/migrations/txcontrol.e2e.ts": {
           "content_hash": "0d4e308345c72f5d7e7fec921fe427e42abd9c8f85901d22a0b7c4e3d6d242ff"
@@ -903,7 +903,7 @@
           "content_hash": "976567f9666f6322b5901abd80904eaae42338d5c649ad981edb3bdae36b7777"
         },
         "e2e/tests/waits/races.e2e.ts": {
-          "content_hash": "2e155160b6178e543f52a4407f842d3bbaeb33bd8970bbae14de8a92805e2f29"
+          "content_hash": "79a851fcda2db7b3084148ebd15bcdaa7af047ed1422655c35e0168d8f9a6bf9"
         },
         "e2e/tests/waits/timeout-clock.e2e.ts": {
           "content_hash": "e419bd38ba15d446f77b04539ff334bc4b8086272b5421c24eeaeaf7405fe369"
@@ -936,7 +936,7 @@
     "measure.frontier_candidates": {
       "verifier_files": {
         "e2e/tests/flow/flow-windows.e2e.ts": {
-          "content_hash": "8e46f294fc125bb660f5fe7e2255a58bcd52c463e11e238ed80e14c1cfda2fa5"
+          "content_hash": "98b04209fc161cd2216eda0987ae90d82563c65def79c916524deda5a246d1d0"
         },
         "e2e/tests/flow/live-frontier.e2e.ts": {
           "content_hash": "65c62eed6f448e32d4161c7f6792037ee72a29cd518e96b3c7c80a943a08b90a"
@@ -956,7 +956,7 @@
     "measure.move_rows": {
       "verifier_files": {
         "e2e/tests/layout/history-cost.e2e.ts": {
-          "content_hash": "ddd52a934181cea52dcbe76f2d1f3545905269399a58917e28b81c0d1f0ad286"
+          "content_hash": "9e003cd03a1b3bd177cd152f8e0d65416c19a9386da6829fbf1583b1017e3d60"
         },
         "e2e/tests/layout/history-job.e2e.ts": {
           "content_hash": "1b1a9e1815130c13d233a8acaa8af81a02567d537e49c01dac586ef88bd4659b"
@@ -1957,7 +1957,7 @@
           "content_hash": "fae9e16feba51ca516f3e559c7483981e25d2e62e62c1e31c92c9152a9b220ab"
         },
         "e2e/tests/engine/hot.e2e.ts": {
-          "content_hash": "a4844882d1abbc749cee5c19d583f1d38c2b77d5473818ed85d5812380f44dac"
+          "content_hash": "51ec5ceca4c3667a4d0b39ac2c34b681b85e16684cad73659cfb5ac79073f516"
         }
       }
     },
@@ -1967,13 +1967,13 @@
           "content_hash": "40de7811a96a213c289eace327263c82ecbefc224c057fd8a14e42949ef15e57"
         },
         "e2e/tests/flow/flow-windows.e2e.ts": {
-          "content_hash": "8e46f294fc125bb660f5fe7e2255a58bcd52c463e11e238ed80e14c1cfda2fa5"
+          "content_hash": "98b04209fc161cd2216eda0987ae90d82563c65def79c916524deda5a246d1d0"
         },
         "e2e/tests/flow/live-frontier.e2e.ts": {
           "content_hash": "65c62eed6f448e32d4161c7f6792037ee72a29cd518e96b3c7c80a943a08b90a"
         },
         "e2e/tests/flow/rates-bounds.e2e.ts": {
-          "content_hash": "51d444c72747c5039347cdad0115faf3bb671ae9b8cecbb9f4d6469fe2c4123a"
+          "content_hash": "33f7feb800f7c8e0fa11264a355c686b71ae012537adb931e9c510c3b67fdb62"
         },
         "e2e/tests/flow/rates-hold.e2e.ts": {
           "content_hash": "00a1429a844fac8f5101a4b9c3afbd0ec533c76c36ed1a96198ef3f8b55775b1"
@@ -2067,7 +2067,7 @@
           "content_hash": "08eb5de2bd40fe820da98d8d0b4f388c5cc5b9f24e5adb9131094140aa6cc110"
         },
         "e2e/tests/layout/review.e2e.ts": {
-          "content_hash": "40a2414b09444687a71eb4de8db3d768b1cacf0e35e12206b1b78f1231c4b79f"
+          "content_hash": "8e114dcfecec1fad87248b8d899749bbd8635cc520cb8a672dbfb817c8a51f59"
         },
         "e2e/tests/layout/statements.e2e.ts": {
           "content_hash": "2349c6bf764fb9839b1192e445a033adc9943d6781c02335399df7bcbf055d0f"
@@ -2080,7 +2080,7 @@
           "content_hash": "1b1a9e1815130c13d233a8acaa8af81a02567d537e49c01dac586ef88bd4659b"
         },
         "e2e/tests/layout/history-oversize.e2e.ts": {
-          "content_hash": "ea7a297f6f3952885f258ea55e9c27fb73495f4fbf8c60db4c8b30b997e645c9"
+          "content_hash": "9597887f26ea57343581e673fe324eeacc425170729e9968bf7b7a1afa289d58"
         }
       }
     },
@@ -2293,7 +2293,7 @@
           "content_hash": "7d93237ea8cbab3f7ed7b8a0736615e4e2378718bfbb3e181e43b63526da7d06"
         },
         "e2e/tests/sdk-python/worker.e2e.ts": {
-          "content_hash": "bb1c29ac42a772ee0e3652bee55bca8cbe923ce7e105f73ef52646c01d7134ac"
+          "content_hash": "457b9929ec81b91920e2ac211560fc33bddfdbd12542a8e7bd72f8cc80e600bc"
         }
       }
     },
@@ -2714,7 +2714,7 @@
       },
       "verifier_files": {
         "e2e/tests/sdk-python/fencing.e2e.ts": {
-          "content_hash": "8a8e2e98bdabae8528115df5f53e698beb7cf897975f0f2dff1a478c95cc0377"
+          "content_hash": "d5f9e3d0c6a520be9aea89920a3bf319c21672e4edbb03aa8bba2a7baab72ba7"
         },
         "e2e/tests/sdk-python/lease-race.e2e.ts": {
           "content_hash": "c61221ba977893302ca87849dcaa0801cb770a4553cde961cf10390b8da94f2a"
@@ -3041,7 +3041,7 @@
           "content_hash": "440994aa80778ec682eca819b7f0b6adb96fd427fa82f631ec5e3ca8af47074e"
         },
         "e2e/tests/schedules/quarantine.e2e.ts": {
-          "content_hash": "1a5d200703dc2218cdc7d3b6d6b3e855cf64717c82b85f05d05344bbbd24807f"
+          "content_hash": "d3b06df3c8f12478089fdb1655e739dc6bf985f60161bda22b2d13dde8631d0c"
         }
       }
     },
@@ -3073,7 +3073,7 @@
           "content_hash": "6f3ddbb3827c6eafff3b13bf6e8d67d273304a516910f2926a92291b90cf8414"
         },
         "e2e/tests/schedules/quarantine.e2e.ts": {
-          "content_hash": "1a5d200703dc2218cdc7d3b6d6b3e855cf64717c82b85f05d05344bbbd24807f"
+          "content_hash": "d3b06df3c8f12478089fdb1655e739dc6bf985f60161bda22b2d13dde8631d0c"
         },
         "e2e/tests/schedules/tick.e2e.ts": {
           "content_hash": "459d31984a3150932f54124dd025b5554e1caf816f70c1eeae6049a3f28268a5"
@@ -3112,7 +3112,7 @@
           "content_hash": "e1bf21d0fa58e3a9c86eaff96f132f5d629c29f49857b3f6377bc051b0fd48af"
         },
         "e2e/tests/waits/timeouts.e2e.ts": {
-          "content_hash": "20385005a410018617c3465b31d238a07e31d638e3bb5a3a58d394c682284e93"
+          "content_hash": "946a2ad14b48332f2f04b945eba5a9b08c2fd37ca7d4fb7df4f86895ed9d468f"
         }
       }
     },
@@ -3255,7 +3255,7 @@
           "content_hash": "6f06e41440b67646ac9604daceb7e816d888ab77fef8b7a55f4139eb629abe39"
         },
         "e2e/tests/sdk-typescript/flow.e2e.ts": {
-          "content_hash": "2e5007d619ac63de180cc5261a64f24bfc4a9ae5774a633945a138992c29b28f"
+          "content_hash": "85fb05c33fd9cb6dd217e1316b830c3c80823998601b2882e0438cd1adf798d2"
         },
         "e2e/tests/sdk-typescript/rates.e2e.ts": {
           "content_hash": "a5c080138296e4657ef8d942c1cd4e98cd8c443149defb8481f393ed4afcba32"
@@ -3298,7 +3298,7 @@
       },
       "verifier_files": {
         "e2e/tests/sdk-typescript/fencing.e2e.ts": {
-          "content_hash": "68ff4ac6650669783b9df62be9e276e88c4ee03792674826a0a0f880160189ea"
+          "content_hash": "6aaf218fd540c23a9ede87461c7e899fa137f832bb2a04a6ebcb21c20fce2888"
         },
         "e2e/tests/sdk-typescript/stuck.e2e.ts": {
           "content_hash": "31744f8a5e1aec43eab727a91ba4550fbf7b66859085de6825b919fe0c77e985"
@@ -3490,7 +3490,7 @@
           "content_hash": "8820d3d3a870423ba45d3bd28f31ee3f4a517a56ae555d91e3613950ec328afb"
         },
         "e2e/tests/migrations/recovery.e2e.ts": {
-          "content_hash": "fa51ada65c498992396e921e968b7a1108ae019a4259803b789a7731ace35bcd"
+          "content_hash": "ab8b1c6a6da99aed20e4c3425854c25386b0227ed623f36f739ad917429f299b"
         }
       }
     },
@@ -3667,7 +3667,7 @@
           "content_hash": "f9883319e439558617d1628bfa658ccbe4434dd731c9e788b36046fba53f927a"
         },
         "e2e/tests/sdk-python/wake-silent.e2e.ts": {
-          "content_hash": "670f2e3185481289546f9a02b6d7b5626d127dbea0860c6055ca027bc6e61fd2"
+          "content_hash": "d132fbf4d012e82ebc27c17edab54ebc5778b4c5a4c52f8401106f271e1cab13"
         },
         "specs/WakeArmingShards.tla": {
           "content_hash": "49984754cddd7073f661b28ad1f9150dec79dc234a7def137921beff4cfc6bb1"
@@ -3707,7 +3707,7 @@
     "flow.resume_migration": {
       "verifier_files": {
         "e2e/tests/migrations/recovery.e2e.ts": {
-          "content_hash": "fa51ada65c498992396e921e968b7a1108ae019a4259803b789a7731ace35bcd"
+          "content_hash": "ab8b1c6a6da99aed20e4c3425854c25386b0227ed623f36f739ad917429f299b"
         },
         "specs/MigrationLoop.tla": {
           "content_hash": "0aacaf0862524b7139fa0be393b26601a919430bef7870eb9ab41cb319877d46"
@@ -3727,7 +3727,7 @@
     "flow.suspend_resume": {
       "verifier_files": {
         "e2e/tests/waits/races.e2e.ts": {
-          "content_hash": "2e155160b6178e543f52a4407f842d3bbaeb33bd8970bbae14de8a92805e2f29"
+          "content_hash": "79a851fcda2db7b3084148ebd15bcdaa7af047ed1422655c35e0168d8f9a6bf9"
         },
         "e2e/tests/waits/replay.e2e.ts": {
           "content_hash": "0d6a37a2cb7606a55afaff2460b75318b851df4e706c6c43a10931b339b352f5"

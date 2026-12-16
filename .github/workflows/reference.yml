@@ -29,7 +29,7 @@ jobs:
         with:
           repository: earendil-works/absurd
           ref: 3cfc64f10b0bef7ff159ec4e01a4ae76424c8d05
-          path: research/src/absurd
+          path: bench/compare/src/absurd
           persist-credentials: false
       - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
       - run: uv sync --frozen --project sdk/python --python 3.13

@@ -5,15 +5,15 @@ claiming it again.
 
 Each trial enqueues one task, which a victim process claims with the queue's lease and is killed
 with SIGKILL as soon as its claim returns, so the whole lease is left to run out: the worst case
-for HANDOFF's exit criterion, recovery within the lease plus 1 s. A survivor then does what an SDK
+for the recovery target of one lease plus 1 s. A survivor then does what an SDK
 worker without notifications would: it ticks when tick's next_due_at says, at least every
 --tick-cap-ms, starting at a random phase of that interval since its ticker is independent of the
 victim; it claims every --poll-ms, and at once after a tick that reaped something. The queue
 retries at once, so a reaped task goes straight back to ready.
 
 Times are the database's: recovery runs from the victim's claim to the survivor's (the claims'
-`now` column), and its overshoot is the part past the lease's expiry. Wake-ups (E07) would replace
-the claim poll; this measures the engine on main, which has none.
+`now` column), and its overshoot is the part past the lease's expiry. The survivor uses polling
+throughout so the benchmark also covers recovery without a listener.
 """
 
 from __future__ import annotations

@@ -40,7 +40,7 @@ if [ -z "${DURABO_TEST_ADMIN_URL:-}" ] && ! "$root/scripts/dev-postgres.sh"; the
   exit 2
 fi
 
-# The project is private: send the framework no usage telemetry.
+# Keep local and CI test runs free of usage telemetry.
 export E2E_TELEMETRY_DISABLED=1
 
 cd "$root/e2e"

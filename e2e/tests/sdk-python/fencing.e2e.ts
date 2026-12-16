@@ -1,9 +1,7 @@
-// Leases and fencing in the Python SDK, mirroring research/pgtask/p3_fencing.py: a slow step under a
-// short lease, a crashed worker, a paused one, dropped connections and a hanging renew. Every side
-// effect lands in the e2e ledger on its own connection, so exactly-once is counted, not inferred.
-// The tests named "p3_fencing <case>" are that script's cases (E12, "Done when"; Python round 12,
-// item 12): long, self, blocking and busy here, blackhole below; crash and sigstop are the SIGKILL
-// and SIGSTOP tests, and reset is "dropped connections".
+// Leases and fencing in the Python SDK. A slow step outlives a short lease while awaiting,
+// blocking the event loop or spinning the CPU. Other cases kill or pause the worker, drop its
+// connections or stall a renewal on a silent network. Each effect uses its own connection to
+// the e2e ledger so the tests can count executions across attempts.
 
 import { expect, test } from '../../fixtures/index.ts';
 import { waitUntil } from '../../support/wait.ts';

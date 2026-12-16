@@ -15,8 +15,8 @@ the sizes, enqueued with enqueue_many, and at each size N every shape is measure
               number) and after it (drained-vacuumed).
 
 Each measured claim runs in a transaction that's rolled back, so every repetition sees the same
-backlog (as research/pgtask/p1_claims.py and e2e/tests/claims do). Latency is client-side wall time
-over TCP after warm-up calls; buffers are the shared buffers (hit + read) the whole call touches,
+backlog, as in e2e/tests/claims. Latency is client-side wall time over TCP after warm-up calls.
+Buffers are the shared buffers (hit + read) the whole call touches,
 nested statements included. Autovacuum is off on durabo.tasks for the run, which vacuums where a
 shape says so, so a shape is what it says whatever autovacuum's timing.
 """

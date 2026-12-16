@@ -2,7 +2,7 @@
 // only what it writes; I5 counts failures exactly from the last reset, which resume's audit row now
 // places by the task's epoch; a move never waits on history another transaction holds, in a tick
 // job's slice or in claim's deadline transition; and a caller's own move settings only ever lower
-// what its own move writes. Each failed on the snapshot it names (report: .empryo/resume-e17-b2c.md).
+// what its own move writes. Each failed on the snapshot it names.
 import { expect, test } from '../../fixtures/index.ts';
 import type { TestDb } from '../../fixtures/index.ts';
 import { INVARIANTS } from '../../support/invariant-catalog.ts';

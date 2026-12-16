@@ -7,9 +7,8 @@ each, every one looping
 
   claim(limit Q) -> for each task: [checkpoints(task), put_checkpoint x C] -> complete
 
-until the queue is empty: the raw-SQL loop research/pgtask/p2_throughput.py and
-research/opus/bench/e5_throughput.py ran against pgtask and Absurd, with checkpoints() standing in
-for the replay read an SDK makes before a task's first step. Every call commits on its own, as an
+until the queue is empty. For tasks with steps, checkpoints() stands in for the replay read an
+SDK makes before a task's first step. Every call commits on its own, as an
 SDK's would. Each shape gets a queue of its own, enqueued with enqueue_many and vacuumed before it
 starts; autovacuum stays on, as in production. Throughput is tasks over the time from the start
 signal to the last completion; latencies are each call's client-side time under that contention
@@ -30,7 +29,7 @@ CLAIM = "select * from durabo_v1.claim(%s, %s, %s::jsonb, %s, %s)"
 CHECKPOINTS = "select count(*) from durabo_v1.checkpoints(%s)"
 PUT = "select status from durabo_v1.put_checkpoint(%s, %s, %s, %s, 'step', %s, '{\"ok\": {\"v\": 1}}')"
 COMPLETE = "select durabo_v1.complete(%s, %s, %s, '{\"ok\": true}')"
-# research/pgtask/p2_throughput.py's shapes, plus batches of 10 and 100.
+# The six shapes in compare/drain.py plus four more with batches of 10 or 100.
 DEFAULT_SHAPES = "0:1:1,0:8:1,0:32:1,0:1:10,0:8:10,0:32:10,0:8:100,3:8:1,3:32:1,3:8:10"
 
 

@@ -1,26 +1,30 @@
 # Same-server SQL drains
 
-Run from the repository root against an isolated PostgreSQL server with durable commits.
-The harness never fetches sources. The research checkout is ignored by Git.
+Run from the repository root against an isolated PostgreSQL server with durable commits
+([setup](../README.md#setup)). The harness never fetches sources. The smoke run works
+offline with Durabo and the bundled pgtask schema once dependencies are installed.
 
 ```sh
-# Prepare the pinned checkout once on a connected machine if needed.
-sh research/fetch-sources.sh
 uv run --frozen --project bench python bench/compare/drain.py --smoke
+
+# Add Absurd for the full reference comparison. Git ignores bench/compare/src/.
+git clone --no-checkout https://github.com/earendil-works/absurd.git bench/compare/src/absurd
+git -C bench/compare/src/absurd checkout --detach 3cfc64f10b0bef7ff159ec4e01a4ae76424c8d05
 uv run --frozen --project bench python bench/compare/drain.py --tasks 5000 --require-all
 ```
 
-The [research pins](../../research/README.md) select the Absurd SQL blob at
-`3cfc64f10b0bef7ff159ec4e01a4ae76424c8d05:sql/absurd.sql` and pgtask at
-`4de9289baf620b995650d2713374edc6c7265079`. The latter uses the checked-in schema
-dump from that study. The installer checks its SHA-256, omits psql's restrict commands
-and leaves ownership with the installer. Without the Absurd checkout a local run records
-`unavailable` and still exercises both other engines. The reference run requires all three.
+The installer reads `sql/absurd.sql` directly from the pinned Git commit above.
+The [pgtask 0.4.0 schema](schema/pgtask-0.4.0-schema.sql) is a PostgreSQL 16.15 dump
+of the migrations from `Kludex/pgtask` at `4de9289baf620b995650d2713374edc6c7265079`
+([upstream MIT licence](https://github.com/Kludex/pgtask/blob/4de9289baf620b995650d2713374edc6c7265079/LICENSE)).
+The installer verifies its SHA-256 (`57332a8d8ff48bdb4488ea34a62f64368fddbad45025b4087643d3485f69d843`),
+omits psql's restrict commands and leaves ownership with the installer.
+Without the Absurd checkout a local run records `unavailable` and still exercises both
+other engines. The reference run requires all three.
 A failed installation or incomplete drain always fails the run.
 
-The shape matrix is the raw SQL loop in `research/pgtask/p2_throughput.py:27-57,177-182`
-and `research/opus/bench/e5_throughput.py:14-34,66-71`. Each shape starts with an empty
-database for each engine on the same server, one at a time under the shared bench lock.
+Each of the six raw SQL workloads starts with an empty database for each engine on
+the same server, one at a time under the shared bench lock.
 Eight sessions enqueue the same indexed JSON payloads before timing. All worker processes
 connect before a barrier. Wall time runs from the first worker leaving the barrier through
 the last worker's third consecutive empty claim, including two 10 ms waits. Each worker has

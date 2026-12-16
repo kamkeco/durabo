@@ -8,9 +8,8 @@ Deploy new workflow code while old workflows are still running, without strandin
 
 ## Why
 
-- Absurd has no versioning: a renamed step silently runs again. DBOS strands old workflows unless the old code keeps running, and sells automatic upgrades as an enterprise entitlement ([Opus report](../research/opus-report.md), §b).
-- pgtask routes tasks by handler version, but tasks of unrunnable versions slow every claim, and nothing detects nondeterminism. A step called three times with the default occurrence returns `[1, 1, 1]` without complaint ([pgtask report](../research/pgtask-report.md#absurds-other-findings-re-run)).
-- Renaming a payment step must never quietly authorise charging again ([Astra report](../research/astra-report.md), §5 item 11).
+- Renaming a payment step must never quietly authorise charging again. Repeated names and literal names such as `x#2` must have distinct identities even after replay.
+- Old workflows need an explicit path to completion when a new version deploys. Operators need to see which versions still have tasks and whether any worker can run them.
 
 ## Scope
 
@@ -19,7 +18,7 @@ Deploy new workflow code while old workflows are still running, without strandin
   - tasks already past that point keep the old path, and new ones take the new path;
   - the choice is recorded, so replays stay consistent;
   - a patch can be retired once no old task remains.
-- **Step identity** as one sequence per run, taken in program order, with each operation's kind and name recorded and compared on replay, so there are no string suffixes to collide (Absurd's `x`, `x`, `x#2` returned `[1, 2, 2]`) and a reorder is caught, which a sequence per name would accept ([step identity](../.ael/versioning.k)). Explicit keys remain possible.
+- **Step identity** as one sequence per run, taken in program order, with each operation's kind and name recorded and compared on replay, so the calls `x`, `x`, `x#2` have three distinct identities and a reorder is caught ([step identity](../.ael/versioning.k)). Explicit keys remain possible.
 - **Nondeterminism detection:** the kind, name and sequence of every durable operation is recorded. A replay that diverges quarantines the task with a diff, instead of carrying on down a different path.
 - **Offline replay:** `durabo export` writes recorded histories from production, and each SDK's own replay (`python -m durabo replay`) runs the new handler code against them, with no side effects, and reports which tasks would diverge. It runs in CI before a deploy.
 - **Version inventory and draining:**

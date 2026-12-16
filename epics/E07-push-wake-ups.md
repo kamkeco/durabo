@@ -8,9 +8,8 @@ Ready work reaches a worker within milliseconds. LISTEN/NOTIFY is only a hint an
 
 ## Why
 
-- Absurd only polls: 141 ms mean and 265 ms p95 from enqueue to start at its default 0.25 s poll ([pgtask report §5](../research/pgtask-report.md#5-wakeups)). DBOS queues poll every second and back off to 120 s under contention ([Opus report](../research/opus-report.md), §b).
-- pgtask's notifications got 7.6 ms mean. When its listener's socket went quiet, though, nothing noticed, and every task waited for the 30 s reconciliation poll: 25.7 s on average ([pgtask report §5](../research/pgtask-report.md#5-wakeups)).
-- NOTIFY takes a cluster-wide lock at commit. That cost 8–40% of enqueue throughput in Opus's prototype and about 14% in pgtask. LISTEN also doesn't work through transaction pooling.
+- Polling trades latency against idle load. A quiet listener can fail without a socket error, leaving every task to wait for the next safety poll.
+- Notifications can add contention at commit, and LISTEN requires a persistent session. Measure the cost under load and support deployments that use transaction pooling.
 
 ## Scope
 
@@ -23,8 +22,8 @@ Ready work reaches a worker within milliseconds. LISTEN/NOTIFY is only a hint an
 
 ## Done when
 
-- [ ] Enqueue-to-start and send-to-resume p99 are both under 20 ms on the reference environment ([E16](E16-performance-envelope.md)). pgtask measured 21 ms and 40 ms.
-- [x] With the listener blackholed (the `silent` mode of [`p6_latency.py`](../research/pgtask/p6_latency.py)), latency recovers within two health-check intervals.
+- [ ] Enqueue-to-start and send-to-resume p99 are both under 20 ms on the reference environment ([E16](E16-performance-envelope.md)).
+- [x] When the [listener connection silently drops traffic in one direction](../e2e/tests/sdk-python/wake-silent.e2e.ts), wake-ups recover within two health-check intervals.
 - [x] No work is missed when notifications are dropped, duplicated or reordered ([E15](E15-fault-injection-workbench.md)).
 - [ ] Notifications cost under 10% of enqueue throughput with 8 producers.
 - [x] Poll-only mode passes the full conformance suite behind PgBouncer in transaction mode.

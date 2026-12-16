@@ -6,10 +6,9 @@
 // by a successful completion: 300_leases.sql). Every other member's rows are 1 MiB at most
 // (checkpoints, messages, log entries) or 64 KiB (attempts, stream chunks), and heads count 0.
 // Before the fix the job moved 1 MiB a step and stopped at a step that moved nothing, so such a row
-// never moved: the task stayed pending, its bucket pinned past expiry, and no error was reported
-// (the reviewer's .empryo/tmp/rv-a/oversize.sql and oversize-expiry.sql). A row bigger than a whole
-// batch (none the profile accepts: here written into the live table by hand) is reported as the
-// task's error and deferred (rule d), and the job goes on with the other tasks.
+// never moved. The task stayed pending, pinned its bucket past expiry and reported no error.
+// Here we also insert a row larger than a whole batch directly into the live table, outside
+// the value profile. The job must report and defer that task (rule d) and process the others.
 
 import { expect, test } from '../../fixtures/index.ts';
 import { Engine } from '../engine/helpers.ts';

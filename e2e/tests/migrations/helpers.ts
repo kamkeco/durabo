@@ -35,8 +35,8 @@ export const TRACK_COUNTS =
   "the cluster's roles, role settings, tablespaces, parameter privileges or databases, which it reads from the transaction's counts of rows written";
 
 /**
- * The prototype's demo migration (research/e17/migrate/demo_bundle.json), an expand step of each
- * kind: a column (tx, under a 300 ms lock budget), its index built concurrently (nontx, cleaned up
+ * The demo migration exercises every step kind during expansion. It adds a column
+ * (tx, under a 300 ms lock budget), its index built concurrently (nontx, cleaned up
  * by dropping it), a backfill in batches of 500, a check that it reached every task, a new public
  * function placed in the role map with protocol_range() raised to (1, 2), and the end.
  */

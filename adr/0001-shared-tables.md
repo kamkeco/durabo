@@ -4,7 +4,7 @@
 
 ## Context
 
-A durable-execution engine on PostgreSQL can give each queue its own tables or put every queue in the same tables. Absurd creates tables per queue: 500 queues cost it about 14,000 catalogue rows, creating a queue is DDL at run time (with the privileges and locks that implies), and every query must be built dynamically to name the right table, which rules out static, cached SQL (ADR 0002). pgtask uses shared tables.
+Giving each queue its own tables makes queue creation a DDL operation, with the associated privileges and locks. In [fault A12](../docs/spec/research-faults.md), 500 empty queues added about 14,000 catalogue rows. Choosing the table at run time also requires dynamic SQL, preventing the use of static statements on hot paths (ADR 0002).
 
 ## Decision
 

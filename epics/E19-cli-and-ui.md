@@ -10,12 +10,8 @@ Run Durabo without writing SQL: a CLI for migrations, diagnosis and administrati
 
 ## Why
 
-- The CLI and a basic UI are on the list of things that will never be paid for, and DBOS's UI is commercial ([HANDOFF](../HANDOFF.md#licence-governance-and-money)).
-- Absurd's Habitat UI is genuinely useful, but unauthenticated ([Astra report](../research/astra-report.md), §3):
-  - its retry endpoint changes data without authentication;
-  - it listens on all interfaces by default;
-  - its docs call it read-only.
-- Absurd's CLI failed with a raw traceback when `psql` was missing.
+- Diagnosis and recovery are part of the [governance pledge](../GOVERNANCE.md). Operators need access to both without a subscription.
+- A retry changes durable state. Tools must distinguish inspection from administration, enforce permissions and explain setup errors in terms the operator can act on.
 
 ## Scope
 

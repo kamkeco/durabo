@@ -8,12 +8,8 @@ Upgrading Durabo, and keeping its history under control, never takes the system 
 
 ## Why
 
-- Absurd's migrations ([Opus report](../research/opus-report.md), §b):
-  - they build indexes without `CONCURRENTLY`, for every queue in one transaction, blocking spawns (#115, unanswered);
-  - its partitioned retention still deletes row by row;
-  - cleanup costs 40–54 ms with nothing to delete (#145).
-- DBOS keeps retention in its commercial Conductor, and one policy applies to every application sharing a system database ([Astra report](../research/astra-report.md), §4).
-- Astra recommends treating retention and upgrades as safety features ([Astra report](../research/astra-report.md), §5 item 6).
+- Building an index while holding a write lock can stop every enqueue. Operators need a lock budget and a way to resume after interruption.
+- Retention must keep live waits intact and respect each queue's policy. An idle cleanup pass that scans retained rows becomes expensive even when there is nothing to delete.
 
 ## Scope
 
@@ -33,7 +29,7 @@ Upgrading Durabo, and keeping its history under control, never takes the system 
   - finished tasks are partitioned by when they expire and retained by dropping whole partitions; a task whose queue keeps it for less than a partition's width is deleted on time by a bounded cursor instead, so a short-retention queue beside a long one is never kept late ([retention](../.ael/history.k));
   - checkpoints, messages and attempts go with their task.
 - **Retention policies per queue** for finished tasks, idempotency keys, messages and schedule occurrences. They respect active waits and the links between parents and children.
-- **Vacuum:** autovacuum settings for the busiest tables, and guidance on long-running snapshots, which Opus measured raising idle claim cost from 2.4 to 12.5 ms.
+- **Vacuum:** autovacuum settings for the busiest tables, and guidance on long-running snapshots that hold dead rows in place and slow idle claims.
 
 ## Done when
 

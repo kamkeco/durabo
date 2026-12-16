@@ -1,6 +1,5 @@
-// A TCP proxy that partitions its clients from PostgreSQL on command, generalising
-// research/pgtask/tcpproxy.py. It runs inside the e2e worker, so a mode switch takes effect the
-// moment the call returns.
+// A TCP proxy that partitions its clients from PostgreSQL on command. It runs inside the e2e
+// worker, so a mode switch takes effect the moment the call returns.
 //
 //   pass       forward bytes both ways
 //   blackhole  stop forwarding but keep every socket open: peers see silence, not an error.
