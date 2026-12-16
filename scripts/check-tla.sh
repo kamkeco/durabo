@@ -39,7 +39,7 @@
 # Environment:
 #   DURABO_TLC_LOCAL    1: local Java only; 0: Docker only; unset: local if one works
 #   DURABO_TLC_HEAP     Java heap cap, as for -Xmx (default 1g)
-#   DURABO_TLC_WORKERS  TLC worker threads (default 2)
+#   DURABO_TLC_WORKERS  TLC worker threads (default 2, always 1 for expected temporal violations)
 #   DURABO_TLC_IMAGE    JRE image for Docker; must be pinned by digest (@sha256:)
 #   TLA2TOOLS_URL        where to fetch tla2tools.jar when specs/.tools has none
 #                        (default: the pinned release's immutable URL; whatever
@@ -466,13 +466,15 @@ choose_runner() {
 }
 
 # Deadlock detection stays on (no -deadlock flag): see the header.
-run_tlc() { # module config-file (relative to specs/)
-  local module=$1 cfg=$2 meta code
+run_tlc() { # module config-file (relative to specs/) expected
+  local module=$1 cfg=$2 expected=$3 threads=$workers meta code
+  # TLC 2.19 can crash reconstructing a liveness counter-example with multiple workers.
+  if [[ $expected == temporal ]]; then threads=1; fi
   if [[ $runner == local ]]; then
     meta=$(mktemp -d)
     set +e
     (cd "$specs" && "$java" -XX:+UseParallelGC "-Xmx$heap" -cp "$jar" tlc2.TLC \
-      -workers "$workers" -metadir "$meta" -config "$cfg" "$module.tla")
+      -workers "$threads" -metadir "$meta" -config "$cfg" "$module.tla")
     code=$?
     set -e
     rm -rf "$meta"
@@ -480,7 +482,7 @@ run_tlc() { # module config-file (relative to specs/)
   else
     docker run --rm --memory 1536m --cpus 2 -v "$specs":/specs:ro -w /specs "$image" \
       java -XX:+UseParallelGC "-Xmx$heap" -cp /specs/.tools/tla2tools.jar tlc2.TLC \
-      -workers "$workers" -metadir /tmp/tlc -config "$cfg" "$module.tla"
+      -workers "$threads" -metadir /tmp/tlc -config "$cfg" "$module.tla"
   fi
 }
 
@@ -563,7 +565,7 @@ main() {
     fi
     start=$(date +%s)
     set +e
-    out=$(run_tlc "$module" "$cfg" 2>&1)
+    out=$(run_tlc "$module" "$cfg" "$expected" 2>&1)
     code=$?
     set -e
     secs=$(( $(date +%s) - start ))

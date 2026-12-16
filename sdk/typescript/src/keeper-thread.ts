@@ -1,10 +1,11 @@
-// The lease thread (core contract, section 6, steps 4 and 5), a worker_thread with its own event
+// The lease thread (core contract, section 6, steps 6–8), a worker_thread with its own event
 // loop and its own connection, so neither a handler that blocks the main thread with synchronous
 // CPU work nor a renewal that hangs on the network can stop leases from being renewed or a
 // handler from being aborted.
 //
-// - The renewer renews every held lease in one `renew` call every lease / 3. A call without an
-//   answer after 0.9 × lease / 3 has its socket destroyed, and the renewer reconnects at once.
+// - A lease is due lease / 3 after the claim or last successful renewal was sent. One `renew`
+//   call takes all leases at least halfway there. If it hasn't answered after 0.9 × lease / 3,
+//   the renewer destroys its socket and reconnects.
 // - The watchdog does no I/O. Every 50 ms it marks DEADLINE every lease not renewed for
 //   2 × lease / 3 (measured from when the last successful renew or the claim was sent) and tells
 //   the main thread to abort its handler, whatever the renewer is doing.
@@ -49,9 +50,10 @@ const port = parentPort;
 if (port === null) throw new Error('keeper-thread.ts runs as a worker thread');
 const { words, running, renewed, grace, bodies } = sharedLeases(init.buffer, init.slots);
 const intervalMs = init.leaseMs / 3;
+const intervalUs = BigInt(Math.floor((init.leaseMs * 1000) / 3));
 const callTimeoutMs = intervalMs * 0.9;
-/** At most this long after a renew that answered `busy` for a lease, the thread asks again. */
-const BUSY_RETRY_MS = 500;
+/** Recheck leases still due after a renewal (e.g. a busy row) within 500 ms. */
+const retryUs = BigInt(Math.floor(Math.min(intervalMs / 4, 500) * 1000));
 const deadlineUs = BigInt(Math.floor((init.leaseMs * 2000) / 3));
 // A handler still running this long after the last renewal was sent could outlive the lease. The
 // margin left before the lease deadline, clamp(5% of the lease, 100 ms, 1 s), is what exitProcess
@@ -301,10 +303,9 @@ async function renew(leases: readonly Held[]): Promise<{ rows: Array<{ task_id: 
   }
 }
 
-/** Applies a renew's answers; returns whether any was `busy`. */
-function apply(leases: readonly Held[], rows: ReadonlyArray<{ task_id: string; status: string }>, sentUs: bigint): boolean {
+/** Applies a renew's answers. */
+function apply(leases: readonly Held[], rows: ReadonlyArray<{ task_id: string; status: string }>, sentUs: bigint): void {
   const byId = new Map(leases.map((l) => [l.taskId, l]));
-  let busy = false;
   for (const row of rows) {
     const lease = byId.get(String(row.task_id));
     if (lease === undefined) continue;
@@ -316,7 +317,7 @@ function apply(leases: readonly Held[], rows: ReadonlyArray<{ task_id: string; s
       // Another transaction holds the task's row (renew never waits for it): not renewed, nothing
       // changed. The lease is kept and asked for again soon (renewLoop); the local deadline still
       // counts from the last successful renewal.
-      busy = true;
+      if (state === FINISHING) continue; // the final call's own answer decides
       log('info', `the lease of task ${lease.taskId} is busy (another transaction holds its row); renewing it again`, { taskId: lease.taskId, epoch: lease.epoch });
     } else if (row.status === 'cancel_requested') {
       if (renewable(state)) markRenewed(renewed, lease.slot, sentUs);
@@ -329,7 +330,6 @@ function apply(leases: readonly Held[], rows: ReadonlyArray<{ task_id: string; s
       post({ t: 'abort', slot: lease.slot, gen: lease.gen, reason: 'lost' });
     }
   }
-  return busy;
 }
 
 /**
@@ -349,24 +349,36 @@ async function renewLoop(): Promise<void> {
   while (!stopping) {
     await pause(Number(nextUs - monoUs()) / 1000);
     if (stopping) break;
-    const leases = [...held.values()].filter((l) => {
-      const state = current(l);
-      return state !== undefined && renewable(state) && forWork(l.slot, state);
-    });
-    if (leases.length === 0) {
-      nextUs = monoUs() + BigInt(Math.floor(Math.min(intervalMs, 200) * 1000));
-      continue;
+    const now = monoUs();
+    const leases: Held[] = [];
+    let soonestUs: bigint | undefined;
+    for (const lease of held.values()) {
+      const state = current(lease);
+      if (state === undefined || !renewable(state) || !forWork(lease.slot, state)) continue;
+      const since = Atomics.load(renewed, lease.slot);
+      const dueUs = since + intervalUs;
+      if (soonestUs === undefined || dueUs < soonestUs) soonestUs = dueUs;
+      if (now - since >= intervalUs / 2n) leases.push(lease);
     }
     try {
+      // Open the connection at first sight, but send a batch only when a lease is due.
+      // A premature renewal can race a short task's own completion or move its expiry.
+      if (soonestUs === undefined || soonestUs > now) {
+        nextUs = now + 200_000n; // notice new claims even with a long lease
+        if (soonestUs !== undefined) {
+          if (soonestUs < nextUs) nextUs = soonestUs;
+          if (client === undefined) await connection();
+        }
+        continue;
+      }
       const { rows, sentUs } = await renew(leases);
       if (failures > 0) {
         log('warn', `lease renewal recovered after ${failures} failed attempts`);
         failures = 0;
       }
-      // A busy lease is asked for again soon, within the cadence: the row's holder (a child's final
-      // transition, a send) usually commits within milliseconds.
-      const busy = apply(leases, rows, sentUs);
-      nextUs = sentUs + BigInt(Math.floor((busy ? Math.min(intervalMs / 4, BUSY_RETRY_MS) : intervalMs) * 1000));
+      apply(leases, rows, sentUs);
+      // Busy rows keep their old send time. Recheck them soon, along with staggered claims.
+      nextUs = sentUs + retryUs;
     } catch (err) {
       failures += 1;
       if (isTransient(err)) {

@@ -171,15 +171,10 @@ test.describe('typescript sdk: waits, mailboxes and child workflows (E06)', () =
   test('a wait called while cancellation is requested cancels the task instead of waiting', { timeout: 60_000 }, async ({ db, fx, typescript }) => {
     const go = join(mkdtempSync(join(tmpdir(), 'durabo-cancel-wait-')), 'go');
     const id = await enqueue(db, 'waits', 'inbox', { topic: 'never', go });
-    // A 30 s lease renews every 10 s, but the renewer's first renewal comes within 200 ms of the
-    // claim. Wait for that one, so the request below reaches the receive before any renewal reports
-    // it (a renewal that reports it aborts the handler while it waits for `go`, before the receive).
+    // The first renewal is due 10 s after the claim. Let receive see the pending cancellation
+    // before a renewal can report it and abort the handler waiting for `go`.
     const worker = await typescript.worker([...PARENTS, '--lease', '30000'], { name: 'ts-parents' });
     await waitForEffect(fx, id, 'before');
-    const leaseExpiry = async (): Promise<string> =>
-      (await db.one<{ e: string }>('select expires_at::text as e from durabo.leases where task_id = $1', [id])).e;
-    const claimed = await leaseExpiry();
-    await expect.poll(leaseExpiry, { timeout: 15_000, interval: 25 }).not.toBe(claimed);
     expect(await db.one('select durabo_v1.cancel($1) as status', [id])).toEqual({ status: 'cancel_requested' });
     writeFileSync(go, 'go');
     await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('cancelled');

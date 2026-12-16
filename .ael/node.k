@@ -175,7 +175,7 @@ impl.Bind(ref.component("typescript").operation("dispatch")) {
 
 ael.Operation(ref.component("typescript"), "keep") {
     title = "Enforce local deadlines from the keeper thread"
-    statement = "A worker_thread owns the renewal connection. Destroy a stalled renewal socket after 0.9 × lease/3. Watch shared state every 50 ms, mark deadline at two thirds and signal abort. Do not renew abandoned work. Escalate stuck work or keeper failure to process termination by default."
+    statement = "A worker_thread opens the renewal connection on first seeing a lease. Renew when a lease is due, lease/3 after sending its claim or last successful renewal. Batch leases at least halfway to renewal and retry busy rows within 500 ms. Destroy a stalled renewal socket after 0.9 × lease/3. Watch shared state every 50 ms, mark deadline at two thirds and signal abort. Do not renew abandoned work. Escalate stuck work or keeper failure to process termination by default."
     effects = ["io"]
     writes = [ref.component("typescript").state("slots")]
     preserves = [ref.invariant("slot_generation")]

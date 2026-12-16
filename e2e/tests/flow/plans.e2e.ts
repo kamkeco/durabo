@@ -121,6 +121,9 @@ test("the flow job plans every statement as index probes over grown tables, in e
 test('the flow job plans its statements once: after warming up, its idle call costs the same whether the session forces generic plans or not, and takes no transaction id', { timeout: 120_000 }, async ({ db, invariants }) => {
   invariants.optOut('grows its tables with direct inserts, without the attempts, waits and leases the engine would write behind them', ['I1', 'I5', 'S']);
   const s = await db.session();
+  // Flush the seed writes before vacuum and the warm-up ticks before counting buffers.
+  // With async commits, heap fetches can otherwise disappear between the two measurements.
+  await s.query('set synchronous_commit = on');
   await s.query(`set durabo.fake_now = ${lit(T0)}`);
   await s.query(`begin isolation level read committed; select durabo_v1.put_queue('q', '{"max_running_per_key": 1, "max_outstanding": 100}'); commit`);
   await tasks(s, 1, 2_000, 'q', {});
@@ -135,7 +138,7 @@ test('the flow job plans its statements once: after warming up, its idle call co
                  select case when g = 1 then 999999 else ${full} end, g, ${id(2, 'g')}, 1, ${AT} from generate_series(1, 3) as g`);
   await s.query(`insert into durabo.flow_owed (key_id) select ${full}`);
   await tasks(s, 3, 1, 'q', { state: "'held'", flow_key: "'full'", held_by: full });
-  await s.query('vacuum analyze durabo.tasks');
+  await s.query('vacuum analyze durabo.tasks, durabo.flow_removed, durabo.flow_keys, durabo.flow_slots, durabo.flow_owed, durabo.queues');
   for (const setting of ['jit = off', 'enable_seqscan = off', 'enable_bitmapscan = off', 'enable_sort = off']) await s.query(`set ${setting}`);
   const sql = `select durabo.tick_flow(durabo.now(), clock_timestamp() + interval '100 milliseconds', 4)`;
   // The pass ends on the first calls; then the job is idle.

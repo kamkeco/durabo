@@ -14,6 +14,20 @@ const ONCE = { 's1/done@1': 1, 's2/start@1': 1, 's2/end@1': 1, 's3/done@1': 1 };
 const RESUMED = { 's1/done@1': 1, 's2/start@1': 1, 's2/start@2': 1, 's2/end@2': 1, 's3/done@2': 1 };
 
 test.describe('typescript sdk: leases', () => {
+  test('the keeper opens its connection without renewing a fresh lease', { timeout: 60_000 }, async ({ db, typescript }) => {
+    // As in fencing/lease-ends-at-expiry, the first renewal is 20 minutes away. Wait for
+    // the keeper to see the claim and go idle across several polls, even on a slow runner.
+    await typescript.worker(['--queues', 'fencing', '--lease', '3600000']);
+    const id = await enqueue(db, 'fencing', 'slow', { stepMs: 60_000 });
+    await expect.poll(async () => (await db.one<{ ready: boolean }>(`
+      select exists (select from pg_stat_activity where datname = current_database()
+                     and application_name = 'durabo-worker-leases' and state = 'idle'
+                     and state_change < clock_timestamp() - interval '500 ms') as ready`)).ready, { timeout: 15_000 }).toBe(true);
+    expect(await db.one(`select l.expires_at = a.started_at + interval '1 hour' as original
+                         from durabo.leases l join durabo.attempts a using (task_id)
+                         where l.task_id = $1 and a.epoch = 1`, [id])).toEqual({ original: true });
+  });
+
   for (const body of ['async', 'blocking', 'busy'] as const) {
     test(`a 10 s step under a 4 s lease runs once (${body})`, { timeout: 120_000 }, async ({ db, fx, typescript }) => {
       const workers = await Promise.all([typescript.worker(WORKER, { name: 'ts-a' }), typescript.worker(WORKER, { name: 'ts-b' })]);
